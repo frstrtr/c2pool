@@ -655,6 +655,12 @@ struct NMCChainParams {
 
     bool    strict_chain_id{true};   // consensus.fStrictChainId (testnet: false)
 
+    // legacy_blocks_before: consensus.nLegacyBlocksBefore, from namecoin-core
+    // src/kernel/chainparams.cpp (mainnet 19200, testnet -1, regtest 0). A
+    // legacy header (full version 1) at or above it is refused
+    // ("late-legacy-block"); -1: always allowed.
+    int32_t legacy_blocks_before{-1};
+
     // segwit_height: consensus.SegwitHeight, from namecoin-core
     // src/kernel/chainparams.cpp (mainnet 475000, testnet 232000, regtest 0).
     // At and after it a block template activates the segwit rule, and its
@@ -676,6 +682,12 @@ struct NMCChainParams {
     bool is_auxpow_active(int32_t height) const {
         if (auxpow_activation_height < 0) return false; // TO-CONFIRM unpinned
         return height >= auxpow_activation_height;
+    }
+
+    /// namecoin-core Consensus::Params::AllowLegacyBlocks: whether a legacy
+    /// header (full version 1) may sit at `height`.
+    bool allow_legacy_blocks(int32_t height) const {
+        return legacy_blocks_before < 0 || height < legacy_blocks_before;
     }
 
     /// NMC mainnet params skeleton. pow_limit + genesis_hash PINNED from
@@ -706,6 +718,7 @@ struct NMCChainParams {
         // (src/kernel/chainparams.cpp). AuxPoW MAY appear at/after height 19200;
         // chain_id stays 1 (field default, nAuxpowChainId = 0x0001).
         p.auxpow_activation_height = 19200;
+        p.legacy_blocks_before = 19200;   // CMainParams consensus.nLegacyBlocksBefore
         p.segwit_height = 475000;   // CMainParams consensus.SegwitHeight
         // namecoin-core ba124bac7 src/kernel/chainparams.cpp:176
         p.minimum_chain_work.SetHex("0000000000000000000000000000000000000000c4359afc65ff5ca49a7fd1d9");
@@ -739,6 +752,7 @@ struct NMCChainParams {
         // is_auxpow_active(0) must be true.
         p.auxpow_activation_height = 0;
         p.strict_chain_id = false;
+        p.legacy_blocks_before = -1;   // CTestNetParams consensus.nLegacyBlocksBefore
         p.segwit_height = 232000;   // CTestNetParams consensus.SegwitHeight
         return p;
     }
@@ -804,6 +818,7 @@ struct NMCChainParams {
         p.genesis_hash.SetHex("0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206");
         p.p2p_magic = {{ 0xfa, 0xbf, 0xb5, 0xda }};
         p.auxpow_activation_height = 0;
+        p.legacy_blocks_before = 0;   // CRegTestParams consensus.nLegacyBlocksBefore
         p.segwit_height = 0;        // CRegTestParams consensus.SegwitHeight
         p.subsidy_halving_interval = 150;   // CRegTestParams consensus.nSubsidyHalvingInterval
         return p;
@@ -1572,6 +1587,17 @@ private:
             parent      = &pit->second;
             height      = static_cast<int32_t>(pit->second.height) + 1;
             parent_work = pit->second.chain_work;
+        }
+
+        // namecoin-core ContextualCheckBlockHeader "late-legacy-block": no
+        // legacy header (full version 1) at or above legacy_blocks_before. The
+        // chain root (the genesis) is not checked, as Core does not check it.
+        if (parent && static_cast<int32_t>(header.m_version) == 1
+            && !m_params.allow_legacy_blocks(height)) {
+            LOG_WARNING << "[EMB-NMC] reject header " << bh.ToString()
+                        << ": legacy version 1 at height " << height
+                        << " (legacy blocks only below " << m_params.legacy_blocks_before << ")";
+            return false;
         }
 
         const bool has_auxpow = auxpow.has_value();

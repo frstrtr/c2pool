@@ -133,6 +133,7 @@ TEST(NmcHeaderSyncGolden, ParserByteFaithful) {
 static NMCChainParams golden_params() {
     NMCChainParams p = NMCChainParams::mainnet();
     p.auxpow_activation_height = static_cast<int32_t>(IDX_H19200);  // = 50
+    p.legacy_blocks_before     = static_cast<int32_t>(IDX_H19200);  // mainnet 19200 -> 50
     return p;
 }
 
@@ -868,6 +869,54 @@ TEST(NmcHeaderRules, RealChainRetargets) {
     EXPECT_EQ(other_look_back_differs, 6) << "the look-back choice is visible on the real chain";
 }
 
+// namecoin-core ContextualCheckBlockHeader "late-legacy-block": a legacy
+// header (full version 1) at or above nLegacyBlocksBefore is refused (mainnet
+// 19200, regtest 0; testnet -1: always allowed). The chain root is not checked.
+static bool add_plain_child(HeaderChain& rt, uint32_t version, uint32_t salt) {
+    BlockHeaderType h = plain_on(rt.tip()->block_hash, 1700000000u + salt, 0x207fffffu, salt);
+    h.m_version = version;
+    mine_plain(h);
+    return rt.add_header(h);
+}
+
+TEST(NmcHeaderRules, NoLegacyHeaderFromLegacyBlocksBefore) {
+    EXPECT_EQ(NMCChainParams::mainnet().legacy_blocks_before, 19200);
+    EXPECT_EQ(NMCChainParams::testnet().legacy_blocks_before, -1);
+    EXPECT_EQ(NMCChainParams::regtest().legacy_blocks_before, 0);
+
+    // Regtest: the version-1 genesis is the root; version 1 at height 1 is
+    // refused, chain id 1 is admitted.
+    {
+        HeaderChain rt(NMCChainParams::regtest());
+        ASSERT_TRUE(rt.add_header(NMCChainParams::regtest_genesis_header()));
+        EXPECT_FALSE(add_plain_child(rt, 0x00000001u, 1)) << "late legacy at height 1";
+        EXPECT_EQ(rt.height(), 0u);
+        EXPECT_TRUE(add_plain_child(rt, 0x00010001u, 2));
+        EXPECT_EQ(rt.height(), 1u);
+    }
+    // The boundary: below legacy_blocks_before admitted, at it refused.
+    {
+        NMCChainParams p = NMCChainParams::regtest();
+        p.legacy_blocks_before = 2;
+        HeaderChain rt(p);
+        ASSERT_TRUE(rt.add_header(NMCChainParams::regtest_genesis_header()));
+        EXPECT_TRUE(add_plain_child(rt, 0x00000001u, 1)) << "height 1 < 2";
+        EXPECT_FALSE(add_plain_child(rt, 0x00000001u, 2)) << "height 2 == 2";
+        EXPECT_TRUE(add_plain_child(rt, 0x00010001u, 3));
+        EXPECT_EQ(rt.height(), 2u);
+    }
+    // -1 (testnet): always allowed.
+    {
+        NMCChainParams p = NMCChainParams::regtest();
+        p.legacy_blocks_before = -1;
+        HeaderChain rt(p);
+        ASSERT_TRUE(rt.add_header(NMCChainParams::regtest_genesis_header()));
+        EXPECT_TRUE(add_plain_child(rt, 0x00000001u, 1));
+        EXPECT_TRUE(add_plain_child(rt, 0x00000001u, 2));
+        EXPECT_EQ(rt.height(), 2u);
+    }
+}
+
 // The AuxPoW version flag (0x100) and the proof go together (namecoin-core
 // CheckProofOfWork): a flagged header without a proof and a proof on an
 // unflagged header are refused, even with the work they claim.
@@ -898,8 +947,11 @@ TEST(NmcHeaderRules, AuxpowFlagMatchesTheProof) {
     EXPECT_EQ(rt.auxpow_checks(), checks) << "refused before its proof is checked";
     EXPECT_EQ(rt.height(), 0u);
 
-    // The same pairs, matched: admitted.
+    // The same pairs, matched: admitted (chain id 1, not legacy: regtest
+    // refuses a version-1 header above its root).
     BlockHeaderType plain = plain_on(tip, time, bits, 2);
+    plain.m_version = 0x00010001;
+    mine_plain(plain);
     EXPECT_TRUE(rt.add_header(plain));
     BlockHeaderType with_flag{};
     with_flag.m_version = 0x00010101;
