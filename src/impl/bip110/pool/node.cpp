@@ -737,7 +737,7 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
 
 std::vector<bip110::pool::ShareType> NodeImpl::handle_get_share(std::vector<uint256> hashes, uint64_t parents, std::vector<uint256> stops, NetService peer_addr)
 {
-    // try_to_lock per the architectural rule (node.hpp:67) — IO thread MUST
+    // try_to_lock per the IO-thread lock rule (node.hpp, "Async compute pipeline") — IO thread MUST
     // never block on m_tracker_mutex.  A blocking shared_lock here was the
     // root cause of the periodic event-loop freeze + SIGABRT cycle on
     // contabo (2026-04-12, -16, -19, -21, -25): when the compute thread
@@ -845,23 +845,27 @@ void NodeImpl::register_template_txs(const uint256& share_hash,
               << m_template_recent_sets.size();
 }
 
-std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint256>& share_hashes)
+std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint256>& share_hashes,
+                                           const std::shared_lock<std::shared_mutex>& held)
 {
     // Returns the hashes of the shares actually WRITTEN to this peer (F2). The
     // caller marks only those as broadcast, so a share skipped here — by the
-    // try_to_lock miss below or by the F3 tx-completeness gate — is re-offered
-    // on the next broadcast instead of being silently dropped forever.
-    // try_to_lock per the architectural rule (node.hpp:67) — see freeze
-    // analysis in handle_get_share above.  If we can't acquire NOW, skip
-    // this batch.  The shares are still in our chain; the next broadcast
-    // cycle (or the next think() result) picks them up.
-    std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);
-    if (!lock.owns_lock())
+    // F3 tx-completeness gate — is re-offered on the next broadcast instead of
+    // being silently dropped forever.
+    //
+    // Runs under the caller's shared tracker lock (broadcast_share,
+    // readvertise_best_share took it without blocking, per the architectural
+    // rule, node.hpp "Async compute pipeline"). Locking m_tracker_mutex again here would lock a
+    // std::shared_mutex twice on one thread, which is undefined. Without the
+    // caller's lock nothing is sent; the shares stay un-marked and the next
+    // broadcast re-offers them.
+    if (!held.owns_lock() || held.mutex() != &m_tracker_mutex)
     {
-        static int defer_log = 0;
-        if (defer_log++ % 50 == 0)
-            LOG_INFO << "[send_shares] tracker busy — skipping send to "
-                     << peer->addr().to_string() << " (will retry next cycle)";
+        static std::atomic<uint64_t> refused{0};
+        if (refused.fetch_add(1, std::memory_order_relaxed) % 50 == 0)
+            LOG_WARNING << "[send_shares] called without the caller's shared lock on "
+                           "the tracker mutex: nothing sent"
+                        << (peer ? " to " + peer->addr().to_string() : std::string());
         return {};
     }
 
@@ -1098,7 +1102,7 @@ void NodeImpl::broadcast_share(const uint256& share_hash)
     if (share_hash.IsNull())
         return;
 
-    // try_to_lock per the architectural rule (node.hpp:67) — see freeze
+    // try_to_lock per the IO-thread lock rule (node.hpp, "Async compute pipeline") — see freeze
     // analysis in handle_get_share above.  If think+clean holds the
     // exclusive lock right now, defer this broadcast: the share is still
     // in our chain; the next local share creation, the next think cycle,
@@ -1145,8 +1149,8 @@ void NodeImpl::broadcast_share(const uint256& share_hash)
     // Walk the chain back from share_hash, collecting un-broadcast shares.
     //
     // F2: do NOT mark them shared here. send_shares can abandon the whole batch
-    // — the tx-completeness gate skipped it, its tracker try_to_lock missed, or
-    // there are zero peers — and a share marked before that never gets another
+    // — the tx-completeness gate skipped it, or there are zero peers — and a
+    // share marked before that never gets another
     // chance: the next walk breaks on the first marked hash, so the tip is
     // permanently withheld from the sharechain and its PPLNS credit is lost.
     // We mark only what actually reached >= 1 peer, below.
@@ -1174,7 +1178,7 @@ void NodeImpl::broadcast_share(const uint256& share_hash)
 
     auto now = std::chrono::steady_clock::now();
     broadcast_and_mark(m_shared_share_hashes, m_peers, to_send, [&](peer_ptr& peer) {
-        std::vector<uint256> sent = send_shares(peer, to_send);
+        std::vector<uint256> sent = send_shares(peer, to_send, lock);
         // Record what we ACTUALLY wrote, not what we offered: a peer that drops
         // within 10s marks this record's hashes rejected, and a rejected hash is
         // never re-broadcast. Blaming a share we withheld would turn a transient
@@ -1341,7 +1345,7 @@ void NodeImpl::readvertise_best_share()
     if (head.IsNull() || head == uint256::ZERO)
         return;
 
-    // Same try_to_lock discipline as broadcast_share (node.hpp:67): never block
+    // Same try_to_lock discipline as broadcast_share (node.hpp, "Async compute pipeline"): never block
     // the IO thread on the tracker mutex.  If think() holds it now, the next
     // trigger (best-change or the timer) retries.
     std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);
@@ -1369,7 +1373,7 @@ void NodeImpl::readvertise_best_share()
     // forever.
     auto now = std::chrono::steady_clock::now();
     for (auto& [nonce, peer] : m_peers) {
-        std::vector<uint256> sent = send_shares(peer, to_send);
+        std::vector<uint256> sent = send_shares(peer, to_send, lock);
         if (!sent.empty())
             m_last_broadcast_to[peer->addr()] = {sent, now};
     }
