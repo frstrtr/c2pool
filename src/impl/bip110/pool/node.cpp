@@ -830,18 +830,20 @@ void NodeImpl::register_template_txs(const uint256& share_hash,
         txs.emplace_back(mtx);
     }
 
-    // Only the map mutation is serialized, under m_known_txs_mutex (the one
-    // lock of m_known_txs). The retention window (not m_known_txs_order) owns
-    // these entries' lifecycle.
-    {
-        std::lock_guard<std::mutex> lk(m_known_txs_mutex);
+    // The map change belongs to the IO thread (m_context), where the mint
+    // runs in production; from any other thread it is posted there. The
+    // retention window (not m_known_txs_order) owns these entries' lifecycle.
+    auto apply = [this, share_hash, hashes = std::move(hashes), txs = std::move(txs)]() mutable {
         bip110::pool::retain_template_txs(m_template_recent_sets, m_known_txs,
                                  hashes, txs, kTemplateRetainCap);
-    }
-
-    LOG_INFO << "[Pool] register_template_txs share=" << share_hash.GetHex().substr(0, 16)
-              << " retained " << hashes.size() << " template tx(s), window="
-              << m_template_recent_sets.size();
+        LOG_INFO << "[Pool] register_template_txs share=" << share_hash.GetHex().substr(0, 16)
+                  << " retained " << hashes.size() << " template tx(s), window="
+                  << m_template_recent_sets.size();
+    };
+    if (m_context && !m_context->get_executor().running_in_this_thread())
+        boost::asio::post(*m_context, std::move(apply));
+    else
+        apply();
 }
 
 std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint256>& share_hashes)
@@ -863,9 +865,6 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint
                      << peer->addr().to_string() << " (will retry next cycle)";
         return {};
     }
-    // m_known_txs (the completeness gate and the tx forward below) under its
-    // own lock, after the tracker lock (the lock order).
-    std::lock_guard<std::mutex> known_lk(m_known_txs_mutex);
 
     // Collect shares that exist in our chain (skip rejected)
     std::vector<ShareType> shares;
@@ -2067,7 +2066,6 @@ void NodeImpl::prune_shares(const uint256& /*best_share*/)
 
 bool NodeImpl::store_known_tx(const uint256& tx_hash, coin::Transaction tx)
 {
-    std::lock_guard<std::mutex> lk(m_known_txs_mutex);
     if (m_known_txs.contains(tx_hash))
         return false;
     m_known_txs.emplace(tx_hash, std::move(tx));
@@ -2075,24 +2073,25 @@ bool NodeImpl::store_known_tx(const uint256& tx_hash, coin::Transaction tx)
     return true;
 }
 
-std::optional<coin::Transaction> NodeImpl::find_known_tx(const uint256& tx_hash) const
+const coin::Transaction* NodeImpl::find_known_tx(const uint256& tx_hash) const
 {
-    std::lock_guard<std::mutex> lk(m_known_txs_mutex);
     auto it = m_known_txs.find(tx_hash);
-    if (it == m_known_txs.end())
-        return std::nullopt;
-    return it->second;
+    return it == m_known_txs.end() ? nullptr : &it->second;
 }
 
 void NodeImpl::evict_known_txs_io_phase()
 {
-    // IO thread (clean_tracker's IO-phase post), under m_known_txs_mutex (the
-    // one lock of m_known_txs). Oldest-first down to m_max_known_txs, keeping
-    // the most recently learned txs (a wholesale clear would drop every
-    // forwardable tx at once). Tx-forward cache only; no consensus, mint or
-    // payout state.
-    std::lock_guard<std::mutex> lk(m_known_txs_mutex);
-    bip110::pool::enforce_known_txs_cap(m_known_txs, m_known_txs_order, m_max_known_txs);
+    // IO thread (clean_tracker's IO-phase post); m_known_txs is this
+    // thread's. The learned txs oldest-first down to m_max_known_txs; the
+    // template window's txs are the window's (enforce_known_txs_cap). A
+    // throw must not escape into clean_tracker's IO phase. Tx-forward cache
+    // only; no consensus, mint or payout state.
+    try {
+        bip110::pool::enforce_known_txs_cap(m_known_txs, m_known_txs_order,
+                                            m_template_recent_sets, m_max_known_txs);
+    } catch (const std::exception& e) {
+        LOG_WARNING << "[Pool] known_txs cap pass: " << e.what();
+    }
 
     // /p2p_stats gauges (observe-only): the SEND-side truth behind a peer
     // dashboard reporting TXPOOL=0 for us. Relaxed stores, no consensus, mint
