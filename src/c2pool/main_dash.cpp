@@ -9637,10 +9637,12 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // getmnlistd only when its base is on its active chain and
                 // not above the target. Held block above the header tip (a
                 // warm restart before the headers catch up): no ask. Another
-                // header at the held height: the full list (ZERO base), one
-                // at a time. Otherwise incremental from the held block.
+                // header at the held height: the full list (ZERO base), sent
+                // to the primary and, at the live tip, to the second peer;
+                // no further one while that ask is outstanding. Otherwise
+                // incremental from the held block.
                 if (cp && m) {
-                    const dash::coin::TipAskPlan ask = m->next_tip_ask();
+                    const dash::coin::TipAskPlan ask = m->next_tip_ask(new_tip);
                     const bool send_ask = ask.kind != dash::coin::TipAskPlan::Kind::Skip;
                     if (send_ask) cp->send_getmnlistd(ask.base, new_tip);
                     // A second peer at the same moment: the primary may not
@@ -9924,7 +9926,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // a header tip change: no ask while a restored SML is above the
                 // header tip, the full list when its block is off the best chain.
                 dash::coin::TipAskPlan hs_ask;   // no maintainer: Full, ZERO base
-                if (maint) hs_ask = maint->next_tip_ask();
+                if (maint) hs_ask = maint->next_tip_ask(tip);
                 if (hs_ask.kind != dash::coin::TipAskPlan::Kind::Skip)
                     cp->send_getmnlistd(hs_ask.base, tip);
                 // E-SUPERBLOCK govsync PRIME: NOT driven from here. The prime is

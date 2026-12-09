@@ -891,7 +891,8 @@ public:
 
     /// A full list asked because the held block is off the best chain is
     /// outstanding for this long, or until a diff moves the SML to another
-    /// block. While it is, next_tip_ask() sends nothing.
+    /// block. While it is, next_tip_ask() sends nothing, and a timeout re-ask
+    /// is sent only for the target of that ask.
     static constexpr int64_t kTipFullAskHoldSec = 30;
 
     /// The rule for the base of a tip getmnlistd (tip_sml_auth.hpp
@@ -904,19 +905,19 @@ public:
     ///     lookup is unset, or the held height is not paired: Incremental
     ///     from the held block.
     TipAskPlan plan_tip_ask() const {
-        const uint256& held = m_state.sml_current_hash();
-        std::optional<TipHeaderLookup::Status> held_status;
-        if (!held.IsNull() && m_tip_header_root_fn && m_sml_height_paired)
-            held_status = m_tip_header_root_fn(held, m_sml_current_height).status;
-        return dash::coin::plan_tip_ask(held, held_status);
+        return dash::coin::plan_tip_ask(m_state.sml_current_hash(), held_block_status());
     }
 
     /// The plan for the getmnlistd main_dash sends at a handshake and on a
-    /// header tip change; the caller sends getmnlistd(plan.base, tip) unless
-    /// the plan is Skip. It is plan_tip_ask() with one bound: a Full plan
-    /// for a held block off the best chain is returned once and then turns
-    /// into Skip while that ask is outstanding (kTipFullAskHoldSec).
-    TipAskPlan next_tip_ask() { return take_tip_ask(false); }
+    /// header tip change, for the target `tip`; the caller sends
+    /// getmnlistd(plan.base, tip) (to the primary and, at the live tip, to a
+    /// second peer) unless the plan is Skip. It is plan_tip_ask() with one
+    /// bound: a Full plan for a held block off the best chain is returned
+    /// once and then turns into Skip while that ask is outstanding
+    /// (kTipFullAskHoldSec).
+    TipAskPlan next_tip_ask(const uint256& tip) {
+        return take_tip_ask(TipAskPath::Tip, tip);
+    }
 
     /// Whether a full list ask for a held block off the best chain is
     /// outstanding.
@@ -964,9 +965,13 @@ public:
         TipDiffContext ctx{std::string(), true};
         if (m_tip_header_root_fn && m_tip_diff_context_fn)
             ctx = m_tip_diff_context_fn();
+        // Shadow: whether the diff passed every Strict proof check (cbTx
+        // proven against the best-chain header, rebuilt roots equal to the
+        // cbTx roots). Read only by the ZERO-base height test below.
+        bool shadow_proven = false;
         if (m_tip_header_root_fn && m_sml_auth_mode == SmlAuthMode::Shadow)
-            shadow_check_tip_diff(diff, ctx);
-        apply_tip_mnlistdiff(diff, ctx, std::nullopt);
+            shadow_proven = shadow_check_tip_diff(diff, ctx);
+        apply_tip_mnlistdiff(diff, ctx, std::nullopt, shadow_proven);
     }
 
     /// The best-chain header tip moved. Every call first refills the solicited
@@ -1003,10 +1008,12 @@ public:
 
 private:
     /// The tip diff path. `parked_at` is set when the diff comes out of the
-    /// park slot (its original park time).
+    /// park slot (its original park time). `shadow_proven` is the result of
+    /// shadow_check_tip_diff for this diff (Shadow only; false otherwise).
     void apply_tip_mnlistdiff(const vendor::CSimplifiedMNListDiff& diff,
                               const TipDiffContext& ctx,
-                              std::optional<int64_t> parked_at) {
+                              std::optional<int64_t> parked_at,
+                              bool shadow_proven = false) {
         // Strict: prove the cbTx against the best-chain header at its own
         // height before any state is read for change. nullopt = parked,
         // dropped or refused (already counted and logged).
@@ -1155,7 +1162,18 @@ private:
                     && probe.nHeight > 0)
                     snap_h = static_cast<uint32_t>(probe.nHeight);
             }
-            if (!snap_h || *snap_h <= m_sml_current_height) {
+            // Shadow, held block off the best chain: the full list asked
+            // for it (plan_tip_ask) is at a height that may be at or below
+            // the held height. The height test is skipped only when both
+            // hold: another header is at the held height (NotOnBestChain),
+            // and this snapshot passed every Strict proof check in
+            // shadow_check_tip_diff. In every other case (the held block on
+            // the best chain, above the header tip, the lookup unset, or a
+            // snapshot that is not proven) the test runs as before.
+            const bool held_off_chain =
+                held_block_status() == TipHeaderLookup::Status::NotOnBestChain;
+            const bool heal_off_chain = held_off_chain && shadow_proven;
+            if (!snap_h || (!heal_off_chain && *snap_h <= m_sml_current_height)) {
                 LOG_WARNING << "[SML] REJECT ZERO-base snapshot @ "
                             << diff.blockHash.GetHex().substr(0, 16)
                             << " (h=" << (snap_h ? static_cast<int64_t>(*snap_h) : -1)
@@ -1464,7 +1482,7 @@ private:
     enum TipLogSlot : size_t {
         kTipLogUnproven, kTipLogNotBest, kTipLogMnRoot, kTipLogQuorumRoot,
         kTipLogTail, kTipLogNotNewer, kTipLogPark, kTipLogUnsolicitedNotHeld,
-        kTipLogShadowInfo, kTipLogShadowWarn, kTipLogSlots
+        kTipLogShadowInfo, kTipLogShadowWarn, kTipLogFullAsk, kTipLogSlots
     };
     static constexpr int64_t kTipLogEverySec       = 10;
     static constexpr int64_t kTipLogShadowWarnSec  = 1;
@@ -1712,11 +1730,15 @@ private:
         // most kTipDiffRefusalsBeforeResync strikes per header tip.
         // The base follows plan_tip_ask. With the held block above the header
         // tip nothing is sent and nothing is taken from the budget.
-        if (!send_tip_reask(diff.blockHash, &ctx.peer_key)) return;
+        const TipAskPlan::Kind asked = send_tip_reask(diff.blockHash, &ctx.peer_key);
+        if (asked == TipAskPlan::Kind::Skip) return;
         --m_tip_reask_budget;
         ++m_tip_auth.solicited_rerequests;
         if (m_tip_reask_budget == 0 && !m_tip_resync_spent) {
             m_tip_resync_spent = true;
+            // The re-ask just sent is already a full list ask (ZERO base):
+            // no second one beside it.
+            if (asked == TipAskPlan::Kind::Full) return;
             ++m_tip_auth.refusal_full_resyncs;
             LOG_WARNING << "[SML] tip diff re-ask budget used ("
                         << kTipDiffRefusalsBeforeResync
@@ -1731,12 +1753,34 @@ private:
         return m_tip_full_ask_at && now - *m_tip_full_ask_at < kTipFullAskHoldSec;
     }
 
+    /// The lookup of the held block at the held height; nullopt when nothing
+    /// is held, the lookup is unset or the held height is not paired.
+    std::optional<TipHeaderLookup::Status> held_block_status() const {
+        const uint256& held = m_state.sml_current_hash();
+        if (held.IsNull() || !m_tip_header_root_fn || !m_sml_height_paired)
+            return std::nullopt;
+        return m_tip_header_root_fn(held, m_sml_current_height).status;
+    }
+
+    /// Where a tip ask comes from.
+    enum class TipAskPath : uint8_t {
+        Tip,            // handshake or header tip change (next_tip_ask)
+        RefusalReask,   // the re-ask after a refused solicited reply
+        TimeoutReask,   // the SmlResyncWatchdog re-ask
+    };
+
     /// plan_tip_ask() with the counters and the bound on the full list asked
-    /// for a held block off the best chain. `reask` is false for the
-    /// handshake and header tip asks: one such Full plan, then Skip while it
-    /// is outstanding. A re-ask (bounded by the re-ask budget or by the
-    /// SmlResyncWatchdog) is not held back; it restarts the hold.
-    TipAskPlan take_tip_ask(bool reask) {
+    /// for a held block off the best chain. While such an ask is outstanding
+    /// (asked less than kTipFullAskHoldSec ago, the SML not moved since):
+    ///   * Tip: Skip, whatever the target;
+    ///   * TimeoutReask: Skip for another target; for the target of the
+    ///     outstanding ask the Full plan is returned (the reply may be lost)
+    ///     and the hold is left as it is, so repeats do not extend it;
+    ///   * RefusalReask: not held back (the re-ask budget bounds it); the
+    ///     outstanding ask was answered, so the hold restarts with this one.
+    /// With no such ask outstanding, a Full plan on any path starts the hold
+    /// for its target.
+    TipAskPlan take_tip_ask(TipAskPath path, const uint256& target) {
         TipAskPlan plan = plan_tip_ask();
         switch (plan.kind) {
         case TipAskPlan::Kind::Skip:
@@ -1747,19 +1791,34 @@ private:
         case TipAskPlan::Kind::Full: {
             if (m_state.sml_current_hash().IsNull()) break;   // cold path: as before
             const int64_t now = m_now_fn();
-            if (!reask && tip_full_ask_outstanding_at(now)) {
+            const bool live = tip_full_ask_outstanding_at(now);
+            const bool same_target = live && target == m_tip_full_ask_target;
+            bool held_back = false;
+            switch (path) {
+            case TipAskPath::Tip:          held_back = live; break;
+            case TipAskPath::TimeoutReask: held_back = live && !same_target; break;
+            case TipAskPath::RefusalReask: break;
+            }
+            if (held_back) {
                 ++m_tip_auth.asks_full_held_back;
                 plan.kind = TipAskPlan::Kind::Skip;
                 break;
             }
-            m_tip_full_ask_at = now;
+            const bool repeat = path == TipAskPath::TimeoutReask && same_target;
+            if (!repeat) {
+                m_tip_full_ask_at     = now;
+                m_tip_full_ask_target = target;
+            }
             ++m_tip_auth.asks_full_off_best_chain;
-            LOG_WARNING << "[SML] the held block ..."
-                        << discriminating_hash_tail(m_state.sml_current_hash())
-                        << " h=" << m_sml_current_height
-                        << " is not the best-chain header at its height -> asking"
-                           " for the full list (ZERO base)"
-                        << (reask ? " [re-ask]" : "");
+            if (tip_log_due(kTipLogFullAsk, now))
+                LOG_WARNING << "[SML] the held block ..."
+                            << discriminating_hash_tail(m_state.sml_current_hash())
+                            << " h=" << m_sml_current_height
+                            << " is not the best-chain header at its height -> asking"
+                               " for the full list (ZERO base) at ..."
+                            << discriminating_hash_tail(target)
+                            << (path == TipAskPath::Tip ? "" : " [re-ask]")
+                            << tip_log_held_back(kTipLogFullAsk);
             break;
         }
         }
@@ -1767,17 +1826,19 @@ private:
     }
 
     /// The one place a tip re-ask leaves the maintainer: the refusal re-ask
-    /// (`refused_peer` set) and the SmlResyncWatchdog timeout re-ask. The
-    /// base comes from the plan, never from the held block directly. Returns
-    /// false, sending nothing, when the plan is Skip.
-    bool send_tip_reask(const uint256& target, const std::string* refused_peer) {
-        const TipAskPlan plan = take_tip_ask(true);
-        if (plan.kind == TipAskPlan::Kind::Skip) return false;
+    /// (`refused_peer` set) and the SmlResyncWatchdog timeout re-ask
+    /// (`refused_peer` null). The base comes from the plan, never from the
+    /// held block directly. Returns the kind of the plan; Skip means nothing
+    /// was sent.
+    TipAskPlan::Kind send_tip_reask(const uint256& target, const std::string* refused_peer) {
+        const TipAskPlan plan = take_tip_ask(
+            refused_peer ? TipAskPath::RefusalReask : TipAskPath::TimeoutReask, target);
+        if (plan.kind == TipAskPlan::Kind::Skip) return plan.kind;
         if (refused_peer && m_on_tip_refusal_reask)
             m_on_tip_refusal_reask(plan.base, target, *refused_peer);
         else if (m_on_sml_rerequest)
             m_on_sml_rerequest(plan.base, target);
-        return true;
+        return plan.kind;
     }
 
     /// Back to kTipDiffRefusalsBeforeResync re-asks and an unused full resync.
@@ -1793,7 +1854,10 @@ private:
     /// parses; otherwise they read "na". One INFO line per 10 s, a WARNING
     /// (at most one per second) for any proof=fail / mn=ne / q=ne, and a
     /// summary every kTipShadowSummaryEvery diffs.
-    void shadow_check_tip_diff(const vendor::CSimplifiedMNListDiff& diff,
+    /// Returns true only when the diff passed every Strict proof check: the
+    /// cbTx proven against the best-chain header at its height, the roots
+    /// rebuilt on the copies, and each rebuilt root equal to the cbTx root.
+    bool shadow_check_tip_diff(const vendor::CSimplifiedMNListDiff& diff,
                                const TipDiffContext& ctx) {
         ++m_tip_auth.shadow_checked;
         if (!ctx.solicited) ++m_tip_auth.shadow_unsolicited;
@@ -1835,6 +1899,7 @@ private:
         const char* q  = "na";
         bool mn_ne = false;
         bool q_ne  = false;
+        bool roots_rebuilt = false;
         uint256 mn_root, q_root;
         vendor::QuorumTail qt;
         const uint256& have_at = m_state.sml_current_hash();
@@ -1856,6 +1921,7 @@ private:
             }
             vendor::apply_diff(sml_next, diff);
             qmgr_next.apply(qt);
+            roots_rebuilt = true;
             mn_root = sml_next.CalcMerkleRoot();
             if (mn_root == cbtx.merkleRootMNList) {
                 mn = "eq";
@@ -1911,6 +1977,7 @@ private:
                      << " quorum_root_mismatch=" << c.shadow_quorum_root_mismatch
                      << " unsolicited=" << c.shadow_unsolicited;
         }
+        return proof_ok && roots_rebuilt && !mn_ne && !q_ne;
     }
 
 public:
@@ -2530,7 +2597,6 @@ public:
         // full-snapshot resync must not be blocked by the stale-guard.
         m_sml_current_height = 0;
         m_sml_height_paired  = false;
-        m_tip_full_ask_at.reset();   // nothing held: the next ask is the cold one
         // ── Credit-pool axis: REORG UNDO from the retained full-block buffer ──
         // A reorg whose fork point is still inside the bounded full-block
         // buffer does not need the cold wipe on this axis: the retained
@@ -4633,7 +4699,7 @@ private:
                 // block when it is the best-chain header at its height, ZERO
                 // when another header is there, and no re-ask at all while
                 // the held block is above the header tip.
-                if (send_tip_reask(req->target, nullptr))
+                if (send_tip_reask(req->target, nullptr) != TipAskPlan::Kind::Skip)
                     LOG_WARNING << "[EMB-DASH] SML behind tip h=" << m_hdr_prev_height
                                 << " (currency ..."
                                 << discriminating_hash_tail(m_state.sml_current_hash())
@@ -4927,7 +4993,8 @@ private:
     std::function<void(const uint256&, const uint256&, const std::string&)>
                                     m_on_tip_refusal_reask;     // refusal re-ask with the refused peer
     std::array<TipLogGate, kTipLogSlots> m_tip_log{};
-    std::optional<int64_t>          m_tip_full_ask_at;          // when the full list for a held block off the best chain was last asked
+    std::optional<int64_t>          m_tip_full_ask_at;          // when the hold of the full list ask for a held block off the best chain started
+    uint256                         m_tip_full_ask_target;      // the target of that ask
 };
 
 } // namespace coin

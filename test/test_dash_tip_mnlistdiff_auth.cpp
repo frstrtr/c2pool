@@ -1218,12 +1218,14 @@ TEST(DashTipMnlistdiffAuth, R18_NotNewerBeforeTheQuorumTail)
 }
 
 // ════════════════════════════════════════════════════════════════════════
-// K1-K5: the base of a tip getmnlistd (plan_tip_ask / next_tip_ask).
+// K1-K5, K7, K8: the base of a tip getmnlistd (plan_tip_ask / next_tip_ask).
 // Dash Core answers a getmnlistd only when its base is on its active chain
 // and not above the target. Rule: no getmnlistd(held, target) while the held
 // block is above the header tip (Skip) or off the best chain (Full, ZERO
-// base, one at a time); the cold path (Full) and the held block on the best
-// chain (Incremental) are as before.
+// base, no further one while that ask is outstanding); the cold path (Full)
+// and the held block on the best chain (Incremental) are as before.
+// K6 (the SmlResyncWatchdog timeout re-ask) is in
+// test_dash_coin_state_maintainer.cpp, beside the helpers it needs.
 // ════════════════════════════════════════════════════════════════════════
 namespace {
 
@@ -1289,9 +1291,10 @@ TEST(DashTipMnlistdiffAuth, K1_HeldAboveHeaderTipSendsNoTipAsk)
     ASSERT_EQ(r.chain.best_height, low) << "the header tip is below the held height";
 
     EXPECT_EQ(r.m.plan_tip_ask().kind, TipAskPlan::Kind::Skip);
-    EXPECT_EQ(r.m.next_tip_ask().kind, TipAskPlan::Kind::Skip) << "handshake";
+    EXPECT_EQ(r.m.next_tip_ask(x.blockHash).kind, TipAskPlan::Kind::Skip) << "handshake";
     r.m.on_header_tip_changed();
-    EXPECT_EQ(r.m.next_tip_ask().kind, TipAskPlan::Kind::Skip) << "header tip change";
+    EXPECT_EQ(r.m.next_tip_ask(x.blockHash).kind, TipAskPlan::Kind::Skip)
+        << "header tip change";
     EXPECT_EQ(r.m.tip_diff_auth_counters().asks_skipped_above_tip, 2u);
     EXPECT_FALSE(r.m.tip_full_ask_outstanding());
 
@@ -1315,7 +1318,7 @@ TEST(DashTipMnlistdiffAuth, K1_HeldAboveHeaderTipSendsNoTipAsk)
     // The headers reach H and hold the held block there.
     r.chain.hold(kFixHeight, fx.blockHash, proof_root(fx));
     r.m.on_header_tip_changed();
-    const TipAskPlan p = r.m.next_tip_ask();
+    const TipAskPlan p = r.m.next_tip_ask(fx.blockHash);
     EXPECT_EQ(p.kind, TipAskPlan::Kind::Incremental);
     EXPECT_EQ(p.base, fx.blockHash);
     EXPECT_EQ(r.m.tip_diff_auth_counters().asks_skipped_above_tip, 3u);
@@ -1347,28 +1350,31 @@ TEST(DashTipMnlistdiffAuth, K2_HeldOffBestChainAsksOneFullList)
     r.chain.hold(kFixHeight, fx.blockHash, proof_root(fx));
 
     EXPECT_EQ(r.m.plan_tip_ask().kind, TipAskPlan::Kind::Full);
-    const TipAskPlan first = r.m.next_tip_ask();
+    const TipAskPlan first = r.m.next_tip_ask(fx.blockHash);
     EXPECT_EQ(first.kind, TipAskPlan::Kind::Full);
     EXPECT_TRUE(first.base.IsNull()) << "ZERO base, not the held block";
     EXPECT_TRUE(r.m.tip_full_ask_outstanding());
     EXPECT_EQ(r.m.tip_diff_auth_counters().asks_full_off_best_chain, 1u);
 
     // A second header tip change while that ask is outstanding.
-    r.chain.hold(kFixHeight + 1, h256(0xB2), h256(0xB2, 0x22));
+    const uint256 t2 = h256(0xB2);
+    r.chain.hold(kFixHeight + 1, t2, h256(0xB2, 0x22));
     r.m.on_header_tip_changed();
-    EXPECT_EQ(r.m.next_tip_ask().kind, TipAskPlan::Kind::Skip);
+    EXPECT_EQ(r.m.next_tip_ask(t2).kind, TipAskPlan::Kind::Skip);
     r.now += CoinStateMaintainer::kTipFullAskHoldSec - 1;
-    EXPECT_EQ(r.m.next_tip_ask().kind, TipAskPlan::Kind::Skip);
-    EXPECT_EQ(r.m.tip_diff_auth_counters().asks_full_held_back, 2u);
+    EXPECT_EQ(r.m.next_tip_ask(t2).kind, TipAskPlan::Kind::Skip);
+    EXPECT_EQ(r.m.next_tip_ask(fx.blockHash).kind, TipAskPlan::Kind::Skip)
+        << "the target of the outstanding ask is held back too";
+    EXPECT_EQ(r.m.tip_diff_auth_counters().asks_full_held_back, 3u);
     EXPECT_EQ(r.m.tip_diff_auth_counters().asks_full_off_best_chain, 1u);
     EXPECT_EQ(r.m.plan_tip_ask().kind, TipAskPlan::Kind::Full) << "the rule itself is unchanged";
     // The hold has passed: one more.
     r.now += 1;
     EXPECT_FALSE(r.m.tip_full_ask_outstanding());
-    const TipAskPlan again = r.m.next_tip_ask();
+    const TipAskPlan again = r.m.next_tip_ask(t2);
     EXPECT_EQ(again.kind, TipAskPlan::Kind::Full);
     EXPECT_TRUE(again.base.IsNull());
-    EXPECT_EQ(r.m.next_tip_ask().kind, TipAskPlan::Kind::Skip);
+    EXPECT_EQ(r.m.next_tip_ask(t2).kind, TipAskPlan::Kind::Skip);
     EXPECT_EQ(r.m.tip_diff_auth_counters().asks_full_off_best_chain, 2u);
 
     // The full list comes back with a tail that does not parse: refused, and
@@ -1397,7 +1403,7 @@ TEST(DashTipMnlistdiffAuth, K2_HeldOffBestChainAsksOneFullList)
     EXPECT_EQ(dash::coin::compute_merkle_root_quorums(cst.qmgr()).GetHex(),
               std::string(kExpQuorumRoot));
     EXPECT_FALSE(r.m.tip_full_ask_outstanding());
-    const TipAskPlan next = r.m.next_tip_ask();
+    const TipAskPlan next = r.m.next_tip_ask(t2);
     EXPECT_EQ(next.kind, TipAskPlan::Kind::Incremental);
     EXPECT_EQ(next.base, fx.blockHash);
     EXPECT_EQ(log.asks.size(), 1u);
@@ -1405,8 +1411,9 @@ TEST(DashTipMnlistdiffAuth, K2_HeldOffBestChainAsksOneFullList)
 
 // K3: unchanged cases. The held block on the best chain with the tip above
 // it: Incremental from the held block, on every call, and the refusal re-ask
-// carries the held block as its base. Nothing held: Full (ZERO base) on
-// every call, with no hold. Lookup unset: Incremental from the held block.
+// carries the held block as its base. The held block is the header tip
+// itself: Incremental from it. Nothing held: Full (ZERO base) on every call,
+// with no hold. Lookup unset: Incremental from the held block.
 TEST(DashTipMnlistdiffAuth, K3_HeldOnBestChainAndColdPathUnchanged)
 {
     using S = TipHeaderLookup::Status;
@@ -1423,12 +1430,18 @@ TEST(DashTipMnlistdiffAuth, K3_HeldOnBestChainAndColdPathUnchanged)
     apply_fixture(r, fx);
     ReaskLog log;
     record_reasks(r, log);
+    {   // held == the header tip
+        ASSERT_EQ(r.chain.best_height, kFixHeight);
+        const TipAskPlan at_tip = r.m.next_tip_ask(fx.blockHash);
+        EXPECT_EQ(at_tip.kind, TipAskPlan::Kind::Incremental);
+        EXPECT_EQ(at_tip.base, fx.blockHash);
+    }
     CSimplifiedMNListDiff x = no_change_incremental(fx, h256(0xF3));
     x.quorum_tail = kBadTail;
     r.chain.hold(kFixHeight + 1, x.blockHash, proof_root(x));
     r.m.on_header_tip_changed();
     for (int i = 0; i < 3; ++i) {
-        const TipAskPlan p = r.m.next_tip_ask();
+        const TipAskPlan p = r.m.next_tip_ask(x.blockHash);
         EXPECT_EQ(p.kind, TipAskPlan::Kind::Incremental);
         EXPECT_EQ(p.base, fx.blockHash);
     }
@@ -1448,7 +1461,7 @@ TEST(DashTipMnlistdiffAuth, K3_HeldOnBestChainAndColdPathUnchanged)
 
     Rig cold;
     for (int i = 0; i < 3; ++i) {
-        const TipAskPlan p = cold.m.next_tip_ask();
+        const TipAskPlan p = cold.m.next_tip_ask(h256(9));
         EXPECT_EQ(p.kind, TipAskPlan::Kind::Full);
         EXPECT_TRUE(p.base.IsNull());
     }
@@ -1460,8 +1473,8 @@ TEST(DashTipMnlistdiffAuth, K3_HeldOnBestChainAndColdPathUnchanged)
     CoinStateMaintainer plain(plain_st);   // no lookup
     plain_st.set_sml_current_hash(held);
     plain.restore_sml_height(kFixHeight);
-    EXPECT_EQ(plain.next_tip_ask().kind, TipAskPlan::Kind::Incremental);
-    EXPECT_EQ(plain.next_tip_ask().base, held);
+    EXPECT_EQ(plain.next_tip_ask(h256(9)).kind, TipAskPlan::Kind::Incremental);
+    EXPECT_EQ(plain.next_tip_ask(h256(9)).base, held);
 }
 
 // K4: source pin. No getmnlistd send in main_dash takes sml_current_hash()
@@ -1482,12 +1495,12 @@ TEST(DashTipMnlistdiffAuth, K4_EveryHeldBaseAskGoesThroughThePlan)
             << code.substr(p, end - p);
     }
     EXPECT_GE(sends, 8u);
-    EXPECT_EQ(count_of(code, "->next_tip_ask()"), 2u);
+    EXPECT_EQ(count_of(code, "->next_tip_ask("), 2u);
     for (const char* needle : {
-             "const dash::coin::TipAskPlan ask = m->next_tip_ask();",
+             "const dash::coin::TipAskPlan ask = m->next_tip_ask(new_tip);",
              "if (send_ask) cp->send_getmnlistd(ask.base, new_tip);",
              "cp->send_getmnlistd_second(ask.base, new_tip);",
-             "if (maint) hs_ask = maint->next_tip_ask();",
+             "if (maint) hs_ask = maint->next_tip_ask(tip);",
              "cp->send_getmnlistd(hs_ask.base, tip);",
          }) {
         EXPECT_NE(code.find(needle), std::string::npos) << "main_dash.cpp lacks: " << needle;
@@ -1504,7 +1517,8 @@ TEST(DashTipMnlistdiffAuth, K4_EveryHeldBaseAskGoesThroughThePlan)
     EXPECT_NE(maint.find("m_on_sml_rerequest(plan.base, target);"), std::string::npos);
     EXPECT_NE(maint.find("m_on_tip_refusal_reask(plan.base, target, *refused_peer);"),
               std::string::npos);
-    EXPECT_NE(maint.find("const TipAskPlan plan = take_tip_ask(true);"), std::string::npos);
+    EXPECT_NE(maint.find("refused_peer ? TipAskPath::RefusalReask : TipAskPath::TimeoutReask, target);"),
+              std::string::npos);
     EXPECT_EQ(count_of(maint, "send_tip_reask("), 3u)
         << "its definition, the refusal re-ask and the timeout re-ask";
 }
@@ -1532,6 +1546,166 @@ TEST(DashTipMnlistdiffAuth, K5_ShadowNotNewerUsesTheDiffContext)
         EXPECT_EQ(c.shadow_would_refuse_not_newer, solicited ? 0u : 1u)
             << "solicited=" << solicited;
         EXPECT_EQ(total_refusals(c), 0u);
+    }
+}
+
+// K7: the held block is off the best chain and three solicited full list
+// replies in a row are refused. Each re-ask carries the ZERO base. The third
+// takes the budget to 0; it is itself a full list ask, so the full resync
+// callback is not called beside it. With the held block on the best chain
+// (Incremental re-asks) the third refusal still calls it once.
+TEST(DashTipMnlistdiffAuth, K7_FullReaskAtBudgetZeroSendsNoSecondFullAsk)
+{
+    const CSimplifiedMNListDiff fx = fixture_diff();
+    Rig done;
+    apply_fixture(done, fx);
+    const uint32_t k = CoinStateMaintainer::kTipDiffRefusalsBeforeResync;
+    {
+        Rig r;
+        warm_restore(r, done.st, h256(0xB7, 0x27), kFixHeight);
+        ReaskLog log;
+        record_reasks(r, log);
+        r.chain.hold(kFixHeight, fx.blockHash, proof_root(fx));
+        ASSERT_EQ(r.m.next_tip_ask(fx.blockHash).kind, TipAskPlan::Kind::Full);
+        CSimplifiedMNListDiff bad = fx;
+        bad.quorum_tail = kBadTail;
+        r.ctx = TipDiffContext{"peerA:19999", true};
+        for (uint32_t i = 0; i < k; ++i) r.m.on_mnlistdiff(bad);
+        ASSERT_EQ(log.asks.size(), k);
+        for (const auto& a : log.asks) {
+            EXPECT_TRUE(a.base.IsNull());
+            EXPECT_EQ(a.target, fx.blockHash);
+        }
+        const auto& c = r.m.tip_diff_auth_counters();
+        EXPECT_EQ(c.refused_tail, k);
+        EXPECT_EQ(c.solicited_rerequests, k);
+        EXPECT_EQ(c.asks_full_off_best_chain, 1u + k);
+        EXPECT_EQ(r.m.tip_reask_budget(), 0u);
+        EXPECT_TRUE(r.m.tip_resync_spent());
+        EXPECT_EQ(r.full_resyncs, 0) << "the third re-ask is already a full list ask";
+        EXPECT_EQ(c.refusal_full_resyncs, 0u);
+        r.m.on_mnlistdiff(bad);   // the budget is 0: counted only
+        EXPECT_EQ(c.refused_no_budget, 1u);
+        EXPECT_EQ(log.asks.size(), k);
+        EXPECT_EQ(r.full_resyncs, 0);
+    }
+    {
+        Rig r;
+        apply_fixture(r, fx);
+        CSimplifiedMNListDiff x = no_change_incremental(fx, h256(0xF7));
+        x.quorum_tail = kBadTail;
+        r.chain.hold(kFixHeight + 1, x.blockHash, proof_root(x));
+        r.m.on_header_tip_changed();
+        r.ctx = TipDiffContext{"peerA:19999", true};
+        for (uint32_t i = 0; i < k; ++i) r.m.on_mnlistdiff(x);
+        EXPECT_EQ(r.rerequests, static_cast<int>(k));
+        EXPECT_EQ(r.m.tip_reask_budget(), 0u);
+        EXPECT_TRUE(r.m.tip_resync_spent());
+        EXPECT_EQ(r.full_resyncs, 1);
+        EXPECT_EQ(r.m.tip_diff_auth_counters().refusal_full_resyncs, 1u);
+    }
+}
+
+// K8: Shadow, a warm restart onto a block that is not the best-chain header
+// at its height H. The full list at H (ZERO base, cbTx height == H, so not
+// above the held height) is applied only when it passes every proof check
+// Shadow runs: cbTx proven against the best-chain header, rebuilt roots
+// equal to the cbTx roots. A reply with a broken merkle branch, and one
+// whose list does not hash to the cbTx root, are rejected by the ZERO-base
+// height test as before: no state change, no persist, no notify, no copy.
+// With the held block on the best chain, or above the header tip, a proven
+// ZERO-base snapshot below the held height is rejected as before.
+TEST(DashTipMnlistdiffAuth, K8_ShadowHeldOffBestChainHealsOnlyWithAProvenFullList)
+{
+    const CSimplifiedMNListDiff fx = fixture_diff();
+    Rig done;
+    apply_fixture(done, fx);
+    const uint32_t low = kFixHeight - 3;
+    // A proven ZERO-base snapshot of the fixture's list at `low`.
+    CSimplifiedMNListDiff z = fx;
+    z.blockHash = h256(0xF8);
+    {
+        CCbTx cb = cbtx_of(fx);
+        cb.nHeight = static_cast<int32_t>(low);
+        set_cbtx_only_tx(z, cb);
+    }
+
+    {
+        Rig r(SmlAuthMode::Shadow);
+        const uint256 gone = h256(0xB8, 0x28);
+        warm_restore(r, done.st, gone, kFixHeight);
+        r.st.sml().mnList.push_back(mn_entry(0x7B));   // an entry the best chain's list lacks
+        r.chain.hold(kFixHeight, fx.blockHash, proof_root(fx));
+        const NodeCoinState& cst = r.st;
+        ASSERT_EQ(r.m.next_tip_ask(fx.blockHash).kind, TipAskPlan::Kind::Full);
+        r.ctx = TipDiffContext{"peerA:19999", true};
+
+        CSimplifiedMNListDiff bad_branch = fx;
+        ASSERT_FALSE(bad_branch.cbTxMerkleTree.vHash.empty());
+        bad_branch.cbTxMerkleTree.vHash[0] = h256(0xBAD, 0x61);
+        CSimplifiedMNListDiff bad_root = fx;
+        ASSERT_FALSE(bad_root.mnList.empty());
+        bad_root.mnList.pop_back();
+
+        const Snap before = snap(r);
+        const int persists0 = r.persists;
+        const int dirty0    = r.dirty;
+        r.m.on_mnlistdiff(bad_branch);
+        EXPECT_EQ(r.m.tip_diff_auth_counters().shadow_would_refuse_proof, 1u);
+        r.m.on_mnlistdiff(bad_root);
+        EXPECT_EQ(r.m.tip_diff_auth_counters().shadow_mn_root_mismatch, 1u);
+        expect_unchanged(before, snap(r));
+        EXPECT_EQ(cst.sml_current_hash(), gone);
+        EXPECT_EQ(r.m.sml_current_height(), kFixHeight);
+        EXPECT_EQ(r.persists, persists0);
+        EXPECT_EQ(r.dirty, dirty0);
+        EXPECT_EQ(r.m.tip_diff_auth_counters().copies, 0u);
+        EXPECT_TRUE(r.m.tip_full_ask_outstanding());
+
+        r.m.on_mnlistdiff(fx);   // the proven full list
+        EXPECT_EQ(cst.sml_current_hash(), fx.blockHash);
+        EXPECT_EQ(r.m.sml_current_height(), kFixHeight);
+        EXPECT_EQ(cst.sml().CalcMerkleRoot().GetHex(), std::string(kExpMnListRoot));
+        EXPECT_EQ(dash::coin::compute_merkle_root_quorums(cst.qmgr()).GetHex(),
+                  std::string(kExpQuorumRoot));
+        EXPECT_EQ(r.persists, persists0 + 1);
+        EXPECT_FALSE(r.m.tip_full_ask_outstanding());
+        const auto& c = r.m.tip_diff_auth_counters();
+        EXPECT_EQ(c.shadow_checked, 3u);
+        EXPECT_EQ(c.shadow_would_refuse_proof, 1u);
+        EXPECT_EQ(c.shadow_mn_root_mismatch, 1u);
+        EXPECT_EQ(total_refusals(c), 0u);
+        const TipAskPlan next = r.m.next_tip_ask(fx.blockHash);
+        EXPECT_EQ(next.kind, TipAskPlan::Kind::Incremental);
+        EXPECT_EQ(next.base, fx.blockHash);
+    }
+    {   // the held block is the best-chain header at its height
+        Rig r(SmlAuthMode::Shadow);
+        apply_fixture(r, fx);
+        r.chain.hold(low, z.blockHash, proof_root(z));
+        const Snap before = snap(r);
+        const int persists0 = r.persists;
+        r.ctx = TipDiffContext{"peerA:19999", true};
+        r.m.on_mnlistdiff(z);
+        expect_unchanged(before, snap(r));
+        EXPECT_EQ(r.persists, persists0);
+        EXPECT_EQ(r.m.tip_diff_auth_counters().shadow_would_refuse_proof, 0u);
+        EXPECT_EQ(r.m.tip_diff_auth_counters().shadow_mn_root_mismatch, 0u);
+        EXPECT_EQ(r.m.tip_diff_auth_counters().shadow_quorum_root_mismatch, 0u);
+    }
+    {   // the held block is above the header tip
+        Rig r(SmlAuthMode::Shadow);
+        warm_restore(r, done.st, fx.blockHash, kFixHeight);
+        r.chain.hold(low, z.blockHash, proof_root(z));
+        ASSERT_EQ(r.chain.best_height, low);
+        const Snap before = snap(r);
+        const int persists0 = r.persists;
+        r.ctx = TipDiffContext{"peerA:19999", true};
+        r.m.on_mnlistdiff(z);
+        expect_unchanged(before, snap(r));
+        EXPECT_EQ(r.persists, persists0);
+        EXPECT_EQ(r.m.tip_diff_auth_counters().shadow_would_refuse_proof, 0u);
+        EXPECT_EQ(r.m.tip_diff_auth_counters().shadow_mn_root_mismatch, 0u);
     }
 }
 
