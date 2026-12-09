@@ -3,16 +3,21 @@
 ## [Unreleased]
 
 ### --offline on every coin: no discovery, no seeds, only named peers (#1674)
-- `--offline` (alias `--no-discovery`; settings key `coin_p2p.offline`, the
-  command line wins) now exists on c2pool (LTC), c2pool-btc, c2pool-bch and
-  c2pool-dash as on c2pool-dgb and c2pool-bip110:
+- `--offline` (alias `--no-discovery`; also the settings key
+  `coin_p2p.offline` on every binary except c2pool-bip110, which reads no
+  settings file; the command line wins) now exists on c2pool (LTC),
+  c2pool-btc, c2pool-bch and c2pool-dash as on c2pool-dgb and c2pool-bip110:
   - no coin or merged-chain peer discovery (DNS, fixed or HTTP seeds, the
     peer table, getpeerinfo);
   - no default sharechain seed;
-  - the sharechain dials only the peers you name (`-n` / `seed_nodes`,
-    `--sharechain-addnode` / `--p2pool`, `--addnode` / `--connect`), never an
-    address learned from a peer or kept in addrs.json;
-  - no public-IP probe.
+  - the sharechain dials only the peers you name, never an address learned
+    from a peer or kept in addrs.json:
+    - c2pool: `-n` (or `seed_nodes` in the `--config` file);
+    - c2pool-btc: `--sharechain-addnode`, `--p2pool`;
+    - c2pool-dgb, c2pool-bch, c2pool-bip110: `--sharechain-addnode`;
+    - c2pool-dash: `--addnode`, `--connect`;
+  - no public-IP probe (c2pool and c2pool-dash are the binaries that run
+    one).
 - Named coin peers and daemons are still dialed. c2pool-btc without
   `--bitcoind`, c2pool-bch `--pool` without `--peer`, and c2pool-dash with
   the embedded arm but no `--coin-p2p-connect` exit with an error under
@@ -21,8 +26,8 @@
   no sharechain listener is bound.
 - **Behaviour change:** with `--offline` no sharechain listener is bound
   unless its port is given explicitly: `--p2pool-port` (LTC),
-  `--sharechain-port` (BTC, DGB), `--listen` (DASH). This is how Dash Core's
-  `-connect` treats `-listen`.
+  `--sharechain-port` (BTC, DGB), `--listen` (DASH). Dash Core's `-connect`
+  likewise sets `-listen=0` unless `-listen` is given.
   - On DGB and BIP110 `--offline` used to keep the listener.
   - BCH and BIP110 have no sharechain port flag, so under `--offline` they
     never listen.
