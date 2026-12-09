@@ -546,6 +546,16 @@ void DecisionsArePublishedUnderTheLock()
     CHECK(set != std::string::npos && prune != std::string::npos && cpub < prune,
           "clean_tracker's Step 1 publishes the decision before the prune");
 
+    // notify_local_share's inline verify (IO thread, exclusive try-lock)
+    // grows the verified set: it publishes inside that lock's scope.
+    const auto nls = function_body(src, "void NodeImpl::notify_local_share(");
+    REQUIRE(!nls.empty(), "notify_local_share found");
+    const auto av = nls.find("m_tracker.attempt_verify(share_hash);");
+    const auto npub = nls.find("(void)best_share_hash_and_publish();", av);
+    const auto scope_end = nls.find("\n    }\n", av);
+    CHECK(av != std::string::npos && npub != std::string::npos && npub < scope_end,
+          "notify_local_share publishes after its inline verify, under its lock");
+
     const auto best = function_body(src, "uint256 NodeImpl::best_share_hash()");
     CHECK(best.find("is_compute_thread()") != std::string::npos
               && best.find("std::try_to_lock") != std::string::npos

@@ -1110,8 +1110,13 @@ void NodeImpl::notify_local_share(const uint256& share_hash)
     // undefined). Pass the tracker down instead.
     {
         std::unique_lock lock(m_tracker_mutex, std::try_to_lock);
-        if (lock.owns_lock() && m_tracker.chain.contains(share_hash))
+        if (lock.owns_lock() && m_tracker.chain.contains(share_hash)) {
             m_tracker.attempt_verify(share_hash);
+            // The verified set may have grown: publish the election under
+            // this lock, so a reader that finds the lock busy (the think
+            // posted below) gets it. m_snapshot_mutex is a leaf.
+            (void)best_share_hash_and_publish();
+        }
     }
 
     // Trigger async think() — will pick up the local share through scoring.
