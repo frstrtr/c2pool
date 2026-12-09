@@ -431,6 +431,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         random_choice_guard_test.cpp
         random_uniform_test.cpp
         reloaded_block_flag_test.cpp
+        round_split_test.cpp
         sha256_dispatch_test.cpp
         sharechain_height_index_test.cpp
         sigop_cost_test.cpp
