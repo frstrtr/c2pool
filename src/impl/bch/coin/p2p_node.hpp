@@ -446,7 +446,7 @@ public:
             return;
         } catch (const std::out_of_range& ec)
         {
-            LOG_ERROR << "NodeP2P: " << ec.what();
+            LOG_ERROR << "NodeP2P: " << core::log_text(ec.what(), 512);
             return;
         }
 

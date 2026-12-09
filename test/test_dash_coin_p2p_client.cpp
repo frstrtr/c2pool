@@ -51,7 +51,6 @@
 #include <impl/dash/coin/p2p_client.hpp>
 #include <impl/dash/config.hpp>
 
-#include <core/log.hpp>
 #include <core/log_text.hpp>
 #include <core/netaddress.hpp>
 #include <core/test/log_record_capture.hpp>
@@ -523,7 +522,6 @@ TEST(DashCoinP2PClient, client_tolerates_unknown_commands)
 // of its own.
 TEST(DashCoinP2PClient, peer_strings_are_logged_on_one_line)
 {
-    core::log::Logger::set_severity_level(boost::log::trivial::trace);
     const std::string forged = "[EMB-DASH] won-block reached NEITHER sink";
     core::test::LogRecordCapture cap;
     ClientRig rig;

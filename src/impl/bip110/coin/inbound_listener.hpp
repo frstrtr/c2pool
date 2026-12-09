@@ -471,7 +471,7 @@ private:
         session->set_handshake_complete();
         session->stop_handshake_timer();
         LOG_INFO << "[" << m_label << "] inbound handshake complete " << session->remote_key()
-                 << " subver=" << session->peer_subver();
+                 << " subver=" << core::log_text(session->peer_subver());
 
         // Knots MaybeSendAddr self-announce: push our reachable IP:listen-port +
         // NODE_BLAKE2B so this dialer banks + gossips us onward. This is the

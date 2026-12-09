@@ -5588,7 +5588,7 @@ private:
         auto ping = message_ping::make_raw(p.lock_drain.ping_nonce);
         p.write(ping);
         LOG_INFO << "[" << m_chain_label << "] lock drain: mempool + ping -> " << p.key
-                 << " (" << p.subver << " height=" << p.start_height << " services=0x"
+                 << " (" << core::log_text(p.subver) << " height=" << p.start_height << " services=0x"
                  << std::hex << p.services << std::dec << "); its isdlock invs are asked"
                     " for and its tx invs are not pulled until its reply has ended (at"
                     " most " << LOCK_DRAIN_CAP_SEC << "s)";

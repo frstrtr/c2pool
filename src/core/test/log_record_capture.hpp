@@ -2,7 +2,11 @@
 #pragma once
 
 // Test helper: every log record written while a LogRecordCapture lives, one
-// string per record (the record's message, unformatted otherwise).
+// string per record (the record's message, unformatted otherwise). The
+// global severity filter is set to trace while it lives and restored after.
+
+#include <core/log.hpp>
+#include <core/log_level.hpp>
 
 #include <boost/log/core.hpp>
 #include <boost/log/expressions.hpp>
@@ -20,12 +24,18 @@ namespace core::test {
 class LogRecordCapture {
 public:
     LogRecordCapture()
-        : backend_(boost::make_shared<Backend>()), sink_(boost::make_shared<Sink>(backend_))
+        : saved_(core::log::severity_level()),
+          backend_(boost::make_shared<Backend>()), sink_(boost::make_shared<Sink>(backend_))
     {
+        core::log::Logger::set_severity_level(boost::log::trivial::trace);
         sink_->set_formatter(boost::log::expressions::stream << boost::log::expressions::smessage);
         boost::log::core::get()->add_sink(sink_);
     }
-    ~LogRecordCapture() { boost::log::core::get()->remove_sink(sink_); }
+    ~LogRecordCapture()
+    {
+        boost::log::core::get()->remove_sink(sink_);
+        core::log::Logger::set_severity_level(saved_);
+    }
     LogRecordCapture(const LogRecordCapture&) = delete;
     LogRecordCapture& operator=(const LogRecordCapture&) = delete;
 
@@ -47,6 +57,7 @@ private:
         std::vector<std::string> records;
     };
     using Sink = boost::log::sinks::synchronous_sink<Backend>;
+    boost::log::trivial::severity_level saved_;
     boost::shared_ptr<Backend> backend_;
     boost::shared_ptr<Sink> sink_;
 };

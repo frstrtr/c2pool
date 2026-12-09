@@ -367,10 +367,10 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # authorize only, armed again by a refused re-authorize, the same
     # deadline at a connection cap), and its suppressed-job retries end with
     # it. Same fold-into-core_test reasoning as every TU here.
-    # log_text_test.cpp: core::log_text / core::escape_control, and a stratum
-    # login and submit job id carrying \n \r logged one line per record
-    # through a real StratumServer. Same fold-into-core_test reasoning as
-    # every TU here.
+    # log_text_test.cpp: core::log_text, and through a real StratumServer a
+    # login with a control byte refused with 24, a submit field with one
+    # refused with 20, each refusal logged on one line. Same
+    # fold-into-core_test reasoning as every TU here.
     # stratum_handshake_deadline_test.cpp: core::stratum::HandshakeDeadline,
     # the session's authorize deadline: a timer wait armed before a disarm or
     # a re-arm does nothing; passed() for a pending deadline that is due. Same
@@ -503,6 +503,19 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     include_directories(${gtest_SOURCE_DIR}/include ${gtest_SOURCE_DIR})
     # add_test(NAME pack_test COMMAND pack_test)
     gtest_add_tests(core_test "" AUTO)
+
+    # A peer-supplied string (version subversion, reject message/reason, alert
+    # signature, wire command name, the text of an exception caught around a
+    # message parse) is logged through core::log_text() everywhere in
+    # src/core, src/impl and src/pool: tools/ci/check_log_one_line.py scans
+    # the sources (its own selftest first). Script-based add_test => no build
+    # target, so it stays off the build.yml --target allowlist (#143).
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME log_one_line_source_scan
+                 COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tools/ci/check_log_one_line.py)
+        set_tests_properties(log_one_line_source_scan PROPERTIES TIMEOUT 120 LABELS "core;logging;python")
+    endif()
 else()
     message(STATUS "Skipping core tests - GTest not found")
 endif()

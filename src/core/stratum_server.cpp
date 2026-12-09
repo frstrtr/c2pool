@@ -303,6 +303,18 @@ size_t StratumServer::get_http_handoff_keys() const
 }
 
 namespace {
+// A C0 control byte (0x00..0x1f) or DEL (0x7f): never part of an address, a
+// worker name, a job id this server issued or a hex field.
+bool has_control_byte(const std::string& s)
+{
+    for (const char ch : s) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (c < 0x20 || c == 0x7f)
+            return true;
+    }
+    return false;
+}
+
 // Printable ASCII only, at most `max` bytes.
 std::string printable(const std::string& in, std::size_t max)
 {
@@ -1856,14 +1868,26 @@ nlohmann::json StratumSession::handle_subscribe(const nlohmann::json& params, co
 
 nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, const nlohmann::json& request_id)
 {
+    if (params.size() >= 1 && params[0].is_string()
+        && has_control_byte(params[0].get<std::string>())) {
+        // A login with a control byte is refused: it is logged here and by the
+        // work source on every lane, one line per record.
+        LOG_WARNING << "[Stratum] REJECTED mining.authorize: login "
+                    << core::log_text(params[0].get<std::string>())
+                    << " has a control byte";
+        authorized_ = false;
+        arm_handshake_timer_if_disarmed();
+        nlohmann::json response;
+        response["id"] = request_id;
+        response["result"] = false;
+        response["error"] = nlohmann::json::array({24, "Unauthorized: login has a control byte", nullptr});
+        return response;
+    }
     if (params.size() >= 1 && params[0].is_string()) {
         // Whether this connection already mined for an identity: a re-authorize
         // to another one (even an empty login) gets new work at once.
         const bool had_identity = !username_.empty() || !merged_addresses_.empty();
-        // Control bytes escaped: the login (and the worker name parsed from
-        // it) is logged here and by the work source on every lane. No address
-        // has a control byte, so no payout decision changes.
-        username_ = core::escape_control(params[0].get<std::string>());
+        username_ = params[0].get<std::string>();
         // The login key goes with the login: a re-authorize to a keyless login
         // (empty, P2WSH, P2TR) must not keep the previous login's key, which
         // its pseudoshares would be recorded under and its jobs sized by.
@@ -2642,17 +2666,34 @@ nlohmann::json StratumSession::handle_submit(const nlohmann::json& params, const
         return response;
     }
     
-    // Control bytes escaped: these fields are logged here and by the work
-    // source. Neither a job id this server issued nor a hex field has one.
-    std::string job_id      = core::escape_control(params[1].get<std::string>());
-    std::string extranonce2 = core::escape_control(params[2].get<std::string>());
-    std::string ntime       = core::escape_control(params[3].get<std::string>());
-    std::string nonce       = core::escape_control(params[4].get<std::string>());
+    std::string job_id      = params[1].get<std::string>();
+    std::string extranonce2 = params[2].get<std::string>();
+    std::string ntime       = params[3].get<std::string>();
+    std::string nonce       = params[4].get<std::string>();
 
     // ASICBoost: optional 6th parameter is version_bits (hex mask of rolled bits)
     std::string version_bits;
     if (params.size() >= 6 && params[5].is_string())
-        version_bits = core::escape_control(params[5].get<std::string>());
+        version_bits = params[5].get<std::string>();
+
+    // A submit field with a control byte is refused (error 20): these fields
+    // are logged here and by the work source, and neither a job id this server
+    // issued nor a hex field has one.
+    if (has_control_byte(job_id) || has_control_byte(extranonce2) || has_control_byte(ntime)
+        || has_control_byte(nonce) || has_control_byte(version_bits)) {
+        ++rejected_shares_;
+        auto now_lg = std::chrono::steady_clock::now();
+        if (now_lg - last_badparams_log_ >= REJECT_LOG_INTERVAL) {
+            last_badparams_log_ = now_lg;
+            LOG_INFO << "[Stratum] REJECT control byte in submit fields user=" << username_
+                     << " job=" << core::log_text(job_id, 64);
+        }
+        nlohmann::json response;
+        response["id"] = request_id;
+        response["result"] = false;
+        response["error"] = nlohmann::json::array({20, "Invalid parameters", nullptr});
+        return response;
+    }
 
     // With duplicate submits refused, one header must have one spelling: the
     // coin parsers are lenient ("1", "0x1", "00000001zz" and 300 leading

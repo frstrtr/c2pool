@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include <c2pool/merged/aux_commitment_rule.hpp>
 #include <core/host_port.hpp>
+#include <core/log_text.hpp>
 #include <core/author_fee.hpp>  // kSplitShareDonation (--redistribute split)
 #include "web_server.hpp"
 #include "stratum_server.hpp"
@@ -14837,7 +14838,7 @@ nlohmann::json MiningInterface::mining_submit(const std::string& username, const
 
 nlohmann::json MiningInterface::validate_address(const std::string& address)
 {
-    LOG_INFO << "Address validation request for: " << address;
+    LOG_INFO << "Address validation request for: " << core::log_text(address);
     
     nlohmann::json result = nlohmann::json::object();
     

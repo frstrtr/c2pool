@@ -4,13 +4,14 @@
 // (core/log_text.hpp; rides core_test).
 //
 // log_text(): printable ASCII kept, '\' doubled, \n \r \t and every other byte
-// escaped, cut at max. escape_control(): only C0 bytes and DEL escaped.
-// Through a real core::StratumServer on 127.0.0.1: a login and a submit job
-// id carrying \n and \r are logged one line per record, escaped, and the work
-// source is handed the escaped login.
+// escaped, cut at max. Through a real core::StratumServer on 127.0.0.1: a
+// login with a C0 control byte or DEL is refused with error 24 on every lane
+// setup and never reaches the work source; a submit field with one is refused
+// with error 20; both refusals are logged one line per record, escaped.
 // ---------------------------------------------------------------------------
 
 #include <core/log.hpp>
+#include <core/log_level.hpp>
 #include <core/log_text.hpp>
 #include <core/stratum_server.hpp>
 #include <core/stratum_work_source.hpp>
@@ -51,12 +52,23 @@ TEST(LogText, EscapesEveryByteOutsidePrintableAscii)
     EXPECT_EQ(core::log_text(std::string(300, 'z')).size(), 256u + 3u);
 }
 
-TEST(LogText, EscapeControlKeepsEveryOtherByte)
+// The capture sets the global severity filter to trace while it lives and
+// puts the previous one back after.
+TEST(LogText, CaptureRestoresTheSeverityFilter)
 {
-    EXPECT_EQ(core::escape_control("rig\n\r\t\x01\x7f \xc3\xa9 \\n"),
-              "rig\\n\\r\\t\\x01\\x7f \xc3\xa9 \\n");
-    EXPECT_EQ(core::escape_control("1BoatSLRHtKNngkdXEeobR76b53LETtpyT.rig0"),
-              "1BoatSLRHtKNngkdXEeobR76b53LETtpyT.rig0");
+    const auto before = core::log::severity_level();
+    core::log::Logger::set_severity_level(boost::log::trivial::warning);
+    {
+        core::test::LogRecordCapture cap;
+        EXPECT_EQ(core::log::severity_level(), boost::log::trivial::trace);
+        LOG_INFO << "[log-text-test] info while capturing";
+        bool seen = false;
+        for (const auto& r : cap.records())
+            seen = seen || r.find("[log-text-test] info while capturing") != std::string::npos;
+        EXPECT_TRUE(seen);
+    }
+    EXPECT_EQ(core::log::severity_level(), boost::log::trivial::warning);
+    core::log::Logger::set_severity_level(before);
 }
 
 namespace {
@@ -231,41 +243,76 @@ void expect_one_line_records(const core::test::LogRecordCapture& cap, const std:
 
 } // namespace
 
-// A refused login: its REJECTED line carries the login, escaped.
-TEST(LogOneLine, RefusedStratumLoginIsLoggedOnOneLine)
+bool refused_with(const nlohmann::json& r, int code, const std::string& text)
 {
-    core::log::Logger::set_severity_level(boost::log::trivial::trace);
-    auto ws = std::make_shared<OneLineSource>();
-    ws->cfg.payout_p2pkh_versions = {0x00};
-    ws->cfg.payout_p2sh_versions = {0x05};
-    ws->cfg.payout_bech32_hrps = {"bc"};
-    core::test::LogRecordCapture cap;
-    const auto r = session(ws, std::string("Xbad\n") + kForged + "\r");
-    ASSERT_EQ(r.size(), 1u);
-    EXPECT_FALSE(r[0].value("result", true)) << r[0].dump();
-    expect_one_line_records(cap, std::string("Xbad\\n") + kForged + "\\r");
+    return r.is_object() && r.contains("result") && r["result"].is_boolean() && !r["result"].get<bool>()
+        && r.contains("error") && r["error"].is_array() && r["error"].size() >= 2
+        && r["error"][0] == code && r["error"][1].get<std::string>().find(text) != std::string::npos;
 }
 
-// An accepted login (a lane without an acceptance set): the work source is
-// handed the login with its control bytes escaped; a submit for a job id
-// carrying \n is logged on one line.
-TEST(LogOneLine, AcceptedLoginAndSubmitJobIdAreLoggedOnOneLine)
+void bitcoin_like(core::stratum::StratumConfig& cfg)
 {
-    core::log::Logger::set_severity_level(boost::log::trivial::trace);
+    cfg.payout_p2pkh_versions = {0x00};
+    cfg.payout_p2sh_versions = {0x05};
+    cfg.payout_bech32_hrps = {"bc"};
+}
+
+// A login with a C0 control byte or DEL is refused with 24 on every lane setup
+// (with and without an acceptance set, with and without redistribution of
+// unusable logins); the work source is never asked; the REJECTED record
+// carries the login escaped, on one line. A login with other bytes is not.
+TEST(LogOneLine, ControlByteLoginIsRefusedWith24)
+{
+    const std::string addr = "1BoatSLRHtKNngkdXEeobR76b53LETtpyT";
+    for (bool acceptance : {true, false})
+        for (bool redistribute : {false, true}) {
+            SCOPED_TRACE(std::string("acceptance=") + (acceptance ? "1" : "0") +
+                         " redistribute=" + (redistribute ? "1" : "0"));
+            for (const std::string login : {addr + ".rig\n" + kForged + "\r", std::string("Xbad\n") + kForged,
+                                            addr + std::string(1, '\x01'), addr + ".rig\x7f",
+                                            std::string(6, '\x01') + "," + addr}) {
+                auto ws = std::make_shared<OneLineSource>();
+                if (acceptance)
+                    bitcoin_like(ws->cfg);
+                ws->cfg.redistribute_unusable_logins = redistribute;
+                core::test::LogRecordCapture cap;
+                const auto r = session(ws, login);
+                ASSERT_EQ(r.size(), 1u);
+                EXPECT_TRUE(refused_with(r[0], 24, "control byte")) << core::log_text(login) << ": " << r[0].dump();
+                std::lock_guard<std::mutex> l(ws->mu);
+                EXPECT_TRUE(ws->asked.empty()) << core::log_text(login);
+                if (login.find(kForged) != std::string::npos)
+                    expect_one_line_records(cap, "\\n" + std::string(kForged));
+            }
+            // Bytes that are not C0 or DEL (UTF-8 in a worker name) are not refused.
+            auto ok = std::make_shared<OneLineSource>();
+            if (acceptance)
+                bitcoin_like(ok->cfg);
+            ok->cfg.redistribute_unusable_logins = redistribute;
+            const auto r = session(ok, addr + ".rig\xc3\xa9");
+            ASSERT_EQ(r.size(), 1u);
+            EXPECT_TRUE(r[0].value("result", false)) << r[0].dump();
+        }
+}
+
+// A submit field with a C0 control byte is refused with 20; the refusal is
+// logged on one line with the job id escaped.
+TEST(LogOneLine, ControlByteSubmitFieldIsRefusedWith20)
+{
     auto ws = std::make_shared<OneLineSource>();
     core::test::LogRecordCapture cap;
-    const std::string job = std::string("j\n") + kForged;
-    const auto r = session(ws, std::string("Xworker\n") + kForged,
-                           {{{"method", "mining.submit"},
-                             {"params", {"Xworker", job, "00000000", "6a000000", "00000000"}}}});
-    ASSERT_EQ(r.size(), 2u);
+    const std::string addr = "1BoatSLRHtKNngkdXEeobR76b53LETtpyT";
+    const auto submit = [&](const std::string& job, const std::string& nonce) {
+        return nlohmann::json{{"method", "mining.submit"},
+                              {"params", {addr, job, "00000000", "6a000000", nonce}}};
+    };
+    const auto r = session(ws, addr, {submit(std::string("j\n") + kForged, "00000000"),
+                                      submit("j1", "0000000\t"),
+                                      submit("j1", "00000000")});
+    ASSERT_EQ(r.size(), 4u);
     EXPECT_TRUE(r[0].value("result", false)) << r[0].dump();
-    {
-        std::lock_guard<std::mutex> l(ws->mu);
-        ASSERT_FALSE(ws->asked.empty());
-        const std::string& u = ws->asked.back();
-        EXPECT_EQ(u.find('\n'), std::string::npos) << core::log_text(u);
-        EXPECT_NE(u.find(std::string("Xworker\\n") + kForged), std::string::npos) << core::log_text(u);
-    }
+    EXPECT_TRUE(refused_with(r[1], 20, "Invalid parameters")) << r[1].dump();
+    EXPECT_TRUE(refused_with(r[2], 20, "Invalid parameters")) << r[2].dump();
+    EXPECT_FALSE(refused_with(r[3], 20, "Invalid parameters")) << r[3].dump();   // an unknown job: stale, not 20
     expect_one_line_records(cap, std::string("j\\n") + kForged);
 }
