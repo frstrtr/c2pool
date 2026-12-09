@@ -2,7 +2,7 @@
 #include <cctype>
 #include <algorithm>
 #include "stratum_server.hpp"
-#include "web_server.hpp"       // MiningInterface
+#include "mining_interface.hpp" // MiningInterface
 #include "address_utils.hpp"    // address utilities
 #include "stratum_username.hpp"  // pure login-field parsers
 #include "merged_chain_addr.hpp"  // merged chains' address versions (SSOT: aux_chain_params)
