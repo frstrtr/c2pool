@@ -130,6 +130,9 @@ struct Rig {
                 return core::SharechainTip{"", 1, 1};
             return core::SharechainTip{short16(tip), 1, 1};
         });
+        // Tip-driven as in production: the periodic cache pump never stores
+        // the tip on its own (a stall would let it store a busy answer).
+        mi->mark_last_cache_tip_driven();
         mi->set_sharechain_delta_fn([this](const std::string& since) {
             log.push_back("C:" + since);
             if (busy)
