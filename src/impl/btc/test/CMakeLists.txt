@@ -22,6 +22,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         dashboard_found_block_test.cpp
         dashboard_pplns_current_test.cpp
         dashboard_sharechain_test.cpp
+        explorer_api_test.cpp
         f10b_version_punish_removal_test.cpp
         f11_donation_invariance_test.cpp
         finder_fee_integer_exact_test.cpp
@@ -103,6 +104,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # the row impl/btc/dashboard_found_block.hpp reads off the block.
     target_compile_definitions(btc_share_test PRIVATE
         BTC_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../../../c2pool/main_btc.cpp")
+    # explorer_api_test.cpp: the methods explorer.py's c2pool client sends, and
+    # the shared /api/explorer route that dispatches them.
+    target_compile_definitions(btc_share_test PRIVATE
+        EXPLORER_PY_SRC="${CMAKE_SOURCE_DIR}/explorer/explorer.py"
+        HTTP_SESSION_SRC="${CMAKE_SOURCE_DIR}/src/core/http_session.cpp")
     # btc_stratum: won_block_mints_share_test.cpp (#887) constructs a live
     # BTCWorkSource and drives mining_submit. FOLDED into this EXISTING
     # allowlisted target rather than a new add_executable -- a new one would

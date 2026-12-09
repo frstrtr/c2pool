@@ -110,6 +110,17 @@ inline bool has_auxpow_flag(const BlockHeaderType& header) {
     return (static_cast<int32_t>(header.m_version) & VERSION_AUXPOW) != 0;
 }
 
+/// The chain id in `header`'s version: its bits 16 and up (namecoin-core
+/// CPureBlockHeader::GetChainId, nVersion >> 16).
+inline int32_t version_chain_id(const BlockHeaderType& header) {
+    return static_cast<int32_t>(header.m_version) >> 16;
+}
+
+/// A legacy header: full version 1 (namecoin-core CPureBlockHeader::IsLegacy).
+inline bool is_legacy_version(const BlockHeaderType& header) {
+    return static_cast<int32_t>(header.m_version) == 1;
+}
+
 /// Compute SHA256d hash of the plain NMC block header (block identification).
 /// Namecoin uses SHA256d for both identity and (own-chain) proof-of-work, so
 /// — as on BTC — the identity hash and the own-PoW hash are the same value.
@@ -660,6 +671,10 @@ struct NMCChainParams {
     // At and after it a block template activates the segwit rule, and its
     // coinbase carries the witness commitment. -1 (unset): never.
     int32_t segwit_height{-1};
+
+    // subsidy_halving_interval: consensus.nSubsidyHalvingInterval, from
+    // namecoin-core src/kernel/chainparams.cpp (210000; regtest 150).
+    uint32_t subsidy_halving_interval{210'000u};
     bool is_segwit_active(int32_t height) const { return segwit_height >= 0 && height >= segwit_height; }
 
     int64_t difficulty_adjustment_interval() const {
@@ -801,6 +816,7 @@ struct NMCChainParams {
         p.p2p_magic = {{ 0xfa, 0xbf, 0xb5, 0xda }};
         p.auxpow_activation_height = 0;
         p.segwit_height = 0;        // CRegTestParams consensus.SegwitHeight
+        p.subsidy_halving_interval = 150;   // CRegTestParams consensus.nSubsidyHalvingInterval
         return p;
     }
 
@@ -1414,11 +1430,20 @@ private:
             [](const BlockHeaderType& h) { return get_block_proof(h.m_bits); }, proof_ok);
     }
 
+    /// The header's own chain id (namecoin-core CheckAuxPowProofOfWork): with
+    /// strict_chain_id (fStrictChainId), a header that is not legacy (full
+    /// version 1) carries this chain's aux_chain_id in its version.
+    bool own_chain_id_ok(const BlockHeaderType& header) const {
+        return !m_params.strict_chain_id || is_legacy_version(header)
+            || version_chain_id(header) == m_params.aux_chain_id;
+    }
+
     /// Does the header's proof of work meet its nBits? An AuxPoW header's is its
     /// parent block's.
     bool proof_meets_bits(const BlockHeaderType& header, const AuxPow* auxpow) {
         const auto target = derive_target(header.m_bits, m_params.pow_limit);
         if (!target || has_auxpow_flag(header) != (auxpow != nullptr)) return false;
+        if (!own_chain_id_ok(header)) return false;
         if (!auxpow) return pow_hash(header) <= *target;
         m_auxpow_checks.fetch_add(1, std::memory_order_relaxed);
         return verify_auxpow_header(header, *auxpow) == AuxPow::CheckResult::VALID;
@@ -1454,6 +1479,8 @@ private:
                 return false;
             if (!has_auxpow_flag(header))
                 return false;   // a proof on a header without the AuxPoW flag
+            if (!own_chain_id_ok(header))
+                return false;   // another chain id in its version
             if (!derive_target(header.m_bits, m_params.pow_limit))
                 return false;
             if (!m_index.empty()) {
@@ -1598,6 +1625,17 @@ private:
                         << (has_auxpow ? ": AuxPoW on a header without the AuxPoW version flag"
                                        : ": no AuxPoW on a header with the AuxPoW version flag")
                         << " (height " << height << ")";
+            return false;
+        }
+
+        // The header's own chain id (namecoin-core CheckAuxPowProofOfWork):
+        // with strict_chain_id, a header other than a legacy one (full version
+        // 1) carries this chain's aux_chain_id in its version.
+        if (!own_chain_id_ok(header)) {
+            LOG_WARNING << "[EMB-NMC] reject header " << bh.ToString()
+                        << ": chain id " << version_chain_id(header) << " in version 0x"
+                        << std::hex << header.m_version << std::dec << ", expected "
+                        << m_params.aux_chain_id << " (height " << height << ")";
             return false;
         }
 

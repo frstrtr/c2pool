@@ -394,6 +394,13 @@ if(BUILD_TESTING)
     # (reads the two sources named above); main() calls
     # run_found_block_ledger_checks().
     target_sources(bch_embedded_block_broadcast_test PRIVATE found_block_ledger_kat_test.cpp)
+    # /api/explorer KAT (explorer_api_kat_test.cpp): explorer.py C2PoolClient
+    # method parity over loopback HTTP, off = 404, getblock round trip on a
+    # fixture block (real v35 gentx) and the body-store bounds. Same target;
+    # main() calls run_explorer_api_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE explorer_api_kat_test.cpp)
+    target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
+        BCH_EXPLORER_PY_SRC="${CMAKE_SOURCE_DIR}/explorer/explorer.py")
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_NODE_HPP_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/node.hpp")
 

@@ -152,7 +152,10 @@ if (BUILD_TESTING AND GTest_FOUND)
     # (tx analog of wire_header_ingest). Compiles the tx serialization codec, so
     # it links the full dgb_coin SCC set rather than the scrypt-only guard set.
     # MUST also be in BOTH build.yml --target allowlists (#143 NOT_BUILT trap).
-    add_executable(dgb_mempool_ingest_test mempool_ingest_test.cpp)
+    # mempool_body_test.cpp: select_mempool_body (coin/mempool_body.hpp), the
+    # job body from the embedded mempool, over the real Mempool and its
+    # in-memory UTXO view. Folded into this target (no new executable).
+    add_executable(dgb_mempool_ingest_test mempool_ingest_test.cpp mempool_body_test.cpp)
     target_link_libraries(dgb_mempool_ingest_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum
@@ -356,6 +359,8 @@ if (BUILD_TESTING AND GTest_FOUND)
     # build on the node's best share (locked cell, one best-change hook) and a
     # miner is never served the stub coinbase (real core::StratumServer rig).
     # merged_pseudoshare_test.cpp: the DOGE check of a submission that is not a pool share (check_merged_submission).
+    # coin_peer_pool_test.cpp: the coin peer pool (pin, won-block relay, per-peer header score, body check).
+    # explorer_api_test.cpp: the read-only /api/explorer over a loopback web server (explorer.py parity, off = 404, kept bodies).
     add_executable(dgb_work_source_test work_source_test.cpp aux_doge_payout_provider_test.cpp
                    stratum_best_share_test.cpp stratum_job_rig_test.cpp
                    mint_round_trip_test.cpp doge_p2sh_split_test.cpp
@@ -365,8 +370,9 @@ if (BUILD_TESTING AND GTest_FOUND)
                    v35_pplns_address_test.cpp store_rules_epoch_test.cpp
                    stratum_work_gate_test.cpp sharechain_stats_test.cpp mutant_pins_test.cpp
                    header_link_test.cpp dashboard_sharechain_test.cpp tx_inclusion_test.cpp
-                   gbt_poller_test.cpp stratum_won_block_test.cpp merged_pseudoshare_test.cpp coin_dial_in_flight_test.cpp
-                   found_block_rules_test.cpp hash_link_state_test.cpp)
+                   gbt_poller_test.cpp network_plan_test.cpp stratum_won_block_test.cpp merged_pseudoshare_test.cpp
+                   coin_dial_in_flight_test.cpp found_block_rules_test.cpp hash_link_state_test.cpp coin_peer_pool_test.cpp
+                   explorer_api_test.cpp)
     target_link_libraries(dgb_work_source_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum

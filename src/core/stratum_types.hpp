@@ -235,6 +235,13 @@ struct StratumConfig {
     // source (decide_job_payout), as p2pool does. Off: such logins are
     // refused (#961) — for work sources that do not redistribute.
     bool redistribute_unusable_logins{false};
+    // A work source that pays an empty-login job itself (decide_job_payout,
+    // with this off; DGB): an accepted empty login's job pays p2pool's case 4
+    // parent, from a merged address this login named itself
+    // (core::merged_addr::case4_parent over the session's login_given_), when
+    // it names one, never one carried over from another login on the
+    // connection. Off: the payout is the login's, as before.
+    bool case4_from_login_given{false};
 };
 
 /// A --stratum-start-difficulty value (StratumConfig::start_difficulty): a
@@ -337,6 +344,11 @@ struct RefHashResult {
     // Contains DOGE block header + merkle proof for consensus verification.
     // Empty for non-merged coins.
     std::vector<unsigned char> frozen_merged_coinbase_info;
+    // The stale_info byte the ref_hash committed to (0 none, 253 orphan,
+    // 254 doa): the node's own earlier orphan/DOA that the job's shares
+    // announce, chosen at job time (p2pool work.py get_work). The share made
+    // from the job carries this byte. 0 on lanes that do not report one.
+    uint8_t  stale_info{0};
 };
 
 /// The PoW hash the vardiff gate computed for a submission: the 80-byte
@@ -381,7 +393,7 @@ struct JobSnapshot {
     uint32_t    share_max_bits{0}; // share max_bits from compute_share_target()
     std::string block_nbits;      // original GBT block bits (for block target check)
     RefHashResult frozen_ref;     // frozen share fields from template time
-    int stale_info{0};            // 0=none, 253=orphan (stale block template)
+    int stale_info{0};            // the share's stale_info byte, frozen with the job (frozen_ref.stale_info): 0 none, 253 orphan, 254 doa
     // The payout the job committed to (IWorkSource::decide_job_payout); the
     // merged scripts it committed to are the map passed with the snapshot.
     bool has_payout{false};
