@@ -66,11 +66,7 @@ custom dashboard, or scraping pool metrics.
 | `/users`, `/user_stales`, `/stale_rates` | Per-user list and stale-share rates |
 
 ### `/miner_thresholds` keys
-
-`block_subsidy` (the current template's coinbase value) and `min_payout`
-(`block_subsidy / chain_length`) are in the node's own coin. The older keys
-`block_subsidy_ltc` and `min_payout_ltc` carry the same values on every coin
-and are deprecated aliases.
+On the share-chain (v36) lanes, `block_subsidy` (the current block template's coinbase value) and `min_payout` (`block_subsidy / chain_length`, where `chain_length` is the share chain's length in shares, returned in the same reply) are in the node's own coin, printed as JSON decimal numbers in whole coins (the smallest unit divided by 10^8). Until the node has a block template, `block_subsidy` is a fixed `1.5625`. The older keys `block_subsidy_ltc` and `min_payout_ltc` carry the same values and are deprecated aliases. A v37 (Path B) node also answers this route; the formula above does not describe v37 payouts.
 
 ## Blocks & luck
 
