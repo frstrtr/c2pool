@@ -543,6 +543,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # from the cycle's epilogue (the #854 pending re-think, ported from DASH).
     # The think watchdog is log-only (a wedged cycle keeps its slot), and a
     # clean that loses the slot to a think runs once from that think's epilogue.
+    # A dispatch that throws gives the slot back.
     # REAL NodeImpl with its compute thread and a test io_context, plus the
     # slot protocol under thread contention. Same folding rule.
     #

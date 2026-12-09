@@ -62,16 +62,16 @@ inline bool acquire_think_slot(std::atomic<bool>& running,
 /// Take the slot for the periodic CLEAN cycle. True: the caller owns the
 /// cycle. False: a cycle is in flight and the clean is recorded in
 /// `clean_owed`; the owner runs one clean when it releases
-/// (take_owed_clean). A clean that only retried on its timer wins the slot
-/// only in a gap between thinks, and a sustained think stream (each cycle
-/// posting the next) leaves no gap: prune and the removal flush would wait
-/// for the stream to end.
+/// (take_owed_clean).
 ///
-/// compare_exchange, not load-then-store, so a run_think() on another thread
-/// cannot take the slot in between. The lost-request protocol is
-/// acquire_think_slot()'s: a requester that recorded its clean after the
-/// owner's take_owed_clean(), and then sees the slot free, takes the request
-/// back and retries the slot.
+/// IO THREAD ONLY, together with take_owed_clean() and the clean it leads
+/// to: the caller wraps this in its own re-entry flag (m_clean_running), and
+/// a clean served from another thread while the loser still holds that flag
+/// would be dropped. compare_exchange, not load-then-store, so a run_think()
+/// on another thread cannot take the slot in between. The loop is
+/// acquire_think_slot()'s; on the io thread the slot cannot be released
+/// between the failed exchange and the load, so it returns at the first
+/// `return false`.
 inline bool acquire_clean_slot(std::atomic<bool>& running,
                                std::atomic<bool>& clean_owed)
 {
@@ -81,7 +81,7 @@ inline bool acquire_clean_slot(std::atomic<bool>& running,
         if (running.load())
             return false;                       // the owner will see it on release
         if (!clean_owed.exchange(false))
-            return false;                       // consumed: served by the consumer
+            return false;                       // consumed by the owner's release
         expected = false;
     }
     return true;
@@ -99,11 +99,11 @@ inline bool release_think_slot(std::atomic<bool>& running,
     return rethink_pending.exchange(false);
 }
 
-/// After release_think_slot(): true when a clean lost the slot to the cycle
-/// that just released it, so the caller must run one clean. Any number of
-/// lost cleans collapse into one. The caller runs it BEFORE it posts the
-/// think the release owes: the clean takes the free slot at once, the posted
-/// think finds it held and is served by the clean's release.
+/// After release_think_slot(), on the io thread: true when a clean lost the
+/// slot to the cycle that just released it, so the caller must run one clean.
+/// Any number of lost cleans collapse into one. The caller runs it INLINE,
+/// not posted: it takes the free slot ahead of every run_think() queued on
+/// the io thread, and a think that finds it held is served by its release.
 inline bool take_owed_clean(std::atomic<bool>& clean_owed)
 {
     return clean_owed.exchange(false);

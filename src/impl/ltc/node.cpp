@@ -2891,35 +2891,44 @@ void NodeImpl::arm_think_watchdog()
 {
     if (!m_context)
         return;
-    auto deadline = std::chrono::steady_clock::now() + m_think_watchdog_timeout;
+    const auto started = std::chrono::steady_clock::now();
     m_think_deadline_ns.store(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
-            deadline.time_since_epoch()).count(),
+            (started + m_think_watchdog_timeout).time_since_epoch()).count(),
         std::memory_order_relaxed);
     uint64_t gen = m_think_generation.fetch_add(1, std::memory_order_relaxed) + 1;
 
     if (!m_watchdog_timer)
         m_watchdog_timer = std::make_unique<boost::asio::steady_timer>(*m_context);
+    wait_think_watchdog(gen, started, 0);
+}
+
+void NodeImpl::wait_think_watchdog(uint64_t gen, std::chrono::steady_clock::time_point started,
+                                   unsigned report)
+{
     m_watchdog_timer->expires_after(m_think_watchdog_timeout);
-    m_watchdog_timer->async_wait([this, gen](const boost::system::error_code& ec) {
+    m_watchdog_timer->async_wait([this, gen, started, report](const boost::system::error_code& ec) {
         if (ec) return;  // cancelled by disarm (normal completion)
         if (m_think_generation.load(std::memory_order_relaxed) != gen)
             return;  // a newer cycle armed since — not ours
         int64_t dl = m_think_deadline_ns.load(std::memory_order_relaxed);
         if (dl == 0)
             return;  // cycle completed in the gap before this fire
+        const auto now = std::chrono::steady_clock::now();
         auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
+            now.time_since_epoch()).count();
         if (now_ns < dl)
             return;  // not actually overdue (spurious) — let next arm handle it
 
-        LOG_ERROR << "[THINK-WATCHDOG] think()/clean cycle exceeded "
-                  << m_think_watchdog_timeout.count() << "ms (gen=" << gen
+        LOG_ERROR << "[THINK-WATCHDOG] think()/clean cycle in flight for "
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(now - started).count()
+                  << "ms (mark=" << m_think_watchdog_timeout.count() << "ms, report="
+                  << (report + 1) << ", gen=" << gen
                   << ", pending_adds=" << m_pending_adds.size()
                   << ") — compute thread appears wedged under the tracker lock;"
                   << " the cycle keeps the think slot until it returns";
 #ifndef _WIN32
-        {
+        if (report == 0) {
             void* frames[64];
             int n = ::backtrace(frames, 64);
             char** syms = ::backtrace_symbols(frames, n);
@@ -2934,13 +2943,16 @@ void NodeImpl::arm_think_watchdog()
         // above plus pending_adds is the diagnostic.
 #endif
 
-        // One report per cycle. m_think_running stays with the cycle that
-        // owns it: m_think_pool has a single thread, so a cycle dispatched
-        // over the wedged one could not start before the wedged one returns,
-        // and the returning cycle would then release the newer cycle's slot
-        // and run its IO phase while the newer cycle holds the tracker lock.
-        m_think_deadline_ns.store(0, std::memory_order_relaxed);
+        // Log-only: m_think_running stays with the cycle that owns it
+        // (node.hpp, think()/clean watchdog). The same cycle is reported
+        // again after another period for as long as it is in flight; its
+        // epilogue's disarm cancels the wait.
         m_think_watchdog_fired.fetch_add(1, std::memory_order_relaxed);
+        m_think_deadline_ns.store(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                (now + m_think_watchdog_timeout).time_since_epoch()).count(),
+            std::memory_order_relaxed);
+        wait_think_watchdog(gen, started, report + 1);
     });
 }
 
@@ -2951,6 +2963,41 @@ void NodeImpl::disarm_think_watchdog()
     m_think_deadline_ns.store(0, std::memory_order_relaxed);
     if (m_watchdog_timer)
         m_watchdog_timer->cancel();
+}
+
+void NodeImpl::abandon_cycle_dispatch(bool clean) noexcept
+{
+    // The cycle was never posted: no epilogue will release these.
+    const bool rethink = ltc::think::release_think_slot(m_think_running, m_rethink_pending);
+    if (clean)
+        m_clean_running.store(false);
+    try {
+        disarm_think_watchdog();
+        LOG_ERROR << (clean ? "[CLEAN]" : "[ASYNC-THINK]")
+                  << " dispatch failed — think slot released";
+        serve_owed_cycles(rethink);
+    } catch (...) {
+    }
+}
+
+void NodeImpl::serve_owed_cycles(bool rethink)
+{
+    // The clean first, inline: it takes the free slot ahead of every queued
+    // run_think(), so a stream of thinks cannot starve prune and the removal
+    // flush. A think posted below finds the clean holding the slot and the
+    // clean's release serves it. A clean whose dispatch throws has released
+    // its flags (CycleDispatchGuard); the think is posted all the same.
+    if (ltc::think::take_owed_clean(m_clean_owed)) {
+        try {
+            clean_tracker();
+        } catch (const std::exception& e) {
+            LOG_ERROR << "[CLEAN] owed clean failed to dispatch: " << e.what();
+        } catch (...) {
+            LOG_ERROR << "[CLEAN] owed clean failed to dispatch: unknown error";
+        }
+    }
+    if (rethink)
+        boost::asio::post(*m_context, [this]() { run_think(); });
 }
 
 ltc::SupersedeHint NodeImpl::gate_supersede_convergence(ltc::SupersedeHint hint)
@@ -3035,6 +3082,10 @@ void NodeImpl::run_think()
         return;
     }
 
+    // The slot is this cycle's. Until the post below succeeds the guard gives
+    // it back on a throw; after that the IO-phase epilogue releases it.
+    CycleDispatchGuard dispatch{*this, /*clean=*/false};
+
     // Arm the compute-thread watchdog for this think() cycle (disarmed in the
     // IO-phase on normal completion).
     arm_think_watchdog();
@@ -3058,6 +3109,7 @@ void NodeImpl::run_think()
     // NO synchronization — prune_shares freed shares while think traversed
     // them. The shared_mutex + try_to_lock pattern eliminates this race:
     // no mutations occur while the compute thread holds the exclusive lock.
+    before_cycle_dispatch(/*clean=*/false);
     boost::asio::post(m_think_pool, [this, block_rel_height]() {
       m_compute_thread_id.store(std::this_thread::get_id(), std::memory_order_relaxed);
 
@@ -3198,17 +3250,11 @@ void NodeImpl::run_think()
             slot_released = true;
             return ltc::think::release_think_slot(m_think_running, m_rethink_pending);
         };
-        // After the release. A clean that lost the slot to this cycle runs
-        // first, inline: it takes the free slot ahead of every queued
-        // run_think(), so a stream of thinks cannot starve prune and the
-        // removal flush. The think this cycle owes is posted after it; it
-        // finds the clean holding the slot and the clean's release serves it.
-        auto serve_owed = [this](bool rethink) {
-            if (ltc::think::take_owed_clean(m_clean_owed))
-                clean_tracker();
-            if (rethink)
-                boost::asio::post(*m_context, [this]() { run_think(); });
-        };
+        // Whether this cycle owes a think (a skipped run_think(), or a
+        // verification continuation). Decided inside the try, served after
+        // it: nothing the serving throws can reach the catches below, whose
+        // release_slot() reports nothing for a slot already released.
+        bool rethink = false;
         try {
             // think() returned normally — disarm the watchdog for this cycle.
             disarm_think_watchdog();
@@ -3323,23 +3369,26 @@ void NodeImpl::run_think()
             // The release reports whether a run_think() was skipped while
             // this cycle held the slot (a share minted or drained above):
             // serve it, once, or its election waits for some later trigger.
-            const bool rethink_owed = release_slot();
-            LOG_INFO << "[ASYNC-THINK] cycle complete — IO thread free"
-                     << (rethink_owed ? " (re-think queued)" : "");
-
             // If verification budget was exhausted, schedule continuation.
             // The IO thread processes network I/O between verification batches.
             // One post serves both.
-            serve_owed(needs_continue || rethink_owed);
+            const bool rethink_owed = release_slot();
+            rethink = needs_continue || rethink_owed;
+            LOG_INFO << "[ASYNC-THINK] cycle complete — IO thread free"
+                     << (rethink_owed ? " (re-think queued)" : "");
         } catch (const std::exception& e) {
             LOG_ERROR << "run_think() IO phase failed: " << e.what();
-            serve_owed(release_slot());
+            if (release_slot())
+                rethink = true;
         } catch (...) {
             LOG_ERROR << "run_think() IO phase failed: unknown error";
-            serve_owed(release_slot());
+            if (release_slot())
+                rethink = true;
         }
+        serve_owed_cycles(rethink);
       });
     });
+    dispatch.posted = true;
 }
 
 // ── Drain pending share batches ─────────────────────────────────────────
@@ -3551,10 +3600,15 @@ void NodeImpl::clean_tracker()
     // This guarantees chain modifications happen under exclusive lock,
     // never concurrent with think() or IO-thread reads.
 
+    // Both flags are this cycle's. Until the post below succeeds the guard
+    // gives them back on a throw; after that the IO-phase epilogue does.
+    CycleDispatchGuard dispatch{*this, /*clean=*/true};
+
     // clean_tracker runs think()+the removal walk under the same exclusive
     // lock — arm the watchdog here too (disarmed in this path's IO-phase).
     arm_think_watchdog();
 
+    before_cycle_dispatch(/*clean=*/true);
     boost::asio::post(m_think_pool, [this]() {
       m_compute_thread_id.store(std::this_thread::get_id(), std::memory_order_relaxed);
 
@@ -3890,8 +3944,7 @@ void NodeImpl::clean_tracker()
       // (handle_get_share, send_shares) are never blocked.
       boost::asio::post(*m_context, [this, clean_best_changed]() {
         // The flags are released after the try, on every path: nothing else
-        // releases them (the watchdog is log-only), so a throw that skipped
-        // the release would stop every think and clean for good.
+        // releases a posted cycle's flags.
         try {
             disarm_think_watchdog();
             // Enforce the cache_max_* limits. This is the ONLY call site: the code
@@ -3919,6 +3972,7 @@ void NodeImpl::clean_tracker()
             boost::asio::post(*m_context, [this]() { run_think(); });
       });
     }); // end of m_think_pool lambda
+    dispatch.posted = true;
 }
 
 
