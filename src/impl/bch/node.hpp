@@ -881,8 +881,11 @@ public:
     int get_chain_count() const;
     int get_verified_count() const;
 
-    /// Called when best_share changes (p2pool: new_work_event)
-    /// Triggers immediate work update for all stratum miners.
+    /// Called when best_share changes (p2pool: new_work_event), on the IO
+    /// thread with no tracker lock held; cleared by stop_for_teardown(). One
+    /// slot: standup_pool_run fills it once with bch::BestShareHooks
+    /// (best_share_hooks.hpp), which pushes clean work to every stratum
+    /// connection and refreshes the dashboard caches.
     void set_on_best_share_changed(std::function<void()> fn) { m_on_best_share_changed = std::move(fn); }
 
     /// Callback to get local hashrate from stratum server (H/s)

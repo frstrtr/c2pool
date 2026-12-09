@@ -66,6 +66,7 @@
 #include "dashboard_pplns.hpp"  // bch::dashboard::pplns_payouts_current — pool-wide Current Payouts read-model (#1508, read-only)
 #include "dashboard_sharechain.hpp" // bch::dashboard window / delta / tip / share detail / stats (read-only)
 #include "dashboard_start.hpp"      // bch::start_dashboard (a failed bind keeps the server)
+#include "best_share_hooks.hpp"     // bch::install_best_share_hooks (stratum work + dashboard refresh)
 #include "config_coin.hpp"      // bch::address_acceptance (#961 cross-lane payout publish)
 #include "coin/cashaddr.hpp"    // bch::coin::cashaddr::register_cashaddr_decoder (#961 CashAddr payout)
 #include "share_check.hpp"      // bch::create_local_share (transitive via node.hpp)
@@ -584,6 +585,21 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     // the chain never links past height 1.
     auto stratum_notify = std::make_shared<std::function<void()>>();
 
+    // Best-share change -> fresh work to every stratum connection (p2pool:
+    // work.py new_work_event -> stratum.py _send_work, clean_jobs = True).
+    // The node's one best-share slot runs these hooks (best_share_hooks.hpp).
+    // The stratum push is set here, outside the stratum and web blocks, so it
+    // runs with or without --http; the web block adds its cache refresh beside
+    // it. stratum_notify stays empty until the stratum server binds. The node
+    // fires the slot on its IO thread with no tracker lock held and clears it
+    // in stop_for_teardown(), which runs right after ioc.run() returns, before
+    // stratum_server and web_server are destroyed (on an exception out of
+    // ioc.run() no IO handler runs again). In header IBD the work source
+    // gives no template, so notify_all sends no job: each session keeps one
+    // 1 s retry and owes the clean job to the first job it sends.
+    auto best_share_hooks = install_best_share_hooks(node);
+    best_share_hooks->stratum_work = [stratum_notify]() { if (*stratum_notify) (*stratum_notify)(); };
+
     // --- Version-aware PPLNS payout + author-version wiring (finder-fee gate) ---
     // The height-2 verified-tip stall was a share-version vs coinbase-author
     // mismatch: shares stamp at the tip version (35 through a short grind, the
@@ -804,8 +820,10 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             if (!share_hash.IsNull()) {
                 node.broadcast_share(share_hash);
                 node.notify_local_share(share_hash);
-                // Ring the stratum work-refresh so the next mining.notify carries
-                // the new sharechain tip as prev_share (chain links past height 1).
+                // Ring the stratum work-refresh now. It runs before the
+                // election (notify_local_share only posts run_think), so this
+                // job is still built on the old best; the best-share change
+                // that follows (best_share_hooks) pushes the job on the new best.
                 if (*stratum_notify) (*stratum_notify)();
                 LOG_INFO << "[BCH-CREATE-SHARE] OK + broadcast v" << create_ver
                          << " hash=" << share_hash.GetHex().substr(0, 16);
@@ -823,7 +841,9 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             ioc, stratum_addr, stratum_port, work_source);
         if (stratum_server->start()) {
             // Wire the local-share bridge to the now-constructed stratum server.
-            *stratum_notify = [srv = stratum_server.get()]() { srv->notify_all(); };
+            // Clean jobs on every ring: the local mint, a new BCH block and a
+            // best-share change (best_share_hooks).
+            *stratum_notify = [srv = stratum_server.get()]() { srv->notify_all(/*force_clean=*/true); };
 
             // Ring the SAME work-refresh on a PARENT-CHAIN new tip, not only on
             // a local share. HeaderChain fires m_on_tip_changed when the BCH tip
@@ -1224,10 +1244,11 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         // /sharechain/tip and /sharechain/delta.
         mi->mark_last_cache_tip_driven();
         // The tip-driven caches (stats, window) refresh when the best share
-        // changes; the pump's 30 s fallback covers a quiet chain. The node
-        // calls this on its IO thread with no tracker lock held, and clears it
-        // in stop_for_teardown() before the web server goes.
-        node.set_on_best_share_changed([mi]() { mi->refresh_tip_sensitive_caches(); });
+        // changes; the pump's 30 s fallback covers a quiet chain. Set beside
+        // the stratum push in the node's best-share hooks, never in place of
+        // it. The node runs them on its IO thread with no tracker lock held,
+        // and clears them in stop_for_teardown() before the web server goes.
+        best_share_hooks->web_refresh = [mi]() { mi->refresh_tip_sensitive_caches(); };
 
         struct LastTip { std::mutex m; std::optional<core::SharechainTip> t; };
         auto last_tip = std::make_shared<LastTip>();

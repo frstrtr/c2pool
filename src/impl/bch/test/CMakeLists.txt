@@ -404,6 +404,11 @@ if(BUILD_TESTING)
         BCH_EXPLORER_PY_SRC="${CMAKE_SOURCE_DIR}/explorer/explorer.py")
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_NODE_HPP_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/node.hpp")
+    # Best-share change -> clean stratum work beside the dashboard refresh
+    # (best_share_new_work_test.cpp): bch::BestShareHooks, the real node slot
+    # and its teardown, node.cpp and pool_entrypoint.hpp pins. Same target;
+    # main() calls run_best_share_new_work_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE best_share_new_work_test.cpp)
 
     # #1437 topology KAT (child-without-parent + intra-template double-spend)
     # rides this EXISTING allowlisted target (bch tree is plain main()/CHECK,
