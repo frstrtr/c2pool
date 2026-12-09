@@ -8407,9 +8407,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // Reset the sml_base request tracker to ZERO and re-request a full
         // snapshot at the current tip, so the next mnlistdiff is base=ZERO (the
         // skipped delta cannot be silently ridden over by an incremental).
-        // Strict tip diff authentication calls it too, without a wipe, once
-        // per kTipDiffRefusalsBeforeResync consecutive solicited refusals for
-        // one target (CoinStateMaintainer::refuse_tip_diff).
+        // Strict tip diff authentication calls it too, without a wipe, at
+        // most once per header tip: when the solicited re-ask budget
+        // (kTipDiffRefusalsBeforeResync) runs out
+        // (CoinStateMaintainer::refuse_tip_diff).
         maintainer->set_on_full_resync(
             [sml_base, cp = coin_p2p.get(), hc = header_chain.get()]() {
                 *sml_base = uint256::ZERO;

@@ -829,7 +829,9 @@ public:
 
     /// A parked diff older than this is dropped by on_header_tip_changed.
     static constexpr int64_t kParkedTipDiffMaxAgeSec = 600;
-    /// Consecutive solicited refusals for one target before one full resync.
+    /// Solicited re-asks per header tip (the re-ask budget). The re-ask that
+    /// uses the last of it also asks once for a full list. Refilled by every
+    /// on_header_tip_changed() and by every applied diff.
     static constexpr uint32_t kTipDiffRefusalsBeforeResync = 3;
 
     /// Counters of the tip diff checks. Strict counters move only in Strict
@@ -848,8 +850,9 @@ public:
         uint64_t park_retries{0};                 // parked diffs retried on a header tip change
         uint64_t parked_expired{0};               // parked diffs dropped for age
         uint64_t dropped_unsolicited_not_held{0}; // unsolicited diffs whose header is not held yet
-        uint64_t solicited_rerequests{0};         // re-asks after a solicited refusal
-        uint64_t refusal_full_resyncs{0};         // full resyncs after kTipDiffRefusalsBeforeResync
+        uint64_t solicited_rerequests{0};         // re-asks after a solicited refusal (budgeted)
+        uint64_t refusal_full_resyncs{0};         // full resyncs when the re-ask budget runs out
+        uint64_t refused_no_budget{0};            // solicited refusals with the budget at 0 (no re-ask)
         // Shadow.
         uint64_t shadow_checked{0};
         uint64_t shadow_would_refuse_proof{0};
@@ -860,6 +863,11 @@ public:
         uint64_t shadow_unsolicited{0};
     };
     const TipDiffAuthCounters& tip_diff_auth_counters() const { return m_tip_auth; }
+
+    /// Solicited re-asks left for the current header tip (0..K), and whether
+    /// its one full resync was used.
+    uint32_t tip_reask_budget() const { return m_tip_reask_budget; }
+    bool     tip_resync_spent() const { return m_tip_resync_spent; }
 
     /// Whether a diff is parked waiting for its header, and at which height.
     bool has_parked_tip_diff() const { return m_parked_tip_diff.has_value(); }
@@ -906,13 +914,16 @@ public:
         apply_tip_mnlistdiff(diff, ctx, std::nullopt);
     }
 
-    /// The best-chain header tip moved. A diff parked because its header was
-    /// not held yet is retried through the same checks: Held -> the full path;
+    /// The best-chain header tip moved. Every call first refills the solicited
+    /// re-ask budget (kTipDiffRefusalsBeforeResync re-asks + one full resync
+    /// per header tip). Then a diff parked because its header was not held
+    /// yet is retried through the same checks: Held -> the full path;
     /// NotOnBestChain -> refused like any other; still NotYetHeld -> parked
     /// again with its original time. A parked diff older than
     /// kParkedTipDiffMaxAgeSec is dropped without being applied. main_dash
     /// calls this from the header-chain tip-changed callback.
     void on_header_tip_changed() {
+        refill_tip_reask_budget();
         if (!m_parked_tip_diff) return;
         const int64_t now = m_now_fn();
         if (now - m_parked_tip_diff->parked_at > kParkedTipDiffMaxAgeSec) {
@@ -1145,9 +1156,8 @@ private:
             q_added = qr.added_or_updated;
             q_deleted = qr.deleted;
         }
-        // An applied diff ends any run of refusals for a target.
-        m_tip_refusal_target = uint256::ZERO;
-        m_tip_refusal_count  = 0;
+        // An applied diff refills the solicited re-ask budget.
+        refill_tip_reask_budget();
         m_state.set_quorum_healthy(true);
 
         // 2b) qc-plan-underivable tee: newQuorums are COMPLETE DIP-4
@@ -1526,11 +1536,17 @@ private:
     /// same target is applied.
     ///   * unsolicited: also counted in refused_unsolicited; nothing else (no
     ///     re-ask, no full resync, no wipe, no tracker change);
-    ///   * solicited: re-ask the same target (main_dash rotates the carrier),
-    ///     and on the kTipDiffRefusalsBeforeResync-th consecutive solicited
-    ///     refusal for one target ask once for a full list and restart the
-    ///     count. Each counted refusal answers a distinct ask, because an ask
-    ///     is consumed by its reply. Any applied diff restarts the count.
+    ///   * NotOnBestChain (solicited or not): counted and logged only. Its
+    ///     target is not on our best chain, and the header-tip path already
+    ///     asks for the new tip when our header chain moves. It does not use
+    ///     the re-ask budget;
+    ///   * solicited, any other reason: while the re-ask budget is above 0,
+    ///     take one from it and re-ask the same target (main_dash rotates the
+    ///     carrier); the re-ask that takes it to 0 also asks once for a full
+    ///     list. With the budget at 0: counted in refused_no_budget only.
+    /// The budget is per header tip, whatever the targets: at most
+    /// kTipDiffRefusalsBeforeResync re-asks and one full resync between two
+    /// refills (on_header_tip_changed, an applied diff).
     void refuse_tip_diff(const vendor::CSimplifiedMNListDiff& diff,
                          const TipDiffContext& ctx, TipRefusal why,
                          const std::string& detail) {
@@ -1552,24 +1568,35 @@ private:
                         << " solicited=" << (ctx.solicited ? 1 : 0)
                         << tip_log_held_back(slot);
         if (!ctx.solicited) return;
-
-        if (m_tip_refusal_target != diff.blockHash) {
-            m_tip_refusal_target = diff.blockHash;
-            m_tip_refusal_count  = 0;
+        if (why == TipRefusal::NotOnBestChain) return;
+        if (m_tip_reask_budget == 0) {
+            ++m_tip_auth.refused_no_budget;
+            return;
         }
-        ++m_tip_refusal_count;
+
+        --m_tip_reask_budget;
         ++m_tip_auth.solicited_rerequests;
+        // main_dash routes this to CoinClient::send_getmnlistd_reask, which
+        // also strikes m_last_stateful_peer as a non-server; with the budget
+        // that is at most kTipDiffRefusalsBeforeResync strikes per header tip.
         if (m_on_sml_rerequest)
             m_on_sml_rerequest(m_state.sml_current_hash(), diff.blockHash);
-        if (m_tip_refusal_count >= kTipDiffRefusalsBeforeResync) {
-            m_tip_refusal_count = 0;
+        if (m_tip_reask_budget == 0 && !m_tip_resync_spent) {
+            m_tip_resync_spent = true;
             ++m_tip_auth.refusal_full_resyncs;
-            LOG_WARNING << "[SML] tip diff refused " << kTipDiffRefusalsBeforeResync
-                        << " times in a row for ..."
+            LOG_WARNING << "[SML] tip diff re-ask budget used ("
+                        << kTipDiffRefusalsBeforeResync
+                        << " solicited refusals this header tip, last ..."
                         << discriminating_hash_tail(diff.blockHash)
-                        << " -> asking for a full list";
+                        << ") -> asking once for a full list";
             if (m_on_full_resync) m_on_full_resync();
         }
+    }
+
+    /// Back to kTipDiffRefusalsBeforeResync re-asks and an unused full resync.
+    void refill_tip_reask_budget() {
+        m_tip_reask_budget = kTipDiffRefusalsBeforeResync;
+        m_tip_resync_spent = false;
     }
 
     /// Shadow: run every Strict check on the side and count the results; the
@@ -4693,8 +4720,8 @@ private:
     std::function<TipDiffContext()> m_tip_diff_context_fn;  // unset = solicited
     TipDiffAuthCounters             m_tip_auth;
     std::optional<ParkedTipDiff>    m_parked_tip_diff;      // one slot, highest height
-    uint256                         m_tip_refusal_target;   // target of the current refusal run
-    uint32_t                        m_tip_refusal_count{0}; // consecutive solicited refusals for it
+    uint32_t                        m_tip_reask_budget{kTipDiffRefusalsBeforeResync}; // re-asks left this header tip
+    bool                            m_tip_resync_spent{false};  // this header tip's full resync was used
     std::array<TipLogGate, kTipLogSlots> m_tip_log{};
 };
 

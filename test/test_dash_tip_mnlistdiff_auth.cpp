@@ -676,9 +676,10 @@ TEST(DashTipMnlistdiffAuth, R7_SolicitedRefusalThenGenuineReplyApplied)
     EXPECT_EQ(r.full_resyncs, 0);
 }
 
-// R8: two solicited refusals for one target ask again but do not resync; the
-// third gives exactly one full resync.
-TEST(DashTipMnlistdiffAuth, R8_ThirdSolicitedRefusalForOneTargetResyncsOnce)
+// R8: with one header tip, solicited refusals 1-2 for one target re-ask, the
+// third re-asks and asks once for a full list, and refusals 4-10 re-ask
+// nothing and resync nothing (counted in refused_no_budget).
+TEST(DashTipMnlistdiffAuth, R8_ReaskBudgetPerHeaderTipThenCountOnly)
 {
     const CSimplifiedMNListDiff fx = fixture_diff();
     Rig r;
@@ -687,16 +688,24 @@ TEST(DashTipMnlistdiffAuth, R8_ThirdSolicitedRefusalForOneTargetResyncsOnce)
     CSimplifiedMNListDiff bad = no_change_incremental(fx, h256(0x80));
     bad.mnList = {mn_entry(0x74)};
     r.chain.hold(kFixHeight + 1, bad.blockHash, proof_root(bad));
+    ASSERT_EQ(r.m.tip_reask_budget(), CoinStateMaintainer::kTipDiffRefusalsBeforeResync);
+    ASSERT_EQ(CoinStateMaintainer::kTipDiffRefusalsBeforeResync, 3u);
 
     const char* peers[] = {"peerA:19999", "peerB:19999", "peerC:19999"};
-    for (int i = 0; i < 3; ++i) {
-        r.ctx = TipDiffContext{peers[i], true};
+    for (int i = 0; i < 10; ++i) {
+        r.ctx = TipDiffContext{peers[i % 3], true};
         r.m.on_mnlistdiff(bad);
-        EXPECT_EQ(r.rerequests, i + 1);
+        EXPECT_EQ(r.rerequests, i < 3 ? i + 1 : 3) << "after refusal " << (i + 1);
         EXPECT_EQ(r.full_resyncs, i < 2 ? 0 : 1) << "after refusal " << (i + 1);
     }
     expect_unchanged(before, snap(r));
-    EXPECT_EQ(r.m.tip_diff_auth_counters().refusal_full_resyncs, 1u);
+    const auto& c = r.m.tip_diff_auth_counters();
+    EXPECT_EQ(c.refused_mn_root, 10u);
+    EXPECT_EQ(c.solicited_rerequests, 3u);
+    EXPECT_EQ(c.refusal_full_resyncs, 1u);
+    EXPECT_EQ(c.refused_no_budget, 7u);
+    EXPECT_EQ(r.m.tip_reask_budget(), 0u);
+    EXPECT_TRUE(r.m.tip_resync_spent());
 }
 
 // R9: an unsolicited diff whose header is not held yet is not parked; a later
@@ -722,6 +731,105 @@ TEST(DashTipMnlistdiffAuth, R9_UnsolicitedNotYetHeldNotParked)
     expect_unchanged(before, snap(r));
     EXPECT_EQ(r.rerequests, 0);
     EXPECT_EQ(r.full_resyncs, 0);
+}
+
+// R10: the budget is per header tip, not per target: 20 solicited refusals
+// alternating between two targets give exactly 3 re-asks and 1 full resync.
+// A header tip change with no parked diff refills it: the next solicited
+// refusal re-asks again, and the third after the refill resyncs again.
+TEST(DashTipMnlistdiffAuth, R10_ReaskBudgetSpansTargetsRefilledByHeaderTip)
+{
+    const CSimplifiedMNListDiff fx = fixture_diff();
+    Rig r;
+    apply_fixture(r, fx);
+    const Snap before = snap(r);
+    CSimplifiedMNListDiff t1 = no_change_incremental(fx, h256(0x81), kFixHeight + 1);
+    t1.mnList = {mn_entry(0x76)};
+    CSimplifiedMNListDiff t2 = no_change_incremental(fx, h256(0x82), kFixHeight + 2);
+    t2.mnList = {mn_entry(0x77)};
+    r.chain.hold(kFixHeight + 1, t1.blockHash, proof_root(t1));
+    r.chain.hold(kFixHeight + 2, t2.blockHash, proof_root(t2));
+
+    for (int i = 0; i < 20; ++i) {
+        r.ctx = TipDiffContext{i % 2 ? "peerB:19999" : "peerA:19999", true};
+        r.m.on_mnlistdiff(i % 2 ? t2 : t1);
+    }
+    expect_unchanged(before, snap(r));
+    {
+        const auto& c = r.m.tip_diff_auth_counters();
+        EXPECT_EQ(c.refused_mn_root, 20u);
+        EXPECT_EQ(r.rerequests, 3);
+        EXPECT_EQ(r.full_resyncs, 1);
+        EXPECT_EQ(c.solicited_rerequests, 3u);
+        EXPECT_EQ(c.refusal_full_resyncs, 1u);
+        EXPECT_EQ(c.refused_no_budget, 17u);
+    }
+    ASSERT_EQ(r.rerequest_targets.size(), 3u);
+    EXPECT_EQ(r.rerequest_targets[0], t1.blockHash);
+    EXPECT_EQ(r.rerequest_targets[1], t2.blockHash);
+    EXPECT_EQ(r.rerequest_targets[2], t1.blockHash);
+
+    ASSERT_FALSE(r.m.has_parked_tip_diff());
+    r.m.on_header_tip_changed();
+    EXPECT_EQ(r.m.tip_reask_budget(), CoinStateMaintainer::kTipDiffRefusalsBeforeResync);
+    EXPECT_FALSE(r.m.tip_resync_spent());
+
+    r.ctx = TipDiffContext{"peerA:19999", true};
+    r.m.on_mnlistdiff(t2);
+    EXPECT_EQ(r.rerequests, 4);
+    EXPECT_EQ(r.full_resyncs, 1);
+    EXPECT_EQ(r.rerequest_targets.back(), t2.blockHash);
+
+    r.m.on_mnlistdiff(t1);
+    r.m.on_mnlistdiff(t2);
+    EXPECT_EQ(r.rerequests, 6);
+    EXPECT_EQ(r.full_resyncs, 2);
+    r.m.on_mnlistdiff(t1);
+    EXPECT_EQ(r.rerequests, 6);
+    EXPECT_EQ(r.full_resyncs, 2);
+    EXPECT_EQ(r.m.tip_diff_auth_counters().refused_no_budget, 18u);
+    expect_unchanged(before, snap(r));
+}
+
+// R11: a solicited NotOnBestChain refusal re-asks nothing, resyncs nothing
+// and leaves the budget as it was; a following solicited MnRoot refusal
+// still re-asks.
+TEST(DashTipMnlistdiffAuth, R11_NotOnBestChainNeverReasks)
+{
+    const CSimplifiedMNListDiff fx = fixture_diff();
+    Rig r;
+    apply_fixture(r, fx);
+    const Snap before = snap(r);
+    CSimplifiedMNListDiff held = no_change_incremental(fx, h256(0x83));
+    held.mnList = {mn_entry(0x78)};
+    r.chain.hold(kFixHeight + 1, held.blockHash, proof_root(held));
+    const CSimplifiedMNListDiff other = no_change_incremental(fx, h256(0x84));
+
+    for (int i = 0; i < 5; ++i) {
+        r.ctx = TipDiffContext{"peerA:19999", true};
+        r.m.on_mnlistdiff(other);
+    }
+    expect_unchanged(before, snap(r));
+    {
+        const auto& c = r.m.tip_diff_auth_counters();
+        EXPECT_EQ(c.refused_not_on_best_chain, 5u);
+        EXPECT_EQ(c.solicited_rerequests, 0u);
+        EXPECT_EQ(c.refusal_full_resyncs, 0u);
+        EXPECT_EQ(c.refused_no_budget, 0u);
+    }
+    EXPECT_EQ(r.rerequests, 0);
+    EXPECT_EQ(r.full_resyncs, 0);
+    EXPECT_EQ(r.m.tip_reask_budget(), CoinStateMaintainer::kTipDiffRefusalsBeforeResync);
+    EXPECT_FALSE(r.m.tip_resync_spent());
+
+    r.ctx = TipDiffContext{"peerB:19999", true};
+    r.m.on_mnlistdiff(held);
+    expect_unchanged(before, snap(r));
+    EXPECT_EQ(r.m.tip_diff_auth_counters().refused_mn_root, 1u);
+    ASSERT_EQ(r.rerequests, 1);
+    EXPECT_EQ(r.rerequest_targets.at(0), held.blockHash);
+    EXPECT_EQ(r.full_resyncs, 0);
+    EXPECT_EQ(r.m.tip_reask_budget(), CoinStateMaintainer::kTipDiffRefusalsBeforeResync - 1);
 }
 
 // ════════════════════════════════════════════════════════════════════════
