@@ -841,7 +841,8 @@ public:
     static constexpr int64_t kParkedTipDiffMaxAgeSec = 600;
     /// Solicited re-asks per header tip (the re-ask budget). The re-ask that
     /// uses the last of it also asks once for a full list. Refilled by every
-    /// on_header_tip_changed() and by every applied diff.
+    /// on_header_tip_changed() and by every applied diff that moves the SML
+    /// to another block (a diff for the held block is a no-op and does not).
     static constexpr uint32_t kTipDiffRefusalsBeforeResync = 3;
 
     /// Counters of the tip diff checks. Strict counters move only in Strict
@@ -854,7 +855,7 @@ public:
         uint64_t refused_mn_root{0};              // rebuilt SML root != cbTx.merkleRootMNList
         uint64_t refused_quorum_root{0};          // rebuilt quorum root != cbTx.merkleRootQuorums
         uint64_t refused_tail{0};                 // quorum tail does not parse
-        uint64_t refused_not_newer{0};            // proven height <= held height, held block on the best chain
+        uint64_t refused_not_newer{0};            // proven height <= held height (tip_diff_not_newer)
         uint64_t refused_unsolicited{0};          // refusals (any reason) of diffs we did not ask for
         uint64_t parked{0};                       // solicited diffs parked (header not held yet)
         uint64_t park_superseded{0};              // an unexpired parked diff replaced by one at the same or a higher height
@@ -1076,11 +1077,14 @@ private:
         // height is not above the held height is refused (counted and
         // logged; no re-ask, no strike, no park), any base. It runs before
         // the quorum tail and before any copy, so the only diffs rebuilt on
-        // copies are above the held height. When the held block is no longer
-        // on the best chain (a header switch, possibly to a chain with a
-        // lower tip) the rule does not apply: the proven diff from the held
-        // base, or a ZERO-base snapshot, goes through the remaining checks.
-        if (strict && tip_diff_not_newer(*proven, have_at)) {
+        // copies are above the held height. When another header is the
+        // best-chain header at the held height the rule does not apply: the
+        // proven diff from the held base, or a ZERO-base snapshot, goes
+        // through the remaining checks. When the best chain does not reach
+        // the held height (a switch to a lower tip, or a warm restart before
+        // the headers catch up), only a diff we asked for is exempt; one we
+        // did not ask for is still refused (see tip_diff_not_newer).
+        if (strict && tip_diff_not_newer(*proven, have_at, ctx.solicited)) {
             refuse_tip_diff(diff, ctx, TipRefusal::NotNewer,
                             "h=" + std::to_string(proven->nHeight) + " <= held h="
                                 + std::to_string(m_sml_current_height));
@@ -1446,22 +1450,33 @@ private:
         return n ? " (+" + std::to_string(n) + " similar held back)" : std::string();
     }
 
-    /// Whether the block the SML is current at is the best-chain header at
-    /// the held height (the same lookup as the proof). False when nothing is
-    /// held, the lookup is unset, or the held height is unpaired.
-    bool held_sml_on_best_chain(const uint256& have_at) const {
+    /// The NotNewer rule: the proven cbTx height is not above the held
+    /// (paired) height, and the lookup of the held block at the held height
+    /// (the same lookup as the proof) does not lift it:
+    ///   * Held: the held block is the best-chain header there. The rule
+    ///     applies, solicited or not.
+    ///   * NotOnBestChain: another header is there; the held block is off the
+    ///     best chain. The rule does not apply.
+    ///   * NotYetHeld: the best chain does not reach the held height (a
+    ///     header switch to a lower tip, or a warm restart before the headers
+    ///     catch up). The rule does not apply to a diff we asked for; a diff
+    ///     we did not ask for is still refused.
+    /// False when nothing is held, the lookup is unset, or the held height is
+    /// unpaired.
+    bool tip_diff_not_newer(const vendor::CCbTx& proven, const uint256& have_at,
+                            bool solicited) const {
         if (have_at.IsNull() || !m_tip_header_root_fn || !m_sml_height_paired)
             return false;
-        return m_tip_header_root_fn(have_at, m_sml_current_height).status
-               == TipHeaderLookup::Status::Held;
-    }
-
-    /// The NotNewer rule: the proven cbTx height is not above the held
-    /// (paired) height, and the held block is still on the best chain.
-    bool tip_diff_not_newer(const vendor::CCbTx& proven, const uint256& have_at) const {
-        if (!m_sml_height_paired) return false;
         if (static_cast<uint32_t>(proven.nHeight) > m_sml_current_height) return false;
-        return held_sml_on_best_chain(have_at);
+        switch (m_tip_header_root_fn(have_at, m_sml_current_height).status) {
+        case TipHeaderLookup::Status::Held:
+            return true;
+        case TipHeaderLookup::Status::NotOnBestChain:
+            return false;
+        case TipHeaderLookup::Status::NotYetHeld:
+            return !solicited;
+        }
+        return true;
     }
 
     /// Strict, step 1: the cbTx shape, the best-chain header at the cbTx's
@@ -1620,7 +1635,8 @@ private:
     ///     list. With the budget at 0: counted in refused_no_budget only.
     /// The budget is per header tip, whatever the targets: at most
     /// kTipDiffRefusalsBeforeResync re-asks and one full resync between two
-    /// refills (on_header_tip_changed, an applied diff).
+    /// refills (on_header_tip_changed, an applied diff that moves the SML to
+    /// another block).
     void refuse_tip_diff(const vendor::CSimplifiedMNListDiff& diff,
                          const TipDiffContext& ctx, TipRefusal why,
                          const std::string& detail) {
@@ -1734,7 +1750,7 @@ private:
         // Strict's no-op), counted only: the diff is still handled as without
         // the lookup.
         const bool would_not_newer = proof_ok && diff.blockHash != have_at
-                                     && tip_diff_not_newer(cbtx, have_at);
+                                     && tip_diff_not_newer(cbtx, have_at, ctx.solicited);
         if (would_not_newer) ++m_tip_auth.shadow_would_refuse_not_newer;
         if (have_cbtx
             && (diff.baseBlockHash.IsNull() || diff.baseBlockHash == have_at)
