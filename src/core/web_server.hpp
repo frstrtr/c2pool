@@ -3463,6 +3463,9 @@ class WebServer
     std::chrono::steady_clock::time_point m_last_work_refresh{};  // last executed refresh
     std::string m_last_refresh_tip_hash;  // sharechain tip at last executed refresh
     core::RefreshCause m_work_refresh_pending_cause = core::RefreshCause::share;  // the trailing refresh's
+    // Expires with the server: a tip-cache handler (post_tip_caches) queued
+    // on ioc_ checks it before touching the server.
+    std::shared_ptr<int> m_tip_caches_alive = std::make_shared<int>(0);
 
     // Transaction-triggered refresh (trigger_work_refresh_mempool, #2137 S1):
     // the pacer (core/template_refresh.hpp) and its timer. Every rebuild,
@@ -3615,9 +3618,13 @@ private:
     void handle_accept(beast::error_code ec, tcp::socket socket);
     // Move a stratum-port HTTP connection onto the HTTP thread and serve it.
     bool adopt_stratum_http(StratumHttpRequest& req);
-    // Body of a debounced work refresh (capture prev tip → refresh → caches →
-    // SSE). Runs on the leading edge and on the trailing coalesced timer.
+    // Body of a debounced work refresh (capture prev tip → refresh → post the
+    // caches + SSE). Runs on the leading edge and on the trailing coalesced timer.
     void execute_debounced_work_refresh(core::RefreshCause cause);
+    // Queue one event's tip caches (window, PPLNS, delta, SSE) as their own
+    // handler on ioc_, after the refresh that notified the miners.
+    void post_tip_caches(std::string prev_tip_hash, std::string sse_event);
+    void run_tip_caches(const std::string& prev_tip_hash, const std::string& sse_event);
     // Arm the transaction-triggered refresh timer for `at`.
     void arm_tx_refresh_timer(core::TxRefreshPacer::clock::time_point at);
 };
