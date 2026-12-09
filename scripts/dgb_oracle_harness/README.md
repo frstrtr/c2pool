@@ -48,3 +48,16 @@ The vm905 environment: ~/dgb-oracle-env/py27 (micromamba 1.5.10; conda-forge
 python 2.7.15 + pip, twisted 20.3.0 from pip: conda-forge has none for py27).
 `check_vectors.py` sets p2pool.DEBUG / p2pool.BENCH, which the oracle's
 main.py would set.
+
+4. The stale_info and DOA verdicts (python 2.7 + twisted, not in CI):
+
+       python2 scripts/dgb_oracle_harness/stale_vectors.py ORACLE_DIR
+
+   stale_vectors.py builds the oracle's own WorkerBridge over a stub node
+   whose tracker is the oracle's forest.Tracker. It replays share scenarios
+   (mints recorded as got_response records them, best share moves, prunes
+   through the verified tracker) and prints the stale_info get_work would
+   commit after each step. It also prints, for each kind of work change,
+   whether a solve on the job handed out before is on time
+   (new_work_event). The output is JSON on stdout; the KAT
+   `src/impl/dgb/test/stale_report_test.cpp` embeds it.
