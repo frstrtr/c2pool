@@ -564,6 +564,9 @@ TEST(MergedAuxPoll, AnAnsweredFetchLeavesTheNextFetchInFlight)
     while (r.chain(1).waiting.load() == 0 && ms_since(t0) < 5000)
         std::this_thread::sleep_for(1ms);
     ASSERT_EQ(r.chain(1).waiting.load(), 1);
+    // That round waited 300 ms, past the 200 ms hang limit: its hang check
+    // saw the next fetch in flight and dropped PEP out.
+    EXPECT_FALSE(r.responsive("PEP")) << "the round's hang check saw no PEP fetch in flight";
 
     // Past the hang limit, a round sees that fetch still in flight.
     std::this_thread::sleep_for(400ms);
