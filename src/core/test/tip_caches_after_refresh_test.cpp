@@ -12,18 +12,28 @@
 //
 // Driven on a REAL WebServer + MiningInterface over a recording coin node
 // (its template build is the refresh) and recording tip / delta / payouts /
-// window feeds. Callers: c2pool-ltc's best-share callback and DASH's
-// fire_share_tip_refresh both reach execute_debounced_work_refresh through
+// window feeds. Callers: c2pool-ltc (its best-share callback, and its
+// embedded LTC / DOGE header, block, UTXO and aux-work handlers) and DASH's
+// fire_share_tip_refresh reach execute_debounced_work_refresh through
 // trigger_work_refresh_debounced; no other coin calls it. The payouts feed
 // here is DASH's direct seam (set_current_payouts_fn, #939).
 //   (i)   the refresh runs inside the call, the caches only after it, when
 //         the loop runs: RED before, the caches ran before the call returned;
-//   (ii)  two events whose caches had not run yet: each still refreshes the
-//         caches once, in event order, and the last state is the last tip's;
+//   (ii)  two events whose caches had not run yet: one pass, the latest
+//         event's (the pass snapshots the live tip). RED without the rule:
+//         two passes, both for the last tip;
 //   (iii) HTTP readers see the previous complete state until the handler runs,
 //         and a window body built for the new tip before its PPLNS snapshot
 //         is dropped after it: RED before, a read between the window drop and
 //         the snapshot cached a body with no PPLNS for good;
+//   (iv)  a pass that finds the sharechain busy (the feeds answer the way
+//         the LTC / DASH ones do on a tracker try-lock miss: a tip without a
+//         hash, {} from the others) asks no feed, keeps every cache and runs
+//         again after LatestEventPass::kRetryInterval. RED without the rule:
+//         the delta cache holds the busy {} and the tip never gets its PPLNS
+//         snapshot;
+//   (v)   a sharechain that turns busy inside the pass: the pass runs again.
+//         RED without the rule: the busy answers stay;
 //   a handler still queued when the server goes away runs nothing.
 // ---------------------------------------------------------------------------
 
@@ -89,6 +99,10 @@ struct Rig {
     std::vector<std::string> log;
     std::string tip;
     bool read_window_in_snapshot = false;   // an HTTP read inside the PPLNS snapshot
+    // The tracker try-lock misses: the tip feed answers a tip without a hash,
+    // the delta / payouts / window feeds answer {} (main_ltc, main_dash).
+    bool busy = false;
+    bool busy_from_snapshot = false;        // a think() cycle starts inside the pass
 
     explicit Rig(bool start_server = true)
     {
@@ -106,19 +120,29 @@ struct Rig {
         mi->set_sharechain_tip_fn([this]() -> std::optional<core::SharechainTip> {
             if (tip.empty())
                 return std::nullopt;
+            if (busy)
+                return core::SharechainTip{"", 1, 1};
             return core::SharechainTip{short16(tip), 1, 1};
         });
         mi->set_sharechain_delta_fn([this](const std::string& since) {
             log.push_back("C:" + since);
+            if (busy)
+                return nlohmann::json::object();
             return nlohmann::json::object({{"since", since}});
         });
         mi->set_current_payouts_fn([this] {
             log.push_back("P:" + short16(tip));
+            if (busy_from_snapshot)
+                busy = true;
+            if (busy)
+                return nlohmann::json::object();
             if (read_window_in_snapshot)
                 (void)mi->get_cached_window_response();
             return nlohmann::json::object({{"addr_" + short16(tip), 1.0}});
         });
         mi->set_sharechain_window_fn([this] {
+            if (busy)
+                return nlohmann::json::object();
             const auto p = mi->get_pplns_for_tip(short16(tip));
             return nlohmann::json::object({
                 {"best_hash", short16(tip)},
@@ -134,10 +158,21 @@ struct Rig {
         ws.reset();
     }
 
-    void run_queued()
+    std::size_t run_queued()
     {
         ioc.restart();
-        ioc.poll();
+        return ioc.poll();
+    }
+    // Past LatestEventPass::kRetryInterval: a waiting retry is due.
+    std::size_t run_retry()
+    {
+        std::this_thread::sleep_for(core::LatestEventPass::kRetryInterval + milliseconds(50));
+        return run_queued();
+    }
+    std::size_t snapshots() const
+    {
+        return static_cast<std::size_t>(std::count_if(log.begin(), log.end(),
+            [](const std::string& e) { return e.rfind("P:", 0) == 0; }));
     }
 
     std::vector<std::string> deltas() const
@@ -191,9 +226,9 @@ TEST(TipCachesAfterRefresh, TheCachesRunAfterTheRefreshAsTheirOwnHandler)
     EXPECT_EQ(r.mi->rest_current_merged_payouts().count("addr_" + short16(r.tip)), 1u);
 }
 
-// (ii) Two events before either handler ran: one cache pass each, in event
-// order; the last state is the last tip's.
-TEST(TipCachesAfterRefresh, TwoQueuedEventsEachRefreshTheCachesInOrder)
+// (ii) Two events before either handler ran: one cache pass, the latest
+// event's. The first event's handler runs nothing.
+TEST(TipCachesAfterRefresh, TwoQueuedEventsRunOnePassForTheLatest)
 {
     Rig r;
     r.tip = tip_hex('a');
@@ -204,8 +239,9 @@ TEST(TipCachesAfterRefresh, TwoQueuedEventsEachRefreshTheCachesInOrder)
     EXPECT_TRUE(r.deltas().empty()) << "no cache pass inside either call";
 
     r.run_queued();
-    EXPECT_EQ(r.deltas(), (std::vector<std::string>{short16(tip_hex('a')), short16(tip_hex('b'))}))
-        << "one delta precompute per event, in event order";
+    EXPECT_EQ(r.deltas(), std::vector<std::string>{short16(tip_hex('b'))})
+        << "one delta precompute, the latest event's";
+    EXPECT_EQ(r.snapshots(), 1u) << "the live tip's PPLNS snapshot is computed once";
     EXPECT_TRUE(r.snapshot_cached(tip_hex('b')));
     const auto merged = r.mi->rest_current_merged_payouts();
     EXPECT_EQ(merged.count("addr_" + short16(tip_hex('b'))), 1u) << merged.dump();
@@ -244,6 +280,95 @@ TEST(TipCachesAfterRefresh, AWindowBuiltBeforeTheSnapshotIsDroppedAfterIt)
         << "a window body built before the tip's PPLNS snapshot outlived the cache pass";
 }
 
+// (iv) The pass finds the sharechain busy (a think() cycle took the tracker
+// lock between the refresh and the handler): no feed is asked, every cache
+// keeps its last complete state, and the pass runs again once the retry
+// interval is over.
+TEST(TipCachesAfterRefresh, ABusySharechainKeepsTheCachesAndThePassRunsAgain)
+{
+    Rig r;
+    r.tip = tip_hex('a');
+    r.ws->trigger_work_refresh_debounced();
+    r.run_queued();
+    ASSERT_TRUE(r.snapshot_cached(tip_hex('a')));
+    ASSERT_EQ(r.deltas(), std::vector<std::string>{short16(tip_hex('a'))});
+
+    past_debounce_window();
+    r.tip = tip_hex('b');
+    r.ws->trigger_work_refresh_debounced();   // the refresh: the lock is free
+    const auto snapshots_before = r.snapshots();
+    r.busy = true;                            // a think() cycle holds it
+    r.run_queued();
+    EXPECT_EQ(r.deltas().size(), 1u) << "the delta feed was asked on a busy sharechain";
+    EXPECT_EQ(r.snapshots(), snapshots_before) << "the payouts feed was asked on a busy sharechain";
+    const auto merged = r.mi->rest_current_merged_payouts();
+    EXPECT_EQ(merged.count("addr_" + short16(tip_hex('a'))), 1u)
+        << "the previous complete PPLNS state stays: " << merged.dump();
+
+    r.run_retry();                            // still busy: the pass waits again
+    EXPECT_EQ(r.deltas().size(), 1u);
+    EXPECT_FALSE(r.snapshot_cached(tip_hex('b')));
+
+    r.busy = false;                           // the cycle is over
+    r.run_retry();
+    ASSERT_TRUE(r.snapshot_cached(tip_hex('b')))
+        << "the tip's PPLNS snapshot was never taken after a busy pass";
+    EXPECT_EQ(r.deltas(), (std::vector<std::string>{short16(tip_hex('a')), short16(tip_hex('b'))}));
+    EXPECT_EQ(r.mi->rest_sharechain_delta(short16(tip_hex('b'))).value("since", std::string{}),
+              short16(tip_hex('b')))
+        << "the delta cache holds a busy feed's answer";
+    const auto w = r.window();
+    EXPECT_EQ(w["best_hash"], short16(tip_hex('b')));
+    EXPECT_TRUE(w["pplns"].get<bool>());
+
+    const auto passes = r.snapshots();
+    r.run_retry();
+    EXPECT_EQ(r.snapshots(), passes) << "a completed pass ran again";
+}
+
+// (v) The sharechain turns busy inside the pass (the cycle takes the lock
+// between two feeds): the answers of that pass may be busy ones, so it runs
+// again and replaces them.
+TEST(TipCachesAfterRefresh, ASharechainBusyInsideThePassRunsItAgain)
+{
+    Rig r;
+    r.tip = tip_hex('a');
+    r.ws->trigger_work_refresh_debounced();
+    r.busy_from_snapshot = true;
+    r.run_queued();
+    r.busy_from_snapshot = false;
+    ASSERT_TRUE(r.busy);
+
+    r.busy = false;
+    r.run_retry();
+    EXPECT_TRUE(r.snapshot_cached(tip_hex('a')))
+        << "a pass that met a busy feed was not run again";
+    EXPECT_EQ(r.mi->rest_sharechain_delta(short16(tip_hex('a'))).value("since", std::string{}),
+              short16(tip_hex('a')))
+        << "the delta cache holds a busy feed's answer";
+}
+
+// A later event while a busy pass waits: the waiting pass runs nothing, the
+// later event's does the work once.
+TEST(TipCachesAfterRefresh, AWaitingRetryOfAnEarlierEventRunsNothing)
+{
+    Rig r;
+    r.tip = tip_hex('a');
+    r.ws->trigger_work_refresh_debounced();
+    r.busy = true;
+    r.run_queued();                           // a's pass waits to retry
+    r.busy = false;
+
+    past_debounce_window();                   // a's retry is due
+    r.tip = tip_hex('b');
+    r.ws->trigger_work_refresh_debounced();
+    r.run_queued();
+    r.run_retry();
+    EXPECT_EQ(r.deltas(), std::vector<std::string>{short16(tip_hex('b'))});
+    EXPECT_EQ(r.snapshots(), 1u);
+    EXPECT_TRUE(r.snapshot_cached(tip_hex('b')));
+}
+
 // A handler still queued when the server goes away runs nothing. The server
 // is not started: the only handler left on the loop is the tip-cache pass.
 TEST(TipCachesAfterRefresh, AQueuedHandlerOfAServerThatIsGoneRunsNothing)
@@ -252,6 +377,22 @@ TEST(TipCachesAfterRefresh, AQueuedHandlerOfAServerThatIsGoneRunsNothing)
     r.tip = tip_hex('a');
     r.ws->trigger_work_refresh_debounced();
     r.ws.reset();
-    r.run_queued();
+    EXPECT_GE(r.run_queued(), 1u) << "no tip-cache handler was queued: nothing was tested";
     EXPECT_TRUE(r.deltas().empty());
+    EXPECT_EQ(r.snapshots(), 0u);
+}
+
+// The same for a busy pass waiting to retry.
+TEST(TipCachesAfterRefresh, AWaitingRetryOfAServerThatIsGoneRunsNothing)
+{
+    Rig r(/*start_server=*/false);
+    r.tip = tip_hex('a');
+    r.ws->trigger_work_refresh_debounced();
+    r.busy = true;
+    EXPECT_GE(r.run_queued(), 1u);            // the pass waits to retry
+    r.busy = false;
+    r.ws.reset();
+    r.run_retry();
+    EXPECT_TRUE(r.deltas().empty());
+    EXPECT_EQ(r.snapshots(), 0u);
 }

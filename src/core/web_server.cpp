@@ -14966,7 +14966,7 @@ WebServer::WebServer(net::io_context& ioc, const std::string& address, uint16_t 
 
 WebServer::~WebServer()
 {
-    m_tip_caches_alive.reset();   // a tip-cache handler still queued runs nothing
+    m_tip_caches.reset();   // a tip-cache pass still queued or waiting runs nothing
     stop();
     // A stratum server's handler declines from here on.
     std::lock_guard<std::mutex> lk(stratum_http_gate_->mutex);
@@ -15220,26 +15220,38 @@ void WebServer::execute_debounced_work_refresh(core::RefreshCause cause)
     // the main loop (stratum submits, the next share batch) is not held
     // behind seconds of dashboard work. Nothing here feeds a job: the oracle
     // keeps no such work on its new-work path (p2pool work.py:1099,
-    // stratum.py:463). One handler per event, in event order, so every event
-    // still refreshes the caches once and the last one runs after the last
-    // refresh. Until it runs, the HTTP readers see the previous complete
-    // state of each cache (each is swapped under its own mutex).
+    // stratum.py:463). Until the pass runs, the HTTP readers see the previous
+    // complete state of each cache (each is swapped under its own mutex).
     post_tip_caches(std::move(prev_tip_hash), to_json(refreshed_tip).dump());
 }
 
 void WebServer::post_tip_caches(std::string prev_tip_hash, std::string sse_event)
 {
-    net::post(ioc_, [this, alive = std::weak_ptr<int>(m_tip_caches_alive),
-                     prev_tip_hash = std::move(prev_tip_hash),
-                     sse_event = std::move(sse_event)]() {
-        if (alive.expired())
-            return;   // the server is gone; its caches with it
-        run_tip_caches(prev_tip_hash, sse_event);
+    if (!m_tip_caches)
+        return;   // the server is being destroyed
+    // One pass, for the latest event (core/latest_event_pass.hpp). The pass
+    // snapshots the PPLNS of the LIVE tip: the handler of an event that a
+    // later one followed before it ran would compute the later tip's snapshot
+    // a second time and push a tip the miners have already left. It runs
+    // nothing; the later event's handler, queued behind it, does the pass.
+    m_tip_caches->schedule([this, prev_tip_hash = std::move(prev_tip_hash),
+                            sse_event = std::move(sse_event)]() {
+        return run_tip_caches(prev_tip_hash, sse_event);
     });
 }
 
-void WebServer::run_tip_caches(const std::string& prev_tip_hash, const std::string& sse_event)
+bool WebServer::run_tip_caches(const std::string& prev_tip_hash, const std::string& sse_event)
 {
+    // The feeds read the tracker through a try-lock. A best-share change
+    // calls the refresh where the lock is free (a node's IO phase); this
+    // handler runs after that phase, and a think() cycle dispatched in between
+    // holds the lock exclusively: the tip feed then answers without a hash and
+    // the other feeds answer {}. A busy answer is not a cache refresh: nothing
+    // runs, no cache is dropped, nothing is pushed, and the pass runs again
+    // LatestEventPass::kRetryInterval later.
+    if (mining_interface_->tip_feed_busy())
+        return false;
+
     // Cache PPLNS snapshot for this tip (each share gets unique PPLNS)
     mining_interface_->cache_pplns_at_tip();
 
@@ -15256,10 +15268,17 @@ void WebServer::run_tip_caches(const std::string& prev_tip_hash, const std::stri
     // tip notification — this single-entry cache gives ~100% hit rate.
     mining_interface_->precompute_delta(prev_tip_hash);
 
+    // A think() cycle that took the lock inside the pass: some of the answers
+    // above may be a busy feed's. The pass runs again and replaces them; the
+    // push waits for that run.
+    if (mining_interface_->tip_feed_busy())
+        return false;
+
     // Push SSE event to RealTime subscribers: the tip this event refreshed
-    // the work for, one push per event.
+    // the work for, one push per completed pass.
     if (mining_interface_->sse_subscriber_count() > 0)
         mining_interface_->sse_push(sse_event);
+    return true;
 }
 
 void WebServer::trigger_work_refresh_debounced(core::RefreshCause cause)

@@ -47,6 +47,7 @@
 #include <core/graph_history.hpp>
 #include <core/pool_luck.hpp>
 #include <core/template_refresh.hpp>
+#include <core/latest_event_pass.hpp>
 
 // Forward declaration for merged mining integration
 namespace c2pool { namespace merged { class MergedMiningManager; } }
@@ -375,6 +376,13 @@ public:
     // rest_sharechain_tip() inside the server — no stringly-typed field
     // lookups, and the optional forces the caller to handle "no tip".
     std::optional<SharechainTip> get_sharechain_tip();
+    /// The tip feed answered for a busy sharechain: a tip without a hash (the
+    /// LTC / DASH feeds' tracker try-lock miss; the other tip-driven feeds
+    /// then answer {}). No tip at all is an empty sharechain, not a busy one.
+    bool tip_feed_busy() {
+        const auto tip = get_sharechain_tip();
+        return tip && tip->hash.empty();
+    }
     nlohmann::json rest_sharechain_delta(const std::string& since_hash);
 
     // p2pool-compatible legacy REST endpoints (enable original p2pool dashboards)
@@ -3463,9 +3471,11 @@ class WebServer
     std::chrono::steady_clock::time_point m_last_work_refresh{};  // last executed refresh
     std::string m_last_refresh_tip_hash;  // sharechain tip at last executed refresh
     core::RefreshCause m_work_refresh_pending_cause = core::RefreshCause::share;  // the trailing refresh's
-    // Expires with the server: a tip-cache handler (post_tip_caches) queued
-    // on ioc_ checks it before touching the server.
-    std::shared_ptr<int> m_tip_caches_alive = std::make_shared<int>(0);
+    // The tip-cache pass of the latest refresh (post_tip_caches), on ioc_.
+    // Reset first in the destructor: a pass still queued, or waiting to retry,
+    // then runs nothing.
+    std::unique_ptr<core::LatestEventPass> m_tip_caches =
+        std::make_unique<core::LatestEventPass>(ioc_);
 
     // Transaction-triggered refresh (trigger_work_refresh_mempool, #2137 S1):
     // the pacer (core/template_refresh.hpp) and its timer. Every rebuild,
@@ -3622,9 +3632,11 @@ private:
     // caches + SSE). Runs on the leading edge and on the trailing coalesced timer.
     void execute_debounced_work_refresh(core::RefreshCause cause);
     // Queue one event's tip caches (window, PPLNS, delta, SSE) as their own
-    // handler on ioc_, after the refresh that notified the miners.
+    // handler on ioc_, after the refresh that notified the miners. Only the
+    // latest event's pass runs.
     void post_tip_caches(std::string prev_tip_hash, std::string sse_event);
-    void run_tip_caches(const std::string& prev_tip_hash, const std::string& sse_event);
+    // False: the tip feed was busy before or after the pass. Run it again.
+    bool run_tip_caches(const std::string& prev_tip_hash, const std::string& sse_event);
     // Arm the transaction-triggered refresh timer for `at`.
     void arm_tx_refresh_timer(core::TxRefreshPacer::clock::time_point at);
 };
