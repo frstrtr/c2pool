@@ -384,15 +384,21 @@
     // other entry gets a private card ("connect_note" overrides its text), so
     // the page never advertises an address its deployment did not publish.
     var STRATUM_RE = /^stratum\+(tcp|ssl):\/\/[A-Za-z0-9.-]{1,253}:[0-9]{1,5}$/;
+    function stratumHostOf(ni) {
+        // The configured host name, else external_ip when it is an address
+        // (not 0.0.0.0), else the page's own host.
+        if (ni && typeof ni.external_host === 'string' && ni.external_host)
+            return ni.external_host;
+        if (ni && typeof ni.external_ip === 'string' && ni.external_ip && ni.external_ip !== '0.0.0.0')
+            return ni.external_ip;
+        return window.location.hostname;
+    }
     function stratumOf(p, ni) {
         if (typeof p.stratum === 'string') return STRATUM_RE.test(p.stratum) ? p.stratum : null;
         if (p.connect !== true || !ni) return null;
         var port = Number(ni.worker_port);
         if (!(port > 0 && port < 65536)) return null;
-        var host = (typeof ni.external_host === 'string' && ni.external_host)
-            ? ni.external_host
-            : (typeof ni.external_ip === 'string' && ni.external_ip && ni.external_ip !== '0.0.0.0')
-                ? ni.external_ip : window.location.hostname;
+        var host = stratumHostOf(ni);
         var u = 'stratum+tcp://' + host + ':' + port;
         return STRATUM_RE.test(u) ? u : null;
     }
