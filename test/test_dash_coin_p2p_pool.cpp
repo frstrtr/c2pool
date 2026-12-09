@@ -3636,6 +3636,89 @@ TEST(DashCoinP2PServiceFlags, main_dash_feeds_the_ibd_flag_on_every_header_tip_c
         << "the tip-changed callback must feed !is_initial_block_download() to the coin client";
 }
 
+// main_dash sets the flag nowhere else: not at startup and not after
+// HeaderChain::init() loads the store. Dash Core's only
+// SetServiceFlagsIBDCache caller is UpdatedBlockTip (net_processing.cpp:2281),
+// which is sent only when blocks were connected (validation.cpp:3826 and
+// 3833-3836); PeerManagerImpl has no InitializeCurrentBlockTip handler.
+TEST(DashCoinP2PServiceFlags, main_dash_sets_the_ibd_flag_only_on_a_header_tip_change)
+{
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const std::string src = ss.str();
+
+    const std::string setter = "set_initial_block_download_completed(";
+    size_t setters = 0;
+    for (auto at = src.find(setter); at != std::string::npos; at = src.find(setter, at + 1))
+        ++setters;
+    EXPECT_EQ(setters, 1u) << "the tip-changed callback is the only writer";
+
+    const auto cb = src.find("header_chain->set_on_tip_changed(");
+    ASSERT_NE(cb, std::string::npos);
+    const auto end = src.find("\n            });", cb);
+    ASSERT_NE(end, std::string::npos);
+    const auto set = src.find(setter);
+    EXPECT_TRUE(cb < set && set < end) << "and that writer is inside the callback";
+}
+
+// ── warm restart: the flag waits for the first header tip change ─────────
+//
+// A restarted process starts with the flag false (protocol.cpp:12), and only
+// a header tip change sets it (the two pins above). So after a restart, until
+// the first header tip change, an outbound non-protected peer that offers
+// only NODE_NETWORK_LIMITED is disconnected and held off the dial plan for
+// NO_BLOCK_SERVICE_BACKOFF_SEC, even when the stored tip is fresh and
+// HeaderChain::is_initial_block_download() would already answer false
+// (DashHeaderChainIbd.WarmRestartOnAFreshStoredTipIsOutOfIbdAtTheFirstQuery).
+// Dash Core behaves the same way (net_processing.cpp:2281; validation.cpp:3826
+// and 3833-3836).
+TEST(DashCoinP2PServiceFlags, warm_restart_requires_node_network_until_the_first_tip_change)
+{
+    ServiceRig rig;
+    rig.client.set_initial_block_download_completed(false);   // a new process
+    // What main_dash's tip-changed callback does with the header chain's
+    // is_initial_block_download() answer (pinned above).
+    const auto on_header_tip_change = [&rig](bool initial_block_download) {
+        rig.client.set_initial_block_download_completed(!initial_block_download);
+    };
+
+    // Before the first header tip change.
+    const NetService limited = PoolRig::peer_addr(1);
+    const NetService network = PoolRig::peer_addr(2);
+    rig.handshake_at(limited, SVC_LIMITED_ONLY, /*height=*/5000);
+    EXPECT_TRUE(rig.flagged(limited)) << "NODE_NETWORK_LIMITED only, before the first tip change";
+    EXPECT_EQ(rig.count(limited, "verack"), 0u);
+    EXPECT_FALSE(rig.handshaked(limited));
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 1u);
+    const int64_t at = rig.fake_now;
+    rig.handshake_at(network, SVC_NETWORK, /*height=*/5000);
+    EXPECT_FALSE(rig.flagged(network));
+    EXPECT_TRUE(rig.handshaked(network));
+    EXPECT_TRUE(rig.is_primary(network));
+
+    // The first header tip change, on a tip within the max tip age.
+    on_header_tip_change(/*initial_block_download=*/false);
+    ASSERT_TRUE(rig.client.initial_block_download_completed());
+
+    const NetService later = PoolRig::peer_addr(3);
+    rig.handshake_at(later, SVC_LIMITED_ONLY, /*height=*/5001);
+    EXPECT_FALSE(rig.flagged(later)) << "NODE_NETWORK_LIMITED only, after the first tip change";
+    EXPECT_EQ(rig.count(later, "verack"), 1u);
+    EXPECT_TRUE(rig.handshaked(later));
+    EXPECT_FALSE(rig.client.rotation_cooled_for_test(later.to_string()));
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 1u);
+
+    // The peer dropped before it stays off the dial plan for the whole backoff.
+    rig.run_seconds(1);
+    EXPECT_EQ(rig.client.peer_session(limited.to_string()), nullptr);
+    rig.fake_now = at + CoinClient<dash::Config>::NO_BLOCK_SERVICE_BACKOFF_SEC - 1;
+    EXPECT_TRUE(rig.client.rotation_cooled_for_test(limited.to_string()));
+    rig.fake_now = at + CoinClient<dash::Config>::NO_BLOCK_SERVICE_BACKOFF_SEC;
+    EXPECT_FALSE(rig.client.rotation_cooled_for_test(limited.to_string()));
+}
+
 // ── (b) a redundant version: net_processing.cpp:3944-3948 ────────────────
 //
 // A version after the accepted one is logged and ignored: no misbehaviour,

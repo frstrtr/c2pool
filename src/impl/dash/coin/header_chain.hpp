@@ -917,8 +917,8 @@ public:
         return (now - it->second.header.m_timestamp) < 86400; // 24 hours
     }
 
-    /// Dash Core max_tip_age default (DEFAULT_MAX_TIP_AGE, 6 h on Dash,
-    /// kernel/chainstatemanager_opts.h:18).
+    /// Dash Core max_tip_age default: DEFAULT_MAX_TIP_AGE{6h} (v24.0.2
+    /// src/kernel/chainstatemanager_opts.h:18).
     static constexpr int64_t IBD_MAX_TIP_AGE_SEC = 6 * 60 * 60;
 
     /// Dash Core Chainstate::IsInitialBlockDownload (validation.cpp:1981-2003)

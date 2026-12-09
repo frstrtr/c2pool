@@ -570,8 +570,8 @@ TEST(DashChainRpc, SyncStatusMatchesHeaderChainIsSynced) {
 }
 
 // Dash Core Chainstate::IsInitialBlockDownload (validation.cpp:1981-2003) on
-// the header tip, with Dash's max tip age default (DEFAULT_MAX_TIP_AGE, 6 h,
-// kernel/chainstatemanager_opts.h:18): in the initial block download while the
+// the header tip, with Dash's max tip age default (DEFAULT_MAX_TIP_AGE{6h},
+// v24.0.2 src/kernel/chainstatemanager_opts.h:18): in the initial block download while the
 // tip time is more than 6 h before the chain's clock (validation.cpp:1998
 // compares with <), then out of it for good (the m_cached_finished_ibd latch).
 // main_dash feeds this to the coin client on every header tip change
@@ -1510,6 +1510,71 @@ TEST(DashHeaderChainAnchor, StoredTipOffTheAnchorIsReselectedAtLoad)
         ASSERT_TRUE(hc.tip().has_value());
         EXPECT_EQ(hc.height(), K) << "the re-selected tip must be durable";
         EXPECT_EQ(hc.tip()->hash, n.hash[K]);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ── A warm restart on a fresh stored tip (Dash Core v24.0.2). ──
+// main_dash starts its header chain as this test reopens it: the
+// HeaderChain(params, <datadir>/dash_headers) constructor, then init()
+// (load_from_db, then reselect_anchored_tip). Loading the store is not a tip
+// change, and main_dash calls is_initial_block_download() only from its
+// tip-changed callback. Asked on the loaded tip, is_initial_block_download()
+// is false at the first call when that tip is within the max tip age, and the
+// answer is latched (validation.cpp:1981-2003). A stale stored tip is in the
+// initial block download. The coin client's flag is a separate matter: like
+// Dash Core's (net_processing.cpp:2281, fed only by UpdatedBlockTip, which is
+// sent only when blocks were connected, validation.cpp:3826 and 3833-3836) it
+// stays false until the first header tip change; see test_dash_coin_p2p_pool
+// DashCoinP2PServiceFlags.warm_restart_requires_node_network_until_the_first_tip_change.
+TEST(DashHeaderChainIbd, WarmRestartOnAFreshStoredTipIsOutOfIbdAtTheFirstQuery)
+{
+    constexpr uint32_t A = 40, K = 50;
+    AnchoredNet n = make_anchored_net(K, A);
+    const int64_t tip_time = n.hdr[K].m_timestamp;
+
+    const auto dir = std::filesystem::temp_directory_path()
+        / ("c2pool-hc-ibd-warm-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const std::string db = (dir / "dash_headers").string();
+
+    // The node ran and synced its store up to a live tip.
+    {
+        HeaderChain hc(n.params, db);
+        ASSERT_TRUE(hc.init());
+        resync_from_locator(hc, n, K);
+        ASSERT_EQ(hc.height(), K);
+    }
+
+    // Restarted one block interval later.
+    {
+        HeaderChain hc(n.params, db);
+        set_test_clock(hc, tip_time + 150);
+        int tip_changes = 0;
+        hc.set_on_tip_changed([&](const uint256&, uint32_t, const uint256&, uint32_t, bool) {
+            ++tip_changes;
+        });
+        ASSERT_TRUE(hc.init());
+        ASSERT_TRUE(hc.tip().has_value());
+        EXPECT_EQ(hc.height(), K) << "the stored tip is loaded";
+        EXPECT_EQ(hc.tip()->hash, n.hash[K]);
+        EXPECT_EQ(tip_changes, 0) << "loading the store is not a header tip change";
+
+        EXPECT_FALSE(hc.is_initial_block_download())
+            << "a fresh loaded tip is out of the initial block download at the first call";
+        set_test_clock(hc, tip_time + 100 * 60 * 60);
+        EXPECT_FALSE(hc.is_initial_block_download()) << "and the answer is latched";
+        EXPECT_EQ(tip_changes, 0);
+    }
+
+    // Restarted after more than the max tip age: in the initial block download.
+    {
+        HeaderChain hc(n.params, db);
+        set_test_clock(hc, tip_time + HeaderChain::IBD_MAX_TIP_AGE_SEC + 1);
+        ASSERT_TRUE(hc.init());
+        EXPECT_EQ(hc.height(), K);
+        EXPECT_TRUE(hc.is_initial_block_download());
     }
     std::filesystem::remove_all(dir);
 }
