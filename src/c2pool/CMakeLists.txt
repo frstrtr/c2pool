@@ -543,18 +543,29 @@ add_test(NAME bip110_m2_workshape_kat COMMAND bip110_m2_workshape_kat)
 # Also (17) the work a miner gets on an EMPTY share chain with mempool serving
 # on: a real core::StratumServer on 127.0.0.1, an empty ShareTracker behind the
 # PPLNS producer; with a priced tx the sharechain job is mineable and
-# coinbase-only.
+# coinbase-only. (18) a stratum submit mints the genesis share through the
+# production seams (mint_submitted_share / job_ref_hash) on a real Node.
 # Also (19): with the share chain on, a job waits for the miner's login, an
 # empty login is refused, and a share on either arm carries the payout its
 # job's coinbase ref committed.
+# Also (22): the node's own orphan/DOA report (stale_info): the ledger, and a
+# real Node whose job after an orphan commits 253 and whose share carries it.
 add_executable(bip110_m3_serving_kat
     bip110_m3_serving_kat.cpp
     bip110_relay_template_kat.cpp
     bip110_template_finality_kat.cpp
+    bip110_stale_info_kat.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
+    # (18) a real bip110::pool::Node behind the production sharechain seams.
+    ${CMAKE_SOURCE_DIR}/src/impl/bip110/pool/node.cpp
+    ${CMAKE_SOURCE_DIR}/src/impl/bip110/pool/protocol_actual.cpp
 )
-target_compile_definitions(bip110_m3_serving_kat PRIVATE __C2POOL_COIN_BIP110__=1)
+# C2POOL_BIP110_TEST_SEAMS: PoolConfig::override_max_target exists (an easier
+# share floor for (18)). Test targets only; main_bip110.cpp refuses to compile
+# with it. Every TU of this target sees the same max_target().
+target_compile_definitions(bip110_m3_serving_kat PRIVATE __C2POOL_COIN_BIP110__=1 C2POOL_BIP110_TEST_SEAMS=1
+    BIP110_STALE_KAT_SRC="${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(bip110_m3_serving_kat
     bip110_coin
     c2pool_payout
