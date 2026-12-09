@@ -2,13 +2,18 @@
 #pragma once
 
 // What c2pool-bip110 --run reaches out to: coin P2P discovery, the coin P2P
-// inbound listener (:8333) and the sharechain's default beacon seeds.
+// inbound listener (:8333), the sharechain's default beacon seeds and the
+// sharechain listener (:9337, with --bip110-sharechain).
 //
 // --run with neither --peer nor --coin-p2p-discover turns discovery on (a
 // node with no peer source would never sync). --offline (alias
 // --no-discovery) turns all of it off: no discovery, no inbound listener, no
 // default beacon dial; only the peers named with --peer and
-// --sharechain-addnode are dialed (LAN / regtest test setups).
+// --sharechain-addnode are dialed (LAN / regtest test setups). The sharechain
+// listener binds under --offline only when its port is given; c2pool-bip110
+// has no flag for that port, so with --offline it never binds (Dash Core's
+// -connect sets -listen=0 unless -listen is given, v24.0.5
+// src/init.cpp:1021-1027).
 
 #include <cstddef>
 
@@ -28,6 +33,7 @@ struct NetworkPlan
     bool discover = false;           // coin P2P discovery (DNS / fixed / HTTP seeds, addrman dials)
     bool inbound_listener = false;   // coin P2P listener on 0.0.0.0:8333
     bool sharechain_beacon = false;  // dial the default beacon seeds (no --sharechain-addnode)
+    bool sharechain_listener = false; // bind the sharechain listener (:9337)
     bool discover_ignored = false;   // --coin-p2p-discover given with --offline (ignored)
 };
 
@@ -41,6 +47,7 @@ inline NetworkPlan plan_network(const NetworkPlanInputs& in)
     p.discover = in.coin_p2p_discover || in.explicit_peers == 0;
     p.inbound_listener = p.discover;
     p.sharechain_beacon = in.sharechain_addnodes == 0;
+    p.sharechain_listener = true;
     return p;
 }
 

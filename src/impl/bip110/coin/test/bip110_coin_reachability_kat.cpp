@@ -357,6 +357,33 @@ void t8_offline_network_plan()
 #endif
 }
 
+// t9 — --offline binds no sharechain listener (:9337): its port is given by
+// no flag, so the explicit-port exception never applies. Without --offline the
+// listener is bound as before; main_bip110's one bind follows the plan.
+void t9_offline_sharechain_listener()
+{
+    using bip110::coin::plan_network;
+    CHECK(plan_network({false, false, 0, 0}).sharechain_listener);
+    CHECK(plan_network({false, false, 1, 1}).sharechain_listener);
+    CHECK(!plan_network({false, true, 0, 0}).sharechain_listener);
+    CHECK(!plan_network({true, true, 2, 1}).sharechain_listener);
+#ifdef BIP110_MAIN_SRC
+    std::ifstream in(BIP110_MAIN_SRC);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const std::string src = ss.str();
+    CHECK(!src.empty());
+    const std::string bind_call = "core::Server::listen(bip110::pool::PoolConfig::P2P_PORT)";
+    const auto guard = src.find("if (sharechain_listener)\n            node_raw->" + bind_call + ";");
+    const auto bind = src.find(bind_call);
+    CHECK(guard != std::string::npos);
+    CHECK(bind != std::string::npos && bind > guard);              // the one bind sits under the guard
+    CHECK(src.find(bind_call, bind + 1) == std::string::npos);     // and there is no other
+    CHECK(src.find("offline,\n                            plan.sharechain_listener);") != std::string::npos);
+    CHECK(src.find("mi->set_p2p_port(sharechain_enabled && sharechain_listener") != std::string::npos);
+#endif
+}
+
 } // namespace
 
 int main()
@@ -370,6 +397,7 @@ int main()
     t6_relay_fresh_batch();
     t7_seam_wiring_compile_proof();
     t8_offline_network_plan();
+    t9_offline_sharechain_listener();
 
     if (g_failures) {
         std::cerr << "\nbip110_coin_reachability_kat: " << g_failures << " CHECK(s) FAILED\n";
