@@ -36,6 +36,26 @@ std::string slurp(const std::string& path)
     return ss.str();
 }
 
+// The end of the brace block opened at the first '{' at or after `at`.
+std::size_t block_end(const std::string& s, std::size_t at)
+{
+    int depth = 0;
+    for (auto i = s.find('{', at); i < s.size(); ++i) {
+        if (s[i] == '{') ++depth;
+        else if (s[i] == '}' && --depth == 0) return i;
+    }
+    return std::string::npos;
+}
+
+// Every occurrence of `call` lies inside [open, close].
+bool all_inside(const std::string& s, const std::string& call, std::size_t open, std::size_t close)
+{
+    std::size_t n = 0;
+    for (auto at = s.find(call); at != std::string::npos; at = s.find(call, at + 1), ++n)
+        if (at < open || at > close) return false;
+    return n > 0;
+}
+
 std::size_t count_of(const std::string& s, const std::string& needle)
 {
     std::size_t n = 0;
@@ -100,6 +120,16 @@ TEST(LtcNetworkPlan, MainLtcRunsOnThePlan)
               std::string::npos);
     const auto plan_at = s.find("const ltc::NetworkPlan net_plan = ltc::plan_network(");
     ASSERT_NE(plan_at, std::string::npos);
+    const auto overlay = s.find("if (rc.file_set(\"coin_p2p.offline\") && rc.get_string(\"coin_p2p.offline\").value_or(\"\") == \"true\") offline = true;");
+    ASSERT_NE(overlay, std::string::npos) << "the settings-file key coin_p2p.offline is applied";
+    EXPECT_LT(overlay, plan_at);
+    // No public-IP probe offline; /node_info reports a port only when one is bound.
+    EXPECT_NE(s.find("if (!offline)\n                web_server.get_mining_interface()->auto_detect_external_info();"),
+              std::string::npos);
+    EXPECT_EQ(count_of(s, "auto_detect_external_info();"), 1u);
+    EXPECT_NE(s.find("net_plan.sharechain_listener ? static_cast<uint16_t>(p2p_port) : uint16_t{0});"), std::string::npos);
+    EXPECT_NE(s.find("if (net_plan.sharechain_listener)\n                LOG_INFO << \"Enhanced C2Pool sharechain node started successfully on port \""),
+              std::string::npos);
     EXPECT_NE(s.find("offline, /*sharechain_port_set=*/cli_explicit.count(\"p2p_port\") > 0 || p2p_port_from_config});",
                      plan_at), std::string::npos);
     EXPECT_NE(s.find("LOG_INFO << \"offline: coin P2P discovery off, no coin inbound listener", plan_at),
@@ -113,6 +143,9 @@ TEST(LtcNetworkPlan, MainLtcRunsOnThePlan)
     const auto ltc_seeds = s.find("if (net_plan.coin_discover) {\n                    pm.set_dns_seeds(");
     ASSERT_NE(ltc_seeds, std::string::npos);
     EXPECT_EQ(count_of(s, "pm.set_dns_seeds("), 1u) << "no unguarded LTC seed wiring";
+    const auto ltc_seeds_end = block_end(s, ltc_seeds);
+    for (const char* call : {"pm.set_dns_seeds(", "pm.set_fixed_seeds(", "pm.set_http_peer_seeds("})
+        EXPECT_TRUE(all_inside(s, call, ltc_seeds, ltc_seeds_end)) << call << " outside the guard";
 
     // The merged broadcasters: discovery off, no seeds.
     EXPECT_NE(s.find("if (ltc::broadcaster_discovery_off(net_plan.merged_discover,\n"
@@ -122,9 +155,11 @@ TEST(LtcNetworkPlan, MainLtcRunsOnThePlan)
     const auto merged_seeds = s.find("if (net_plan.merged_discover) {\n"
                                      "                                if (cfg.symbol == \"DOGE\" || cfg.symbol == \"doge\") {");
     ASSERT_NE(merged_seeds, std::string::npos);
-    EXPECT_EQ(s.find("broadcaster->peer_manager().set_dns_seeds("),
-              s.find("broadcaster->peer_manager().set_dns_seeds(", merged_seeds))
-        << "every merged seed wiring sits inside the guard";
+    const auto merged_seeds_end = block_end(s, merged_seeds);
+    for (const char* call : {"broadcaster->peer_manager().set_dns_seeds(",
+                             "broadcaster->peer_manager().set_fixed_seeds(",
+                             "broadcaster->peer_manager().set_http_peer_seeds("})
+        EXPECT_TRUE(all_inside(s, call, merged_seeds, merged_seeds_end)) << call << " outside the guard";
 
     // The sharechain: no default seed, named only, guarded binds.
     EXPECT_NE(s.find("if (settings->m_testnet || !net_plan.sharechain_default_seeds)\n"

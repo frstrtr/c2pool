@@ -2504,6 +2504,7 @@ int main(int argc, char* argv[]) {
         if (rc.file_set("money.give_author_pct"))    dev_donation   = rc.get_double("money.give_author_pct").value_or(dev_donation);
         if (rc.file_set("money.node_owner_address")) node_owner_address = rc.get_string("money.node_owner_address").value_or(node_owner_address);
         if (rc.file_set("money.payout_address"))     payout_address = rc.get_string("money.payout_address").value_or(payout_address);
+        if (rc.file_set("coin_p2p.offline") && rc.get_string("coin_p2p.offline").value_or("") == "true") offline = true;   // --offline
         if (rc.file_set("sharechain.v3601_activation_time") && !cli_explicit.count("v3601_activation_time")) {
             if (const auto v = rc.get_i64("sharechain.v3601_activation_time"); v && *v >= 0)
                 v3601_activation_time = static_cast<uint64_t>(*v);
@@ -3155,7 +3156,9 @@ int main(int argc, char* argv[]) {
                 []() { return c2pool::config_endpoint::catalog_schema_json(); });
             web_server.get_mining_interface()->set_cors_origin(http_cors_origin);
             web_server.get_mining_interface()->set_worker_port(static_cast<uint16_t>(stratum_port));
-            web_server.get_mining_interface()->set_p2p_port(static_cast<uint16_t>(p2p_port));
+            // 0 when the sharechain binds no listener (--offline).
+            web_server.get_mining_interface()->set_p2p_port(
+                net_plan.sharechain_listener ? static_cast<uint16_t>(p2p_port) : uint16_t{0});
             if (!external_ip.empty())
                 web_server.get_mining_interface()->set_external_ip(external_ip);
 #ifdef C2POOL_VERSION
@@ -3165,7 +3168,9 @@ int main(int argc, char* argv[]) {
 #endif
             // Auto-detect public IP from external services
             // (non-blocking, detached threads). Only fetches if not configured.
-            web_server.get_mining_interface()->auto_detect_external_info();
+            // Not under --offline (it asks public web services).
+            if (!offline)
+                web_server.get_mining_interface()->auto_detect_external_info();
             web_server.set_dashboard_dir(dashboard_dir);
             if (!analytics_id.empty())
                 web_server.set_analytics_id(analytics_id);
@@ -12120,7 +12125,10 @@ int main(int argc, char* argv[]) {
             if (net_plan.sharechain_listener)   // --offline without --p2pool-port: no listener
                 enhanced_node->listen(p2p_port);
             
-            LOG_INFO << "Enhanced C2Pool sharechain node started successfully on port " << p2p_port;
+            if (net_plan.sharechain_listener)
+                LOG_INFO << "Enhanced C2Pool sharechain node started successfully on port " << p2p_port;
+            else
+                LOG_INFO << "Enhanced C2Pool sharechain node started with no listener (--offline)";
             LOG_INFO << "Features enabled:";
             LOG_INFO << "  ✓ Automatic difficulty adjustment";
             LOG_INFO << "  ✓ Real-time hashrate tracking";
