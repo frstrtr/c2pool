@@ -64,6 +64,7 @@
 #include <impl/dash/coin/rpc.hpp>          // dash::coin::NodeRPC — external-dashd submitblock arm (slice 3)
 #include <impl/dash/coin/work_source.hpp>   // dash::coin::select_dash_work -- embedded-gbt live-wire + dashd fallback (S8 capstone)
 #include <impl/dash/coin/rpc_conf.hpp>     // dash.conf creds resolution (rpcpassword off argv)
+#include <impl/dash/host_port_args.hpp>    // HOST:PORT / [HOST:]PORT argument split (#965)
 #include <impl/dash/coin/node_interface.hpp>
 #include <impl/dash/coin/p2p_client.hpp>   // dash::coin::p2p::CoinClient — OPT-IN coin-network dial (E1, --coin-p2p-connect)
 #include <impl/dash/coin/compact_mempool_provider.hpp> // dash::coin::CompactMempoolBinding — #968a cmpctblock short ids vs the embedded mempool
@@ -243,36 +244,10 @@ struct PeeringConfig {
                                            // (no addr-gossip dialing); no inbound listener unless --listen
 };
 
-// Parse "HOST:PORT" (PORT mandatory; IPv4/hostname single-colon form).
-bool parse_hostport(const std::string& str, NetService& out)
-{
-    const auto colon = str.rfind(':');
-    if (colon == std::string::npos || colon == 0 || colon + 1 >= str.size())
-        return false;
-    const std::string host = str.substr(0, colon);
-    const std::string pstr = str.substr(colon + 1);
-    if (pstr.find_first_not_of("0123456789") != std::string::npos) return false;
-    const long p = std::strtol(pstr.c_str(), nullptr, 10);
-    if (p <= 0 || p > 65535) return false;
-    out = NetService(host, static_cast<uint16_t>(p));
-    return true;
-}
-
-// Parse "[HOST:]PORT". Bare PORT keeps the caller-supplied default host.
-bool parse_listen(const std::string& str, std::string& host, uint16_t& port)
-{
-    const auto colon = str.rfind(':');
-    std::string pstr = (colon == std::string::npos) ? str : str.substr(colon + 1);
-    if (colon != std::string::npos) {
-        if (colon == 0) return false;
-        host = str.substr(0, colon);
-    }
-    if (pstr.empty() || pstr.find_first_not_of("0123456789") != std::string::npos) return false;
-    const long p = std::strtol(pstr.c_str(), nullptr, 10);
-    if (p <= 0 || p > 65535) return false;
-    port = static_cast<uint16_t>(p);
-    return true;
-}
+// "HOST:PORT" / "[V6]:PORT" (PORT mandatory) and "[HOST:]PORT" (bare PORT keeps
+// the caller-supplied default host): src/impl/dash/host_port_args.hpp (#965).
+using dash::parse_hostport;
+using dash::parse_listen;
 
 // ── E2d (#738): the release-pinned masternode-set trust anchor ────────────
 // Compiled INTO the binary (not loaded from disk) so a daemonless cold start
