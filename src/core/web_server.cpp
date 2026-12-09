@@ -11983,6 +11983,12 @@ nlohmann::json MiningInterface::rest_recent_merged_blocks()
     //   confirmations  the ledger row's last recorded count, as /recent_blocks
     //                  serves it; null for a block only the merged manager
     //                  holds (it keeps no count).
+    //   status         the ledger row's verdict ("pending" | "confirmed" |
+    //                  "orphaned" | "stale"), as /recent_blocks serves it;
+    //                  null for a block only the merged manager holds.
+    //   coinbase_txid  the ledger row's; null when it has none and for a
+    //                  block only the merged manager holds.
+    static const char* status_str[] = {"pending", "confirmed", "orphaned", "stale"};
     auto add_detail = [](nlohmann::json& j, const FoundBlock* own, uint64_t manager_value) {
         j["tx_count"] = own && own->tx_count ? nlohmann::json(*own->tx_count)
                                              : nlohmann::json(nullptr);
@@ -11991,6 +11997,10 @@ nlohmann::json MiningInterface::rest_recent_merged_blocks()
                                        : nlohmann::json(nullptr);
         j["confirmations"] = own ? nlohmann::json(own->confirmations)
                                  : nlohmann::json(nullptr);
+        j["status"] = own ? nlohmann::json(status_str[static_cast<int>(own->status)])
+                          : nlohmann::json(nullptr);
+        j["coinbase_txid"] = own && !own->coinbase_txid.empty() ? nlohmann::json(own->coinbase_txid)
+                                                                : nlohmann::json(nullptr);
     };
 
     std::set<std::string> served;

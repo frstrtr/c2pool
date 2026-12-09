@@ -635,3 +635,49 @@ TEST(FoundBlockRows, MergedDetailLeavesTheParentRowAlone)
     EXPECT_EQ(p.at("confirmations").get<uint32_t>(), 0u);
     mi.set_merged_mining_manager(nullptr);
 }
+
+// The ledger row's verdict and coinbase txid ride the merged row as
+// /recent_blocks serves them for a parent row: `status`, `coinbase_txid`.
+// `verified` stays the manager's word (accepted), which a ledger verdict can
+// contradict; `status` is the ledger's. A block only the manager holds has
+// neither: null.
+TEST(FoundBlockRows, MergedRowServesTheLedgersStatusAndCoinbaseTxid)
+{
+    boost::asio::io_context ioc;
+    c2pool::merged::MergedMiningManager mm{ioc};
+    auto accepted = peer_doge(kDogeBlock, static_cast<int>(kDogeHeight), kDogeValue);
+    accepted.is_local = true;                      // the manager's record of our own submit
+    mm.add_discovered_block(accepted);
+    mm.add_discovered_block(peer_doge(kDogePeerBlock, 6454801, kDogeValue));
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::LITECOIN);
+    mi.set_merged_mining_manager(&mm);
+    record_the_find(mi);
+
+    auto own = find_row(mi.rest_recent_merged_blocks(), "pow_hash", kDogeBlock);
+    ASSERT_TRUE(own.is_object());
+    ASSERT_TRUE(detail(own, "status").is_string()) << own.dump(1);
+    EXPECT_EQ(detail(own, "status").get<std::string>(), "pending");
+    EXPECT_TRUE(detail(own, "coinbase_txid").is_null()) << "no body seen yet";
+
+    const std::string txid(64, 'c');
+    mi.set_found_block_body(kDogeBlock, txid, 37u);
+    // The DOGE chain does not hold it: the ledger calls it orphaned, while
+    // the manager's verified (the daemon took the submit) stays true.
+    mi.add_chain_verify_fn("DOGE", [](const std::string&) { return -1; });
+    ASSERT_EQ(mi.run_block_verification_now(kDogeBlock), -1);
+    own = find_row(mi.rest_recent_merged_blocks(), "pow_hash", kDogeBlock);
+    EXPECT_EQ(detail(own, "status").get<std::string>(), "orphaned");
+    EXPECT_EQ(detail(own, "verified"), nlohmann::json(true));
+    ASSERT_TRUE(detail(own, "coinbase_txid").is_string()) << own.dump(1);
+    EXPECT_EQ(detail(own, "coinbase_txid").get<std::string>(), txid);
+    const auto fb = mi.rest_found_block(kDogeBlock);
+    EXPECT_EQ(detail(own, "status"), fb.at("status"));
+    EXPECT_EQ(detail(own, "coinbase_txid"), fb.at("coinbase_txid"));
+
+    const auto peer = find_row(mi.rest_recent_merged_blocks(), "pow_hash", kDogePeerBlock);
+    ASSERT_TRUE(peer.is_object());
+    EXPECT_TRUE(detail(peer, "status").is_null()) << peer.dump(1);
+    EXPECT_TRUE(detail(peer, "coinbase_txid").is_null()) << peer.dump(1);
+    mi.set_merged_mining_manager(nullptr);
+}
