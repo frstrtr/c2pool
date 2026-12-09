@@ -275,7 +275,8 @@ struct RoundSplit {
     double total{0.0};
     double needed{0.0};
     bool   partial{false};
-    bool   any{false};   ///< at least one segment
+    bool   any{false};            ///< at least one segment
+    bool   need_unknown{false};   ///< a segment with work has no need
 
     void add(const RoundSegment& seg)
     {
@@ -284,14 +285,16 @@ struct RoundSplit {
         total += seg.total;
         // Each segment needs the work of its own stretch of the round.
         needed += seg.needed;
+        need_unknown = need_unknown || (seg.total > 0.0 && !(seg.needed > 0.0));
         partial = partial || seg.partial;
         any = true;
     }
     /// The share of the work the round needed that the split covers; 0 when
-    /// the need is unknown (a round whose start the split did not see).
+    /// the need, or the need of any segment with work, is unknown (a walk
+    /// that did not see where its stretch began).
     double coverage() const
     {
-        if (!(needed > 0.0)) return 0.0;
+        if (need_unknown || !(needed > 0.0)) return 0.0;
         return std::min(1.0, total / needed);
     }
 };
@@ -412,9 +415,11 @@ inline MinerLuck miner_luck(const std::vector<RoundInput>& rows,
         }
         const RoundResult& r = res[static_cast<size_t>(part.row)];
         // A round's walk starts where the previous main-chain block's walk
-        // ended: without that block's segment the start is not known.
+        // ended. Without that block's segment, or with an empty one (a walk
+        // that did not run there), the start is not known.
         const bool prev_recorded = r.prev >= 0 && static_cast<size_t>(r.prev) < segments.size()
-            && segments[static_cast<size_t>(r.prev)];
+            && segments[static_cast<size_t>(r.prev)]
+            && segments[static_cast<size_t>(r.prev)]->total > 0.0;
         if (r.method == EffortMethod::first_block || !prev_recorded) {
             out.unattributed.expected += part.expected;
             if (part.counted) ++out.unattributed.found;

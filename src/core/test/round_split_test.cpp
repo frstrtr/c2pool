@@ -111,7 +111,7 @@ TEST(RoundSplit, OneScriptWithAllTheWorkIsThePool)
 TEST(RoundSplit, TwoScriptsHalfTheWorkEachFindingTwoToNone)
 {
     Ledger l;
-    l.add(block(0, 1), seg("", {}));
+    l.add(block(0, 1), seg("", {{"zz", 1}}));
     l.add(block(100, 2), seg("aa", {{"aa", 50}, {"bb", 50}}));
     l.add(block(200, 3), seg("aa", {{"aa", 50}, {"bb", 50}}));
     const auto m = l.run(0, 200);
@@ -132,7 +132,7 @@ TEST(RoundSplit, TwoScriptsHalfTheWorkEachFindingTwoToNone)
 TEST(RoundSplit, IdentityHoldsWithAClippedRoundAnUnmeasuredBlockAndTheOpenRound)
 {
     Ledger l;
-    l.add(block(0, 1), seg("", {}));
+    l.add(block(0, 1), seg("", {{"zz", 1}}));
     l.add(block(100, 2), seg("aa", {{"aa", 1}}));
     l.add(block(200, 3, true, /*difficulty=*/0.0), seg("bb", {{"bb", 1}}));   // no effort: unmeasured
     l.add(block(300, 4), seg("aa", {{"aa", 3}, {"bb", 1}}));
@@ -155,7 +155,7 @@ TEST(RoundSplit, IdentityHoldsWithAClippedRoundAnUnmeasuredBlockAndTheOpenRound)
 TEST(RoundSplit, AWindowClipsTheRoundEffortNotTheScaledRowFigure)
 {
     Ledger l;
-    l.add(block(0, 1), seg("", {}));
+    l.add(block(0, 1), seg("", {{"zz", 1}}));
     l.add(block(100, 2), seg("aa", {{"aa", 1}}));
     l.add(block(200, 3), seg("aa", {{"aa", 1}}));
     const auto m = l.run(/*window_start=*/150, 200);
@@ -168,7 +168,7 @@ TEST(RoundSplit, AWindowClipsTheRoundEffortNotTheScaledRowFigure)
 TEST(RoundSplit, ARoundWithoutASplitOrAFinderIsUnattributedOnBothSides)
 {
     Ledger l;
-    l.add(block(0, 1), seg("", {}));
+    l.add(block(0, 1), seg("", {{"zz", 1}}));
     l.add(block(100, 2));                                        // no segment
     l.add(block(200, 3), seg("", {{"aa", 1}}));                  // finder unknown
     l.add(block(300, 4), seg("cc", {{"aa", 1}}));                // finder not in the split
@@ -183,7 +183,7 @@ TEST(RoundSplit, ARoundWithoutASplitOrAFinderIsUnattributedOnBothSides)
 TEST(RoundSplit, AnOrphansSegmentJoinsTheNextMainChainRound)
 {
     Ledger l;
-    l.add(block(0, 1), seg("", {}));
+    l.add(block(0, 1), seg("", {{"zz", 1}}));
     l.add(block(50, 2, /*main=*/false), seg("bb", {{"bb", 100}}));
     l.add(block(100, 2), seg("aa", {{"aa", 100}}));
     const auto m = l.run(0, 100);
@@ -203,7 +203,7 @@ TEST(RoundSplit, ARoundsCoverageSumsTheNeedOfAllItsSegments)
     // 45 of 100: 55 of 200 is under the floor, so the round is unattributed
     // (taking the larger need alone would read 55 %).
     Ledger l;
-    l.add(block(0, 1), seg("", {}));
+    l.add(block(0, 1), seg("", {{"zz", 1}}));
     l.add(block(50, 2, false), seg("bb", {{"bb", 10}}, /*needed=*/100));
     l.add(block(100, 2), seg("aa", {{"aa", 45}}, /*needed=*/100));
     const auto m = l.run(0, 100);
@@ -213,7 +213,7 @@ TEST(RoundSplit, ARoundsCoverageSumsTheNeedOfAllItsSegments)
     expect_identity(m);
     // Enough of both: attributed, and the identity holds over the two segments.
     Ledger ok;
-    ok.add(block(0, 1), seg("", {}));
+    ok.add(block(0, 1), seg("", {{"zz", 1}}));
     ok.add(block(50, 2, false), seg("bb", {{"bb", 60}}, 100));
     ok.add(block(100, 2), seg("aa", {{"aa", 60}}, 100));
     const auto m2 = ok.run(0, 100);
@@ -224,7 +224,7 @@ TEST(RoundSplit, ARoundsCoverageSumsTheNeedOfAllItsSegments)
 TEST(RoundSplit, RowsRecordedOutOfOrderSumTheSame)
 {
     Ledger in_order, shuffled;
-    in_order.add(block(0, 1), seg("", {}));
+    in_order.add(block(0, 1), seg("", {{"zz", 1}}));
     in_order.add(block(50, 2, false), seg("bb", {{"bb", 1}}));
     in_order.add(block(100, 2), seg("aa", {{"aa", 3}}));
     in_order.add(block(200, 3), seg("bb", {{"aa", 1}, {"bb", 1}}));
@@ -245,9 +245,9 @@ TEST(RoundSplit, RowsRecordedOutOfOrderSumTheSame)
 TEST(RoundSplit, ASplitUnderTheCoverageFloorIsUnattributed)
 {
     Ledger under, at;
-    under.add(block(0, 1), seg("", {}));
+    under.add(block(0, 1), seg("", {{"zz", 1}}));
     under.add(block(100, 2), seg("aa", {{"aa", 49}}, /*needed=*/100));
-    at.add(block(0, 1), seg("", {}));
+    at.add(block(0, 1), seg("", {{"zz", 1}}));
     at.add(block(100, 2), seg("aa", {{"aa", 50}}, /*needed=*/100));
     EXPECT_TRUE(under.run(0, 100).rows.empty());
     ASSERT_EQ(at.run(0, 100).rows.size(), 1u);
@@ -269,7 +269,7 @@ TEST(RoundSplit, ScriptsPastTheCapAreOtherAndAFinderThereCountsInOther)
     EXPECT_EQ(big.work.count("s000"), 1u);
     EXPECT_EQ(big.work.count("s299"), 0u);
     Ledger l;
-    l.add(block(0, 1), seg("", {}));
+    l.add(block(0, 1), seg("", {{"zz", 1}}));
     l.add(block(100, 2), big);
     const auto m = l.run(0, 100);
     EXPECT_EQ(m.other.found, 1u);
@@ -280,7 +280,7 @@ TEST(RoundSplit, ScriptsPastTheCapAreOtherAndAFinderThereCountsInOther)
 TEST(RoundSplit, RowsPastMaxRowsGoToOther)
 {
     Ledger l;
-    l.add(block(0, 1), seg("", {}));
+    l.add(block(0, 1), seg("", {{"zz", 1}}));
     l.add(block(100, 2), seg("aa", {{"aa", 3}, {"bb", 2}, {"cc", 1}}));
     const auto m = l.run(0, 100, {}, nullptr, /*max_rows=*/2);
     ASSERT_EQ(m.rows.size(), 2u);
@@ -322,7 +322,7 @@ TEST(RoundSplit, ARoundAfterABlockWithoutASegmentIsUnattributed)
 {
     // Block 2 has no segment, so round 3's walk may have begun before it.
     Ledger l;
-    l.add(block(0, 1), seg("", {}));
+    l.add(block(0, 1), seg("", {{"zz", 1}}));
     l.add(block(100, 2));
     l.add(block(200, 3), seg("aa", {{"aa", 5}}));
     const auto m = l.run(0, 200);
@@ -332,11 +332,40 @@ TEST(RoundSplit, ARoundAfterABlockWithoutASegmentIsUnattributed)
     expect_identity(m);
 }
 
+TEST(RoundSplit, ARoundAfterABlockWithAnEmptySegmentIsUnattributed)
+{
+    // Block 2's walk did not run (its start was not held): round 3's walk
+    // began before it.
+    Ledger l;
+    l.add(block(0, 1), seg("", {{"zz", 1}}));
+    l.add(block(100, 2), seg("aa", {}));
+    l.add(block(200, 3), seg("aa", {{"aa", 5}}));
+    const auto m = l.run(0, 200);
+    EXPECT_TRUE(m.rows.empty());
+    EXPECT_EQ(m.unattributed.found, 3u);
+    EXPECT_NEAR(m.unattributed.expected, 3.0, 1e-9);
+    expect_identity(m);
+}
+
+TEST(RoundSplit, ASegmentWithWorkAndNoNeedLeavesItsRoundsCoverageUnknown)
+{
+    // The orphan's walk had no mark (900, need unknown); the block's saw
+    // 100 of 1000. The needs known sum to 1000, but the round is not covered.
+    Ledger l;
+    l.add(block(0, 1), seg("", {{"zz", 1}}));
+    l.add(block(50, 2, false), seg("bb", {{"bb", 900}}, /*needed=*/0.0));
+    l.add(block(100, 2), seg("aa", {{"aa", 100}}, /*needed=*/1000));
+    const auto m = l.run(0, 100);
+    EXPECT_TRUE(m.rows.empty());
+    EXPECT_EQ(m.unattributed.found, 2u);
+    expect_identity(m);
+}
+
 TEST(RoundSplit, ASegmentWhoseNeedIsUnknownIsUnattributed)
 {
     // The walk did not see where its round began: no need, no coverage.
     Ledger l;
-    l.add(block(0, 1), seg("", {}));
+    l.add(block(0, 1), seg("", {{"zz", 1}}));
     l.add(block(100, 2), seg("aa", {{"aa", 5}}, /*needed=*/0.0));
     const auto m = l.run(0, 100);
     EXPECT_TRUE(m.rows.empty());
