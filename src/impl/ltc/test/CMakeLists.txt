@@ -526,6 +526,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # drew (was ~0.64 of them; field 0.08% of the block for --fee 1). Same
     # folding rule.
     #
+    # best_share_refresh_test.cpp: c2pool-ltc's best-share fan-out
+    # (impl/ltc/best_share_refresh.hpp) runs the miners' work in the call and
+    # the tip-driven dashboard feeds, then a window drop, as their own handler
+    # on the main loop. REAL io_context, recording web server. Same folding
+    # rule.
+    #
     # local_share_block_hook_test.cpp: a locally minted share that solves a
     # block reaches the found-block and merged-block hooks with the share
     # readable. notify_local_share verifies under its own EXCLUSIVE lock and
@@ -644,6 +650,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         invalid_pow_score_test.cpp
         legacy_addrme_self_probe_test.cpp
         listen_port_guard_test.cpp
+        best_share_refresh_test.cpp
         local_share_block_hook_test.cpp
         ltc_fd_plan_test.cpp
         ltc_full_view_prices_old_inputs_test.cpp
