@@ -8407,13 +8407,18 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // wipes the base-relative SML/quorum state and asks for a FULL re-sync;
         // this sends getmnlistd(ZERO, header tip). sml_base only records the
         // last accepted diff and no request reads it: the tip requests take
-        // their base from maintainer->sml_current_hash() (A1), which the wipe
-        // has set to ZERO. It is set to ZERO here to match.
+        // their base from the maintainer's plan (next_tip_ask, and the
+        // re-asks through send_tip_reask), which is ZERO once the wipe has
+        // left nothing held. It is set to ZERO here to match.
         // Strict tip diff authentication calls it too, without a wipe, at
         // most once per header tip: when the solicited re-ask budget
         // (kTipDiffRefusalsBeforeResync) runs out
-        // (CoinStateMaintainer::refuse_tip_diff). The held state stays, so
-        // the later tip requests stay incremental from sml_current_hash().
+        // (CoinStateMaintainer::refuse_tip_diff), unless the re-ask that used
+        // the last of it was itself a full list ask for a held block off the
+        // best chain. The held state stays, so the later tip requests keep
+        // the plan's base: the held block while it is the best-chain header
+        // at its height, ZERO while another header is there, none while it
+        // is above the header tip.
         maintainer->set_on_full_resync(
             [sml_base, cp = coin_p2p.get(), hc = header_chain.get()]() {
                 *sml_base = uint256::ZERO;
@@ -8424,11 +8429,15 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
 
         // Fourth-axis conjunct companion (#1153 policy wired to the ordering
         // fix): when the serve-tip promotion is held because the SML currency
-        // is stuck behind the header tip, re-drive the INCREMENTAL getmnlistd
-        // the tip-change path already sends (base = where the SML is, target =
-        // the header tip). This is what keeps the conjunct from turning a
-        // dropped/lost diff into a silent doomed-tip window. Bounded inside the
-        // maintainer's SmlResyncWatchdog; this closure only forwards.
+        // is stuck behind the header tip, re-drive the getmnlistd the
+        // tip-change path already sends (target = the header tip; base = the
+        // maintainer's plan, as for the tip-change ask: the held block while
+        // it is the best-chain header at its height, ZERO while another
+        // header is there, no re-ask while it is above the header tip). The
+        // `base` passed here is that plan's base. This is what keeps the
+        // conjunct from turning a dropped/lost diff into a silent doomed-tip
+        // window. Bounded inside the maintainer's SmlResyncWatchdog; this
+        // closure only forwards.
         maintainer->set_on_sml_rerequest(
             [cp = coin_p2p.get()](const uint256& base, const uint256& target) {
                 // TIMEOUT re-ask (SmlResyncWatchdog): rotate to a DIFFERENT
@@ -9634,24 +9643,22 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // computes block (tip+1)'s CbTx merkleRootMNList/Quorums from the
                 // DMN/quorum list as-of `tip` (GetListForBlock(pindexPrev)), so
                 // targeting the diff at `new_tip` puts the local SML in exactly
-                // the state needed to build tip+1. Incremental off the last
-                // synced base (ZERO after a reorg = full snapshot); the
-                // new_mnlistdiff subscription advances sml_base on acceptance.
-                // A1: base = the APPLIED cursor (maintainer->sml_current_hash()),
-                // the block the SML is actually current at — the single source of
-                // truth. A prior overlapping/leaked/base-rejected reply can no
-                // longer strand the request base ahead of the cursor (the
-                // reception-time sml_base tracker's latch); the next advance
-                // re-requests the same contiguous span and is accepted.
+                // the state needed to build tip+1. The new_mnlistdiff
+                // subscription advances sml_base on acceptance; no request
+                // reads it (A1: a prior overlapping or base-rejected reply
+                // cannot strand the request base ahead of the applied state).
                 // The base comes from the maintainer's plan (next_tip_ask),
                 // never from sml_current_hash() directly: Dash Core answers a
                 // getmnlistd only when its base is on its active chain and
-                // not above the target. Held block above the header tip (a
-                // warm restart before the headers catch up): no ask. Another
-                // header at the held height: the full list (ZERO base), sent
-                // to the primary and, at the live tip, to the second peer;
-                // no further one while that ask is outstanding. Otherwise
-                // incremental from the held block.
+                // not above the target. Nothing held (cold, or after a wipe):
+                // the full list (ZERO base). Held block above the header tip
+                // (a warm restart before the headers catch up): no ask.
+                // Another header at the held height: the full list (ZERO
+                // base), sent to the primary only (send_getmnlistd_second
+                // sends nothing for a ZERO base); no further one while that
+                // ask is outstanding. Otherwise incremental from the held
+                // block, to the primary and, at the live tip, to a second
+                // peer.
                 if (cp && m) {
                     const dash::coin::TipAskPlan ask = m->next_tip_ask(new_tip);
                     const bool send_ask = ask.kind != dash::coin::TipAskPlan::Kind::Skip;
@@ -9929,13 +9936,12 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // handshake, target ZERO too — the first tip-change re-requests.
                 auto tip_entry = hc->tip();
                 const uint256 tip = tip_entry ? tip_entry->hash : uint256::ZERO;
-                // A1: base = the APPLIED cursor (single source of truth). At
-                // handshake the maintainer is cold (cursor == ZERO) so this is
-                // the full cold snapshot; a reconnect after some sync re-requests
-                // from exactly what the SML has applied, never a stranded base.
                 // The base follows the maintainer's plan (next_tip_ask), as on
-                // a header tip change: no ask while a restored SML is above the
-                // header tip, the full list when its block is off the best chain.
+                // a header tip change: a cold maintainer (nothing held) gets
+                // the full cold snapshot (ZERO base); a held block that is the
+                // best-chain header at its height gets an incremental ask from
+                // it; no ask while a restored SML is above the header tip; the
+                // full list when its block is off the best chain.
                 dash::coin::TipAskPlan hs_ask;   // no maintainer: Full, ZERO base
                 if (maint) hs_ask = maint->next_tip_ask(tip);
                 if (hs_ask.kind != dash::coin::TipAskPlan::Kind::Skip)

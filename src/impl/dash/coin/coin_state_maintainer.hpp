@@ -849,9 +849,11 @@ public:
     /// A parked diff older than this is dropped by on_header_tip_changed.
     static constexpr int64_t kParkedTipDiffMaxAgeSec = 600;
     /// Solicited re-asks per header tip (the re-ask budget). The re-ask that
-    /// uses the last of it also asks once for a full list. Refilled by every
-    /// on_header_tip_changed() and by every applied diff that moves the SML
-    /// to another block (a diff for the held block is a no-op and does not).
+    /// uses the last of it also asks once for a full list, unless it is
+    /// itself a full list ask for a held block off the best chain. Refilled
+    /// by every on_header_tip_changed() and by every applied diff that moves
+    /// the SML to another block (a diff for the held block is a no-op and
+    /// does not).
     static constexpr uint32_t kTipDiffRefusalsBeforeResync = 3;
 
     /// Counters of the tip diff checks. Strict counters move only in Strict
@@ -901,7 +903,8 @@ public:
     /// A full list asked because the held block is off the best chain is
     /// outstanding for this long, or until a diff moves the SML to another
     /// block. While it is, next_tip_ask() sends nothing, and a timeout re-ask
-    /// is sent only for the target of that ask.
+    /// is sent only for the target of that ask. A clock that reads earlier
+    /// than the start of the hold (stepped back) ends it.
     static constexpr int64_t kTipFullAskHoldSec = 30;
 
     /// The rule for the base of a tip getmnlistd (tip_sml_auth.hpp
@@ -919,11 +922,13 @@ public:
 
     /// The plan for the getmnlistd main_dash sends at a handshake and on a
     /// header tip change, for the target `tip`; the caller sends
-    /// getmnlistd(plan.base, tip) (to the primary and, at the live tip, to a
-    /// second peer) unless the plan is Skip. It is plan_tip_ask() with one
-    /// bound: a Full plan for a held block off the best chain is returned
-    /// once and then turns into Skip while that ask is outstanding
-    /// (kTipFullAskHoldSec).
+    /// getmnlistd(plan.base, tip) unless the plan is Skip: to the primary
+    /// and, for an Incremental plan on a header tip change at the live tip,
+    /// to a second peer (send_getmnlistd_second sends nothing for the ZERO
+    /// base of a Full plan, so a Full ask goes to the primary only). It is
+    /// plan_tip_ask() with one bound: a Full plan for a held block off the
+    /// best chain is returned once and then turns into Skip while that ask
+    /// is outstanding (kTipFullAskHoldSec).
     TipAskPlan next_tip_ask(const uint256& tip) {
         return take_tip_ask(TipAskPath::Tip, tip);
     }
@@ -1717,7 +1722,10 @@ private:
     ///     take one from it and re-ask the same target, naming the peer whose
     ///     reply was refused (main_dash strikes that peer and rotates the
     ///     carrier); the re-ask that takes it to 0 also asks once for a full
-    ///     list. With the budget at 0: counted in refused_no_budget only.
+    ///     list (the full resync, to the header tip), except when that re-ask
+    ///     is itself a full list ask for a held block off the best chain.
+    ///     With nothing held (the cold path) the full resync is asked as
+    ///     before. With the budget at 0: counted in refused_no_budget only.
     /// The budget is per header tip, whatever the targets: at most
     /// kTipDiffRefusalsBeforeResync re-asks and one full resync between two
     /// refills (on_header_tip_changed, an applied diff that moves the SML to
@@ -1763,9 +1771,12 @@ private:
         ++m_tip_auth.solicited_rerequests;
         if (m_tip_reask_budget == 0 && !m_tip_resync_spent) {
             m_tip_resync_spent = true;
-            // The re-ask just sent is already a full list ask (ZERO base):
-            // no second one beside it.
-            if (asked == TipAskPlan::Kind::Full) return;
+            // A held block off the best chain: the re-ask just sent is
+            // already a full list ask (ZERO base), so no second one beside
+            // it. With nothing held the plan is Full too (the cold path);
+            // the full resync is then asked as before (it targets the header
+            // tip, the re-ask the refused block).
+            if (asked == TipAskPlan::Kind::Full && !m_state.sml_current_hash().IsNull()) return;
             ++m_tip_auth.refusal_full_resyncs;
             LOG_WARNING << "[SML] tip diff re-ask budget used ("
                         << kTipDiffRefusalsBeforeResync
@@ -1776,8 +1787,11 @@ private:
         }
     }
 
+    /// The hold lasts kTipFullAskHoldSec from its start. A clock that reads
+    /// earlier than the start (stepped back) ends it.
     bool tip_full_ask_outstanding_at(int64_t now) const {
-        return m_tip_full_ask_at && now - *m_tip_full_ask_at < kTipFullAskHoldSec;
+        return m_tip_full_ask_at && now >= *m_tip_full_ask_at
+               && now - *m_tip_full_ask_at < kTipFullAskHoldSec;
     }
 
     /// The lookup of the held block at the held height; nullopt when nothing
@@ -4713,12 +4727,17 @@ private:
         // Bounded by SmlResyncWatchdog (min_quiet ~4 s « the 30 s demote, so it
         // fires inside the silent window; geometric backoff; hard cap, after
         // which the demote takes over exactly as today). Target is the HEADER
-        // tip, base is where the SML actually is — byte-identical to the
-        // getmnlistd main_dash's tip-change path already sends, so the base-
-        // continuity guard accepts the reply. (Deliberately the header tip, not
-        // the serve tip m_prev_hash: we are DRIVING the SML forward to enable
-        // promotion, not gating the current serve — the two diverge during a
-        // body-pending window and only the header tip converges the conjunct.)
+        // tip; the base is NOT req->base (where the SML is) but the plan's,
+        // through send_tip_reask, the same rule as the getmnlistd main_dash's
+        // tip-change path sends: the held block while it is the best-chain
+        // header at its height (so the base-continuity guard accepts the
+        // reply), ZERO while another header is there, no re-ask while the
+        // held block is above the header tip. (Deliberately the header tip,
+        // not the serve tip m_prev_hash: we are DRIVING the SML forward to
+        // enable promotion, not gating the current serve — the two diverge
+        // during a body-pending window and only the header tip converges the
+        // conjunct.) A re-ask the plan turns into Skip, or that a full list
+        // ask hold holds back, still counts as an attempt of the watchdog.
         if (m_on_sml_rerequest && m_have_hdr_tip
             && !m_state.sml_current_hash().IsNull()
             && m_state.sml_current_hash() != m_hdr_prev_hash) {

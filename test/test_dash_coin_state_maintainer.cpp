@@ -877,7 +877,7 @@ TEST(DashCoinStateMaintainer, ClockTickFiresSmlReRequestWithoutAnyEvent) {
 }
 
 // ════════════════════════════════════════════════════════════════════════
-// K6 (the tip ask plan; K1-K5, K7, K8 are in
+// K6 (the tip ask plan; K1-K5, K7, K8 and their b-d cases are in
 // test_dash_tip_mnlistdiff_auth.cpp): the SmlResyncWatchdog timeout re-ask
 // takes its base from the plan, like every other tip ask.
 //   (a) held block off the best chain, the reply to the full list ask is
@@ -887,7 +887,10 @@ TEST(DashCoinStateMaintainer, ClockTickFiresSmlReRequestWithoutAnyEvent) {
 //   (c) held block off the best chain, a second header tip T2 arrives while
 //       the full list ask for T1 is outstanding: the tip ask for T2 is held
 //       back, and so is the watchdog's re-ask for T2. One goes out for T2
-//       only after the hold of the T1 ask has ended.
+//       only after the hold of the T1 ask has ended;
+//   (d) as (c), but a solicited reply for T2 is refused while the T1 ask is
+//       outstanding: the refusal re-ask restarts the hold with target T2,
+//       and the watchdog's re-asks for T2 go out from then on.
 // ════════════════════════════════════════════════════════════════════════
 struct TipAskWatchdogRig {
     NodeCoinState st;
@@ -1042,6 +1045,76 @@ TEST(DashTipMnlistdiffAuth, K6c_TimeoutReaskForANewTipHeldBackWhileAFullAskIsOut
     EXPECT_EQ(r.reqs[1].second, t2);
     EXPECT_GE(r.req_times[1], t0 + CoinStateMaintainer::kTipFullAskHoldSec);
     EXPECT_EQ(r.m.next_tip_ask(t2).kind, Kind::Skip) << "that ask is outstanding now";
+}
+
+// K6d: a refusal re-ask restarts the hold and moves it to the refused block.
+// The held block is off the best chain; the full list ask for T1 starts the
+// hold at t0. T2 arrives at t0+10 and its tip ask is held back. At t0+12 a
+// solicited reply for T2 is refused: its re-ask (ZERO base, target T2) is
+// not held back and restarts the hold at t0+12 with target T2. From then on
+// the watchdog's re-asks for T2 are sent (same target), the hold is still
+// outstanding at t0+30, where the T1 hold would have ended, and it ends at
+// t0+42.
+TEST(DashTipMnlistdiffAuth, K6d_RefusalReaskRestartsTheHoldForTheRefusedBlock) {
+    using Kind = dash::coin::TipAskPlan::Kind;
+    const int64_t hold = CoinStateMaintainer::kTipFullAskHoldSec;
+    TipAskWatchdogRig r;
+    std::vector<std::pair<uint256, uint256>> refusal_asks;   // (base, target)
+    std::vector<int64_t> refusal_times;
+    r.m.set_on_tip_refusal_reask(
+        [&r, &refusal_asks, &refusal_times](const uint256& base, const uint256& target,
+                                            const std::string&) {
+            refusal_asks.emplace_back(base, target);
+            refusal_times.push_back(r.now);
+        });
+    r.restore(raw256(0xCD), H - 2);
+    r.hold_header(H - 2, raw256(0xEE));   // another header at the held height
+    const int64_t t0 = r.now;
+    ASSERT_EQ(r.new_tip(H - 1, PREV_HASH).kind, Kind::Full);   // T1: the hold starts at t0
+    r.tick_to(t0 + 10);
+    ASSERT_EQ(r.reqs.size(), 1u) << "the same-target re-ask for T1";
+
+    const uint256 t2 = raw256(0xB8);
+    ASSERT_EQ(r.new_tip(H, t2).kind, Kind::Skip) << "T2 while the T1 ask is outstanding";
+    ASSERT_TRUE(r.m.tip_body_pending());
+    r.tick_to(t0 + 12);
+    ASSERT_EQ(r.reqs.size(), 1u);
+
+    // A solicited reply for T2 that is refused (it carries no cbTx).
+    CSimplifiedMNListDiff refused;
+    refused.blockHash = t2;
+    r.m.on_mnlistdiff(refused);
+    ASSERT_EQ(r.m.tip_diff_auth_counters().refused_unproven, 1u);
+    ASSERT_EQ(refusal_asks.size(), 1u);
+    EXPECT_TRUE(refusal_asks[0].first.IsNull()) << "ZERO base";
+    EXPECT_EQ(refusal_asks[0].second, t2);
+    EXPECT_EQ(refusal_times[0], t0 + 12);
+    EXPECT_TRUE(r.m.tip_full_ask_outstanding());
+
+    // The watchdog's re-asks for T2 go out inside what was the T1 hold.
+    r.tick_to(t0 + hold);
+    ASSERT_EQ(r.reqs.size(), 3u) << "the T1 re-ask and two re-asks for T2";
+    for (size_t i = 1; i < r.reqs.size(); ++i) {
+        EXPECT_TRUE(r.reqs[i].first.IsNull());
+        EXPECT_EQ(r.reqs[i].second, t2);
+        EXPECT_LT(r.req_times[i], t0 + hold) << "not held back by the T1 hold";
+    }
+    EXPECT_TRUE(r.m.tip_full_ask_outstanding()) << "restarted at t0+12, not ended at t0+30";
+    EXPECT_EQ(r.m.next_tip_ask(t2).kind, Kind::Skip);
+    {
+        const auto& c = r.m.tip_diff_auth_counters();
+        EXPECT_EQ(c.solicited_rerequests, 1u);
+        EXPECT_EQ(c.asks_full_held_back, 2u) << "the T2 tip ask and the one at t0+30";
+        EXPECT_EQ(c.asks_full_off_best_chain, 5u)
+            << "T1 tip ask, its repeat, the refusal re-ask, two repeats for T2";
+    }
+
+    // The restarted hold ends kTipFullAskHoldSec after the refusal re-ask.
+    r.tick_to(t0 + 12 + hold - 1);
+    EXPECT_TRUE(r.m.tip_full_ask_outstanding());
+    r.tick_to(t0 + 12 + hold);
+    EXPECT_FALSE(r.m.tip_full_ask_outstanding());
+    EXPECT_EQ(r.m.next_tip_ask(t2).kind, Kind::Full);
 }
 
 // main_dash.cpp must actually run the tick and the second tip ask; the unit
