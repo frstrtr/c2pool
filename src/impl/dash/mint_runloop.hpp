@@ -1675,7 +1675,15 @@ public:
     {
         uint256                    prev_share;
         std::vector<unsigned char> payout_script;
-        std::optional<double>      share_difficulty{};   ///< the login's "/N" (none: no "/N")
+        std::optional<double>      share_difficulty;   ///< the login's "/N" (none: no "/N")
+
+        // All three, always: a key built without the job's "/N" would serve a
+        // "/N" job to a login without one (and back).
+        Key(const uint256& prev, std::vector<unsigned char> script,
+            const std::optional<double>& share_diff)
+            : prev_share(prev), payout_script(std::move(script)), share_difficulty(share_diff)
+        {
+        }
 
         bool operator<(const Key& o) const
         {

@@ -29,8 +29,12 @@
 
 #include <gtest/gtest.h>
 
+#include <cctype>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace {
@@ -158,4 +162,41 @@ TEST(DashShareGateFrozenBits, LoginShareDifficultyReachesTheProducerJob)
     EXPECT_EQ(*r.share_diffs[0], 512.0);
     EXPECT_FALSE(r.share_diffs[1].has_value());
     EXPECT_FALSE(r.share_diffs[2].has_value());
+}
+
+// #865, the run-loop side (main_dash.cpp): the producer job lambda takes the
+// "/N" and hands it to both places that need it, the cache key (a job asked
+// with one "/N" is never served for another) and build_producer_job (the
+// job's share target). Without either the feature is off with no error: the
+// key and build_producer_job both compile without it. Whitespace-insensitive
+// (every space, tab and newline removed).
+TEST(DashShareGateFrozenBits, RunLoopHandsTheLoginShareDifficultyToTheJob)
+{
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::string src;
+    for (std::istreambuf_iterator<char> it(in), end; it != end; ++it)
+        if (!std::isspace(static_cast<unsigned char>(*it)))
+            src.push_back(*it);
+    const auto count = [&](const std::string& needle) {
+        size_t n = 0;
+        for (size_t at = src.find(needle); at != std::string::npos; at = src.find(needle, at + 1))
+            ++n;
+        return n;
+    };
+
+    EXPECT_EQ(count("constdash::coin::DashWorkData&wd,conststd::optional<double>&login_share_diff)"
+                    "->std::optional<dash::stratum::DASHWorkSource::ProducerJob>"),
+              1u)
+        << "the producer job lambda takes the login's \"/N\"";
+    EXPECT_EQ(count("constProducerJobKeykey{prev_share_hash,payout_script,login_share_diff};"), 1u)
+        << "the producer job cache is keyed with the login's \"/N\"";
+
+    ASSERT_EQ(count("dash::mint::build_producer_job("), 1u) << "one producer job build";
+    const size_t call = src.find("dash::mint::build_producer_job(");
+    const size_t close = src.find(");", call);
+    ASSERT_NE(close, std::string::npos);
+    const std::string args = src.substr(call, close - call);
+    EXPECT_EQ(args.substr(args.rfind(',') + 1), "login_share_diff")
+        << "build_producer_job is not given the login's \"/N\": " << args;
 }

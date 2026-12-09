@@ -5408,11 +5408,11 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     static int cap_log = 0;
                     if (cap_log++ % 50 == 0) {
                         const uint256& desired = built->frozen.desired_target;
+                        std::ostringstream login_diff_txt;   // %g-style: "/1e-07" stays 1e-07
+                        if (login_share_diff)
+                            login_diff_txt << " login_share_diff=" << *login_share_diff;
                         LOG_INFO << "[MINT-CAP] local_hr=" << local_hash_rate
-                                 << " H/s"
-                                 << (login_share_diff
-                                         ? " login_share_diff=" + std::to_string(*login_share_diff)
-                                         : std::string())
+                                 << " H/s" << login_diff_txt.str()
                                  << " desired="
                                  << desired.GetHex().substr(0, 16)
                                  << " -> share_bits=0x" << std::hex
