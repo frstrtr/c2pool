@@ -533,7 +533,8 @@ protected:
     // best-share election needs only "any peers?" and is reachable from the
     // WebServer HTTP thread + the compute thread (via best_share_hash), so
     // it reads this atomic mirror instead of touching the map. Updated at
-    // the two mutation sites (handle_version insert, error() erase).
+    // the two mutation sites (handle_version insert, erase_peer_nonce_entries
+    // from error() and close_connection()).
     std::atomic<size_t> m_peer_count{0};
 
     // ── Outbound dialing (btc/ltc start_outbound_connections port) ──────
@@ -879,12 +880,17 @@ public:
     // from m_peers (without this, reconnects are rejected as false
     // duplicates), and clear the outbound tracking. INLINE (vtable bodies must
     // stay link-free for the rig-free KAT targets).
-    using base_t::error;   // keep the error_code overload visible
-    void error(const message_error_type& err, const NetService& service,
-               const std::source_location where =
-                   std::source_location::current()) override
+    //
+    // Both peer-removal paths run it: error() and close_connection() (the
+    // remembered-tx cap, a duplicate or self connection). The base BaseNode
+    // keeps m_peers in neither, so a link closed
+    // without this keeps its nonce and every later connection of that peer
+    // is refused as a duplicate (handle_version) until a restart. Same rule
+    // as the ltc/btc/bch/dgb/bip110 close_connection.
+    void erase_peer_nonce_entries(const NetService& service)
     {
-        cancel_peer_share_requests(service);
+        // Keyed by the endpoint, not by the nonce: closing a second link that
+        // presents a nonce another link already holds leaves the holder's entry.
         for (auto it = m_peers.begin(); it != m_peers.end(); )
         {
             if (it->second && it->second->addr() == service)
@@ -893,6 +899,15 @@ public:
                 ++it;
         }
         m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
+    }
+
+    using base_t::error;   // keep the error_code overload visible
+    void error(const message_error_type& err, const NetService& service,
+               const std::source_location where =
+                   std::source_location::current()) override
+    {
+        cancel_peer_share_requests(service);
+        erase_peer_nonce_entries(service);
         m_pending_outbound.erase(service);
         m_outbound_addrs.erase(service);
         publish_peer_info_snapshot();   // IO thread: refresh the display snapshot
@@ -902,12 +917,11 @@ public:
     void close_connection(const NetService& service) override
     {
         cancel_peer_share_requests(service);
+        erase_peer_nonce_entries(service);
         m_pending_outbound.erase(service);
         m_outbound_addrs.erase(service);
-        // base close may drop the peer from m_peers; refresh AFTER so the
-        // snapshot reflects the post-close map (IO thread).
         base_t::close_connection(service);
-        publish_peer_info_snapshot();
+        publish_peer_info_snapshot();   // IO thread: refresh after the close
     }
 
     // ── Socket-less dial failure (#1835) ────────────────────────────────
