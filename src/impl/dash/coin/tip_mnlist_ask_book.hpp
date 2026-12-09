@@ -5,6 +5,11 @@
 /// reply can be classified as solicited (an answer to an ask we sent to that
 /// peer) or unsolicited.
 ///
+/// Only asks made for the tip feed are recorded (AskPurpose::Tip). The caller
+/// does not record a historical ask (a member-set, fold or anchor snapshot):
+/// its reply belongs to a historical consumer, and a copy of it that reaches
+/// the tip feed is unsolicited.
+///
 /// Rules:
 ///   * note_ask(target, peer, now) records one ask. Asking the same peer for
 ///     the same target again while that ask is outstanding refreshes its time;
@@ -30,6 +35,14 @@
 
 namespace dash {
 namespace coin {
+
+/// What a getmnlistd is sent for. Every send states it; there is no default.
+///   * Tip: the ask feeds the tip SML (the handshake ask, the header-tip ask
+///     and its second peer, the full-list ask, the timeout and refusal
+///     re-asks). Recorded in the tip ask book.
+///   * Historical: a snapshot of an older block for another consumer (quorum
+///     member sets, the per-height fold, the anchor list). Not recorded.
+enum class AskPurpose : uint8_t { Tip, Historical };
 
 /// Who sent the tip diff being handled, and whether we asked that peer for
 /// that target. Default: no peer, not solicited.

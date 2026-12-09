@@ -807,6 +807,15 @@ public:
         m_tip_header_root_fn = std::move(fn);
     }
 
+    /// The hash of the best-chain header tip (main_dash: HeaderChain::tip()).
+    /// The NotNewer rule reads it where it lifts the rule only for a diff we
+    /// asked for whose target is that tip (see tip_diff_not_newer). Unset, or
+    /// a null hash returned: no diff counts as a diff for the header tip, so
+    /// nothing is lifted there.
+    void set_best_header_tip_fn(std::function<uint256()> fn) {
+        m_best_header_tip_fn = std::move(fn);
+    }
+
     /// Strict (default) or Shadow — see on_mnlistdiff and tip_sml_auth.hpp.
     void set_sml_auth_mode(SmlAuthMode mode) { m_sml_auth_mode = mode; }
     SmlAuthMode sml_auth_mode() const { return m_sml_auth_mode; }
@@ -855,7 +864,7 @@ public:
         uint64_t refused_mn_root{0};              // rebuilt SML root != cbTx.merkleRootMNList
         uint64_t refused_quorum_root{0};          // rebuilt quorum root != cbTx.merkleRootQuorums
         uint64_t refused_tail{0};                 // quorum tail does not parse
-        uint64_t refused_not_newer{0};            // proven height <= held height (tip_diff_not_newer)
+        uint64_t refused_not_newer{0};            // proven height <= held height, or held height unknown (tip_diff_not_newer)
         uint64_t refused_unsolicited{0};          // refusals (any reason) of diffs we did not ask for
         uint64_t parked{0};                       // solicited diffs parked (header not held yet)
         uint64_t park_superseded{0};              // an unexpired parked diff replaced by one at the same or a higher height
@@ -1128,12 +1137,16 @@ private:
         // proven diff from the held base, or a ZERO-base snapshot, goes
         // through the remaining checks. When the best chain does not reach
         // the held height (a switch to a lower tip, or a warm restart before
-        // the headers catch up), only a diff we asked for is exempt; one we
-        // did not ask for is still refused (see tip_diff_not_newer).
-        if (strict && tip_diff_not_newer(*proven, have_at, ctx.solicited)) {
+        // the headers catch up), or the held height is unknown (a warm
+        // restore with height 0), only a diff we asked for whose target is
+        // the best-chain header tip is exempt; every other diff is refused
+        // (see tip_diff_not_newer).
+        if (strict && tip_diff_not_newer(*proven, have_at, ctx.solicited, diff.blockHash)) {
             refuse_tip_diff(diff, ctx, TipRefusal::NotNewer,
-                            "h=" + std::to_string(proven->nHeight) + " <= held h="
-                                + std::to_string(m_sml_current_height));
+                            "h=" + std::to_string(proven->nHeight)
+                                + (m_sml_height_paired
+                                       ? " <= held h=" + std::to_string(m_sml_current_height)
+                                       : std::string(", held height unknown")));
             return;
         }
 
@@ -1508,23 +1521,37 @@ private:
         return n ? " (+" + std::to_string(n) + " similar held back)" : std::string();
     }
 
-    /// The NotNewer rule: the proven cbTx height is not above the held
-    /// (paired) height, and the lookup of the held block at the held height
-    /// (the same lookup as the proof) does not lift it:
-    ///   * Held: the held block is the best-chain header there. The rule
-    ///     applies, solicited or not.
-    ///   * NotOnBestChain: another header is there; the held block is off the
-    ///     best chain. The rule does not apply.
-    ///   * NotYetHeld: the best chain does not reach the held height (a
-    ///     header switch to a lower tip, or a warm restart before the headers
-    ///     catch up). The rule does not apply to a diff we asked for; a diff
-    ///     we did not ask for is still refused.
-    /// False when nothing is held, the lookup is unset, or the held height is
-    /// unpaired.
+    /// True when `target` is the best-chain header tip. False when the tip
+    /// source is unset or returns a null hash.
+    bool tip_diff_is_for_header_tip(const uint256& target) const {
+        if (!m_best_header_tip_fn) return false;
+        const uint256 tip = m_best_header_tip_fn();
+        return !tip.IsNull() && target == tip;
+    }
+
+    /// The NotNewer rule. `target` is the diff's blockHash. False (no
+    /// refusal) when nothing is held (have_at null) or the lookup is unset.
+    /// Otherwise:
+    ///   * The held height is unpaired (something is held but its height is
+    ///     unknown: a warm restore with height 0): there is no height to
+    ///     compare with. Refused, whatever the proven height, unless the diff
+    ///     is one we asked for and its target is the best-chain header tip.
+    ///   * The proven cbTx height is above the held height: not refused.
+    ///   * Else the lookup of the held block at the held height (the same
+    ///     lookup as the proof) decides:
+    ///       - Held: the held block is the best-chain header there. Refused,
+    ///         solicited or not.
+    ///       - NotOnBestChain: another header is there; the held block is off
+    ///         the best chain. Not refused.
+    ///       - NotYetHeld: the best chain does not reach the held height (a
+    ///         header switch to a lower tip, or a warm restart before the
+    ///         headers catch up). Refused unless the diff is one we asked for
+    ///         and its target is the best-chain header tip.
     bool tip_diff_not_newer(const vendor::CCbTx& proven, const uint256& have_at,
-                            bool solicited) const {
-        if (have_at.IsNull() || !m_tip_header_root_fn || !m_sml_height_paired)
-            return false;
+                            bool solicited, const uint256& target) const {
+        if (have_at.IsNull() || !m_tip_header_root_fn) return false;
+        const bool asked_for_tip = solicited && tip_diff_is_for_header_tip(target);
+        if (!m_sml_height_paired) return !asked_for_tip;
         if (static_cast<uint32_t>(proven.nHeight) > m_sml_current_height) return false;
         switch (m_tip_header_root_fn(have_at, m_sml_current_height).status) {
         case TipHeaderLookup::Status::Held:
@@ -1532,7 +1559,7 @@ private:
         case TipHeaderLookup::Status::NotOnBestChain:
             return false;
         case TipHeaderLookup::Status::NotYetHeld:
-            return !solicited;
+            return !asked_for_tip;
         }
         return true;
     }
@@ -1907,7 +1934,7 @@ private:
         // Strict's no-op), counted only: the diff is still handled as without
         // the lookup.
         const bool would_not_newer = proof_ok && diff.blockHash != have_at
-                                     && tip_diff_not_newer(cbtx, have_at, ctx.solicited);
+                                     && tip_diff_not_newer(cbtx, have_at, ctx.solicited, diff.blockHash);
         if (would_not_newer) ++m_tip_auth.shadow_would_refuse_not_newer;
         if (have_cbtx
             && (diff.baseBlockHash.IsNull() || diff.baseBlockHash == have_at)
@@ -3459,6 +3486,9 @@ public:
     /// height from SMLDb; without this the height stayed 0 while have_sml()
     /// was true, so every freshness check keyed on it silently passed. Mirrors
     /// restore_credit_pool(), which already exists for the same reason.
+    /// h == 0 leaves the height unpaired: with an SML held, the NotNewer rule
+    /// then refuses every tip diff except one we asked for whose target is
+    /// the best-chain header tip (tip_diff_not_newer).
     void restore_sml_height(uint32_t h)
     {
         m_sml_current_height = h;
@@ -4984,6 +5014,7 @@ private:
 
     // Tip mnlistdiff authentication (set_tip_header_root_fn / on_mnlistdiff).
     TipHeaderLookupFn               m_tip_header_root_fn;   // unset = as before the hook
+    std::function<uint256()>        m_best_header_tip_fn;   // unset = no diff is for the header tip
     SmlAuthMode                     m_sml_auth_mode{SmlAuthMode::Strict};
     std::function<TipDiffContext()> m_tip_diff_context_fn;  // unset = solicited
     TipDiffAuthCounters             m_tip_auth;

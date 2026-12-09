@@ -1548,11 +1548,19 @@ private:
     using MnListDiffFilter = HistoricalMnListDiffDemux::Filter;
     HistoricalMnListDiffDemux m_historical_mnlistdiff_demux;
 
-    // Every getmnlistd we write is recorded here as (target, peer asked), so a
-    // tip mnlistdiff reply can be classified as solicited or not
-    // (tip_mnlist_ask_book.hpp). Each send site records the peer the message
-    // actually went to.
+    // Every getmnlistd we write for the tip feed (AskPurpose::Tip) is
+    // recorded here as (target, peer asked), so a tip mnlistdiff reply can be
+    // classified as solicited or not (tip_mnlist_ask_book.hpp). Each send
+    // site passes the peer the message actually went to. A historical ask
+    // (AskPurpose::Historical) is not recorded: a copy of its reply that
+    // reaches the tip feed is unsolicited.
     dash::coin::TipMnlistAskBook m_tip_ask_book;
+    void note_getmnlistd_ask(dash::coin::AskPurpose purpose, const uint256& target,
+                             const std::string& peer_key)
+    {
+        if (purpose != dash::coin::AskPurpose::Tip) return;
+        m_tip_ask_book.note_ask(target, peer_key, tip_ask_now_sec());
+    }
     // The context of the tip diff being handled: set in the mnlistdiff
     // handler just before the tip feed runs and reset right after it, so it
     // is valid only for the duration of new_mnlistdiff.happened().
@@ -2823,7 +2831,11 @@ public:
     /// Full hashes, not a prefix: at mainnet difficulty the leading ~14 nibbles
     /// of a block hash are difficulty padding and carry no information, and
     /// this line fires about once per tip so it can afford the bytes.
-    void send_getmnlistd(const uint256& base_block_hash, const uint256& block_hash)
+    ///
+    /// `purpose` says what the ask is for (tip_mnlist_ask_book.hpp): only a
+    /// Tip ask is recorded in the tip ask book.
+    void send_getmnlistd(const uint256& base_block_hash, const uint256& block_hash,
+                         dash::coin::AskPurpose purpose)
     {
         if (!m_primary) {
             LOG_WARNING << "[COIN-P2P] getmnlistd DROPPED (no primary peer):"
@@ -2854,7 +2866,7 @@ public:
                  << " target=" << block_hash.GetHex();
         auto msg = message_getmnlistd::make_raw(base_block_hash, block_hash);
         carrier->write(msg);
-        m_tip_ask_book.note_ask(block_hash, carrier->key, tip_ask_now_sec());
+        note_getmnlistd_ask(purpose, block_hash, carrier->key);
     }
 
     /// Fold-snapshot variant of send_getmnlistd that ROTATES its carrier across
@@ -2869,7 +2881,8 @@ public:
     /// the served MN-payee/quorum-root bytes (those stay DIP-4 client-verified
     /// against the block's own cbTx commitment before they are believed).
     void send_getmnlistd_rotating(const uint256& base_block_hash,
-                                  const uint256& block_hash)
+                                  const uint256& block_hash,
+                                  dash::coin::AskPurpose purpose)
     {
         PeerSession* p = next_stateful_peer();
         if (!p) {
@@ -2885,7 +2898,7 @@ public:
                  << " target=" << block_hash.GetHex();
         auto msg = message_getmnlistd::make_raw(base_block_hash, block_hash);
         p->write(msg);
-        m_tip_ask_book.note_ask(block_hash, p->key, tip_ask_now_sec());
+        note_getmnlistd_ask(purpose, block_hash, p->key);
         // PR-0 instrumentation (record-only): stamp the mnlistdiff ask on this
         // carrier so the matching reply can be timed. Pure telemetry.
         p->note_request_sent(DatumClass::MnListDiff, arrival_now_ms());
@@ -2911,6 +2924,7 @@ public:
     ///
     /// Incremental asks only: a ZERO base asks for the full list, too large to
     /// ask for twice. Returns the peer asked, or empty when none qualified.
+    /// Always a tip ask (AskPurpose::Tip): it is recorded in the tip ask book.
     std::string send_getmnlistd_second(const uint256& base_block_hash,
                                        const uint256& block_hash)
     {
@@ -2941,7 +2955,7 @@ public:
                  << " target=" << block_hash.GetHex();
         auto msg = message_getmnlistd::make_raw(base_block_hash, block_hash);
         p->write(msg);
-        m_tip_ask_book.note_ask(block_hash, p->key, tip_ask_now_sec());
+        note_getmnlistd_ask(dash::coin::AskPurpose::Tip, block_hash, p->key);
         p->note_request_sent(DatumClass::MnListDiff, arrival_now_ms());
         return p->key;
     }
@@ -3021,7 +3035,8 @@ public:
     // Reward-safe: this only changes FROM-WHOM and HOW-MANY; every reply still
     // flows through the identical DIP-4/merkle/payee self-check before it is
     // believed, and exactly one fold is licensed.
-    int race_getmnlistd(const uint256& base_block_hash, const uint256& block_hash)
+    int race_getmnlistd(const uint256& base_block_hash, const uint256& block_hash,
+                        dash::coin::AskPurpose purpose)
     {
         const int width = dash::coin::fresh_datum_race_width();
         if (width <= 1) return 0;   // flag OFF or K==1 -> single carrier (today)
@@ -3035,7 +3050,7 @@ public:
             if (!p) continue;
             auto msg = message_getmnlistd::make_raw(base_block_hash, block_hash);
             p->write(msg);
-            m_tip_ask_book.note_ask(block_hash, p->key, tip_ask_now_sec());
+            note_getmnlistd_ask(purpose, block_hash, p->key);
             // PR-0 instrumentation (record-only): time each carrier's leg.
             p->note_request_sent(DatumClass::MnListDiff, arrival_now_ms());
             ++sent;
@@ -3051,14 +3066,15 @@ public:
     }
 
     void send_getmnlistd_reask(const uint256& base_block_hash,
-                               const uint256& block_hash)
+                               const uint256& block_hash,
+                               dash::coin::AskPurpose purpose)
     {
         // (A) the carrier we last asked demonstrably did not answer in time —
         // strike it so the acquisition pump treats it as a slot-holding non-
         // server and expands/rotates the outbound set toward a real server.
         if (!m_last_stateful_peer.empty() && holds_key(m_last_stateful_peer))
             note_bulk_nonserver(m_last_stateful_peer);
-        reask_getmnlistd(base_block_hash, block_hash);
+        reask_getmnlistd(base_block_hash, block_hash, purpose);
     }
 
     /// The re-ask after the maintainer refused a solicited tip mnlistdiff
@@ -3068,21 +3084,23 @@ public:
     /// TipDiffContext key), not m_last_stateful_peer: a refused reply usually
     /// comes from the primary or the second carrier, which never set that
     /// slot. An empty or no longer held key strikes nobody. The re-ask
-    /// itself is the same as send_getmnlistd_reask's.
+    /// itself is the same as send_getmnlistd_reask's, always as a tip ask
+    /// (AskPurpose::Tip).
     void send_getmnlistd_reask_refused(const uint256& base_block_hash,
                                        const uint256& block_hash,
                                        const std::string& refused_peer)
     {
         if (!refused_peer.empty() && holds_key(refused_peer))
             note_bulk_nonserver(refused_peer);
-        reask_getmnlistd(base_block_hash, block_hash);
+        reask_getmnlistd(base_block_hash, block_hash, dash::coin::AskPurpose::Tip);
     }
 
     /// The re-ask shared by send_getmnlistd_reask and
     /// send_getmnlistd_reask_refused (after their strike): the tracker, else
     /// K distinct-netgroup carriers at once, else one rotating carrier.
     void reask_getmnlistd(const uint256& base_block_hash,
-                          const uint256& block_hash)
+                          const uint256& block_hash,
+                          dash::coin::AskPurpose purpose)
     {
         // #154 TRACKER-GOVERNED re-ask (flag default-OFF). When armed, the slot
         // tracker OWNS this re-ask: it applies the proto>=70214 capability
@@ -3094,7 +3112,7 @@ public:
         // the tracker is never consulted and the race+rotating ladder below runs
         // verbatim (byte-identical to master).
         if (dash::coin::embedded_getmnlistd_tracker_enabled()) {
-            reask_via_tracker(base_block_hash, block_hash);
+            reask_via_tracker(base_block_hash, block_hash, purpose);
             return;
         }
         // (B') PR-2: race the re-ask across K distinct-netgroup carriers so a
@@ -3103,10 +3121,10 @@ public:
         // m_snapshot_hash and DIP-4 self-checked before it is folded. Flag OFF
         // or K==1 or <2 carriers => race_getmnlistd() returns 0 and we take the
         // identical single rotating carrier below (byte-identical to master).
-        if (race_getmnlistd(base_block_hash, block_hash) > 0) return;
+        if (race_getmnlistd(base_block_hash, block_hash, purpose) > 0) return;
         // (B) rotate to a fresh archival carrier and send (never drops: the
         // rotating send falls back to any handshaked peer, then m_primary).
-        send_getmnlistd_rotating(base_block_hash, block_hash);
+        send_getmnlistd_rotating(base_block_hash, block_hash, purpose);
     }
 
     /// #154: project the live pool into the slot tracker and let it GOVERN the
@@ -3117,7 +3135,8 @@ public:
     /// decided no NEW ask is due). Reward-safe: only WHEN a slot retargets and
     /// FROM-WHOM changes; the reply is matched by the unchanged m_snapshot_hash
     /// and DIP-4 self-checked before it is folded, and no fold is rewound.
-    int reask_via_tracker(const uint256& base_block_hash, const uint256& block_hash)
+    int reask_via_tracker(const uint256& base_block_hash, const uint256& block_hash,
+                          dash::coin::AskPurpose purpose)
     {
         m_getmnlistd_tracker.configure(dash::coin::fresh_datum_race_width());
         const int64_t now = arrival_now_ms();
@@ -3140,7 +3159,7 @@ public:
             m_last_stateful_peer = p->key;
             auto msg = message_getmnlistd::make_raw(base_block_hash, block_hash);
             p->write(msg);
-            m_tip_ask_book.note_ask(block_hash, p->key, tip_ask_now_sec());
+            note_getmnlistd_ask(purpose, block_hash, p->key);
             p->note_request_sent(DatumClass::MnListDiff, now);
             ++sent;
         }
