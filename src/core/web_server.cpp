@@ -5045,10 +5045,15 @@ std::pair<std::string, std::string> MiningInterface::get_cached_window_response(
         tip = data["best_hash"].get<std::string>();
         if (tip.size() > 16) tip = tip.substr(0, 16);
     }
-    // Don't cache stub responses (empty best_hash) — during early startup
-    // the sharechain_window_fn may not be wired yet or return empty data.
-    // Return the stub without caching so next request retries.
+    // A stub (no best_hash) is never cached. The window hook answers {} when it
+    // cannot read the tracker at that moment (the LTC hook's read guard is a
+    // try-lock), and early at startup before the hook is wired. Once a body has
+    // been cached, a stub is answered with that last good body, one tip behind,
+    // and the next request regenerates again. Only while nothing has been
+    // cached yet is the stub itself returned.
     if (tip.empty()) {
+        if (!m_window_cache_json.empty())
+            return {m_window_cache_json, m_window_cache_etag};
         return {data.dump(), ""};
     }
     m_window_cache_json = data.dump();
