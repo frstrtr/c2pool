@@ -22,7 +22,21 @@
 //   [6] pool_entrypoint.hpp: the hooks are installed once, outside the web
 //       block, with the stratum push (stratum_notify = notify_all(true)); the
 //       web block sets only web_refresh and never the node slot itself; the
-//       header-IBD job hold stays on.
+//       header-IBD job hold stays on; create_share_fn rings no stratum_notify
+//       (the election's best-share change is the push); stratum_notify is
+//       emptied right after ioc.run() returns;
+//   [7] bch::think (think_gate.hpp): a run_think() request that loses the slot
+//       is remembered and served by one re-posted cycle, however many were
+//       lost; the clean slot records nothing when it loses; the clean cycle's
+//       best change is entry against exit; requesters on several threads never
+//       hold the slot twice and never lose a request;
+//   [8] node.cpp: run_think takes the slot through acquire_think_slot and both
+//       its IO-phase paths (normal, throw) release it once and re-post one
+//       run_think when owed; clean_tracker takes the clean slot, snapshots the
+//       best at lock entry, records Step 1 and Step 4 moves, compares entry and
+//       exit after the compute-phase catch, re-advertises a change whether or
+//       not a slot is set, and its epilogue releases the slot after its own
+//       try/catch and re-posts one run_think when owed.
 //
 // HARNESS: plain int main()/CHECK; runs from the already-allowlisted
 // bch_embedded_block_broadcast_test executable
@@ -32,11 +46,18 @@
 #include <impl/bch/best_share_hooks.hpp>
 #include <impl/bch/config.hpp>
 #include <impl/bch/node.hpp>
+#include <impl/bch/think_gate.hpp>
 
 #include <core/filesystem.hpp>
 #include <core/netaddress.hpp>
+#include <core/uint256.hpp>
 
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
+
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -48,6 +69,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -358,6 +380,238 @@ void EntrypointWiresTheStratumPushOutsideTheWebBlock()
           "the header-IBD job hold stays on");
 }
 
+// [6] No ring after a local mint: its job would be built on the old best (the
+// election is async) and force a clean restart on every connection. The
+// election's best-share change is the one push.
+void CreateShareRingsNoStratumNotify()
+{
+    const std::string code = code_of(slurp(BCH_POOL_ENTRYPOINT_SRC));
+    REQUIRE(!code.empty(), "read " << BCH_POOL_ENTRYPOINT_SRC);
+    const auto fn = code.find("work_source->set_create_share_fn(");
+    REQUIRE(fn != npos, "create_share_fn wiring");
+    const auto wired = code.find("[BCH-POOL] sharechain WRITE path wired", fn);
+    REQUIRE(wired != npos, "the end of the create_share_fn wiring");
+    const auto mint = code.find("node.notify_local_share(share_hash);", fn);
+    REQUIRE(mint != npos && mint < wired, "create_share_fn calls notify_local_share");
+    const auto after = code.find("stratum_notify", mint);
+    CHECK(after == npos || after > wired, "no stratum_notify call follows notify_local_share in create_share_fn");
+    const auto first_use = code.find("stratum_notify", fn);
+    CHECK(first_use == npos || first_use > wired, "create_share_fn neither captures nor rings stratum_notify");
+}
+
+// [6] The daemon's on_tip_changed slot holds stratum_notify and outlives
+// stratum_server: emptied right after ioc.run() returns.
+void StratumNotifyIsEmptiedAfterTheRunLoop()
+{
+    const std::string code = code_of(slurp(BCH_POOL_ENTRYPOINT_SRC));
+    REQUIRE(!code.empty(), "read " << BCH_POOL_ENTRYPOINT_SRC);
+    const auto run = code.find("ioc.run();");
+    const auto stop = code.find("node.stop_for_teardown();", run == npos ? 0 : run);
+    const auto cleared = code.find("*stratum_notify = nullptr;");
+    REQUIRE(run != npos && stop != npos, "the run loop and the node teardown");
+    CHECK(cleared != npos && cleared > run, "stratum_notify is emptied after ioc.run() returns");
+    CHECK(count_of(code, "*stratum_notify = nullptr;") == 1, "once");
+}
+
+// [7]
+void LostRequestsAreServedOnceByTheRelease()
+{
+    std::atomic<bool> running{false}, pending{false};
+    REQUIRE(bch::think::acquire_think_slot(running, pending), "the first request owns the slot");
+    CHECK(!bch::think::acquire_think_slot(running, pending), "a second request loses");
+    CHECK(!bch::think::acquire_think_slot(running, pending), "a third request loses");
+    CHECK(pending.load(), "the lost requests are recorded");
+    CHECK(bch::think::release_think_slot(running, pending), "the owner must post one think");
+    CHECK(!running.load() && !pending.load(), "slot free, nothing pending");
+    REQUIRE(bch::think::acquire_think_slot(running, pending), "the posted think takes the slot");
+    CHECK(!bch::think::release_think_slot(running, pending), "its release owes nothing");
+}
+
+void CleanSlotRecordsNothingWhenItLoses()
+{
+    std::atomic<bool> running{false}, pending{false};
+    REQUIRE(bch::think::acquire_think_slot(running, pending), "a think owns the slot");
+    CHECK(!bch::think::acquire_clean_slot(running), "clean loses");
+    CHECK(!pending.load(), "a skipped clean is not a lost election");
+    CHECK(!bch::think::release_think_slot(running, pending), "nothing owed");
+
+    REQUIRE(bch::think::acquire_clean_slot(running), "clean owns the slot");
+    CHECK(!bch::think::acquire_think_slot(running, pending), "clean holds the think slot");
+    CHECK(bch::think::release_think_slot(running, pending), "and serves what it blocked");
+}
+
+void CleanCycleBestChangedIsEntryAgainstExit()
+{
+    const uint256 a(1), b(2);
+    CHECK(bch::think::clean_cycle_best_changed(a, b), "Step 1 (or Step 4) moved it");
+    CHECK(!bch::think::clean_cycle_best_changed(a, a), "never moved, or moved and moved back");
+    CHECK(bch::think::clean_cycle_best_changed(uint256(), a), "the first election");
+    CHECK(!bch::think::clean_cycle_best_changed(uint256(), uint256()), "nothing elected");
+    CHECK(!bch::think::clean_cycle_best_changed(a, uint256()), "a null exit is not a change");
+}
+
+// The epilogue protocol on a real io_context, as run_think and clean_tracker
+// use it: three run_think() requests made while a cycle holds the slot are
+// served by exactly one re-posted cycle.
+void SkippedRequestsAreServedByOneRepost()
+{
+    boost::asio::io_context io;
+    std::atomic<bool> running{false}, pending{false};
+    int cycles = 0;
+    int skipped = 0;
+    std::function<void()> run_think;
+    run_think = [&]() {
+        if (!bch::think::acquire_think_slot(running, pending)) {
+            ++skipped;
+            return;
+        }
+        ++cycles;
+        if (cycles == 1)
+            for (int i = 0; i < 3; ++i)
+                run_think();   // a mint and two peer batches during the cycle
+        boost::asio::post(io, [&]() {   // the IO-phase epilogue
+            if (bch::think::release_think_slot(running, pending))
+                boost::asio::post(io, [&]() { run_think(); });
+        });
+    };
+    run_think();
+    io.run();
+    CHECK(skipped == 3, "three requests lost the slot, " << skipped);
+    CHECK(cycles == 2, "one re-posted cycle serves them all, cycles " << cycles);
+    CHECK(!running.load() && !pending.load(), "slot free, nothing pending");
+}
+
+// Requesters on several threads, each owner running its cycle and, when its
+// release owes a think, taking the slot again for it (the posted run_think).
+void ConcurrentRequestersNeverDoubleHoldAndNeverLoseARequest()
+{
+    std::atomic<bool> running{false}, pending{false};
+    std::atomic<uint64_t> tickets{0};
+    std::atomic<uint64_t> last_start{0};   // tickets seen when the last cycle started
+    std::atomic<int> in_cycle{0};
+    std::atomic<int> double_held{0};
+    std::atomic<uint64_t> cycles{0};
+
+    auto run_cycles = [&]() {   // the caller owns the slot
+        for (;;) {
+            if (in_cycle.fetch_add(1) != 0)
+                double_held.fetch_add(1);
+            last_start.store(tickets.load());
+            cycles.fetch_add(1);
+            in_cycle.fetch_sub(1);
+            if (!bch::think::release_think_slot(running, pending))
+                return;
+            if (!bch::think::acquire_think_slot(running, pending))
+                return;   // another thread took it: its release serves the debt
+        }
+    };
+
+    constexpr int kThreads = 6;
+    constexpr int kRequests = 20000;
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t)
+        threads.emplace_back([&]() {
+            for (int i = 0; i < kRequests; ++i) {
+                tickets.fetch_add(1);
+                if (bch::think::acquire_think_slot(running, pending))
+                    run_cycles();
+            }
+        });
+    for (auto& th : threads)
+        th.join();
+
+    CHECK(double_held.load() == 0, "two cycles held the slot at once");
+    CHECK(!running.load(), "the slot is free");
+    CHECK(!pending.load(), "a request was left pending with no cycle to serve it");
+    CHECK(last_start.load() == tickets.load(), "the last request was not followed by a cycle");
+    CHECK(cycles.load() > 0u, "cycles ran");
+}
+
+// [8] run_think: the slot, the re-think on both epilogue paths.
+void RunThinkServesSkippedRequests()
+{
+    const std::string code = code_of(slurp(BCH_NODE_SRC));
+    REQUIRE(!code.empty(), "read " << BCH_NODE_SRC);
+    const auto fn = code.find("void NodeImpl::run_think()");
+    REQUIRE(fn != npos, "run_think() defined");
+    const auto fn_end = code.find("\n}\n", fn);
+    REQUIRE(fn_end != npos, "run_think() ends");
+    const std::string body = code.substr(fn, fn_end - fn);
+
+    CHECK(body.find("if (!bch::think::acquire_think_slot(m_think_running, m_rethink_pending)) {") != npos,
+          "a skipped run_think() is recorded");
+    CHECK(code.find("m_think_running.exchange(true)") == npos, "no request is dropped");
+    CHECK(code.find("m_think_running.store(false);") == npos,
+          "no epilogue clears the slot without serving a skipped request");
+
+    const auto post = body.find("boost::asio::post(*m_context, [this, result = std::move(result),");
+    REQUIRE(post != npos, "run_think's IO-phase post");
+    CHECK(count_of(body, "release_think_slot(m_think_running, m_rethink_pending)") == 1,
+          "one release, in the once-only release_slot");
+    const auto once = body.find("if (slot_released)", post);
+    CHECK(once != npos, "the slot is released once per cycle");
+    const auto owed = body.find("const bool rethink_owed = release_slot();", post);
+    const auto serve = body.find("if (needs_continue || rethink_owed) {", post);
+    CHECK(owed != npos && serve != npos && owed < serve, "the normal path re-posts one run_think when owed");
+    const auto catch1 = body.find("catch (const std::exception& e)", serve == npos ? post : serve);
+    CHECK(catch1 != npos && count_of(body.substr(catch1), "if (release_slot())") == 2,
+          "both throw paths release the slot and re-post one run_think when owed");
+}
+
+// [8] clean_tracker: entry/exit best change, readvertise, re-think.
+void CleanNotifiesEveryBestChangeAndServesSkippedRequests()
+{
+    const std::string code = code_of(slurp(BCH_NODE_SRC));
+    REQUIRE(!code.empty(), "read " << BCH_NODE_SRC);
+    const auto fn = code.find("void NodeImpl::clean_tracker()");
+    REQUIRE(fn != npos, "clean_tracker() defined");
+    const auto fn_end = code.find("\n}\n", fn);
+    REQUIRE(fn_end != npos, "clean_tracker() ends");
+    const std::string body = code.substr(fn, fn_end - fn);
+
+    CHECK(body.find("if (!bch::think::acquire_clean_slot(m_think_running)) {") != npos,
+          "clean takes the slot with one compare-exchange");
+    CHECK(body.find("m_think_running.store(true)") == npos && body.find("m_think_running.load()") == npos,
+          "no check-then-store");
+
+    // Entry snapshot under the lock; Step 1 and Step 4 record their moves.
+    const auto lock = body.find("std::unique_lock lock(m_tracker_mutex);");
+    const auto entry = body.find("best_at_entry = best_at_exit = m_best_share_hash;");
+    CHECK(lock != npos && entry != npos && lock < entry, "the best at entry is taken under the lock");
+    CHECK(count_of(body, "best_at_exit = m_best_share_hash;") == 3,
+          "entry, Step 1 and Step 4 set the exit best, " << count_of(body, "best_at_exit = m_best_share_hash;"));
+    CHECK(body.find("clean_best_changed = (m_best_share_hash != result.best)") == npos,
+          "Step 4 is not compared against Step 1");
+
+    // The compare runs after the compute-phase catch (a later throw keeps a move).
+    const auto compute_catch = body.find("[CLEAN] failed on compute thread: unknown error");
+    const auto compare = body.find(
+        "clean_best_changed = bch::think::clean_cycle_best_changed(best_at_entry, best_at_exit);");
+    const auto post = body.find("boost::asio::post(*m_context, [this, clean_best_changed]() {");
+    CHECK(compute_catch != npos && compare != npos && post != npos
+          && compute_catch < compare && compare < post,
+          "entry against exit, after the compute-phase catch, before the IO post");
+
+    // Re-advertise on a change whether or not a slot is set.
+    REQUIRE(post != npos, "clean's IO-phase post");
+    const auto readvert_if = body.find("if (clean_best_changed && !m_peers.empty())", post);
+    const auto readvert = body.find("readvertise_best_share();", post);
+    CHECK(readvert_if != npos && readvert != npos && readvert_if < readvert,
+          "the re-advert is gated on the change and peers only, not on the slot");
+
+    // The epilogue releases after its own try/catch and serves a skipped run_think.
+    const auto io_catch = body.find("[CLEAN] IO phase failed: unknown error", post);
+    const auto release = body.find(
+        "const bool rethink_owed = bch::think::release_think_slot(m_think_running, m_rethink_pending);", post);
+    const auto serve = body.find("if (rethink_owed)", post);
+    const auto repost = body.find("boost::asio::post(*m_context, [this]() { run_think(); });", post);
+    CHECK(io_catch != npos && release != npos && io_catch < release,
+          "the slot is released after the IO phase's try/catch");
+    CHECK(serve != npos && repost != npos && release < serve && serve < repost,
+          "one run_think re-posted when owed");
+    CHECK(body.find("m_clean_running.store(false);", release) != npos, "the clean flag is released too");
+}
+
 void run_case(const char* name, void (*fn)())
 {
     g_case_failures = 0;
@@ -385,5 +639,16 @@ int run_best_share_new_work_checks()
     run_case("NodeFiresTheSlotAtBothIoPhases", NodeFiresTheSlotAtBothIoPhases);
     run_case("TeardownClearsTheSlot", TeardownClearsTheSlot);
     run_case("EntrypointWiresTheStratumPushOutsideTheWebBlock", EntrypointWiresTheStratumPushOutsideTheWebBlock);
+    run_case("CreateShareRingsNoStratumNotify", CreateShareRingsNoStratumNotify);
+    run_case("StratumNotifyIsEmptiedAfterTheRunLoop", StratumNotifyIsEmptiedAfterTheRunLoop);
+    run_case("LostRequestsAreServedOnceByTheRelease", LostRequestsAreServedOnceByTheRelease);
+    run_case("CleanSlotRecordsNothingWhenItLoses", CleanSlotRecordsNothingWhenItLoses);
+    run_case("CleanCycleBestChangedIsEntryAgainstExit", CleanCycleBestChangedIsEntryAgainstExit);
+    run_case("SkippedRequestsAreServedByOneRepost", SkippedRequestsAreServedByOneRepost);
+    run_case("ConcurrentRequestersNeverDoubleHoldAndNeverLoseARequest",
+             ConcurrentRequestersNeverDoubleHoldAndNeverLoseARequest);
+    run_case("RunThinkServesSkippedRequests", RunThinkServesSkippedRequests);
+    run_case("CleanNotifiesEveryBestChangeAndServesSkippedRequests",
+             CleanNotifiesEveryBestChangeAndServesSkippedRequests);
     return g_failures;
 }
