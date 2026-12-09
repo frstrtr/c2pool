@@ -1685,16 +1685,28 @@ void MergedMiningManager::refresh_aux_work()
                     r.error = "unknown exception";
                 }
                 bool changed = false;
+                bool cleared = false;
                 try {
                     std::lock_guard<std::recursive_mutex> lock(m_mutex);
                     if (in.index < m_chains.size())
                         changed = apply_fetch_locked(in.index, r);
+                    // In the section that applied the work: whoever sees it
+                    // applied (the chain infos, the next round under m_mutex)
+                    // also sees the work dirty and the fetch over, so the
+                    // next poll rebuilds with it and its hang check does not
+                    // count this answered fetch as still running.
+                    if (changed)
+                        m_work_dirty.store(true);
+                    in.io->in_flight.store(false);
+                    cleared = true;
                 } catch (const std::exception& e) {
                     LOG_WARNING << "[MM:" << in.config.symbol << "] applying its work failed: " << e.what();
                 }
-                if (changed)
-                    m_work_dirty.store(true);
-                in.io->in_flight.store(false);
+                // Applying threw: the fetch is over all the same. Cleared at
+                // most once: after the section above a new round may already
+                // own this flag for its next fetch.
+                if (!cleared)
+                    in.io->in_flight.store(false);
                 bool late;
                 {
                     std::lock_guard<std::mutex> rl(round->mu);

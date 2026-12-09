@@ -534,6 +534,45 @@ TEST(MergedAuxPoll, HungChainDropsOutTheOthersKeepCommitting)
     EXPECT_EQ(r.carried(), (std::set<uint32_t>{98, 63}));
 }
 
+// A late answer ends its own fetch only. The round after it starts PEP's next
+// fetch; when that one hangs, it is the fetch in flight the hang check sees,
+// and no later round starts a second fetch beside it.
+TEST(MergedAuxPoll, AnAnsweredFetchLeavesTheNextFetchInFlight)
+{
+    Rig r({{"DOGE", 98}, {"PEP", 63}});
+    r.mm.set_refresh_round_deadline(300ms);
+    r.mm.set_unresponsive_after(200ms);
+    r.mm.refresh_aux_work();
+    ASSERT_EQ(r.tree_size(), 2u);
+
+    // PEP's fetch hangs past its round, then answers late.
+    r.chain(1).hang();
+    r.chain(1).advance("bb");
+    r.mm.refresh_aux_work();
+    ASSERT_EQ(r.chain(1).waiting.load(), 1);
+    r.chain(1).release();
+    auto t0 = Clock::now();
+    while (!r.responsive("PEP") && ms_since(t0) < 5000)
+        std::this_thread::sleep_for(5ms);
+    ASSERT_TRUE(r.responsive("PEP"));
+
+    // The next round starts PEP's next fetch, which hangs.
+    r.chain(1).hang();
+    r.chain(1).advance("bc");
+    r.mm.refresh_aux_work();
+    t0 = Clock::now();
+    while (r.chain(1).waiting.load() == 0 && ms_since(t0) < 5000)
+        std::this_thread::sleep_for(1ms);
+    ASSERT_EQ(r.chain(1).waiting.load(), 1);
+
+    // Past the hang limit, a round sees that fetch still in flight.
+    std::this_thread::sleep_for(400ms);
+    r.mm.refresh_aux_work();
+    EXPECT_EQ(r.chain(1).waiting.load(), 1)
+        << "one PEP fetch in flight: the answered fetch left the next one's flag set";
+    EXPECT_FALSE(r.responsive("PEP"));
+}
+
 // A daemon that refuses connections (down, restarting): out of the
 // commitment while down, back when it answers. The tree is always the
 // smallest over the chains the shares carry (a V36 peer's rule).
