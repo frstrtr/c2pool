@@ -830,12 +830,11 @@ void NodeImpl::register_template_txs(const uint256& share_hash,
         txs.emplace_back(mtx);
     }
 
-    // Only the map mutation is serialized. A blocking unique_lock matches the
-    // stratum-thread write posture already used by create_local_share (main_btc
-    // drops that lock before calling us); the IO thread never blocks here. The
-    // retention window (not m_known_txs_order) owns these entries' lifecycle.
+    // Only the map mutation is serialized, under m_known_txs_mutex (the one
+    // lock of m_known_txs). The retention window (not m_known_txs_order) owns
+    // these entries' lifecycle.
     {
-        std::unique_lock<std::shared_mutex> lk(m_tracker_mutex);
+        std::lock_guard<std::mutex> lk(m_known_txs_mutex);
         bip110::pool::retain_template_txs(m_template_recent_sets, m_known_txs,
                                  hashes, txs, kTemplateRetainCap);
     }
@@ -864,6 +863,9 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint
                      << peer->addr().to_string() << " (will retry next cycle)";
         return {};
     }
+    // m_known_txs (the completeness gate and the tx forward below) under its
+    // own lock, after the tracker lock (the lock order).
+    std::lock_guard<std::mutex> known_lk(m_known_txs_mutex);
 
     // Collect shares that exist in our chain (skip rejected)
     std::vector<ShareType> shares;
@@ -2063,18 +2065,33 @@ void NodeImpl::prune_shares(const uint256& /*best_share*/)
         m_raw_share_cache.clear();
 }
 
+bool NodeImpl::store_known_tx(const uint256& tx_hash, coin::Transaction tx)
+{
+    std::lock_guard<std::mutex> lk(m_known_txs_mutex);
+    if (m_known_txs.contains(tx_hash))
+        return false;
+    m_known_txs.emplace(tx_hash, std::move(tx));
+    m_known_txs_order.push_back(tx_hash); // recency for bounded eviction
+    return true;
+}
+
+std::optional<coin::Transaction> NodeImpl::find_known_tx(const uint256& tx_hash) const
+{
+    std::lock_guard<std::mutex> lk(m_known_txs_mutex);
+    auto it = m_known_txs.find(tx_hash);
+    if (it == m_known_txs.end())
+        return std::nullopt;
+    return it->second;
+}
+
 void NodeImpl::evict_known_txs_io_phase()
 {
-    // IO thread (clean_tracker's IO-phase post): remember_tx inserts into
-    // m_known_txs on this thread without a lock; register_template_txs writes
-    // it from the stratum thread under the exclusive tracker lock, so this
-    // takes that lock without blocking and skips the cycle when it is held.
-    // Oldest-first down to m_max_known_txs, keeping the most recently learned
-    // txs (a wholesale clear would drop every forwardable tx at once).
-    // Tx-forward cache only; no consensus, mint or payout state.
-    std::unique_lock<std::shared_mutex> lk(m_tracker_mutex, std::try_to_lock);
-    if (!lk.owns_lock())
-        return;
+    // IO thread (clean_tracker's IO-phase post), under m_known_txs_mutex (the
+    // one lock of m_known_txs). Oldest-first down to m_max_known_txs, keeping
+    // the most recently learned txs (a wholesale clear would drop every
+    // forwardable tx at once). Tx-forward cache only; no consensus, mint or
+    // payout state.
+    std::lock_guard<std::mutex> lk(m_known_txs_mutex);
     bip110::pool::enforce_known_txs_cap(m_known_txs, m_known_txs_order, m_max_known_txs);
 
     // /p2p_stats gauges (observe-only): the SEND-side truth behind a peer

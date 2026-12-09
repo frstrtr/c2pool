@@ -24,6 +24,7 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <random>
 #include <thread>
@@ -57,6 +58,16 @@ protected:
     ShareTracker m_tracker;
     std::unique_ptr<c2pool::storage::SharechainStorage> m_storage;
 
+    // m_known_txs, m_known_txs_order and m_template_recent_sets have ONE lock,
+    // m_known_txs_mutex, held only for the container operation itself (no I/O,
+    // no other lock taken while it is held). Writers: the remember_tx handler
+    // (IO thread, store_known_tx), register_template_txs (stratum thread) and
+    // evict_known_txs_io_phase (IO thread). Readers: find_known_tx (IO
+    // handlers), advertise_known_txs (IO) and send_shares (IO and the mint's
+    // broadcast_share on the stratum thread). Lock order: m_tracker_mutex, then
+    // m_known_txs_mutex; never the reverse.
+    mutable std::mutex m_known_txs_mutex;
+
     // Global pool of known transactions, populated by remember_tx and coin daemon.
     // Protocol handlers look up tx hashes here when processing shares.
     std::map<uint256, coin::Transaction> m_known_txs;
@@ -74,7 +85,7 @@ protected:
     // tx-hash SETS; register_template_txs feeds each freshly-minted share's
     // template txs here so their bytes live in m_known_txs and every referenced
     // new-tx stays forwardable (the F3 backable invariant). Guarded by
-    // m_tracker_mutex like m_known_txs. Template txs are lifecycle-owned by this
+    // m_known_txs_mutex like m_known_txs. Template txs are lifecycle-owned by this
     // window (erased only when they fall out of every retained set) and are
     // deliberately NOT enrolled in m_known_txs_order, so the global cap eviction
     // and this window never fight over the same entries. Tx-forwarding only.
@@ -552,17 +563,11 @@ public:
     // coinbase, payee or won-block state is read or written here.
     void advertise_known_txs(peer_ptr only_peer = nullptr)
     {
-        // m_known_txs is written by register_template_txs (stratum thread,
-        // exclusive tracker lock); remember_tx inserts and the cap eviction
-        // (evict_known_txs_io_phase) run on the IO thread, as does this sweep.
-        // Take the NON-BLOCKING shared lock the other IO-thread readers use
-        // (the #828 freed-memory GP-fault class) and skip if it is held — the
-        // next sweep carries the identical delta 10s later.
+        // m_known_txs has its own lock (m_known_txs_mutex), held only for the
+        // copy of its keys.
         std::set<uint256> current;
         {
-            std::shared_lock<std::shared_mutex> lk(m_tracker_mutex, std::try_to_lock);
-            if (!lk.owns_lock())
-                return;
+            std::lock_guard<std::mutex> lk(m_known_txs_mutex);
             for (const auto& entry : m_known_txs)
                 current.insert(entry.first);
         }
@@ -640,6 +645,13 @@ public:
     /// the /p2p_stats known_txs gauges. IO thread only; called once per
     /// clean_tracker() cycle from its IO-phase post.
     void evict_known_txs_io_phase();
+
+    /// Store a tx the node did not know (the remember_tx handler), recorded
+    /// for oldest-first eviction. Returns false when it was already known.
+    bool store_known_tx(const uint256& tx_hash, coin::Transaction tx);
+
+    /// A copy of a known tx's bytes, or nullopt.
+    std::optional<coin::Transaction> find_known_tx(const uint256& tx_hash) const;
 
     /// Run the share tracker think() cycle: verifies chains, scores heads,
     /// identifies bad peers, and requests needed shares.
