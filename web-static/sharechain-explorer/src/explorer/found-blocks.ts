@@ -13,7 +13,8 @@
 //                          confirmations
 //   /recent_merged_blocks  the merged chains' rows (e.g. DOGE): pow_hash
 //                          (the aux block hash), height, ts, symbol,
-//                          verified, explorer_url
+//                          verified, explorer_url, tx_count, block_reward,
+//                          confirmations
 //
 // Block detail, shown as the node serves it and never computed here:
 //   tx_count       transactions in the block (null until the node has
@@ -22,8 +23,8 @@
 //                  not recorded)
 //   confirmations  the confirmation count the node last recorded for the
 //                  block (0 while pending or once orphaned)
-// /recent_merged_blocks serves none of the three: a merged entry shows
-// them as unknown.
+// Both routes serve them under these names. A node that does not (a
+// merged row from a node before it served them) shows them as unknown.
 //
 // Status: a /recent_blocks row carries it ("pending" | "confirmed" |
 // "orphaned" | "stale"); a merged row's `verified` maps true ->
@@ -170,7 +171,11 @@ export function parseMergedBlockRow(row: unknown, fallbackChain?: string): Found
   const ts = tsOf(row.ts);
   const chain = symbolOf(row.symbol !== undefined ? row.symbol : row.network, fallbackChain);
   const v = row.verified;
-  if (height === BAD || ts === BAD || chain === BAD) return null;
+  const txCount = countOf(row.tx_count);
+  const value = amountOf(row.block_reward);
+  const confirmations = countOf(row.confirmations);
+  if (height === BAD || ts === BAD || chain === BAD
+      || txCount === BAD || value === BAD || confirmations === BAD) return null;
   if (v !== undefined && v !== null && typeof v !== 'boolean') return null;
   return {
     hash,
@@ -181,10 +186,9 @@ export function parseMergedBlockRow(row: unknown, fallbackChain?: string): Found
     status: v === true ? 'confirmed' : v === false ? 'orphaned' : 'pending',
     explorerUrl: safeBlockExplorerUrl(row.explorer_url),
     share: null,
-    // Not served by /recent_merged_blocks.
-    txCount: null,
-    value: null,
-    confirmations: null,
+    txCount,
+    value,
+    confirmations,
   };
 }
 

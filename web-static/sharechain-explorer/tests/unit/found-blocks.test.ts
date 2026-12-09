@@ -517,14 +517,32 @@ test('detail: a field the node does not send shows as "—", never a guess', () 
   });
 });
 
-test('detail: /recent_merged_blocks serves none of the three, so a merged entry shows "—"', () => {
-  const [d] = parseMergedBlocks([dogeRow(H('af1'), 6_308_393, 1_700_000_000, { verified: true })])!;
-  assert.equal(d!.txCount, null);
-  assert.equal(d!.value, null);
-  assert.equal(d!.confirmations, null, 'verified:true is not a confirmation count');
-  assert.deepEqual(detailOf(d!), {
+test('detail: a merged entry shows what /recent_merged_blocks serves, "—" where it sends none', () => {
+  // The finder's own DOGE block: the ledger's three values.
+  const [own] = parseMergedBlocks([dogeRow(H('af1'), 6_308_393, 1_700_000_000, {
+    verified: true, tx_count: 37, block_reward: 10001.17205332, confirmations: 12,
+  })])!;
+  assert.equal(own!.txCount, 37);
+  assert.equal(own!.value, 10001.17205332);
+  assert.equal(own!.confirmations, 12);
+  assert.deepEqual(detailOf(own!), { txs: '37 tx', value: '10,001.17205332 DOGE', conf: '12 conf' });
+  // A peer-learned DOGE block: the coinbase value only.
+  const [peer] = parseMergedBlocks([dogeRow(H('af2'), 6_308_394, 1_700_000_060, {
+    verified: true, tx_count: null, block_reward: 10000, confirmations: null,
+  })])!;
+  assert.equal(peer!.confirmations, null, 'verified:true is not a confirmation count');
+  assert.deepEqual(detailOf(peer!), { txs: `${UNKNOWN_FIELD} tx`, value: '10,000 DOGE', conf: `${UNKNOWN_FIELD} conf` });
+  // A node that does not serve them at all.
+  const [old] = parseMergedBlocks([dogeRow(H('af3'), 6_308_395, 1_700_000_120, { verified: true })])!;
+  assert.deepEqual(detailOf(old!), {
     txs: `${UNKNOWN_FIELD} tx`, value: `${UNKNOWN_FIELD} DOGE`, conf: `${UNKNOWN_FIELD} conf`,
   });
+  // A malformed field drops the merged row too.
+  assert.deepEqual(parseMergedBlocks([
+    dogeRow(H('af4'), 1, 1, { tx_count: -1 }),
+    dogeRow(H('af5'), 1, 1, { block_reward: '1' }),
+    dogeRow(H('af6'), 1, 1, { confirmations: 1.5 }),
+  ]), []);
 });
 
 test('detail: a malformed tx_count, block_reward or confirmations drops the row', () => {

@@ -58,6 +58,10 @@ export interface WireMergedBlockRow {
   ts?: number | null;
   verified?: boolean | null;
   explorer_url?: string | null;
+  /** As on WireFoundBlockRow; null where the node holds none. */
+  tx_count?: number | null;
+  block_reward?: number | null;
+  confirmations?: number | null;
 }
 
 export interface RequestOptions {
