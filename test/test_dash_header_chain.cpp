@@ -26,6 +26,7 @@
 
 #include <impl/dash/coin/header_chain.hpp>
 #include <impl/dash/coin/chain_rpc.hpp>
+#include <impl/dash/coin/bestblock_announce.hpp>
 #include <impl/dash/coin/block.hpp>
 
 #include <core/uint256.hpp>
@@ -567,6 +568,47 @@ TEST(DashChainRpc, SyncStatusMatchesHeaderChainIsSynced) {
     auto stale = build_mined_chain(2, /*tip_time=*/now - 200'000u);  // ~55 h old
     EXPECT_FALSE(stale.hc->is_synced());
     EXPECT_EQ(chain_rpc::sync_status(*stale.hc, now).synced, stale.hc->is_synced());
+}
+
+// ─── #1046: the coin-p2p arm's bestblock announcement ───────────────────────
+// bestblock_to_announce() picks the header the daemonless node sends to its
+// pool peers when the coin tip changes: the new tip's own header, and only
+// while the chain is synced.
+
+TEST(DashBestblockAnnounce, SyncedTipAnnouncesItsOwnHeader) {
+    const uint32_t now = static_cast<uint32_t>(std::time(nullptr));
+    auto mc = build_mined_chain(3, /*tip_time=*/now - 600);   // 10 min old
+    ASSERT_TRUE(mc.hc->is_synced());
+
+    auto hdr = bestblock_to_announce(*mc.hc, mc.hashes.back());
+    ASSERT_TRUE(hdr.has_value()) << "a synced tip must be announced";
+    EXPECT_EQ(x11_hash(*hdr), mc.hashes.back())
+        << "the announced header is the new tip's header";
+    EXPECT_EQ(hdr->m_previous_block, mc.hashes[2]);
+}
+
+TEST(DashBestblockAnnounce, TipOutsideTheSyncWindowAnnouncesNothing) {
+    const uint32_t now = static_cast<uint32_t>(std::time(nullptr));
+    auto mc = build_mined_chain(3, /*tip_time=*/now - 200'000u);   // ~55 h old
+    ASSERT_FALSE(mc.hc->is_synced());
+
+    EXPECT_FALSE(bestblock_to_announce(*mc.hc, mc.hashes.back()).has_value())
+        << "a header catch-up must not announce the tips it passes through";
+}
+
+TEST(DashBestblockAnnounce, NullOrUnknownTipAnnouncesNothing) {
+    const uint32_t now = static_cast<uint32_t>(std::time(nullptr));
+    auto mc = build_mined_chain(3, /*tip_time=*/now - 600);
+    ASSERT_TRUE(mc.hc->is_synced());
+
+    EXPECT_FALSE(bestblock_to_announce(*mc.hc, uint256::ZERO).has_value());
+    // Not the fixture's genesis stub (...aa), not a mined header.
+    uint256 unknown;
+    unknown.SetHex("00000000000000000000000000000000000000000000000000000000000000bb");
+    ASSERT_NE(unknown, mc.params.genesis_hash);
+    ASSERT_FALSE(mc.hc->get_header(unknown).has_value()) << "fixture: the chain does not hold it";
+    EXPECT_FALSE(bestblock_to_announce(*mc.hc, unknown).has_value())
+        << "a hash the chain does not hold has no header to announce";
 }
 
 // getbestblockhash and getblockchaininfo are served by one backend, so they
