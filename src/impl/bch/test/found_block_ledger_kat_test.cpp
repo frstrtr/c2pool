@@ -57,6 +57,9 @@
 #ifndef BCH_MAIN_BCH_SRC
 #error "BCH_MAIN_BCH_SRC must be defined (path of src/c2pool/main_bch.cpp)"
 #endif
+#ifndef BCH_FOUND_BLOCK_LEDGER_SRC
+#error "BCH_FOUND_BLOCK_LEDGER_SRC must be defined (path of impl/bch/found_block_ledger.hpp)"
+#endif
 
 namespace {
 
@@ -454,6 +457,16 @@ void MainBchWiresPersistenceAndImport()
     const auto state_dir = ep.find("const std::string chain_state_dir = (core::filesystem::config_path()");
     CHECK(state_dir != npos);
     CHECK(call_has(ep, "coin::EmbeddedDaemon<Config> daemon(", "chain_state_dir"));
+
+    // enable_persistence restores the rows, then seeds the network-difficulty
+    // history from them.
+    const auto ledger = code_of(BCH_FOUND_BLOCK_LEDGER_SRC);
+    const auto enable = ledger.find("inline bool enable_persistence(");
+    const auto load = ledger.find("mi.load_persisted_found_blocks();", enable);
+    const auto seed = ledger.find("mi.seed_netdiff_history_from_found_blocks();", enable);
+    const auto end = ledger.find("return true;", enable);
+    CHECK(enable != npos && load != npos && seed != npos && end != npos);
+    CHECK(load < seed && seed < end);
 }
 
 } // namespace

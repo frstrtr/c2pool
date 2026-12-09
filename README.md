@@ -1840,8 +1840,9 @@ node's own finds, so the flag is needed once.
 `c2pool-bch` takes the same flag (no YAML key): each row is checked against
 the embedded BCH header chain under the `BCH` label, with no merged chain and
 no coinbase check, and the node needs `--http`. On mainnet that chain starts
-at the built-in cold-start anchor (height 955,700), so an older block is
-skipped as `below_header_chain`. The ledger is kept in
+at the built-in cold-start anchor (height 955,700). An older block with a
+height in the file is skipped as `below_header_chain`; one given by hash
+only is skipped as `not_on_chain`. The ledger is kept in
 `<data-dir>/bitcoincash/found_blocks_db`:
 
 ```bash
