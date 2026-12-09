@@ -933,10 +933,18 @@ int main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--abla-backfill-kbps") == 0 && i + 1 < argc)
             abla_backfill_kbps = clamp_backfill_kbps(std::stoll(argv[++i]));
         else if (std::strcmp(argv[i], "--stratum") == 0 && i + 1 < argc) {
-            bch::split_bind_arg(argv[++i], stratum_addr, stratum_port);   // [HOST:]PORT
+            const std::string sp = argv[++i];   // [HOST:]PORT
+            if (!bch::split_bind_arg(sp, stratum_addr, stratum_port)) {
+                std::cerr << "--stratum malformed (want [HOST:]PORT): " << sp << "\n";
+                return 2;
+            }
         }
         else if (std::strcmp(argv[i], "--http") == 0 && i + 1 < argc) {   // H-STATS.944 dashboard bind
-            bch::split_bind_arg(argv[++i], http_addr, http_port);   // [HOST:]PORT
+            const std::string hp = argv[++i];   // [HOST:]PORT
+            if (!bch::split_bind_arg(hp, http_addr, http_port)) {
+                std::cerr << "--http malformed (want [HOST:]PORT): " << hp << "\n";
+                return 2;
+            }
         }
         else if (std::strcmp(argv[i], "--analytics-id") == 0 && i + 1 < argc) {
             if (!core::parse_analytics_id(argv[++i], core::analytics_id_setting())) {
@@ -997,7 +1005,12 @@ int main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--near-tip") == 0) near_tip = true;
         else if (std::strcmp(argv[i], "--auto-kick") == 0) auto_kick = true;
         else if (std::strcmp(argv[i], "--peer") == 0 && i + 1 < argc) {
-            bch::split_peer_arg(argv[++i], host, port);   // HOST[:PORT]
+            const std::string pv = argv[++i];   // HOST[:PORT], [V6] or [V6]:PORT
+            if (!bch::split_peer_arg(pv, host, port)) {
+                std::cerr << "--peer malformed (want HOST[:PORT]; write an IPv6 address as [v6] or [v6]:port): "
+                          << pv << "\n";
+                return 2;
+            }
         }
         else if (std::strcmp(argv[i], "--max-seconds") == 0 && i + 1 < argc)
             max_seconds = static_cast<uint32_t>(std::stoul(argv[++i]));
@@ -1085,8 +1098,11 @@ int main(int argc, char** argv)
         // network default. Mirrors the DGB coin_p2p.discover overlay.
         if (rc.file_set("coin_p2p.connect")) {
             std::string v = rc.get_string("coin_p2p.connect").value_or("");
-            if (!v.empty())
-                bch::split_peer_arg(v, host, port);
+            if (!v.empty() && !bch::split_peer_arg(v, host, port)) {
+                std::cerr << "coin_p2p.connect malformed (want HOST[:PORT]; write an IPv6 address as [v6] or"
+                             " [v6]:port): " << v << "\n";
+                return 2;
+            }
         }
         if (rc.file_set("coin_p2p.discover") && rc.get_string("coin_p2p.discover").value_or("") == "true") coin_p2p_discover = true;
         if (rc.file_set("embedded.anchor")) anchor_height = static_cast<uint32_t>(rc.get_i64("embedded.anchor").value_or(anchor_height));
@@ -1105,6 +1121,10 @@ int main(int argc, char** argv)
     // --stratum-tls / --stratum-tls-cert / --stratum-tls-key (command line or
     // settings file): a complete set this build supports, whose certificate
     // and key load; else refused here, before anything starts.
+    if (auto bad = core::stratum_tls_bind_error(core::stratum_tls_setting())) {
+        std::cerr << *bad << "\n";   // #965: exit code 2
+        return 2;
+    }
     if (auto why = core::check_stratum_tls_settings(core::stratum_tls_setting())) {
         std::cerr << "c2pool-bch: " << *why << "\n";
         return 1;
