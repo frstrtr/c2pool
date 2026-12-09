@@ -37,9 +37,12 @@
 // add_executable -- the #769 NOT_BUILT trap), so CI actually builds and runs it.
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <functional>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -50,6 +53,10 @@
 #include <impl/dgb/share.hpp>
 #include <impl/dgb/share_tracker.hpp>
 #include <impl/dgb/clean_drop_tails.hpp>
+
+#ifndef DGB_NODE_SRC
+#error "DGB_NODE_SRC must be defined by CMake to the path of src/impl/dgb/node.cpp"
+#endif
 
 namespace {
 
@@ -504,4 +511,30 @@ TEST(DgbRestartReorgSupersede, DropTailsIgnoresAnInactiveOrUnmatchedHint) {
         EXPECT_EQ(r.exempted, 0);
         EXPECT_EQ(t.chain.get_height(tip), 19);
     }
+}
+
+// clean_tracker Step 3 must hand the live hint to drop_tails. The KATs above
+// call drop_tails directly, so a node.cpp call that passed a default
+// SupersedeHint{} would still pass them. Source pin on node.cpp, read with
+// all whitespace removed so a reformat does not break it: every drop_tails(
+// call passes (m_tracker, m_supersede_hint, CL).
+TEST(DgbRestartReorgSupersede, CleanTrackerPassesTheSupersedeHint) {
+    std::ifstream in(DGB_NODE_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DGB_NODE_SRC;
+    std::stringstream ss;
+    ss << in.rdbuf();
+    std::string flat;
+    for (const char c : ss.str())
+        if (!std::isspace(static_cast<unsigned char>(c))) flat += c;
+    const auto count = [&flat](const std::string& needle) {
+        std::size_t n = 0;
+        for (auto pos = flat.find(needle); pos != std::string::npos;
+             pos = flat.find(needle, pos + needle.size()))
+            ++n;
+        return n;
+    };
+    const std::size_t calls = count("drop_tails(");
+    ASSERT_GE(calls, 1u) << "clean_tracker no longer calls drop_tails";
+    EXPECT_EQ(count("drop_tails(m_tracker,m_supersede_hint,CL)"), calls)
+        << "a drop_tails call in node.cpp does not pass m_supersede_hint";
 }
