@@ -111,34 +111,70 @@ NmcPayouts nmc_merged_payouts(TrackerT& tracker, const uint256& best, uint32_t c
 // guard is taken first and the best share read under it, as on the DGB lane:
 // btc::NodeImpl::best_share_hash reads the tracker's verified chain and takes
 // no lock of its own, and this runs on the merged-mining thread.
+// A busy tracker is a "tracker_busy" miss: the manager keeps the last block
+// built on the same parent, and `on_busy` (main_btc: mark the payouts dirty
+// again) makes the next poll retry instead of keeping that split until the
+// next best-share change or NMC tip.
 template <typename NodeT>
 c2pool::merged::MergedMiningManager::PayoutProvider
 make_nmc_payout_provider(NodeT* node, std::function<int64_t()> mint_version,
-                         std::shared_ptr<const c2pool::merged::AuxP2shSplit> split)
+                         std::shared_ptr<const c2pool::merged::AuxP2shSplit> split,
+                         std::function<void()> on_busy = {})
 {
-    return [node, mint_version = std::move(mint_version), split = std::move(split)](
-               uint32_t chain_id, uint64_t coinbase_value) -> NmcPayouts {
-        if (!node || !split)
+    using c2pool::merged::MergedMiningManager;
+    return [node, mint_version = std::move(mint_version), split = std::move(split),
+            on_busy = std::move(on_busy)](uint32_t chain_id, uint64_t coinbase_value) -> NmcPayouts {
+        if (!node || !split) {
+            MergedMiningManager::note_payout_miss("no_node");
             return {};
+        }
         auto guard = node->read_tracker();
-        if (!guard)
+        if (!guard) {
+            MergedMiningManager::note_payout_miss("tracker_busy");
+            if (on_busy)
+                on_busy();
             return {};
+        }
         const auto best = node->best_share_hash();
-        if (best.IsNull())
+        if (best.IsNull()) {
+            MergedMiningManager::note_payout_miss("no_best_share");
             return {};
+        }
         try {
             return nmc_merged_payouts(*guard, best, chain_id, coinbase_value, mint_version(), *split);
         } catch (const std::exception& e) {
             LOG_WARNING << "[BTC-MM] get_merged_expected_payouts threw: " << e.what();
+            MergedMiningManager::note_payout_miss("threw");
             return {};
         }
     };
 }
 
+// main_btc's best-share hook with the NMC re-split: the NMC payouts marked
+// dirty first (as the DGB lane's also_on_best), so the manager's next poll
+// (1 s) rebuilds the NMC block at the new best share, then `on_best` (the
+// node's tip-driven dashboard caches; empty without --http). Without it the
+// NMC coinbase kept the split of the last NMC tip (about ten minutes) or of
+// the wiring's one mark. A null manager (no --merged) adds nothing.
+inline std::function<void()> with_nmc_resplit(std::function<void()> on_best,
+                                              c2pool::merged::MergedMiningManager* mm)
+{
+    if (!mm)
+        return on_best;
+    return [on_best = std::move(on_best), mm]() {
+        mm->mark_pplns_dirty();
+        if (on_best)
+            on_best();
+    };
+}
+
 // main_btc's --merged NMC wiring: the work-change hook first (a fresh aux tip
 // or commitment re-pushes stratum jobs, so miners never mine a stale
-// commitment), then the provider, then one mark so the first job build
-// populates the commitment. A null manager (no --merged) binds nothing.
+// commitment), then the provider (a busy tracker marks the payouts dirty
+// again), then one mark so the first job build populates the commitment. A
+// null manager (no --merged) binds nothing. The re-split on every best-share
+// change is with_nmc_resplit on the node's hook; on a change of the minted
+// version, AutoRatchet's mint-version hook marks the payouts dirty.
 template <typename NodeT, typename WorkSourceT>
 bool wire_nmc_merged_payouts(c2pool::merged::MergedMiningManager* mm, NodeT* node,
                              std::function<int64_t()> mint_version,
@@ -150,7 +186,8 @@ bool wire_nmc_merged_payouts(c2pool::merged::MergedMiningManager* mm, NodeT* nod
         if (ws)
             ws->bump_work_generation();
     });
-    mm->set_payout_provider(make_nmc_payout_provider(node, std::move(mint_version), std::move(split)));
+    mm->set_payout_provider(make_nmc_payout_provider(node, std::move(mint_version), std::move(split),
+                                                     [mm]() { mm->mark_pplns_dirty(); }));
     mm->mark_pplns_dirty();
     return true;
 }

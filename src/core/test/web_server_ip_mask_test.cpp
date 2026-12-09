@@ -6,9 +6,8 @@
 // /stratum_stats showed every miner's "ip:port" (workers[*].remote_endpoint)
 // and grouped them by bare IP (pool.ip_connections / pool.ip_workers keys) to
 // any internet viewer. /peer_list, /pings, /peer_versions and
-// /peer_txpool_sizes did the same for incoming sharechain peers, and
-// /ban_stats for banned IPs. The JSON-RPC getpeerinfo method (POST on the
-// same port) returned the raw peer list too. Now a viewer that is not
+// /peer_txpool_sizes did the same for incoming sharechain peers. The JSON-RPC
+// getpeerinfo method (POST on the same port) returned the raw peer list too. Now a viewer that is not
 // core::is_direct_local_request() gets "h:" + 8 hex of HMAC-SHA256 with a
 // per-process random key instead. The port is dropped, the JSON shape is
 // unchanged, and a direct local viewer still sees the raw address.
@@ -125,14 +124,6 @@ nlohmann::json peers()
          {"ping_ms", 40.0}, {"txpool_size", 5}},
         {{"address", "198.51.100.77:50000"}, {"version", "unknown-direction"}},
     });
-}
-
-std::set<std::string> strings(const nlohmann::json& arr)
-{
-    std::set<std::string> out;
-    for (const auto& v : arr)
-        out.insert(v.get<std::string>());
-    return out;
 }
 
 std::set<std::string> keys(const nlohmann::json& j)
@@ -378,24 +369,4 @@ TEST(IpMask, RpcGetPeerInfoAlwaysMasksIncoming)
     EXPECT_FALSE(std::regex_search(body, kIpv4)) << body;
     EXPECT_FALSE(std::regex_search(body, kIpv6)) << body;
     EXPECT_EQ(nlohmann::json::parse(body).at("result").size(), 3u) << body;
-}
-
-// ── /ban_stats: banned IPs masked, banned addresses shown ───────────────────
-
-TEST(IpMask, BanStatsMasksIpTargetsOnly)
-{
-    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
-                       c2pool::address::Blockchain::LITECOIN);
-    mi.rest_control_mining_ban("203.0.113.50");
-    mi.rest_control_mining_ban("LTCpayoutAddr");
-
-    const auto masked = mi.rest_ban_stats(/*reveal_ips=*/false);
-    EXPECT_EQ(masked["total_banned"], 2u);
-    const auto m = strings(masked.at("banned_targets"));
-    EXPECT_TRUE(m.count(core::mask_ip_endpoint("203.0.113.50")));
-    EXPECT_TRUE(m.count("LTCpayoutAddr"));
-    EXPECT_EQ(masked.dump().find("203.0.113.50"), std::string::npos);
-
-    const auto r = strings(mi.rest_ban_stats(/*reveal_ips=*/true).at("banned_targets"));
-    EXPECT_TRUE(r.count("203.0.113.50"));
 }

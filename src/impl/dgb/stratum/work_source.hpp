@@ -439,6 +439,35 @@ public:
     /// transaction set or coinbasevalue) at most once per kGbtTxRefreshSec
     /// (python's work refresh, about every 15 s).
     static constexpr int64_t kGbtTxRefreshSec = 15;
+    /// digibyted's fresh template on the chain's tip (the same prevhash) at
+    /// another height: digibyted's height at once, with that template's body
+    /// (the next height is the parent's; this node's derivation differs),
+    /// logged as an error and counted, whatever the direction.
+    /// digibyted's fresh template for another parent than the embedded
+    /// chain's tip (another prevhash) for kGbtDisagreeSec on end:
+    ///  - digibyted behind (its height below the chain's next height, or its
+    ///    prevhash a retained header below the chain's tip): the chain's tip;
+    ///  - the chain behind (digibyted's height above, its prevhash not
+    ///    below the tip), or competing tips (the same height, another
+    ///    prevhash): digibyted's template (its prevhash, bits, height and
+    ///    body), until they agree again or no fresh template is published.
+    /// The same block with other bits: digibyted's bits at once, logged with
+    /// both values and counted (gbt_cross_stats). Each change logged once.
+    static constexpr int64_t kGbtDisagreeSec = 6;    // three 2 s poll periods
+    struct GbtCrossStats {
+        std::string state = "agree";   // agree | no_template | embedded_behind | digibyted_behind | competing_tips | heights_disagree
+        uint64_t    bits_mismatches = 0;          // blocks served with digibyted's other bits
+        uint32_t    last_mismatch_height = 0;
+        std::string last_embedded_bits;
+        std::string last_digibyted_bits;
+        uint64_t    height_mismatches = 0;        // parents served at digibyted's other height
+        uint64_t    bits_mismatch_episodes = 0;   // mismatch episodes (each logged once as an error)
+        uint64_t    height_mismatch_episodes = 0;
+        std::string last_height_parent;
+        uint32_t    last_height_embedded = 0;     // the header chain's next height
+        uint32_t    last_height_digibyted = 0;
+    };
+    GbtCrossStats gbt_cross_stats() const;
     /// The GBT cache's clock (seconds), a test seam; unset: std::time.
     void set_gbt_clock(std::function<int64_t()> fn)
     {
@@ -725,6 +754,26 @@ private:
     int64_t                       published_gbt_time_ = 0;  // under gbt_tip_mutex_
     std::atomic<bool>             gbt_poller_bound_{false};
     mutable std::atomic<int>      gbt_body_state_{-1};      // last logged: 0 none, 1 agrees, 2 differs
+    mutable int64_t               disagree_since_ = 0;      // under cross_mutex_: first seen for disagree_prev_ (0: agrees)
+    mutable std::string           disagree_prev_;           // under cross_mutex_: digibyted's prevhash being waited on
+    // Cross-check states (gbt_cross_state_, last logged).
+    static constexpr int kCrossAgree = 0, kCrossNoTemplate = 1, kCrossEmbeddedBehind = 2,
+                         kCrossDigibytedBehind = 3, kCrossCompeting = 4, kCrossHeightsDisagree = 5;
+    mutable std::atomic<int>      gbt_cross_state_{kCrossAgree};
+    mutable std::mutex            cross_mutex_;
+    mutable bool                  bits_mismatch_active_ = false;   // under cross_mutex_
+    mutable bool                  height_mismatch_active_ = false; // under cross_mutex_
+    mutable GbtCrossStats         cross_stats_;                    // under cross_mutex_ (not .state)
+    void set_cross_state(int state, const GbtTip* pub, const std::string& prevhash, uint32_t height,
+                         int64_t for_sec) const;
+    void note_bits(uint32_t height, const std::string& embedded, const std::string* digibyted) const;
+    void note_height(const std::string& parent, uint32_t embedded, const uint32_t* digibyted) const;
+    int64_t gbt_now() const;
+    /// The fresh published template when it has been for another block than
+    /// (prevhash, height) for kGbtDisagreeSec (per digibyted prevhash:
+    /// disagree_since_ / disagree_prev_),
+    /// else none. Logs each change once.
+    std::shared_ptr<const GbtTip> gbt_overrides_embedded(const std::string& prevhash, uint32_t height) const;
     /// The published GBT value when fresh (kGbtBodyFreshSec), else none.
     std::shared_ptr<const GbtTip> fresh_published_gbt() const;
 
