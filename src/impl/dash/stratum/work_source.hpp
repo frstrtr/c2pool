@@ -579,11 +579,14 @@ public:
                            uint64_t subsidy)>;
     void set_on_found_block_fn(FoundBlockFn fn);
 
-    /// Called on every sourced template with the same two facts the
-    /// "[DASH-STRATUM-GBT] template sourced: arm=" line prints. main_dash.cpp
-    /// binds this to MiningInterface::set_embedded_display through
-    /// dash::publish_served_arm. Display only and invoked under its own short
-    /// mutex, so the callee must not block. While unbound this is a no-op.
+    /// Called once per template re-source, on every exit of
+    /// resource_template_now (a sourcing exception and a re-source with no arm
+    /// armed included), with the final facts: whether the embedded arm sourced
+    /// `work` after the GBT-xcheck swap, and whether `work` is not mineable
+    /// (zero bits or null prev-block). main_dash.cpp binds this to
+    /// MiningInterface::set_served_arm through dash::publish_served_arm.
+    /// Display only and invoked under its own short leaf mutex, so the callee
+    /// must not block or take another lock. While unbound this is a no-op.
     using ServedArmFn = std::function<void(bool embedded_arm_selected, bool no_work)>;
     void set_on_served_arm_fn(ServedArmFn fn);
 

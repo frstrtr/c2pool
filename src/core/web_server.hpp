@@ -1170,13 +1170,37 @@ public:
     // whose bip110::coin::Node is NOT a core::coin::ICoinNode) have no m_coin_node
     // yet ARE embedded. Mirrors the m_coin_rpc_available precedent: additive,
     // consulted only when set, byte-identical on every lane that never calls it.
-    // Atomic because c2pool-dash republishes it from the stratum thread on every
-    // sourced template while the HTTP thread reads it. An atomic store touches no
-    // lock, so the serve path gains no lock ordering.
+    // Stored as an atomic tri-state (-1 unset, 0 false, 1 true): a set false is
+    // distinct from unset, and a write takes no lock.
     void set_embedded_display(bool v)
     {
         m_embedded_display_override.store(v ? 1 : 0, std::memory_order_relaxed);
     }
+
+    // The arm that sourced this node's current template, for coin targets that
+    // attach no ICoinNode (c2pool-dash). The work source publishes it once per
+    // template re-source, the re-sources that serve nothing included, from the
+    // stratum or rpc_pool thread while the HTTP thread reads it: an atomic int8,
+    // no lock. Unset on every lane that never calls set_served_arm, and on
+    // c2pool-dash before its first re-source; the readers then use the embedded
+    // override and the coin node exactly as before. When set it decides
+    // template_source, the node_role basis and the "embedded" flag. A configured
+    // daemon RPC (m_coin_rpc_available) never decides it.
+    enum class ServedArm : int8_t { Unset = -1, None = 0, Embedded = 1, DashdFallback = 2 };
+    void set_served_arm(ServedArm a)
+    {
+        m_served_arm.store(static_cast<int8_t>(a), std::memory_order_relaxed);
+    }
+    ServedArm served_arm() const
+    {
+        return static_cast<ServedArm>(m_served_arm.load(std::memory_order_relaxed));
+    }
+
+    // The "embedded" flag /web/currency_info and /api/node_topology show: with a
+    // published served arm, true only while the embedded arm serves; otherwise
+    // the override when set, else the coin node. c2pool-dash's own topology
+    // hook reads it too, so every surface shows the same fact.
+    bool embedded_display() const;
 
     // Current PPLNS outputs for payout display
     // Coin targets (c2pool-dash) that compute PPLNS outside the
@@ -3432,6 +3456,7 @@ private:
     std::function<CoinWorkInfo()> m_coin_work_fn;                             // live template summary (coin targets)
     std::atomic<bool> m_coin_rpc_available{false};                           // external daemon RPC present
     std::atomic<int8_t> m_embedded_display_override{-1};                      // display-only embedded flag (NULL-node lanes): -1 unset, 0 false, 1 true
+    std::atomic<int8_t> m_served_arm{-1};                                     // ServedArm of the current template (c2pool-dash): -1 unset
     bool embedded_display_or(bool fallback) const
     {
         const int8_t v = m_embedded_display_override.load(std::memory_order_relaxed);

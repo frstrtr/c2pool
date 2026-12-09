@@ -7572,6 +7572,14 @@ void MiningInterface::schedule_block_verification(const std::string& block_hash)
 // dashboard (Forrest Voight) and jtoomim fork expect, enabling third-party
 // dashboards built for the classic p2pool lineage to work unchanged.
 
+bool MiningInterface::embedded_display() const
+{
+    const ServedArm served = served_arm();
+    if (served != ServedArm::Unset)
+        return served == ServedArm::Embedded;
+    return embedded_display_or(m_coin_node && m_coin_node->is_embedded());
+}
+
 nlohmann::json MiningInterface::rest_local_stats()
 {
     nlohmann::json result = nlohmann::json::object();
@@ -7634,33 +7642,53 @@ nlohmann::json MiningInterface::rest_local_stats()
     // cannot hand a miner any work, so that node is a relay too. "none" is
     // asserted ONLY when a coin node is attached and reports neither an
     // embedded template source nor an RPC client. Lanes that never attach one
-    // (btc, dgb, bch, dash without dashd) emit template_source null, meaning
-    // unknown, and keep the Stratum basis: a missing signal is not evidence
-    // that there is no daemon. Same flags /api/node_topology reads on this
-    // thread; no tracker or peer state, so no new lock surface.
-    const bool ts_embedded = embedded_display_or(
-        m_coin_node && m_coin_node->is_embedded());
-    // A set override is a live signal just as an attached coin node is, so a
-    // false override with no RPC arm is a known "none", not an unknown null.
-    const bool ts_signal_known = m_coin_node
-        || m_embedded_display_override.load(std::memory_order_relaxed) >= 0;
+    // (btc, dgb, bch) emit template_source null, meaning unknown, and keep the
+    // Stratum basis: a missing signal is not evidence that there is no daemon.
+    // Same flags /api/node_topology reads on this thread; no tracker or peer
+    // state, so no new lock surface.
+    //
+    // Served-arm basis (c2pool-dash, no coin node): once the work source has
+    // published the arm of a template re-source, that arm alone decides
+    // template_source. Embedded -> "embedded" ("embedded+rpc" with a dashd RPC
+    // configured as the fallback), DashdFallback -> "rpc", None -> "none". A
+    // configured RPC never turns a None arm into "rpc". The arm is loaded once
+    // per response, so one response never mixes two publications.
+    const ServedArm served = served_arm();
     const bool ts_rpc = (m_coin_node && m_coin_node->has_rpc())
                         || m_coin_rpc_available.load(std::memory_order_relaxed);
     const char* template_source = nullptr;
-    if (ts_embedded && ts_rpc) template_source = "embedded+rpc";
-    else if (ts_embedded)      template_source = "embedded";
-    else if (ts_rpc)           template_source = "rpc";
-    else if (ts_signal_known)  template_source = "none";
+    if (served == ServedArm::Embedded) {
+        template_source = ts_rpc ? "embedded+rpc" : "embedded";
+    } else if (served == ServedArm::DashdFallback) {
+        template_source = "rpc";
+    } else if (served == ServedArm::None) {
+        template_source = "none";
+    } else {
+        const bool ts_embedded = embedded_display_or(
+            m_coin_node && m_coin_node->is_embedded());
+        if (ts_embedded && ts_rpc) template_source = "embedded+rpc";
+        else if (ts_embedded)      template_source = "embedded";
+        else if (ts_rpc)           template_source = "rpc";
+        else if (m_coin_node)      template_source = "none";
+    }
     if (template_source)
         result["template_source"] = template_source;
     else
         result["template_source"] = nullptr;
 
+    // A published None arm is a mining node whose template sources currently
+    // produce no mineable work (a declined embedded arm, an empty or failed
+    // dashd template): its miners stay connected and idle. It keeps the
+    // "mining" role under its own basis "no_work", so the dashboard names the
+    // decline instead of calling the node a relay. "no_template_source"
+    // (relay) stays the coin-node verdict for a node with no source at all.
     const bool has_acceptor = static_cast<bool>(m_stratum_hashrate_fn);
-    const bool no_template  = template_source
+    const bool no_work      = served == ServedArm::None;
+    const bool no_template  = !no_work && template_source
                               && std::string(template_source) == "none";
     result["node_role"] = (has_acceptor && !no_template) ? "mining" : "relay";
     result["node_role_basis"] = !has_acceptor ? "no_stratum"
+                              : no_work       ? "no_work"
                               : no_template   ? "no_template_source"
                                               : "stratum";
 
@@ -8730,8 +8758,7 @@ nlohmann::json MiningInterface::rest_web_currency_info()
     // Mode indicators for conditional UI. Coin targets whose daemon RPC is an
     // external NodeRPC arm (c2pool-dash dashd) rather than an ICoinNode set the
     // m_coin_rpc_available flag so has_rpc is truthful.
-    result["embedded"] = embedded_display_or(
-                             m_coin_node && m_coin_node->is_embedded());
+    result["embedded"] = embedded_display();
     result["has_rpc"]  = (m_coin_node && m_coin_node->has_rpc())
                          || m_coin_rpc_available.load(std::memory_order_relaxed);
 
@@ -9649,8 +9676,7 @@ nlohmann::json MiningInterface::rest_node_topology()
         if (is_primary) {
             // Real embedded/RPC flags for this node's own daemon. Coin targets
             // with an external NodeRPC arm (c2pool-dash) set m_coin_rpc_available.
-            entry["embedded"] = embedded_display_or(
-                                    m_coin_node && m_coin_node->is_embedded());
+            entry["embedded"] = embedded_display();
             entry["has_rpc"]  = (m_coin_node && m_coin_node->has_rpc())
                                 || m_coin_rpc_available.load(std::memory_order_relaxed);
             // Truthful tip from the embedded daemon's cached template (front-end
