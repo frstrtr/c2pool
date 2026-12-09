@@ -2552,6 +2552,15 @@ int main(int argc, char* argv[])
             mm_manager.get(), p2p_node_raw,
             [auto_ratchet]() { return auto_ratchet->mint_version_peek(); },
             std::shared_ptr<const c2pool::merged::AuxP2shSplit>(nmc_p2sh_split), work_source.get());
+        // A change of the minted version (the V35 -> V36 flip) re-splits NMC
+        // at the next merged-mining poll; a best-share change does too
+        // (btc::with_nmc_resplit on the node's hook, below).
+        auto_ratchet->set_on_mint_version_changed(
+            [mm = mm_manager.get()]() { mm->mark_pplns_dirty(); });
+        // A best-share change re-splits NMC with or without the dashboard
+        // (--http): the node's hook is bound here, and the HTTP block below
+        // replaces it with the same re-split chained to the dashboard refresh.
+        p2p_node_raw->set_on_best_share_changed(btc::with_nmc_resplit({}, mm_manager.get()));
         LOG_INFO << "[BTC-MM] payout provider + work-change hook wired ("
                  << mm_manager->chain_count() << " aux chain(s))";
     }
@@ -3387,9 +3396,13 @@ int main(int argc, char* argv[])
         // /sharechain/delta.
         mi->mark_last_cache_tip_driven();
         // The tip-driven caches (this window, the sharechain stats) refresh on
-        // a best-share change. The node calls this on its IO thread with no
-        // tracker lock held; p2p_node is torn down before web_server.
-        p2p_node_raw->set_on_best_share_changed([mi]() { mi->refresh_tip_sensitive_caches(); });
+        // a best-share change, and with --merged NMC the NMC split is marked
+        // dirty so the next merged-mining poll rebuilds the NMC block at the
+        // new best share (btc::with_nmc_resplit). The node calls this on its
+        // IO thread with no tracker lock held; p2p_node is torn down before
+        // web_server, and the hook is unbound before mm_manager is.
+        p2p_node_raw->set_on_best_share_changed(btc::with_nmc_resplit(
+            [mi]() { mi->refresh_tip_sensitive_caches(); }, mm_manager.get()));
 
         auto last_tip = std::make_shared<std::optional<core::SharechainTip>>();
         auto last_tip_mutex = std::make_shared<std::mutex>();
@@ -4040,6 +4053,8 @@ int main(int argc, char* argv[])
     // #995/#1155: unbind the found-block reporter before mi/web_server die.
     if (found_block_report) *found_block_report = nullptr;
     if (mm_manager) mm_manager->set_on_merged_block_found(nullptr);
+    // The ratchet's mint-version hook marks mm_manager dirty.
+    if (auto_ratchet) auto_ratchet->set_on_mint_version_changed(nullptr);
     if (pool_late_connect) *pool_late_connect = nullptr;
     // The dashboard's best-share refresh holds `mi` too.
     if (p2p_node) p2p_node->set_on_best_share_changed(nullptr);

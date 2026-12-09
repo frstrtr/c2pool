@@ -51,6 +51,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
@@ -768,4 +769,169 @@ TEST(AuxPre36ParentKey, RatchetSafeAcrossJobThreads)
     });
     for (auto& th : threads) th.join();
     EXPECT_EQ(bad.load(), 0);
+}
+
+namespace {
+// An NMC aux chain whose template never changes (the same NMC tip on every
+// poll): only a dirty split rebuilds its block.
+struct FixedNmcBackend : c2pool::merged::IAuxChainBackend {
+    c2pool::merged::AuxChainConfig cfg;
+    FixedNmcBackend() { cfg.symbol = "NMC"; cfg.chain_id = kNmc; cfg.multiaddress = true; }
+    c2pool::merged::AuxWork get_work_template() override {
+        c2pool::merged::AuxWork w;
+        const std::string tip = std::string(63, '0') + "7";
+        w.chain_id = kNmc; w.height = 200; w.coinbase_value = kValue;
+        w.block_hash.SetHex(tip); w.prev_block_hash = tip;
+        w.target.SetHex("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+        w.block_template = {{"previousblockhash", tip}, {"height", 200}, {"bits", "207fffff"},
+                            {"curtime", 1793210000}, {"version", 0x00010004},
+                            {"coinbasevalue", static_cast<int64_t>(kValue)},
+                            {"transactions", nlohmann::json::array()}};
+        return w;
+    }
+    c2pool::merged::AuxWork create_aux_block(const std::string&) override { return get_work_template(); }
+    bool connect() override { return true; }
+    bool submit_block(const std::string&) override { return true; }
+    bool submit_aux_block(const uint256&, const std::string&) override { return false; }
+    std::string get_block_hex(const std::string&) override { return {}; }
+    std::string get_best_block_hash() override { return {}; }
+    std::vector<NetService> getpeerinfo() override { return {}; }
+    const c2pool::merged::AuxChainConfig& config() const override { return cfg; }
+};
+} // namespace
+
+TEST(AuxPre36ParentKey, BestChangeResplitsTheNmcBlock)
+{
+    // The NMC block pays the window at the node's best share: a new best
+    // share (same NMC tip) rebuilds it at the next poll through main_btc's
+    // best-share hook (btc::with_nmc_resplit), which also runs the node's own
+    // tip-driven refresh. Without the hook the block keeps the old split.
+    btc::ShareTracker t1, t2;
+    t1.set_pre_v36_parent_key_payouts(true);
+    t2.set_pre_v36_parent_key_payouts(true);
+    FakeNode node{&t1, build(t1, {{p2pkh(0xe1)}, {p2pkh(0xe2)}})};
+    const auto tip2 = build(t2, {{p2pkh(0xe1)}, {p2pkh(0xe2)}, {p2pkh(0xe3)}, {p2pkh(0xe3)}});
+    FakeWorkSource ws;
+    boost::asio::io_context ioc;
+    c2pool::merged::MergedMiningManager mm{ioc};
+    ASSERT_TRUE(btc::wire_nmc_merged_payouts(&mm, &node, [] { return int64_t(35); },
+                                             std::make_shared<const c2pool::merged::AuxP2shSplit>(), &ws));
+    auto b = std::make_unique<FixedNmcBackend>();
+    auto cfg = b->cfg;
+    mm.add_chain(cfg, std::move(b));
+    mm.refresh_aux_work();
+    const auto first = mm.get_cached_header_infos_and_commitment();
+    ASSERT_EQ(first.first.size(), 1u);
+    EXPECT_FALSE(mm.is_pplns_dirty());
+
+    // The best share moves; no hook: the NMC block keeps the old split.
+    node.tracker = &t2;
+    node.best = tip2;
+    mm.refresh_aux_work();
+    EXPECT_EQ(mm.get_cached_header_infos_and_commitment().first.at(0).coinbase_hex,
+              first.first.at(0).coinbase_hex);
+
+    // The hook: the node's refresh runs, the split is marked, the next poll
+    // rebuilds the block paying the new window (0xe3's key included).
+    int refreshed = 0;
+    const auto hook = btc::with_nmc_resplit([&refreshed] { ++refreshed; }, &mm);
+    hook();
+    EXPECT_EQ(refreshed, 1);
+    EXPECT_TRUE(mm.is_pplns_dirty());
+    mm.refresh_aux_work();
+    const auto second = mm.get_cached_header_infos_and_commitment();
+    ASSERT_EQ(second.first.size(), 1u);
+    EXPECT_NE(second.first.at(0).coinbase_hex, first.first.at(0).coinbase_hex);
+    EXPECT_NE(second.second, first.second) << "a new NMC block hash in the commitment";
+    const auto e3 = p2pkh(0xe3);
+    std::string e3_hex;
+    for (unsigned char c : e3) {
+        static const char* d = "0123456789abcdef";
+        e3_hex += d[c >> 4];
+        e3_hex += d[c & 15];
+    }
+    EXPECT_NE(second.first.at(0).coinbase_hex.find(e3_hex), std::string::npos);
+    EXPECT_EQ(first.first.at(0).coinbase_hex.find(e3_hex), std::string::npos);
+
+    // No manager (no --merged): the hook is the node's refresh alone.
+    const auto plain = btc::with_nmc_resplit([&refreshed] { ++refreshed; }, nullptr);
+    plain();
+    EXPECT_EQ(refreshed, 2);
+}
+
+TEST(AuxPre36ParentKey, BusyTrackerMarksTheSplitDirty)
+{
+    // A rebuild that finds the tracker busy pays nothing this time and marks
+    // the split dirty again, so the next poll retries.
+    boost::asio::io_context ioc;
+    c2pool::merged::MergedMiningManager mm{ioc};
+    FakeNode busy{nullptr, hx(1)};
+    const auto provider = btc::make_nmc_payout_provider(
+        &busy, [] { return int64_t(35); }, std::make_shared<const c2pool::merged::AuxP2shSplit>(),
+        [&mm] { mm.mark_pplns_dirty(); });
+    EXPECT_FALSE(mm.is_pplns_dirty());
+    EXPECT_TRUE(provider(kNmc, kValue).empty());
+    EXPECT_TRUE(mm.is_pplns_dirty());
+}
+
+TEST(AuxPre36ParentKey, MintVersionFlipMarksTheSplitDirty)
+{
+    // The ratchet's mint-version hook fires once per change of the stored
+    // version (here CONFIRMED minting V35 on a full window voting 35), not
+    // on every call, and not for a call that stores nothing.
+    btc::ShareTracker t;
+    std::vector<Spec> window(btc::PoolConfig::chain_length() + 1, Spec{p2pkh(0x8a)});
+    const auto tip = build(t, window);
+    auto r = ratchet_in("confirmed");
+    int flips = 0;
+    r->set_on_mint_version_changed([&flips] { ++flips; });
+    EXPECT_EQ(r->mint_version_peek(), 36);
+    EXPECT_EQ(r->get_share_version(t, tip).first, 35);
+    EXPECT_EQ(flips, 1);
+    EXPECT_EQ(r->get_share_version(t, tip).first, 35);
+    EXPECT_EQ(flips, 1) << "unchanged: no call";
+    btc::ShareTracker empty;
+    r->get_share_version(empty, uint256());
+    EXPECT_EQ(flips, 1) << "a warm-up call stores nothing";
+    r->set_on_mint_version_changed(nullptr);
+    EXPECT_EQ(r->mint_version_peek(), 35);
+}
+
+TEST(AuxPre36ParentKey, WiredProviderRetriesABusyTracker)
+{
+    // main_btc's wiring (btc::wire_nmc_merged_payouts): a rebuild that finds
+    // the tracker busy leaves the split dirty, so the next poll retries.
+    FakeNode busy{nullptr, hx(1)};
+    FakeWorkSource ws;
+    boost::asio::io_context ioc;
+    c2pool::merged::MergedMiningManager mm{ioc};
+    ASSERT_TRUE(btc::wire_nmc_merged_payouts(&mm, &busy, [] { return int64_t(35); },
+                                             std::make_shared<const c2pool::merged::AuxP2shSplit>(), &ws));
+    auto b = std::make_unique<FixedNmcBackend>();
+    auto cfg = b->cfg;
+    mm.add_chain(cfg, std::move(b));
+    mm.refresh_aux_work();   // rebuilds: clears the mark, the busy provider sets it again
+    EXPECT_TRUE(mm.is_pplns_dirty());
+}
+
+TEST(AuxPre36ParentKey, NmcResplitBoundWithoutTheDashboard)
+{
+    // main_btc binds the NMC re-split to the node's best-share hook with the
+    // merged-mining wiring, before (and whatever) the --http block, which
+    // rebinds it chained to the dashboard refresh.
+#ifndef BTC_MAIN_SRC
+    GTEST_SKIP() << "BTC_MAIN_SRC not defined";
+#else
+    std::ifstream f(BTC_MAIN_SRC, std::ios::binary);
+    const std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    ASSERT_FALSE(src.empty());
+    const auto wire = src.find("btc::wire_nmc_merged_payouts(");
+    const auto headless = src.find("p2p_node_raw->set_on_best_share_changed(btc::with_nmc_resplit({}, mm_manager.get()));");
+    const auto http = src.find("if (http_port != 0) {");
+    ASSERT_NE(wire, std::string::npos);
+    ASSERT_NE(headless, std::string::npos) << "the re-split is bound without the dashboard";
+    ASSERT_NE(http, std::string::npos);
+    EXPECT_LT(wire, headless) << "with the merged-mining wiring";
+    EXPECT_LT(headless, http) << "before the --http block";
+#endif
 }
