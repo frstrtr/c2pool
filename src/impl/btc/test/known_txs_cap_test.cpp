@@ -17,9 +17,12 @@
 //   [6] node.cpp: prune_shares() holds no evictor;
 //   [7] the template window's txs (retain_template_txs) count toward neither
 //       the cap nor the eviction, a peer-sent tx the window also holds
-//       included.
+//       included;
+//   [8] main_btc.cpp / node.cpp: every reader and writer of the cache runs on
+//       the one io_context thread.
 //
-// Folded into btc_share_test (BTC_NODE_SRC names src/impl/btc/node.cpp).
+// Folded into btc_share_test (BTC_NODE_SRC names src/impl/btc/node.cpp,
+// BTC_MAIN_SRC src/c2pool/main_btc.cpp).
 // ---------------------------------------------------------------------------
 
 #include <impl/btc/known_txs_retention.hpp>
@@ -33,10 +36,14 @@
 #include <deque>
 #include <fstream>
 #include <map>
+#include <regex>
 #include <set>
 #include <sstream>
 #include <string>
 
+#ifndef BTC_MAIN_SRC
+#error "BTC_MAIN_SRC must be defined to the path of src/c2pool/main_btc.cpp"
+#endif
 #ifndef BTC_NODE_SRC
 #error "BTC_NODE_SRC must be defined to the path of src/impl/btc/node.cpp"
 #endif
@@ -71,12 +78,35 @@ std::string function_body(const std::string& src, const std::string& sig)
     return src.substr(start, end - start);
 }
 
-std::string node_src()
+std::string read_src(const char* path)
 {
-    std::ifstream in(BTC_NODE_SRC);
+    std::ifstream in(path);
     std::stringstream ss;
     ss << in.rdbuf();
     return ss.str();
+}
+
+std::string node_src() { return read_src(BTC_NODE_SRC); }
+
+// `src` without its // comments (a "//" inside a string literal cuts the line
+// too; the counts below only look for calls).
+std::string code_only(const std::string& src)
+{
+    std::string out;
+    std::istringstream in(src);
+    for (std::string line; std::getline(in, line);) {
+        const auto c = line.find("//");
+        out += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    return out;
+}
+
+std::size_t count_of(const std::string& s, const std::string& what)
+{
+    std::size_t n = 0;
+    for (auto at = s.find(what); at != std::string::npos; at = s.find(what, at + 1))
+        ++n;
+    return n;
 }
 
 } // namespace
@@ -207,4 +237,46 @@ TEST(BtcKnownTxsCap, ALearnedTxTheWindowHoldsIsKept)
         EXPECT_FALSE(known.contains(tx_hash(i))) << i;
     for (uint64_t i = 37; i <= 100; ++i)
         EXPECT_TRUE(known.contains(tx_hash(i))) << i;
+}
+
+// The cache has one thread. Every write (remember_tx, register_template_txs,
+// the cap pass) and every read of m_known_txs runs on main_btc's io_context
+// thread; the tracker lock only fences it from the compute thread. Pinned:
+// the node and the stratum server are built on `ioc`; only the main loop runs
+// `ioc`; register_template_txs is called from the stratum work source's
+// create-share callback (the HTTP server's own thread never reaches it); the
+// verify and think pools never touch the cache.
+TEST(BtcKnownTxsCap, TheCacheLivesOnTheIoThread)
+{
+    const std::string main_code = code_only(read_src(BTC_MAIN_SRC));
+    EXPECT_TRUE(std::regex_search(main_code, std::regex(R"(std::make_shared<btc::Node>\(\s*&ioc\s*,)")))
+        << "the sharechain node (remember_tx) runs on ioc";
+    EXPECT_TRUE(std::regex_search(main_code, std::regex(R"(std::make_unique<core::StratumServer>\(\s*ioc\s*,)")))
+        << "the stratum server (mining_submit) runs on ioc";
+    EXPECT_EQ(count_of(main_code, "ioc.run_for("), 1u) << "one loop runs ioc";
+    for (const char* other : {"ioc.run(", "ioc.run_one(", "ioc.poll(", "ioc.poll_one(", "ioc.run_until("})
+        EXPECT_EQ(count_of(main_code, other), 0u) << other;
+    EXPECT_EQ(count_of(main_code, "set_create_share_fn("), 1u);
+    const auto setter = main_code.find("work_source->set_create_share_fn(");
+    const auto call = main_code.find("register_template_txs(");
+    ASSERT_NE(setter, std::string::npos) << "the create-share callback is the stratum work source's";
+    ASSERT_NE(call, std::string::npos);
+    EXPECT_GT(call, setter);
+    EXPECT_EQ(count_of(main_code, "register_template_txs("), 1u);
+
+    const std::string node_code = code_only(node_src());
+    for (const char* pool : {"boost::asio::post(m_verify_pool", "boost::asio::post(m_think_pool"}) {
+        std::size_t posts = 0;
+        for (auto at = node_code.find(pool); at != std::string::npos; at = node_code.find(pool, at + 1)) {
+            ++posts;
+            // To the next hop back to the IO thread, or the end of the function.
+            auto end = std::min(node_code.find("boost::asio::post(*m_context", at),
+                                node_code.find("\n}\n", at));
+            if (end == std::string::npos)
+                end = node_code.size();
+            EXPECT_EQ(node_code.substr(at, end - at).find("m_known_txs"), std::string::npos)
+                << pool << " #" << posts;
+        }
+        EXPECT_GT(posts, 0u) << pool;
+    }
 }
