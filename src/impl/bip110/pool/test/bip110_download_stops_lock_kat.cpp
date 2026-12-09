@@ -23,7 +23,14 @@
 //   [7] 200 busy retry cycles: the hash stays queued, each cycle is counted,
 //       and the first free cycle requests it;
 //   [8] tracker busy: the retry set holds at most 256 hashes; the rest are
-//       dropped and counted.
+//       dropped and counted;
+//   [9] a target the chain holds is not requested (decided under the lock);
+//       once it leaves the chain it is;
+//  [10] run_think's IO phase reads no tracker state: it uses the verified
+//       counts its compute phase read under the lock, so a share verified
+//       between the unlock and the IO phase is seen by the next cycle;
+//  [11] 20 rounds of a writer verifying and dropping shares under the
+//       exclusive lock while run_think's IO phase runs (TSan: 0 races).
 //
 // Rides bip110_peer_info_snapshot_kat (BIP110_POOL_NODE_SRC); its main() calls
 // run_bip110_download_stops_lock_checks().
@@ -45,6 +52,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <future>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -139,6 +147,27 @@ struct DlNode : public bip110::pool::Node
     std::size_t requests() const { return m_pending_share_reqs.size(); }
     bool in_flight(const uint256& h) const { return m_downloading_shares.contains(h); }
     bool queued(const uint256& h) const { return m_download_retry_pending.contains(h); }
+    // Caller holds m_tracker_mutex exclusively.
+    void remove_share_locked(const uint256& hash) { m_tracker.chain.remove(hash); }
+    void add_verified_locked(const uint256& hash)
+    {
+        m_tracker.chain.add(new bip110::pool::MergedMiningShare(hash, uint256()));
+        m_tracker.verified.add(m_tracker.chain.get_share(hash));
+    }
+    void remove_verified_locked(const uint256& hash)
+    {
+        m_tracker.verified.remove(hash, /*owns_data=*/false);
+        m_tracker.chain.remove(hash);
+    }
+    bool verified_was_empty() const { return m_verified_was_empty; }
+    bool think_running() const { return m_think_running.load(); }
+    // Returns once every task posted to the compute thread so far has run.
+    void drain_compute()
+    {
+        std::promise<void> done;
+        boost::asio::post(m_think_pool, [&done] { done.set_value(); });
+        done.get_future().wait();
+    }
     std::size_t queued_count() const { return m_download_retry_pending.size(); }
     static constexpr std::size_t kCap = bip110::pool::NodeImpl::kDownloadRetryPendingCap;
     void clear_download_state()
@@ -319,6 +348,27 @@ int run_bip110_download_stops_lock_checks()
             dexpect("[8] the first queued hashes are kept", node->queued(uint256(7'000'000)));
         }
 
+        // [9] A target the chain holds.
+        {
+            node->clear_download_state();
+            const std::size_t sent_before = node->requests();
+            const uint256 held(4001);
+            {
+                std::unique_lock<std::shared_mutex> lock(node->tracker_mutex());
+                node->add_share_locked(held, uint256());
+            }
+            node->download_shares(nullptr, held);
+            dexpect("[9] a held target: no request, not in flight, not queued",
+                    node->requests() == sent_before && !node->in_flight(held) && !node->queued(held));
+            {
+                std::unique_lock<std::shared_mutex> lock(node->tracker_mutex());
+                node->remove_share_locked(held);
+            }
+            node->download_shares(nullptr, held);
+            dexpect("[9] once it leaves the chain it is requested",
+                    node->requests() == sent_before + 1 && node->in_flight(held));
+        }
+
         // [5] A writer adds shares under the exclusive lock while this thread
         // runs the downloader paths.
         {
@@ -349,6 +399,66 @@ int run_bip110_download_stops_lock_checks()
         }
         node->drop_peers();
         node.reset();
+
+        // [10] + [11] on a node with an empty chain; this thread runs the
+        // node's io_context handlers (the IO thread) with poll().
+        const auto dir2 = dir / "io_phase";
+        std::filesystem::create_directories(dir2, ec);
+        core::filesystem::set_data_dir(dir2);
+        boost::asio::io_context ioc2;
+        bip110::pool::Config cfg2;
+        auto tn = std::make_shared<DlNode>(&ioc2, &cfg2);
+        auto cycle_to_io_phase = [&] {
+            tn->run_think();
+            tn->drain_compute();   // the compute phase ran and posted the IO phase
+        };
+        auto finish_io_phase = [&] {
+            for (int i = 0; i < 1000 && tn->think_running(); ++i)
+                ioc2.poll();
+        };
+        {
+            cycle_to_io_phase();
+            const uint256 minted(8001);
+            {
+                std::unique_lock<std::shared_mutex> lock(tn->tracker_mutex());
+                tn->add_verified_locked(minted);   // verified after the compute phase's unlock
+            }
+            finish_io_phase();
+            dexpect("[10] the IO phase ran", !tn->think_running());
+            dexpect("[10] a share verified after the unlock is not seen by this IO phase",
+                    tn->verified_was_empty());
+            {
+                std::unique_lock<std::shared_mutex> lock(tn->tracker_mutex());
+                tn->remove_verified_locked(minted);
+            }
+        }
+        {
+            bool all_ran = true;
+            for (int r = 0; r < 20; ++r) {
+                cycle_to_io_phase();
+                std::atomic<bool> stop{false};
+                std::thread writer([&] {
+                    for (uint64_t i = 0; !stop.load(); ++i) {
+                        const uint256 h(9'000'000 + r * 100'000 + i);
+                        {
+                            std::unique_lock<std::shared_mutex> lock(tn->tracker_mutex());
+                            tn->add_verified_locked(h);
+                        }
+                        std::this_thread::yield();
+                        {
+                            std::unique_lock<std::shared_mutex> lock(tn->tracker_mutex());
+                            tn->remove_verified_locked(h);
+                        }
+                    }
+                });
+                finish_io_phase();
+                stop = true;
+                writer.join();
+                all_ran = all_ran && !tn->think_running();
+            }
+            dexpect("[11] 20 IO phases ran beside a verifying writer (run under TSan as well)", all_ran);
+        }
+        tn.reset();
         std::filesystem::remove_all(dir, ec);
     }
     {
@@ -361,8 +471,24 @@ int run_bip110_download_stops_lock_checks()
                 dl.find(try_take) != std::string::npos && dl.find(try_lock) != std::string::npos
                     && dl.find("stops = pool::download::build_stops(m_tracker.chain);") != std::string::npos
                     && dl.find(try_lock) < dl.find("build_stops("));
-        dexpect("[6] download_shares reads the chain only in build_stops (one m_tracker.chain, no m_chain->)",
-                !dl.empty() && count_of(dl, "m_tracker.chain") == 1 && count_of(dl, "m_chain->") == 0);
+        dexpect("[6] download_shares reads the chain only under the lock (one m_chain->contains, one build_stops)",
+                !dl.empty() && count_of(dl, "m_tracker.chain") == 1 && count_of(dl, "m_chain->") == 1
+                    && dl.find(try_lock) < dl.find("m_chain->contains(target_hash)")
+                    && dl.find("m_chain->contains(target_hash)") < dl.find("build_stops("));
+
+        // run_think's IO phase: the post to m_context up to its closing "});".
+        std::string io;
+        {
+            const auto think = src.find("void NodeImpl::run_think()");
+            const auto at = think == std::string::npos ? think
+                : src.find("boost::asio::post(*m_context, [this, result = std::move(result),", think);
+            const auto end = at == std::string::npos ? at : src.find("\n      });\n", at);
+            if (at != std::string::npos && end != std::string::npos)
+                io = code_of(src.substr(at, end - at) + "\n}\n", "boost::asio::post");
+        }
+        dexpect("[10] run_think's IO phase reads no tracker state (no m_tracker, m_chain->)",
+                !io.empty() && io.find("verified_counts") != std::string::npos
+                    && count_of(io, "m_tracker") == 0 && count_of(io, "m_chain->") == 0);
         dexpect("[6] the reply continuation tests the parent with chain_contains",
                 dl.find("chain_contains(oldest_parent)") != std::string::npos);
 
