@@ -4,10 +4,11 @@
 // Built into dgb_auto_ratchet_sim_test.
 //
 // The chain cases run AutoRatchet::get_share_version on a real ShareTracker
-// holding a full testnet window (CHAIN_LENGTH 400) of V35 shares, each with a
-// desired_version and the peer_addr it was received from. Every case except
-// the vote-gate control has a full window at >= 95% YES and a passing tail, so
-// the origin rule alone decides whether the ratchet activates.
+// holding a full testnet window (CHAIN_LENGTH 400) of shares, each with a
+// desired_version, the peer_addr it was received from, and a timestamp after
+// (live) or before (earlier) the ratchet was built. Every case except the
+// vote-gate control has a full window at >= 95% YES and a passing tail, so the
+// origin rule alone decides whether the ratchet activates.
 
 #include <gtest/gtest.h>
 
@@ -20,8 +21,15 @@
 #include <core/netaddress.hpp>
 #include <core/uint256.hpp>
 
+#include <nlohmann/json.hpp>
+
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <fstream>
 #include <functional>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -36,6 +44,19 @@ const NetService PEER_A{"203.0.113.7", 5024};
 const NetService PEER_A_PORT2{"203.0.113.7", 51234};
 const NetService PEER_B{"198.51.100.9", 5024};
 
+int64_t now_s()
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// Share timestamps: LIVE_T is past the live_since of any ratchet a case builds
+// (its start + 600 s), EARLIER_T a day before it, AHEAD_T a share minted before
+// the start but stamped 5 minutes ahead of the clock.
+const uint32_t LIVE_T    = static_cast<uint32_t>(now_s() + 3600);
+const uint32_t EARLIER_T = static_cast<uint32_t>(now_s() - 86400);
+const uint32_t AHEAD_T   = static_cast<uint32_t>(now_s() + 300);
+
 uint256 share_hash(int i)
 {
     std::vector<unsigned char> b(32, 0x00);
@@ -46,14 +67,46 @@ uint256 share_hash(int i)
     return uint256(b);
 }
 
-// One share of the window: what it votes and where it came from.
+// One share of the window: what it votes, where it came from, and whether it
+// was stamped after the ratchet was built.
+enum class Stamp { LIVE, EARLIER, AHEAD };
 struct Vote {
     uint64_t   desired;
     NetService from;
+    Stamp      when = Stamp::LIVE;
 };
+constexpr Stamp EARLIER = Stamp::EARLIER;
+constexpr Stamp AHEAD = Stamp::AHEAD;
 
 // What get_share_version decided: the ratchet state and the (mint, vote) pair.
 struct Outcome { dgb::RatchetState state; int64_t mint; int64_t vote; };
+
+std::string state_path(const char* tag)
+{
+    return std::string("/tmp/dgb_ratchet_origin_") + tag + "_" + std::to_string(::getpid()) + ".json";
+}
+
+void write_state(const std::string& path, const char* state, bool marker)
+{
+    nlohmann::json j;
+    j["state"] = state;
+    j["activated_at"] = 1;
+    j["activated_height"] = 2;
+    j["confirmed_at"] = 3;
+    j["confirm_count"] = 4;
+    if (marker)
+        j["min_distinct_origins"] = 2;
+    std::ofstream(path) << j.dump(2);
+}
+
+nlohmann::json read_state(const std::string& path)
+{
+    std::ifstream f(path);
+    nlohmann::json j = nlohmann::json::object();
+    if (f.good())
+        f >> j;
+    return j;
+}
 
 // Testnet window (CHAIN_LENGTH 400); restores the network after each case.
 class DgbRatchetOrigin : public ::testing::Test {
@@ -67,27 +120,28 @@ protected:
 
     static int window() { return static_cast<int>(dgb::PoolConfig::chain_length()); }
 
-    // Builds `n` shares, oldest first; vote(i) gives share i's vote and
-    // origin. Returns the tip.
+    // Adds `n` shares of type ShareT on top of tip_, oldest first; vote(i)
+    // gives share i's vote, origin and time. Returns the new tip.
+    template <typename ShareT = dgb::PaddingBugfixShare>
     uint256 build(int n, const std::function<Vote(int)>& vote)
     {
-        uint256 prev;
-        for (int i = 0; i < n; ++i) {
+        for (int i = 0; i < n; ++i, ++count_) {
             const Vote v = vote(i);
-            auto* s = new dgb::PaddingBugfixShare(share_hash(i), prev);
+            auto* s = new ShareT(share_hash(count_), tip_);
             s->m_desired_version = v.desired;
             s->m_bits     = 0x1e0fffff;
             s->m_max_bits = 0x1e0fffff;
-            s->m_timestamp = 1718700000u + 15u * static_cast<uint32_t>(i);
-            s->m_absheight = 100000u + static_cast<uint32_t>(i);
+            const uint32_t base = v.when == Stamp::LIVE ? LIVE_T : v.when == Stamp::AHEAD ? AHEAD_T : EARLIER_T;
+            s->m_timestamp = base + static_cast<uint32_t>(count_) / 8u;
+            s->m_absheight = 100000u + static_cast<uint32_t>(count_);
             s->m_min_header.m_bits = 0x1b0404cb;
             s->peer_addr = v.from;
             dgb::ShareType st;
             st = s;
             tracker_.add(st);
-            prev = share_hash(i);
+            tip_ = share_hash(count_);
         }
-        return prev;
+        return tip_;
     }
 
     // A full window plus a margin, so the tail walk has its 400 shares.
@@ -96,14 +150,20 @@ protected:
         return build(window() + 20, vote);
     }
 
+    static Outcome run(dgb::AutoRatchet& ar, dgb::ShareTracker& t, const uint256& tip)
+    {
+        auto [mint, vote] = ar.get_share_version(t, tip);
+        return {ar.state(), mint, vote};
+    }
     Outcome run(const uint256& tip)
     {
         dgb::AutoRatchet ar("", TARGET, BASE);
-        auto [mint, vote] = ar.get_share_version(tracker_, tip);
-        return {ar.state(), mint, vote};
+        return run(ar, tracker_, tip);
     }
 
     dgb::ShareTracker tracker_;
+    uint256 tip_;
+    int count_ = 0;
     bool was_testnet_ = false;
 };
 
@@ -131,18 +191,30 @@ TEST(DgbYesVoteOrigins, ThresholdIsTwo)
     EXPECT_EQ(dgb::MIN_DISTINCT_ORIGINS, 2);
 }
 
+// live_since is the start plus the share timestamp lead the accept check
+// allows (share_check.hpp:1784).
+TEST(DgbYesVoteOrigins, LiveSinceIsTheStartPlusTheTimestampLead)
+{
+    EXPECT_EQ(dgb::SHARE_TIMESTAMP_LEAD_S, 600);
+    const int64_t before = now_s();
+    dgb::AutoRatchet ar("", TARGET, BASE);
+    const int64_t after = now_s();
+    EXPECT_GE(ar.live_since(), before + 600);
+    EXPECT_LE(ar.live_since(), after + 600);
+}
+
 TEST(DgbYesVoteOrigins, EmptyIsZero)
 {
-    dgb::YesVoteOrigins o;
+    dgb::YesVoteOrigins o(100);
     EXPECT_EQ(o.count(), 0);
 }
 
 TEST(DgbYesVoteOrigins, SelfMarkersCollapseToOneOrigin)
 {
-    dgb::YesVoteOrigins o;
-    o.add(SELF_DEFAULT);
-    o.add(SELF_ZERO);
-    o.add(RESTORED);
+    dgb::YesVoteOrigins o(100);
+    o.add(SELF_DEFAULT, 200);
+    o.add(SELF_ZERO, 200);
+    o.add(RESTORED, 200);
     EXPECT_EQ(o.count(), 1);
     EXPECT_TRUE(dgb::is_self_origin(SELF_DEFAULT));
     EXPECT_TRUE(dgb::is_self_origin(SELF_ZERO));
@@ -152,14 +224,27 @@ TEST(DgbYesVoteOrigins, SelfMarkersCollapseToOneOrigin)
 
 TEST(DgbYesVoteOrigins, PeerIsKeyedByIpNotPort)
 {
-    dgb::YesVoteOrigins o;
-    o.add(PEER_A);
-    o.add(PEER_A_PORT2);
+    dgb::YesVoteOrigins o(100);
+    o.add(PEER_A, 200);
+    o.add(PEER_A_PORT2, 200);
     EXPECT_EQ(o.count(), 1);
-    o.add(SELF_DEFAULT);
+    o.add(SELF_DEFAULT, 200);
     EXPECT_EQ(o.count(), 2);
-    o.add(PEER_B);
+    o.add(PEER_B, 200);
     EXPECT_EQ(o.count(), 3);
+}
+
+// A peer share stamped before live_since adds no origin; at live_since it
+// does. Self counts whatever the time.
+TEST(DgbYesVoteOrigins, PeerSharesBeforeLiveSinceAddNoOrigin)
+{
+    dgb::YesVoteOrigins o(100);
+    o.add(PEER_A, 99);
+    EXPECT_EQ(o.count(), 0);
+    o.add(SELF_DEFAULT, 1);
+    EXPECT_EQ(o.count(), 1);
+    o.add(PEER_A, 100);
+    EXPECT_EQ(o.count(), 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -175,7 +260,7 @@ TEST_F(DgbRatchetOrigin, MintedAndRestoredSharesAreOneOrigin)
 {
     const uint256 tip = build_window([](int i) {
         switch (i % 3) {
-        case 0:  return Vote{TARGET, RESTORED};
+        case 0:  return Vote{TARGET, RESTORED, EARLIER};
         case 1:  return Vote{TARGET, SELF_ZERO};
         default: return Vote{TARGET, SELF_DEFAULT};
         }
@@ -219,6 +304,45 @@ TEST_F(DgbRatchetOrigin, PeerVotesOutsideTheWindowDoNotCount)
     expect_voting(run(tip));
 }
 
+// After a restart: DGB does not store the shares it minted, so they come back
+// from the peer carrying its address, all stamped before the restart. With a
+// few new self mints on top, that is still one origin.
+TEST_F(DgbRatchetOrigin, OwnSharesBackFromAPeerAfterARestartStayVoting)
+{
+    build_window([](int) { return Vote{TARGET, PEER_A, EARLIER}; });
+    const uint256 tip = build(5, [](int) { return Vote{TARGET, SELF_DEFAULT}; });
+    expect_voting(run(tip));
+}
+
+// The same, with the node's own shares stamped 5 minutes ahead of the clock
+// (inherited from a peer's lead through the prev+1 clip): still one origin.
+TEST_F(DgbRatchetOrigin, OwnSharesStampedAheadOfTheClockStayVoting)
+{
+    build_window([](int) { return Vote{TARGET, PEER_A, AHEAD}; });
+    const uint256 tip = build(5, [](int) { return Vote{TARGET, SELF_DEFAULT}; });
+    expect_voting(run(tip));
+}
+
+// The same restart: three evaluations stay in VOTING and the state file never
+// leaves "voting"; the peer's first live YES share then activates.
+TEST_F(DgbRatchetOrigin, AfterARestartThePeersNextShareActivates)
+{
+    const std::string path = state_path("restart");
+    std::remove(path.c_str());
+    build_window([](int) { return Vote{TARGET, PEER_A, EARLIER}; });
+    uint256 tip = build(5, [](int) { return Vote{TARGET, SELF_DEFAULT}; });
+
+    dgb::AutoRatchet ar(path, TARGET, BASE);
+    for (int i = 0; i < 3; ++i) {
+        expect_voting(run(ar, tracker_, tip));
+        EXPECT_NE(read_state(path).value("state", std::string("voting")), "activated");
+    }
+    tip = build(1, [](int) { return Vote{TARGET, PEER_A}; });
+    expect_activated(run(ar, tracker_, tip));
+    EXPECT_EQ(read_state(path).value("state", std::string()), "activated");
+    std::remove(path.c_str());
+}
+
 // ---------------------------------------------------------------------------
 // Two or more origins: a real crossing still activates.
 // ---------------------------------------------------------------------------
@@ -233,7 +357,7 @@ TEST_F(DgbRatchetOrigin, TwoOperatorCrossingActivates)
 TEST_F(DgbRatchetOrigin, RestoredSharesPlusOnePeerActivate)
 {
     const uint256 tip = build_window([](int i) {
-        return Vote{TARGET, (i % 2) ? RESTORED : PEER_A};
+        return (i % 2) ? Vote{TARGET, RESTORED, EARLIER} : Vote{TARGET, PEER_A};
     });
     expect_activated(run(tip));
 }
@@ -256,6 +380,16 @@ TEST_F(DgbRatchetOrigin, OneShareFromASecondOriginActivates)
     expect_activated(run(tip));
 }
 
+// Self's earlier shares count as self: earlier self votes plus one live peer
+// share activate.
+TEST_F(DgbRatchetOrigin, EarlierSelfSharesPlusALivePeerShareActivate)
+{
+    const uint256 tip = build_window([](int i) {
+        return (i == window() + 10) ? Vote{TARGET, PEER_A} : Vote{TARGET, SELF_DEFAULT, EARLIER};
+    });
+    expect_activated(run(tip));
+}
+
 // Origins do not replace the vote gate: two origins at 93% stay in VOTING.
 TEST_F(DgbRatchetOrigin, OriginsDoNotOverrideTheVoteGate)
 {
@@ -265,4 +399,76 @@ TEST_F(DgbRatchetOrigin, OriginsDoNotOverrideTheVoteGate)
         return Vote{TARGET, (i % 2) ? SELF_DEFAULT : PEER_A};
     });
     expect_voting(run(tip));
+}
+
+// ---------------------------------------------------------------------------
+// The VOTING -> CONFIRMED skip (a late joiner on a deep V36 chain) is behind
+// the same rule.
+// ---------------------------------------------------------------------------
+TEST_F(DgbRatchetOrigin, DeepV36ChainFromOneOriginStaysVoting)
+{
+    const uint256 tip = build<dgb::MergedMiningShare>(3 * window() + 20, [](int) {
+        return Vote{TARGET, PEER_A};
+    });
+    expect_voting(run(tip));
+}
+
+TEST_F(DgbRatchetOrigin, DeepV36ChainFromTwoOriginsSkipsToConfirmed)
+{
+    const uint256 tip = build<dgb::MergedMiningShare>(3 * window() + 20, [](int i) {
+        return Vote{TARGET, (i % 2) ? PEER_B : PEER_A};
+    });
+    const Outcome o = run(tip);
+    EXPECT_EQ(o.state, dgb::RatchetState::CONFIRMED);
+    EXPECT_EQ(o.mint, TARGET);
+}
+
+// ---------------------------------------------------------------------------
+// The state file.
+// ---------------------------------------------------------------------------
+// A file written before the rule (no marker) that says activated or confirmed
+// is not honoured: the ratchet starts in VOTING and a one-origin window keeps
+// it there.
+TEST_F(DgbRatchetOrigin, StateFileWithoutTheMarkerIsNotHonoured)
+{
+    const uint256 tip = build_window([](int) { return Vote{TARGET, SELF_DEFAULT}; });
+    for (const char* st : {"activated", "confirmed"}) {
+        const std::string path = state_path(st);
+        write_state(path, st, /*marker=*/false);
+        dgb::AutoRatchet ar(path, TARGET, BASE);
+        EXPECT_TRUE(ar.discarded_pre_origin_state()) << st;
+        EXPECT_EQ(ar.state(), dgb::RatchetState::VOTING) << st;
+        expect_voting(run(ar, tracker_, tip));
+        std::remove(path.c_str());
+    }
+}
+
+// A file the rule wrote is honoured as before.
+TEST_F(DgbRatchetOrigin, StateFileWithTheMarkerIsHonoured)
+{
+    const std::string path = state_path("marked");
+    write_state(path, "confirmed", /*marker=*/true);
+    dgb::AutoRatchet ar(path, TARGET, BASE);
+    EXPECT_FALSE(ar.discarded_pre_origin_state());
+    EXPECT_EQ(ar.state(), dgb::RatchetState::CONFIRMED);
+    std::remove(path.c_str());
+}
+
+// An activation writes the marker, so the next start honours it.
+TEST_F(DgbRatchetOrigin, ActivationWritesTheMarker)
+{
+    const std::string path = state_path("written");
+    std::remove(path.c_str());
+    const uint256 tip = build_window([](int i) {
+        return Vote{TARGET, (i % 2) ? SELF_DEFAULT : PEER_A};
+    });
+    {
+        dgb::AutoRatchet ar(path, TARGET, BASE);
+        expect_activated(run(ar, tracker_, tip));
+    }
+    EXPECT_EQ(read_state(path).value("min_distinct_origins", 0), 2);
+    dgb::AutoRatchet again(path, TARGET, BASE);
+    EXPECT_FALSE(again.discarded_pre_origin_state());
+    EXPECT_EQ(again.state(), dgb::RatchetState::ACTIVATED);
+    std::remove(path.c_str());
 }

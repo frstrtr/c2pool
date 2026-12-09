@@ -93,6 +93,13 @@ public:
     RatchetState state() const { return state_; }
     int64_t target_version() const { return target_version_; }
     int64_t base_version() const { return base_version_; }
+    // Shares stamped before this time add no peer origin (#920): this
+    // process's start (the ratchet is built once at startup) plus
+    // SHARE_TIMESTAMP_LEAD_S.
+    int64_t live_since() const { return live_since_; }
+    // A state file written before the distinct-origin rule held ACTIVATED or
+    // CONFIRMED and was not honoured (#920); the ratchet starts in VOTING.
+    bool discarded_pre_origin_state() const { return discarded_pre_origin_state_; }
 
     /// Determine which share version to produce based on network state.
     /// Returns (share_version, desired_version_to_vote).
@@ -125,7 +132,7 @@ public:
         int32_t total = 0;
         // Distinct origins of the YES-votes counted in target_votes, read in
         // the same walk (#920, auto_ratchet_origin.hpp).
-        YesVoteOrigins yes_origins;
+        YesVoteOrigins yes_origins(live_since_);
 
         auto chain_view = tracker.chain.get_chain(best_share_hash, sample);
         for (auto [hash, data] : chain_view)
@@ -134,7 +141,7 @@ public:
             data.share.invoke([&](auto* obj) {
                 if (static_cast<int64_t>(obj->m_desired_version) >= target_version_) {
                     ++target_votes;
-                    yes_origins.add(obj->peer_addr);
+                    yes_origins.add(obj->peer_addr, static_cast<int64_t>(obj->m_timestamp));
                 }
                 if (static_cast<int64_t>(std::remove_pointer_t<decltype(obj)>::version) >= target_version_)
                     ++target_shares;
@@ -315,6 +322,8 @@ private:
     int64_t target_version_;
     int64_t base_version_;
     RatchetState state_ = RatchetState::VOTING;
+    int64_t live_since_ = now_seconds() + SHARE_TIMESTAMP_LEAD_S;
+    bool discarded_pre_origin_state_ = false;
     int64_t activated_at_ = 0;
     int32_t activated_height_ = 0;
     int64_t confirmed_at_ = 0;
@@ -343,6 +352,24 @@ private:
             activated_height_ = j.value("activated_height", int32_t(0));
             confirmed_at_ = j.value("confirmed_at", int64_t(0));
             confirm_count_ = j.value("confirm_count", int32_t(0));
+            // #920: a file without the distinct-origin marker was written
+            // before the rule. Its ACTIVATED / CONFIRMED may come from this
+            // node's own votes alone (before #2356 the ratchet ran on every
+            // node), so it is not honoured: start in VOTING and evaluate the
+            // window again. A real crossing re-activates (and skips to
+            // CONFIRMED when deep enough) once two origins are seen.
+            if (state_ != RatchetState::VOTING
+                && j.value("min_distinct_origins", 0) < MIN_DISTINCT_ORIGINS) {
+                LOG_WARNING << "[AutoRatchet] state file " << state_file_ << " says "
+                            << ratchet_state_str(state_) << " but predates the distinct-origin"
+                               " rule (#920): not honoured, starting in VOTING";
+                state_ = RatchetState::VOTING;
+                activated_at_ = 0;
+                activated_height_ = 0;
+                confirmed_at_ = 0;
+                confirm_count_ = 0;
+                discarded_pre_origin_state_ = true;
+            }
             LOG_INFO << "[AutoRatchet] Loaded state: " << ratchet_state_str(state_)
                      << " (target=V" << target_version_
                      << " base=V" << base_version_
@@ -369,6 +396,7 @@ private:
             j["confirm_count"] = confirm_count_;
             j["target_version"] = target_version_;
             j["base_version"] = base_version_;
+            j["min_distinct_origins"] = MIN_DISTINCT_ORIGINS;
 
             std::ofstream f(state_file_);
             f << j.dump(2);

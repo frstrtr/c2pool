@@ -544,6 +544,7 @@ TEST(DGB_share_test, AutoRatchetStatePersistsAcrossRestart)
         j["confirm_count"] = 4;
         j["target_version"] = 36;
         j["base_version"] = 33;
+        j["min_distinct_origins"] = 2;  // written under the #920 rule
         std::ofstream f(path);
         f << j.dump(2);
     }

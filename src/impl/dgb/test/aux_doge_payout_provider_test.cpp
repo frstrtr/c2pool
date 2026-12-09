@@ -767,7 +767,7 @@ TEST(AuxPre36ParentKey, RuleOnMintsNoMergedCoinbaseInfo)
         const auto path = (dir / ("dgb-pre36-ratchet-" + std::string(state) + ".json")).string();
         {
             std::ofstream f(path);
-            f << "{\"state\":\"" << state << "\"}";
+            f << "{\"state\":\"" << state << "\",\"min_distinct_origins\":2}";
         }
         dgb::DgbVersionPolicy ratchet(true, path);
         EXPECT_EQ(ratchet.mint_version_peek(), mint) << state;
@@ -788,7 +788,7 @@ TEST(AuxPre36ParentKey, MintPeekFollowsTheLastMint)
         const auto path = (dir / ("dgb-pre36-peek-" + std::string(state) + ".json")).string();
         {
             std::ofstream f(path);
-            f << "{\"state\":\"" << state << "\"}";
+            f << "{\"state\":\"" << state << "\",\"min_distinct_origins\":2}";
         }
         dgb::DgbVersionPolicy policy(true, path);
         EXPECT_EQ(policy.mint_version_peek(), before) << state << " before the first job";
@@ -802,7 +802,7 @@ TEST(AuxPre36ParentKey, MintPeekFollowsTheLastMint)
     const auto path = (dir / "dgb-pre36-peek-confirmed-full.json").string();
     {
         std::ofstream f(path);
-        f << "{\"state\":\"confirmed\"}";
+        f << "{\"state\":\"confirmed\",\"min_distinct_origins\":2}";
     }
     V35Chain full(35, std::vector<Bytes>{});
     const std::string addr = core::script_to_address(p2pkh(h160(0x41)), "", 0x1e, 0x3f);

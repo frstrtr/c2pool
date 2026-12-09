@@ -23,20 +23,31 @@
 //  - Only YES-votes count, the same set the 95% gate counts (desired_version >=
 //    the target): a peer on the chain that votes for something else is not an
 //    origin of the supermajority.
+//  - A peer origin counts only for a share stamped at or after live_since:
+//    this process's start plus SHARE_TIMESTAMP_LEAD_S, the most a share's
+//    timestamp may run ahead of the clock (share_check.hpp:1784). DGB stores
+//    only the shares it received (node.cpp processing_shares), not the ones it
+//    minted, so after a restart this node's own earlier shares come back from
+//    a peer and carry that peer's address. Without this rule a lone node with
+//    one peer would count its own re-downloaded YES-votes as a second origin.
+//    A share minted before the start, by anyone, is stamped before live_since
+//    and adds no peer origin; the peer's shares after that do. Self counts
+//    whatever the timestamp.
 //
 // What it allows: a crossing between two operators still activates (each sees
-// its own YES-votes plus the other's relayed ones = 2 origins). A pool that is
-// one node never activates on its own; it keeps minting the V35 baseline, which
-// every peer accepts. After a restart, restored shares count as self, so a node
-// alone on its chain still sees one origin. peer_addr is reception metadata,
-// not part of any share's hash, so the guard can only delay this node's own
-// switch to minting V36; it changes no share's validity or work.
+// its own YES-votes plus the other's relayed ones = 2 origins), after a restart
+// once the other node's shares are stamped past live_since (about 10 minutes). A pool that is one node never
+// activates on its own; it keeps minting the V35 baseline, which every peer
+// accepts. peer_addr is reception metadata, not part of any share's hash, so
+// the guard can only delay this node's own switch to minting V36; it changes
+// no share's validity or work.
 //
 // Scope (as on LTC and DASH): origins are counted by reception IP address. The
 // rule raises the minimum from 1 origin to 2; it is not an identity check.
 
 #include <core/netaddress.hpp>
 
+#include <cstdint>
 #include <set>
 #include <string>
 
@@ -45,6 +56,12 @@ namespace dgb
 
 inline constexpr int MIN_DISTINCT_ORIGINS = 2;
 
+// The most a share's timestamp may run ahead of the receiving node's clock
+// (share_check.hpp:1784). A node's own shares inherit a peer's lead through the
+// prev+1 clip, so a share minted before a restart can be stamped up to this
+// many seconds after it.
+inline constexpr int64_t SHARE_TIMESTAMP_LEAD_S = 600;
+
 // Port 0 = not received from a peer (minted here, or restored from LevelDB).
 inline bool is_self_origin(const NetService& peer_addr)
 {
@@ -52,16 +69,19 @@ inline bool is_self_origin(const NetService& peer_addr)
 }
 
 // Distinct origins of the YES-votes in a window: self once, plus each distinct
-// peer IP address. The caller adds the peer_addr of every share it counts as a
-// YES-vote, over the same shares the vote percentage reads.
+// peer IP address among the shares stamped at or after live_since. The caller
+// adds the peer_addr and m_timestamp of every share it counts as a YES-vote,
+// over the same shares the vote percentage reads.
 class YesVoteOrigins
 {
 public:
-    void add(const NetService& peer_addr)
+    explicit YesVoteOrigins(int64_t live_since) : live_since_(live_since) {}
+
+    void add(const NetService& peer_addr, int64_t share_timestamp)
     {
         if (is_self_origin(peer_addr))
             self_ = true;
-        else
+        else if (share_timestamp >= live_since_)
             peer_ips_.insert(peer_addr.address());
     }
 
@@ -71,6 +91,7 @@ public:
     }
 
 private:
+    int64_t live_since_;
     bool self_ = false;
     std::set<std::string> peer_ips_;
 };

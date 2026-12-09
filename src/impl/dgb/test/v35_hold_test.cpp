@@ -7,7 +7,9 @@
 // must never switch to V36 by itself once its shares fill the ratchet's 95%
 // window. dgb::DgbVersionPolicy: without --v36-ratchet the node mints V35 and
 // votes 35 (as python does) and reads/writes no ratchet state; a persisted
-// state file is ignored. With it, today's AutoRatchet.
+// state file is ignored. With it, today's AutoRatchet, which since #920 also
+// needs the YES-votes to come from two origins (auto_ratchet_origin.hpp) and
+// does not honour a state file written before that rule.
 // ---------------------------------------------------------------------------
 
 #include <impl/dgb/auto_ratchet_wire.hpp>
@@ -17,11 +19,13 @@
 #include <impl/dgb/share_check.hpp>
 #include <impl/dgb/share_tracker.hpp>
 
+#include <core/netaddress.hpp>
 #include <core/uint256.hpp>
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -37,12 +41,17 @@
 namespace {
 
 // A genesis-rooted chain of `n` V35 shares, every one voting 36: c2pool-only
-// mining after python left, the state the ratchet would activate on.
+// mining after python left, the state the ratchet would activate on. With
+// `peer` set, every other share came from that peer, stamped after now (a
+// second origin, #920).
 struct VotingChain {
     dgb::ShareTracker tracker;
     uint256 tip;
-    explicit VotingChain(int n)
+    explicit VotingChain(int n, const NetService* peer = nullptr)
     {
+        const uint32_t live = static_cast<uint32_t>(
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count() + 3600);
         uint256 prev;
         for (int i = 0; i < n; ++i) {
             auto* s = new dgb::PaddingBugfixShare();
@@ -55,6 +64,10 @@ struct VotingChain {
             s->m_max_bits = 0x1e0fffff;
             s->m_timestamp = 1790000000u + 15u * static_cast<uint32_t>(i);
             s->m_absheight = static_cast<uint32_t>(i + 1);
+            if (peer && i % 2) {
+                s->peer_addr = *peer;
+                s->m_timestamp = live + 15u * static_cast<uint32_t>(i);
+            }
             prev = h;
             tip = h;
             dgb::ShareType st;
@@ -77,9 +90,11 @@ std::string read_all(const std::string& p)
     return ss.str();
 }
 
-void write_confirmed(const std::string& path)
+void write_confirmed(const std::string& path, bool origin_marker)
 {
     nlohmann::json j;
+    if (origin_marker)
+        j["min_distinct_origins"] = 2;
     j["state"] = "confirmed";
     j["activated_at"] = 1;
     j["activated_height"] = 2;
@@ -107,14 +122,24 @@ TEST(DgbV35Hold, FullWindowOfV36VotesStaysV35WhileTheRatchetIsOff)
     }
     EXPECT_FALSE(std::filesystem::exists(path)) << "a held node wrote ratchet state";
 
-    // Opt-in: today's behaviour, the same window activates V36.
+    // Opt-in: the same window is this node's own votes alone, one origin
+    // (#920), so the ratchet keeps voting and minting V35.
     const std::string on_path = tmp_path("on");
     std::remove(on_path.c_str());
     dgb::DgbVersionPolicy on(/*v36_ratchet=*/true, on_path);
     ASSERT_TRUE(on.ratchet_enabled());
     const auto [mint, vote] = on.select(c.tracker, c.tip);
-    EXPECT_EQ(mint, 36);
+    EXPECT_EQ(mint, 35) << "a lone node's own votes activated V36";
     EXPECT_EQ(vote, 36);
+    std::remove(on_path.c_str());
+
+    // Opt-in with a peer voting 36 too: two origins activate V36.
+    const NetService peer{"203.0.113.7", 5024};
+    VotingChain two(n, &peer);
+    dgb::DgbVersionPolicy on2(/*v36_ratchet=*/true, on_path);
+    const auto [mint2, vote2] = on2.select(two.tracker, two.tip);
+    EXPECT_EQ(mint2, 36);
+    EXPECT_EQ(vote2, 36);
     std::remove(on_path.c_str());
 }
 
@@ -122,7 +147,7 @@ TEST(DgbV35Hold, PersistedRatchetStateIsIgnoredWhileOff)
 {
     VotingChain c(10);
     const std::string path = tmp_path("persisted");
-    write_confirmed(path);
+    write_confirmed(path, /*origin_marker=*/true);
     const std::string before = read_all(path);
 
     dgb::DgbVersionPolicy held(false, path);
@@ -132,12 +157,20 @@ TEST(DgbV35Hold, PersistedRatchetStateIsIgnoredWhileOff)
     EXPECT_EQ(vote, 35);
     EXPECT_EQ(read_all(path), before) << "the persisted state was rewritten";
 
-    // Opt-in honours it, as before.
+    // Opt-in honours a state file the distinct-origin rule wrote, as before.
     dgb::DgbVersionPolicy on(true, path);
     EXPECT_FALSE(on.stale_state_file_ignored());
     const auto [m2, v2] = on.select(c.tracker, c.tip);
     EXPECT_EQ(m2, 36);
     EXPECT_EQ(v2, 36);
+
+    // A file written before the rule (no marker) is not honoured (#920): the
+    // ratchet starts in VOTING.
+    write_confirmed(path, /*origin_marker=*/false);
+    dgb::DgbVersionPolicy old(true, path);
+    const auto [m3, v3] = old.select(c.tracker, c.tip);
+    EXPECT_EQ(m3, 35);
+    EXPECT_EQ(v3, 36);
     std::remove(path.c_str());
 }
 
