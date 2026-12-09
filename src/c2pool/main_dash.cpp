@@ -79,6 +79,7 @@
 #include <impl/dash/coin/vendor/dashscript/c2pool_scriptcheck.h>  // PR-C4 consensus-exact CheckInputScripts C API
 #include <impl/dash/coin/checkscripts_policy.hpp>  // S3a: the script check defaults ON with a view
 #include <impl/dash/coin/arm_resolution.hpp>   // dash::coin::resolve_embedded_arm (#738 arm decision, one place)
+#include <impl/dash/network_plan.hpp>          // dash::plan_network -- what --run reaches out to (--offline)
 #include <impl/dash/coin/good_citizen_defaults.hpp>   // dash::coin::resolve_good_citizen_tx_serve — daemonless FULL-MEMPOOL default
 #include <impl/dash/coin/embedded_startup_invariant.hpp>  // C-startup-invariant: embedded fresh-gate => body-first serve tip
 #include <impl/dash/coin/dkg_window.hpp>       // dash::coin::is_dkg_commitment_window (BLOCKER-1 guard)
@@ -241,6 +242,7 @@ struct PeeringConfig {
     std::vector<NetService> addnodes;      // --addnode HOST:PORT (persistent outbound)
     std::vector<NetService> connects;      // --connect HOST:PORT: outbound dials ONLY the configured peers
                                            // (no addr-gossip dialing); no inbound listener unless --listen
+    bool        offline = false;           // --offline / --no-discovery (impl/dash/network_plan.hpp)
 };
 
 // Parse "HOST:PORT" (PORT mandatory; IPv4/hostname single-colon form).
@@ -719,7 +721,12 @@ void report_peering(const PeeringConfig& peer, bool testnet)
 {
     const uint16_t ssot = testnet ? 18999 : dash::SharechainConfig::p2p_port();
     const uint16_t bind = peer.listen_port ? peer.listen_port : ssot;
-    if (!peer.connects.empty() && !peer.listen_set) {
+    if (peer.offline && !peer.listen_set) {
+        std::cout << "[run] sharechain peering: --offline ("
+                  << (peer.addnodes.size() + peer.connects.size()) << " named peer[s]); outbound"
+                     " dials ONLY the --addnode/--connect peers (no seeds, no addr-gossip dialing);"
+                     " inbound listener suppressed\n";
+    } else if (!peer.connects.empty() && !peer.listen_set) {
         std::cout << "[run] sharechain peering: --connect mode ("
                   << peer.connects.size() << " peer[s]); outbound dials ONLY the configured"
                      " peers (no addr-gossip dialing); inbound listener suppressed\n";
@@ -749,6 +756,8 @@ void print_banner(const char* argv0)
         << "       " << argv0 << " --run [--coin-rpc H:P] [--coin-rpc-auth PATH]\n"
         << "           [--testnet] [--submit-block HEX | --submit-block-file PATH]\n"
         << "           [--listen [HOST:]PORT] [--addnode HOST:PORT]... [--connect HOST:PORT]...\n"
+        << "           [--offline]  (no coin discovery, no sharechain seed; dial only the\n"
+        << "                        named peers; no sharechain listener unless --listen)\n"
         << "           [--net dash-v36]  (the DASH v36 network)\n"
         << "           [--network-id HEX [--prefix HEX]]  (private sharechain identity)\n"
         << "           [--stratum [HOST:]PORT] [--coin-p2p-connect HOST:PORT]... [--coin-p2p-discover]\n"
@@ -942,6 +951,13 @@ void print_banner(const char* argv0)
         << "        rotation INDEPENDENT of the local dashd — the network-standalone\n"
         << "        arm (daemonless witness). Any --coin-p2p-connect peer is kept as a\n"
         << "        pinned/preferred node alongside the discovered set.\n"
+        << "        --offline (alias --no-discovery): no coin discovery (explicit or\n"
+        << "        implied by --embedded-mainnet), no sharechain seed; the sharechain\n"
+        << "        dials only the --addnode/--connect peers, never a gossiped address,\n"
+        << "        and binds no listener unless --listen is given. --coin-p2p-connect\n"
+        << "        peers are still dialed. Wins over --coin-p2p-discover. With the\n"
+        << "        embedded arm (--embedded-mainnet, or the daemonless default) it\n"
+        << "        needs --coin-p2p-connect; settings-file key coin_p2p.offline.\n"
         << "        --coin-p2p-peers N (default 8, cap 16) sets how many coin-network\n"
         << "        peers the embedded arm holds CONCURRENTLY. This is an EVIDENCE\n"
         << "        knob, not bandwidth: a DKG final commitment (qfcommit) and a\n"
@@ -1676,6 +1692,21 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     }
 
     report_peering(peer, testnet);
+    // What the node reaches out to on its own (network_plan.hpp): --offline
+    // turns off coin discovery, the sharechain seeds and gossip dials, and
+    // the sharechain listener unless --listen is given.
+    const dash::NetworkPlan net_plan = dash::plan_network(dash::NetworkPlanInputs{
+        coin_p2p_discover, peer.offline, peer.listen_set});
+    if (net_plan.discover_ignored)
+        std::cout << "[run] --coin-p2p-discover is ignored with --offline\n";
+    coin_p2p_discover = net_plan.coin_discover;
+    if (peer.offline)
+        std::cout << "[run] offline: coin P2P discovery off, no coin inbound listener, no sharechain "
+                     "seed; the sharechain dials only "
+                  << (peer.addnodes.size() + peer.connects.size()) << " named peer(s)"
+                  << (net_plan.sharechain_listener ? "; sharechain listener on --listen"
+                                                   : "; no sharechain listener")
+                  << "\n";
 
     // ── S8-p2p.3: bind the REAL sharechain P2P listener ───────────────────
     // node.cpp reception bodies landed (#656/#657), so dash::Node is now fully
@@ -1759,7 +1790,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     const bool has_custom_network_id = dash::SharechainConfig::has_custom_network_id();
     const auto bootstrap_mode = dash::select_sharechain_bootstrap_mode(
         /*has_explicit_peers=*/!peer.addnodes.empty() || !peer.connects.empty(),
-        /*regtest=*/false,  // --regtest maps onto the testnet identity on DASH
+        // --offline: no seed. --regtest maps onto the testnet identity on DASH.
+        /*regtest=*/!net_plan.sharechain_seeds,
         has_custom_network_id,
         /*named_v36_network=*/dash::SharechainConfig::is_named_v36_network());
     if (has_custom_network_id && dash::SharechainConfig::override_prefix_hex.empty()) {
@@ -1839,9 +1871,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // the node state (bucket-1 isolation), loading any persisted shares.
     p2p_node.init_storage(net_subdir);
 
-    // --connect (connect-only, no --listen) suppresses the inbound listener,
-    // matching report_peering() above.
-    const bool connect_only = !peer.connects.empty() && !peer.listen_set;
+    // --connect (connect-only, no --listen) and --offline (no --listen)
+    // suppress the inbound listener, matching report_peering() above.
+    const bool connect_only = (!peer.connects.empty() && !peer.listen_set) || !net_plan.sharechain_listener;
     const uint16_t bind_port =
         peer.listen_port ? peer.listen_port : dash::SharechainConfig::p2p_port();
     if (!connect_only) {
@@ -1885,7 +1917,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // peered regtest showed the listen leg logged prefix= but the connect
         // leg did not, leaving connect-mode prefix agreement unverifiable from
         // the log alone.
-        std::cout << "[run] --connect mode: inbound listener suppressed"
+        std::cout << (peer.offline ? "[run] --offline: inbound listener suppressed"
+                                   : "[run] --connect mode: inbound listener suppressed")
                   << " — min-proto=" << dash::SharechainConfig::MINIMUM_PROTOCOL_VERSION
                   << " prefix=" << dash::SharechainConfig::prefix_hex()
                   << " identifier=" << dash::SharechainConfig::identifier_hex()
@@ -1898,12 +1931,15 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // think()'s desired-set dispatch rides run_think). This is what lets an
     // EMPTY node JOIN an established p2pool-dash chain instead of only
     // serving inbound peers.
-    // --connect: outbound dials go only to the explicitly configured peers
-    // (--connect plus any --addnode), never to addresses learned from gossip.
-    if (!peer.connects.empty()) {
+    // --connect and --offline: outbound dials go only to the explicitly
+    // configured peers (--connect plus any --addnode), never to addresses
+    // learned from gossip; --offline with none dials nothing.
+    if (!peer.connects.empty() || net_plan.sharechain_named_only) {
         std::vector<NetService> configured(peer.connects);
         configured.insert(configured.end(), peer.addnodes.begin(), peer.addnodes.end());
         p2p_node.set_connect_only(configured);
+        if (configured.empty())
+            p2p_node.set_target_outbound_peers(0);
     }
     p2p_node.start_outbound_connections();
     if (!config.pool()->m_bootstrap_addrs.empty())
@@ -2407,7 +2443,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         mi->set_pool_version("c2pool/" C2POOL_VERSION);
 #endif
         mi->set_worker_port(stratum_port);   // display only (see divergence note)
-        mi->set_p2p_port(bind_port);
+        // The bound sharechain port; 0 when nothing listens (--connect, --offline).
+        mi->set_p2p_port(p2p_node.core::Server::listen_port_or_none().value_or(0));
         // Serve the operator-advertised miner-facing host (--external-ip) so
         // the dashboard Stratum URL renders the NAT-external address miners
         // actually dial, not the auto-detected outbound gateway IP. Unset =>
@@ -3250,8 +3287,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         }
 
         // Auto-detect the public IP for the "connect to this pool" panel.
-        // Non-blocking, detached; identical to the LTC path.
-        mi->auto_detect_external_info();
+        // Non-blocking, detached; identical to the LTC path. Not under
+        // --offline (it asks public web services).
+        if (!peer.offline)
+            mi->auto_detect_external_info();
 
         if (web_server->start()) {
             std::cout << "[run] web dashboard LIVE on http://" << web_host << ":"
@@ -3295,7 +3334,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     const dash::coin::ArmResolution run_arm =
         dash::coin::resolve_embedded_arm(dash::coin::ArmInputs{
             testnet, embedded_mainnet,
-            !coin_p2p_targets.empty(), coin_p2p_discover });
+            !coin_p2p_targets.empty(), coin_p2p_discover,
+            /*offline=*/!net_plan.coin_discover_implied_ok });
     // Discovery is turned on for a pinned-peer-less embedded opt-in: daemonless
     // needs somewhere to sync from. Operator-named transport is never overridden.
     const bool coin_p2p_discover_eff = coin_p2p_discover || run_arm.discover_implied;
@@ -13455,6 +13495,7 @@ int main(int argc, char** argv)
     std::vector<std::string> connect_raw;      // --connect HOST:PORT (connect-only)
     std::vector<std::string> coin_p2p_raw;     // --coin-p2p-connect HOST:PORT (repeatable; E1 opt-in coin-network dial)
     bool coin_p2p_discover = false;            // --coin-p2p-discover: DASH-isolated scored/diverse peer discovery (network-standalone arm; independent of local dashd)
+    bool offline = false;                      // --offline / --no-discovery (impl/dash/network_plan.hpp)
     bool no_p2p_relay = false;                 // --no-p2p-relay: suppress the embedded P2P-relay won-block arm (A/B isolation; RPC backup stays live)
     // --embedded-mainnet: THE embedded-arm gate. DAEMONLESS DEFAULT ON
     // (good_citizen_defaults.hpp): with no dashd arm requested a bare `--run`
@@ -13749,6 +13790,8 @@ int main(int argc, char** argv)
             coin_p2p_raw.emplace_back(argv[++i]);
         else if (std::strcmp(argv[i], "--coin-p2p-discover") == 0)
             coin_p2p_discover = true;
+        else if (std::strcmp(argv[i], "--offline") == 0 || std::strcmp(argv[i], "--no-discovery") == 0)
+            offline = true;
         else if (std::strcmp(argv[i], "--no-p2p-relay") == 0)
             no_p2p_relay = true;
         else if (std::strcmp(argv[i], "--embedded-mainnet") == 0)
@@ -14306,6 +14349,7 @@ int main(int argc, char** argv)
         // lane exactly as on --run. Values are lower-cased in place; the
         // override itself is applied once, below, before the run dispatch.
         if (rc.file_set("sharechain.network_id")) network_id_hex = rc.get_string("sharechain.network_id").value_or(network_id_hex);
+        if (rc.file_set("coin_p2p.offline") && rc.get_string("coin_p2p.offline").value_or("") == "true") offline = true;   // --offline
         if (rc.file_set("sharechain.prefix"))     prefix_hex_cli = rc.get_string("sharechain.prefix").value_or(prefix_hex_cli);
         if (rc.file_set("sharechain.network"))    net_name       = rc.get_string("sharechain.network").value_or(net_name);
         {
@@ -14646,6 +14690,7 @@ int main(int argc, char** argv)
             }
             peer.listen_set = true;
         }
+        peer.offline = offline;
         std::vector<NetService> coin_p2p_targets;
         for (const auto& raw : coin_p2p_raw) {
             NetService ns;
@@ -14790,6 +14835,15 @@ int main(int argc, char** argv)
                        " ChainLock / isdlock / govvote / asset-unlock verification"
                        " is INERT (fail-closed). Do not cite this node for"
                        " verification, reward-parity or won-block-validity claims.\n";
+        }
+        // --offline: no coin discovery, implied or not. The embedded arm then
+        // needs a named coin peer, else it would have no coin feed and serve
+        // from dashd (dash/network_plan.hpp).
+        if (dash::offline_embedded_lacks_coin_peer(peer.offline, embedded_mainnet, !coin_p2p_targets.empty())) {
+            std::cout << "[run] --offline with the embedded arm (--embedded-mainnet, or the daemonless"
+                         " default) needs --coin-p2p-connect HOST:PORT: coin discovery is off, so the"
+                         " arm would have no coin feed. Name a coin peer, or run with --coin-rpc.\n";
+            return 2;
         }
         return run_node(testnet, rpc_endpoint, rpc_conf_path, submit_hex, peer,
                         stratum_host, stratum_port, web_host, web_port,

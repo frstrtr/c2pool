@@ -693,6 +693,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         script_verify_api_test.cpp
         self_connection_ban_test.cpp
         one_link_per_peer_test.cpp
+        network_plan_test.cpp
         serve_marked_shares_test.cpp
         bootstrap_hosts_test.cpp
         share_address_all_upper_test.cpp

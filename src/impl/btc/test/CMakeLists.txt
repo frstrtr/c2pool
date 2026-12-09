@@ -45,6 +45,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         merged_donation_kat_test.cpp
         merged_payout_hash_memo_test.cpp
         merged_spec_test.cpp
+        network_plan_test.cpp   # --offline: btc::plan_network + main_btc / node.cpp wiring
         nmc_aux_block_test.cpp
         nmc_regtest_e2e_test.cpp
         reconstruct_merkle_backstop_test.cpp

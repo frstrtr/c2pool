@@ -62,6 +62,7 @@
 #include "coin/embedded_daemon.hpp"
 #include "stratum/work_source.hpp"
 #include "config_pool.hpp"      // bch::PoolConfig::get_donation_script
+#include "network_plan.hpp"     // bch::plan_network (--offline: pins only, no listener)
 #include "coin/template_builder.hpp" // bch::coin::get_block_subsidy (display Current Payouts subsidy)
 #include "dashboard_pplns.hpp"  // bch::dashboard::pplns_payouts_current — pool-wide Current Payouts read-model (#1508, read-only)
 #include "dashboard_sharechain.hpp" // bch::dashboard window / delta / tip / share detail / stats (read-only)
@@ -130,6 +131,10 @@ namespace bch
 inline void standup_pool_run(boost::asio::io_context& ioc,
                              Config& config,
                              uint32_t anchor_height,
+                             // --offline (network_plan.hpp): the pins only, no
+                             // dial from the address store, no listener. No
+                             // default: the caller always says.
+                             bool offline,
                              const std::string& stratum_addr = "0.0.0.0",
                              uint16_t stratum_port = 0,
                              bool is_testnet = false,
@@ -266,10 +271,16 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         LOG_INFO << "[BCH-POOL] " << config.pool()->m_bootstrap_addrs.size()
                  << " pinned sharechain peer(s) (--sharechain-addnode)";
     }
-    node.core::Server::listen(PoolConfig::P2P_PORT);
+    const NetworkPlan net_plan = plan_network(NetworkPlanInputs{coin_p2p_discover, offline});
+    if (!net_plan.sharechain_store_dials)
+        node.set_target_outbound_peers(0);   // --offline: the pins only
+    if (net_plan.sharechain_listener)
+        node.core::Server::listen(PoolConfig::P2P_PORT);
     // listen() logs a failed bind and returns; it does not throw. Report what
     // actually happened, so a failed bind is not followed by a "listening" line.
-    if (const auto bound = node.core::Server::listen_port_or_none())
+    if (!net_plan.sharechain_listener)
+        LOG_INFO << "[BCH-POOL] sharechain NOT listening (--offline), pinned peers only";
+    else if (const auto bound = node.core::Server::listen_port_or_none())
         LOG_INFO << "[BCH-POOL] sharechain listening :" << *bound
                  << " proto adv=" << PoolConfig::ADVERTISED_PROTOCOL_VERSION
                  << " min=" << PoolConfig::MINIMUM_PROTOCOL_VERSION
@@ -924,7 +935,16 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         // core::Server::listen(P2P_PORT)), so advertise the real 9349 p2p_port
         // rather than a truthful-0 or a template constant.
         mi->set_worker_port(stratum_port);
-        mi->set_p2p_port(PoolConfig::P2P_PORT);
+        // The bound sharechain port; 0 when nothing listens (--offline).
+        mi->set_p2p_port(node.core::Server::listen_port_or_none().value_or(0));
+        // /node_info external_ip: --external-ip (an address, or a name that
+        // is resolved), else the core public-IP probe (one lookup on a
+        // detached thread, as main_ltc / main_dash); no probe under --regtest
+        // or --offline.
+        if (!core::external_ip_setting().empty())
+            mi->set_external_ip(core::external_ip_setting());
+        if (!is_regtest && !offline)
+            mi->auto_detect_external_info();
 
         // Cross-coin dashboard parity: serve the shared refined web-static
         // dashboard over --http (bch.voidbind, same UI as LTC/DASH). This lane

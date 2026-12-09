@@ -1452,6 +1452,9 @@ if (BUILD_TESTING AND GTest_FOUND)
         # #961 door), through the work source, a real producer job + mint
         # rebuild, and a real StratumServer on loopback.
         test_dash_mint_payout_from_job.cpp
+        # test_dash_network_plan.cpp: --offline (impl/dash/network_plan.hpp),
+        # the run arm under it, and main_dash's wiring (DASH_MAIN_SRC).
+        test_dash_network_plan.cpp
         ${CMAKE_SOURCE_DIR}/src/impl/dash/coin/zmq_tip_notify.cpp)
     target_link_libraries(test_dash_stratum_work_source PRIVATE
         GTest::gtest_main GTest::gtest

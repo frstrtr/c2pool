@@ -129,7 +129,8 @@ void print_banner(const char* argv0)
         "  --coin-p2p-discover  discover NODE_BLAKE2B fork peers (DNS + fixed seeds)\n"
         "  --peer IP:PORT       add an explicit fork peer (repeatable)\n"
         "  --offline            no coin P2P discovery, no inbound :8333 listener, no\n"
-        "                       default sharechain beacon; only --peer and\n"
+        "                       default sharechain beacon, no sharechain :9337\n"
+        "                       listener (no flag gives its port); only --peer and\n"
         "                       --sharechain-addnode are dialed (alias --no-discovery).\n"
         "                       Without it, --run with no --peer turns discovery on\n"
         "  --fork-checkpoint    root the chain at the Knots 961640 checkpoint, for a\n"
@@ -262,12 +263,17 @@ int run_embedded(bool coin_p2p_discover,
                  const std::vector<std::pair<std::string, uint16_t>>& sharechain_addnodes,
                  bool explorer_enabled = true,
                  const std::string& coin_externalip = std::string(),
-                 bool offline = false)
+                 bool offline = false,
+                 // network_plan.hpp: false under --offline (no :9337 listener).
+                 bool sharechain_listener = true,
+                 // network_plan.hpp: true under --offline (dial only --sharechain-addnode).
+                 bool sharechain_named_only = false)
 {
     core::log::Logger::init();
     if (offline)
         LOG_INFO << "[EMB-BIP110] offline: coin P2P discovery off, no inbound listener, "
-                    "no default sharechain beacon (dialing only --peer / --sharechain-addnode)";
+                    "no default sharechain beacon, no sharechain listener "
+                    "(dialing only --peer / --sharechain-addnode)";
 
     LOG_INFO << "[EMB-BIP110] c2pool-bip110 " << C2POOL_VERSION
              << " starting — EMBEDDED daemonless BLAKE2b fork follower (mainnet)";
@@ -599,9 +605,20 @@ int run_embedded(bool coin_p2p_discover,
                "sharechain node dial/accept lifetime failed to arm");
 
         node_raw->set_target_outbound_peers(
-            sharechain_addnodes.empty() ? 4 : std::max<size_t>(1, sharechain_addnodes.size()));
+            bip110::coin::sharechain_outbound_target(sharechain_named_only, sharechain_addnodes.size()));
+        if (sharechain_named_only) {
+            // --offline: never an address learned from a peer or kept in addrs.json.
+            std::vector<NetService> named;
+            for (const auto& [h, p] : sharechain_addnodes)
+                named.emplace_back(h, p);
+            node_raw->set_outbound_named_only(std::move(named));
+        }
         node_raw->set_seed_escalation_enabled(false);                        // (4) federation/fresh — fail-safe
-        node_raw->core::Server::listen(bip110::pool::PoolConfig::P2P_PORT);   // 9337
+        // --offline: no sharechain listener (network_plan.hpp).
+        if (sharechain_listener)
+            node_raw->core::Server::listen(bip110::pool::PoolConfig::P2P_PORT);   // 9337
+        else
+            LOG_INFO << "[EMB-BIP110] sharechain NOT listening (--offline), outbound only";
 
         // M3 PR-C2 (job 2 — WON-SHARE robustness): wire the p2pool
         // best_share_var.changed.watch(broadcast_share) RE-SPREAD trigger
@@ -1025,8 +1042,9 @@ int run_embedded(bool coin_p2p_discover,
         // (6) IRREVERSIBLE first-outbound to the fresh federation sharechain.
         // Stays INSIDE the flag-ON block so it never runs by default.
         node_raw->start_outbound_connections();
-        LOG_INFO << "[EMB-BIP110] M3 sharechain MINT wired + node LIVE on :"
-                 << bip110::pool::PoolConfig::P2P_PORT
+        LOG_INFO << "[EMB-BIP110] M3 sharechain MINT wired + node LIVE "
+                 << (sharechain_listener ? "on :" + std::to_string(bip110::pool::PoolConfig::P2P_PORT)
+                                         : std::string("with no listener (--offline)"))
                  << " (--bip110-sharechain; prefix=" << bip110::pool::PoolConfig::prefix_hex()
                  << " proto=" << bip110::pool::PoolConfig::ADVERTISED_PROTOCOL_VERSION
                  << " share=v36) — outbound dialing started";
@@ -2124,17 +2142,20 @@ int run_embedded(bool coin_p2p_discover,
         mi->set_worker_port(stratum_port);
         // Sharechain peer port (LTC semantics): the live :9337 inbound listener
         // when the sharechain node exists, else 0 (M2 has no listener).
-        mi->set_p2p_port(sharechain_enabled
+        mi->set_p2p_port(sharechain_enabled && sharechain_listener
                              ? bip110::pool::PoolConfig::P2P_PORT : 0);
         // Self-advertised public IP for the miner-config URL + peer endpoint.
         // Without this /node_info emits external_ip "0.0.0.0" (the miner-config
         // card then shows 0.0.0.0:port). The operator-supplied --coin-externalip
         // (the reachable public IP of this host, e.g. 203.0.113.10) is the same
         // address the sharechain :9337 + coin-p2p :8333 listeners bind on; surface
-        // it. Auto-detect from peer echoes still fills it later when unset. LTC
-        // ref main_ltc.cpp:1778.
+        // it. LTC ref main_ltc.cpp:1778.
         if (!coin_externalip.empty())
             mi->set_external_ip(coin_externalip);
+        // Unset: the core public-IP probe (one lookup on a detached thread, as
+        // main_ltc / main_dash); a host name: its address. Off under --offline.
+        if (bip110::coin::plan_network({false, offline, 0, 0}).public_ip_probe)
+            mi->auto_detect_external_info();
         // Payout/owner address for the dashboard: powers the sharechain-window
         // "mine" highlight (my_address), the Node-Fee card's own-entitlement line
         // (/payout_addrs ∩ /current_merged_payouts) and the explorer's fee-share
@@ -3332,7 +3353,8 @@ int main(int argc, char** argv)
                                                       explicit_peers.size(), sharechain_addnodes.size()});
         if (plan.discover_ignored)
             std::fprintf(stderr, "c2pool-bip110: --coin-p2p-discover is ignored with --offline\n");
-        return run_embedded(plan.discover, explicit_peers, fork_checkpoint, http_host, http_port, stratum_addr, stratum_port, donation_address, give_author_pct, node_owner_fee_pct, serve_mempool_txs, sharechain_enabled, sharechain_addnodes, explorer_enabled, coin_externalip, offline);
+        return run_embedded(plan.discover, explicit_peers, fork_checkpoint, http_host, http_port, stratum_addr, stratum_port, donation_address, give_author_pct, node_owner_fee_pct, serve_mempool_txs, sharechain_enabled, sharechain_addnodes, explorer_enabled, coin_externalip, offline,
+                            plan.sharechain_listener, plan.sharechain_named_only);
     }
 
     print_banner(argv[0]);

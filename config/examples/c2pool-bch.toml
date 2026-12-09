@@ -64,6 +64,7 @@ discover = true             # daemonless Bitcoin Cash peer discovery; default fa
 
 [bch.web]
 port = 8085                 # dashboard TCP port; default 0 (off). For a specific bind address use the CLI: --http 127.0.0.1:8085
+# external_ip = "pool.example.com"   # public IP or host name shown in /node_info and the dashboard Stratum URL (behind NAT); default: looked up once at start. CLI --external-ip wins
 # analytics_id = "G-XXXXXXXXXX"   # Google Analytics: GA4 page views only after the visitor accepts the consent bar, addresses and query strings stripped; you need your own privacy notice. Default "" (off). CLI --analytics-id wins
 
 [bch.embedded]

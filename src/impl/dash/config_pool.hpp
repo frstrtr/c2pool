@@ -777,12 +777,13 @@ inline std::vector<std::string> v36_network_seed_hosts()
 // is ever added. (A learned-peer book from another identity cannot leak in:
 // addrs.json lives under SharechainConfig::data_subdir(), which is
 // identity-scoped.)
-// DASH has no separate regtest identity (--regtest maps onto testnet), so the
-// regtest arm is kept for signature parity and passed false by main_dash.
+// DASH has no separate regtest identity (--regtest maps onto testnet); the
+// regtest arm is the isolated (no seed) mode main_dash takes under --offline
+// with no --addnode/--connect (dash/network_plan.hpp).
 // ---------------------------------------------------------------------------
 enum class SharechainBootstrapMode {
     ExplicitPeers,        // --addnode/--connect given: dial ONLY those
-    RegtestIsolated,      // (unused on DASH; BTC parity)
+    RegtestIsolated,      // --offline, no explicit peers: 0 seeds
     CustomNetSuppressed,  // custom --network-id, no explicit peers: 0 public seeds
     PublicDefault,        // public net, no explicit peers: compiled defaults (none today)
     V36NetworkSeeds,      // --net dash-v36, no explicit peers: v36_network_seed_hosts() only

@@ -81,6 +81,7 @@
 // AppleClang/arm64 ("use of undeclared identifier s / ser_action").
 #include <impl/ltc/coin/coin_node.hpp>
 #include <impl/ltc/config.hpp>
+#include <impl/ltc/network_plan.hpp>   // ltc::plan_network -- what the node reaches out to (--offline)
 #include <impl/ltc/params.hpp>  // ltc::address_acceptance (#961 registry-sourced payout check)
 #include <impl/ltc/work_target.hpp>
 
@@ -649,7 +650,13 @@ void print_help() {
     std::cout << "NETWORK TUNING (accepted for p2pool compatibility):\n";
     std::cout << "  --max-conns N             Max outgoing P2P connections\n";
     std::cout << "  --outgoing-conns N        Alias for --max-conns\n";
-    std::cout << "  --disable-upnp            Disable UPnP port forwarding\n\n";
+    std::cout << "  --disable-upnp            Disable UPnP port forwarding\n";
+    std::cout << "  --offline                 No coin or merged-chain peer discovery (DNS, fixed, HTTP\n";
+    std::cout << "                            seeds), no default sharechain seed; the sharechain dials\n";
+    std::cout << "                            only the -n peers and binds no listener unless\n";
+    std::cout << "                            --p2pool-port is given. Named coin daemons and\n";
+    std::cout << "                            --ltc-connect / --doge-connect peers are still dialed.\n";
+    std::cout << "                            Alias --no-discovery\n\n";
 
     std::cout << "STRATUM TUNING:\n";
     std::cout << "  --stratum-min-diff N      Minimum per-connection difficulty (default: 0.001)\n";
@@ -1102,6 +1109,8 @@ int main(int argc, char* argv[]) {
     std::vector<std::string> seed_nodes;
     int max_outgoing_conns = 0;
     bool max_outgoing_conns_set = false;
+    bool offline = false;                 // --offline / --no-discovery (impl/ltc/network_plan.hpp)
+    bool p2p_port_from_config = false;    // port: in the --config file
 
     // Redistribute mode for shares from unnamed/broken miners
     std::string redistribute_mode_str = ltc::kDefaultRedistributeMode;   // --redistribute (split)
@@ -2053,6 +2062,10 @@ int main(int argc, char* argv[]) {
             seed_nodes.push_back(argv[++i]);
             continue;
         }
+        if (arg == "--offline" || arg == "--no-discovery") {
+            offline = true;
+            continue;
+        }
         // Flags accepted but ignored (p2pool compat)
         if (arg == "--no-console") {
             // c2pool has no interactive console — silently accept
@@ -2133,8 +2146,10 @@ int main(int argc, char* argv[]) {
             }
 
             // Ports
-            if (!cli_explicit.count("p2p_port") && cfg["port"])
+            if (!cli_explicit.count("p2p_port") && cfg["port"]) {
                 p2p_port = cfg["port"].as<int>();
+                p2p_port_from_config = true;
+            }
             if (!cli_explicit.count("stratum_port") && cfg["stratum_port"])
                 stratum_port = cfg["stratum_port"].as<int>();
             if (!cli_explicit.count("http_port")) {
@@ -2489,6 +2504,7 @@ int main(int argc, char* argv[]) {
         if (rc.file_set("money.give_author_pct"))    dev_donation   = rc.get_double("money.give_author_pct").value_or(dev_donation);
         if (rc.file_set("money.node_owner_address")) node_owner_address = rc.get_string("money.node_owner_address").value_or(node_owner_address);
         if (rc.file_set("money.payout_address"))     payout_address = rc.get_string("money.payout_address").value_or(payout_address);
+        if (rc.file_set("coin_p2p.offline") && rc.get_string("coin_p2p.offline").value_or("") == "true") offline = true;   // --offline
         if (rc.file_set("sharechain.v3601_activation_time") && !cli_explicit.count("v3601_activation_time")) {
             if (const auto v = rc.get_i64("sharechain.v3601_activation_time"); v && *v >= 0)
                 v3601_activation_time = static_cast<uint64_t>(*v);
@@ -2505,6 +2521,13 @@ int main(int argc, char* argv[]) {
     }
     if (sharechain_mode && core::stratum_tls_setting().any_set())
         LOG_WARNING << "--stratum-tls has no effect with --sharechain (no stratum listener)";
+
+    // What the node reaches out to on its own (network_plan.hpp): --offline
+    // turns off coin and merged-chain peer discovery, the default sharechain
+    // seeds and the dials to learned addresses, and the sharechain listener
+    // unless its port is given.
+    const ltc::NetworkPlan net_plan = ltc::plan_network(ltc::NetworkPlanInputs{
+        offline, /*sharechain_port_set=*/cli_explicit.count("p2p_port") > 0 || p2p_port_from_config});
 
     // WAIT mode: block genesis share creation until peers deliver the
     // sharechain.  GENESIS/AUTO start unlocked.  Set to true after
@@ -2533,6 +2556,13 @@ int main(int argc, char* argv[]) {
                  << " max=" << log_max_total_mb << "MB"
                  << " level=" << (log_level_str.empty() ? "trace" : log_level_str);
     }
+    if (offline)
+        LOG_INFO << "offline: coin P2P discovery off, no coin inbound listener, no merged-chain peer "
+                    "discovery, no default sharechain seed; the sharechain dials only "
+                 << seed_nodes.size() << " named peer(s)"
+                 << (net_plan.sharechain_listener ? "; sharechain listener on --p2pool-port "
+                                                  : "; no sharechain listener")
+                 << (net_plan.sharechain_listener ? std::to_string(p2p_port) : std::string());
 
     // Banner — dynamic-width bordered frame, sized to the longest line
     // so long git-describe version strings don't push a `#` past the
@@ -3126,7 +3156,9 @@ int main(int argc, char* argv[]) {
                 []() { return c2pool::config_endpoint::catalog_schema_json(); });
             web_server.get_mining_interface()->set_cors_origin(http_cors_origin);
             web_server.get_mining_interface()->set_worker_port(static_cast<uint16_t>(stratum_port));
-            web_server.get_mining_interface()->set_p2p_port(static_cast<uint16_t>(p2p_port));
+            // 0 when the sharechain binds no listener (--offline).
+            web_server.get_mining_interface()->set_p2p_port(
+                net_plan.sharechain_listener ? static_cast<uint16_t>(p2p_port) : uint16_t{0});
             if (!external_ip.empty())
                 web_server.get_mining_interface()->set_external_ip(external_ip);
 #ifdef C2POOL_VERSION
@@ -3136,7 +3168,9 @@ int main(int argc, char* argv[]) {
 #endif
             // Auto-detect public IP from external services
             // (non-blocking, detached threads). Only fetches if not configured.
-            web_server.get_mining_interface()->auto_detect_external_info();
+            // Not under --offline (it asks public web services).
+            if (!offline)
+                web_server.get_mining_interface()->auto_detect_external_info();
             web_server.set_dashboard_dir(dashboard_dir);
             if (!analytics_id.empty())
                 web_server.set_analytics_id(analytics_id);
@@ -3558,6 +3592,9 @@ int main(int argc, char* argv[]) {
                 ltc_pm_cfg.min_peers = std::min(ltc_pm_cfg.min_peers, ltc_pm_cfg.max_peers);
                 ltc_pm_cfg.connect_only = connect_only_peers(
                     ltc_connect, static_cast<uint16_t>(coind_p2p_port > 0 ? coind_p2p_port : 9333), "EMB-LTC");
+                // --offline: the daemon and --ltc-connect peers only, no seeds or table dials.
+                ltc_pm_cfg.disable_discovery = ltc::broadcaster_discovery_off(
+                    net_plan.coin_discover, !ltc_pm_cfg.connect_only.empty());
                 embedded_broadcaster = std::make_unique<c2pool::merged::CoinBroadcaster>(
                     ioc, parent_symbol, p2p_prefix,
                     std::move(ltc_local_daemon),
@@ -3577,10 +3614,12 @@ int main(int argc, char* argv[]) {
 
                 // Wire DNS seeds + fixed seed fallback into peer manager
                 auto& pm = embedded_broadcaster->peer_manager();
-                pm.set_dns_seeds(ltc::coin::ltc_dns_seeds(settings->m_testnet));
-                pm.set_fixed_seeds(ltc::coin::ltc_fixed_seeds(settings->m_testnet));
-                // HTTP peer fallback: fetch from known c2pool nodes if DNS seeds fail
-                pm.set_http_peer_seeds({{"voidbind.com", 8080}});
+                if (net_plan.coin_discover) {
+                    pm.set_dns_seeds(ltc::coin::ltc_dns_seeds(settings->m_testnet));
+                    pm.set_fixed_seeds(ltc::coin::ltc_fixed_seeds(settings->m_testnet));
+                    // HTTP peer fallback: fetch from known c2pool nodes if DNS seeds fail
+                    pm.set_http_peer_seeds({{"voidbind.com", 8080}});
+                }
 
                 // Feed mempool transactions into Mempool
                 LOG_INFO << "[EMB-LTC] Wiring P2P tx → Mempool callback";
@@ -5632,7 +5671,8 @@ int main(int argc, char* argv[]) {
                          << " pool mode: no P2P sharechain, "
                          << (custodial_mode ? "all coinbase to --address" : "local proportional payouts");
             } else {
-                if (settings->m_testnet)
+                // --offline: no default seed, the -n peers only.
+                if (settings->m_testnet || !net_plan.sharechain_default_seeds)
                     ltc_p2p_config->pool()->m_bootstrap_addrs.clear();
                 for (const auto& seed : seed_nodes) {
                     ltc_p2p_config->pool()->m_bootstrap_addrs.emplace_back(seed);
@@ -5651,6 +5691,14 @@ int main(int argc, char* argv[]) {
                     p2p_node->set_target_outbound_peers(static_cast<size_t>(max_outgoing_conns));
                     LOG_INFO << "Configured outbound peer target: " << max_outgoing_conns;
                 }
+                if (net_plan.sharechain_named_only) {
+                    // --offline: never an address learned from a peer or kept in addrs.json.
+                    std::vector<NetService> named;
+                    for (const auto& seed : seed_nodes)
+                        named.emplace_back(seed);
+                    p2p_node->set_target_outbound_peers(named.size());
+                    p2p_node->set_outbound_named_only(std::move(named));
+                }
                 p2p_node->set_max_peers(static_cast<size_t>(p2p_max_peers));
                 p2p_node->set_ban_duration(p2p_ban_duration);
                 p2p_node->set_cache_limits(
@@ -5658,8 +5706,13 @@ int main(int argc, char* argv[]) {
                     static_cast<size_t>(cache_max_known_txs),
                     static_cast<size_t>(cache_max_raw_shares));
                 ltc::Node::set_rss_limit_mb(rss_limit_mb);
-                p2p_node->core::Server::listen(static_cast<uint16_t>(p2p_port));
-                LOG_INFO << "P2P sharechain node listening on port " << p2p_port;
+                // --offline without --p2pool-port: no listener (network_plan.hpp).
+                if (net_plan.sharechain_listener) {
+                    p2p_node->core::Server::listen(static_cast<uint16_t>(p2p_port));
+                    LOG_INFO << "P2P sharechain node listening on port " << p2p_port;
+                } else {
+                    LOG_INFO << "P2P sharechain node NOT listening (--offline), outbound only";
+                }
             }
 
             // --- Parent chain P2P broadcaster (fast block relay) ---
@@ -8959,6 +9012,10 @@ int main(int argc, char* argv[]) {
                             if (cfg.symbol == "DOGE" || cfg.symbol == "doge")
                                 pm_cfg.connect_only = connect_only_peers(
                                     doge_connect, static_cast<uint16_t>(cfg.p2p_port), "EMB-DOGE");
+                            // --offline: the named daemon and --doge-connect peers only.
+                            if (ltc::broadcaster_discovery_off(net_plan.merged_discover,
+                                                               !pm_cfg.connect_only.empty()))
+                                pm_cfg.disable_discovery = true;
                             // Populate valid ports for this chain
                             if (cfg.symbol == "DOGE" || cfg.symbol == "doge") {
                                 pm_cfg.valid_ports = {22556, 44556, 44557};
@@ -8986,28 +9043,31 @@ int main(int argc, char* argv[]) {
                                 ".", pm_cfg);
 
                             // Wire DNS seeds + fixed seed fallback for merged chain
-                            if (cfg.symbol == "DOGE" || cfg.symbol == "doge") {
-                                broadcaster->peer_manager().set_dns_seeds(
-                                    doge::coin::doge_dns_seeds(settings->m_testnet, doge_testnet4alpha));
-                                broadcaster->peer_manager().set_fixed_seeds(
-                                    doge::coin::doge_fixed_seeds(settings->m_testnet, doge_testnet4alpha));
-                                broadcaster->peer_manager().set_http_peer_seeds(
-                                    {{"voidbind.com", 8080}});
-                            } else if (cfg.symbol == "LTC" || cfg.symbol == "ltc") {
-                                broadcaster->peer_manager().set_dns_seeds(
-                                    ltc::coin::ltc_dns_seeds(settings->m_testnet));
-                                broadcaster->peer_manager().set_fixed_seeds(
-                                    ltc::coin::ltc_fixed_seeds(settings->m_testnet));
-                                broadcaster->peer_manager().set_http_peer_seeds(
-                                    {{"voidbind.com", 8080}});
-                            } else if (cfg.symbol == "NMC" || cfg.symbol == "nmc") {
-                                // #980: NMC DNS seeds are dead — live dialing works
-                                // via nmc_fixed_seeds only (2/7 handshake-verified:
-                                // 23.106.38.114:8334, 23.19.112.151:8334). No HTTP seeds.
-                                broadcaster->peer_manager().set_dns_seeds(
-                                    nmc::coin::nmc_dns_seeds(settings->m_testnet));
-                                broadcaster->peer_manager().set_fixed_seeds(
-                                    nmc::coin::nmc_fixed_seeds(settings->m_testnet));
+                            // (none under --offline).
+                            if (net_plan.merged_discover) {
+                                if (cfg.symbol == "DOGE" || cfg.symbol == "doge") {
+                                    broadcaster->peer_manager().set_dns_seeds(
+                                        doge::coin::doge_dns_seeds(settings->m_testnet, doge_testnet4alpha));
+                                    broadcaster->peer_manager().set_fixed_seeds(
+                                        doge::coin::doge_fixed_seeds(settings->m_testnet, doge_testnet4alpha));
+                                    broadcaster->peer_manager().set_http_peer_seeds(
+                                        {{"voidbind.com", 8080}});
+                                } else if (cfg.symbol == "LTC" || cfg.symbol == "ltc") {
+                                    broadcaster->peer_manager().set_dns_seeds(
+                                        ltc::coin::ltc_dns_seeds(settings->m_testnet));
+                                    broadcaster->peer_manager().set_fixed_seeds(
+                                        ltc::coin::ltc_fixed_seeds(settings->m_testnet));
+                                    broadcaster->peer_manager().set_http_peer_seeds(
+                                        {{"voidbind.com", 8080}});
+                                } else if (cfg.symbol == "NMC" || cfg.symbol == "nmc") {
+                                    // #980: NMC DNS seeds are dead — live dialing works
+                                    // via nmc_fixed_seeds only (2/7 handshake-verified:
+                                    // 23.106.38.114:8334, 23.19.112.151:8334). No HTTP seeds.
+                                    broadcaster->peer_manager().set_dns_seeds(
+                                        nmc::coin::nmc_dns_seeds(settings->m_testnet));
+                                    broadcaster->peer_manager().set_fixed_seeds(
+                                        nmc::coin::nmc_fixed_seeds(settings->m_testnet));
+                                }
                             }
 
                             // Wire getpeerinfo bootstrap from the aux chain RPC
@@ -12062,9 +12122,13 @@ int main(int argc, char* argv[]) {
             
             // Create and start Enhanced C2Pool node
             auto enhanced_node = std::make_unique<c2pool::node::EnhancedC2PoolNode>(&ioc, config.get());
-            enhanced_node->listen(p2p_port);
+            if (net_plan.sharechain_listener)   // --offline without --p2pool-port: no listener
+                enhanced_node->listen(p2p_port);
             
-            LOG_INFO << "Enhanced C2Pool sharechain node started successfully on port " << p2p_port;
+            if (net_plan.sharechain_listener)
+                LOG_INFO << "Enhanced C2Pool sharechain node started successfully on port " << p2p_port;
+            else
+                LOG_INFO << "Enhanced C2Pool sharechain node started with no listener (--offline)";
             LOG_INFO << "Features enabled:";
             LOG_INFO << "  ✓ Automatic difficulty adjustment";
             LOG_INFO << "  ✓ Real-time hashrate tracking";

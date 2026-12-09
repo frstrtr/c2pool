@@ -200,7 +200,7 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "       [--stratum-tls [HOST:]PORT --stratum-tls-cert FILE --stratum-tls-key FILE]\n"
         << "       [--stratum-tls-rate-per-ip R] [--stratum-tls-burst-per-ip N]\n"
         << "       [--stratum-tls-handshakes N] [--stratum-tls-handshakes-per-ip N]\n"
-        << "       [--analytics-id ID]\n"
+        << "       [--analytics-id ID] [--external-ip ADDR]\n"
         << "       [--data-dir PATH] [--dev-relax-algo-softforks]\n"
         << "       [--coin-p2p-discover] [--coin-p2p-exclusive] [--offline|--no-discovery]\n"
         << "       [--explorer|--no-explorer]\n\n"
@@ -216,7 +216,8 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "                   no default sharechain seed; the sharechain dials only the\n"
         << "                   --sharechain-addnode peers (LAN / loopback setups). Wins\n"
         << "                   over --coin-p2p-discover; the coin peer pool dials its\n"
-        << "                   --coin-daemon pin only. Alias --no-discovery\n"
+        << "                   --coin-daemon pin only; no sharechain listener unless\n"
+        << "                   --sharechain-port is given. Alias --no-discovery\n"
         << "  --data-dir PATH  root all per-instance state here (default ~/.c2pool);\n"
         << "                   isolates co-located instances\n"
         << "Status: pool/sharechain pillars live (Phase B); run-loop up\n"
@@ -248,6 +249,9 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "        back to back (default 5 and 20); --stratum-tls-handshakes N /\n"
         << "        --stratum-tls-handshakes-per-ip N: TLS handshakes in progress at\n"
         << "        once, in total and from one address (default 32 and 8); 0 = no limit.\n"
+        << "        --external-ip ADDR: public IP or host name for /node_info and the\n"
+        << "        dashboard stratum URL (settings key web.external_ip); default: looked\n"
+        << "        up once at start (not with --offline or --regtest).\n"
         << "        --analytics-id ID (Google Analytics GA4, G-XXXXXXXXXX), off by default:\n"
         << "        every HTML page --http serves shows a consent bar; only after a visitor\n"
         << "        accepts are GA4 page views sent, with addresses and query strings\n"
@@ -370,11 +374,15 @@ int run_node(const core::CoinParams& params, bool testnet,
     // turns off coin and DOGE peer discovery and the default sharechain seed;
     // the sharechain dials only the --sharechain-addnode peers.
     const dgb::NetworkPlan net_plan = dgb::plan_network(dgb::NetworkPlanInputs{
-        coin_p2p_discover, offline, sharechain_addnodes.size(), regtest});
+        coin_p2p_discover, offline, sharechain_addnodes.size(), regtest,
+        /*sharechain_port_set=*/sharechain_port != 0});
     if (offline)
         std::cout << "[DGB] offline: coin P2P discovery off, no coin inbound listener, no DOGE peer "
                      "discovery, no default sharechain seed; the sharechain dials only "
                   << sharechain_addnodes.size() << " named peer(s)"
+                  << (net_plan.sharechain_listener ? "; sharechain listener on --sharechain-port "
+                                                   : "; no sharechain listener")
+                  << (net_plan.sharechain_listener ? std::to_string(sharechain_port) : std::string())
                   << (net_plan.discover_ignored ? "; --coin-p2p-discover ignored" : "") << "\n";
     coin_p2p_discover = net_plan.coin_discover;
     io::io_context ioc;
@@ -1014,10 +1022,14 @@ int run_node(const core::CoinParams& params, bool testnet,
     // touching the default or any shared-base constant.
     const uint16_t effective_p2p_port =
         sharechain_port ? sharechain_port : dgb::PoolConfig::P2P_PORT;
-    p2p_node.core::Server::listen(effective_p2p_port);
+    // --offline without --sharechain-port: no listener (network_plan.hpp).
+    if (net_plan.sharechain_listener)
+        p2p_node.core::Server::listen(effective_p2p_port);
     // listen() logs a failed bind and returns; it does not throw. Report what
     // actually happened, so a failed bind is not followed by a "listening" line.
-    if (const auto bound = p2p_node.core::Server::listen_port_or_none())
+    if (!net_plan.sharechain_listener)
+        std::cout << "[DGB] sharechain NOT listening (--offline), outbound only, no addrme" << std::endl;
+    else if (const auto bound = p2p_node.core::Server::listen_port_or_none())
         std::cout << "[DGB] sharechain peer listening on port "
                   << *bound
                   << (sharechain_port ? " (--sharechain-port override; default 5024)" : "")
@@ -2502,7 +2514,16 @@ int run_node(const core::CoinParams& params, bool testnet,
         // the LTC-template defaults 9327/9326): stratum bind -> worker_port,
         // sharechain listen (--sharechain-port aware, 5024 default) -> p2p_port.
         mi->set_worker_port(stratum_port);
-        mi->set_p2p_port(effective_p2p_port);
+        // The bound sharechain port; 0 when nothing listens (--offline).
+        mi->set_p2p_port(p2p_node.core::Server::listen_port_or_none().value_or(0));
+        // /node_info external_ip: --external-ip (an address, or a name that
+        // is resolved), else the core public-IP probe (one lookup on a
+        // detached thread, as main_ltc / main_dash); off under --offline and
+        // --regtest (net_plan).
+        if (!core::external_ip_setting().empty())
+            mi->set_external_ip(core::external_ip_setting());
+        if (net_plan.public_ip_probe)
+            mi->auto_detect_external_info();
 
         // Cross-coin dashboard parity: serve the shared refined web-static
         // dashboard over --http (same UI as LTC/DASH). NULL IMiningNode here
@@ -3404,6 +3425,9 @@ int main(int argc, char** argv)
                 http_port = static_cast<uint16_t>(std::stoi(ep.substr(colon + 1)));
             }
         }
+        else if (std::strcmp(argv[i], "--external-ip") == 0 && i + 1 < argc) {
+            core::external_ip_setting() = argv[++i];   // web.external_ip
+        }
         else if (std::strcmp(argv[i], "--analytics-id") == 0 && i + 1 < argc) {
             if (!core::parse_analytics_id(argv[++i], core::analytics_id_setting())) {
                 std::cerr << "bad value: --analytics-id " << argv[i]
@@ -3584,6 +3608,8 @@ int main(int argc, char** argv)
             c2pool::catalog::C_DGB, path);
         // Apply file-sourced (L1) values into the locals the node consumes.
         if (rc.file_set("web.port"))                 http_port = static_cast<uint16_t>(rc.get_u16("web.port").value_or(http_port));
+        if (rc.file_set("web.external_ip"))   // --external-ip
+            core::external_ip_setting() = rc.get_string("web.external_ip").value_or(core::external_ip_setting());
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
             core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
                                              core::analytics_id_setting());
@@ -3608,6 +3634,7 @@ int main(int argc, char** argv)
         if (rc.file_set("daemon_rpc.auth_file"))     rpc_conf_path = rc.get_string("daemon_rpc.auth_file").value_or(rpc_conf_path);
         if (rc.file_set("coin_p2p.discover") && rc.get_string("coin_p2p.discover").value_or("") == "true") coin_p2p_discover = true;
         if (rc.file_set("coin_p2p.exclusive") && rc.get_string("coin_p2p.exclusive").value_or("") == "true") coin_p2p_exclusive = true;
+        if (rc.file_set("coin_p2p.offline") && rc.get_string("coin_p2p.offline").value_or("") == "true") offline = true;   // --offline
         // web.explorer: the file turns the explorer off or on unless the CLI
         // said either.
         if (!explorer_cli && rc.file_set("web.explorer")) {

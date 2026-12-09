@@ -424,7 +424,8 @@ void disabled_is_404()
     CHECK(main_src.find(R"x("--no-explorer")==0)explorer_enabled=false;)x") != std::string::npos);
     CHECK(main_src.find(R"x("--explorer")==0)explorer_enabled=true;)x") != std::string::npos);
     CHECK(main_src.find("boolexplorer_enabled=true;") != std::string::npos);
-    CHECK(count_of(main_src, "abla_backfill_kbps,explorer_enabled);") == 2);
+    CHECK(count_of(main_src, "abla_backfill_kbps,explorer_enabled);") == 1);          // run_pool -> standup_pool_run
+    CHECK(count_of(main_src, "abla_backfill_kbps,explorer_enabled,offline);") == 1);  // main -> run_pool
     // web.explorer in the settings file: read after wire_settings, before run_pool.
     const auto wire = main_src.find("intrc_code=cs::wire_settings(path,c2pool::catalog::C_BCH,tracker,rc);");
     const auto overlay = main_src.find(
