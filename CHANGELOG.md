@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+### --offline on every coin: no discovery, no seeds, only named peers (#1674)
+- `--offline` (alias `--no-discovery`; settings key `coin_p2p.offline`, the
+  command line wins) now exists on c2pool (LTC), c2pool-btc, c2pool-bch and
+  c2pool-dash as on c2pool-dgb and c2pool-bip110:
+  - no coin or merged-chain peer discovery (DNS, fixed or HTTP seeds, the
+    peer table, getpeerinfo);
+  - no default sharechain seed;
+  - the sharechain dials only the peers you name (`-n` / `seed_nodes`,
+    `--sharechain-addnode` / `--p2pool`, `--addnode` / `--connect`), never an
+    address learned from a peer or kept in addrs.json;
+  - no public-IP probe.
+- Named coin peers and daemons are still dialed. c2pool-btc without
+  `--bitcoind`, c2pool-bch `--pool` without `--peer`, and c2pool-dash with
+  the embedded arm but no `--coin-p2p-connect` exit with an error under
+  `--offline`.
+- Each node logs one `offline:` line. `/node_info` reports `p2p_port` 0 when
+  no sharechain listener is bound.
+- **Behaviour change:** with `--offline` no sharechain listener is bound
+  unless its port is given explicitly: `--p2pool-port` (LTC),
+  `--sharechain-port` (BTC, DGB), `--listen` (DASH). This is how Dash Core's
+  `-connect` treats `-listen`.
+  - On DGB and BIP110 `--offline` used to keep the listener.
+  - BCH and BIP110 have no sharechain port flag, so under `--offline` they
+    never listen.
+  - For a LAN pair, give the listening node its port, or drop `--offline` on
+    the listening side.
+
 ### Unattributable work now pays 50% node owner / 50% donation (was spread over PPLNS)
 - `--redistribute split`, the new default (LTC with its merged chains, and
   DASH): a share of work the node cannot attribute to a payout address (an
