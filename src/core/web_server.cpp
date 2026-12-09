@@ -261,10 +261,16 @@ void MiningInterface::setup_methods()
     // from its own PoW-validated header chain). The hook returns a refusal
     // object naming the blocking condition when it cannot answer; forward it
     // verbatim rather than flattening it to a zero or an empty string.
-    Add("getblockchaininfo", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
+    // The explorer callbacks answer here only as on /api/explorer: the
+    // explorer is on and the request is direct local (loopback, no proxy
+    // headers). Otherwise each method gives its not-enabled answer.
+    const auto explorer_rpc_ok = [this]() {
+        return is_explorer_enabled() && t_direct_local_request;
+    };
+    Add("getblockchaininfo", jsonrpccxx::MethodHandle([this, explorer_rpc_ok](const nlohmann::json& params) -> nlohmann::json {
         if (has_coin_chain_query_fn())
             return call_coin_chain_query("getblockchaininfo", params, primary_chain_key());
-        if (has_explorer_chaininfo_fn())
+        if (explorer_rpc_ok() && has_explorer_chaininfo_fn())
             return call_explorer_chaininfo(primary_chain_key());
         return nlohmann::json{{"error", "explorer not enabled"}};
     }));
@@ -278,30 +284,30 @@ void MiningInterface::setup_methods()
                       "call set_coin_chain_query_fn)"}};
     }));
 
-    Add("getblockhash", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
+    Add("getblockhash", jsonrpccxx::MethodHandle([this, explorer_rpc_ok](const nlohmann::json& params) -> nlohmann::json {
         if (has_coin_chain_query_fn())
             return call_coin_chain_query("getblockhash", params, primary_chain_key());
-        if (!has_explorer_blockhash_fn() || params.empty())
+        if (!explorer_rpc_ok() || !has_explorer_blockhash_fn() || params.empty())
             return nullptr;
         uint32_t h = params[0].get<uint32_t>();
         return call_explorer_blockhash(h, primary_chain_key());
     }));
 
-    Add("getblock", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
-        if (!has_explorer_getblock_fn() || params.empty())
+    Add("getblock", jsonrpccxx::MethodHandle([this, explorer_rpc_ok](const nlohmann::json& params) -> nlohmann::json {
+        if (!explorer_rpc_ok() || !has_explorer_getblock_fn() || params.empty())
             return nullptr;
         std::string hash = params[0].get<std::string>();
         return call_explorer_getblock(hash, primary_chain_key());
     }));
 
-    Add("getmempoolinfo", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
-        if (has_explorer_mempoolinfo_fn())
+    Add("getmempoolinfo", jsonrpccxx::MethodHandle([this, explorer_rpc_ok](const nlohmann::json& params) -> nlohmann::json {
+        if (explorer_rpc_ok() && has_explorer_mempoolinfo_fn())
             return call_explorer_mempoolinfo(primary_chain_key());
         return nlohmann::json::object();
     }));
 
-    Add("getrawmempool", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
-        if (has_explorer_rawmempool_fn()) {
+    Add("getrawmempool", jsonrpccxx::MethodHandle([this, explorer_rpc_ok](const nlohmann::json& params) -> nlohmann::json {
+        if (explorer_rpc_ok() && has_explorer_rawmempool_fn()) {
             bool verbose = (!params.empty() && params[0].get<bool>());
             return call_explorer_rawmempool(primary_chain_key(), verbose, 500);
         }
@@ -5161,67 +5167,6 @@ void MiningInterface::precompute_delta(const std::string& prev_tip_hash)
     m_delta_cache_result = std::move(result);
 }
 
-nlohmann::json MiningInterface::rest_control_mining_start()
-{
-    std::lock_guard<std::mutex> lock(m_control_mutex);
-    m_mining_enabled = true;
-    return nlohmann::json::object({
-        {"ok", true},
-        {"action", "start"},
-        {"mining_enabled", m_mining_enabled}
-    });
-}
-
-nlohmann::json MiningInterface::rest_control_mining_stop()
-{
-    std::lock_guard<std::mutex> lock(m_control_mutex);
-    m_mining_enabled = false;
-    return nlohmann::json::object({
-        {"ok", true},
-        {"action", "stop"},
-        {"mining_enabled", m_mining_enabled}
-    });
-}
-
-nlohmann::json MiningInterface::rest_control_mining_restart()
-{
-    std::lock_guard<std::mutex> lock(m_control_mutex);
-    m_mining_enabled = true;
-    return nlohmann::json::object({
-        {"ok", true},
-        {"action", "restart"},
-        {"mining_enabled", m_mining_enabled}
-    });
-}
-
-nlohmann::json MiningInterface::rest_control_mining_ban(const std::string& target)
-{
-    std::lock_guard<std::mutex> lock(m_control_mutex);
-    if (!target.empty()) {
-        m_banned_targets.insert(target);
-    }
-    return nlohmann::json::object({
-        {"ok", !target.empty()},
-        {"action", "ban"},
-        {"target", target},
-        {"banned_count", static_cast<uint64_t>(m_banned_targets.size())}
-    });
-}
-
-nlohmann::json MiningInterface::rest_control_mining_unban(const std::string& target)
-{
-    std::lock_guard<std::mutex> lock(m_control_mutex);
-    if (!target.empty()) {
-        m_banned_targets.erase(target);
-    }
-    return nlohmann::json::object({
-        {"ok", !target.empty()},
-        {"action", "unban"},
-        {"target", target},
-        {"banned_count", static_cast<uint64_t>(m_banned_targets.size())}
-    });
-}
-
 void MiningInterface::record_found_block(uint64_t height, const uint256& hash, uint64_t ts,
                                           const std::string& chain,
                                           const std::string& miner,
@@ -9822,21 +9767,6 @@ nlohmann::json MiningInterface::rest_luck_stats_at(double now)
         {"90d", period(pl.d90)},
         {"all", period(pl.all)},
     };
-    return result;
-}
-
-nlohmann::json MiningInterface::rest_ban_stats(bool reveal_ips)
-{
-    nlohmann::json result = nlohmann::json::object();
-    std::lock_guard<std::mutex> lock(m_control_mutex);
-    result["total_banned"] = static_cast<uint64_t>(m_banned_targets.size());
-    nlohmann::json banned = nlohmann::json::array();
-    // #1985: a banned IP is masked for a non-local viewer; a banned payout
-    // address or worker name is not an IP and is shown as-is.
-    for (const auto& t : m_banned_targets)
-        banned.push_back(!reveal_ips && core::is_ip_endpoint(t)
-                             ? core::mask_ip_endpoint(t) : t);
-    result["banned_targets"] = banned;
     return result;
 }
 

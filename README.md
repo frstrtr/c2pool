@@ -1136,6 +1136,8 @@ use `auto`; keep `--stratum-http=false` (the default). The startup log says whic
 `stratum HTTP: ON (web bound to 0.0.0.0)` or
 `stratum HTTP: OFF (web bound to 10.8.0.1, stratum to 0.0.0.0)`.
 
+**Direct local requests.** A direct local request comes from a loopback address (IPv4-mapped included) and carries none of the headers `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Via`; a request on the stratum port is never one. Local-only routes (`/api/explorer/*`, `/api/config*`, `/api/admin/*`, `/api/tx-inject*`, ..., the JSON-RPC methods that answer direct local clients only, and `/control/*`, `/web/log`, `/logs/export` when no auth token is set) answer only direct local requests, and some other routes give more detail to them. A reverse proxy on the same host must add one of those headers (Caddy `reverse_proxy` adds `X-Forwarded-For` by default; nginx needs `proxy_set_header X-Forwarded-For $remote_addr;`, HAProxy `option forwardfor`), or must not pass those routes. A TCP-level forwarder on the same host (socat, stunnel, `ssh -L`, nginx `stream`, HAProxy `mode tcp`) makes every request it forwards a direct local request.
+
 **TLS stratum (`stratum+ssl://`).** On a plain stratum connection a miner
 cannot tell who sends it work: anything on the path (a hijacked route or DNS
 name, a middlebox) can pose as the pool and take the hashrate. Firmware that
@@ -1616,6 +1618,7 @@ usage and exits 1.
 | `--stratum [HOST:]PORT` | off | Stratum listener. |
 | `--http [HOST:]PORT` | off | Operator dashboard (`web-static` relative to the working directory; parser only — not in the `--help` text). |
 | `--analytics-id ID` | off | GA4 page views of the `--http` pages after the visitor accepts the consent bar, addresses and query strings stripped ([Google Analytics tag](#google-analytics-tag)); settings key `web.analytics_id`. |
+| `--explorer` / `--no-explorer` | on | With `--http`: `/api/explorer` for `explorer/explorer.py --coin btc --c2pool`, answering direct local requests only, plus the block bodies within 288 heights of the header tip, kept for its `getblock`; settings key `web.explorer`. |
 | `--coin-rpc HOST:PORT` | — | `submitblock` RPC backup endpoint (no secret on argv). |
 | `--coin-rpc-auth PATH` | `~/.bitcoin/bitcoin.conf` | `rpcuser`/`rpcpassword` file for the backup. Omit both to run daemonless. |
 | `--merged SYMBOL:CHAIN_ID:HOST:PORT:USER:PASS[:P2P_PORT]` (repeatable) | — | Embedded merged-mined aux chain (NMC under BTC). |

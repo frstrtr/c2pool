@@ -246,9 +246,11 @@ C2P_PARAM("coin_p2p.connect", CoinP2P, LIST_HOSTPORT, RESTART, C_DASH|C_BCH, LIT
 C2P_PARAM("coin_p2p.externalip", CoinP2P, STRING, RESTART, C_BIP110, LIT, "", NONE, "operator-pinned reachable IP for self-address advertisement")
   C2P_ALIAS("coin_p2p.externalip", BIN_BIP110, "--coin-externalip", VALUE)
 
-C2P_PARAM("coin_p2p.offline", CoinP2P, BOOL, RESTART, C_DGB, LIT, "false", NONE, "no coin-P2P discovery, no inbound coin listener, no default sharechain seed; only explicit peers are dialed")
+C2P_PARAM("coin_p2p.offline", CoinP2P, BOOL, RESTART, C_DGB|C_BIP110, LIT, "false", NONE, "no coin-P2P discovery, no inbound coin listener, no default sharechain seed; only explicit peers are dialed")
   C2P_ALIAS("coin_p2p.offline", BIN_DGB, "--offline", FLAG)
   C2P_ALIAS("coin_p2p.offline", BIN_DGB, "--no-discovery", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_BIP110, "--offline", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_BIP110, "--no-discovery", FLAG)
 
 C2P_PARAM("coin_p2p.discover", CoinP2P, BOOL, RESTART, C_DASH|C_BTC|C_DGB|C_BCH, LIT, "false", NONE, "scored/diverse coin-P2P discovery")
   C2P_ALIAS("coin_p2p.discover", BIN_DASH, "--coin-p2p-discover", FLAG)
@@ -471,11 +473,13 @@ C2P_PARAM("web.dashboard_dir", WebOps, PATH, RESTART, C_DASH|C_LTC, LIT, "web-st
 C2P_PARAM("web.mempool_entry_probe", WebOps, BOOL, RESTART, C_DASH, LIT, "false", NONE, "direct-local GET /mempool_entry probe (fee-parity shadow tooling)")
   C2P_ALIAS("web.mempool_entry_probe", BIN_DASH, "--mempool-entry-probe", FLAG)
 
-C2P_PARAM("web.explorer", WebOps, TRISTATE_BOOL, RESTART, C_DASH|C_BIP110|C_DGB, NONE, "", NONE, "/api/explorer surface, direct local requests only (default on)")
+C2P_PARAM("web.explorer", WebOps, TRISTATE_BOOL, RESTART, C_DASH|C_BTC|C_DGB|C_BIP110, NONE, "", NONE, "/api/explorer surface, direct local requests only (default on)")
   C2P_ALIAS("web.explorer", BIN_DASH, "--explorer", FLAG)
   C2P_ALIAS("web.explorer", BIN_DASH, "--no-explorer", FLAG_NO_PREFIX)
   C2P_ALIAS("web.explorer", BIN_BIP110, "--explorer", FLAG)
   C2P_ALIAS("web.explorer", BIN_BIP110, "--no-explorer", FLAG_NO_PREFIX)
+  C2P_ALIAS("web.explorer", BIN_BTC, "--explorer", FLAG)
+  C2P_ALIAS("web.explorer", BIN_BTC, "--no-explorer", FLAG_NO_PREFIX)
   C2P_ALIAS("web.explorer", BIN_DGB, "--explorer", FLAG)
   C2P_ALIAS("web.explorer", BIN_DGB, "--no-explorer", FLAG_NO_PREFIX)
 
