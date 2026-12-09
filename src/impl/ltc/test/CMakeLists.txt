@@ -642,6 +642,11 @@ if (BUILD_TESTING AND GTest_FOUND)
         ingest_convergence_test.cpp
         ingest_ownership_test.cpp
         invalid_pow_score_test.cpp
+        # io_chain_reads_lock_test.cpp: the version handler's best share and a
+        # share reply's oldest parent read the chain under the tracker lock taken
+        # with try_to_lock (busy: download runs, no parent this cycle); a churn
+        # case for ThreadSanitizer. Reads node.cpp through C2POOL_IMPL_DIR.
+        io_chain_reads_lock_test.cpp
         legacy_addrme_self_probe_test.cpp
         listen_port_guard_test.cpp
         local_share_block_hook_test.cpp

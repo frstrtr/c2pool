@@ -486,8 +486,8 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
             LOG_INFO << "Best share hash for " << msg->m_addr_from.m_endpoint.to_string()
                      << " = " << msg->m_best_share.ToString();
 
-            if (!m_chain->contains(msg->m_best_share)) {
-                // Start downloading shares we don't have
+            if (!peer_best_share_held(msg->m_best_share)) {
+                // Start downloading shares we don't have (or cannot read now)
                 download_shares(peer, msg->m_best_share);
             } else {
                 // p2pool: handle_share_hashes → handle_shares → set_best_share()
@@ -2163,6 +2163,31 @@ void NodeImpl::readvertise_best_share()
              << " head share(s) to " << m_peers.size() << " peer(s) (ROOT-2)";
 }
 
+std::optional<bool> NodeImpl::io_chain_contains(const uint256& hash) const
+{
+    // IO-thread read of the share chain: think() and clean_tracker() change it
+    // on the compute thread under the exclusive tracker lock. try_to_lock, as
+    // the stops build below: the IO thread never waits for the compute thread.
+    std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);
+    if (!lock.owns_lock())
+        return std::nullopt;
+    return m_chain != nullptr && m_chain->contains(hash);
+}
+
+bool NodeImpl::peer_best_share_held(const uint256& best) const
+{
+    return io_chain_contains(best).value_or(false);
+}
+
+bool NodeImpl::reply_should_ask_parent(const uint256& oldest_parent) const
+{
+    if (oldest_parent.IsNull())
+        return false;
+    const auto held = io_chain_contains(oldest_parent);
+    // Busy: no parent this cycle; think() derives `desired` again and asks.
+    return held.has_value() && !*held;
+}
+
 void NodeImpl::download_shares(peer_ptr advertiser, const uint256& target_hash,
                                std::uint64_t walk_depth)
 {
@@ -2430,7 +2455,7 @@ void NodeImpl::download_shares(peer_ptr advertiser, const uint256& target_hash,
                 return;
 
             const std::uint64_t next_depth = walk_depth + reply_count;
-            if (!oldest_parent.IsNull() && !m_chain->contains(oldest_parent))
+            if (reply_should_ask_parent(oldest_parent))
             {
                 if (!ltc::walk_may_continue(
                         next_depth,

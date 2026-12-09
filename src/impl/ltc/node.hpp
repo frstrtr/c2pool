@@ -1438,6 +1438,17 @@ protected:
     // cost so throttling shows up as a number on a live node.
     std::atomic<uint64_t> m_stops_lock_busy{0};
 
+    // Share-chain membership as an IO-thread handler may read it: under the
+    // tracker lock taken with try_to_lock, never blocking. nullopt while the
+    // compute thread holds the lock.
+    std::optional<bool> io_chain_contains(const uint256& hash) const;
+    // A peer's advertised best share is held: false when it is not in the
+    // chain or the chain cannot be read now (the download path runs).
+    bool peer_best_share_held(const uint256& best) const;
+    // A share reply asks for the oldest share's parent: only when the chain
+    // can be read and lacks it. A busy tracker asks for no parent this cycle.
+    bool reply_should_ask_parent(const uint256& oldest_parent) const;
+
     // v36-0.24 kr1z1s convergence hotfix #25(C): per-(hash,peer) parent-fetch
     // failure memory. Replaces the old peer-BLIND per-hash counter
     // (m_download_fail_count / MAX_EMPTY_RETRIES) which let a single black-hole
