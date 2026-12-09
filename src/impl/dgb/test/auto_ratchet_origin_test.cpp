@@ -56,6 +56,12 @@ int64_t now_s()
 const uint32_t LIVE_T    = static_cast<uint32_t>(now_s() + 3600);
 const uint32_t EARLIER_T = static_cast<uint32_t>(now_s() - 86400);
 const uint32_t AHEAD_T   = static_cast<uint32_t>(now_s() + 300);
+// A minute ago by the right clock: shares minted just before a restart.
+const uint32_t RECENT_T  = static_cast<uint32_t>(now_s() - 60);
+
+// A wall clock off the system clock by g_wall_offset seconds.
+int64_t g_wall_offset = 0;
+int64_t test_wall() { return now_s() + g_wall_offset; }
 
 uint256 share_hash(int i)
 {
@@ -69,7 +75,7 @@ uint256 share_hash(int i)
 
 // One share of the window: what it votes, where it came from, and whether it
 // was stamped after the ratchet was built.
-enum class Stamp { LIVE, EARLIER, AHEAD };
+enum class Stamp { LIVE, EARLIER, AHEAD, RECENT };
 struct Vote {
     uint64_t   desired;
     NetService from;
@@ -77,6 +83,7 @@ struct Vote {
 };
 constexpr Stamp EARLIER = Stamp::EARLIER;
 constexpr Stamp AHEAD = Stamp::AHEAD;
+constexpr Stamp RECENT = Stamp::RECENT;
 
 // What get_share_version decided: the ratchet state and the (mint, vote) pair.
 struct Outcome { dgb::RatchetState state; int64_t mint; int64_t vote; };
@@ -116,7 +123,11 @@ protected:
         was_testnet_ = dgb::PoolConfig::is_testnet;
         dgb::PoolConfig::is_testnet = true;
     }
-    void TearDown() override { dgb::PoolConfig::is_testnet = was_testnet_; }
+    void TearDown() override
+    {
+        dgb::PoolConfig::is_testnet = was_testnet_;
+        g_wall_offset = 0;
+    }
 
     static int window() { return static_cast<int>(dgb::PoolConfig::chain_length()); }
 
@@ -131,7 +142,10 @@ protected:
             s->m_desired_version = v.desired;
             s->m_bits     = 0x1e0fffff;
             s->m_max_bits = 0x1e0fffff;
-            const uint32_t base = v.when == Stamp::LIVE ? LIVE_T : v.when == Stamp::AHEAD ? AHEAD_T : EARLIER_T;
+            const uint32_t base = v.when == Stamp::LIVE    ? LIVE_T
+                                : v.when == Stamp::AHEAD   ? AHEAD_T
+                                : v.when == Stamp::RECENT  ? RECENT_T
+                                                           : EARLIER_T;
             s->m_timestamp = base + static_cast<uint32_t>(count_) / 8u;
             s->m_absheight = 100000u + static_cast<uint32_t>(count_);
             s->m_min_header.m_bits = 0x1b0404cb;
@@ -232,6 +246,18 @@ TEST(DgbYesVoteOrigins, PeerIsKeyedByIpNotPort)
     EXPECT_EQ(o.count(), 2);
     o.add(PEER_B, 200);
     EXPECT_EQ(o.count(), 3);
+}
+
+// live_since only moves later: the start dated by today's wall clock plus the
+// lead, or the current value when that is later.
+TEST(DgbYesVoteOrigins, LiveSinceOnlyMovesLater)
+{
+    // wall clock set forward by an hour after a 100 s run
+    EXPECT_EQ(dgb::advance_live_since(1600, 1000 + 3600 + 100, 100), 1000 + 3600 + 600);
+    // no step
+    EXPECT_EQ(dgb::advance_live_since(1600, 1100, 100), 1600);
+    // wall clock set back by an hour
+    EXPECT_EQ(dgb::advance_live_since(1600, 1100 - 3600, 100), 1600);
 }
 
 // A peer share stamped before live_since adds no origin; at live_since it
@@ -343,6 +369,33 @@ TEST_F(DgbRatchetOrigin, AfterARestartThePeersNextShareActivates)
     std::remove(path.c_str());
 }
 
+// The host started with its wall clock two hours behind and NTP set it right
+// afterwards. The node's own shares from just before the restart (stamped by
+// the right clock a minute ago) came back from a peer; at the next evaluation
+// live_since follows the corrected clock, so they are still not an origin.
+TEST_F(DgbRatchetOrigin, AClockSetForwardAfterTheStartKeepsOwnSharesOut)
+{
+    build_window([](int) { return Vote{TARGET, PEER_A, RECENT}; });
+    const uint256 tip = build(5, [](int) { return Vote{TARGET, SELF_DEFAULT}; });
+    g_wall_offset = -7200;
+    dgb::AutoRatchet ar("", TARGET, BASE, &test_wall);
+    EXPECT_LE(ar.live_since(), now_s() - 7200 + 600);
+    g_wall_offset = 0;  // NTP sets the clock right
+    expect_voting(run(ar, tracker_, tip));
+    EXPECT_GE(ar.live_since(), now_s() + 600 - 2);
+}
+
+// A wall clock set back after the start leaves live_since where it was.
+TEST_F(DgbRatchetOrigin, AClockSetBackAfterTheStartLeavesLiveSince)
+{
+    const uint256 tip = build_window([](int) { return Vote{TARGET, SELF_DEFAULT}; });
+    dgb::AutoRatchet ar("", TARGET, BASE, &test_wall);
+    const int64_t before = ar.live_since();
+    g_wall_offset = -7200;
+    run(ar, tracker_, tip);
+    EXPECT_EQ(ar.live_since(), before);
+}
+
 // ---------------------------------------------------------------------------
 // Two or more origins: a real crossing still activates.
 // ---------------------------------------------------------------------------
@@ -441,6 +494,21 @@ TEST_F(DgbRatchetOrigin, StateFileWithoutTheMarkerIsNotHonoured)
         expect_voting(run(ar, tracker_, tip));
         std::remove(path.c_str());
     }
+}
+
+// A file with a field of the wrong type does not load at all: the ratchet
+// starts in VOTING, whichever field is wrong.
+TEST_F(DgbRatchetOrigin, StateFileWithAFieldOfTheWrongTypeStartsVoting)
+{
+    const std::string path = state_path("badtype");
+    for (const char* body : {R"({"state":"confirmed","min_distinct_origins":"2"})",
+                             R"({"state":"activated","min_distinct_origins":2,"confirm_count":"x"})",
+                             R"(["confirmed"])"}) {
+        std::ofstream(path) << body;
+        dgb::AutoRatchet ar(path, TARGET, BASE);
+        EXPECT_EQ(ar.state(), dgb::RatchetState::VOTING) << body;
+    }
+    std::remove(path.c_str());
 }
 
 // A file the rule wrote is honoured as before.

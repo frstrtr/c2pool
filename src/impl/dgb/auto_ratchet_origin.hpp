@@ -32,7 +32,8 @@
 //    one peer would count its own re-downloaded YES-votes as a second origin.
 //    A share minted before the start, by anyone, is stamped before live_since
 //    and adds no peer origin; the peer's shares after that do. Self counts
-//    whatever the timestamp.
+//    whatever the timestamp. If the wall clock is set forward after the start,
+//    live_since follows it (advance_live_since).
 //
 // What it allows: a crossing between two operators still activates (each sees
 // its own YES-votes plus the other's relayed ones = 2 origins), after a restart
@@ -61,6 +62,17 @@ inline constexpr int MIN_DISTINCT_ORIGINS = 2;
 // prev+1 clip, so a share minted before a restart can be stamped up to this
 // many seconds after it.
 inline constexpr int64_t SHARE_TIMESTAMP_LEAD_S = 600;
+
+// live_since, kept monotone against a wall clock that is stepped forward after
+// the start (a host without a battery clock that boots behind and is set by
+// NTP later): the start as the wall clock now dates it (wall_now minus the
+// steady time elapsed since the start) plus the lead, or `current` when that
+// is later. It only moves later, so it can only delay an activation.
+inline int64_t advance_live_since(int64_t current, int64_t wall_now, int64_t steady_elapsed_s)
+{
+    const int64_t dated = wall_now - steady_elapsed_s + SHARE_TIMESTAMP_LEAD_S;
+    return dated > current ? dated : current;
+}
 
 // Port 0 = not received from a peer (minted here, or restored from LevelDB).
 inline bool is_self_origin(const NetService& peer_addr)
