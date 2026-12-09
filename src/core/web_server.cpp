@@ -12076,6 +12076,31 @@ nlohmann::json MiningInterface::rest_discovered_merged_blocks()
     return arr;
 }
 
+// ── Coin peer rows for a viewer that is not direct local ────────────────────
+void mask_coin_peer_rows(nlohmann::json& rows)
+{
+    static const char* const kAddressKeys[] = {
+        "addr", "address", "addrlocal", "addrbind", "host", "ip", "endpoint"};
+    if (!rows.is_array())
+        return;
+    for (auto& row : rows) {
+        if (!row.is_object())
+            continue;
+        for (auto it = row.begin(); it != row.end(); ++it) {
+            if (!it.value().is_string())
+                continue;
+            const std::string v = it.value().get<std::string>();
+            if (v.empty() || v == "private")
+                continue;
+            bool address_key = false;
+            for (const char* k : kAddressKeys)
+                if (it.key() == k) { address_key = true; break; }
+            if (address_key || core::is_ip_endpoint(v))
+                it.value() = core::mask_ip_endpoint(v);
+        }
+    }
+}
+
 // ── Embedded coin header-sync merge (dashboard telemetry only) ──────────────
 // Folds the per-lane coin header-sync provider snapshot into a
 // /broadcaster_status response so the dashboard's "embedded daemon REAL sync"
@@ -12141,7 +12166,27 @@ void MiningInterface::augment_with_coin_sync_status(nlohmann::json& result)
     if (!result.contains("peers") && !peers.empty()) result["peers"] = peers;
 }
 
-nlohmann::json MiningInterface::rest_broadcaster_status()
+nlohmann::json MiningInterface::rest_broadcaster_status(bool reveal_ips)
+{
+    nlohmann::json result = broadcaster_status_body();
+    if (!reveal_ips) {
+        if (result.contains("peers"))
+            core::mask_coin_peer_rows(result["peers"]);
+        if (result.contains("connected_peers"))
+            core::mask_coin_peer_rows(result["connected_peers"]);
+    }
+    return result;
+}
+
+nlohmann::json MiningInterface::rest_merged_broadcaster_status(bool reveal_ips)
+{
+    nlohmann::json result = merged_broadcaster_status_body();
+    if (!reveal_ips && result.contains("peers"))
+        core::mask_coin_peer_rows(result["peers"]);
+    return result;
+}
+
+nlohmann::json MiningInterface::broadcaster_status_body()
 {
     nlohmann::json result = nlohmann::json::object();
 
@@ -12196,7 +12241,7 @@ nlohmann::json MiningInterface::rest_broadcaster_status()
     return result;
 }
 
-nlohmann::json MiningInterface::rest_merged_broadcaster_status()
+nlohmann::json MiningInterface::merged_broadcaster_status_body()
 {
     nlohmann::json result = nlohmann::json::object();
     if (!m_mm_manager || !m_mm_manager->has_chains()) {

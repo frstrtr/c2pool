@@ -1045,9 +1045,9 @@ void HttpSession::process_request()
                 else if (target == "/discovered_merged_blocks")
                     rest_result = mining_interface_->rest_discovered_merged_blocks();
                 else if (target == "/broadcaster_status")
-                    rest_result = mining_interface_->rest_broadcaster_status();
+                    rest_result = mining_interface_->rest_broadcaster_status(is_direct_local());
                 else if (target == "/merged_broadcaster_status")
-                    rest_result = mining_interface_->rest_merged_broadcaster_status();
+                    rest_result = mining_interface_->rest_merged_broadcaster_status(is_direct_local());
                 else if (target == "/network_difficulty") {
                     // #1142 item 11: honour ?period=; no period keeps the full history.
                     const std::string period = getQueryParam("period");
