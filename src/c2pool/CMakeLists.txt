@@ -926,25 +926,19 @@ target_include_directories(c2pool-v37 PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(c2pool-v37 Threads::Threads)
 target_compile_definitions(c2pool-v37 PRIVATE C2POOL_V37_OWED_RETIRED)   # the owed fence (assertion below)
 
-# ── Track A2 / W6: compile-only type-check of the LevelDB-backed persistence ──
-# HONESTY GUARD (bch-embedded #1506 review). The W6 persistence binding
-# (LevelDBSettleStore in c2pool/v37/w6_persistence.hpp) and the main_v37.cpp W6
-# lifecycle (store open -> RecoveryDriver::recover -> close) sit behind
-# W6_ENABLE_LEVELDB, which the leveldb-free c2pool-v37 simnet scaffold above does
-# NOT define. Left at that, the binding + wiring would compile on NO target in
-# the tree -- proven only through the in-memory FaultSettleStore double, never
-# against core. This target recompiles THAT SAME main_v37.cpp translation unit
-# with W6_ENABLE_LEVELDB defined; linking core (PRIVATE, usage-requirements only)
-# inherits the leveldb + Boost include dirs, so LevelDBOptions' 9-field
-# positional aggregate and create_batch()'s guaranteed-elided prvalue are
-# type-checked against src/core. COMPILE-ONLY by design -- an OBJECT library:
-# its source is compiled (which is the whole point), nothing is linked or run.
-# It is listed in build.yml's --target list on BOTH legs so CI actually compiles
-# it; a c2pool/ target (not under */test/) it is outside the drift-guard glob,
-# and being build-only it registers no CTest.
+# ── c2pool-v37-w6-leveldb-compile-check: kept by name, owed path removed ─────
+# This OBJECT target used to recompile v37/main_v37.cpp with W6_ENABLE_LEVELDB,
+# the W0 scaffold's LevelDB settle-store lifecycle (store open ->
+# RecoveryDriver::recover -> close, through v37/w6_persistence.hpp into the
+# owed ledger). The owed payout is retired and Path B is the only v37 mode, so
+# that path is built nowhere: the target no longer defines W6_ENABLE_LEVELDB and
+# carries the owed fence like every v37 product target. It now compiles the
+# same main_v37.cpp TU as c2pool-v37, against core's usage requirements. It
+# stays because build.yml lists it by name on both legs. COMPILE-ONLY: an
+# OBJECT library, nothing links it, it registers no CTest.
 add_library(c2pool-v37-w6-leveldb-compile-check OBJECT v37/main_v37.cpp)
 target_compile_features(c2pool-v37-w6-leveldb-compile-check PRIVATE cxx_std_20)
-target_compile_definitions(c2pool-v37-w6-leveldb-compile-check PRIVATE W6_ENABLE_LEVELDB)
+target_compile_definitions(c2pool-v37-w6-leveldb-compile-check PRIVATE C2POOL_V37_OWED_RETIRED)   # the owed fence (assertion below)
 target_include_directories(c2pool-v37-w6-leveldb-compile-check PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(c2pool-v37-w6-leveldb-compile-check PRIVATE core Threads::Threads)
 # ── Track A2 / Milestone A: the live stagenet Monero/RandomX daemon ──────────
@@ -1109,7 +1103,8 @@ target_compile_definitions(c2pool-v37-btc-dash PRIVATE C2POOL_V37_OWED_RETIRED) 
 # (v37_owed_retired_fence_kat* prove the fence fires). This configure-time
 # assertion fails unless every listed product target, and every executable
 # target named c2pool-v37*, carries the definition.
-set(C2POOL_V37_PRODUCT_TARGETS c2pool-v37 c2pool-v37-xmr c2pool-v37-btc c2pool-v37-btc-dash)
+set(C2POOL_V37_PRODUCT_TARGETS c2pool-v37 c2pool-v37-w6-leveldb-compile-check c2pool-v37-xmr
+                               c2pool-v37-btc c2pool-v37-btc-dash)
 set(_c2pool_v37_fence_targets ${C2POOL_V37_PRODUCT_TARGETS})
 get_property(_c2pool_dir_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
 foreach(_t IN LISTS _c2pool_dir_targets)
