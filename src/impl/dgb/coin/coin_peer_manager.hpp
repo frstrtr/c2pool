@@ -171,6 +171,17 @@ struct DgbPeerInfo
         backoff_sec = std::min(backoff_sec * 2, is_protected ? 600 : 3600);
     }
 
+    // A peer that sent invalid headers (DigiByte Core Misbehaving at the
+    // discouragement threshold): ranked last and not dialled again for a
+    // day (Core discourages it until restart).
+    void record_misbehaving()
+    {
+        ++attempt_count;
+        last_attempt = std::chrono::steady_clock::now();
+        score -= 100;
+        backoff_sec = is_protected ? 600 : 86400;
+    }
+
     bool can_retry() const
     {
         if (is_protected) return true;
@@ -378,18 +389,23 @@ public:
     /// Returns up to max_connections_per_cycle validated PeerEndpoints sorted
     /// by score, excluding already-connected, backed-off, and invalid peers.
     /// Enforces network group diversity: max 2 connections per /16 group.
+    /// `depth` > 0: up to `depth` of them instead, whatever the per-cycle and
+    /// connection limits, for a caller that picks among them (the coin peer
+    /// pool: one slot per network group) and dials only what it needs.
     std::vector<PeerEndpoint> get_peers_to_connect(
-        const std::set<std::string>& connected_keys) const
+        const std::set<std::string>& connected_keys, int depth = 0) const
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         int pending = static_cast<int>(connected_keys.size());
-        if (pending >= m_config.max_peers) return {};
-
-        // Count how many more we can connect
-        int budget = std::min(
-            m_config.max_connections_per_cycle,
-            std::min(m_config.max_concurrent_connections,
-                     m_config.max_peers - pending));
+        int budget = depth;
+        if (depth <= 0) {
+            if (pending >= m_config.max_peers) return {};
+            // Count how many more we can connect
+            budget = std::min(
+                m_config.max_connections_per_cycle,
+                std::min(m_config.max_concurrent_connections,
+                         m_config.max_peers - pending));
+        }
         if (budget <= 0) return {};
 
         // Build group count of already-connected peers
@@ -525,6 +541,27 @@ public:
             // re-drawing the dead target (mirrors dashd Attempt()).
             m_addrman.attempt(peer->address);
         }
+    }
+
+    /// Whether `key` is the protected peer (the local digibyted, pinned):
+    /// never dropped.
+    bool is_protected(const std::string& key) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_peers.find(key);
+        return it != m_peers.end() && it->second.is_protected;
+    }
+
+    /// Notify that a peer sent invalid headers (the header ingest's
+    /// misbehaviour threshold): DgbPeerInfo::record_misbehaving. An unknown
+    /// key is a silent no-op.
+    void notify_misbehaving(const std::string& key)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_live_connections.erase(key);
+        auto it = m_peers.find(key);
+        if (it != m_peers.end())
+            it->second.record_misbehaving();
     }
 
     /// Record broadcast success for a peer.

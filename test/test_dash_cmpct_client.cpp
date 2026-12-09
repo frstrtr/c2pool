@@ -206,6 +206,17 @@ struct CompactSwitchGuard
     ~CompactSwitchGuard() { dash::coin::set_embedded_compact_blocks_enabled(saved); }
 };
 
+// Runs a KAT without the tip-body fan-out (--coin-p2p-tip-body-fanout 0), for
+// the KATs whose premise is that only the announcer was asked for the tip
+// body; restores the process-wide K. With fan-out on, the other peers are
+// asked too (test_dash_tip_body_fanout.cpp covers that).
+struct NoTipFanout
+{
+    int saved{dash::coin::tip_body_fanout_k()};
+    NoTipFanout() { dash::coin::set_tip_body_fanout_k(0); }
+    ~NoTipFanout() { dash::coin::set_tip_body_fanout_k(saved); }
+};
+
 struct CmpctRig
 {
     boost::asio::io_context ioc;
@@ -796,6 +807,7 @@ TEST(DashCmpctClient, BodyThatDoesNotBindTouchesNothing)
 
 TEST(DashCmpctClient, UnaskedDeliveryDoesNotTakeAnotherPeersAsk)
 {
+    NoTipFanout no_fanout;   // peer 2 must stay unasked
     CmpctRig rig;
     rig.handshake(1);
     rig.handshake(2);
@@ -908,6 +920,13 @@ static size_t answer_asks(CmpctRig& rig, size_t& seen, const uint256& h, BodyOf 
 
 TEST(DashCmpctClient, SelfBindFaultNeverEvictsHonestPeers)
 {
+    // Counts answers without the fan-out (K = 0). With it, the fan-out asks
+    // up to K more peers at header time, and in a pool this small every peer
+    // is asked already when the carrier's answer does not bind, so the
+    // immediate re-ask repeats a fan-out request: up to K more answers in the
+    // first burst. DashTipBodyFanout.UnbindableBodyAnswerCountsK0VsK3 bounds
+    // that against this K = 0 count.
+    NoTipFanout no_fanout;
     CmpctRig rig;
     for (int n = 1; n <= 4; ++n) rig.handshake(n);
     rig.warm(1);
@@ -1092,6 +1111,10 @@ TEST(DashCmpctClient, MorePeersThanTheOldAnswererCapStillBackOff)
 {
     // Verify R1: a pool larger than the recorded-answerer cap must not turn
     // two unrecorded answerers into a re-ask loop with no clock in it.
+    // Counts answers without the fan-out (K = 0), as
+    // SelfBindFaultNeverEvictsHonestPeers; the K = 3 counts are bounded
+    // against these in DashTipBodyFanout.UnbindableBodyAnswerCountsK0VsK3.
+    NoTipFanout no_fanout;
     CmpctRig rig;
     rig.client.set_max_peers(12);
     for (int n = 1; n <= 12; ++n) rig.handshake(n);
@@ -1171,6 +1194,7 @@ TEST(DashCmpctClient, UndecodableBlockIsAnAnswerNotAStall)
 
 TEST(DashCmpctClient, UnaskedNonBindingBodyIsOnlyDropped)
 {
+    NoTipFanout no_fanout;   // peers 1 and 3 must stay unasked
     CmpctRig rig;
     for (int n = 1; n <= 3; ++n) rig.handshake(n);
     rig.warm(1);

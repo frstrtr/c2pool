@@ -85,11 +85,18 @@
 //        ids with rs_root(S_{tip - 1});
 //     4. AR: ascending, at or below the tip, consistent with S_tip (or the
 //        joiner seed of a joined store, at or below its root);
-//     5. q0 = max(base_pos + 1, tip - J + 1); phase 1 (positions s1 .. q0 - 1,
-//        s1 = the first position above the root with H(x) > H(q0 - 1) - F -
-//        Fresh): the stored placements whose bin is open at q0 - 1, with their
+//     5. q0 = max(base_pos + 1, tip - J + 1); the anchor tip - J - J_0;
+//        phase 1 (positions s2 .. q0 - 1, s2 the first position above the
+//        root with H(x) >= f - Fresh, f the P-37 floor at the anchor,
+//        max(b0, H(max(anchor, first_pos)) - 2 x (F + Fresh) + 1)): the
+//        stored placements of the bins >= f, with their
 //        stored p_own and live, each body checked against its stored id,
-//        parent link and receipts_root fold; phase 2 (q0 .. tip): every position placed again
+//        parent link and receipts_root fold; a root that can hold a placement
+//        of a bin >= f (root_pos > 0, H(root_pos) + Fresh >= f, the store not
+//        an unpruned joined store) or a position in (root_pos, s2) whose row
+//        holds one is a Phase1 fault; the store restored with entry_floor f
+//        (after phase 2 at most entry_floor_limit(), else a Phase2 fault);
+//        phase 2 (q0 .. tip): every position placed again
 //        as a live node places it (tree, BinStore, rs_step_at, AR), its
 //        stored S, d, cum_work, H, live flags, mmr_root and AR row compared
 //        (a joined store: the bins at or below H(x0 - 1) + Fresh sealed from
@@ -953,11 +960,11 @@ inline bool load_side_carriers(PathbKv& kv, std::uint32_t chain, const LaneParam
         }
         st.bodies.put(c.id, *b);
         for (const ReceiptBodyV3& r : b->carried) {
-            st.refs[r.side.payee] = r.payee;
-            if (r.owner) st.refs[r.side.owner] = *r.owner;
+            st.refs[key_ref_identity(r.payee)] = r.payee;
+            if (r.owner) st.refs[key_ref_identity(*r.owner)] = *r.owner;
         }
-        st.refs[b->own.side.payee] = b->own.payee;
-        if (b->own.owner) st.refs[b->own.side.owner] = *b->own.owner;
+        st.refs[key_ref_identity(b->own.payee)] = b->own.payee;
+        if (b->own.owner) st.refs[key_ref_identity(*b->own.owner)] = *b->own.owner;
         ++st.side_loaded;
     }
     return true;
@@ -1103,19 +1110,39 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
             return fail(StoreFault::Ar);
     }
 
-    // 5. phase 1: positions below q0 (the placements a judged tip's window may read)
+    // 5. phase 1: positions below q0 (the placements of the bins at or above the P-37 floor f at the anchor
+    // tip - J - J_0)
     const std::uint64_t root = q0 - 1;
     const std::uint64_t H_root = rec_at(root).H;
-    const std::uint64_t span = p.open_bins + p.fresh_max;
-    const std::uint64_t floor_a = H_root > span ? H_root - span : 0;
-    const std::uint64_t s1 = first_above(records, H.first_pos, H.root_pos + 1, floor_a);
+    const std::uint64_t f = [&] {
+        const std::uint64_t span2 = 2 * (p.open_bins + p.fresh_max);
+        const std::uint64_t j0 = journal_j0(p, kSealDepth);
+        const std::uint64_t back = in.journal_depth > UINT64_MAX - j0 ? UINT64_MAX : in.journal_depth + j0;
+        const std::uint64_t at = tip > back ? tip - back : 0;
+        const std::uint64_t a = rec_at(std::max(at, H.first_pos)).H;
+        return std::max(H.h0, (a > span2 ? a - span2 : 0) + 1);
+    }();
+    // s2: the first position above the tree root with H(x) >= f - Fresh
+    const std::uint64_t s2 = f > p.fresh_max ? first_above(records, H.first_pos, H.root_pos + 1, f - p.fresh_max - 1)
+                                             : std::max(H.root_pos + 1, H.first_pos);
+    // the tree root (and the positions below it) may hold a placement of a bin >= f that phase 1 does not place
+    // (an unpruned joined store: its positions below x0 hold no placements)
+    const bool joined_unpruned = joined && rows[0].h_act == H.root_pos;
+    if (H.root_pos > 0 && !joined_unpruned && rec_at(H.root_pos).H + p.fresh_max >= f)
+        return fail(StoreFault::Phase1, H.root_pos);
     std::vector<Placement> placements;
     CarrierBodies bodies;
     for (std::uint64_t x = std::max(H.root_pos, H.first_pos); x <= root; ++x) {
         const CarrierRecord& c = rec_at(x);
         const std::optional<CarrierBodyV3> b = record_body(c, p);
         if (b) bodies.put(c.id, *b);
-        if (x < s1) continue;
+        if (x < s2) {
+            // a position in (root_pos, s2) holds no stored placement of a bin >= f
+            if (x > H.root_pos)
+                for (const StoredPlacement& sp : c.placements)
+                    if (sp.bin >= f) return fail(StoreFault::Phase1, x);
+            continue;
+        }
         // x > root_pos: its body, its id, its parent link and its receipts_root fold over S_{x-1}
         if (!b || receipt_id(b->own) != c.id || b->own.side.tip != c.parent) return fail(StoreFault::Phase1, x);
         std::vector<Hash32> carried;
@@ -1124,11 +1151,11 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
             != FoldVerdict::Match)
             return fail(StoreFault::Phase1, x);
         if (c.placements.size() != b->carried.size() + 1) return fail(StoreFault::Phase1, x);
-        // only the placements whose bin is open at q0 - 1 (b > H(q0 - 1) - F)
-        const auto open = [&](const StoredPlacement& sp) { return open_at(H_root, sp.bin, p.open_bins); };
+        // the placements of the bins at or above the P-37 floor
+        const auto held = [&](const StoredPlacement& sp) { return sp.bin >= f; };
         for (std::size_t k = 0; k < b->carried.size(); ++k)
-            if (open(c.placements[k])) placements.push_back(store_detail::placement_from(b->carried[k], c.placements[k], x, c.id));
-        if (open(c.placements.back())) placements.push_back(store_detail::placement_from(b->own, c.placements.back(), x, c.id));
+            if (held(c.placements[k])) placements.push_back(store_detail::placement_from(b->carried[k], c.placements[k], x, c.id));
+        if (held(c.placements.back())) placements.push_back(store_detail::placement_from(b->own, c.placements.back(), x, c.id));
     }
     // the store at the root
     BinStore::RestoredStart rs;
@@ -1153,6 +1180,7 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
         rs.sealed.push_back(std::move(sb));
     }
     rs.placements = std::move(placements);
+    rs.entry_floor = f;
     // the join's adopt bound H(x0 - 1) + Fresh (base_leaf_count = lc(H(x0 - 1)) > 0, pruned or not) and its served
     // buckets above the replay's root (sealed from them, as in the join)
     std::optional<std::uint64_t> adopt_bound;
@@ -1251,15 +1279,17 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
     }
     if (rj != replay_rows.size()) return fail(StoreFault::Ar);
     if (store->head().root != ll.head.root || store->best_tip() != H.best_id) return fail(StoreFault::Phase2, tip);
+    // the floor at the replayed tip: at most the P-37 limit (equal: the same anchor)
+    if (store->entry_floor() > store->entry_floor_limit()) return fail(StoreFault::Phase2, tip);
     // the lane records at or beyond leaf_count (3.4 step 2): deleted
     if (!ll.cleanup.ops.empty() && !commit_lane_batch(kv, ll.cleanup)) return fail(StoreFault::Lane);
 
     std::map<Hash32, XmrKeyRef> refs;
     const auto learn = [&refs](const ReceiptBodyV3& r) {
-        refs[r.side.payee] = r.payee;
-        if (r.owner) refs[r.side.owner] = *r.owner;
+        refs[key_ref_identity(r.payee)] = r.payee;
+        if (r.owner) refs[key_ref_identity(*r.owner)] = *r.owner;
     };
-    for (std::uint64_t x = s1; x <= tip; ++x)
+    for (std::uint64_t x = s2; x <= tip; ++x)
         if (const CarrierBodyV3* b = bodies.get(rec_at(x).id)) {
             learn(b->own);
             for (const ReceiptBodyV3& r : b->carried) learn(r);
@@ -1267,7 +1297,7 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
     for (const std::optional<SealedBin>& sb : ll.bodies)
         if (sb)
             for (const XmrKeyRef& ref : sb->refs) refs[key_ref_identity(ref)] = ref;
-    LoadedState st{H, std::move(*tree), std::move(*store), std::move(ar), std::move(bodies), q0, s1, std::move(refs), {}, {}, 0, {}};
+    LoadedState st{H, std::move(*tree), std::move(*store), std::move(ar), std::move(bodies), q0, s2, std::move(refs), {}, {}, 0, {}};
     // a joined store's claimed prefix headers (header records at or below the root)
     for (std::uint64_t x = H.first_pos; x <= std::min(H.root_pos, tip); ++x) {
         const CarrierRecord& c = rec_at(x);

@@ -47,6 +47,8 @@
 #include <impl/dash/coin/credit_pool.hpp>        // CreditPool (independent per-block accrual, E2)
 #include <impl/dash/coin/subsidy.hpp>            // compute_dash_platform_reward_post_v20_mn_rr
 #include <impl/dash/coin/block_producer.hpp>     // block_body_binds_to_header (E2 finding A body↔header bind)
+#include <impl/dash/coin/islock_verify.hpp>      // IslockVerifyResult (isdlock verifier seam)
+#include <impl/dash/coin/islock_persist.hpp>     // IslockFile, plan_islock_restore (lock file)
 #include <impl/dash/crypto/hash_x11.hpp>         // dash::crypto::hash_x11 (block identity for the seed)
 
 #include <core/uint256.hpp>
@@ -56,8 +58,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstdint>
 #include <ctime>
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <iterator>
@@ -953,7 +957,10 @@ public:
         // R1-guarded) forward full-resync over held state.
         if (diff.baseBlockHash.IsNull()) {
             m_state.sml().mnList.clear();
-            m_state.qmgr().clear();
+            // Keeps the retained (recently rotated-out) quorums for isdlock
+            // pass 2: any ZERO-base snapshot (after a reorg wipe or a forward
+            // full resync over held state) must not empty them.
+            m_state.qmgr().clear_for_reorg();
         }
 
         // 1) SML (merkleRootMNList). apply_diff erases deletedMNs, upserts
@@ -1182,35 +1189,60 @@ public:
     /// lagging-but-chain-committed bestCL derived from an observed block's
     /// CCbTx (the pre-existing behaviour) — a refusal costs freshness, an
     /// erroneous acceptance costs a block.
+    ///
+    /// Lock lifetime: a BLS-verified ChainLock above the last one the lock
+    /// stores were pruned at prunes them (prune_locks_at_verified_chainlock),
+    /// also when it is not newer than the coinbase bestCL (a block's CbTx
+    /// committed that height first); the bestCL adoption rule is unchanged.
     void on_new_chainlock(int32_t height, const uint256& block_hash,
                           const std::array<uint8_t, 96>& sig) {
-        if (height <= m_state.best_cl_height()) return;   // never regress
+        const bool adopt = height > m_state.best_cl_height();   // never regress
+        const bool prune = height > 0
+            && (!m_last_verified_cl || static_cast<uint32_t>(height) > m_last_verified_cl->height);
+        if (!adopt && !prune) return;
         if (!m_chainlock_verify) return;                  // no verifier => fail closed
         if (!m_chainlock_verify(height, block_hash, sig)) {
             LOG_WARNING << "[CL] rejected unverified ChainLock height=" << height
                         << " block=" << block_hash.GetHex().substr(0, 16) << "...";
             return;
         }
-        // BlsVerified is the ONLY provenance that lets the consensus-exact gate
-        // commit a ChainLock NEWER than the one block H-1 committed — that is
-        // the case dashcore makes us prove with BLS (specialtxman.cpp:74-88).
-        m_state.set_best_cl(height, sig, ClProvenance::BlsVerified);
-        // S4 read-only mirror (/api/tx-inject/ledger, getblockchaininfo).
-        ::core::obs::best_chainlock().publish(
-            {height, block_hash, "bls-verified", static_cast<int64_t>(std::time(nullptr))});
-        LOG_INFO << "[CL] adopted VERIFIED ChainLock height=" << height
-                 << " block=" << block_hash.GetHex().substr(0, 16) << "...";
+        if (adopt) {
+            // BlsVerified is the ONLY provenance that lets the consensus-exact
+            // gate commit a ChainLock NEWER than the one block H-1 committed —
+            // that is the case dashcore makes us prove with BLS
+            // (specialtxman.cpp:74-88).
+            m_state.set_best_cl(height, sig, ClProvenance::BlsVerified);
+            // S4 read-only mirror (/api/tx-inject/ledger, getblockchaininfo).
+            ::core::obs::best_chainlock().publish(
+                {height, block_hash, "bls-verified", static_cast<int64_t>(std::time(nullptr))});
+            LOG_INFO << "[CL] adopted VERIFIED ChainLock height=" << height
+                     << " block=" << block_hash.GetHex().substr(0, 16) << "...";
+        }
+        // Lock lifetime: the locks confirmed at or below this ChainLock on the
+        // active chain leave the lock stores (Dash Core NotifyChainLock ->
+        // HandleFullyConfirmedBlock, instantsend/net_instantsend.cpp:589-593,
+        // :667+@v24.0.5). Only a BLS-verified ChainLock prunes.
+        if (prune) {
+            m_last_verified_cl = ChainPos{static_cast<uint32_t>(height), block_hash};
+            prune_locks_at_verified_chainlock();
+        }
+        // A verified ChainLock since start: the lock stores are live again, so
+        // the lock file may be written (islock_file_writable).
+        m_islock_file_writable = true;
         // A fresher bestCL* changes the next template's committed CCbTx —
         // re-issue work so the served template carries the new ChainLock.
-        notify_state_dirty();
+        if (adopt) notify_state_dirty();
     }
 
     /// Verifier seam for isdlock adoption (G4 conflict-tx-lock feed):
     /// BLS-verifies a deterministic InstantSend lock's recovered threshold
     /// signature against the ROTATED LLMQ_60_75 quorum dashcore's
-    /// SelectQuorumForSigning designates (islock_verify.hpp). Installed by
-    /// main_dash; UNSET IS FAIL-CLOSED (see on_new_isdlock).
-    using IslockVerifyFn = std::function<bool(
+    /// SelectQuorumForSigning designates, and tells the refusals apart
+    /// (islock_verify.hpp classify_islock: Verified, BadSignature,
+    /// QuorumNotHeld, Invalid). Installed by main_dash; UNSET IS FAIL-CLOSED
+    /// (see on_new_isdlock).
+    using IslockVerifyResult = islock::IslockVerifyResult;
+    using IslockVerifyFn = std::function<IslockVerifyResult(
         const std::vector<std::pair<uint256, uint32_t>>& inputs,
         const uint256& txid, const uint256& cycle_hash,
         const std::array<uint8_t, 96>& sig)>;
@@ -1231,24 +1263,421 @@ public:
     /// our templates — the same threat model as the ChainLock coinbase fields
     /// (on_new_chainlock above). When no verifier is installed, or
     /// verification FAILS, we adopt NOTHING: the map stays exactly as it was
-    /// and selection is unchanged (the pre-existing behaviour). A refusal
-    /// costs only parity with dashd's conflict handling — islock exclusion is
-    /// an optimization, not consensus for us; an erroneous acceptance costs
-    /// template fees on demand.
+    /// and selection is unchanged (the pre-existing behaviour). An erroneous
+    /// acceptance costs template fees on demand.
+    ///
+    /// Islock exclusion is NOT only an optimization: Dash Core rejects a block
+    /// carrying a tx that conflicts with a known islock unless that block is
+    /// already ChainLocked (v24.0.2 validation.cpp:2811-2829,
+    /// conflict-tx-lock), and a freshly found block never is. A VERIFIED
+    /// adoption therefore also goes into the mempool's verified map (the emit
+    /// gate refuses a body conflicting with it) and is handed to the
+    /// on_verified_islock sink, which main_dash points at a forced clean work
+    /// refresh when the SERVED template spends one of the locked outpoints
+    /// (N2: a template built before the lock arrived). Only this verified
+    /// lane may drive those two actions.
+    ///
+    /// A second verified lock on a verified-locked outpoint (a different txid)
+    /// is refused as a whole before the verified store or the pool changes
+    /// (Dash Core PreVerifyIsLock, instantsend/instantsend.cpp:97-104@v24.0.5),
+    /// and the relay lane's copy is revoked as for a failed verification. The
+    /// relay lane ran first for the same message, so a pool tx spending one
+    /// of the refused lock's other inputs may already be evicted (relay-lane
+    /// behaviour). A lock adopted for the first time whose tx is neither in
+    /// the pool nor in a block on record asks peers for the tx (the
+    /// on_locked_tx_missing sink), `from_peer` (the peer that delivered the
+    /// lock) first (net_instantsend.cpp:396-399, :429), unless `ask_for_tx`
+    /// is false: a lock the coin-P2P lock drain asked for
+    /// (IsdLockEvent::from_drain) arms the outpoint exclusion only; its tx is
+    /// not fetched, also not when a block holding it later leaves the active
+    /// chain, so the pool stays fed by relay.
+    ///
+    /// A lock that passes Dash Core's pre-signature checks but names a
+    /// signing quorum we do not hold (QuorumNotHeld: an older cycle, or the
+    /// previous cycle while the retained set is empty) is neither adopted nor
+    /// revoked: Mempool::keep_unverifiable_islock keeps the relay lane's
+    /// outpoint exclusion and drops its hold short-circuit, and nothing else
+    /// happens (no verified store, no N2 sink, no request for its tx). A bad
+    /// signature against a quorum we hold, or a failed pre-signature check,
+    /// is revoked as before. No peer is penalised either way.
     void on_new_isdlock(const std::vector<std::pair<uint256, uint32_t>>& inputs,
                         const uint256& txid, const uint256& cycle_hash,
-                        const std::array<uint8_t, 96>& sig) {
-        if (!m_islock_verify) return;                     // no verifier => fail closed
-        if (!m_islock_verify(inputs, txid, cycle_hash, sig)) {
+                        const std::array<uint8_t, 96>& sig,
+                        const std::string& from_peer = {},
+                        bool ask_for_tx = true) {
+        adopt_isdlock(inputs, txid, cycle_hash, sig, from_peer, ask_for_tx, nullptr);
+    }
+
+    // ── Lock file: the locks held before a start (islock_persist.hpp) ────
+    /// The outpoints the locks read back at a start may claim in all: half
+    /// the exclusion-only sub-cap (Mempool::MAX_UNVERIFIABLE_LOCK_OUTPOINTS),
+    /// so the read-back alone never reaches it and live traffic keeps the
+    /// other half. The writer saves the same selection. A saved lock counts
+    /// at least one outpoint, so a file holds at most this many locks.
+    static constexpr size_t kRestoreOutpointBudget = Mempool::MAX_UNVERIFIABLE_LOCK_OUTPOINTS / 2;
+    static_assert(islock_file::kMaxLocks == kRestoreOutpointBudget,
+                  "a lock file holds at most as many locks as the read-back budget has outpoints");
+    /// How long the read-back waits for the lock checker before it verifies
+    /// in any case (the same bound as the coin-P2P lock drain's), from the
+    /// first verify_restored_islocks call (the first tick of the running
+    /// node), on the steady clock: a step of the wall clock neither cuts
+    /// nor stretches it.
+    static constexpr int64_t kRestoreReadyWaitSecs = 600;
+
+    /// What restore_islocks and verify_restored_islocks did.
+    struct IslockRestore {
+        size_t read{0};               // locks in the file
+        size_t confirmed{0};          // left: tx in a block at or below the saved ChainLock
+        size_t conflicting{0};        // left: an input spent by another tx there
+        size_t chained{0};            // left: built on a conflicting lock
+        size_t positions_cleared{0};  // positions naming a block the header chain does not hold
+        size_t over_budget{0};        // left: past kRestoreOutpointBudget
+        size_t held{0};               // held exclusion-only after the first step
+        size_t not_held{0};           // not held then (refused, or released below)
+        size_t released{0};           // released meanwhile: past UNVERIFIABLE_LOCK_KEEP_SECS, or the sub-cap
+        size_t verified{0};           // verified again: in the verified store
+        size_t kept{0};               // signing quorum not held: stays exclusion-only
+        size_t refused{0};            // refused by the verifier: its outpoints released
+        size_t gone{0};               // not verified: its hold left while it waited (a ChainLock,
+                                      // the expiry, the sub-cap), or a live copy took its place
+                                      // (a hold with another mark time or adoption order)
+        bool   no_verifier{false};    // nothing read back: no verifier installed
+        std::optional<uint32_t> chainlock_height;   // the saved ChainLock, on the active chain
+    };
+
+    /// Read back saved locks, first step (islock_persist.hpp, load rules), at
+    /// start, before the first peer message. No signature is checked here:
+    ///   * the ones a ChainLock on the active chain ended leave, positions the
+    ///     header chain does not hold are cleared, and the locks taken claim
+    ///     at most kRestoreOutpointBudget outpoints (plan_islock_restore);
+    ///   * the saved ChainLock, when the header chain holds its block, is
+    ///     used for these drops and saved again; it is not taken as a
+    ///     verified ChainLock (its signature is not in the file);
+    ///   * each lock is held EXCLUSION-ONLY at once, through the live relay
+    ///     lane and Mempool::keep_unverifiable_islock (a saved exclusion-only
+    ///     lock claims every outpoint it claimed and keeps its mark time,
+    ///     never later than `now`), with its positions: the outpoint guard
+    ///     of template selection keeps another spend of its outpoints out of
+    ///     templates, and it has no verified effect yet. The sub-cap release
+    ///     passes it over until its slice has run (the expiry does not);
+    ///   * then it waits for verify_restored_islocks. No tx is ever asked
+    ///     for.
+    /// The lock file is not written again until that verification has run or
+    /// a verified ChainLock came (islock_file_writable; cleared before the
+    /// first lock is held). The feed-liveness tick is left as it was. No
+    /// verifier: nothing is read back.
+    IslockRestore restore_islocks(const IslockFile& f, int64_t now = std::time(nullptr)) {
+        IslockRestore r;
+        r.read = f.locks.size();
+        if (!m_islock_verify) {
+            r.no_verifier = true;
+            m_islock_restore = r;
+            return r;
+        }
+        IslockRestorePlan plan = plan_islock_restore(f.locks, f.chainlock, m_chain_hash_at_height_fn,
+                                                     now, kRestoreOutpointBudget);
+        r.chainlock_height  = plan.chainlock_height;
+        r.confirmed         = plan.confirmed;
+        r.conflicting       = plan.conflicting;
+        r.chained           = plan.chained;
+        r.positions_cleared = plan.positions_cleared;
+        r.over_budget       = plan.over_budget;
+        if (plan.chainlock_height) {
+            m_saved_cl = *f.chainlock;
+        }
+        if (!plan.keep.empty()) m_islock_file_writable = false;
+        m_restore_wait_from.reset();
+        Mempool& mp = m_state.mempool();
+        const time_t feed = mp.islock_feed_seen_at();
+        for (auto& l : plan.keep) {
+            const auto& claims = islock_record_claims(l);
+            const int64_t mark = l.exclusion_only ? l.marked_at : now;
+            on_islock(l.txid, claims);
+            const auto k = mp.keep_unverifiable_islock(l.txid, claims, mark);
+            r.released += k.released;
+            std::optional<Mempool::UnverifiableHold> hold;
+            if (k.kept) {
+                mp.restore_lock_positions(l.txid, l.mined, l.conflict);
+                mp.remember_islock_proof(l.txid, {l.inputs, l.cycle_hash, l.sig});
+                mp.pin_restored_islock(l.txid);
+                hold = mp.unverifiable_islock_hold(l.txid);
+            }
+            m_restore_queue.push_back(RestoreItem{std::move(l), hold});
+        }
+        mp.set_islock_feed_seen_at(feed);
+        r.released += mp.expire_unverifiable_islocks(now);
+        for (const auto& it : m_restore_queue) {
+            if (holds_restored(mp, it)) ++r.held;
+            else ++r.not_held;
+        }
+        m_islock_restore = r;
+        return r;
+    }
+
+    /// Read back saved locks, second step: verify up to `max_n` of the locks
+    /// restore_islocks queued, for at most `budget` of this thread, through
+    /// the live path (the on_new_isdlock decision, without its per-lock log
+    /// lines and without any ask for the tx: the lock records it never asks;
+    /// with the verified-lock callback), once `checker_ready`
+    /// (islock_verify.hpp islock_checker_ready) or once
+    /// kRestoreReadyWaitSecs have passed from the first call's `now` to this
+    /// call's (steady clock):
+    ///   * a lock whose exclusion-only hold left while it waited (a ChainLock
+    ///     pruned it, the expiry or the sub-cap released it, or a live copy
+    ///     took its place) is passed over: the hold must be the one
+    ///     restore_islocks made, with the same mark time and adoption order;
+    ///   * Verified: into the verified store, with each saved position the
+    ///     header chain still holds;
+    ///   * signing quorum not held: stays exclusion-only, claiming the
+    ///     outpoints the read-back budget counted (islock_record_claims);
+    ///   * refused: the outpoints the refused copy names leave its hold (the
+    ///     others its copies claimed stay until the hold's mark expires).
+    /// Either way the sub-cap release no longer passes its hold over. Runs
+    /// on the io thread in slices after start. Returns the locks still
+    /// queued; once none is left the lock file may be written again. The
+    /// feed-liveness tick is left as it was.
+    size_t verify_restored_islocks(size_t max_n, bool checker_ready,
+                                   std::chrono::steady_clock::time_point now,
+                                   std::chrono::milliseconds budget = std::chrono::milliseconds(100)) {
+        if (m_restore_queue.empty() || !m_islock_verify) return m_restore_queue.size();
+        if (!m_restore_wait_from) m_restore_wait_from = now;
+        if (!checker_ready
+            && now - *m_restore_wait_from < std::chrono::seconds(kRestoreReadyWaitSecs))
+            return m_restore_queue.size();
+        Mempool& mp = m_state.mempool();
+        const time_t feed = mp.islock_feed_seen_at();
+        const auto deadline = std::chrono::steady_clock::now() + budget;
+        for (size_t n = 0; n < max_n && !m_restore_queue.empty(); ++n) {
+            if (n > 0 && std::chrono::steady_clock::now() >= deadline) break;
+            RestoreItem it = std::move(m_restore_queue.front());
+            m_restore_queue.pop_front();
+            const IslockRecord& l = it.lock;
+            if (!holds_restored(mp, it)) {
+                ++m_islock_restore.gone;
+                mp.unpin_restored_islock(l.txid);
+                continue;
+            }
+            const RestoreMode mode{};
+            const IsdlockAdoption verdict =
+                adopt_isdlock(l.inputs, l.txid, l.cycle_hash, l.sig, {}, /*ask_for_tx=*/false, &mode);
+            mp.unpin_restored_islock(l.txid);
+            switch (verdict) {
+            case IsdlockAdoption::Verified:
+                ++m_islock_restore.verified;
+                mp.restore_lock_positions(l.txid, held_on_chain(l.mined), held_on_chain(l.conflict));
+                break;
+            case IsdlockAdoption::Kept:
+                ++m_islock_restore.kept;
+                break;
+            default:
+                ++m_islock_restore.refused;
+                mp.release_refused_restored_islock(l.txid, l.inputs);
+                break;
+            }
+        }
+        mp.set_islock_feed_seen_at(feed);
+        if (m_restore_queue.empty()) {
+            m_islock_file_writable = true;
+            LOG_INFO << "[ISLOCK] read-back locks verified again: verified="
+                     << m_islock_restore.verified << " kept exclusion-only="
+                     << m_islock_restore.kept << " refused=" << m_islock_restore.refused
+                     << " gone meanwhile=" << m_islock_restore.gone;
+        }
+        return m_restore_queue.size();
+    }
+
+    size_t restored_islocks_pending() const { return m_restore_queue.size(); }
+    const IslockRestore& islock_restore_stats() const { return m_islock_restore; }
+    /// The lock file may be written: no locks were read back, or they have
+    /// all been verified again, or a verified ChainLock came since start.
+    bool islock_file_writable() const { return m_islock_file_writable; }
+    /// The last verified ChainLock (a live one; never the lock file's).
+    std::optional<ChainPos> last_verified_chainlock() const { return m_last_verified_cl; }
+
+    /// The lock file's content now: the held locks with the isdlocks they
+    /// came from (Mempool::islock_records), the ones a read-back would take
+    /// (select_islock_budget, kRestoreOutpointBudget), and the last verified
+    /// ChainLock (or the one read back from the file, while it is higher).
+    /// The save time is set by the writer (IslockFileSaver).
+    IslockFile islock_file_snapshot() {
+        IslockFile f;
+        f.chainlock = m_last_verified_cl;
+        if (m_saved_cl && (!f.chainlock || m_saved_cl->height > f.chainlock->height))
+            f.chainlock = m_saved_cl;
+        f.locks = select_islock_budget(m_state.mempool().islock_records(), kRestoreOutpointBudget);
+        return f;
+    }
+
+private:
+    /// `p` when the header chain holds that block at that height.
+    std::optional<ChainPos> held_on_chain(const std::optional<ChainPos>& p) const {
+        if (!p || !m_chain_hash_at_height_fn) return std::nullopt;
+        const auto h = m_chain_hash_at_height_fn(p->height);
+        if (!h || *h != p->hash) return std::nullopt;
+        return p;
+    }
+    /// How adopt_isdlock ended.
+    enum class IsdlockAdoption : uint8_t { NoVerifier, Verified, Kept, Refused };
+    /// A lock read back by verify_restored_islocks: no line per lock, and
+    /// with "signing quorum not held" its pinned hold stays as it is.
+    struct RestoreMode {};
+    /// A read-back lock waiting for verify_restored_islocks, with the hold
+    /// restore_islocks made for it (nullopt: none was made).
+    struct RestoreItem {
+        IslockRecord                            lock;
+        std::optional<Mempool::UnverifiableHold> hold;
+    };
+    /// The hold restore_islocks made for `it` is still there: the same mark
+    /// time and adoption order (a hold that left and came back is another).
+    static bool holds_restored(const Mempool& mp, const RestoreItem& it) {
+        return it.hold && mp.unverifiable_islock_hold(it.lock.txid) == it.hold;
+    }
+
+    /// The on_new_isdlock decision (see there). `restore`: a read-back lock.
+    IsdlockAdoption adopt_isdlock(const std::vector<std::pair<uint256, uint32_t>>& inputs,
+                                  const uint256& txid, const uint256& cycle_hash,
+                                  const std::array<uint8_t, 96>& sig,
+                                  const std::string& from_peer, bool ask_for_tx,
+                                  const RestoreMode* restore) {
+        if (!m_islock_verify) return IsdlockAdoption::NoVerifier;   // no verifier => fail closed
+        const IslockVerifyResult verdict = m_islock_verify(inputs, txid, cycle_hash, sig);
+        if (verdict == IslockVerifyResult::QuorumNotHeld) {
+            if (restore) {
+                // A read-back lock is verified only while the hold
+                // restore_islocks made for it is there, and that hold stays
+                // pinned until after the verdict: it is kept as it is.
+                assert(m_state.mempool().restored_islock_pinned(txid));
+                return IsdlockAdoption::Kept;
+            }
+            const bool held_before = m_state.mempool().unverifiable_islock_kept(txid);
+            const auto k = m_state.mempool().keep_unverifiable_islock(txid, inputs);
+            // The isdlock of a new exclusion-only hold is kept for the lock
+            // file; a hold keeps its first one (a copy over the sub-cap, which
+            // claims nothing, is kept only for a hold already there).
+            if (k.kept && !held_before)
+                m_state.mempool().remember_islock_proof(txid, {inputs, cycle_hash, sig});
+            const std::string head = "[ISLOCK] unverifiable isdlock txid="
+                + txid.GetHex().substr(0, 16) + "... cycle=" + cycle_hash.GetHex().substr(0, 16)
+                + "... (signing quorum not held) -- ";
+            if (k.kept && !k.over_cap) {
+                LOG_WARNING << head << "outpoint exclusion kept, no lock effect (outpoints="
+                            << k.outpoints << " released=" << k.released << ")";
+            } else if (k.kept) {
+                LOG_WARNING << head << "outpoint exclusion kept as it was (outpoints=" << k.outpoints
+                            << "); the outpoints this copy adds would exceed the sub-cap of "
+                            << Mempool::MAX_UNVERIFIABLE_LOCK_OUTPOINTS;
+            } else if (k.over_cap) {
+                LOG_WARNING << head << "not kept: outpoints=" << k.outpoints
+                            << " exceed the sub-cap of " << Mempool::MAX_UNVERIFIABLE_LOCK_OUTPOINTS
+                            << "; relay-lane effects revoked (g4_cleared=" << k.revoked.g4_cleared << ")";
+            } else if (k.released_self) {
+                LOG_WARNING << head << "kept, then released at the sub-cap (released="
+                            << k.released << ")";
+            } else {
+                LOG_WARNING << head << "nothing kept, relay-lane effects revoked"
+                            << " (hold_restored=" << k.revoked.hold_restored
+                            << " g4_cleared=" << k.revoked.g4_cleared
+                            << " g4_restored=" << k.revoked.g4_restored << ")";
+            }
+            return k.kept ? IsdlockAdoption::Kept : IsdlockAdoption::Refused;
+        }
+        if (verdict != IslockVerifyResult::Verified) {
+            // The relay lane (on_islock) has already applied this lock,
+            // unverified, a moment ago in the same isdlock handler. Undo that:
+            // a refused lock keeps neither the hold short-circuit nor its
+            // outpoint exclusion (Mempool::revoke_unverified_islock). The
+            // feed-liveness tick stays.
+            const auto rv = m_state.mempool().revoke_unverified_islock(
+                txid, inputs, verdict == IslockVerifyResult::BadSignature);
+            if (restore) return IsdlockAdoption::Refused;
             LOG_WARNING << "[ISLOCK] rejected unverified isdlock txid="
                         << txid.GetHex().substr(0, 16) << "... cycle="
-                        << cycle_hash.GetHex().substr(0, 16) << "...";
-            return;
+                        << cycle_hash.GetHex().substr(0, 16) << "... -- relay-lane"
+                        << " effects revoked (hold_restored=" << rv.hold_restored
+                        << " g4_cleared=" << rv.g4_cleared
+                        << " g4_restored=" << rv.g4_restored << ")";
+            return IsdlockAdoption::Refused;
         }
+        const auto add = m_state.mempool().add_verified_islock(txid, inputs, ask_for_tx);
+        if (add.refused) {
+            const auto rv = m_state.mempool().revoke_unverified_islock(txid, inputs);
+            if (restore) return IsdlockAdoption::Refused;
+            LOG_WARNING << "[ISLOCK] refused verified isdlock txid="
+                        << txid.GetHex().substr(0, 16) << "...: input "
+                        << add.outpoint.first.GetHex().substr(0, 16) << ":"
+                        << add.outpoint.second << " is already locked to "
+                        << add.held_by.GetHex().substr(0, 16)
+                        << "... (a second lock on a locked outpoint is refused; the"
+                           " lock held stays until a ChainLock decides) -- relay-lane"
+                        << " effects revoked (hold_restored=" << rv.hold_restored
+                        << " g4_cleared=" << rv.g4_cleared
+                        << " g4_restored=" << rv.g4_restored << ")";
+            return IsdlockAdoption::Refused;
+        }
+        m_state.mempool().remember_islock_proof(txid, {inputs, cycle_hash, sig});
+        // A template served before the lock arrived may spend one of its
+        // outpoints; a read-back lock too.
+        if (m_on_verified_islock) m_on_verified_islock(txid, inputs);
+        if (restore) return IsdlockAdoption::Verified;
         LOG_INFO << "[ISLOCK] adopted VERIFIED isdlock txid="
                  << txid.GetHex().substr(0, 16) << "... inputs="
-                 << inputs.size();
-        on_islock(txid, inputs);
+                 << inputs.size()
+                 << (add.tx_missing ? (ask_for_tx ? " (tx not held: asking peers)"
+                                                  : " (tx not held; drained: not asked for)")
+                                    : "");
+        if (ask_for_tx && add.tx_missing && m_on_locked_tx_missing)
+            m_on_locked_tx_missing(txid, from_peer, /*after_clear=*/false);
+        return IsdlockAdoption::Verified;
+    }
+
+    std::deque<RestoreItem> m_restore_queue;   // read-back locks to verify again
+    IslockRestore           m_islock_restore;
+    // From the first verify_restored_islocks call after a read-back.
+    std::optional<std::chrono::steady_clock::time_point> m_restore_wait_from;
+    // The lock file's ChainLock, when the header chain holds its block: saved
+    // again, never taken as a verified one.
+    std::optional<ChainPos> m_saved_cl;
+    bool                    m_islock_file_writable{true};
+
+public:
+
+    /// Re-request sink: the tx of a VERIFIED lock is neither in the pool nor
+    /// in a block on record (a lock adopted before its tx arrived, or its
+    /// confirming block left the active chain). main_dash points it at the
+    /// coin-P2P client's bounded locked-tx pull (locked_tx_request.hpp);
+    /// `peer` is the peer that delivered the lock ("" = unknown);
+    /// `after_clear`: the lock's confirming block left the active chain (an
+    /// ask given up on earlier may start again). The tx comes back through
+    /// normal admission. Unset (KAT posture): no-op.
+    using LockedTxMissingFn = std::function<void(const uint256& txid, const std::string& peer,
+                                                 bool after_clear)>;
+    void set_on_locked_tx_missing(LockedTxMissingFn fn) {
+        m_on_locked_tx_missing = std::move(fn);
+    }
+
+    /// Whether ChainLocks are enabled (Dash Core spork 19,
+    /// SPORK_19_CHAINLOCKS_ENABLED): main_dash reads the coin-P2P SporkState
+    /// (assume-active mainnet seed, refined by verified spork messages).
+    /// Unset: enabled, the seed's answer. With ChainLocks off, or DIP0008 not
+    /// active, locks are pruned nInstantSendKeepLock blocks after their
+    /// confirmation instead of at a ChainLock.
+    void set_chainlocks_enabled_fn(std::function<bool()> fn) {
+        m_chainlocks_enabled_fn = std::move(fn);
+    }
+    /// Per-network lock lifetime parameters (default: mainnet).
+    void set_islock_lifetime_params(const IslockLifetimeParams& p) {
+        m_islock_lifetime = p;
+    }
+
+    /// N2 sink: called after every VERIFIED isdlock adoption with the locked
+    /// txid and outpoints. main_dash checks the served template against them
+    /// and forces a clean work refresh on a conflict. Unset (KAT posture) is a
+    /// no-op.
+    using VerifiedIslockFn = std::function<void(
+        const uint256& locked_txid,
+        const std::vector<std::pair<uint256, uint32_t>>& inputs)>;
+    void set_on_verified_islock(VerifiedIslockFn fn) {
+        m_on_verified_islock = std::move(fn);
     }
 
     /// Verifier seam for DSTX adoption (W5-B CoinJoin broadcast tx):
@@ -1325,8 +1754,21 @@ public:
             LOG_INFO << "[EMB-DASH] reorg: forgot the recorded spends of " << n
                      << " block(s) no longer on the active chain"
                         " (external-collateral proof)";
+        // Lock lifetime: a block no longer on the active chain confirms no
+        // lock (Dash Core BlockDisconnected -> RemoveBlockISLocks,
+        // instantsend/net_instantsend.cpp:582-587@v24.0.5). The locks stay;
+        // the new branch's blocks record their positions as they connect.
+        {
+            const auto lp = m_state.mempool().forget_lock_positions_off_chain(
+                m_chain_hash_at_height_fn);
+            if (lp.positions_cleared > 0)
+                LOG_INFO << "[ISLOCK] chain switch: " << lp.positions_cleared
+                         << " verified lock(s) lost their confirming block and stay held; "
+                         << lp.missing.size() << " tx(s) not held, asking peers";
+            report_missing_locked_txs(lp.missing);
+        }
         m_state.sml().mnList.clear();
-        m_state.qmgr().clear();
+        m_state.qmgr().clear_for_reorg();   // keeps the isdlock pass-2 retained set
         m_have_mn_sml = false;
         m_state.set_have_sml(false);
         // Drop the SML's current-at marker so (a) the freshness gate fails until
@@ -1466,6 +1908,10 @@ public:
     /// behaviour is unchanged (empty map, hold self-disarmed).
     void on_islock(const uint256& locked_txid,
                    const std::vector<std::pair<uint256, uint32_t>>& inputs) {
+        // Dash Core's TriviallyValid refusals: a lock with no inputs or a null
+        // txid is never applied (it could never be verified, so nothing would
+        // ever revoke it).
+        if (inputs.empty() || locked_txid.IsNull()) return;
         m_state.mempool().add_islock(locked_txid, inputs);
     }
 
@@ -1539,11 +1985,13 @@ public:
     void on_new_tip(uint32_t prev_height, const uint256& prev_hash,
                     uint32_t bits_for_next, uint32_t mtp_at_tip,
                     uint8_t address_version, uint8_t address_p2sh_version,
-                    uint32_t curtime = 0, uint32_t version = 0) {
+                    uint32_t curtime = 0, uint32_t version = 0,
+                    bool mtp_window_complete = true) {
         m_hdr_prev_height          = prev_height;
         m_hdr_prev_hash            = prev_hash;
         m_hdr_bits_for_next        = bits_for_next;
         m_hdr_mtp_at_tip           = mtp_at_tip;
+        m_hdr_mtp_window_complete  = mtp_window_complete;
         m_hdr_address_version      = address_version;
         m_hdr_address_p2sh_version = address_p2sh_version;
         m_hdr_curtime              = curtime;
@@ -1688,6 +2136,7 @@ private:
                 },
                 Mempool::ChainPos{height, connected_hash});
         }
+        record_lock_positions(block, height, connected_hash);
 
         // E2 (independent credit-pool advance): fold THIS block's own credit-pool
         // accrual so the DIP-0027 balance tracks the tip on every ingested block,
@@ -1803,8 +2252,11 @@ private:
                         << ": " << r.refused
                         << " — dashd rejects it; not serving on it (demote)";
             // Its spends are not chain spends: they must not prove an
-            // external collateral absent.
+            // external collateral absent, nor confirm a lock.
             m_state.mempool().forget_chain_spends_of_block(connected_hash);
+            report_missing_locked_txs(m_state.mempool()
+                .forget_lock_positions_of_block(Mempool::ChainPos{height, connected_hash})
+                .missing);
             demote();
             return r;
         }
@@ -2074,6 +2526,77 @@ public:
         std::function<std::optional<uint256>(uint32_t)> fn) {
         m_chain_hash_at_height_fn = std::move(fn);
     }
+
+private:
+    // ── Lock lifetime (Dash Core v24.0.5) ────────────────────────────────
+    /// A connected block on the active chain records itself on the locks it
+    /// confirms (Dash Core BlockConnected -> WriteBlockISLocks,
+    /// instantsend/net_instantsend.cpp:543-580@v24.0.5). Then: a verified
+    /// ChainLock already at or above it prunes it at once (the ChainLock
+    /// arrived before the body); with ChainLocks off, the locks confirmed
+    /// nInstantSendKeepLock blocks below it leave (UpdatedBlockTip, :520-535).
+    /// Each such block also releases the exclusion-only locks kept longer
+    /// than Mempool::UNVERIFIABLE_LOCK_KEEP_SECS.
+    void record_lock_positions(const dash::coin::BlockType& block, uint32_t height,
+                               const uint256& hash) {
+        if (m_chain_hash_at_height_fn) {
+            const auto active = m_chain_hash_at_height_fn(height);
+            if (active && *active != hash) return;   // not the active chain's block
+        }
+        m_state.mempool().record_lock_positions_for_block(block, Mempool::ChainPos{height, hash});
+        if (const size_t expired = m_state.mempool().expire_unverifiable_islocks(); expired > 0)
+            LOG_INFO << "[ISLOCK] " << expired << " unverifiable isdlock(s) released: outpoint"
+                        " exclusion kept longer than "
+                     << Mempool::UNVERIFIABLE_LOCK_KEEP_SECS / 3600 << " h";
+        if (m_last_verified_cl && height <= m_last_verified_cl->height)
+            prune_locks_at_verified_chainlock();
+        const bool chainlocks_on = !m_chainlocks_enabled_fn || m_chainlocks_enabled_fn();
+        // ChainLocks off (or DIP0008 not active): the locks whose own tx is
+        // confirmed nInstantSendKeepLock deep leave; nothing else (Dash Core
+        // UpdatedBlockTip -> RemoveConfirmedInstantSendLocks).
+        if (const auto ph = islock_prune_height_on_tip(chainlocks_on, height, m_islock_lifetime)) {
+            const auto r = m_state.mempool().prune_confirmed_locks(*ph, m_chain_hash_at_height_fn,
+                                                                   /*conflicts=*/false);
+            log_lock_prune("tip h=" + std::to_string(height) + " (ChainLocks off: keep "
+                               + std::to_string(m_islock_lifetime.keep_lock) + ")",
+                           *ph, r);
+            report_missing_locked_txs(r.missing);
+        }
+    }
+
+    /// The last verified ChainLock, when its block is the active chain's block
+    /// at its height: prune the locks confirmed at or below it.
+    void prune_locks_at_verified_chainlock() {
+        if (!m_last_verified_cl || !m_chain_hash_at_height_fn) return;
+        const auto active = m_chain_hash_at_height_fn(m_last_verified_cl->height);
+        if (!active || *active != m_last_verified_cl->hash) return;   // not our chain
+        const auto r = m_state.mempool().prune_confirmed_locks(m_last_verified_cl->height,
+                                                               m_chain_hash_at_height_fn);
+        log_lock_prune("ChainLock", m_last_verified_cl->height, r);
+        report_missing_locked_txs(r.missing);
+    }
+
+    void log_lock_prune(const std::string& why, uint32_t height, const Mempool::LockPrune& r) {
+        if (r.confirmed + r.conflicting + r.positions_cleared == 0) return;
+        LOG_INFO << "[ISLOCK] " << why << ": " << r.confirmed
+                 << " verified lock(s) confirmed at or below h=" << height << " pruned";
+        if (r.conflicting > 0)
+            LOG_WARNING << "[ISLOCK] " << why << ": " << r.conflicting
+                        << " verified lock(s) removed: another tx spending their input is"
+                           " confirmed at or below h=" << height << " (and " << r.chained
+                        << " lock(s) built on them)";
+        if (r.positions_cleared > 0)
+            LOG_INFO << "[ISLOCK] " << why << ": " << r.positions_cleared
+                     << " verified lock(s) recorded in a block not on the active chain"
+                        " stay held";
+    }
+
+    void report_missing_locked_txs(const std::vector<uint256>& txids) {
+        if (!m_on_locked_tx_missing) return;
+        for (const auto& t : txids) m_on_locked_tx_missing(t, std::string{}, /*after_clear=*/true);
+    }
+
+public:
     size_t   block_buffer_depth()     const { return m_block_buffer.size(); }
     uint64_t block_buffer_evictions() const { return m_block_buffer_evictions; }
     uint32_t block_buffer_lowest_height() const {
@@ -2273,6 +2796,21 @@ public:
         std::function<void(const uint256& base, const uint256& target)> fn) {
         m_on_sml_rerequest = std::move(fn);
     }
+
+    /// Wall-clock tick (main_dash calls it once a second on the io thread).
+    ///
+    /// The SML re-request (m_sml_resync, min_quiet 4 s) and the 30 s
+    /// doomed-tip demote are both decided inside check_tip_body_overdue(),
+    /// and before this tick that function ran only on maintainer EVENTS:
+    /// on_new_tip, on_mnlistdiff and on_mempool_tx. When the mempool is quiet
+    /// there are no events, so a tip-change getmnlistd that got no reply was
+    /// re-asked only when the next tx happened to arrive. On mainnet
+    /// 2026-12-07 that took 27-48 s, the rigs kept hashing on the old tip the
+    /// whole time, and a block found 21 s after the other block's ChainLock
+    /// was orphaned (h=2584571). The tick lets the configured 4 s re-ask fire
+    /// at 4 s. It changes WHEN the existing checks run, not what they decide:
+    /// the watchdog is time-based, so extra calls never add requests.
+    void on_clock_tick() { check_tip_body_overdue(); }
 
     /// Wire the credit-pool PERSISTENCE sink (main_dash points this at
     /// CreditPoolDb::write_state). Invoked from on_mnlistdiff after an accepted
@@ -3200,6 +3738,7 @@ private:
         m_prev_hash            = m_hdr_prev_hash;
         m_bits_for_next        = m_hdr_bits_for_next;
         m_mtp_at_tip           = m_hdr_mtp_at_tip;
+        m_mtp_window_complete  = m_hdr_mtp_window_complete;
         m_address_version      = m_hdr_address_version;
         m_address_p2sh_version = m_hdr_address_p2sh_version;
         m_curtime              = m_hdr_curtime;
@@ -3307,8 +3846,8 @@ private:
     /// old-tip work — past the propagation window that work is knowingly
     /// doomed, and refusing (dashd fallback / not-populated) is the safe
     /// state. Promotion re-arms the serve tip when the inputs finally land.
-    /// The maintainer owns no timer, so this is checked opportunistically on
-    /// every maintainer event (mempool relay being the high-cadence clock).
+    /// The maintainer owns no timer: this runs on every maintainer event and
+    /// on main_dash's 1 s on_clock_tick(), so a quiet mempool cannot delay it.
     void check_tip_body_overdue() {
         if (!m_body_first_serve_tip || !m_tip_body_pending) return;
 
@@ -3413,7 +3952,7 @@ private:
         if (m_have_tip && m_have_mn)
             m_state.set_tip(m_prev_height, m_prev_hash, m_bits_for_next,
                             m_mtp_at_tip, m_address_version, m_address_p2sh_version,
-                            m_curtime, m_version);
+                            m_curtime, m_version, m_mtp_window_complete);
         // DASHBOARD ONLY: publish the header-tip work bits for the daemonless
         // network-difficulty graph feed. Runs on the coin-p2p io thread; the
         // web/think thread reads it via published_bits_for_next() (atomic). Does
@@ -3505,6 +4044,11 @@ private:
         m_on_new_quorum_commitments;
     ChainLockVerifyFn     m_chainlock_verify; // unset => live ChainLocks never adopted (fail closed)
     IslockVerifyFn        m_islock_verify;    // unset => isdlocks never adopted (fail closed, G4 stays dormant)
+    VerifiedIslockFn      m_on_verified_islock;  // N2: verified adoption -> served-template conflict check
+    LockedTxMissingFn     m_on_locked_tx_missing;  // verified lock, tx not held -> ask peers
+    std::function<bool()> m_chainlocks_enabled_fn;   // spork 19; unset => enabled
+    IslockLifetimeParams  m_islock_lifetime{};       // keep-lock / DIP0008 (default mainnet)
+    std::optional<ChainPos> m_last_verified_cl;      // the last BLS-verified ChainLock adopted
     DstxVerifyFn          m_dstx_verify;      // unset => DSTX-es never admitted (fail closed, W5-B stays dormant)
     // E2: independent DIP-0027 credit-pool accrual, advanced per ingested block
     // (on_block_connected) and re-anchored per accepted mnlistdiff. Verified
@@ -3559,6 +4103,7 @@ private:
     uint256  m_prev_hash;
     uint32_t m_bits_for_next{0};
     uint32_t m_mtp_at_tip{0};
+    bool     m_mtp_window_complete{true};
     uint8_t  m_address_version{0};
     uint8_t  m_address_p2sh_version{0};
     uint32_t m_curtime{0};
@@ -3578,6 +4123,7 @@ private:
     uint256  m_hdr_prev_hash;
     uint32_t m_hdr_bits_for_next{0};
     uint32_t m_hdr_mtp_at_tip{0};
+    bool     m_hdr_mtp_window_complete{true};
     uint8_t  m_hdr_address_version{0};
     uint8_t  m_hdr_address_p2sh_version{0};
     uint32_t m_hdr_curtime{0};

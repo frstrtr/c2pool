@@ -356,6 +356,15 @@ struct DiscoveredMergedBlock
     bool        is_local{false};  // true = our own submission, false = detected from peer share
     uint32_t    parent_height{0}; // parent (LTC) block height (absheight)
     std::string miner;            // miner address who found the block
+    // The aux chain's own network difficulty at find, read off the aux
+    // block's bits (0 = not known). Display only (the block's luck).
+    double      difficulty{0.0};
+    // The GROSS parent-chain pool rate when the block was found (the
+    // sharechain estimator, MiningInterface::gross_pool_hashrate_at); 0 = not
+    // known: a record from before it was kept, or a block learned long after
+    // its find. Display only: served as pool_hashrate_at_find, the
+    // single-sample fallback of the block's luck.
+    double      pool_hashrate{0.0};
 };
 
 // ─── Integrated Merged Mining Manager ────────────────────────────────────────
@@ -463,6 +472,15 @@ public:
 
     // Check if any aux chains are configured
     bool has_chains() const { return !m_chains.empty(); }
+
+    // The difficulty of the easiest current aux target, a hair below it
+    // (kCheckDifficultyMargin) so that double rounding never puts a parent
+    // hash that meets the target under it; 0 while no chain has a target.
+    // A parent hash at or above it is worth try_submit_merged_blocks (which
+    // compares exactly). Lock-free: the stratum session reads it for every
+    // pseudoshare. Moves with each chain's work (update_check_difficulty).
+    double check_difficulty() const { return m_check_difficulty.load(std::memory_order_acquire); }
+    static constexpr double kCheckDifficultyMargin = 1e-9;
 
     // Number of registered chains
     size_t chain_count() const { return m_chains.size(); }
@@ -645,11 +663,36 @@ public:
     // ─── Shared helpers (used by both build_multiaddress_block and rebuild_cached_blocks) ───
 
     // Build canonical merged coinbase TX hex from PPLNS payouts.
-    // Matches p2pool's build_canonical_merged_coinbase output ordering.
+    // Matches p2pool's build_canonical_merged_coinbase output ordering. The
+    // donation output (last) pays merged_donation_script(); payout entries
+    // with that script or the old combined P2SH are folded into it
+    // (merged_donation.hpp).
+    // `witness_commitment`: a segwit aux chain's commitment output script
+    // (aux_witness_commitment), written before the "P2Pool merged mining"
+    // OP_RETURN; empty: none (byte-identical to the pre-segwit builder).
     static std::string build_pplns_coinbase_hex(
         int height,
         const std::vector<std::pair<std::vector<unsigned char>, uint64_t>>& payouts,
-        const uint256& the_state_root);
+        const uint256& the_state_root,
+        const std::vector<unsigned char>& witness_commitment = {});
+
+    // The witness commitment a segwit aux chain's coinbase carries, ported
+    // from Core's GenerateCoinbaseCommitment (BIP141): the 38-byte script
+    // 6a 24 aa21a9ed || SHA256d(witness_root || 32 zero bytes), the witness
+    // merkle root over the coinbase (wtxid 0) and the template's
+    // transactions (their wtxid, "hash"). The template's
+    // default_witness_commitment, when it gives one, is checked against it.
+    // Empty for a chain without segwit (aux_chain_params max_weight 0: DOGE
+    // and the other Dogecoin-family chains) or a template whose rules do not
+    // activate segwit.
+    static std::vector<unsigned char> aux_witness_commitment(
+        uint32_t chain_id, const nlohmann::json& block_template);
+
+    // The coinbase in witness serialization with the 32-byte zero witness
+    // reserved value, as Core's UpdateUncommittedBlockStructures sets it on a
+    // coinbase that carries a witness commitment. The txid (and so the aux
+    // merkle root and the AuxPoW) is the non-witness serialization's.
+    static std::string coinbase_with_witness_reserved(const std::string& coinbase_hex);
 
     // Compute merkle root from a list of tx hashes (first = coinbase).
     static uint256 compute_tx_merkle_root(const std::vector<uint256>& tx_hashes);
@@ -665,6 +708,10 @@ public:
     // Build a complete aux block in multiaddress mode from getblocktemplate
     // result, PPLNS payout outputs, AuxPoW proof hex, and THE state root
     // for sharechain anchoring (embedded in coinbase scriptSig).
+    // Not for a segwit aux chain (NMC, BELLS, JKC): it writes no witness
+    // commitment (aux_witness_commitment) and no witness reserved value. The
+    // production path, rebuild_cached_blocks + try_submit_merged_blocks,
+    // does; this one has no production caller.
     static std::string build_multiaddress_block(
         const nlohmann::json& block_template,
         const std::vector<std::pair<std::vector<unsigned char>, uint64_t>>& payouts,
@@ -851,6 +898,10 @@ private:
     MergedBlockFoundFn m_on_merged_block_found;
     WorkChangedFn m_on_work_changed;
 
+    // check_difficulty(): set under m_mutex with each chain's work.
+    std::atomic<double> m_check_difficulty{0.0};
+    void update_check_difficulty();
+
     // Parent coinbase shape for the aux size budget (set_parent_coinbase_shape).
     std::atomic<uint32_t> m_parent_coinbase_bytes{0};
     std::atomic<uint32_t> m_parent_branch_len{0};
@@ -873,9 +924,10 @@ private:
     // The block a share actually committed to: its hash, height and coinbase
     // value from the frozen snapshot the block was built from (a stale job's
     // is not the current work).
+    // `difficulty`: the block's own, from its bits (0 = not known). Display only.
     void record_discovered_block(const ChainState& chain, const SubmitVerdict& verdict,
                                  const std::string& parent_hash, const uint256& block_hash,
-                                 int height, uint64_t coinbase_value);
+                                 int height, uint64_t coinbase_value, double difficulty = 0.0);
 
     // recursive_mutex: rebuild_cached_blocks() acquires/releases m_mutex
     // in phases (snapshot → payout_fn → re-acquire to store).  poll_loop

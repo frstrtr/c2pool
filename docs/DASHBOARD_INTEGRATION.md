@@ -21,7 +21,7 @@ custom dashboard, or scraping pool metrics.
 - **Format:** read endpoints return `application/json` (the `/web/*` helpers
   back the bundled dashboard and may return HTML/JSON as noted).
 - **Method:** the public stats/read API is `GET`-only. Mutating routes live
-  under `/control/*` and `/api/admin/*` and are access-gated (see below).
+  under `/api/admin/*` and are access-gated (see below).
 - **CORS:** set `--cors-origin <origin>` (YAML `cors_origin`) to emit an
   `Access-Control-Allow-Origin` header for cross-origin dashboards.
 - **Availability:** the dashboard + REST API are served in `integrated`,
@@ -101,7 +101,6 @@ custom dashboard, or scraping pool metrics.
 | `/peer_list`, `/peer_addresses` | Connected sharechain peers |
 | `/peer_versions`, `/peer_txpool_sizes` | Peer protocol versions / mempool sizes |
 | `/pings` | Peer latency |
-| `/ban_stats` | P2P ban statistics |
 | `/api/coin_peers` | Parent-coin daemon peer info |
 | `/api/node_topology` | Sharechain topology graph |
 | `/p2p_stats` | Per-message-type p2p wire counters + tx-pool and embedded-timestamp gauges |
@@ -224,17 +223,24 @@ block_explorer_prefix:   "https://your-explorer.example.com/block/"
 tx_explorer_prefix:      "https://your-explorer.example.com/tx/"
 ```
 
-- **Analytics:** set `--analytics-id G-XXXXXXXXXX` (YAML `analytics_id`) to
-  inject a measurement snippet into the dashboard `</head>`.
+- **Analytics:** set `--analytics-id G-XXXXXXXXXX` (settings key
+  `web.analytics_id`; LTC YAML `analytics_id`) on any coin binary; off by
+  default. Every HTML page then shows a small Accept / Decline bar; nothing is
+  loaded from Google before Accept, and only after Accept are GA4 page views
+  sent, with addresses and query strings stripped. Pass the same flag to `explorer/explorer.py` for its pages. The
+  operator who enables it is responsible for their own privacy notice. See the
+  README section "Google Analytics tag".
 
 ---
 
 ## Control & admin endpoints
 
-Mutating and administrative routes exist under `/control/*` (e.g.
-`/control/mining/start`, `/stop`, `/restart`, `/ban`, `/unban`) and
-`/api/admin/*` (`/api/admin/pool/…`, `/api/admin/coin/…`). These change node
-state and are **not** part of the read-only integration surface — treat them as
-operator-only and keep them off any public binding. Consult
-`src/core/web_server.cpp` for their exact contracts before wiring automation to
-them.
+Mutating and administrative routes exist under `/api/admin/*`
+(`/api/admin/pool/…`, `/api/admin/coin/…`). These change node state and are
+**not** part of the read-only integration surface — treat them as operator-only
+and keep them off any public binding. Consult `src/core/web_server.cpp` for
+their exact contracts before wiring automation to them.
+
+`/control/mining/start`, `/stop`, `/restart`, `/ban`, `/unban` and
+`/ban_stats` are removed (#1981); a request for them gets the same answer as
+any unknown path. `/control/*` stays behind the auth-token / local-only gate.

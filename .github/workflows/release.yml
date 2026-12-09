@@ -24,9 +24,13 @@ name: Release matrix
 # macos-universal job lipo-merges the per-arch binary and every bundled dylib
 # into the single universal package that ships. See docs/ci-macos.md.
 #
-# Triggers: tags only, plus workflow_dispatch for a full-matrix dry run
-# from any ref. PR-time per-coin coverage stays in coin-matrix.yml; this
-# workflow is intentionally NOT wired to pull_request (15 cells).
+# Triggers: tags, workflow_dispatch for a full-matrix dry run from any
+# ref, and a nightly schedule on master that builds the macOS and Windows
+# packages of every coin (no Linux cells, no checksums job, no release).
+# PR and master CI build the coin binaries on Linux only (coin-matrix.yml)
+# and only the `c2pool` target on Windows, so the nightly run is where a
+# macOS- or Windows-only compile error in a coin binary shows before a tag.
+# This workflow is intentionally NOT wired to pull_request (15 cells).
 #
 # Publishing: the checksums job assembles all packages and, on tags,
 # creates a DRAFT GitHub release. Publishing the draft is a manual
@@ -35,6 +39,8 @@ name: Release matrix
 on:
   push:
     tags: ['v*']
+  schedule:
+    - cron: '0 21 * * *'
   workflow_dispatch:
     inputs:
       version:
@@ -71,6 +77,7 @@ jobs:
   # ════════════════════════════════════════════════════════════════════════════
   linux:
     name: ${{ matrix.coin }} package (Linux x86_64)
+    if: github.event_name != 'schedule'
     runs-on: ${{ inputs.force-github-hosted != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
@@ -125,7 +132,7 @@ jobs:
           flock "$lockfd"
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            g++ cmake make libleveldb-dev libsecp256k1-dev
+            g++ cmake make libleveldb-dev libsecp256k1-dev libssl-dev
 
       - uses: actions/setup-python@v6
         if: steps.presence.outputs.exists == '1'
@@ -192,9 +199,14 @@ jobs:
             dgb)  EXTRA="-DAUX_DOGE=ON" ;;
             dash) EXTRA="-DC2POOL_DASH_BLS=ON -DDASHBLS_ROOT=$DASHBLS_ROOT" ;;
           esac
+          # -DC2POOL_STRATUM_TLS=ON: the TLS stratum listener (--stratum-tls) is
+          # a HARD requirement of the Linux package -- cmake FATAL_ERRORs when
+          # OpenSSL (libssl-dev, static libs) is missing -- so this cell cannot
+          # quietly package a tls=off binary. Static OpenSSL: no new .so to bundle.
           cmake -S . -B build_${{ matrix.coin }} \
             -DCMAKE_TOOLCHAIN_FILE=build_${{ matrix.coin }}/conan_toolchain.cmake \
             -DCMAKE_BUILD_TYPE=Release \
+            -DC2POOL_STRATUM_TLS=ON \
             $EXTRA
 
       # Boost header-integrity + version gate: a torn/mixed Boost tree or an
@@ -1133,7 +1145,7 @@ jobs:
     name: SHA256SUMS + draft release
     runs-on: ${{ inputs.force-github-hosted != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
     needs: [linux, macos-universal, windows]
-    if: always()
+    if: always() && github.event_name != 'schedule'
     permissions:
       contents: write
     steps:

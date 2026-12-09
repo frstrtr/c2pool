@@ -63,6 +63,9 @@
 #include "shared_collateral.hpp"  // Dash Core v24 shared-collateral template script
 #include "vendor/mnhftx.hpp"      // MNHF signal (type 7): its zero fee needs no UTXO view
 #include "vendor/bls_verify.hpp"  // opkey_to_basic: one point, one byte string (provider conflicts)
+#include "islock_conflict.hpp"    // N2: verified-islock conflicts in an already-built body
+#include "islock_store.hpp"       // InstantSend lock store + lock lifetime
+#include "islock_persist.hpp"     // IslockRecord: the saved form of a held lock
 
 #include <core/uint256.hpp>
 #include <core/pack.hpp>
@@ -89,6 +92,50 @@
 
 namespace dash {
 namespace coin {
+
+/// The ProTx version of a type 1-4 tx (ProRegTx, ProUpServTx, ProUpRegTx,
+/// ProUpRevTx) when its payload parses (parse_protx_payload: the exact layout
+/// of a version this code knows, 1..3); nullopt for any other type and for a
+/// payload that does not parse.
+template <typename Tx>
+inline std::optional<uint16_t> protx_payload_version(const Tx& tx)
+{
+    if (!tx_has_extra_payload(tx.version, tx.type)) return std::nullopt;
+    const auto version_of = [&tx](auto p) -> std::optional<uint16_t> {
+        if (!vendor::parse_protx_payload(tx.extra_payload, p)) return std::nullopt;
+        return p.nVersion;
+    };
+    switch (tx.type) {
+    case vendor::CProRegTx::SPECIALTX_TYPE:    return version_of(vendor::CProRegTx{});
+    case vendor::CProUpServTx::SPECIALTX_TYPE: return version_of(vendor::CProUpServTx{});
+    case vendor::CProUpRegTx::SPECIALTX_TYPE:  return version_of(vendor::CProUpRegTx{});
+    case vendor::CProUpRevTx::SPECIALTX_TYPE:  return version_of(vendor::CProUpRevTx{});
+    default:                                   return std::nullopt;
+    }
+}
+
+/// A ProTx payload format valid before Dash Core v24: a type 1-4 tx whose
+/// payload parses with ProTx version 1 or 2 (<= ProTxVersion::BASIC_BLS).
+template <typename Tx>
+inline bool is_legacy_format_protx(const Tx& tx)
+{
+    const auto v = protx_payload_version(tx);
+    return v.has_value() && *v <= vendor::ProTxVersion::BASIC_BLS;
+}
+
+/// What the v24 provider opt-out (--embedded-include-v24-provider-txs=false)
+/// holds among types 1-4, together with types 10-12: every type 1-4 tx that
+/// is not in a legacy format. That is version 3 (ExtAddr; shared
+/// registrations included), which Dash Core accepts only with v24 active
+/// (specialtxman.cpp: nVersion > ProTxVersion::GetMax is bad-protx-version,
+/// and GetMax is ExtAddr only with v24; protx_check.hpp max_version), and,
+/// failing closed, any payload that does not parse.
+template <typename Tx>
+inline bool is_v24_opt_out_protx(const Tx& tx)
+{
+    return tx.type >= tx_type::PROVIDER_REGISTER && tx.type <= tx_type::PROVIDER_UPDATE_REVOKE
+        && !is_legacy_format_protx(tx);
+}
 
 struct MempoolEntry {
     MutableTransaction tx;
@@ -222,7 +269,7 @@ public:
     /// miner-side defence against the islock-formation race: mine a tx whose
     /// outpoints then get islocked to a CONFLICTING spend and the won block
     /// dies conflict-tx-lock (validation.cpp). MempoolEntry::time_added is our
-    /// txFirstSeenTime; a tx with a KNOWN islock (m_islock_txids) is safe
+    /// txFirstSeenTime; a tx with a KNOWN islock (either lock store) is safe
     /// immediately, exactly dashd's IsLocked(txid) short-circuit.
     static constexpr time_t WAIT_FOR_ISLOCK_TIMEOUT_SECS = 600;
 
@@ -266,12 +313,10 @@ public:
     /// not covered (see IMPL-NOTES S2).
     static constexpr size_t kRecentSpentBlocks       = 100;
     static constexpr size_t kRecentSpentMaxOutpoints = 200'000;
-    /// Where a recorded block sits: its height and identity hash, so a reorg
-    /// can tell the blocks it disconnected from the ones still on the chain.
-    struct ChainPos {
-        uint32_t height{0};
-        uint256  hash;
-    };
+    /// Where a recorded block sits: its height and identity hash, so a chain
+    /// switch can tell the blocks it disconnected from the ones still on the
+    /// chain (islock_store.hpp).
+    using ChainPos = ::dash::coin::ChainPos;
     /// Reorg undo for the spent ring: forget every recorded block that is no
     /// longer on the active chain (`active_hash_at(height)` differs from the
     /// recorded hash, or the height is above the new tip), and every block
@@ -327,8 +372,92 @@ public:
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_recent_chain_spend_blocks.size();
     }
+    /// How many chain-coin proofs have been asked for (any answer). A
+    /// diagnostic counter (and a KAT probe that a fold really consulted the
+    /// chain-coin view); the folded-root memo keys on the recorded ANSWERS
+    /// instead (ChainCoinRecorder below).
+    uint64_t chain_coin_proofs() const
+    {
+        return m_chain_coin_proofs.load(std::memory_order_relaxed);
+    }
+
+    /// One prove_chain_coin answer: the outpoint asked, the proof, and the
+    /// coin (Unspent only; a default coin otherwise).
+    struct ChainCoinAnswer {
+        ::core::coin::Outpoint op;
+        CoinProof              proof{CoinProof::Unknown};
+        ::core::coin::Coin     coin;
+    };
+
+    /// Records every prove_chain_coin answer given ON THIS THREAD while the
+    /// recorder is alive (nested recorders restore the outer one).
+    ///
+    /// The P-2 folded-root memo (node_coin_state.hpp) needs it. Some provider
+    /// txs make the fold ask the chain-coin view (a ProRegTx reusing an
+    /// existing coin as its collateral; a ProUpRegTx, whose Dash Core check
+    /// reads its masternode's collateral): the recent-spend ring, the UTXO view
+    /// and the replay fold. Those move without a new tip or a list write, so
+    /// the memo key alone cannot tell a stale root from a good one. Instead of
+    /// tracking every way those three can change, the memo stores the answers
+    /// the fold got and, on a hit, asks the same outpoints again
+    /// (chain_coin_answers_unchanged): the fold is a function of the list
+    /// state (keyed), the body (keyed) and these answers, so identical answers
+    /// mean an identical root. Thread-local: selection on another thread asks
+    /// the same view without landing in this record.
+    class ChainCoinRecorder {
+    public:
+        explicit ChainCoinRecorder(std::vector<ChainCoinAnswer>& out)
+            : m_prev(recorder_slot())
+        {
+            recorder_slot() = &out;
+        }
+        ~ChainCoinRecorder() { recorder_slot() = m_prev; }
+        ChainCoinRecorder(const ChainCoinRecorder&) = delete;
+        ChainCoinRecorder& operator=(const ChainCoinRecorder&) = delete;
+
+    private:
+        std::vector<ChainCoinAnswer>* m_prev;
+    };
+
+    /// Ask each recorded outpoint again; true iff every answer (proof, and for
+    /// Unspent the whole coin) is the same as recorded. Not counted in
+    /// chain_coin_proofs() and never recorded.
+    bool chain_coin_answers_unchanged(const std::vector<ChainCoinAnswer>& answers) const
+    {
+        for (const auto& a : answers) {
+            ::core::coin::Coin c;
+            const CoinProof p = prove_chain_coin_uncounted(a.op, c);
+            if (p != a.proof) return false;
+            if (p == CoinProof::Unspent
+                && !(c.value == a.coin.value
+                     && c.scriptPubKey.m_data == a.coin.scriptPubKey.m_data
+                     && c.height == a.coin.height
+                     && c.coinbase == a.coin.coinbase
+                     && c.pegout == a.coin.pegout))
+                return false;
+        }
+        return true;
+    }
+
     CoinProof prove_chain_coin(const ::core::coin::Outpoint& op,
                                ::core::coin::Coin& out) const
+    {
+        m_chain_coin_proofs.fetch_add(1, std::memory_order_relaxed);
+        const CoinProof p = prove_chain_coin_uncounted(op, out);
+        if (auto* rec = recorder_slot())
+            rec->push_back(ChainCoinAnswer{op, p, p == CoinProof::Unspent ? out : ::core::coin::Coin{}});
+        return p;
+    }
+
+private:
+    static std::vector<ChainCoinAnswer>*& recorder_slot()
+    {
+        static thread_local std::vector<ChainCoinAnswer>* slot = nullptr;
+        return slot;
+    }
+
+    CoinProof prove_chain_coin_uncounted(const ::core::coin::Outpoint& op,
+                                         ::core::coin::Coin& out) const
     {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -350,6 +479,7 @@ public:
         return CoinProof::Unknown;
     }
 
+public:
     /// blockmintxfee-equivalent knob (dashd -blockmintxfee / BlockAssembler
     /// Options::blockMinFeeRate, miner.cpp:100). Sets the min ancestor-package
     /// feerate in duffs/kB used by the blockMinFeeRate early-return in
@@ -1680,6 +1810,11 @@ public:
     ///   1. Remove every confirmed tx by txid.
     ///   2. Remove mempool txs that spend the same outputs as confirmed
     ///      txs (double-spend conflicts).
+    /// InstantSend locks are NOT touched here: a lock stays until the block
+    /// that confirmed its tx (or spent one of its inputs) is ChainLocked
+    /// (record_lock_positions_for_block / prune_confirmed_locks), as in Dash
+    /// Core, whose lock does not depend on its tx being in the mempool
+    /// (instantsend/instantsend.cpp:133-144@v24.0.5).
     void remove_for_block(const dash::coin::BlockType& block)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -1708,21 +1843,6 @@ public:
                     ++conflicts;
                 }
                 remove_tx_locked(conflict_txid);
-            }
-        }
-
-        // G4: an outpoint spent by a CONFIRMED tx is resolved — whatever
-        // islock claimed it is now enforced (or moot) by the chain itself, so
-        // the tracking entry has done its job. Prune it. Same for the
-        // locked-TXID index: a confirmed tx no longer needs its islock to
-        // bypass the mining-safety hold (it left the pool). Stale txids left
-        // behind in m_islock_txid_order are harmless — the FIFO eviction in
-        // add_islock erases them from the (already-pruned) set as it pops.
-        for (const auto& mtx : block.m_txs) {
-            m_islock_txids.erase(dash_txid(mtx));
-            for (const auto& vin : mtx.vin) {
-                m_islock_outpoints.erase(
-                    std::make_pair(vin.prevout.hash, vin.prevout.index));
             }
         }
 
@@ -2065,15 +2185,21 @@ public:
     ///      candidate vin against this map (belt for txs admitted between
     ///      islock arrival and eviction, and for re-added conflicts).
     ///
-    /// RESIDUAL RACE (documented, not closable node-side): an islock that
-    /// FORMS (or reaches us) after a template was emitted can invalidate a
-    /// share won on that template — the islock-formation window. dashd's
-    /// validator itself waives conflict-tx-lock once the block is
-    /// chainlocked (validation.cpp:2612 has_chainlock override), so the
-    /// exposure is one islock-vs-block race per conflicting spend, the same
-    /// race dashd's own miner runs. There is no pre-emit oracle for "an
-    /// islock will form for the OTHER spend"; tracking known locks is the
-    /// full extent of what any miner can do.
+    /// RESIDUAL RACE (not closable node-side): an islock that FORMS after a
+    /// template was emitted invalidates a block won on that template before
+    /// we can know — the islock-formation window, the same race dashd's own
+    /// miner runs. dashd's validator waives conflict-tx-lock only for a block
+    /// that is ALREADY ChainLocked (v24.0.2 validation.cpp:2811-2829), which
+    /// a freshly found block never is, so a block in this window is lost.
+    /// There is no pre-emit oracle for "an islock will form for the OTHER
+    /// spend".
+    ///
+    /// CLOSABLE PART (N2): an islock that has REACHED us and been verified
+    /// while a template carrying the conflicting tx is still being served.
+    /// Eviction (1) and the selection guard (2) only shape the NEXT template;
+    /// add_verified_islock records the verified outpoints, the emit gate
+    /// refuses a body that conflicts with one, and main_dash forces a clean
+    /// work refresh when the served template does.
     ///
     /// FEED: dashd-peer relay (the sole-ingestion-path invariant covers
     /// islocks too — they arrive from the same relay peers as the txs), via
@@ -2088,30 +2214,79 @@ public:
                     const std::vector<std::pair<uint256, uint32_t>>& inputs)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        add_islock_locked(locked_txid, inputs, /*verified=*/false);
+    }
+
+    /// add_islock's body. An UNVERIFIED (relay-lane) lock never overrides an
+    /// outpoint a VERIFIED lock owns: it neither rewrites that entry nor
+    /// evicts the pool entry spending it. Otherwise the G4 selection guard
+    /// (which then reads the rewritten entry) and the emit gate's belt (which
+    /// reads the verified map) would disagree, and every freshly built
+    /// template would be refused.
+    ///
+    /// The relay-lane store is bounded by count (MAX_ISLOCK_OUTPOINTS locks
+    /// and as many outpoints; relay is untrusted input), evicting in the byte
+    /// cap's order: locks awaiting a ChainLock deepest first, then the oldest
+    /// unconfirmed ones. Within that bound it follows the verified store's
+    /// lifetime (see "Lock lifetime" below): no entry leaves when its tx is
+    /// confirmed, only when that block is ChainLocked.
+    ///
+    /// EXCLUSION-ONLY locks (keep_unverifiable_islock) and CONTESTED
+    /// outpoints:
+    ///   * a relay-lane copy naming an exclusion-only txid changes nothing
+    ///     here; the outpoints such a copy names are claimed when it is kept
+    ///     (keep_unverifiable_islock);
+    ///   * an unverified lock leaves an outpoint an exclusion-only lock of
+    ///     another txid holds, or a contested one, as it is (no claim, no
+    ///     pool eviction). If that lock is kept, keep_unverifiable_islock
+    ///     co-claims the outpoint: it is contested, the G4 guard refuses
+    ///     every spend of it, and the mark goes with the last lock claiming
+    ///     it;
+    ///   * a VERIFIED lock takes an outpoint over: every exclusion-only lock
+    ///     of another txid claiming it leaves whole, and other unverified
+    ///     claims on it are dropped. A verified copy of an exclusion-only txid
+    ///     locks it again and drops the outpoints the verified lock does not
+    ///     name.
+    void add_islock_locked(const uint256& locked_txid,
+                           const std::vector<std::pair<uint256, uint32_t>>& inputs,
+                           bool verified)
+    {
+        if (!verified && m_relay_locks.exclusion_only(locked_txid)) {
+            m_last_islock_seen = std::time(nullptr);   // the feed is alive
+            return;
+        }
         // Locked-TXID index — dashd's IsLocked(txid) equivalent for the IS
         // mining-safety hold: a tx WITH a known islock is safe to mine
         // immediately (TestPackageTransactions skips the 10-min hold for it).
-        // Bounded FIFO like the outpoint map below (relay is untrusted input).
-        while (m_islock_txid_order.size() >= MAX_ISLOCK_OUTPOINTS
-               && !m_islock_txid_order.empty()) {
-            m_islock_txids.erase(m_islock_txid_order.front());
-            m_islock_txid_order.pop_front();
+        while (!m_relay_locks.has(locked_txid)
+               && m_relay_locks.lock_count() >= MAX_ISLOCK_OUTPOINTS)
+            if (!evict_relay_lock_locked(locked_txid)) break;
+        const bool fresh = m_relay_locks.add(locked_txid);
+        if (verified && m_relay_locks.exclusion_only(locked_txid)) {
+            const std::set<std::pair<uint256, uint32_t>> named(inputs.begin(), inputs.end());
+            std::vector<std::pair<uint256, uint32_t>> stale;
+            if (const IslockStore::Lock* l = m_relay_locks.find(locked_txid))
+                for (const auto& op : l->inputs)
+                    if (!named.count(op)) stale.push_back(op);
+            for (const auto& op : stale) m_relay_locks.release(op, locked_txid);
+            m_relay_locks.clear_exclusion_only(locked_txid);
         }
-        if (m_islock_txids.insert(locked_txid).second)
-            m_islock_txid_order.push_back(locked_txid);
         // Feed-liveness tick for the hold's ISLOCK_FEED_FRESH_SECS gate.
         m_last_islock_seen = std::time(nullptr);
         for (const auto& in : inputs) {
-            // Bound the tracking map (relay is untrusted input): evict the
-            // oldest registration once over cap. 100k outpoints ≈ a few MB.
-            while (m_islock_order.size() >= MAX_ISLOCK_OUTPOINTS
-                   && !m_islock_order.empty()) {
-                m_islock_outpoints.erase(m_islock_order.front());
-                m_islock_order.pop_front();
+            if (!verified) {
+                const uint256* v = m_verified_locks.owner(in);
+                if (v != nullptr && *v != locked_txid)
+                    continue;   // a verified lock owns this outpoint
+                const uint256* k = m_relay_locks.owner(in);
+                if (k != nullptr && *k != locked_txid
+                    && (m_relay_locks.contested(in) || m_relay_locks.exclusion_only(*k)))
+                    continue;   // co-claimed when this lock is kept
             }
-            auto [it, inserted] = m_islock_outpoints.insert_or_assign(
-                in, locked_txid);
-            if (inserted) m_islock_order.push_back(in);
+            while (m_relay_locks.owner(in) == nullptr
+                   && m_relay_locks.outpoint_count() >= MAX_ISLOCK_OUTPOINTS)
+                if (!evict_relay_lock_locked(locked_txid)) break;
+            relay_claim_locked(locked_txid, in, verified);
             // Defence 1: evict a conflicting pool entry right away.
             auto sit = m_spent_outputs.find(in);
             if (sit != m_spent_outputs.end() && sit->second != locked_txid
@@ -2123,12 +2298,795 @@ public:
                 remove_tx_locked(sit->second);
             }
         }
+        if (fresh) position_from_recent_blocks_locked(m_relay_locks, locked_txid);
     }
 
     size_t islock_outpoint_count() const
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        return m_islock_outpoints.size();
+        return m_relay_locks.outpoint_count();
+    }
+
+    // ── N2: VERIFIED islock outpoints ────────────────────────────────────
+    /// What add_verified_islock did.
+    struct VerifiedLockAdd {
+        /// Refused: another txid holds a verified lock on `outpoint`. This
+        /// call changed nothing (no store write, no pool eviction).
+        bool                         refused{false};
+        std::pair<uint256, uint32_t> outpoint;
+        uint256                      held_by;
+        /// First adoption, and the locked tx is neither in the pool nor in a
+        /// block on record: the caller asks peers for it.
+        bool                         tx_missing{false};
+        /// Locks the byte cap evicted to make room.
+        size_t                       evicted{0};
+    };
+
+    /// Adopt a BLS-VERIFIED islock (CoinStateMaintainer::on_new_isdlock, after
+    /// the verifier passed). Does everything add_islock does — the unverified
+    /// relay lane has normally run for the same lock already, so that part is
+    /// idempotent — and also records the outpoints in the VERIFIED map.
+    ///
+    /// add_islock evicts the conflicting pool entry and the G4 selection guard
+    /// keeps it out of NEW templates, but a template built and served before
+    /// the lock arrived still carries it, and a block won on that job is
+    /// rejected (Dash Core v24.0.2 validation.cpp:2811-2829, conflict-tx-lock;
+    /// the waiver there applies only to a block that is already ChainLocked).
+    /// The verified map is what may act on that: the emit gate's belt
+    /// (verified_islock_conflict_in) and the forced work refresh main_dash
+    /// fires when the served template spends a just-verified lock's outpoint.
+    /// The unverified map must not drive either: a forged lock would otherwise
+    /// refuse templates or force clean_jobs notifies on demand.
+    ///
+    /// A second verified lock on a verified-locked outpoint (a different txid)
+    /// is refused as a whole before the verified store or the pool changes:
+    /// the lock held stays until a ChainLock decides (Dash Core
+    /// PreVerifyIsLock, instantsend/instantsend.cpp:97-104@v24.0.5). Through
+    /// the isdlock handler the relay lane has run first for the same message
+    /// and may already have evicted a pool tx spending one of the refused
+    /// lock's other inputs (relay-lane behaviour; the caller then revokes the
+    /// relay-lane copy). The same lock again (same txid) is not a second
+    /// lock: it is re-applied (its pool conflicts are evicted again).
+    ///
+    /// `tx_missing` is set on the lock's first adoption only: a lock held
+    /// already does not ask for its tx again. `ask_for_tx` false (a drained
+    /// lock): the lock records that its tx is never asked for, also not when
+    /// a block holding the tx leaves the active chain (LockPrune::missing).
+    VerifiedLockAdd add_verified_islock(const uint256& locked_txid,
+                                        const std::vector<std::pair<uint256, uint32_t>>& inputs,
+                                        bool ask_for_tx = true)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        VerifiedLockAdd r;
+        for (const auto& in : inputs) {
+            const uint256* held = m_verified_locks.owner(in);
+            if (held != nullptr && *held != locked_txid) {
+                r.refused  = true;
+                r.outpoint = in;
+                r.held_by  = *held;
+                return r;
+            }
+        }
+        add_islock_locked(locked_txid, inputs, /*verified=*/true);
+        const bool fresh = m_verified_locks.add(locked_txid);
+        if (fresh) m_verified_locks.set_ask_for_tx(locked_txid, ask_for_tx);
+        for (const auto& in : inputs) m_verified_locks.claim(locked_txid, in);
+        if (fresh) position_from_recent_blocks_locked(m_verified_locks, locked_txid);
+        r.evicted = enforce_verified_lock_cap_locked(locked_txid);
+        const IslockStore::Lock* l = m_verified_locks.find(locked_txid);
+        r.tx_missing = fresh && l != nullptr && !l->mined && !m_pool.count(locked_txid);
+        return r;
+    }
+
+    /// What revoke_unverified_islock undid.
+    struct IslockRevoke {
+        bool   hold_restored{false};       // txid left the relay-lane store (the hold applies again)
+        size_t g4_cleared{0};              // outpoint entries this lock wrote, removed
+        size_t g4_restored{0};             // entries it had overwritten, back to the verified lock
+    };
+
+    /// Lane 2 REFUSED this lock (BLS verification failed, or a verified lock
+    /// already holds one of its inputs): undo what the unverified relay lane
+    /// (on_islock -> add_islock) did with it. Dash Core only ever acts on
+    /// locks it verified and stored (its IsLocked short-circuit of
+    /// IsTxSafeForMining, miner.cpp:430-436), so a refused lock must not keep
+    /// a tx out of the 600 s mining-safety hold or keep its outpoints excluded.
+    /// Both lanes run synchronously in one isdlock handler (p2p_client.hpp:
+    /// new_islock, then new_isdlock), so the revoke lands before any template
+    /// can be built in between.
+    ///
+    ///   * txid: its relay-lane lock is removed unless a VERIFIED lock holds
+    ///     the same txid (an unverified copy naming a verified txid changes nothing);
+    ///   * each input: an entry this lock wrote (still mapped to its txid) is
+    ///     removed, or set back to the VERIFIED lock's txid when the forged
+    ///     lock had overwritten a verified entry (otherwise G4 would stop
+    ///     excluding a tx the emit belt still refuses);
+    ///   * the feed-liveness tick (m_last_islock_seen) is left alone: a
+    ///     revocation must not make the feed look dark and disarm the hold;
+    ///   * an EXCLUSION-ONLY lock on the txid stays as it is: the relay lane
+    ///     changed nothing for this copy (add_islock_locked).
+    ///
+    /// Not undone: a pool entry add_islock already EVICTED stays evicted (it is
+    /// re-relayed or mined elsewhere; the cost is fees, never a block).
+    /// `bad_signature`: the signature failed against a quorum we hold (counted
+    /// for islock_stats).
+    IslockRevoke revoke_unverified_islock(const uint256& locked_txid,
+                                          const std::vector<std::pair<uint256, uint32_t>>& inputs,
+                                          bool bad_signature = false)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (bad_signature) ++m_islock_revoked_bad_signature;
+        return revoke_unverified_islock_locked(locked_txid, inputs);
+    }
+
+    IslockRevoke revoke_unverified_islock_locked(const uint256& locked_txid,
+                                                 const std::vector<std::pair<uint256, uint32_t>>& inputs)
+    {
+        IslockRevoke r;
+        const bool kept = m_relay_locks.exclusion_only(locked_txid);
+        // No verified lock holds the txid: its relay-lane lock goes as a whole
+        // (one pass over its inputs); only verified-owned outpoints are
+        // looked at one by one, to point them back at the verified lock.
+        const bool whole = !kept && !m_verified_locks.has(locked_txid);
+        for (const auto& in : inputs) {
+            if (const uint256* v = m_verified_locks.owner(in)) {
+                const uint256 vt = *v;
+                const uint256* cur = m_relay_locks.owner(in);
+                if (cur == nullptr || *cur != vt) {
+                    // Its relay-lane copy may have left (count bound): back,
+                    // with the verified lock's positions.
+                    if (m_relay_locks.add(vt)) {
+                        const IslockStore::Lock* vl = m_verified_locks.find(vt);
+                        const auto mined    = vl ? vl->mined : std::nullopt;
+                        const auto conflict = vl ? vl->conflict : std::nullopt;
+                        if (mined)    m_relay_locks.set_mined(vt, *mined);
+                        if (conflict) m_relay_locks.set_conflict(vt, *conflict);
+                    }
+                    relay_claim_locked(vt, in, /*verified=*/true);
+                    ++r.g4_restored;
+                }
+                continue;
+            }
+            if (kept) continue;
+            if (whole) {
+                const uint256* cur = m_relay_locks.owner(in);
+                if (cur != nullptr && *cur == locked_txid) ++r.g4_cleared;
+            } else if (m_relay_locks.release(in, locked_txid)) {
+                ++r.g4_cleared;
+            }
+        }
+        if (whole && m_relay_locks.erase(locked_txid)) r.hold_restored = true;
+        return r;
+    }
+
+    // ── Unverifiable locks: the signing quorum is not held ───────────────
+    /// What keep_unverifiable_islock did.
+    struct UnverifiableLockKeep {
+        bool         kept{false};      // the relay-lane lock is exclusion-only now
+        bool         over_cap{false};  // its outpoints exceed MAX_UNVERIFIABLE_LOCK_OUTPOINTS
+        size_t       outpoints{0};     // the outpoints it keeps excluded (over_cap: it would)
+        size_t       released{0};      // exclusion-only locks the expiry or the sub-cap released
+        bool         released_self{false};   // this lock among them
+        IslockRevoke revoked;          // not kept: what was undone instead
+    };
+
+    /// The verifier could select no quorum we hold for this lock, and the
+    /// lock passed every check Dash Core runs before signature work
+    /// (islock_verify.hpp classify_islock: QuorumNotHeld). Such a lock names
+    /// an older cycle, or the previous cycle while our retained set is empty
+    /// (after a restart between rotations); valid locks arrive in both cases.
+    /// Dash Core refuses a block carrying a tx that conflicts with a lock it
+    /// holds (validation.cpp:2828-2846@v24.0.5, conflict-tx-lock), so the
+    /// relay-lane lock is kept EXCLUSION-ONLY:
+    ///   * its outpoint claims stay: the G4 guard keeps every spend of them by
+    ///     another txid out of templates;
+    ///   * its txid is not locked: no mining-hold short-circuit
+    ///     (islock_txid_known is false);
+    ///   * nothing in the verified store: no emit-gate belt, no forced
+    ///     refresh, no request for its tx.
+    /// It leaves as a relay-lane lock does (Lock lifetime below: a verified
+    /// ChainLock on a block of the active chain holding its tx, or spending
+    /// one of its outpoints with another tx; the relay-lane count bound),
+    /// when a verified lock takes its last outpoint, at the sub-cap
+    /// (MAX_UNVERIFIABLE_LOCK_OUTPOINTS, the oldest first), or once kept
+    /// longer than UNVERIFIABLE_LOCK_KEEP_SECS (expire_unverifiable_islocks).
+    /// A verified copy of it later locks it as usual (add_verified_islock).
+    ///
+    /// The lock claims every outpoint it names that the relay lane left alone
+    /// (one another lock holds is co-claimed: contested), and so does a later
+    /// copy naming the same txid with other outpoints, unless a verified lock
+    /// owns the outpoint.
+    ///
+    /// Not kept, and revoked as a refused lock instead: a verified lock holds
+    /// the txid (Dash Core keeps one lock per txid, instantsend/
+    /// instantsend.cpp:93-96@v24.0.5), the relay lane holds no outpoint for
+    /// it, or it would claim more than MAX_UNVERIFIABLE_LOCK_OUTPOINTS
+    /// outpoints (refused before anything is released; an exclusion-only lock
+    /// then keeps what it held).
+    UnverifiableLockKeep keep_unverifiable_islock(const uint256& locked_txid,
+                                                  const std::vector<std::pair<uint256, uint32_t>>& inputs,
+                                                  int64_t now = std::time(nullptr))
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        UnverifiableLockKeep r;
+        const IslockStore::Lock* l = m_relay_locks.find(locked_txid);
+        if (m_verified_locks.has(locked_txid) || l == nullptr) {
+            r.revoked = revoke_unverified_islock_locked(locked_txid, inputs);
+            return r;
+        }
+        const bool was_kept = m_relay_locks.exclusion_only(locked_txid);
+        if (was_kept && m_relay_locks.pinned(locked_txid)) {
+            // A read-back hold waiting for its slice: kept as it is, as one
+            // over the sub-cap; a copy adds no claims to it.
+            r.kept = true;
+            r.outpoints = l->inputs.size();
+            return r;
+        }
+        std::vector<std::pair<uint256, uint32_t>> extra;
+        for (const auto& in : inputs) {
+            if (l->inputs.count(in)) continue;
+            const uint256* v = m_verified_locks.owner(in);
+            if (v != nullptr && *v != locked_txid) continue;   // a verified lock owns it
+            extra.push_back(in);
+        }
+        r.outpoints = l->inputs.size() + extra.size();
+        if (r.outpoints > MAX_UNVERIFIABLE_LOCK_OUTPOINTS) {
+            r.over_cap = true;
+            if (was_kept) {
+                r.kept = true;
+                r.outpoints = l->inputs.size();
+            } else {
+                r.revoked = revoke_unverified_islock_locked(locked_txid, inputs);
+            }
+            return r;
+        }
+        for (const auto& in : extra) {
+            if (m_relay_locks.owner(in) != nullptr) {
+                m_relay_locks.co_claim(locked_txid, in);
+                continue;
+            }
+            while (m_relay_locks.outpoint_count() >= MAX_ISLOCK_OUTPOINTS)
+                if (!evict_relay_lock_locked(locked_txid)) break;
+            m_relay_locks.claim(locked_txid, in);
+        }
+        l = m_relay_locks.find(locked_txid);
+        if (l == nullptr || l->inputs.empty()) {
+            r.outpoints = 0;
+            r.revoked = revoke_unverified_islock_locked(locked_txid, inputs);
+            return r;
+        }
+        m_relay_locks.set_exclusion_only(locked_txid, now);
+        r.released = release_unverifiable_locks_locked(now);
+        if (const IslockStore::Lock* k = m_relay_locks.find(locked_txid)) {
+            r.kept = true;
+            r.outpoints = k->inputs.size();
+        } else {
+            r.released_self = true;
+        }
+        return r;
+    }
+
+    /// Release the exclusion-only locks kept longer than
+    /// UNVERIFIABLE_LOCK_KEEP_SECS at `now` (and any over the sub-cap).
+    /// Returns how many left.
+    size_t expire_unverifiable_islocks(int64_t now = std::time(nullptr))
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return release_unverifiable_locks_locked(now);
+    }
+
+    size_t unverifiable_lock_count() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_relay_locks.exclusion_only_count();
+    }
+    size_t unverifiable_lock_outpoints() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_relay_locks.exclusion_only_outpoints();
+    }
+    /// The relay-lane store keeps `txid` exclusion-only.
+    bool unverifiable_islock_kept(const uint256& txid) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_relay_locks.exclusion_only(txid);
+    }
+    /// An exclusion-only hold: when it was marked (seconds) and its adoption
+    /// order in the relay-lane store. A hold that left and came back differs
+    /// in one of them (the order always; the mark unless in the same second).
+    struct UnverifiableHold {
+        int64_t  marked_at{0};
+        uint64_t seq{0};
+        bool operator==(const UnverifiableHold&) const = default;
+    };
+    /// The exclusion-only hold of `txid`; nullopt when the relay-lane store
+    /// does not keep it exclusion-only.
+    std::optional<UnverifiableHold> unverifiable_islock_hold(const uint256& txid) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto at = m_relay_locks.exclusion_marked_at(txid);
+        const IslockStore::Lock* l = m_relay_locks.find(txid);
+        if (!at || l == nullptr) return std::nullopt;
+        return UnverifiableHold{*at, l->seq};
+    }
+    /// A read-back lock's exclusion-only hold waits for its slice: the
+    /// sub-cap release passes it over until unpin_restored_islock (the
+    /// expiry does not). The pin leaves with the hold.
+    void pin_restored_islock(const uint256& txid)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_relay_locks.pin_exclusion_only(txid, true);
+    }
+    void unpin_restored_islock(const uint256& txid)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_relay_locks.pin_exclusion_only(txid, false);
+    }
+    /// The exclusion-only hold of `txid` is pinned (pin_restored_islock).
+    bool restored_islock_pinned(const uint256& txid) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_relay_locks.pinned(txid);
+    }
+    /// Exclusion-only locks the expiry or the sub-cap released, in all.
+    uint64_t unverifiable_locks_released() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_unverifiable_released_expiry + m_unverifiable_released_cap;
+    }
+
+    /// The InstantSend lock stores' counts (/local_stats "islock"), read in
+    /// one go under the pool lock. Releases count exclusion-only locks.
+    struct IslockStats {
+        size_t   verified_held{0};        // verified locks held
+        size_t   unverified_kept{0};      // outpoints exclusion-only locks keep excluded
+        size_t   unverified_locks{0};     // exclusion-only locks
+        size_t   unverified_cap{0};       // MAX_UNVERIFIABLE_LOCK_OUTPOINTS
+        uint64_t released_chainlock{0};   // by a ChainLock (or the keep-lock depth, ChainLocks off)
+        uint64_t released_expiry{0};
+        uint64_t released_cap{0};
+        uint64_t released_relay_bound{0}; // by the relay-lane store's count bound
+        size_t   contested{0};            // contested outpoints
+        uint64_t revoked{0};              // locks revoked: bad signature against a held quorum
+    };
+    IslockStats islock_stats() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        IslockStats s;
+        s.verified_held      = m_verified_locks.lock_count();
+        s.unverified_kept    = m_relay_locks.exclusion_only_outpoints();
+        s.unverified_locks   = m_relay_locks.exclusion_only_count();
+        s.unverified_cap     = MAX_UNVERIFIABLE_LOCK_OUTPOINTS;
+        s.released_chainlock = m_unverifiable_released_chainlock;
+        s.released_expiry    = m_unverifiable_released_expiry;
+        s.released_cap       = m_unverifiable_released_cap;
+        s.released_relay_bound = m_unverifiable_released_relay_bound;
+        s.contested          = m_relay_locks.contested_count();
+        s.revoked            = m_islock_revoked_bad_signature;
+        return s;
+    }
+    /// The txid the G4 guard holds outpoint `op` locked to (the verified
+    /// entry first, then the relay-lane one); nullopt when none.
+    std::optional<uint256> islock_owner(const std::pair<uint256, uint32_t>& op) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (const uint256* v = m_verified_locks.owner(op)) return *v;
+        if (const uint256* t = m_relay_locks.owner(op)) return *t;
+        return std::nullopt;
+    }
+
+    /// Two or more unverified locks claim `op` for different txids, one of
+    /// them exclusion-only (the G4 guard refuses every spend of it unless a
+    /// verified lock owns it).
+    bool islock_contested(const std::pair<uint256, uint32_t>& op) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_relay_locks.contested(op);
+    }
+
+    /// Hold short-circuit probe (dashd IsLocked(txid) equivalent) for KATs
+    /// and diagnostics: the relay-lane store locks `txid` (an exclusion-only
+    /// lock does not).
+    bool islock_txid_known(const uint256& txid) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_relay_locks.is_locked(txid);
+    }
+
+    /// First tx of an already-built body that spends an outpoint a VERIFIED
+    /// islock assigns to a different txid (nullopt = none). `txids` parallel
+    /// to `txs` when available (DashWorkData m_txs / m_tx_hashes).
+    template <typename TxT>
+    std::optional<IslockConflict>
+    verified_islock_conflict_in(const std::vector<TxT>& txs,
+                                const std::vector<uint256>& txids) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_verified_locks.outpoint_count() == 0) return std::nullopt;
+        return first_islock_conflict(txs, txids,
+            [this](const std::pair<uint256, uint32_t>& op) -> std::optional<uint256> {
+                const uint256* t = m_verified_locks.owner(op);
+                if (t == nullptr) return std::nullopt;
+                return *t;
+            });
+    }
+
+    size_t verified_islock_outpoint_count() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_verified_locks.outpoint_count();
+    }
+
+    // ── Lock lifetime (Dash Core v24.0.5) ────────────────────────────────
+    /// A lock stays until the block that confirmed its tx, or a block spending
+    /// one of its inputs with another tx, is ChainLocked; leaving the pool, a
+    /// block connect and a count of newer locks no longer end it.
+    ///
+    ///   * record_lock_positions_for_block: a block on the active chain
+    ///     records itself on the locks whose tx it holds (`mined`) and on the
+    ///     locks an input of which it spends with another tx (`conflict`) —
+    ///     Dash Core WriteBlockISLocks (net_instantsend.cpp:543-580);
+    ///   * forget_lock_positions_off_chain: positions naming a block no longer
+    ///     on the active chain are cleared (RemoveBlockISLocks, :582-587); the
+    ///     block's re-connect records them again;
+    ///   * prune_confirmed_locks(H): on a verified ChainLock at H, the locks
+    ///     confirmed at or below H on the active chain leave
+    ///     (RemoveConfirmedInstantSendLocks, instantsend.cpp:537-563), and a
+    ///     lock whose input another tx spent there leaves with the locks
+    ///     built on it (RemoveConflictingLock, instantsend.cpp:361-371). With
+    ///     ChainLocks off the caller prunes, `conflicts` false, the locks
+    ///     confirmed at or below tip - nInstantSendKeepLock: only locks whose
+    ///     own tx is there (UpdatedBlockTip -> RemoveConfirmedInstantSendLocks,
+    ///     net_instantsend.cpp:520-535).
+    ///
+    /// Both stores follow it; the verified store's only other bound is a byte
+    /// cap (set_verified_lock_byte_cap), a safety bound reached only when
+    /// ChainLocks stop for a long time.
+
+    /// Record where block `at` confirms locked txs or spends locked outpoints.
+    /// The caller passes blocks on the active chain only.
+    void record_lock_positions_for_block(const dash::coin::BlockType& block, const ChainPos& at)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_relay_locks.empty() && m_verified_locks.empty()) return;
+        for (size_t i = 1; i < block.m_txs.size(); ++i) {   // the coinbase spends nothing
+            const auto& tx = block.m_txs[i];
+            const uint256 txid = dash_txid(tx);
+            for (IslockStore* s : {&m_relay_locks, &m_verified_locks}) {
+                if (s->has(txid)) s->set_mined(txid, at);
+                for (const auto& vin : tx.vin)
+                    for (const auto& c : s->claimants({vin.prevout.hash, vin.prevout.index}))
+                        if (c != txid) s->set_conflict(c, at);
+            }
+        }
+    }
+
+    /// What a prune or a position clear did (verified store; the relay-lane
+    /// store follows the same rule and is not counted).
+    struct LockPrune {
+        size_t confirmed{0};            // locks whose tx is in a ChainLocked block
+        size_t conflicting{0};          // locks another tx in such a block spends an input of
+        size_t chained{0};              // locks built on those (removed with them)
+        size_t positions_cleared{0};    // positions naming a block not on the active chain
+        std::vector<uint256> missing;   // locks whose tx is now neither pooled nor in a block on record
+    };
+
+    /// Prune the locks confirmed at or below `height` on the active chain
+    /// (`active_hash_at(h)` is the active chain's block hash at h), and, when
+    /// `conflicts` (a verified ChainLock), the locks an input of which another
+    /// tx spent there, with the locks built on them. Positions at or below
+    /// `height` naming a block not on the active chain are cleared instead.
+    /// No lookup: nothing is pruned. The lookup runs outside the pool lock (it
+    /// reads the header chain, which has its own).
+    LockPrune prune_confirmed_locks(uint32_t height,
+                                    const std::function<std::optional<uint256>(uint32_t)>& active_hash_at,
+                                    bool conflicts = true)
+    {
+        LockPrune r;
+        if (!active_hash_at) return r;
+        std::set<IslockStore::BlockKey> held, ring;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (const IslockStore* s : {&m_relay_locks, &m_verified_locks})
+                for (const auto& b : s->blocks(height)) held.insert(b);
+            if (held.empty()) return r;
+            ring_block_keys_locked(ring);
+        }
+        std::set<IslockStore::BlockKey> keys = held;
+        keys.insert(ring.begin(), ring.end());
+        const auto on_chain = lock_blocks_on_chain(keys, active_hash_at);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        bool cleared = false;
+        for (const auto& b : held)
+            if (!on_chain.count(b)) cleared |= clear_lock_block_locked(b, r);
+        // A lock whose position named a block off the active chain takes its
+        // on-chain block, when one is recorded.
+        if (cleared) rederive_lock_positions_locked(on_chain);
+        std::set<IslockStore::BlockKey> due;
+        for (const IslockStore* s : {&m_relay_locks, &m_verified_locks})
+            for (const auto& b : s->blocks(height))
+                if (on_chain.count(b)) due.insert(b);
+        const size_t kept_before = m_relay_locks.exclusion_only_count();
+        for (const auto& b : due) {
+            prune_lock_block_locked(m_relay_locks, b, nullptr, conflicts);
+            prune_lock_block_locked(m_verified_locks, b, &r, conflicts);
+        }
+        m_unverifiable_released_chainlock += kept_before - m_relay_locks.exclusion_only_count();
+        // A lock a re-derived position confirmed is no longer missing.
+        r.missing.erase(std::remove_if(r.missing.begin(), r.missing.end(),
+                                       [this](const uint256& t) {
+                                           const IslockStore::Lock* l = m_verified_locks.find(t);
+                                           return l == nullptr || l->mined.has_value();
+                                       }),
+                        r.missing.end());
+        return r;
+    }
+
+    /// Clear every lock position naming a block no longer on the active
+    /// chain, then give the locks without a position the recorded on-chain
+    /// block that holds their tx (or spends one of their inputs), if any. No
+    /// lookup: nothing changes (a position is only ever acted on after the
+    /// same check).
+    LockPrune forget_lock_positions_off_chain(
+        const std::function<std::optional<uint256>(uint32_t)>& active_hash_at)
+    {
+        LockPrune r;
+        if (!active_hash_at) return r;
+        std::set<IslockStore::BlockKey> held, ring;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_relay_locks.empty() && m_verified_locks.empty()) return r;
+            for (const IslockStore* s : {&m_relay_locks, &m_verified_locks})
+                for (const auto& b : s->blocks()) held.insert(b);
+            ring_block_keys_locked(ring);
+        }
+        std::set<IslockStore::BlockKey> keys = held;
+        keys.insert(ring.begin(), ring.end());
+        const auto on_chain = lock_blocks_on_chain(keys, active_hash_at);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const auto& b : held)
+            if (!on_chain.count(b)) clear_lock_block_locked(b, r);
+        rederive_lock_positions_locked(on_chain);
+        r.missing.erase(std::remove_if(r.missing.begin(), r.missing.end(),
+                                       [this](const uint256& t) {
+                                           const IslockStore::Lock* l = m_verified_locks.find(t);
+                                           return l == nullptr || l->mined.has_value();
+                                       }),
+                        r.missing.end());
+        return r;
+    }
+
+    /// Clear the lock positions block `at` recorded (the live lane refused
+    /// it: Dash Core rejects it, so it confirms nothing).
+    LockPrune forget_lock_positions_of_block(const ChainPos& at)
+    {
+        LockPrune r;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        clear_lock_block_locked(IslockStore::BlockKey{at.height, at.hash}, r);
+        return r;
+    }
+
+    /// A verified lock holds `txid`, and its tx is neither in the pool nor in
+    /// a block on record — what asking peers for it is for.
+    bool locked_tx_missing(const uint256& txid) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const IslockStore::Lock* l = m_verified_locks.find(txid);
+        return l != nullptr && !l->mined && !m_pool.count(txid);
+    }
+
+    /// The verified store's byte cap (default DEFAULT_VERIFIED_LOCK_BYTES).
+    void set_verified_lock_byte_cap(size_t bytes)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_verified_lock_byte_cap = bytes;
+    }
+    bool verified_islock_held(const uint256& txid) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_verified_locks.has(txid);
+    }
+    size_t verified_lock_count() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_verified_locks.lock_count();
+    }
+    size_t verified_lock_bytes() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_verified_locks.bytes();
+    }
+    size_t verified_locks_awaiting_chainlock() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_verified_locks.awaiting_chainlock_count();
+    }
+    size_t relay_lock_count() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_relay_locks.lock_count();
+    }
+    /// The block recorded as confirming lock `txid` (verified or relay-lane
+    /// store); nullopt when none, or no such lock.
+    std::optional<ChainPos> lock_mined_at(const uint256& txid, bool verified) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const IslockStore::Lock* l = (verified ? m_verified_locks : m_relay_locks).find(txid);
+        if (l == nullptr) return std::nullopt;
+        return l->mined;
+    }
+    /// Input-set elements both lock stores visited removing inputs, in all
+    /// (IslockStore::input_steps: one per removed input).
+    uint64_t lock_store_input_steps() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_relay_locks.input_steps() + m_verified_locks.input_steps();
+    }
+    /// Locks the verified store's byte cap evicted, in all.
+    uint64_t verified_locks_cap_evicted() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_verified_cap_evicted;
+    }
+
+    // ── Lock persistence (islock_persist.hpp) ────────────────────────────
+    /// The isdlock a held lock came from: its inputs in their signed order,
+    /// its cycleHash and signature, so that a saved lock can be verified
+    /// again when it is read back.
+    struct IslockProof {
+        std::vector<std::pair<uint256, uint32_t>> inputs;
+        uint256                                   cycle_hash;
+        std::array<uint8_t, 96>                   sig{};
+    };
+
+    /// Remember the isdlock behind a lock the verified store holds, or the
+    /// relay-lane store keeps exclusion-only (CoinStateMaintainer, after it
+    /// adopted or kept the lock). The map is bounded by its inputs, in two
+    /// parts: the isdlocks of verified locks by the verified store's
+    /// outpoints plus ISLOCK_PROOF_SLACK_INPUTS, the others by the
+    /// exclusion-only outpoints plus as many, so an exclusion-only hold
+    /// whose claims dropped never keeps a verified lock's isdlock out.
+    /// Proofs of locks no longer held are dropped once the map holds more
+    /// than twice the held locks plus ISLOCK_PROOF_SLACK entries, or its part
+    /// would go over its bound (looked for only when a lock left a store
+    /// since the last look, or one not held was remembered); a proof that
+    /// would still go over is not kept (its lock is not saved). Proofs of
+    /// locks no longer held are never saved. Returns whether it was kept.
+    bool remember_islock_proof(const uint256& txid, IslockProof proof)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (const auto old = m_islock_proofs.find(txid); old != m_islock_proofs.end())
+            forget_islock_proof_locked(old);
+        const bool verified = m_verified_locks.has(txid);
+        const size_t n = proof.inputs.size();
+        auto over = [&] {
+            return verified ? m_islock_proof_inputs_verified + n
+                                  > m_verified_locks.outpoint_count() + ISLOCK_PROOF_SLACK_INPUTS
+                            : m_islock_proof_inputs_kept + n
+                                  > m_relay_locks.exclusion_only_outpoints() + ISLOCK_PROOF_SLACK_INPUTS;
+        };
+        const size_t held = m_verified_locks.lock_count() + m_relay_locks.exclusion_only_count();
+        const uint64_t erased = m_verified_locks.erased() + m_relay_locks.erased();
+        const bool unheld_may_exist = m_islock_proof_unheld || erased != m_islock_proof_looked_at;
+        if (unheld_may_exist && (m_islock_proofs.size() + 1 > 2 * held + ISLOCK_PROOF_SLACK || over())) {
+            for (auto it = m_islock_proofs.begin(); it != m_islock_proofs.end();) {
+                if (m_verified_locks.has(it->first) || m_relay_locks.exclusion_only(it->first)) ++it;
+                else it = forget_islock_proof_locked(it);
+            }
+            m_islock_proof_looked_at = erased;
+            m_islock_proof_unheld = false;
+        }
+        if (over()) return false;
+        if (verified) {
+            m_islock_proof_verified.insert(txid);
+            m_islock_proof_inputs_verified += n;
+        } else {
+            m_islock_proof_inputs_kept += n;
+            if (!m_relay_locks.exclusion_only(txid)) m_islock_proof_unheld = true;
+        }
+        m_islock_proofs.emplace(txid, std::move(proof));
+        return true;
+    }
+    size_t islock_proof_count() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_islock_proofs.size();
+    }
+    /// The inputs the remembered isdlocks name, in all.
+    size_t islock_proof_inputs() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_islock_proof_inputs_verified + m_islock_proof_inputs_kept;
+    }
+
+    /// The locks to save: the verified store's locks in adoption order, then
+    /// the relay-lane store's exclusion-only locks in the order they were
+    /// marked, each with its positions and its proof; an exclusion-only lock
+    /// also with every outpoint it claims (the union of the copies that
+    /// named its txid). A lock without a proof is not saved.
+    std::vector<IslockRecord> islock_records() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto record = [this](const uint256& t, const IslockStore::Lock& l) -> std::optional<IslockRecord> {
+            const auto p = m_islock_proofs.find(t);
+            if (p == m_islock_proofs.end()) return std::nullopt;
+            IslockRecord r;
+            r.txid       = t;
+            r.inputs     = p->second.inputs;
+            r.cycle_hash = p->second.cycle_hash;
+            r.sig        = p->second.sig;
+            r.mined      = l.mined;
+            r.conflict   = l.conflict;
+            return r;
+        };
+        std::vector<std::pair<std::pair<int64_t, uint64_t>, IslockRecord>> verified, kept;
+        m_verified_locks.for_each([&](const uint256& t, const IslockStore::Lock& l) {
+            if (auto r = record(t, l)) verified.emplace_back(std::make_pair(int64_t{0}, l.seq), std::move(*r));
+        });
+        m_relay_locks.for_each([&](const uint256& t, const IslockStore::Lock& l) {
+            const auto at = m_relay_locks.exclusion_marked_at(t);
+            if (!at || l.inputs.empty()) return;
+            if (auto r = record(t, l)) {
+                r->exclusion_only = true;
+                r->marked_at      = *at;
+                r->claims.assign(l.inputs.begin(), l.inputs.end());
+                kept.emplace_back(std::make_pair(*at, l.seq), std::move(*r));
+            }
+        });
+        auto by_key = [](const auto& a, const auto& b) { return a.first < b.first; };
+        std::sort(verified.begin(), verified.end(), by_key);
+        std::sort(kept.begin(), kept.end(), by_key);
+        std::vector<IslockRecord> out;
+        out.reserve(verified.size() + kept.size());
+        for (auto& v : verified) out.push_back(std::move(v.second));
+        for (auto& k : kept) out.push_back(std::move(k.second));
+        return out;
+    }
+
+    /// Give lock `txid` the positions it was saved with, in either store that
+    /// holds it (a read-back lock; the caller checked the blocks are on the
+    /// active chain).
+    void restore_lock_positions(const uint256& txid, const std::optional<ChainPos>& mined,
+                                const std::optional<ChainPos>& conflict)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (IslockStore* s : {&m_relay_locks, &m_verified_locks}) {
+            if (!s->has(txid)) continue;
+            if (mined) s->set_mined(txid, *mined);
+            if (conflict) s->set_conflict(txid, *conflict);
+        }
+    }
+
+    /// A read-back lock the verifier refused: the outpoints the refused copy
+    /// names (`inputs`) leave its exclusion-only hold; the others, claimed by
+    /// other copies of the txid, stay until the hold's mark expires. The hold
+    /// leaves once it claims nothing. Nothing changes when the txid is not
+    /// held exclusion-only or a verified lock holds it. Returns the outpoints
+    /// released.
+    size_t release_refused_restored_islock(const uint256& txid,
+                                           const std::vector<std::pair<uint256, uint32_t>>& inputs)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_relay_locks.exclusion_only(txid) || m_verified_locks.has(txid)) return 0;
+        size_t n = 0;
+        for (const auto& op : inputs)
+            if (m_relay_locks.release(op, txid)) ++n;
+        const IslockStore::Lock* l = m_relay_locks.find(txid);
+        if (l != nullptr && l->inputs.empty()) m_relay_locks.erase(txid);
+        return n;
+    }
+
+    /// The feed-liveness tick (when a lock was last seen; 0 = never). A
+    /// read-back of saved locks leaves it as it was.
+    time_t islock_feed_seen_at() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_last_islock_seen;
+    }
+    void set_islock_feed_seen_at(time_t t)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_last_islock_seen = t;
     }
 
     void evict_expired()
@@ -2155,10 +3113,14 @@ public:
         m_time_index.clear();
         m_spent_outputs.clear();
         m_feerate_index.clear();
-        m_islock_outpoints.clear();
-        m_islock_order.clear();
-        m_islock_txids.clear();
-        m_islock_txid_order.clear();
+        m_relay_locks.clear();
+        m_verified_locks.clear();
+        m_islock_proofs.clear();
+        m_islock_proof_verified.clear();
+        m_islock_proof_inputs_verified = 0;
+        m_islock_proof_inputs_kept = 0;
+        m_islock_proof_unheld = false;
+        m_islock_proof_looked_at = m_verified_locks.erased() + m_relay_locks.erased();
         m_last_islock_seen = 0;
         m_fee_deltas.clear();
         m_fee_delta_order.clear();
@@ -2557,10 +3519,17 @@ public:
     //
     // Dash Core v24 (the embedded builder sets these from its own inputs):
     //   * types 10-12 (ProDisTx/ProUpShareTx/ProUpSharedRegTx) — admitted when
-    //     allow_v24_provider (DEPLOYMENT_V24 active for the block and the v24
-    //     fold armed: the template folds them, sml_special_fold.hpp); a
+    //     allow_v24_provider (DEPLOYMENT_V24 active for the block, the v24
+    //     fold armed and no --embedded-include-v24-provider-txs=false opt-out:
+    //     the template folds them, sml_special_fold.hpp); a
     //     ProDisTx may then spend its shared masternode's template-script
     //     collateral, the only spend Core allows of that coin;
+    //   * hold_non_legacy_protx — a type 1-4 tx is never selected unless its
+    //     payload parses with ProTx version 1 or 2 (is_v24_opt_out_protx:
+    //     version 3, shared registrations included, and any payload that does
+    //     not parse are held); set only by the
+    //     --embedded-include-v24-provider-txs=false opt-out under v24, so
+    //     every other mask leaves it as before;
     //   * type 7 (MNHF signal) — admitted when allow_mnhf (the builder runs
     //     Dash Core's CheckMNHFTx and the duplicate rule, mnhf_check.hpp);
     //   * v24_rules — the block's ContextualCheckTransaction type list is Core
@@ -2570,6 +3539,7 @@ public:
         bool allow_mn_types;      // types 1-4
         bool allow_locks;         // type 8
         bool allow_v24_provider;  // types 10-12 (only with v24_rules)
+        bool hold_non_legacy_protx;  // types 1-4 held unless parsed version 1/2
         bool allow_mnhf;          // type 7
         bool v24_rules;           // DEPLOYMENT_V24 active for the block
         // A single user-provided constructor (default exclude_special=false =>
@@ -2583,6 +3553,7 @@ public:
               allow_mn_types(false),
               allow_locks(false),
               allow_v24_provider(false),
+              hold_non_legacy_protx(false),
               allow_mnhf(false),
               v24_rules(false) {}
         constexpr bool admits(uint16_t tx_type) const {
@@ -2887,6 +3858,14 @@ public:
                 // for every type!=0; the partial embedded mask admits types
                 // 1-4, 7, 8 and (v24) 10-12, and 5/6/9 are never selected.
                 if (!special_mask.admits(e->tx.type)) { ok = false; break; }
+                // The v24 provider opt-out also holds every type 1-4 tx that is
+                // not in a legacy (version 1/2) ProTx format: version 3, shared
+                // registrations included, and any payload that does not parse
+                // (is_v24_opt_out_protx, fail closed). Dropping the member drops
+                // its package, so a child spending one of its outputs never
+                // rides either.
+                if (special_mask.hold_non_legacy_protx
+                    && is_v24_opt_out_protx(e->tx)) { ok = false; break; }
                 // An MNHF signal rides only in the shape Dash Core's signer
                 // builds: no inputs and no outputs (MNHFTxPayload::PrepareTx,
                 // evo/mnhftx.cpp:37-45). CheckTransaction lets a type-7 tx
@@ -2921,7 +3900,7 @@ public:
                 // Dash Core v24 shared-collateral template (04445348437551):
                 // a tx paying it never rides (shared_collateral.hpp), except
                 // a shared registration whose collateral output it is, under
-                // v24 with the provider fold armed
+                // v24 with the provider fold armed and no v24 provider opt-out
                 // (CheckSharedCollateralTemplateOutputs). A tx spending it is
                 // caught where the stale-input guard resolves each input's
                 // coin below.
@@ -2931,6 +3910,7 @@ public:
                         if (is_shared_collateral_script(out.scriptPubKey.m_data)) { pays_template = true; break; }
                     if (pays_template
                         && !(special_mask.v24_rules && special_mask.allow_mn_types
+                             && !special_mask.hold_non_legacy_protx
                              && is_shared_registration_collateral_only(e->tx))) {
                         ok = false;
                         break;
@@ -2974,7 +3954,8 @@ public:
                 //     always set here, so the same posture holds by
                 //     construction.
                 if (is_hold_active && !e->tx.vin.empty()
-                    && !m_islock_txids.count(e->txid)
+                    && !m_relay_locks.is_locked(e->txid)
+                    && !m_verified_locks.has(e->txid)
                     && now_ts - e->time_added < WAIT_FOR_ISLOCK_TIMEOUT_SECS) {
                     ok = false;
                     break;
@@ -2997,9 +3978,11 @@ public:
 
                     // G4: islock conflict — the outpoint is locked to a
                     // different txid; packing this tx is conflict-tx-lock.
-                    auto lk = m_islock_outpoints.find(opkey);
-                    if (lk != m_islock_outpoints.end()
-                        && lk->second != e->txid) {
+                    //     A VERIFIED entry outranks the relay-lane one
+                    //     (the emit gate's belt reads the verified map), and
+                    //     a contested outpoint refuses every spender unless a
+                    //     verified lock owns it (islock_g4_refuses).
+                    if (islock_g4_refuses(m_verified_locks, m_relay_locks, opkey, e->txid)) {
                         ok = false;
                         break;
                     }
@@ -3218,26 +4201,104 @@ public:
     }
 
 private:
-    // G4: bound on tracked islock outpoints (relay-fed, so untrusted input;
-    // FIFO eviction beyond this — see add_islock).
+    // G4: count bound on the relay-lane lock store (relay-fed, so untrusted
+    // input): at most this many locks and this many outpoints, evicting in
+    // the byte cap's order (add_islock_locked).
     static constexpr size_t MAX_ISLOCK_OUTPOINTS = 100'000;
+public:
+    // Exclusion-only (unverifiable) locks claim at most a quarter of the
+    // relay-lane store's outpoint bound, so three quarters always stay for
+    // the other relay-lane locks; at the sub-cap the oldest exclusion-only
+    // lock leaves first. Mainnet refused about 300 such locks per node after
+    // one rotation (one to a few inputs each), and a ChainLock releases each
+    // within minutes of its tx being mined.
+    static constexpr size_t MAX_UNVERIFIABLE_LOCK_OUTPOINTS = MAX_ISLOCK_OUTPOINTS / 4;
+    // A standard tx has at most MAX_STANDARD_TX_SIZE / 41 = 2,439 inputs
+    // (100,000 bytes, Dash Core policy/policy.h:27@v24.0.5; 41 bytes is the
+    // smallest input: outpoint 36, empty scriptSig 1, sequence 4), so a lock
+    // on a standard tx is never wider than the sub-cap.
+    static constexpr size_t MAX_STANDARD_TX_INPUTS = 100'000 / 41;
+    static_assert(MAX_STANDARD_TX_INPUTS == 2'439);
+    static_assert(MAX_UNVERIFIABLE_LOCK_OUTPOINTS > MAX_STANDARD_TX_INPUTS);
+    // How long an exclusion-only lock may stay: Dash Core's mempool expiry,
+    // DEFAULT_MEMPOOL_EXPIRY_HOURS = 336 (kernel/mempool_options.h:29@v24.0.5,
+    // applied by LimitMempoolSize, validation.cpp:401; DEFAULT_EXPIRY_SECS
+    // here). Dash Core expires a tx whose lock it does not hold after that
+    // long; a tx whose lock it holds is pinned until mined (txmempool.cpp:
+    // 2050-2057), and once mined, the ChainLock on its block releases the
+    // exclusion here first.
+    static constexpr int64_t UNVERIFIABLE_LOCK_KEEP_SECS = 336 * 3600;
+private:
 
     mutable std::mutex                                 m_mutex;
     std::map<uint256, MempoolEntry>                    m_pool;
     std::multimap<time_t, uint256>                     m_time_index;
     std::map<std::pair<uint256, uint32_t>, uint256>    m_spent_outputs;
+    // prove_chain_coin calls (chain_coin_proofs()); a relaxed counter, read by
+    // the emit gate around one fold on the same thread.
+    mutable std::atomic<uint64_t>                      m_chain_coin_proofs{0};
     // Step 2: feerate-sorted index. greater<double> means begin() =
     // highest feerate, so iteration is best-first.
     std::set<FeeKey>                                   m_feerate_index;
-    // G4: outpoint → txid holding the InstantSend lock on it, plus FIFO
-    // insertion order for bounded eviction.
-    std::map<std::pair<uint256, uint32_t>, uint256>    m_islock_outpoints;
-    std::deque<std::pair<uint256, uint32_t>>           m_islock_order;
-    // IS mining-safety hold: txids holding a known islock (dashd
-    // IsLocked(txid)) — such a tx bypasses the 10-minute hold. Same bounded-
-    // FIFO posture as the outpoint map (relay is untrusted input).
-    std::set<uint256>                                  m_islock_txids;
-    std::deque<uint256>                                m_islock_txid_order;
+    // G4 + IS mining-safety hold: the InstantSend lock stores
+    // (islock_store.hpp). Each maps a locked txid to its inputs and its place
+    // in the chain, and an outpoint to the txid locked to it; a txid held by
+    // either store bypasses the 10-minute hold (dashd IsLocked(txid)).
+    //   * m_relay_locks: every lock the relay lane saw (unverified), count-
+    //     bounded (MAX_ISLOCK_OUTPOINTS, evicting in the byte cap's order);
+    //   * m_verified_locks: the locks adopted through the BLS-VERIFIED lane
+    //     only (add_verified_islock). Drives the emit belt and the forced
+    //     refresh; revoke_unverified_islock never strips a txid it holds.
+    // Both live until the confirming block is ChainLocked (Lock lifetime).
+    // The verified locks and the exclusion-only ones outlive a restart
+    // through the lock file (islock_records; islock_persist.hpp).
+    IslockStore                                        m_relay_locks;
+    IslockStore                                        m_verified_locks;
+    // The isdlocks behind the held locks (remember_islock_proof), for the
+    // lock file; at most twice the held locks plus ISLOCK_PROOF_SLACK.
+    static constexpr size_t                            ISLOCK_PROOF_SLACK = 1024;
+    // and at most the inputs the held locks claim plus this many (about
+    // 3.6 MB of outpoints).
+    static constexpr size_t                            ISLOCK_PROOF_SLACK_INPUTS = 100'000;
+    std::map<uint256, IslockProof>                     m_islock_proofs;
+    std::set<uint256>                                  m_islock_proof_verified;   // kept for a verified lock
+    size_t                                             m_islock_proof_inputs_verified{0};
+    size_t                                             m_islock_proof_inputs_kept{0};
+    // A proof of a lock not held may be in the map: one was remembered for a
+    // txid not held, or a lock left a store since the last look (the stores'
+    // erased() sum then).
+    bool                                               m_islock_proof_unheld{false};
+    uint64_t                                           m_islock_proof_looked_at{0};
+    /// Drop the remembered isdlock at `it`; returns the next entry.
+    std::map<uint256, IslockProof>::iterator forget_islock_proof_locked(
+        std::map<uint256, IslockProof>::iterator it)
+    {
+        const size_t n = it->second.inputs.size();
+        if (m_islock_proof_verified.erase(it->first)) m_islock_proof_inputs_verified -= n;
+        else m_islock_proof_inputs_kept -= n;
+        return m_islock_proofs.erase(it);
+    }
+    // The verified store's byte cap: a safety bound, not the lifetime rule.
+    // Dash Core signers stop locking once locked txs take half of a default
+    // mempool (250 MB of Core's memory accounting, instantsend/signing.cpp:
+    // 360-369@v24.0.5 GetLockFeeFloor), about 180k typical txs network-wide.
+    // A two-input lock costs ~0.74 KB here (IslockStore::kLockBytes +
+    // 2 * kInputBytes), so the cap holds ~180k of them: the network's whole
+    // locked unconfirmed set at that bound. At the cap the locks awaiting a
+    // ChainLock leave first, deepest first, then the oldest unconfirmed ones.
+    static constexpr size_t DEFAULT_VERIFIED_LOCK_BYTES = 128ULL * 1024 * 1024;
+    size_t                                             m_verified_lock_byte_cap{DEFAULT_VERIFIED_LOCK_BYTES};
+    uint64_t                                           m_verified_cap_evicted{0};
+    uint64_t                                           m_relay_locks_evicted{0};
+    uint64_t                                           m_unverifiable_released_chainlock{0};
+    uint64_t                                           m_unverifiable_released_expiry{0};
+    uint64_t                                           m_unverifiable_released_cap{0};
+    uint64_t                                           m_unverifiable_released_relay_bound{0};
+    uint64_t                                           m_islock_revoked_bad_signature{0};
+    // Cap evictions not yet reported, and when the last WARN line went out.
+    size_t                                             m_cap_unlogged_awaiting{0};
+    size_t                                             m_cap_unlogged_unconfirmed{0};
+    time_t                                             m_cap_warn_at{0};
     // W5-B: dashd mapDeltas — txid → prioritisation delta (duffs), recorded
     // pre-admission and applied on ANY later admission; bounded FIFO (relay
     // is untrusted input), pruned on block confirm.
@@ -3717,7 +4778,8 @@ private:
     // an outpoint another recorded block also spent).
     struct RecentSpendBlock {
         std::optional<ChainPos>                    pos;
-        std::vector<std::pair<uint256, uint32_t>>  spent;
+        std::vector<std::pair<uint256, uint32_t>>  spent;   // sorted
+        std::vector<uint256>                       txids;   // non-coinbase, sorted
     };
     using RecentSpendBlocks = std::deque<RecentSpendBlock>;
     std::map<std::pair<uint256, uint32_t>, uint32_t>  m_recent_chain_spends;
@@ -3729,9 +4791,15 @@ private:
     {
         RecentSpendBlock rec;
         rec.pos = at;
-        for (size_t i = 1; i < block.m_txs.size(); ++i)   // the coinbase spends nothing
+        for (size_t i = 1; i < block.m_txs.size(); ++i) {   // the coinbase spends nothing
             for (const auto& in : block.m_txs[i].vin)
                 rec.spent.emplace_back(in.prevout.hash, in.prevout.index);
+            rec.txids.push_back(dash_txid(block.m_txs[i]));
+        }
+        // Sorted, so a lock adopted after its tx (or a conflicting one) was
+        // mined finds that block (position_from_recent_blocks_locked).
+        std::sort(rec.spent.begin(), rec.spent.end());
+        std::sort(rec.txids.begin(), rec.txids.end());
         for (const auto& op : rec.spent) ++m_recent_chain_spends[op];
         m_recent_chain_spend_count += rec.spent.size();
         m_recent_chain_spend_blocks.push_back(std::move(rec));
@@ -3751,6 +4819,239 @@ private:
         }
         m_recent_chain_spend_count -= blk->spent.size();
         return m_recent_chain_spend_blocks.erase(blk);
+    }
+
+    // ── lock lifetime helpers (under m_mutex) ────────────────────────────
+
+    /// Evict one relay-lane lock other than `keep` (count bound), in the
+    /// byte cap's order.
+    bool evict_relay_lock_locked(const uint256& keep)
+    {
+        const auto candidate = m_relay_locks.eviction_candidate(keep);
+        if (!candidate) return false;
+        if (m_relay_locks.exclusion_only(*candidate)) ++m_unverifiable_released_relay_bound;
+        m_relay_locks.erase(*candidate);
+        ++m_relay_locks_evicted;
+        return true;
+    }
+
+    /// Point `op` at relay-lane lock `txid`. For a VERIFIED lock, every other
+    /// claim on `op` yields first: an exclusion-only lock leaves whole, any
+    /// other claim on a contested `op` is dropped, and the mark goes.
+    void relay_claim_locked(const uint256& txid, const std::pair<uint256, uint32_t>& op,
+                            bool verified)
+    {
+        if (verified) {
+            for (const auto& c : m_relay_locks.claimants(op)) {
+                if (c == txid) continue;
+                if (m_relay_locks.exclusion_only(c)) m_relay_locks.erase(c);
+                else if (m_relay_locks.contested(op)) m_relay_locks.release(op, c);
+            }
+        }
+        m_relay_locks.claim(txid, op);
+        if (verified) m_relay_locks.settle(op);
+    }
+
+    /// Release exclusion-only locks, the oldest first: those kept longer than
+    /// UNVERIFIABLE_LOCK_KEEP_SECS at `now` (strictly older, as Dash Core's
+    /// CTxMemPool::Expire), then any over MAX_UNVERIFIABLE_LOCK_OUTPOINTS.
+    /// No other lock leaves here.
+    size_t release_unverifiable_locks_locked(int64_t now)
+    {
+        size_t n = 0;
+        while (const auto o = m_relay_locks.oldest_exclusion_only()) {
+            if (!(o->marked_at < now - UNVERIFIABLE_LOCK_KEEP_SECS)) break;
+            m_relay_locks.erase(o->txid);
+            ++m_unverifiable_released_expiry;
+            ++n;
+        }
+        // Over the sub-cap: the oldest first, read-back holds waiting for
+        // their slice passed over (they claim at most half of it).
+        while (m_relay_locks.exclusion_only_outpoints() > MAX_UNVERIFIABLE_LOCK_OUTPOINTS) {
+            const auto o = m_relay_locks.oldest_unpinned_exclusion_only();
+            if (!o) break;
+            m_relay_locks.erase(o->txid);
+            ++m_unverifiable_released_cap;
+            ++n;
+        }
+        return n;
+    }
+
+    /// Hold the verified store under its byte cap: the locks awaiting a
+    /// ChainLock leave first, deepest (lowest position height) first, ties by
+    /// adoption order; then the oldest unconfirmed ones (`keep`, the lock just
+    /// adopted, never). One WARN line a minute at most, naming the counts.
+    size_t enforce_verified_lock_cap_locked(const uint256& keep)
+    {
+        size_t n = 0;
+        while (m_verified_locks.bytes() > m_verified_lock_byte_cap) {
+            const auto candidate = m_verified_locks.eviction_candidate(keep);
+            if (!candidate) break;
+            const IslockStore::Lock* l = m_verified_locks.find(*candidate);
+            if (l != nullptr && l->awaiting_chainlock()) ++m_cap_unlogged_awaiting;
+            else                                         ++m_cap_unlogged_unconfirmed;
+            m_verified_locks.erase(*candidate);
+            ++n;
+        }
+        if (n == 0) return 0;
+        m_verified_cap_evicted += n;
+        const time_t now = std::time(nullptr);
+        if (m_cap_warn_at == 0 || now - m_cap_warn_at >= 60) {
+            LOG_WARNING << "[MEMPOOL] verified InstantSend lock store at its cap of "
+                        << m_verified_lock_byte_cap << " bytes: evicted "
+                        << m_cap_unlogged_awaiting << " lock(s) awaiting a ChainLock and "
+                        << m_cap_unlogged_unconfirmed << " unconfirmed lock(s) since the last"
+                           " line; holding " << m_verified_locks.lock_count() << " lock(s), "
+                        << m_verified_locks.bytes() << " bytes";
+            m_cap_unlogged_awaiting = 0;
+            m_cap_unlogged_unconfirmed = 0;
+            m_cap_warn_at = now;
+        }
+        return n;
+    }
+
+    /// A lock adopted after a recorded block already holds its tx (or spends
+    /// one of its inputs with another tx) takes that block as its position,
+    /// as Dash Core records the mined height of a lock whose tx it finds in a
+    /// block (net_instantsend.cpp:384-398@v24.0.5): the newest such block;
+    /// `mined` when that block holds the tx. An input no recorded block
+    /// spends (m_recent_chain_spends) costs one lookup; only the others scan
+    /// the recorded blocks.
+    void position_from_recent_blocks_locked(IslockStore& s, const uint256& txid)
+    {
+        const IslockStore::Lock* l = s.find(txid);
+        if (l == nullptr || l->awaiting_chainlock()) return;
+        const auto& ring = m_recent_chain_spend_blocks;
+        const size_t none = ring.size();
+        auto newest = [&](auto&& holds) {
+            for (size_t i = ring.size(); i-- > 0;)
+                if (ring[i].pos && holds(ring[i])) return i;
+            return none;
+        };
+        const size_t at_tx = newest([&](const RecentSpendBlock& b) {
+            return std::binary_search(b.txids.begin(), b.txids.end(), txid);
+        });
+        size_t at_spend = none;
+        for (const auto& op : l->inputs) {
+            if (!m_recent_chain_spends.count(op)) continue;
+            const size_t i = newest([&](const RecentSpendBlock& b) {
+                return std::binary_search(b.spent.begin(), b.spent.end(), op);
+            });
+            if (i != none && (at_spend == none || i > at_spend)) at_spend = i;
+        }
+        if (at_tx != none && (at_spend == none || at_tx >= at_spend))
+            s.set_mined(txid, *ring[at_tx].pos);
+        else if (at_spend != none)
+            s.set_conflict(txid, *ring[at_spend].pos);
+    }
+
+    /// Positions for the locks that have none, from the recorded blocks the
+    /// active chain holds (`on_chain`): what record_lock_positions_for_block
+    /// would have recorded had each block connected while active (a body
+    /// that arrived while another block held its height, or a position that
+    /// named a block the chain no longer holds). Only on-chain blocks are
+    /// used, so every position names a block of the active chain.
+    void rederive_lock_positions_locked(const std::set<IslockStore::BlockKey>& on_chain)
+    {
+        for (const auto& b : m_recent_chain_spend_blocks) {
+            if (!b.pos || !on_chain.count({b.pos->height, b.pos->hash})) continue;
+            for (IslockStore* s : {&m_relay_locks, &m_verified_locks}) {
+                if (s->empty()) continue;
+                for (const auto& t : b.txids) {
+                    const IslockStore::Lock* l = s->find(t);
+                    if (l != nullptr && !l->mined) s->set_mined(t, *b.pos);
+                }
+                for (const auto& op : b.spent) {
+                    for (const auto& w : s->claimants(op)) {
+                        const IslockStore::Lock* l = s->find(w);
+                        if (l == nullptr || l->awaiting_chainlock()) continue;
+                        if (std::binary_search(b.txids.begin(), b.txids.end(), w)) continue;   // its own spend
+                        s->set_conflict(w, *b.pos);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The recorded blocks' positions (for an on-chain lookup).
+    void ring_block_keys_locked(std::set<IslockStore::BlockKey>& out) const
+    {
+        for (const auto& b : m_recent_chain_spend_blocks)
+            if (b.pos) out.insert({b.pos->height, b.pos->hash});
+    }
+
+    /// Which of `blocks` the active chain holds; runs WITHOUT m_mutex.
+    static std::set<IslockStore::BlockKey> lock_blocks_on_chain(
+        const std::set<IslockStore::BlockKey>& blocks,
+        const std::function<std::optional<uint256>(uint32_t)>& active_hash_at)
+    {
+        std::set<IslockStore::BlockKey> on_chain;
+        for (const auto& b : blocks)
+            if (const auto h = active_hash_at(b.first); h && *h == b.second)
+                on_chain.insert(b);
+        return on_chain;
+    }
+
+    /// Block `b` is ChainLocked (or nInstantSendKeepLock deep with ChainLocks
+    /// off) on the active chain: the locks it confirms leave. When
+    /// `conflicts` (ChainLocked only), a lock an input of which another tx
+    /// there spends leaves with the locks built on it (Dash Core
+    /// RemoveConflictingLock -> CInstantSendDb::RemoveChainedInstantSendLocks,
+    /// instantsend/db.cpp:348-389@v24.0.5).
+    void prune_lock_block_locked(IslockStore& s, const IslockStore::BlockKey& b, LockPrune* r,
+                                 bool conflicts)
+    {
+        const ChainPos at{b.first, b.second};
+        for (const auto& a : s.at_block(b)) {
+            const IslockStore::Lock* l = s.find(a.txid);
+            if (l == nullptr) continue;   // left already, as a lock built on another
+            if (l->mined && *l->mined == at) {
+                s.erase(a.txid);
+                if (r) ++r->confirmed;
+            } else if (conflicts && l->conflict && *l->conflict == at) {
+                const size_t chained = remove_chained_locks_locked(s, a.txid);
+                if (r) { ++r->conflicting; r->chained += chained; }
+            }
+        }
+    }
+
+    /// Remove lock `txid` and every lock built on it (their inputs spend its
+    /// outputs, recursively). Returns how many locks were built on it.
+    static size_t remove_chained_locks_locked(IslockStore& s, const uint256& txid)
+    {
+        size_t n = 0;
+        std::vector<uint256> stack{txid};
+        std::set<uint256> seen{txid};
+        while (!stack.empty()) {
+            const uint256 parent = stack.back();
+            stack.pop_back();
+            for (const auto& child : s.children_of(parent)) {
+                if (!s.erase(child)) continue;
+                ++n;
+                if (seen.insert(child).second) stack.push_back(child);
+            }
+        }
+        s.erase(txid);
+        return n;
+    }
+
+    /// Block `b` is not on the active chain: forget the positions it gave.
+    /// A verified lock that so loses its confirming block, and whose tx is not
+    /// in the pool, is reported missing (the caller asks peers for the tx),
+    /// unless its tx is never asked for (Lock::ask_for_tx, a drained lock).
+    /// Returns whether any position was cleared (either store).
+    bool clear_lock_block_locked(const IslockStore::BlockKey& b, LockPrune& r)
+    {
+        const bool relay = !m_relay_locks.at_block(b).empty();
+        const bool verified = !m_verified_locks.at_block(b).empty();
+        m_relay_locks.clear_block(b);
+        for (const auto& txid : m_verified_locks.clear_block(b)) {
+            ++r.positions_cleared;
+            const IslockStore::Lock* l = m_verified_locks.find(txid);
+            if (l != nullptr && !l->mined && !m_pool.count(txid) && l->ask_for_tx)
+                r.missing.push_back(txid);
+        }
+        return relay || verified;
     }
 
     void remove_tx_locked(const uint256& txid)

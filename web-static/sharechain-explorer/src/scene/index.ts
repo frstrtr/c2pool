@@ -44,3 +44,12 @@ export type {
   SpecialAddresses, MinerDatum, MinerFacts, TooltipLine,
 } from './views/pplns-model.js';
 export { hash160OfAddress } from './views/address-hash.js';
+export { loadPplnsSnapshot, mergedSymbolOf, coalesce } from './views/pplns-feed.js';
+export type { PayoutSource, LoadedSnapshot } from './views/pplns-feed.js';
+export { createGridLayout } from './layouts/grid.js';
+export type { GridOptions, GridLayoutPlugin } from './layouts/grid.js';
+export { mountSharechainGrid, parseCssColor, hourAxisLabels, keyOfShare, BLOCK_MARK } from './views/sharechain-grid.js';
+export type { SharechainGrid, SharechainGridOptions, GridShare, BlockKind } from './views/sharechain-grid.js';
+export { OFF_CHAIN_FILL, OFF_CHAIN_MARK } from './views/sharechain-grid.js';
+export { offChainBlocks, withOffChainCells, offChainLines, isOffChainCell, safeExplorerUrl } from './views/offchain.js';
+export type { BlockRow, OffChainCell } from './views/offchain.js';

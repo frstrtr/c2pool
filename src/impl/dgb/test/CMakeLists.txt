@@ -34,7 +34,16 @@ if (BUILD_TESTING AND GTest_FOUND)
     # at m_max_known_txs over N shares via the clean_tracker IO-phase evictor,
     # plus a node.cpp source guard (reads DGB_NODE_SRC) that the live call
     # exists. RED on the pre-fix tree. Same folding rule.
-    add_executable(dgb_share_test share_test.cpp known_txs_retention_test.cpp broadcast_gate_test.cpp race913_lock_guard_test.cpp share_remove_owns_data_test.cpp sharechain_bootstrap_test.cpp restart_reorg_supersede_test.cpp legacy_addrme_self_probe_test.cpp mint_follows_autoratchet_test.cpp version_switch_floor_test.cpp self_connection_ban_test.cpp known_txs_evict_wiring_test.cpp)
+    #
+    # listen_port_guard_test.cpp (#925 part b): builds a REAL dgb::Node, puts it
+    # through the real core::Server::listen() bind-failure path, and drives the
+    # real NodeImpl::handle_version: a failed bind must not drop the handshake and
+    # must send no addrme (canonical p2p.py:113). Same folding rule.
+    # merged_payout_hash_memo_test.cpp: the compute_merged_payout_hash memo
+    # against the direct computation (forests, the chain_len cap, the job
+    # producer's sessions, threads). Same folding rule.
+    # remembered_txs_cap_test.cpp: per-peer remembered-tx byte cap (LTC #1586 port). Same folding rule.
+    add_executable(dgb_share_test share_test.cpp known_txs_retention_test.cpp broadcast_gate_test.cpp race913_lock_guard_test.cpp share_remove_owns_data_test.cpp sharechain_bootstrap_test.cpp restart_reorg_supersede_test.cpp legacy_addrme_self_probe_test.cpp mint_follows_autoratchet_test.cpp version_switch_floor_test.cpp self_connection_ban_test.cpp known_txs_evict_wiring_test.cpp listen_port_guard_test.cpp merged_payout_hash_memo_test.cpp remembered_txs_cap_test.cpp one_link_per_peer_test.cpp ingest_lock_discipline_test.cpp)
     target_link_libraries(dgb_share_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb
@@ -143,7 +152,10 @@ if (BUILD_TESTING AND GTest_FOUND)
     # (tx analog of wire_header_ingest). Compiles the tx serialization codec, so
     # it links the full dgb_coin SCC set rather than the scrypt-only guard set.
     # MUST also be in BOTH build.yml --target allowlists (#143 NOT_BUILT trap).
-    add_executable(dgb_mempool_ingest_test mempool_ingest_test.cpp)
+    # mempool_body_test.cpp: select_mempool_body (coin/mempool_body.hpp), the
+    # job body from the embedded mempool, over the real Mempool and its
+    # in-memory UTXO view. Folded into this target (no new executable).
+    add_executable(dgb_mempool_ingest_test mempool_ingest_test.cpp mempool_body_test.cpp)
     target_link_libraries(dgb_mempool_ingest_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum
@@ -339,13 +351,37 @@ if (BUILD_TESTING AND GTest_FOUND)
     # the IWorkSource contract + real-now surface (config/atomics/workers).
     # Links dgb_stratum + the same proven SCC set as the sibling dgb tests.
     # MUST also be in the build.yml --target allowlist (#143 NOT_BUILT trap).
-    add_executable(dgb_work_source_test work_source_test.cpp)
+    # aux_doge_payout_provider_test.cpp: --merged DOGE pays (provider registered,
+    # non-empty commitment in the DGB coinbase, PPLNS + merged-address outputs,
+    # the single-P2PKH fallback address, has_merged_chain() login paths, and
+    # no binding / byte-identical coinbase without --merged). Same folding rule.
+    # stratum_best_share_test.cpp / stratum_job_rig_test.cpp: the stratum jobs
+    # build on the node's best share (locked cell, one best-change hook) and a
+    # miner is never served the stub coinbase (real core::StratumServer rig).
+    # merged_pseudoshare_test.cpp: the DOGE check of a submission that is not a pool share (check_merged_submission).
+    # coin_peer_pool_test.cpp: the coin peer pool (pin, won-block relay, per-peer header score, body check).
+    # explorer_api_test.cpp: the read-only /api/explorer over a loopback web server (explorer.py parity, off = 404, kept bodies).
+    add_executable(dgb_work_source_test work_source_test.cpp aux_doge_payout_provider_test.cpp
+                   stratum_best_share_test.cpp stratum_job_rig_test.cpp
+                   mint_round_trip_test.cpp doge_p2sh_split_test.cpp
+                   main_dgb_wiring_test.cpp dormant_chain_revive_test.cpp mint_retry_test.cpp
+                   v35_address_test.cpp pplns_v35_order_test.cpp v35_hold_test.cpp share_version_set_test.cpp
+                   v35_share_info_test.cpp oracle_vectors_test.cpp start_difficulty_test.cpp
+                   v35_pplns_address_test.cpp store_rules_epoch_test.cpp
+                   stratum_work_gate_test.cpp sharechain_stats_test.cpp mutant_pins_test.cpp
+                   header_link_test.cpp dashboard_sharechain_test.cpp tx_inclusion_test.cpp
+                   gbt_poller_test.cpp network_plan_test.cpp stratum_won_block_test.cpp merged_pseudoshare_test.cpp
+                   coin_dial_in_flight_test.cpp found_block_rules_test.cpp hash_link_state_test.cpp coin_peer_pool_test.cpp
+                   explorer_api_test.cpp)
     target_link_libraries(dgb_work_source_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum
         c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage
         dgb_coin pool sharechain
         nlohmann_json::nlohmann_json)
+    # main_dgb_wiring_test reads main_dgb.cpp (source guard of the live wiring).
+    target_compile_definitions(dgb_work_source_test PRIVATE
+        DGB_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../../../c2pool/main_dgb.cpp")
     gtest_add_tests(dgb_work_source_test "" AUTO)
 
     # dgb_template_builder_test: guards the build_work_template SSOT
@@ -472,13 +508,16 @@ if (BUILD_TESTING AND GTest_FOUND)
     # CoinNode::submit_block_hex !m_rpc guard + embedded WorkView slice are
     # build- and run-verified. Pins the external-digibyted RPC fallback half of
     # the won-block dispatch (web_server -> ICoinNode::submit_block_hex).
-    add_executable(dgb_coin_node_seam_test coin_node_seam_test.cpp)
+    # rpc_send_mutex_test: NodeRPC serves one request at a time on its one stream.
+    add_executable(dgb_coin_node_seam_test coin_node_seam_test.cpp rpc_send_mutex_test.cpp)
     target_link_libraries(dgb_coin_node_seam_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb
         c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage
         dgb_coin pool sharechain)
     gtest_add_tests(dgb_coin_node_seam_test "" AUTO)
+    # The two-thread NodeRPC KAT fails fast rather than at ctest's 1500 s default.
+    set_tests_properties(DgbNodeRpc.TwoThreadsGetTheirOwnRepliesOnOneConnection PROPERTIES TIMEOUT 60)
 
     # --- coin-peer emergency-fallback RE-ARM (never-re-arm defect fix) ------
     # Pins coin/coin_peer_manager.hpp's emergency re-arm state machine
@@ -552,10 +591,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # header_chain_test (real scrypt, not synthetic) -- header-only u256, no core
     # / no dgb OBJECT lib, the standalone-guard discipline dgb_arith256.hpp keeps.
     # Same target name, so it stays in BOTH build.yml --target allowlists.
-    add_executable(dgb_scrypt_pow_test scrypt_pow_test.cpp ${_dgb_scrypt_tus})
+    # algo_pow_test.cpp: the five algos' PoW hashes (crypto/dgb_pow.hpp) on
+    # real DigiByte headers; dgb_pow takes SHA-256 / scrypt from these TUs.
+    add_executable(dgb_scrypt_pow_test scrypt_pow_test.cpp algo_pow_test.cpp ${_dgb_scrypt_tus})
     target_include_directories(dgb_scrypt_pow_test PRIVATE ${CMAKE_SOURCE_DIR}/src/btclibs)
     target_link_libraries(dgb_scrypt_pow_test PRIVATE
-        GTest::gtest_main GTest::gtest)
+        dgb_pow GTest::gtest_main GTest::gtest)
     gtest_add_tests(dgb_scrypt_pow_test "" AUTO)
 
     # --- Stage 4b/4c: DGB-Scrypt nonce grinder (coin/nonce_grinder.hpp) -------

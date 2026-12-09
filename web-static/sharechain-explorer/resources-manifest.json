@@ -1,6 +1,6 @@
 {
   "version": "0.1.0-alpha",
-  "generated": "2026-11-15T09:01:32.246Z",
+  "generated": "2026-11-16T20:12:25.287Z",
   "files": [
     "layout.js",
     "pplns-view.js",
@@ -20,10 +20,10 @@
     "layout.js.map": "sha384-uJB6MoaokCgUadLKQ8f8iKypssZ9gfnzJKBp/JxA9lfdvmFn9Fb0Df8gxqcOaGYr",
     "pplns-view.js": "sha384-NjHhKQeff+IRCogCuPAheyw+SjqO4kJ+d8/vJ8MnonqacLoEKT31DFXX7NnzIpJj",
     "pplns-view.js.map": "sha384-u0IcyEfgptNxkEzoFtHXIKk1MA4WzxqgqXIZ/lwyRwl6iYgWFux92qYuSSyhi8a5",
-    "scene.js": "sha384-ESyRTPV1BMncxoBaOxKD7vlX4g0qgjU1n91aq/RNpMuhUbaPsYhkOpRU2i578ckO",
-    "scene.js.map": "sha384-tIaUSF5dcoJpQXM4I6JOzgXn/R2Bf+ramd1iD5dQZs1YJtS0eB2T54ROFMcdOxW7",
-    "sharechain-explorer.js": "sha384-Cd+mPoxbPf7Rgr+HZMEQseZe2dNCzIBGfjumQVI+1NR8V+KBVjL4GFEXTRuYj4vL",
-    "sharechain-explorer.js.map": "sha384-TzMou8LfXcyr6VerM67KkFnFXH72UaBuNP/Jx+iExmKedERhv//HRd/e7oEafuHg",
+    "scene.js": "sha384-vQa0JjZSxu5nlLALtFn/wtZOiu4mz9+5hvW5uMYpnrHqlQuKDiwaxILBDjdshYhQ",
+    "scene.js.map": "sha384-jhtoykjZDayAkM+XMQ3E1ZrRg2y0jn5TGp62G6iHjc5RV6aqJZW23UUMgW6nFPNF",
+    "sharechain-explorer.js": "sha384-tSVTmIOo/Li3vCA7XRq0TP04jxBbOFQLxu7KLJdGNgNc4gROgvYayN0KCEeXIUDF",
+    "sharechain-explorer.js.map": "sha384-JMU9ASm6Z/F7ZXL+9d0YUsLtV94ULcxOvuAJahEZe5Y3gNgFgqdPkh3YJ3VPI/sw",
     "shared-core.js": "sha384-WaH4sIhVIyNuRMNgoN1ysxpl2iraZzc+UE+nv6j/rAdNY/TACXN9daLxfr0APLLY",
     "shared-core.js.map": "sha384-VH28vuULY6fs/wyk/4X0DCMSb2AuttuvmeNswcNvr2ZhPfqPvWUJ/wTcSpzQjw7Z"
   },
@@ -32,10 +32,10 @@
     "layout.js.map": 9110,
     "pplns-view.js": 32751,
     "pplns-view.js.map": 129625,
-    "scene.js": 25574,
-    "scene.js.map": 126009,
-    "sharechain-explorer.js": 61475,
-    "sharechain-explorer.js.map": 299871,
+    "scene.js": 33847,
+    "scene.js.map": 171809,
+    "sharechain-explorer.js": 61455,
+    "sharechain-explorer.js.map": 300205,
     "shared-core.js": 25949,
     "shared-core.js.map": 118924
   }

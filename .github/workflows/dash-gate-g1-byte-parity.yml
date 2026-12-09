@@ -26,6 +26,15 @@ on:
   pull_request:
     branches: [dash-spv-embedded]
 
+concurrency:
+  # Reused from CI Required, github.workflow is the CALLER name, so the group
+  # is scoped to that caller run (run_id) and superseding is left to the
+  # parent ci-required-<ref> group. Direct runs share a per-ref group and a
+  # newer run cancels the older one; a master push gets a per-commit group
+  # and is never cancelled.
+  group: dash-gate-g1-byte-parity-${{ github.ref }}-${{ github.workflow == 'DASH gate G1 — byte-parity KAT' && (github.ref == 'refs/heads/master' && github.sha || 'direct') || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 env:
   # Fail-fast on a stalled git HTTP transfer instead of hanging to the job
   # timeout. Our WAN uplink stalls ~12% of codeload fetches (they neither
@@ -37,6 +46,9 @@ env:
 jobs:
   g1-byte-parity-kat:
     name: DASH gate G1 — byte-parity KAT
+    # Skipped on the merge queue's merge_group run (called from ci-required.yml);
+    # the skip reports success under the required "caller / job" context.
+    if: github.event_name != 'merge_group'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v6
@@ -63,6 +75,11 @@ jobs:
           else
             echo "CONAN_HOME=$HOME/.conan2-ci/$RUNNER_NAME" >> "$GITHUB_ENV"
           fi
+
+      # ccache for the gate script's cmake configure (self-hosted only; a
+      # runner without ccache builds as before).
+      - name: ccache launcher (when installed)
+        uses: ./.github/actions/ccache-launcher
 
       - name: Check gate entrypoint presence
         id: presence
@@ -119,6 +136,12 @@ jobs:
         env:
           BUILD_DIR: ${{ github.workspace }}/build_g1
         run: bash tests/gates/g1_byte_parity_kat.sh
+
+      - name: ccache hits and misses for this job
+        if: always()
+        uses: ./.github/actions/ccache-launcher
+        with:
+          report: 'true'
 
       # Steady-state disk hygiene on the VM905 self-hosted runners: drop the
       # checkout payload and _temp, keep _actions/_tool/_update. Always runs.

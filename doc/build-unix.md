@@ -83,6 +83,13 @@ sudo apt-get install -y \
 > # then add to the cmake configure line:  -DCMAKE_PREFIX_PATH=$HOME/local/usr
 > ```
 >
+> **libsecp256k1 must be 0.2.0 or newer, with the `schnorrsig` and `extrakeys`
+> modules** (script verification checks Taproot spends). Configure stops with an
+> error otherwise. Ubuntu 24.04's `libsecp256k1-dev` (0.2.0) qualifies;
+> Ubuntu 22.04's (0.1, 2021) does not: build
+> [bitcoin-core/secp256k1](https://github.com/bitcoin-core/secp256k1) from source
+> there (its CMake build enables both modules by default).
+>
 > **No system Boost is needed (`libboost-dev` is not a dependency).** Every C++
 > translation unit, including the ones that link no Boost (vendored RandomX,
 > the XMR node's `monero_rpc.cpp`), resolves Boost headers from Conan's pinned
@@ -195,11 +202,17 @@ cmake --build . --target c2pool-dash -j$(nproc)
 ./src/c2pool/c2pool-dash --version   # the last line must end in: bls=dashbls
 ```
 
-Without `-DC2POOL_DASH_BLS=ON` the target still builds, but as `bls=stub`:
-configure prints `c2pool-dash: dashbls NOT linked -> bls=stub`, the build ends
-with a `WARNING: c2pool-dash was built WITHOUT dashbls` line, and the binary
-refuses a daemonless `c2pool-dash --run` with `[BLS-STUB] refusing to start`
-(exit 2). Only a dashd-attached node (`--coin-rpc`) runs on a stub build.
+A fresh configure that does not pass `-DC2POOL_DASH_BLS` at all finds dashbls
+by itself under `$DASHBLS_ROOT`, `$HOME/.c2pool-deps/dashbls`, `/usr/local` or
+`/opt/dashbls` (`dashbls auto-detected at <prefix>`).
+
+Without dashbls the `c2pool-dash` target **fails to build** and prints how to
+fix it; every other target builds. To build a `bls=stub` binary on purpose
+(only for a dashd-attached node, or CI), configure with
+`-DC2POOL_DASH_ALLOW_NO_BLS=ON`: the build then ends with a
+`WARNING: c2pool-dash was built WITHOUT dashbls` line, and the binary refuses a
+daemonless `c2pool-dash --run` with `[BLS-STUB] refusing to start` (exit 2).
+Only a dashd-attached node (`--coin-rpc`) runs on a stub build.
 `-DC2POOL_DASH_BLS=ON` with the library missing is a configure error, not a
 silent fallback. Running options: README
 [c2pool-dash — Dash (X11)](../README.md#c2pool-dash--dash-x11).

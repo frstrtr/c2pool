@@ -50,6 +50,9 @@
 #include <core/filesystem.hpp>   // core::filesystem::set_data_dir (--data-dir, #722)
 #include <core/settings_cli.hpp>          // M0b control-plane wiring
 #include <core/config_endpoint.hpp>       // M1 control-plane READ-ONLY endpoints
+#include <core/stratum_http.hpp>           // --stratum-http (the web API on the stratum port)
+#include <core/stratum_tls.hpp>            // --stratum-tls (the TLS stratum listener)
+#include <core/analytics_tag.hpp>          // --analytics-id / web.analytics_id
 #include <impl/bch/catalog_defaults.hpp>  // M0b L0 compiled defaults
 
 #include <cstdlib>
@@ -65,6 +68,7 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#include <core/sha256_init.hpp>
 
 #ifndef C2POOL_VERSION
 #define C2POOL_VERSION "dev"
@@ -90,6 +94,7 @@ void print_banner(const char* argv0)
         << "       " << argv0 << " --pool [--testnet|--testnet4|--regtest] [--stratum [HOST:]PORT]\n"
         << "              [--peer HOST:PORT | --coin-p2p-discover] [--http [HOST:]PORT]\n"
         << "              [--sharechain-addnode HOST:PORT ...] [--anchor N] [--rpc-conf PATH]\n"
+        << "              [--abla-backfill-kbps N] [--no-explorer]\n"
         << "              [--give-author PCT] [-f|--fee PCT] [--node-owner-address ADDR]\n\n"
         << "Coin-network peer (there is NO default; --pool needs --peer OR --coin-p2p-discover):\n"
         << "  --peer HOST:PORT          explicit BCHN coin-network peer to dial. No\n"
@@ -107,9 +112,57 @@ void print_banner(const char* argv0)
         << "Pool / sharechain:\n"
         << "  --stratum [HOST:]PORT     bind the stratum miner endpoint (else disabled)\n"
         << "  --http [HOST:]PORT        bind the dashboard/HTTP endpoint (else disabled)\n"
-        << "  --sharechain-addnode H:P  pin explicit sharechain (pool P2P) peer(s);\n"
-        << "                            REPEATABLE. Given => only these are dialed.\n"
+        << "  --analytics-id ID         Google Analytics (GA4) measurement ID, G-XXXXXXXXXX;\n"
+        << "                            off by default. Every HTML page --http serves then\n"
+        << "                            shows a consent bar; only after a visitor accepts\n"
+        << "                            are GA4 page views sent, with addresses and query\n"
+        << "                            strings stripped. You are responsible for your own\n"
+        << "                            privacy notice.\n"
+        << "  --stratum-http[=true|false|auto]  also answer the web API (GET/HEAD,\n"
+        << "                            read-only) on the stratum port, as python p2pool\n"
+        << "                            did on its worker port; default false; auto =\n"
+        << "                            on when --http binds ::, binds 0.0.0.0 and\n"
+        << "                            --stratum is IPv4, or binds the --stratum\n"
+        << "                            address (not loopback)\n"
+        << "  --stratum-http-budget N   HTTP requests in progress on the stratum port at\n"
+        << "                            once: at most N and at most\n"
+        << "                            max_stratum_connections - 1; others are answered\n"
+        << "                            503 (default 16; 0 = every HTTP request on the\n"
+        << "                            stratum port is answered 503)\n"
+        << "  --stratum-http-per-ip N   HTTP requests in progress on the stratum port at\n"
+        << "                            once from one address, one /64 for IPv6: at\n"
+        << "                            most N; others are answered 503 (default 6; 0 =\n"
+        << "                            no limit below --stratum-http-budget)\n"
+        << "  --stratum-tls [HOST:]PORT a second stratum listener that speaks TLS\n"
+        << "                            (stratum+ssl://), so miners can verify the\n"
+        << "                            pool's certificate; PORT alone binds the\n"
+        << "                            --stratum host. Same sessions, limits and miner\n"
+        << "                            list as the plain port; TLS 1.2+, no client\n"
+        << "                            certificates (default: off)\n"
+        << "  --stratum-tls-cert FILE   PEM certificate chain (leaf first) for\n"
+        << "                            --stratum-tls; re-read with the key when either\n"
+        << "                            file changes, and on SIGHUP\n"
+        << "  --stratum-tls-key FILE    PEM private key for --stratum-tls (no passphrase)\n"
+        << "  --stratum-tls-rate-per-ip R / --stratum-tls-burst-per-ip N  TLS accepts a\n"
+        << "                            second from one address (IPv6: one /64) and how\n"
+        << "                            many back to back (default 5 and 20; 0 = no limit)\n"
+        << "  --stratum-tls-handshakes N / --stratum-tls-handshakes-per-ip N  TLS\n"
+        << "                            handshakes in progress at once, in total and from\n"
+        << "                            one address (default 32 and 8; 0 = no limit)\n"
+        << "  --sharechain-addnode H:P  pin a sharechain (pool P2P) peer: kept connected,\n"
+        << "                            redialed with back-off (python --p2pool-node);\n"
+        << "                            REPEATABLE. Given => no public seed list.\n"
         << "  --anchor N                cold-start ABLA floor anchor height\n"
+        << "  --abla-backfill-kbps N    cap (KiB/s) of the one-time block-body catch-up\n"
+        << "                            between the ABLA anchor and the tip, after header\n"
+        << "                            sync; never delays new tip blocks (default 1024,\n"
+        << "                            0 = off: templates keep the 32 MB floor;\n"
+        << "                            at most 1048576)\n"
+        << "  --explorer / --no-explorer  with --http: /api/explorer for\n"
+        << "                            explorer/explorer.py --coin bch --c2pool,\n"
+        << "                            answering direct local requests only, plus the\n"
+        << "                            bodies of the last 288 best-chain blocks\n"
+        << "                            (settings key web.explorer; default: on)\n"
         << "  --rpc-conf PATH           external BCHN-RPC fallback creds (host:port+auth)\n"
         << "  --data-dir PATH           root all per-instance state here (default\n"
         << "                            ~/.c2pool); isolates co-located instances\n"
@@ -666,6 +719,16 @@ static std::vector<std::byte> bch_magic_bytes(bool testnet, bool testnet4, bool 
     return ParseHexBytes(hex);
 }
 
+// --abla-backfill-kbps / embedded.abla_backfill_kbps: clamped to
+// [0, AblaBackfill::MAX_KBPS] (0 = off).
+static uint32_t clamp_backfill_kbps(long long v)
+{
+    if (v < 0) return 0;
+    if (v > static_cast<long long>(bch::coin::AblaBackfill::MAX_KBPS))
+        return bch::coin::AblaBackfill::MAX_KBPS;
+    return static_cast<uint32_t>(v);
+}
+
 int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
              bool testnet4, bool regtest, uint32_t anchor_height,
              const std::string& stratum_addr, uint16_t stratum_port,
@@ -674,13 +737,17 @@ int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
              const std::vector<std::pair<std::string, uint16_t>>& sharechain_addnodes,
              double dev_donation, double node_owner_fee,
              const std::string& node_owner_address,
-             bool coin_p2p_discover)
+             bool coin_p2p_discover,
+             uint32_t abla_backfill_kbps,
+             bool explorer_enabled)
 {
-    boost::asio::io_context ioc;
-
     bch::PoolConfig::is_testnet = testnet;
 
+    // config before ioc: locals die in reverse order, so the io_context (and
+    // any handler it still holds) goes first and config outlives everything
+    // that was given a pointer to it.
     bch::Config config("bch");
+    boost::asio::io_context ioc;
     // Skip Config::init() (no on-disk pool.yaml/coin.yaml); set only the fields
     // the run-loop touches, from BCH chainparams.
     config.coin()->m_testnet = testnet || testnet4 || regtest;
@@ -712,19 +779,10 @@ int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
     // share/PPLNS/coinbase untouched; the node JOINS the existing chain via the
     // standard handshake, it cannot fork it.
     bch::seed_sharechain_bootstrap(*config.pool(), sharechain_addnodes, regtest);
-    if (!sharechain_addnodes.empty()) {
-        // Explicit pin: reset any stale public addr book so saved public peers
-        // (scored by first_seen/last_seen) can't outrank the pinned target.
-        // Mirrors main_btc.cpp's ExplicitPeers addrs.json reset. Best-effort;
-        // the addr store lives under <data-dir>/bch/addrs.json -- AddrStore
-        // (addr_store.hpp:59) builds config_path()/<coin_name>/addrs.json with
-        // NO <net> subdir, so a net_label segment pointed the reset at a path
-        // that never exists and the stale public book was never cleared.
-        std::filesystem::path addrs_path = core::filesystem::config_path()
-            / "bch" / "addrs.json";
-        std::error_code rm_ec;
-        std::filesystem::remove(addrs_path, rm_ec);  // best-effort
-    }
+    // The addr book (<data-dir>/bch/addrs.json) is kept with --sharechain-addnode
+    // too: pins are dialed first, on their own timer, ahead of the outbound
+    // target (standup_pool_run add_pinned_peer), so saved addresses never
+    // displace them, and a pin that refuses leaves the gossiped peers to dial.
     {
         const char* mode_name = !sharechain_addnodes.empty()
             ? "explicit --sharechain-addnode"
@@ -776,7 +834,7 @@ int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
                               stratum_addr, stratum_port, testnet || testnet4 || regtest, regtest,
                               http_addr, http_port, sharechain_addnodes.size(),
                               dev_donation, node_owner_fee, node_owner_address,
-                              coin_p2p_discover);
+                              coin_p2p_discover, abla_backfill_kbps, explorer_enabled);
     } catch (const std::exception& e) {
         std::cout << "[pool] FATAL: " << e.what() << "\n";
         return 1;
@@ -788,6 +846,9 @@ int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
 
 int main(int argc, char** argv)
 {
+    // SHA-256 implementation (SSE4 / AVX2 / SHA-NI when the CPU has them),
+    // self-tested, before any thread starts: core/sha256_init.hpp.
+    core::init_sha256();
     bool want_help = false;
     bool want_ibd = false;
     bool want_leg_c = false;
@@ -800,6 +861,7 @@ int main(int argc, char** argv)
     std::string http_addr = "0.0.0.0";
     uint16_t http_port = 0;           // 0 disables dashboard; --http sets it (H-STATS.944)
     uint32_t anchor_height = 0;       // cold-start ABLA floor anchor
+    uint32_t abla_backfill_kbps = bch::coin::AblaBackfill::DEFAULT_KBPS; // --abla-backfill-kbps
     uint16_t leg_c_p2p_port = 18444;  // BCHN regtest P2P default
     std::string rpc_conf;
     bool testnet = false;
@@ -812,6 +874,7 @@ int main(int argc, char** argv)
     std::string host;
     uint16_t port = 8333;   // default coin P2P port (mainnet); --testnet/4/regtest + --peer override it
     bool coin_p2p_discover = false;   // --coin-p2p-discover: CoinAddrMan-backed network-standalone coin-peer discovery (no explicit --peer needed)
+    bool explorer_enabled = true;     // --explorer (default on) / --no-explorer: /api/explorer, direct local requests only
     uint32_t max_seconds = 600;
     std::string settings_path;       // --settings PATH (M0b; empty => default probe)
     bool want_dump_config = false;   // --dump-resolved-config (M0b)
@@ -834,7 +897,9 @@ int main(int argc, char** argv)
     // strcmp is a disjoint literal, so the known-flag behaviour is unchanged.
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--version") == 0) {
-            std::cout << "c2pool-bch " << C2POOL_VERSION << "\n";
+            // tls=: the TLS stratum listener is built in (on) or not.
+            std::cout << "c2pool-bch " << C2POOL_VERSION
+                      << " tls=" << (core::stratum_tls_supported() ? "on" : "off") << "\n";
             return 0;
         }
         else if (std::strcmp(argv[i], "--help") == 0)     want_help = true;
@@ -859,9 +924,13 @@ int main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--with-peer-verify") == 0) want_with_peer_verify = true;
         else if (std::strcmp(argv[i], "--pool") == 0)     want_pool = true;
         else if (std::strcmp(argv[i], "--coin-p2p-discover") == 0) coin_p2p_discover = true;
+        else if (std::strcmp(argv[i], "--explorer") == 0)    explorer_enabled = true;
+        else if (std::strcmp(argv[i], "--no-explorer") == 0) explorer_enabled = false;
         else if (std::strcmp(argv[i], "--regtest") == 0)  { regtest = true; testnet = true; port = 18444; }
         else if (std::strcmp(argv[i], "--anchor") == 0 && i + 1 < argc)
             anchor_height = static_cast<uint32_t>(std::stoul(argv[++i]));
+        else if (std::strcmp(argv[i], "--abla-backfill-kbps") == 0 && i + 1 < argc)
+            abla_backfill_kbps = clamp_backfill_kbps(std::stoll(argv[++i]));
         else if (std::strcmp(argv[i], "--stratum") == 0 && i + 1 < argc) {
             std::string sp = argv[++i];
             const auto c = sp.rfind(char(58));  // ASCII colon
@@ -880,6 +949,55 @@ int main(int argc, char** argv)
                 http_port = static_cast<uint16_t>(std::stoul(hp.substr(c + 1)));
             } else {
                 http_port = static_cast<uint16_t>(std::stoul(hp));
+            }
+        }
+        else if (std::strcmp(argv[i], "--analytics-id") == 0 && i + 1 < argc) {
+            if (!core::parse_analytics_id(argv[++i], core::analytics_id_setting())) {
+                std::cerr << "bad value: --analytics-id " << argv[i]
+                          << " (expected a Google Analytics measurement ID, G-XXXXXXXXXX)\n";
+                return 1;
+            }
+        }
+        // --stratum-http[=true|false|auto]: the web API on the stratum port too
+        // (core/stratum_http.hpp).
+        else if (std::strcmp(argv[i], "--stratum-http") == 0
+                 || std::strncmp(argv[i], "--stratum-http=", 15) == 0) {
+            if (!core::parse_stratum_http_flag(argv[i], core::stratum_http_mode_setting())) {
+                std::cerr << "bad value: " << argv[i] << " (expected --stratum-http=true, false or auto)\n";
+                return 1;
+            }
+        }
+        // --stratum-http-budget N / --stratum-http-per-ip N (core/stratum_http.hpp).
+        else if (std::strcmp(argv[i], "--stratum-http-budget") == 0 && i + 1 < argc) {
+            if (!core::parse_stratum_http_count(argv[++i], core::stratum_http_limits_setting().budget)) {
+                std::cerr << "bad value: --stratum-http-budget " << argv[i] << " (expected a count)\n";
+                return 1;
+            }
+        }
+        else if (std::strcmp(argv[i], "--stratum-http-per-ip") == 0 && i + 1 < argc) {
+            if (!core::parse_stratum_http_count(argv[++i], core::stratum_http_limits_setting().per_ip)) {
+                std::cerr << "bad value: --stratum-http-per-ip " << argv[i] << " (expected a count)\n";
+                return 1;
+            }
+        }
+        // --stratum-tls [HOST:]PORT / --stratum-tls-cert FILE / --stratum-tls-key
+        // FILE: the TLS stratum listener (core/stratum_tls.hpp); checked once
+        // every flag and setting is read (check_stratum_tls_settings).
+        else if (std::strcmp(argv[i], "--stratum-tls") == 0 && i + 1 < argc)
+            core::stratum_tls_setting().bind = argv[++i];
+        else if (std::strcmp(argv[i], "--stratum-tls-cert") == 0 && i + 1 < argc)
+            core::stratum_tls_setting().cert = argv[++i];
+        else if (std::strcmp(argv[i], "--stratum-tls-key") == 0 && i + 1 < argc)
+            core::stratum_tls_setting().key = argv[++i];
+        else if ((std::strcmp(argv[i], "--stratum-tls-rate-per-ip") == 0
+                  || std::strcmp(argv[i], "--stratum-tls-burst-per-ip") == 0
+                  || std::strcmp(argv[i], "--stratum-tls-handshakes") == 0
+                  || std::strcmp(argv[i], "--stratum-tls-handshakes-per-ip") == 0) && i + 1 < argc) {
+            const char* flag = argv[i];
+            std::string err;
+            if (!core::parse_stratum_tls_limit_flag(flag, argv[++i], core::stratum_tls_setting(), err)) {
+                std::cerr << "c2pool-bch: " << err << "\n";
+                return 1;
             }
         }
         else if (std::strcmp(argv[i], "--leg-c-capture") == 0) want_leg_c = true;
@@ -965,6 +1083,23 @@ int main(int argc, char** argv)
             c2pool::catalog::C_BCH, path);
         // Apply file-sourced (L1) values into the locals the node consumes.
         if (rc.file_set("web.port"))        http_port  = static_cast<uint16_t>(rc.get_u16("web.port").value_or(http_port));
+        // web.explorer: --explorer / --no-explorer.
+        if (rc.file_set("web.explorer"))
+            explorer_enabled = rc.get_tri("web.explorer") != cs::TriBool::False;
+        if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
+            core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
+                                             core::analytics_id_setting());
+        if (rc.file_set("stratum.http"))   // --stratum-http: true / false / auto
+            core::apply_stratum_http_setting(rc.get_string("stratum.http").value_or(""),
+                                             core::stratum_http_mode_setting());
+        if (rc.file_set("stratum.http_budget"))   // --stratum-http-budget
+            core::apply_stratum_http_count_setting("stratum.http_budget", rc.get_i64("stratum.http_budget"),
+                                                   core::stratum_http_limits_setting().budget);
+        if (rc.file_set("stratum.http_per_ip"))   // --stratum-http-per-ip
+            core::apply_stratum_http_count_setting("stratum.http_per_ip", rc.get_i64("stratum.http_per_ip"),
+                                                   core::stratum_http_limits_setting().per_ip);
+        // --stratum-tls, -cert, -key and the four TLS limits (stratum.tls_*).
+        core::apply_stratum_tls_file_settings(rc, core::stratum_tls_setting());
         if (rc.file_set("daemon_rpc.auth_file")) rpc_conf = rc.get_string("daemon_rpc.auth_file").value_or(rpc_conf);
         // Coin-network peer (--peer alias) + --coin-p2p-discover from the settings
         // file (L1). coin_p2p.connect is HOST[:PORT]; an omitted port keeps the
@@ -983,6 +1118,9 @@ int main(int argc, char** argv)
         }
         if (rc.file_set("coin_p2p.discover") && rc.get_string("coin_p2p.discover").value_or("") == "true") coin_p2p_discover = true;
         if (rc.file_set("embedded.anchor")) anchor_height = static_cast<uint32_t>(rc.get_i64("embedded.anchor").value_or(anchor_height));
+        if (rc.file_set("embedded.abla_backfill_kbps"))
+            abla_backfill_kbps = clamp_backfill_kbps(
+                rc.get_i64("embedded.abla_backfill_kbps").value_or(abla_backfill_kbps));
         if (rc.file_set("money.give_author_pct"))    dev_donation       = rc.get_double("money.give_author_pct").value_or(dev_donation);
         if (rc.file_set("money.node_owner_fee_pct")) node_owner_fee     = rc.get_double("money.node_owner_fee_pct").value_or(node_owner_fee);
         if (rc.file_set("money.node_owner_address")) node_owner_address = rc.get_string("money.node_owner_address").value_or(node_owner_address);
@@ -991,6 +1129,16 @@ int main(int argc, char** argv)
     print_banner(argv[0]);
     if (want_help)
         return 0;
+
+    // --stratum-tls / --stratum-tls-cert / --stratum-tls-key (command line or
+    // settings file): a complete set this build supports, whose certificate
+    // and key load; else refused here, before anything starts.
+    if (auto why = core::check_stratum_tls_settings(core::stratum_tls_setting())) {
+        std::cerr << "c2pool-bch: " << *why << "\n";
+        return 1;
+    }
+    if (!want_pool && core::stratum_tls_setting().any_set())
+        std::cerr << "c2pool-bch: warning: --stratum-tls has no effect without --pool (no stratum listener)\n";
 
     // FAIL-CLOSED coin-peer gate (BCH FIX-2): a run mode that dials the coin
     // network must have an explicit --peer OR --coin-p2p-discover. Placed AFTER
@@ -1027,7 +1175,8 @@ int main(int argc, char** argv)
     if (want_pool)
         return run_pool(host, port, testnet, testnet4, regtest, anchor_height, stratum_addr, stratum_port, rpc_conf,
                         http_addr, http_port, sharechain_addnodes,
-                        dev_donation, node_owner_fee, node_owner_address, coin_p2p_discover);
+                        dev_donation, node_owner_fee, node_owner_address, coin_p2p_discover,
+                        abla_backfill_kbps, explorer_enabled);
 
     if (want_with_peer_verify)
         return run_with_peer_verify(host, port, testnet, max_seconds);

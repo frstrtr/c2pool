@@ -31,6 +31,7 @@
 #include <impl/dash/coin/mn_state_machine.hpp>
 #include <impl/dash/coin/sml_projection.hpp>    // confirmedHash rollover pass + collateral-spend predicate
 #include <impl/dash/coin/sml_special_fold.hpp>  // template-side types 1-4 MN-list fold (merkleRootMNList parity)
+#include <impl/dash/coin/gbt_xcheck_dashd_only_collateral.hpp>  // XcheckCollateralAid (label aid, never served)
 #include <impl/dash/coin/protx_check.hpp>       // Dash Core CheckPro*Tx for template selection
 #include <impl/dash/coin/mnhf_check.hpp>        // Dash Core CheckMNHFTx for type-7 signals
 #include <impl/dash/coin/service_update_order.hpp>  // Dash Core: service updates before a key change
@@ -758,7 +759,8 @@ inline DashWorkData build_embedded_workdata(
     // positional caller is byte-unchanged (the folded copy is never built).
     // Dash Core v24: with v24_active the same lever admits the shared-
     // masternode types 10-12 (the fold then runs the v24 transitions for every
-    // provider type), and, with mnhf_check_env, type-7 MNHF signals.
+    // provider type; include_v24_provider_txs=false keeps 10-12 and version-3
+    // ProTx payloads out), and, with mnhf_check_env, type-7 MNHF signals.
     // The type-8 (asset-lock) selection leg rides accrue_pending_asset_locks;
     // types 5/6/9 are never selected (type-6 is builder-generated, type-9 is
     // admission-path-only via admitted_asset_unlocks).
@@ -791,7 +793,23 @@ inline DashWorkData build_embedded_workdata(
     const ProTxCheckEnv* protx_check_env = nullptr,
     // Dash Core's CheckMNHFTx for type-7 signals (mnhf_check.hpp). nullptr =>
     // no signal rides (they are not selected).
-    const MnhfCheckEnv* mnhf_check_env = nullptr)
+    const MnhfCheckEnv* mnhf_check_env = nullptr,
+    // GBT-xcheck label aid (gbt_xcheck_dashd_only_collateral.hpp): keep the
+    // committed fold's list and its collateral index in
+    // w.m_xcheck_collateral_aid. Only a node that runs the GBT-xcheck asks for
+    // it. false (default) => nothing kept; the template is byte-unchanged
+    // either way.
+    bool want_xcheck_aid = false,
+    // --embedded-include-v24-provider-txs (default true). With the special-tx
+    // superset armed and v24 active, false keeps the shared-masternode types
+    // 10-12 (ProDisTx, ProUpShareTx, ProUpSharedRegTx) and every type 1-4 tx
+    // that is not a parsed version 1/2 ProTx (version 3, shared registrations
+    // included, and any payload that does not parse; mempool.hpp
+    // is_v24_opt_out_protx) out of selection, while version 1/2 ProTx and
+    // type 7 still ride. A ProDisTx then never reaches the body,
+    // so its collateral-spend exemption below never applies. true (default)
+    // => byte-identical to the template before this parameter existed.
+    bool include_v24_provider_txs = true)
 {
     DashWorkData w;
     w.m_height          = prev_height + 1;
@@ -900,12 +918,20 @@ inline DashWorkData build_embedded_workdata(
     // types 1-4 (the fold then runs the v24 transitions for all of them), and
     // the selection applies Core v24's type list. MNHF signals (type 7) ride
     // the lever when their checks are wired (mnhf_check.hpp); they change no
-    // CbTx root.
+    // CbTx root. include_v24_provider_txs=false (operator opt-out) masks types
+    // 10-12 and every type 1-4 tx that is not a parsed version 1/2 ProTx
+    // alone: version 1/2 ProTx and type 7 are unaffected.
     Mempool::SpecialTxSelectMask special_mask;
     special_mask.allow_all_special = false;                 // never the general path here
     special_mask.allow_mn_types    = include_mn_special_txs && (sml != nullptr);
     special_mask.allow_locks       = accrue_pending_asset_locks;
-    special_mask.allow_v24_provider = special_mask.allow_mn_types && v24_active;
+    special_mask.allow_v24_provider = special_mask.allow_mn_types && v24_active
+                                      && include_v24_provider_txs;
+    // The opt-out also holds every type 1-4 tx unless its payload parses with
+    // ProTx version 1 or 2: version 3 (only valid under v24; shared
+    // registrations included) and, failing closed, a payload that does not
+    // parse. Set only under v24.
+    special_mask.hold_non_legacy_protx = v24_active && !include_v24_provider_txs;
     special_mask.allow_mnhf        = include_mn_special_txs && mnhf_check_env != nullptr;
     special_mask.v24_rules         = v24_active;
     // suppress_mempool_txs: coinbase-only body, total_fees == 0 exactly. The
@@ -947,6 +973,10 @@ inline DashWorkData build_embedded_workdata(
     // selection is topological (mempool.hpp G1), so a child (or grandchild)
     // of the spend was packed after it and, left behind, would spend an
     // output the block does not create (bad-txns-inputs-missingorspent).
+    // The excluded txs are also KEPT (in selection order) so the fold below
+    // can compute the root dashd's miner commits when it takes them — a
+    // GBT-xcheck LABEL aid only (rpc_data.hpp m_xcheck_collateral_*).
+    std::vector<MutableTransaction> excluded_collateral_txs;
     {
         std::set<uint256> excluded;
         size_t kept = 0;
@@ -956,6 +986,7 @@ inline DashWorkData build_embedded_workdata(
             if (spends_earlier_in_set(selected[i].tx, excluded)) {
                 total_fees -= selected[i].fee;
                 excluded.insert(id);
+                excluded_collateral_txs.push_back(selected[i].tx);
                 LOG_WARNING << "[GBT-EMB] excluding tx " << id.GetHex().substr(0, 16)
                             << " from template h=" << (prev_height + 1)
                             << ": it spends an output of an excluded"
@@ -966,12 +997,17 @@ inline DashWorkData build_embedded_workdata(
             // spending its collateral. With the v24 fold armed it stays: the
             // fold checks it (CheckProDisTx) and removes the masternode in the
             // collateral-spend pass, so the committed root carries the removal.
+            // Under the v24 provider opt-out allow_v24_provider is false, so
+            // selection never hands a ProDisTx to this loop (the mask refuses
+            // type 10 and the shared-collateral input), and no exemption is
+            // taken.
             const bool v24_dissolve = special_mask.allow_v24_provider
                 && tx_is_special_version(selected[i].tx.version)
                 && selected[i].tx.type == tx_type::PROVIDER_DISSOLVE;
             if (!v24_dissolve && tx_spends_mn_collateral(mnstates, selected[i].tx, &protx)) {
                 total_fees -= selected[i].fee;
                 excluded.insert(id);
+                excluded_collateral_txs.push_back(selected[i].tx);
                 LOG_WARNING << "[GBT-EMB] excluding tx "
                             << id.GetHex().substr(0, 16)
                             << " from template h=" << (prev_height + 1)
@@ -1121,6 +1157,7 @@ inline DashWorkData build_embedded_workdata(
             // (bad-txns-inputs-missingorspent), and a dropped child that the
             // fold had applied changes the list, so the body is re-folded.
             // Every pass removes at least one tx, so this terminates.
+            CollateralOwnerIndex fold_owners;   // filled only for the xcheck aid
             for (;;) {
                 std::vector<MutableTransaction> body_for_fold;
                 body_for_fold.reserve(selected.size());
@@ -1130,7 +1167,7 @@ inline DashWorkData build_embedded_workdata(
                     [](const MutableTransaction& t) {
                         return dash::coin::dash_txid(t);
                     },
-                    fold_ctx);
+                    fold_ctx, want_xcheck_aid ? &fold_owners : nullptr);
                 bool dropped_descendant = false;
                 if (!fold.refused_ids.empty()) {
                     std::map<uint256, std::string> why;
@@ -1173,6 +1210,16 @@ inline DashWorkData build_embedded_workdata(
                 // counted as spends, so this fold IS the fold of the body that
                 // remains.
                 mn_folded_sml = std::move(fold.sml);
+                // GBT-xcheck LABEL aid (never served): this committed fold's
+                // list and the collateral index the fold resolved for it, for
+                // a spend only dashd's template carries
+                // (gbt_xcheck_dashd_only_collateral.hpp).
+                if (want_xcheck_aid) {
+                    auto aid = std::make_shared<XcheckCollateralAid>();
+                    aid->folded = *mn_folded_sml;
+                    aid->owners = std::move(fold_owners);
+                    w.m_xcheck_collateral_aid = std::move(aid);
+                }
                 if (fold.applied > 0 || fold.collateral_removed > 0)
                     LOG_INFO << "[GBT-EMB] types 1-4 MN-list fold h="
                              << (prev_height + 1) << " applied=" << fold.applied
@@ -1180,6 +1227,37 @@ inline DashWorkData build_embedded_workdata(
                              << " replaced=" << fold.replaced
                              << " collateral_removed=" << fold.collateral_removed
                              << " — committing folded merkleRootMNList";
+                // GBT-xcheck LABEL aid (never served): the root dashd's miner
+                // commits when it ALSO takes the collateral spends excluded
+                // above. The SAME fold (same projected list, same context, the
+                // body as just folded) with those txs appended: its collateral
+                // loop removes their MNs exactly as FinishListForBlock does. Set
+                // only when that fold refuses nothing the committed fold did not
+                // (a type-0 spend is never refused), so the alternative root
+                // differs from the committed one by the removals alone.
+                if (!excluded_collateral_txs.empty()) {
+                    std::vector<MutableTransaction> body_ext = body_for_fold;
+                    body_ext.insert(body_ext.end(), excluded_collateral_txs.begin(),
+                                    excluded_collateral_txs.end());
+                    const auto ext = fold_mn_special_txs(
+                        proj_for_fold.sml, body_ext,
+                        [](const MutableTransaction& t) {
+                            return dash::coin::dash_txid(t);
+                        },
+                        fold_ctx);
+                    if (ext.refused == fold.refused) {
+                        w.m_xcheck_collateral_alt_mnroot = ext.sml.CalcMerkleRoot();
+                        for (const auto& t : excluded_collateral_txs)
+                            w.m_xcheck_collateral_excluded_txids.push_back(
+                                dash::coin::dash_txid(t));
+                        LOG_INFO << "[GBT-EMB] xcheck aid h=" << (prev_height + 1)
+                                 << ": " << excluded_collateral_txs.size()
+                                 << " excluded collateral-spend tx(s) => alternative"
+                                    " merkleRootMNList "
+                                 << w.m_xcheck_collateral_alt_mnroot.GetHex()
+                                 << " (label only, never served)";
+                    }
+                }
                 break;
             }
         } else {
@@ -1535,6 +1613,7 @@ inline DashWorkData build_embedded_workdata(
                 pp.payee = "!" + hex_script;
             }
             pp.amount = static_cast<uint64_t>(sp.amount);
+            w.m_superblock_payments.push_back(pp);
             w.m_packed_payments.push_back(std::move(pp));
             superblock_total += sp.amount;
         }

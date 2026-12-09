@@ -285,6 +285,9 @@ protected:
     boost::asio::thread_pool m_think_pool{1};
     std::atomic<bool> m_think_running{false};
     std::atomic<bool> m_clean_running{false};
+    // A run_think() skipped because a cycle held m_think_running: the cycle's
+    // epilogue posts one run_think() for it (think_gate.hpp).
+    std::atomic<bool> m_rethink_pending{false};
     mutable std::shared_mutex m_tracker_mutex;
 
     // ── think()/clean watchdog (mirrors btc/node) ────────────────────────
@@ -520,6 +523,30 @@ protected:
     // Used by TrackerReadGuard to skip shared_lock when the caller is
     // already on the compute thread (which holds exclusive lock).
     std::atomic<std::thread::id> m_compute_thread_id{};
+    // The node whose m_tracker_mutex THIS thread holds, outside the compute
+    // thread, while it runs tracker code that fires the tracker hooks:
+    // notify_local_share's inline attempt_verify (exclusive; the io thread, or
+    // the HTTP thread for a JSON-RPC submit) and the startup block scan
+    // (shared, scan_chain_for_blocks(held, ...)). Per thread, so any number of
+    // shared holders mark independently. Set after the lock is taken, cleared
+    // before it is released (TrackerLockHolderMark). Constant-initialized
+    // inline thread_local: no TLS wrapper (see web_server.hpp
+    // t_direct_local_request).
+    inline static thread_local const NodeImpl* t_tracker_lock_holder = nullptr;
+    // Marks the calling thread as holding `node`'s tracker lock for its scope
+    // (nests: the previous mark is restored). The caller must already hold
+    // m_tracker_mutex, in either mode, for longer than the mark.
+    class TrackerLockHolderMark {
+        const NodeImpl* prev_;
+    public:
+        explicit TrackerLockHolderMark(const NodeImpl* node) : prev_(t_tracker_lock_holder)
+        {
+            t_tracker_lock_holder = node;
+        }
+        ~TrackerLockHolderMark() { t_tracker_lock_holder = prev_; }
+        TrackerLockHolderMark(const TrackerLockHolderMark&) = delete;
+        TrackerLockHolderMark& operator=(const TrackerLockHolderMark&) = delete;
+    };
 
     // Pending share batches queued while think() holds the mutex.
     // Drained on the IO thread after think() releases the lock.
@@ -533,6 +560,10 @@ protected:
     // Top-5 scored heads from last think() — used by clean_tracker()
     // to protect the best chains from head pruning (p2pool node.py:363).
     std::vector<uint256> m_last_top5_heads;
+    // Head GC (DESIGN-LTC-HEAD-GC.md rule v3): when false, Step 2 ignores
+    // think()'s dead heads (p2pool's own top-5 retention). Tests only: the
+    // consensus-pin KAT's control node.
+    bool m_head_gc_enabled = true;
 
     // Restart-reorg supersede hint from the last think()/clean cycle
     // (ShareTracker::compute_supersede_hint). When active it names a genuine
@@ -612,6 +643,8 @@ public:
 
         // Seed addr store with hardcoded bootstrap peers
         m_addrs.load(config->pool()->m_bootstrap_addrs);
+        m_link_records.pin(config->pool()->m_bootstrap_addrs);   // backoff cap 120 s
+        m_link_records.cap_operator_peers([this](const NetService& a) { return is_whitelisted(a); });
         // Randomise our nonce so we detect self-connections
         std::mt19937_64 rng(std::random_device{}());
         m_nonce = rng();
@@ -678,6 +711,10 @@ public:
     // takes the base route, which renders the code and lands in error() above.
     void error(const boost::system::error_code& ec, const NetService& service, const std::source_location where = std::source_location::current()) override;
     void close_connection(const NetService& service) override;
+    // INetwork: a dial that ended without a socket (refused, timed out, no
+    // route). The Factory calls this from its connect handler through the
+    // node's lifetime handle.
+    void connect_failed(const NetService& addr) override;
 
     // BaseNode:
     void send_ping(peer_ptr peer) override;
@@ -747,7 +784,8 @@ public:
 
     /// RAII guard for IO-thread tracker reads.
     /// - IO thread: acquires shared_lock(try_to_lock). Returns falsy if busy.
-    /// - Compute thread: skips locking (exclusive already held). Always truthy.
+    /// - Compute thread, or a thread marked as holding the lock
+    ///   (holds_tracker_lock): skips locking (already held). Always truthy.
     /// Guard lifetime = lock lifetime. No way to hold a dangling reference.
     class TrackerReadGuard {
         std::shared_lock<std::shared_mutex> lock_;
@@ -779,12 +817,39 @@ public:
         return std::this_thread::get_id() == m_compute_thread_id.load(std::memory_order_relaxed);
     }
 
+    /// True if the calling thread already holds m_tracker_mutex: the compute
+    /// thread (exclusive), or a thread marked by TrackerLockHolderMark
+    /// (notify_local_share's inline verify, exclusive; the startup block scan,
+    /// shared). A std::shared_mutex must not be shared-locked by a thread that
+    /// owns it in either mode (undefined behaviour; under an exclusive hold
+    /// glibc refuses the try-lock), so readers on such a thread read directly.
+    bool holds_tracker_lock() const {
+        return is_compute_thread() || t_tracker_lock_holder == this;
+    }
+
     /// Preferred tracker accessor for IO-thread callbacks.
     /// Returns a guard that:
     ///   - On IO thread: acquires shared_lock(try_to_lock). Check `if (!guard)` before use.
-    ///   - On compute thread: skips locking (exclusive lock already held). Always valid.
+    ///   - On compute thread, or on a thread marked as holding the lock
+    ///     (notify_local_share's exclusive verify, the startup block scan: the
+    ///     tracker hooks they fire): skips locking (already held). Always valid.
     TrackerReadGuard read_tracker() {
-        return TrackerReadGuard(m_tracker_mutex, m_tracker, is_compute_thread());
+        return TrackerReadGuard(m_tracker_mutex, m_tracker, holds_tracker_lock());
+    }
+
+    /// ShareTracker::scan_chain_for_blocks for a caller that holds the tracker
+    /// lock through `held` (read_tracker(): the startup block scan). The hooks
+    /// it fires (m_on_block_found, m_on_merged_block_check) read through
+    /// read_tracker() on this thread, which took a SECOND shared lock of the
+    /// mutex this thread already held: undefined behaviour (glibc's
+    /// reader-preferring rwlock happens to grant it). They read under `held`,
+    /// in the same order. A failed guard scans nothing.
+    void scan_chain_for_blocks(const TrackerReadGuard& held, const uint256& tip, int max_shares)
+    {
+        if (!held)
+            return;
+        TrackerLockHolderMark mark(this);
+        m_tracker.scan_chain_for_blocks(tip, max_shares);
     }
 
     /// Acquire shared (reader) lock on the tracker mutex — BLOCKING.
@@ -865,10 +930,33 @@ public:
     void retry_deferred_sharereqs();
 
     /// Broadcast a new best-block notification to all connected P2P peers.
+    /// The walk over m_peers (io thread only, no lock: pool/node.hpp) is posted
+    /// to the io thread, the same shape as post_broadcast_share(); with no
+    /// io_context (unit-test construction) it runs inline. Callers include the
+    /// found-block path on the HTTP JSON-RPC thread (submitblock,
+    /// mining.submit). The header is copied into the handler. Peers get the
+    /// bestblock after anything already queued on the io thread, e.g. the
+    /// share broadcast of the same submit.
     void broadcast_bestblock(const coin::BlockHeaderType& header) {
-        for (auto& [nonce, peer] : m_peers)
-            peer->write(message_bestblock::make_raw(header));
+        if (m_context == nullptr) {
+            send_bestblock_to_peers(header);
+            return;
+        }
+        boost::asio::post(*m_context, [this, header]() {
+            try {
+                send_bestblock_to_peers(header);
+            } catch (const std::exception& e) {
+                LOG_ERROR << "[broadcast_bestblock] posted broadcast threw: " << e.what();
+            } catch (...) {
+                LOG_ERROR << "[broadcast_bestblock] posted broadcast threw unknown";
+            }
+        });
     }
+
+    /// How many times the best-block peer walk has run, and on which thread it
+    /// last ran (see broadcast_bestblock).
+    uint64_t bestblock_walk_count() const { return m_bestblock_walks.load(); }
+    std::thread::id bestblock_last_walk_thread() const { return m_bestblock_walk_thread; }
 
     /// Rebuild the lock-free peer-info snapshot. IO-THREAD ONLY (reads the
     /// IO-owned m_peers / m_outbound_addrs). Called at every peer add/remove
@@ -1142,11 +1230,20 @@ public:
     /// Should be called periodically (e.g. after processing_shares or on a timer).
     void run_think();
 
-    /// Fast-path: update best share after creating a local share.
-    /// Bypasses run_think() scoring — just sets the new tip and triggers
-    /// work refresh so miners immediately build on the new share.
+    /// After creating a local share: verifies the minted share inline (tracker
+    /// try-lock) and kicks a think() cycle on the io thread (kick_think), which
+    /// elects it and refreshes the miners' work.
     /// p2pool equivalent: set_best_share() → work_event.happened().
     void notify_local_share(const uint256& share_hash);
+
+    /// Start a think() cycle from any thread. run_think() runs on the io
+    /// thread: inline when already there (stratum), posted otherwise (the HTTP
+    /// JSON-RPC submit path). Without an io_context (unit-test construction)
+    /// it runs inline. run_think() reads io-owned state (m_peers,
+    /// m_pending_adds) and re-arms the io-thread watchdog timer.
+    void kick_think();
+    /// How many kick_think() calls were posted to the io thread rather than run inline.
+    uint64_t think_kicks_posted_count() const { return m_think_kicks_posted.load(); }
 
     /// Periodic maintenance: eat stale heads, drop tails, then run_think().
     /// Matches p2pool's clean_tracker() (node.py:355-402).
@@ -1272,6 +1369,20 @@ protected:
     std::atomic<uint64_t> m_broadcast_deferred{0};
     std::atomic<uint64_t> m_broadcast_acquired{0};
     std::atomic<uint64_t> m_broadcast_reached_send{0};
+    std::atomic<uint64_t> m_think_kicks_posted{0};   // kick_think() posts (see the accessor)
+    // broadcast_bestblock: the peer walk, io thread only (or inline without an
+    // io_context), how many times it ran and on which thread it last ran (read
+    // by tests after the walk's thread has finished).
+    std::atomic<uint64_t> m_bestblock_walks{0};
+    std::thread::id m_bestblock_walk_thread{};
+    void send_bestblock_to_peers(const coin::BlockHeaderType& header) {
+        m_bestblock_walk_thread = std::this_thread::get_id();
+        m_bestblock_walks.fetch_add(1, std::memory_order_relaxed);
+        for (auto& [nonce, peer] : m_peers) {
+            if (!peer) continue;
+            peer->write(message_bestblock::make_raw(header));
+        }
+    }
     std::set<uint256> m_downloading_shares;   // hashes currently being fetched
 
     // ---- half-2 boot io-freeze fix: budgeted parent-share request drain ----
@@ -1406,6 +1517,7 @@ protected:
     std::unique_ptr<core::Timer> m_readvert_timer; // one-shot ROOT-2 re-advert
     std::set<NetService> m_pending_outbound;   // addresses currently being dialed
     std::set<NetService> m_outbound_addrs;     // successfully connected outbound peers
+    ::pool::link::LinkRecords m_link_records;   // one link per peer node: dial records
 
     // Peer banning: maps address → ban expiry time
 

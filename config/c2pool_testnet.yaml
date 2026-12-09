@@ -17,14 +17,16 @@ ltc_rpc_user: ltctest
 ltc_rpc_password: ltctest123
 
 # ─── Coin Daemon P2P (fast block relay) ──────────────────────────────────────
-# coind_p2p_port: 19335        # auto-detected from chain if omitted
-# coind_p2p_address: 127.0.0.1 # defaults to ltc_rpc_host
+# The local litecoind is a P2P peer only when one of these is set; with
+# neither, embedded mode has no local daemon peer (seed peers only).
+# coind_p2p_port: 19335        # with coind_p2p_address unset: the daemon at ltc_rpc_host
+# coind_p2p_address: 127.0.0.1 # with coind_p2p_port unset: the chain's default port
 
 # ─── Payout & Fees ──────────────────────────────────────────────────────────
 # donation_percentage: 0.0     # Developer donation %
 # node_owner_fee: 0.0          # Node owner fee %
 # node_owner_address: ""       # Node owner payout address
-# redistribute: pplns           # Redistribution mode: pplns, fee, boost, donate
+# redistribute: split           # Unattributable shares: split (default: 50% node owner / 50% donation), pplns, fee, boost, donate
 # payout_window_seconds: 86400  # PPLNS payout window (default: 24h)
 
 # ─── Stratum per-connection vardiff tuning ───────────────────────────────────

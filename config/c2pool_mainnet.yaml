@@ -59,7 +59,9 @@ seed_nodes:
 
 # ─── Coin Daemon P2P (optional, adds local daemon as peer) ─────────────────
 # If you run a local litecoind, uncomment to add it as a priority peer.
-# Without this, embedded SPV syncs from DNS seeds only.
+# Without this, embedded SPV syncs from DNS seeds only: the daemon at the RPC
+# host is NOT dialed by default. Either line alone is enough: a port alone
+# dials ltc_rpc_host, an address alone the chain's default port.
 # coind_p2p_port: 9333
 # coind_p2p_address: 127.0.0.1
 
@@ -77,7 +79,7 @@ donation_percentage: 0.1       # Developer donation % (default: 0.1%)
 #                               # with an RPC daemon except DOGE; an address of another chain
 #                               # or network disables that chain at startup.
 #                               # CLI: --merged-payout-address SYMBOL:ADDRESS
-# redistribute: pplns           # Redistribution mode: pplns, fee, boost, donate
+# redistribute: split           # Unattributable shares: split (default: 50% node owner / 50% donation), pplns, fee, boost, donate
 
 # ─── Stratum per-connection vardiff tuning ───────────────────────────────────
 min_difficulty: 0.001          # Floor for per-connection difficulty (smallest ASICs)
@@ -85,6 +87,10 @@ max_difficulty: 65536.0        # Ceiling for per-connection difficulty (large fa
 target_time: 10.0              # Target seconds between pseudoshares
 vardiff_enabled: true          # Auto-adjust per-connection difficulty
 max_coinbase_outputs: 4000     # Max coinbase outputs (p2pool: 4000)
+# max_stratum_connections: 100       # Max concurrent miners on this node (0 = unlimited)
+# max_stratum_connections_per_ip: 0  # Max concurrent miners from one IP address, one /64 for IPv6
+#                                    # (0 = unlimited). Rigs behind one NAT share an address: set it
+#                                    # to at least the most rigs behind any one address.
 
 # ─── P2P Sharechain ─────────────────────────────────────────────────────────
 p2p_max_peers: 30              # Max total P2P peers (inbound + outbound)

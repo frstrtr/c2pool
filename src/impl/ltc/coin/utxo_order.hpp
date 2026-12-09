@@ -315,8 +315,10 @@ inline ColdStart cold_start_plan(uint32_t blocks, bool synced, uint32_t tip, uin
     return p;
 }
 
-/// When the cold start may be decided: the header chain is synced (tip age
-/// < 24 h, Core's IsInitialBlockDownload) and caught up: its tip is less
+/// When the cold start may be decided: the header chain is synced
+/// (HeaderChain::is_synced: the tip at most 86400 s behind the clock and at
+/// most 7200 s ahead of it, the tip-age part of Core's
+/// IsInitialBlockDownload) and caught up: its tip is less
 /// than COLD_START_CAUGHT_UP_AGE_S old, or it has stayed synced for
 /// COLD_START_CAUGHT_UP_WAIT_S (a quiet network). "Synced" alone comes up to
 /// a day of blocks before the header sync ends (live: LTC synced at a tip

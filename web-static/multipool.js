@@ -26,6 +26,56 @@
     // cross-origin pools (requires CORS headers, already present in web.py).
     window.multipoolApiBase = '';
 
+    // ── Pinned API base (?api=/api/<id>) ─────────────────────────────────
+    // A page opened with ?api=/api/<id> (dual.html frames each dashboard this
+    // way) talks to that one same-origin route only: no pool tabs, no stored
+    // pool switching. Anything that is not a plain /api/<id> path is ignored.
+    window._multipoolPinned = false;
+    try {
+        var pinned = new URLSearchParams(window.location.search).get('api');
+        if (pinned && /^\/api\/[a-z0-9_-]{1,32}$/.test(pinned)) {
+            window.multipoolApiBase = pinned;
+            window._multipoolPinned = true;
+        }
+    } catch (e) { /* no URLSearchParams: stay on the default */ }
+
+    // ── A pinned page keeps its pin across page links ────────────────────
+    // The pin lives only in this page's URL. A plain link to another page
+    // (the nav bar, miner.html?address=..., share.html's way back) dropped
+    // it, and the next page read the site root's node: on a multipool proxy
+    // that is another share chain, so a miner page showed that chain's
+    // numbers and a share page said "Share not found". c2pCarryApi() adds
+    // ?api=<the pin> to a same-origin link to one of the pages that load this
+    // script; every other link, and every link on an unpinned page, is
+    // returned unchanged. The document listener applies it to <a href> just
+    // before any click, middle-click, context menu or keyboard follow.
+    var C2P_PINNED_PAGES = /^(dashboard|miners|miner|stratum|share)\.html$/;
+    function c2pCarryApi(href) {
+        var base = window.multipoolApiBase;
+        if (!window._multipoolPinned || typeof href !== 'string' || typeof base !== 'string'
+                || !/^\/api\/[a-z0-9_-]{1,32}$/.test(base)) {
+            return href;
+        }
+        var u;
+        try { u = new URL(href, window.location.href); } catch (e) { return href; }
+        if (u.origin !== window.location.origin) return href;
+        var page = u.pathname.substring(u.pathname.lastIndexOf('/') + 1);
+        if (!C2P_PINNED_PAGES.test(page) || u.searchParams.has('api')) return href;
+        u.searchParams.set('api', base);
+        return u.pathname + u.search + u.hash;
+    }
+    window.c2pCarryApi = c2pCarryApi;
+    function c2pCarryApiOnAnchor(e) {
+        var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+        if (!a) return;
+        var href = a.getAttribute('href');
+        var carried = c2pCarryApi(href);
+        if (carried !== href) a.setAttribute('href', carried);
+    }
+    ['mousedown', 'focusin', 'click'].forEach(function(type) {
+        document.addEventListener(type, c2pCarryApiOnAnchor, true);
+    });
+
     // ── d3.json override ─────────────────────────────────────────────────
     // Transparently routes relative API calls (../foo) and absolute path
     // calls (/foo) through the active pool's base URL when cross-origin
@@ -36,7 +86,7 @@
             if (url.indexOf('../') === 0) {
                 url = base + '/' + url.substring(3);
             } else if (url.charAt(0) === '/' && url.indexOf('//') !== 0) {
-                // Absolute path like /ban_stats → base + /ban_stats
+                // Absolute path like /global_stats → base + /global_stats
                 url = base + url;
             }
         }
@@ -99,6 +149,7 @@
 
         if (window._multipoolProxyMode) {
             // In proxy mode, always use the proxy API route
+            if (!POOL_ID_RE.test(String(poolId))) return;
             window.multipoolApiBase = '/api/' + poolId;
         } else {
             // In direct mode, check if this pool is the current page's origin
@@ -232,6 +283,13 @@
 
     // ── Auto-detect: try proxy first, then direct ────────────────────────
     function autoDetectCurrentPool() {
+        if (window._multipoolPinned) {
+            // One pool, fixed by the page URL: hide the tab strip and keep the
+            // header symbol filled from that pool's currency_info.
+            var tabs = document.getElementById('pool-tabs');
+            if (tabs) tabs.style.display = 'none';
+            return;
+        }
         var xhr = new XMLHttpRequest();
         xhr.open('GET', '/api/pools', true);
         xhr.timeout = 3000;
@@ -252,7 +310,15 @@
         xhr.send();
     }
 
+    // A proxy pool id becomes part of a same-origin route (/api/<id>) and of
+    // element ids, so only plain ids are accepted; any other entry is skipped.
+    var POOL_ID_RE = /^[a-z0-9_-]{1,32}$/;
+
     function initFromProxy(proxyPools) {
+        proxyPools = proxyPools.filter(function(pool) {
+            return pool && typeof pool.id === 'string' && POOL_ID_RE.test(pool.id);
+        });
+        if (!proxyPools.length) { initFromDirect(); return; }
         window._multipoolProxyMode = true;
 
         // Register all pools from proxy with their backend URLs (for display)
@@ -271,7 +337,12 @@
             saveConfig(config);
         }
 
-        // Set API base to the active pool's proxy route
+        // Set API base to the active pool's proxy route (a stored id that is
+        // not a plain id falls back to the first listed pool).
+        if (!POOL_ID_RE.test(String(config.activePool))) {
+            config.activePool = proxyPools[0].id;
+            saveConfig(config);
+        }
         window.multipoolApiBase = '/api/' + config.activePool;
 
         renderTabs();

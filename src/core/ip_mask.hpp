@@ -10,8 +10,8 @@ namespace core {
 
 // #1985: miner and peer IP masking for web viewers that are not direct local.
 //
-// /stratum_stats, /peer_list, /pings, /peer_versions, /peer_txpool_sizes and
-// /ban_stats are public routes. Before #1985 they showed each miner's
+// /stratum_stats, /peer_list, /pings, /peer_versions and /peer_txpool_sizes
+// are public routes. Before #1985 they showed each miner's
 // "ip:port" and each incoming peer's address to any internet viewer. Now a
 // viewer that is not core::is_direct_local_request() gets a token in place of
 // the address:

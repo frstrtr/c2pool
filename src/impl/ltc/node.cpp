@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "node.hpp"
 #include <future>
+#include <span>
 #include <thread>
 
 #include "share_tx_refs.hpp"
 #include "persisted_reload.hpp"
+#include "think_gate.hpp"
+#include "clean_drop_tails.hpp"
 
 #include <core/reloaded_block_flag.hpp>   // core::restore_block_flag (a reloaded share keeps its block flag)
 #include <core/common.hpp>
@@ -131,7 +134,7 @@ static uint64_t make_random_nonce()
 
 // A share WE minted: it never arrived from a peer. Same test as the local-fork
 // log in processing_shares and auto_ratchet.hpp. Shares reloaded from LevelDB
-// carry peer_addr "database" and so do not count.
+// carry peer_addr ltc::restored_share_origin() and so do not count.
 static bool share_locally_minted(ShareType& share)
 {
     bool local = false;
@@ -160,12 +163,30 @@ void NodeImpl::send_ping(peer_ptr peer)
 void NodeImpl::connected(std::shared_ptr<core::Socket> socket)
 {
     auto addr = socket->get_addr();
-    bool is_outbound = m_pending_outbound.erase(addr) > 0;
+    // Our dial is pending under the address it was made for: for a HOST:PORT
+    // name that is the name (the socket's dial target, core/factory.hpp), not
+    // the endpoint it landed on. Only that entry is this link's: an entry
+    // under the endpoint belongs to another dial to it, still in flight.
+    const NetService dialed = socket->dial_target().value_or(addr);
+    bool is_outbound = m_pending_outbound.erase(dialed) > 0;
 
     // Reject banned peers
     if (is_banned(addr))
     {
+        // A name we dialed that landed on a banned endpoint takes its ban.
+        if (is_outbound)
+            ban_name_with(dialed, addr);
         LOG_INFO << "[Pool] Rejecting connection from banned peer " << addr.to_string();
+        socket->close();
+        return;
+    }
+
+    // Our dial that landed on an endpoint which already has a link keeps that
+    // link (pool/peer_link_rule.hpp landed_on_live_link).
+    if (is_outbound && ::pool::link::landed_on_live_link(m_link_records, m_connections, m_peers, addr, dialed))
+    {
+        LOG_INFO << "[Pool] Dial " << dialed.to_string() << " landed on " << addr.to_string()
+                 << ", which already has a link: closed";
         socket->close();
         return;
     }
@@ -177,7 +198,11 @@ void NodeImpl::connected(std::shared_ptr<core::Socket> socket)
         m_outbound_addrs.insert(addr);
 
     auto peer = m_connections[addr];
-    send_version(peer);
+    // Links from some IPs get our version once they are kept
+    // (pool/peer_link_rule.hpp version_waits).
+    peer->m_version_waits = !is_outbound && m_link_records.version_waits(addr.address());
+    if (!peer->m_version_waits)
+        send_version(peer);
 }
 
 void NodeImpl::note_disconnect_for_reject_marks(const NetService& service, const std::string& reason,
@@ -230,6 +255,12 @@ void NodeImpl::error(const boost::system::error_code& ec, const NetService& serv
 
 void NodeImpl::error(const message_error_type& err, const NetService& service, const std::source_location where)
 {
+    // One-link records (pool/peer_link_rule.hpp): an early end of our dial,
+    // or a python link that ended unanswered.
+    const auto link_nonce = ::pool::link::nonce_at(m_peers, service);
+    ::pool::link::on_link_error(m_link_records, m_connections, m_peers, m_outbound_addrs, service,
+                                err, std::time(nullptr));
+
     // A peer-initiated drop right after we pushed OUR OWN shares may be the
     // canonical bad-share abort. Only that case holds those shares off
     // RE-broadcast, for a TTL. Nothing here ever affects serving them.
@@ -248,7 +279,8 @@ void NodeImpl::error(const message_error_type& err, const NetService& service, c
     m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
 
     // Clean outbound tracking before base removes the peer
-    m_pending_outbound.erase(service);
+    // m_pending_outbound stays: connected() took this link's own entry, and
+    // one still under this address is another dial in flight to it.
     m_outbound_addrs.erase(service);
     publish_peer_info_snapshot();   // IO thread: refresh after peer removal
 
@@ -268,18 +300,40 @@ void NodeImpl::error(const message_error_type& err, const NetService& service, c
         }
     }
 
+    ::pool::link::after_link_removed(m_link_records, m_peers, link_nonce, std::time(nullptr));
     base_t::error(err, service, where);
+}
+
+// A dial that ended without a socket never reaches connected(), error() or
+// close_connection(). Its address (the HOST:PORT name for a name dial) leaves
+// m_pending_outbound here, and backs off as an early end does (30 s doubling
+// to 30 min, 120 s at most for a bootstrap / --sharechain-addnode address), so
+// the dial loop dials it again once that runs out, an addnode peer that was
+// down at start included. m_outbound_addrs is cleared only when no connection
+// to the address is live. IO thread, as error().
+void NodeImpl::connect_failed(const NetService& addr)
+{
+    m_link_records.early_end(addr, std::time(nullptr));
+    const bool was_pending = m_pending_outbound.erase(addr) > 0;
+    const bool was_outbound = !m_connections.contains(addr) && m_outbound_addrs.erase(addr) > 0;
+    if (was_outbound)
+        publish_peer_info_snapshot();
+    if (was_pending)
+        LOG_DEBUG_POOL << "[Pool] Outbound dial to " << addr.to_string()
+                       << " failed; it is dialed again once its backoff runs out";
 }
 
 void NodeImpl::close_connection(const NetService& service)
 {
+    const auto link_nonce = ::pool::link::nonce_at(m_peers, service);
     // Every caller of close_connection is a close WE decided on (ban,
     // duplicate/self swap, misfit or pre-3601 sender, remembered-tx cap, admin
     // drop). The peer rejected nothing, so nothing we pushed it is marked.
     // (dba0be63d marked here too.)
     m_own_share_rejects.forget_peer(service);
 
-    m_pending_outbound.erase(service);
+    // m_pending_outbound stays: connected() took this link's own entry, and
+    // one still under this address is another dial in flight to it.
     m_outbound_addrs.erase(service);
 
     // Drop stale nonce->peer entries for this endpoint (parity with error()).
@@ -310,6 +364,7 @@ void NodeImpl::close_connection(const NetService& service)
     }
 
     base_t::close_connection(service);
+    ::pool::link::after_link_removed(m_link_records, m_peers, link_nonce, std::time(nullptr));
     publish_peer_info_snapshot();   // IO thread: refresh after close
 }
 
@@ -325,7 +380,7 @@ void NodeImpl::send_version(peer_ptr peer)
 {
     auto rmsg = ltc::message_version::make_raw(
         m_tracker.m_params->advertised_protocol_version,  // advertise our V36 capability, NOT the accept-floor (handle_version:328 keeps floor)
-        1,                                    // services
+        ::pool::link::OUR_SERVICES,         // services: c2pool + one-link rule (pool/peer_link_rule.hpp)
         addr_t{1, peer->addr()},              // addr_to (the remote)
         addr_t{1, NetService{"0.0.0.0", m_tracker.m_params->p2p_port}}, // addr_from (us)
         m_nonce,
@@ -363,6 +418,8 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
         {
                 LOG_WARNING << "[Pool] was connected to self";
                 ban_self_connection(peer->addr());
+                // A name we dialed resolves to this node: it is held with the host.
+                ::pool::link::ban_self_name(*this, peer);
                 return std::nullopt;
         }
 
@@ -389,30 +446,30 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
             throw std::runtime_error("peer protocol too old");
         }
 
-        // Duplicate-nonce policy: REPLACE-OLD (accept-then-drop busy-loop fix).
-        // A peer redialing with the same (per-process) nonce is signalling its
-        // previous connection is gone from its side. The existing m_peers entry is
-        // very likely a half-dead connection we have not yet timed out (up to
-        // PEER_TIMEOUT_TIME away). Silently dropping the NEW dial — the pre-fix
-        // behaviour — wastes the accepted socket and forces the peer into a ~3s
-        // redial busy-loop, starving it of the bulk chain download it is asking
-        // for. Instead close the stale connection and accept the newest one, so a
-        // behind/fresh peer is actually served. Logged at INFO with the reason.
-        if (auto dup = m_peers.find(msg->m_nonce); dup != m_peers.end())
-        {
-                NetService old_addr = dup->second ? dup->second->addr() : NetService{};
-                LOG_INFO << "[Pool] Replacing stale duplicate connection for peer "
-                         << msg->m_addr_from.m_endpoint.to_string()
-                         << " (nonce match): closing previous " << old_addr.to_string()
-                         << ", accepting new " << peer->addr().to_string();
-                m_peers.erase(dup);
-                m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
-                if (old_addr != peer->addr())
-                        close_connection(old_addr);
-        }
+        // A node whose links to us end unacknowledged: we dial it instead
+        // (pool/peer_link_rule.hpp take_over).
+        if (::pool::link::take_over(m_link_records, m_peers, peer, msg->m_nonce, std::time(nullptr),
+                                    [this](const NetService& a) { return m_connections.contains(a) || m_pending_outbound.contains(a); },
+                                    [this](const NetService& a) { return !is_banned(a); },
+                                    [this](const NetService& a) { m_pending_outbound.insert(a); core::Client::connect(a); }))
+            return std::nullopt;
+
+        // One link per peer node (pool/peer_link_rule.hpp). A python peer keeps
+        // the old link, as p2pool p2p.py handle_version does; a c2pool peer with
+        // the rule keeps the link dialed by the lower nonce (the new one when both
+        // links run the same way); a c2pool peer without it keeps the new one.
+        if (::pool::link::refuse_duplicate(m_link_records, m_peers, m_outbound_addrs, peer,
+                                           m_nonce, msg->m_nonce, msg->m_services,
+                                           [this](const NetService& a) { close_connection(a); }))
+            return std::nullopt;
+        m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
+
+        if (std::exchange(peer->m_version_waits, false))
+            send_version(peer);
 
         peer->m_nonce = msg->m_nonce;
         m_peers[peer->m_nonce] = peer;
+        ::pool::link::on_handshake(m_link_records, m_outbound_addrs, peer, peer->m_nonce);
         m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
         publish_peer_info_snapshot();   // IO thread: refresh the display snapshot
         // A new peer has been asked for none of the parents we are missing.
@@ -1584,26 +1641,49 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint
             return {};
     }
 
-    // Collect transactions that the peer doesn't know about
-    std::set<uint256> needed_txs;
+    // Per-peer remembered-tx cap, send side (ltc::remember_send_plan): the
+    // remember_tx below stays strictly under Peer::MAX_REMEMBER_TX_SEND, each
+    // tx charged as the receiver charges it. Only the longest prefix of
+    // `shares` that fits is sent. `shares` runs child first (broadcast_share,
+    // readvertise), so the prefix keeps the newest shares; the shares past it
+    // are not pushed, and a peer fetches them with sharereq.
+    //
+    // The prefix counts only this call's txs. The remember_tx, the shares and
+    // the forget_tx below go out in order on one io thread, so nothing this
+    // node sent stays remembered at the peer between calls. A remember_tx kept
+    // standing at the peer (DASH send_standing_remember is one) is not counted
+    // here, and with one in place a receiver capped at 2,500,000 bytes could be
+    // exceeded.
+    std::vector<std::span<const uint256>> per_share_refs;
+    per_share_refs.reserve(shares.size());
     for (auto& share : shares)
     {
+        std::span<const uint256> refs;
         share.invoke([&](auto* obj) {
-            // The list is nested in m_tx_info on v17/v33 and absent on v34+;
-            // probing obj->m_new_transaction_hashes directly (as this used to)
-            // matches NO share variant, which made the whole forwarding block
-            // below unreachable. See impl/ltc/share_tx_refs.hpp.
-            const auto* new_txs = ltc::new_tx_hashes(obj);
-            if (new_txs == nullptr)
-                return;
-            for (const auto& th : *new_txs)
-            {
-                if (!peer->m_remote_txs.count(th) &&
-                    !peer->m_remembered_txs.count(th))
-                    needed_txs.insert(th);
-            }
+            if (const auto* new_txs = ltc::new_tx_hashes(obj))
+                refs = *new_txs;
         });
+        per_share_refs.push_back(refs);
     }
+    const auto plan = ltc::remember_send_plan(*peer, m_known_txs, per_share_refs);
+    if (plan.fits < shares.size())
+    {
+        static int cap_log = 0;
+        if (cap_log++ % 20 == 0)
+            LOG_WARNING << "[send_shares] withholding " << (shares.size() - plan.fits)
+                        << " share(s) from " << peer->addr().to_string()
+                        << " this round: their txs would reach "
+                        << ltc::Peer::MAX_REMEMBER_TX_SEND
+                        << " remembered bytes at the peer";
+        shares.erase(shares.begin() + static_cast<std::ptrdiff_t>(plan.fits), shares.end());
+        if (shares.empty())
+            return {};
+    }
+
+    // The txs of the shares sent that the peer needs (ltc::remember_send_plan;
+    // the list is nested in m_tx_info on v17/v33 and absent on v34+, see
+    // impl/ltc/share_tx_refs.hpp).
+    const std::set<uint256>& needed_txs = plan.needed;
 
     // Send remember_tx for txs the peer needs
     if (!needed_txs.empty())
@@ -1834,21 +1914,54 @@ void NodeImpl::notify_local_share(const uint256& share_hash)
     // chain nodes -> SIGSEGV (kr1z1s LTC/DGB). try_to_lock keeps the IO thread
     // non-blocking; if think()/clean holds the lock we skip the inline verify —
     // the share is already in-chain and run_think() below will score it next cycle.
+    //
+    // attempt_verify fires the tracker hooks synchronously, under this lock:
+    // m_on_block_found and m_on_merged_block_check (main_ltc) read the share
+    // through read_tracker(). This thread owns the mutex exclusively, and a
+    // shared try-lock by its owner is undefined behaviour (glibc refuses it),
+    // so the hooks bailed: a block our own share solved got no found-block
+    // row from this path, a DOGE one no merged row. The mark makes
+    // read_tracker() on this thread read under the lock already held, as on
+    // the compute thread, where the same hooks fire for every verified share.
     {
         std::unique_lock lock(m_tracker_mutex, std::try_to_lock);
-        if (lock.owns_lock() && m_tracker.chain.contains(share_hash))
-            m_tracker.attempt_verify(share_hash);
+        if (lock.owns_lock()) {
+            TrackerLockHolderMark holder(this);   // ends before the unlock
+            if (m_tracker.chain.contains(share_hash))
+                m_tracker.attempt_verify(share_hash);
+        }
     }
 
     // Trigger async think() — will pick up the local share through scoring.
+    // The think goes through kick_think() (the caller may be the HTTP
+    // JSON-RPC thread, mining.submit).
+    kick_think();
+}
+
+void NodeImpl::kick_think()
+{
+    if (m_context != nullptr && !m_context->get_executor().running_in_this_thread()) {
+        m_think_kicks_posted.fetch_add(1, std::memory_order_relaxed);
+        boost::asio::post(*m_context, [this]() {
+            try {
+                run_think();
+            } catch (const std::exception& e) {
+                LOG_ERROR << "[kick_think] posted run_think threw: " << e.what();
+            } catch (...) {
+                LOG_ERROR << "[kick_think] posted run_think threw unknown";
+            }
+        });
+        return;
+    }
     run_think();
 }
 
 uint256 NodeImpl::best_share_hash()
 {
     // Reader discipline (m_tracker_mutex, node.hpp): never block, never read
-    // the tracker unlocked. The compute thread already holds the lock.
-    if (is_compute_thread())
+    // the tracker unlocked. The compute thread already holds the lock, and so
+    // does a thread inside notify_local_share's exclusive verify.
+    if (holds_tracker_lock())
         return best_share_hash_and_publish();
     std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);
     if (!lock.owns_lock())
@@ -1979,7 +2092,7 @@ uint256 NodeImpl::advertised_best_share()
     // nothing to advertise yet; the re-advert timer and the next best-share
     // change push the head once the lock is free.
     std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::defer_lock);
-    if (!is_compute_thread() && !lock.try_lock())
+    if (!holds_tracker_lock() && !lock.try_lock())
         return uint256::ZERO;
     if (m_chain && m_chain->size() > 0) {
         uint256 best;
@@ -2471,7 +2584,7 @@ void NodeImpl::load_persisted_shares()
             std::vector<unsigned char> share_bytes(data.begin() + 8, data.end());
             PackStream ps(share_bytes);
 
-            auto share = ltc::load_share(static_cast<int64_t>(ver), ps, NetService{"database", 0});
+            auto share = ltc::load_share(static_cast<int64_t>(ver), ps, ltc::restored_share_origin());
             // A stored share whose type number does not fit its timestamp
             // (the flag day): never into the tracker.
             if (const auto why = received_share_flag_day_problem(share); !why.empty()) {
@@ -2690,6 +2803,9 @@ void NodeImpl::start_outbound_connections()
             // Skip if already connected, already dialing, or banned
             if (m_connections.contains(ap.addr) || m_pending_outbound.contains(ap.addr) || is_banned(ap.addr))
                 continue;
+            // A node we already hold, or an address backed off (pool/peer_link_rule.hpp).
+            if (::pool::link::dial_held(m_link_records, m_peers, ap.addr, std::time(nullptr)))
+                continue;
             // A peer refused as too old for share version 3601: not redialed
             // for an hour (it is not banned).
             if (auto old = m_pre_3601_until.find(ap.addr);
@@ -2907,10 +3023,16 @@ void NodeImpl::run_think()
 {
     // Skip if a think() is already running on the compute thread.
     // The atomic flag serializes: only one think() in flight at a time.
-    if (m_think_running.exchange(true)) {
+    // A skipped request is remembered (m_rethink_pending) and the cycle that
+    // holds the slot posts one run_think() from its epilogue: the slot is
+    // still held after the compute thread released the tracker lock, so a
+    // share minted or received in that window (notify_local_share,
+    // processing_shares_phase2) was in the chain but never elected.
+    if (!ltc::think::acquire_think_slot(m_think_running, m_rethink_pending)) {
         static int skip_log = 0;
         if (skip_log++ % 20 == 0)
-            LOG_INFO << "[ASYNC-THINK] skipped — compute thread busy (skip_count=" << skip_log << ")";
+            LOG_INFO << "[ASYNC-THINK] skipped — compute thread busy, re-think queued (skip_count="
+                     << skip_log << ")";
         return;
     }
 
@@ -3068,6 +3190,15 @@ void NodeImpl::run_think()
       // The mutex is NOT held — IO thread can acquire it for drain_pending.
       boost::asio::post(*m_context, [this, result = std::move(result),
                                       best_changed, needs_continue]() {
+        // Release the think slot once, on whichever path gets there first: a
+        // second release could clear the slot of a cycle started since.
+        bool slot_released = false;
+        auto release_slot = [this, &slot_released]() -> bool {
+            if (slot_released)
+                return false;
+            slot_released = true;
+            return ltc::think::release_think_slot(m_think_running, m_rethink_pending);
+        };
         try {
             // think() returned normally — disarm the watchdog for this cycle.
             disarm_think_watchdog();
@@ -3179,20 +3310,27 @@ void NodeImpl::run_think()
 
             // Clear flag AFTER drain — prevents new think() from starting
             // while deferred shares are still being added to the tracker.
-            m_think_running.store(false);
-            LOG_INFO << "[ASYNC-THINK] cycle complete — IO thread free";
+            // The release reports whether a run_think() was skipped while
+            // this cycle held the slot (a share minted or drained above):
+            // serve it, once, or its election waits for some later trigger.
+            const bool rethink_owed = release_slot();
+            LOG_INFO << "[ASYNC-THINK] cycle complete — IO thread free"
+                     << (rethink_owed ? " (re-think queued)" : "");
 
             // If verification budget was exhausted, schedule continuation.
             // The IO thread processes network I/O between verification batches.
-            if (needs_continue) {
+            // One post serves both.
+            if (needs_continue || rethink_owed) {
                 boost::asio::post(*m_context, [this]() { run_think(); });
             }
         } catch (const std::exception& e) {
             LOG_ERROR << "run_think() IO phase failed: " << e.what();
-            m_think_running.store(false);
+            if (release_slot())
+                boost::asio::post(*m_context, [this]() { run_think(); });
         } catch (...) {
             LOG_ERROR << "run_think() IO phase failed: unknown error";
-            m_think_running.store(false);
+            if (release_slot())
+                boost::asio::post(*m_context, [this]() { run_think(); });
         }
       });
     });
@@ -3392,7 +3530,11 @@ void NodeImpl::clean_tracker()
         return;
 
     // Skip if think() is already in flight — the 5s timer will retry.
-    if (m_think_running.load()) {
+    // Taking the slot is one compare-exchange (it blocks think() re-entry
+    // during clean); no run_think() can take it between a check and a store.
+    // run_think() runs on the io thread (kick_think() posts the HTTP submit
+    // path's think there); the slot protocol holds from any thread.
+    if (!ltc::think::acquire_clean_slot(m_think_running)) {
         m_clean_running.store(false);
         return;
     }
@@ -3400,7 +3542,6 @@ void NodeImpl::clean_tracker()
     // Post the entire clean_tracker body to the compute thread.
     // This guarantees chain modifications happen under exclusive lock,
     // never concurrent with think() or IO-thread reads.
-    m_think_running.store(true);  // block think() re-entry during clean
 
     // clean_tracker runs think()+the removal walk under the same exclusive
     // lock — arm the watchdog here too (disarmed in this path's IO-phase).
@@ -3411,12 +3552,41 @@ void NodeImpl::clean_tracker()
 
       bool clean_best_changed = false;
       bool bootstrap = false;
+      // The tip when this cycle took the lock, and after the last step that
+      // set it. Step 1 and Step 4 both run think() and set the best share;
+      // the change the miners must hear about is entry -> exit, wherever in
+      // the cycle it happened (a Step-1 move used to be compared away).
+      uint256 best_at_entry;
+      uint256 best_at_exit;
       // v36-0.24 #25(B): the missing parents think() still wants (its `desired`
       // set), captured from Step-1's think() result and consulted by Step-2's head
       // GC so a head we are ACTIVELY downloading toward is not purged mid-catch-up.
       std::set<uint256> desired_parents;
+      // Head GC: the dead heads of Step-1's own think() (the same result its
+      // top-5 comes from), never run_think's.
+      std::map<uint256, ltc::TrackerThinkResult::DeadHead> dead_heads;
+      // [CLEAN] pass line: the exclusive hold, timed with steady_clock from the
+      // lock taken to its release (the guard below is destroyed just before
+      // the lock is, on every exit from the scope).
+      ltc::CleanPassTiming pass_timing;
+      bool pass_held = false;
+      const auto pass_t0 = std::chrono::steady_clock::now();
       try {
         std::unique_lock lock(m_tracker_mutex);  // exclusive
+        struct HoldTimer {
+            ltc::CleanPassTiming& t;
+            bool& held;
+            std::chrono::steady_clock::time_point t0;
+            std::chrono::steady_clock::time_point pass_t0;
+            ~HoldTimer()
+            {
+                const auto now = std::chrono::steady_clock::now();
+                t.held_us = std::chrono::duration_cast<std::chrono::microseconds>(now - t0).count();
+                t.total_us = std::chrono::duration_cast<std::chrono::microseconds>(now - pass_t0).count();
+                held = true;
+            }
+        } hold_timer{pass_timing, pass_held, std::chrono::steady_clock::now(), pass_t0};
+        best_at_entry = best_at_exit = m_best_share_hash;
 
         // Step 1: Run think() inline (already holds the lock)
         {
@@ -3447,6 +3617,7 @@ void NodeImpl::clean_tracker()
                 std::chrono::steady_clock::now() - think_t0).count();
 
             m_last_top5_heads = std::move(result.top5_heads);
+            dead_heads = std::move(result.dead_heads);
 
             // #25(B): snapshot the parents think() still wants for Step-2's GC.
             for (const auto& [peer, hash] : result.desired)
@@ -3454,6 +3625,7 @@ void NodeImpl::clean_tracker()
 
             if (!result.best.IsNull()) {
                 m_best_share_hash = result.best;
+                best_at_exit = m_best_share_hash;
                 // Same critical section as the decision: the merged payouts
                 // for this best share are available before the prune below
                 // (which can hold the lock for a long time).
@@ -3494,8 +3666,10 @@ void NodeImpl::clean_tracker()
                 ltc::HeadGcInput gc;
                 gc.now = now_sec;
 
-                // Guard 1: top-5 scored heads (p2pool node.py:363).
+                // Guard 1: top-5 scored heads (p2pool node.py:363), unless dead
+                // (head GC: Step-1 think's dead_heads).
                 gc.in_top5 = top5_set.count(head_hash) != 0;
+                gc.dead = m_head_gc_enabled && dead_heads.count(head_hash) != 0;
 
                 // Guard 1b (c2pool restart-reorg): converging challenger segment.
                 // Its verified height is below CHAIN_LENGTH so it is never in the
@@ -3550,6 +3724,14 @@ void NodeImpl::clean_tracker()
 
                 if (ltc::head_retained(gc)) continue;
 
+                if (gc.in_top5 && gc.dead) {
+                    const auto& d = dead_heads.at(head_hash);
+                    LOG_INFO << "[HEAD-GC] head=" << head_hash.GetHex().substr(0, 16)
+                             << " work_below=" << d.work_below
+                             << " age_ts=" << d.age_ts << "s age_seen=" << d.age_seen << "s"
+                             << " (N=" << ltc::kHeadGcDepth << ", T=" << ltc::kHeadGcAge
+                             << "): dead, not top-5 protected, removed";
+                }
                 to_remove.push_back(head_hash);
             }
 
@@ -3582,93 +3764,25 @@ void NodeImpl::clean_tracker()
     // C++ implementation of the p2pool tail-dropping step.
     // p2pool has NO best-chain protection — the 2*CHAIN_LENGTH+10 threshold
     // ensures only shares far beyond the PPLNS window are removed.
+    // Each head's height is walked once per pass and then kept exact across
+    // the removals (clean_drop_tails.hpp): same decisions, same order.
     {
-        int total_dropped = 0;
-        for (int iter = 0; iter < 1000; ++iter)
-        {
-            std::vector<uint256> to_remove;
-            auto tails_copy = m_tracker.chain.get_tails();
-            for (auto& [tail_hash, head_hashes] : tails_copy)
-            {
-                // Restart-reorg: never drop the tail of the converging challenger
-                // segment. An unrooted challenger needs its FULL ~2*CL depth to
-                // reach CHAIN_LENGTH verified shares; trimming its bottom mid-
-                // verification silently restarts convergence (looks like the
-                // original stickiness). The exemption lifts once it verifies to
-                // CHAIN_LENGTH and the hint deactivates, when normal drop-tails
-                // resumes. Matched by segment id (the shared missing-parent).
-                if (m_supersede_hint.active) {
-                    try {
-                        if (m_tracker.chain.contains(tail_hash) &&
-                            m_tracker.chain.get_last(tail_hash) == m_supersede_hint.target_segment_last)
-                            continue;
-                    } catch (...) {}
-                }
-
-                int32_t min_height = 0;  // default 0 → skip if no valid heads
-                for (auto& hh : head_hashes) {
-                    if (!m_tracker.chain.contains(hh)) continue;
-                    auto h = m_tracker.chain.get_height(hh);
-                    if (min_height == 0 || h < min_height)
-                        min_height = h;
-                }
-                if (min_height < 2 * CL + 10) continue;
-
-                if (iter == 0) {
-                    LOG_WARNING << "[drop-tails-QUALIFY] tail=" << tail_hash.GetHex().substr(0,16)
-                                << " min_height=" << min_height << " threshold=" << (2*CL+10)
-                                << " n_heads=" << head_hashes.size()
-                                << " chain_size=" << m_tracker.chain.size();
-                }
-
-                // p2pool node.py:386: to_remove.update(tracker.reverse.get(tail, set()))
-                auto& rev = m_tracker.chain.get_reverse();
-                auto rev_it = rev.find(tail_hash);
-                if (rev_it != rev.end()) {
-                    for (const auto& child : rev_it->second)
-                        to_remove.push_back(child);
-                }
-            }
-
-            if (to_remove.empty()) break;
-
-            // p2pool node.py:392-398
-            size_t _drop_idx = 0;
-            for (const auto& aftertail : to_remove)
-            {
-                try {
-                    // DIAG: contabo 2026-04-21 froze 40s inside
-                    // unordered_map::contains() on an aftertail at bucket 2332.
-                    // If we spin here again this is the last line flushed —
-                    // gives us the iter index, which aftertail triggered it,
-                    // and the queue size to correlate with the freeze.
-                    std::fprintf(stderr,
-                        "[drop-tails-PRE] iter=%d drop_idx=%zu/%zu aftertail=%.16s "
-                        "chain_size=%zu\n",
-                        iter, _drop_idx, to_remove.size(),
-                        aftertail.GetHex().c_str(),
-                        m_tracker.chain.size());
-                    std::fflush(stderr);
-                    ++_drop_idx;
-
-                    if (!m_tracker.chain.contains(aftertail)) continue;
-                    // p2pool node.py:393: if items[aftertail].previous_hash not in tails: continue
-                    auto* idx = m_tracker.chain.get_index(aftertail);
-                    if (!idx) continue;
-                    if (!m_tracker.chain.get_tails().count(idx->tail)) {
-                        continue;
-                    }
-                    if (m_tracker.verified.contains(aftertail))
-                        m_tracker.verified.remove(aftertail, /*owns_data=*/false);
-                    m_tracker.chain.remove(aftertail);
-                    ++total_dropped;
-                } catch (...) {}
-            }
-        }
-        if (total_dropped > 0)
-            LOG_INFO << "[clean-drop-tails] dropped " << total_dropped << " shares"
+        const auto drop_t0 = std::chrono::steady_clock::now();
+        const ltc::DropTailsResult dropped =
+            ltc::drop_tails(m_tracker, m_supersede_hint, CL);
+        pass_timing.drop_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - drop_t0).count();
+        pass_timing.removed = dropped.total_dropped;
+        pass_timing.layers = dropped.layers;
+        pass_timing.cached = dropped.cached;
+        if (dropped.cache_mismatch)
+            LOG_ERROR << "[clean-drop-tails] head-height cache disagreed with a fresh walk:"
+                      << " cache disabled, every later pass walks each height";
+        if (dropped.total_dropped > 0)
+            LOG_INFO << "[clean-drop-tails] dropped " << dropped.total_dropped << " shares"
                      << " chain_size=" << m_tracker.chain.size()
-                     << " heads=" << m_tracker.chain.get_heads().size();
+                     << " heads=" << m_tracker.chain.get_heads().size()
+                     << " layers=" << dropped.layers;
     }
 
     // Step 4: re-score after pruning (inline, already holding lock)
@@ -3688,8 +3802,8 @@ void NodeImpl::clean_tracker()
                                       m_supersede_hint);
         m_last_top5_heads = std::move(result.top5_heads);
         if (!result.best.IsNull()) {
-            clean_best_changed = (m_best_share_hash != result.best);
             m_best_share_hash = result.best;
+            best_at_exit = m_best_share_hash;
         }
         publish_snapshot();
         flush_verified_to_leveldb();
@@ -3730,19 +3844,6 @@ void NodeImpl::clean_tracker()
         size_t verified_heads = verified.get_heads().size();
         size_t total_tails = chain.get_tails().size();
 
-        // Count c2pool's own shares in verified vs total
-        int local_in_chain = 0, local_in_verified = 0;
-        int total_in_chain = 0;
-        for (auto& [head_hash, tail_hash] : chain.get_heads()) {
-            auto height = chain.get_height(head_hash);
-            total_in_chain += height;
-            // Check if this head is in verified
-            if (verified.contains(head_hash)) {
-                // Walk backward and count local shares
-                // (expensive — only sample first 50)
-            }
-        }
-
         static int diag_count = 0;
         if (diag_count++ % 6 == 0) { // every 30s (5s * 6)
             LOG_INFO << "[FORK-DIAG] heads=" << total_heads
@@ -3768,21 +3869,46 @@ void NodeImpl::clean_tracker()
       } catch (...) {
         LOG_ERROR << "[CLEAN] failed on compute thread: unknown error";
       }
+      // Lock released. One line per pass that held it: removed something, or
+      // held it 1 ms or more (every hold of 100 ms or more is logged).
+      if (pass_held && ltc::clean_pass_log_due(pass_timing))
+          LOG_INFO << ltc::clean_pass_log_line(pass_timing);
+      // Entry against exit: a best share Step 1 moved and Step 4 kept is a
+      // change (it was compared Step 4 against Step 1 and never notified),
+      // and one a later step threw past still is. Notified once, below.
+      clean_best_changed = ltc::think::clean_cycle_best_changed(best_at_entry, best_at_exit);
       // Lock released — post work refresh + drain to IO thread.
       // Work refresh (1-5s) runs WITHOUT any lock so shared_lock readers
       // (handle_get_share, send_shares) are never blocked.
       boost::asio::post(*m_context, [this, clean_best_changed]() {
-        disarm_think_watchdog();
-        // Enforce the cache_max_* limits. This is the ONLY call site: the code
-        // that used to do it (prune_shares) was never called at all.
-        evict_caches_io_phase();
-        if (clean_best_changed && m_on_best_share_changed) {
-            LOG_INFO << "[CLEAN] IO-phase: work refresh (best changed)";
-            m_on_best_share_changed();
+        // A throw here used to leave m_think_running and m_clean_running set
+        // for good (no think, no clean, until a watchdog that this very
+        // handler disarmed): the flags are released after the try.
+        try {
+            disarm_think_watchdog();
+            // Enforce the cache_max_* limits. This is the ONLY call site: the code
+            // that used to do it (prune_shares) was never called at all.
+            evict_caches_io_phase();
+            if (clean_best_changed && m_on_best_share_changed) {
+                LOG_INFO << "[CLEAN] IO-phase: work refresh (best changed)";
+                m_on_best_share_changed();
+            }
+            // Peers learn the new best share the way they do after a think
+            // (run_think's IO phase): re-push the head walk.
+            if (clean_best_changed && !m_peers.empty())
+                readvertise_best_share();
+            drain_pending_adds();
+        } catch (const std::exception& e) {
+            LOG_ERROR << "[CLEAN] IO phase failed: " << e.what();
+        } catch (...) {
+            LOG_ERROR << "[CLEAN] IO phase failed: unknown error";
         }
-        drain_pending_adds();
-        m_think_running.store(false);
+        // The clean cycle holds the think slot too: a run_think() skipped
+        // during it (a mint, a peer batch) is served now.
+        const bool rethink_owed = ltc::think::release_think_slot(m_think_running, m_rethink_pending);
         m_clean_running.store(false);
+        if (rethink_owed)
+            boost::asio::post(*m_context, [this]() { run_think(); });
       });
     }); // end of m_think_pool lambda
 }
@@ -3862,6 +3988,7 @@ nlohmann::json NodeImpl::admin_dial_peer(const std::string& host, uint16_t port)
     if (host.empty() || port == 0)
         return {{"ok", false}, {"error", "host and port required"}};
     NetService addr(host, port);
+    m_link_records.pin(addr);   // an operator's peer: backoff cap 120 s
     if (m_connections.contains(addr))
         return {{"ok", true}, {"action", "dial"}, {"target", addr.to_string()},
                 {"note", "already connected"}};
