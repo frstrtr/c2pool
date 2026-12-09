@@ -151,6 +151,9 @@ TEST(DashHostPortArgs, HostPortIPv6)
     EXPECT_FALSE(dash::parse_hostport("2001:db8::1:9999", ns));
     EXPECT_FALSE(dash::parse_hostport("[::1]", ns));
     EXPECT_FALSE(dash::parse_hostport("[]:9999", ns));
+    EXPECT_FALSE(dash::parse_hostport("[1.2.3.4]junk", ns));       // malformed bracket
+    EXPECT_FALSE(dash::parse_hostport("[::1]:9999:9998", ns));
+    EXPECT_FALSE(dash::parse_hostport("[::1]:9999abc", ns));
 }
 
 TEST(DashHostPortArgs, ListenV4AndBarePort)
@@ -182,4 +185,22 @@ TEST(DashHostPortArgs, ListenIPv6)
     EXPECT_FALSE(dash::parse_listen("::1", host, port));     // a v6 host, no port
     EXPECT_FALSE(dash::parse_listen("[::1]", host, port));
     EXPECT_FALSE(dash::parse_listen("[]:3333", host, port));
+    EXPECT_FALSE(dash::parse_listen("[1.2.3.4]junk", host, port));
+    EXPECT_FALSE(dash::parse_listen("[::]:3333:3334", host, port));
+}
+
+// stratum.bind from the settings file exits 2 on false like --stratum, and a
+// refused value leaves the host and port untouched (no partial write).
+TEST(DashHostPortArgs, ListenRefusalLeavesHostAndPort)
+{
+    for (const char* bad : {"2001:db8::1:7903", "[1.2.3.4]", "[host]", "[1.2.3.4]junk",
+                            "127.0.0.1:", "127.0.0.1:abc", "1.2.3.4:0"})
+    {
+        SCOPED_TRACE(bad);
+        std::string host = "0.0.0.0";
+        uint16_t port = 7903;
+        EXPECT_FALSE(dash::parse_listen(bad, host, port));
+        EXPECT_EQ(host, "0.0.0.0");
+        EXPECT_EQ(port, 7903);
+    }
 }

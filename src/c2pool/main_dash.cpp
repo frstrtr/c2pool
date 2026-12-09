@@ -14341,7 +14341,13 @@ int main(int argc, char** argv)
         }
         // --stratum-tls, -cert, -key and the four TLS limits (stratum.tls_*).
         core::apply_stratum_tls_file_settings(rc, core::stratum_tls_setting());
-        if (rc.file_set("stratum.bind"))    parse_listen(rc.get_string("stratum.bind").value_or(""), stratum_host, stratum_port);
+        if (rc.file_set("stratum.bind")) {   // [HOST:]PORT, like --stratum: a malformed value stops here
+            const std::string v = rc.get_string("stratum.bind").value_or("");
+            if (!parse_listen(v, stratum_host, stratum_port)) {
+                std::cout << "[run] stratum.bind malformed (want [HOST:]PORT): " << v << "\n";
+                return 2;
+            }
+        }
         if (rc.file_set("web.external_ip")) external_ip = rc.get_string("web.external_ip").value_or(external_ip);
         if (rc.file_set("web.dashboard_dir")) dashboard_dir = rc.get_string("web.dashboard_dir").value_or(dashboard_dir);
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
@@ -14399,6 +14405,10 @@ int main(int argc, char** argv)
     // --stratum-tls / --stratum-tls-cert / --stratum-tls-key (command line or
     // settings file): a complete set this build supports, whose certificate
     // and key load; else refused here, before anything starts.
+    if (auto bad = core::stratum_tls_bind_error(core::stratum_tls_setting())) {
+        std::cout << "[run] " << *bad << "\n";   // #965
+        return 2;
+    }
     if (auto why = core::check_stratum_tls_settings(core::stratum_tls_setting())) {
         std::cout << "c2pool-dash: " << *why << "\n";
         return 2;
