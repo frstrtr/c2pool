@@ -486,9 +486,16 @@ static bool parse_alert_relay_int(const char* flag, const char* s, int64_t& out)
 dash::drain::DrainSettings g_drain;
 
 // One argv entry. Returns 0 = not a drain flag, 1 = consumed (i moved past
-// any value), 2 = bad value (message printed, main exits 2).
+// any value), 2 = bad value (message printed, main exits 2). The three
+// spellings are matched here as strcmp literals, so the catalog tripwire
+// (ci/check_param_catalog.py) sees them in this file; parse_drain_arg
+// (KAT-pinned) applies the values, bounds and arming.
 static int parse_drain_flag(int argc, char** argv, int& i)
 {
+    if (std::strcmp(argv[i], "--drain-on-sigusr1") != 0
+        && std::strcmp(argv[i], "--drain-steps") != 0
+        && std::strcmp(argv[i], "--drain-step-share-periods") != 0)
+        return 0;
     std::string err;
     switch (dash::drain::parse_drain_arg(g_drain, argc, argv, i, err)) {
     case dash::drain::DrainArg::NotDrain: return 0;

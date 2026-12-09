@@ -771,6 +771,12 @@ TEST(DashDrainArming, MainDashWiringIsDefaultOff)
     EXPECT_NE(code.find("file_str(\"stratum.drain_on_sigusr1\")"), std::string::npos);
     EXPECT_NE(code.find("file_str(\"stratum.drain_steps\")"), std::string::npos);
     EXPECT_NE(code.find("file_str(\"stratum.drain_step_share_periods\")"), std::string::npos);
+    // The three spellings parse_drain_arg accepts appear once each as strcmp
+    // literals in main_dash, where the catalog tripwire
+    // (ci/check_param_catalog.py) looks for them.
+    EXPECT_EQ(count("std::strcmp(argv[i], \"--drain-on-sigusr1\")"), 1u);
+    EXPECT_EQ(count("std::strcmp(argv[i], \"--drain-steps\")"), 1u);
+    EXPECT_EQ(count("std::strcmp(argv[i], \"--drain-step-share-periods\")"), 1u);
     // SIGUSR1 is handled only by the KAT-pinned DrainSignalTrigger: no
     // signal_set or signal() call of main_dash's own touches it.
     EXPECT_EQ(count("(ioc, SIGUSR1)"), 0u);
