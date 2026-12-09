@@ -2444,9 +2444,9 @@ TEST(DashboardPoolTabs, DropdownWritesTextNeverHtml) {
         EXPECT_NE(render.find(s), std::string::npos) << "phone-safe dropdown: " << s;
 }
 
-// The link and coin rules, run through multipool.js's own regexes: an http(s)
-// URL with a host and no user part; a short plain coin symbol. Anything else
-// renders no entry.
+// The link and coin rules, run through multipool.js's own regexes with the
+// search RE.test() does: an http(s) URL with a host and no user part; a short
+// plain coin symbol. Anything else renders no entry.
 TEST(DashboardPoolTabs, LinkRulesAcceptOnlyHttpUrls) {
     const auto js = read_web_static("multipool.js");
     const auto url_re = js_regex_var(js, "NODE_URL_RE");
@@ -2454,7 +2454,7 @@ TEST(DashboardPoolTabs, LinkRulesAcceptOnlyHttpUrls) {
     for (const char* ok : {"https://dash.example.org", "http://10.0.0.5:8082/",
                            "HTTPS://DASH.EXAMPLE.ORG/dashboard.html", "https://dash.example.org/?a=1#x",
                            "https://dash.example.org#top"})
-        EXPECT_TRUE(std::regex_match(std::string(ok), url_re)) << ok;
+        EXPECT_TRUE(std::regex_search(std::string(ok), url_re)) << ok;
     for (const std::string bad : {std::string("javascript:alert(1)"), std::string("JavaScript:alert(1)"),
                                   std::string("data:text/html,x"), std::string("vbscript:x"),
                                   std::string("//evil.example"), std::string("/"),
@@ -2469,11 +2469,11 @@ TEST(DashboardPoolTabs, LinkRulesAcceptOnlyHttpUrls) {
                                   std::string("ftp://dash.example.org"), std::string("dash.example.org"),
                                   std::string("dashboard.html"), std::string(""), std::string("https://"),
                                   std::string("https:///x")})
-        EXPECT_FALSE(std::regex_match(bad, url_re)) << bad;
+        EXPECT_FALSE(std::regex_search(bad, url_re)) << bad;
     for (const char* ok : {"LTC", "DASH", "BIP110", "tLTC", "DOGE", "c2.pool_x-1"})
-        EXPECT_TRUE(std::regex_match(std::string(ok), coin_re)) << ok;
+        EXPECT_TRUE(std::regex_search(std::string(ok), coin_re)) << ok;
     for (const std::string bad : {std::string(""), std::string("<b>DASH</b>"), std::string("DA SH"),
                                   std::string("DASH\n"), std::string("-DASH"), std::string(".DASH"),
                                   std::string(17, 'D'), std::string("D\"ASH")})
-        EXPECT_FALSE(std::regex_match(bad, coin_re)) << bad;
+        EXPECT_FALSE(std::regex_search(bad, coin_re)) << bad;
 }

@@ -374,6 +374,7 @@ test('an entry with a bad coin or url renders nothing', () => {
   for (let i = 0; i < list.length; i += 8) {
     const { page, today } = direct();
     assert.doesNotThrow(() => page.answer('nodes.json', 200, JSON.stringify(list.slice(i, i + 8))));
+    assert.equal(page.pending('../api/node_topology'), undefined, JSON.stringify(list.slice(i, i + 8)));
     assert.equal(snapshot(page.box), today, JSON.stringify(list.slice(i, i + 8)));
   }
   // one valid entry among bad ones -> exactly that one link
@@ -398,6 +399,7 @@ test('a url of 2048 characters is a link, 2049 is not', () => {
   assert.equal(ok.page.items()[1]?.href, u2048);
   const { page, today } = direct();
   page.answer('nodes.json', 200, JSON.stringify([{ coin: 'DASH', url: u2049 }]));
+  assert.equal(page.pending('../api/node_topology'), undefined, 'no link, no node_topology');
   assert.equal(snapshot(page.box), today);
 });
 
