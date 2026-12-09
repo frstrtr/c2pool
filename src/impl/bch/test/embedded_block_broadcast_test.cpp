@@ -88,6 +88,7 @@ int run_coin_dial_in_flight_checks();   // coin_dial_in_flight_test.cpp
 int run_remembered_txs_cap_checks();   // remembered_txs_cap_test.cpp
 int run_one_link_per_peer_checks();    // one_link_per_peer_test.cpp
 int run_explorer_api_checks();         // explorer_api_kat_test.cpp
+int run_best_share_hash_lock_checks(); // best_share_hash_lock_test.cpp
 
 int main() {
     boost::asio::io_context ioc;
@@ -217,6 +218,9 @@ int main() {
 
     // /api/explorer: explorer.py method parity, off = 404, getblock round trip.
     failures += run_explorer_api_checks();
+
+    // best_share_hash(): the tracker's reader discipline (LTC #2150 port).
+    failures += run_best_share_hash_lock_checks();
 
     if (failures == 0) {
         std::cout << "embedded_block_broadcast_test: ALL PASS\n";
