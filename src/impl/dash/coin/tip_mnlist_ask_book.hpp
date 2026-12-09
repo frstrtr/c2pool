@@ -9,11 +9,12 @@
 ///   * note_ask(target, peer, now) records one ask. Asking the same peer for
 ///     the same target again while that ask is outstanding refreshes its time;
 ///     it does not add a second reply credit.
-///   * consume(target, peer) is true only when that peer was asked for that
-///     target, and erases that one ask: each ask covers one reply, so a second
-///     reply from the same peer for the same target is unsolicited.
-///   * prune(now) drops asks older than kMaxAskAgeSec (10 min); note_ask
-///     prunes before it records.
+///   * consume(target, peer, now) is true only when that peer was asked for
+///     that target within kMaxAskAgeSec, and erases that one ask: each ask
+///     covers one reply, so a second reply from the same peer for the same
+///     target is unsolicited, and so is a reply to an ask older than 10 min.
+///   * prune(now) drops asks older than kMaxAskAgeSec (10 min); note_ask and
+///     consume prune first.
 ///   * At most kMaxTargets targets and kMaxPeersPerTarget asks per target.
 ///     When full, the oldest goes first: the target whose newest ask is the
 ///     oldest, and within a target the oldest ask.
@@ -65,8 +66,9 @@ public:
         t->asks.push_back(Ask{peer_key, now});
     }
 
-    bool consume(const uint256& target, const std::string& peer_key)
+    bool consume(const uint256& target, const std::string& peer_key, int64_t now)
     {
+        prune(now);   // consume: an expired ask never makes a reply solicited
         for (size_t ti = 0; ti < m_targets.size(); ++ti) {
             Target& t = m_targets[ti];
             if (t.hash != target) continue;

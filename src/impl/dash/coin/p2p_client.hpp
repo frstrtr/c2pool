@@ -3058,6 +3058,32 @@ public:
         // server and expands/rotates the outbound set toward a real server.
         if (!m_last_stateful_peer.empty() && holds_key(m_last_stateful_peer))
             note_bulk_nonserver(m_last_stateful_peer);
+        reask_getmnlistd(base_block_hash, block_hash);
+    }
+
+    /// The re-ask after the maintainer refused a solicited tip mnlistdiff
+    /// (CoinStateMaintainer::refuse_tip_diff, at most
+    /// kTipDiffRefusalsBeforeResync per header tip). The peer struck as a
+    /// non-server is the one whose reply was refused (refused_peer, the
+    /// TipDiffContext key), not m_last_stateful_peer: a refused reply usually
+    /// comes from the primary or the second carrier, which never set that
+    /// slot. An empty or no longer held key strikes nobody. The re-ask
+    /// itself is the same as send_getmnlistd_reask's.
+    void send_getmnlistd_reask_refused(const uint256& base_block_hash,
+                                       const uint256& block_hash,
+                                       const std::string& refused_peer)
+    {
+        if (!refused_peer.empty() && holds_key(refused_peer))
+            note_bulk_nonserver(refused_peer);
+        reask_getmnlistd(base_block_hash, block_hash);
+    }
+
+    /// The re-ask shared by send_getmnlistd_reask and
+    /// send_getmnlistd_reask_refused (after their strike): the tracker, else
+    /// K distinct-netgroup carriers at once, else one rotating carrier.
+    void reask_getmnlistd(const uint256& base_block_hash,
+                          const uint256& block_hash)
+    {
         // #154 TRACKER-GOVERNED re-ask (flag default-OFF). When armed, the slot
         // tracker OWNS this re-ask: it applies the proto>=70214 capability
         // filter, the <=K in-flight budget, the fixed 10s per-slot timer (no
@@ -6812,7 +6838,8 @@ private:
                 // CoinStateMaintainer::set_tip_diff_context_fn.
                 const std::string key = m_active ? m_active->key : std::string();
                 m_tip_diff_ctx = dash::coin::TipDiffContext{
-                    key, !key.empty() && m_tip_ask_book.consume(d.blockHash, key)};
+                    key, !key.empty()
+                             && m_tip_ask_book.consume(d.blockHash, key, tip_ask_now_sec())};
                 struct ResetCtx {
                     std::optional<dash::coin::TipDiffContext>& c;
                     ~ResetCtx() { c.reset(); }

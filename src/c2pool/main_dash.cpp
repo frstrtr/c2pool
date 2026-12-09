@@ -8403,14 +8403,16 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         }
 
         // review PR #780 H-1 heal: on a malformed quorum tail the maintainer
-        // wipes the base-relative SML/quorum state and asks for a FULL re-sync.
-        // Reset the sml_base request tracker to ZERO and re-request a full
-        // snapshot at the current tip, so the next mnlistdiff is base=ZERO (the
-        // skipped delta cannot be silently ridden over by an incremental).
+        // wipes the base-relative SML/quorum state and asks for a FULL re-sync;
+        // this sends getmnlistd(ZERO, header tip). sml_base only records the
+        // last accepted diff and no request reads it: the tip requests take
+        // their base from maintainer->sml_current_hash() (A1), which the wipe
+        // has set to ZERO. It is set to ZERO here to match.
         // Strict tip diff authentication calls it too, without a wipe, at
         // most once per header tip: when the solicited re-ask budget
         // (kTipDiffRefusalsBeforeResync) runs out
-        // (CoinStateMaintainer::refuse_tip_diff).
+        // (CoinStateMaintainer::refuse_tip_diff). The held state stays, so
+        // the later tip requests stay incremental from sml_current_hash().
         maintainer->set_on_full_resync(
             [sml_base, cp = coin_p2p.get(), hc = header_chain.get()]() {
                 *sml_base = uint256::ZERO;
@@ -8435,6 +8437,15 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // rotate-on-stall + prefer-CanServeBlocks for the getmnlistd
                 // leg. Reward-safe: peer selection + dial count only.
                 if (cp) cp->send_getmnlistd_reask(base, target);
+            });
+
+        // The re-ask after a refused solicited tip diff
+        // (CoinStateMaintainer::refuse_tip_diff): strikes the peer whose reply
+        // was refused, not the last stateful carrier, then re-asks as above.
+        maintainer->set_on_tip_refusal_reask(
+            [cp = coin_p2p.get()](const uint256& base, const uint256& target,
+                                  const std::string& peer) {
+                if (cp) cp->send_getmnlistd_reask_refused(base, target, peer);
             });
 
         // Tip mnlistdiff authentication (tip_sml_auth.hpp). A tip diff's cbTx
