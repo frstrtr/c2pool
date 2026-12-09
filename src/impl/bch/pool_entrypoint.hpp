@@ -398,10 +398,17 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     // tried, never waited on; a busy tracker skips that minute.
     auto stale_ledger = std::make_shared<bch::mint::LocalStaleLedger>();
     {
+        // settle_fn captures itself, the timer and the ledger: a deliberate
+        // cycle, like save_fn's (the stat-log timer). They live until the
+        // process exits, so the timer is never destroyed under a pending wait.
         auto settle_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
         auto settle_timer = std::make_shared<boost::asio::steady_timer>(ioc);
         *settle_fn = [settle_fn, settle_timer, stale_ledger, &node](boost::system::error_code ec) {
-            if (ec) return;  // cancelled (ioc stopped)
+            // An error only when the wait is cancelled; nothing cancels it.
+            // ioc.stop() never calls this handler: the pending wait is
+            // destroyed with the io_context, uncalled, so it never reads
+            // `node` after the run loop ends.
+            if (ec) return;
             settle_timer->expires_after(std::chrono::seconds(60));
             settle_timer->async_wait(*settle_fn);
             try {
@@ -494,6 +501,9 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                 // #2250: the node's own unannounced orphan/DOA (p2pool
                 // get_work stale_info), against the job's previous share.
                 // Committed in the ref_hash; the share carries the same byte.
+                // job_stale_info does not throw: when the ledger fails it
+                // logs a warning and returns none, so the job keeps its
+                // ref_hash.
                 p.stale_info = static_cast<uint8_t>(
                     bch::mint::job_stale_info(*stale_ledger, tracker.chain, prev_share_hash));
 
@@ -727,9 +737,11 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             min_header.m_nonce     = read_le32(header_80b.data() + 76);
 
             // #2250: dead on arrival when the BCH block changed since the job
-            // (p2pool work.py on_time, the PERSIST rule): the block the solved
-            // header builds on is not the work source's current tip. Read
-            // before the tracker lock is taken (the chain has its own lock).
+            // (p2pool-merged-v36's parent_block_event rule; the BCH oracle
+            // also counts a new best share, see stale_report.hpp): the block
+            // the solved header builds on is not the work source's current
+            // tip. Read before the tracker lock is taken (the chain has its
+            // own lock).
             const bool solve_doa = bch::mint::solve_is_doa(
                 min_header.m_previous_block, stale_work_source->get_current_gbt_prevhash());
             // The byte the job's ref_hash committed to; the share carries it.

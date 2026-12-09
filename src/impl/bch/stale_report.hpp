@@ -6,11 +6,22 @@
 // (share_info stale_info), for every BCH share version. Port of the LTC
 // ledger (src/impl/ltc/stale_report.hpp, #2396); issue #2250.
 //
-// ORACLE: p2pool work.py (the rule every p2pool-family node runs).
+// ORACLE: p2pool work.py (my_share_hashes, get_stale_counts, get_work).
 //   - Every share the node mints is remembered (my_share_hashes). A share
-//     solved after the BCH block changed since its job was handed out is dead
-//     on arrival (on_time, the PERSIST network rule) and is also remembered
-//     in my_doa_share_hashes.
+//     whose solve was not on time (dead on arrival) is also remembered in
+//     my_doa_share_hashes.
+//   - DOA rule used here: p2pool-merged-v36 work.py:3499-3508 on a PERSIST
+//     network (parent_block_event). A solve is dead on arrival when the BCH
+//     block changed between the job and the solve. A new best share does not
+//     make a solve DOA.
+//   - Divergence from the BCH oracle, p2poolBCH@6603b79 work.py:294-302 and
+//     :730: there on_time counts new_work_event, which fires when
+//     best_share_var changes and when merged work changes, and there is no
+//     PERSIST branch. A share that loses because a peer share became best
+//     after its job is recorded as orphan (253) here; the BCH oracle records
+//     it as doa (254). Only the 253/254 split differs: orphans + doas from
+//     stale_counts() is still the number of the node's shares off the best
+//     chain (not_in_chain).
 //   - At job time (get_work) the node counts how many of its shares are NOT
 //     on the best chain (get_stale_counts) and compares that with how many of
 //     its on-chain shares already announced a stale event:
@@ -35,12 +46,14 @@
 // share best synchronously, and a job built before c2pool elects it must not
 // announce a false orphan.
 //
-// Header-only. KAT: test/stale_report_kat_test.cpp (rides
-// bch_embedded_block_broadcast_test).
+// Header-only. KAT: test/stale_report_kat_test.cpp; end to end through
+// BCHWorkSource: BchV35Gentx.JobStaleInfoReachesTheMintedShare in
+// test/v35_gentx_kat_test.cpp. Both ride bch_embedded_block_broadcast_test.
 // ============================================================================
 
 #include "share_types.hpp"   // bch::StaleInfo
 
+#include <core/log.hpp>
 #include <core/uint256.hpp>
 
 #include <cstddef>
@@ -91,12 +104,15 @@ inline StaleInfo next_stale_info(const StaleTally& t)
     return StaleInfo::none;
 }
 
-/// on_time (PERSIST network): a solve is dead on arrival when the BCH block
-/// changed since its job was handed out. `job_prev_block` is the
-/// previous-block hash the job's header commits to (the header the miner
-/// solved, bytes 4..36); `current_prev_block_hex` is the work source's current
-/// tip (get_current_gbt_prevhash, display hex, as the stratum server compares
-/// it). No current tip (empty): no evidence, on time.
+/// The DOA rule this node uses (p2pool-merged-v36 work.py:3499-3508,
+/// parent_block_event on a PERSIST network): a solve is dead on arrival when
+/// the BCH block changed between the job and the solve. This is not the BCH
+/// oracle's rule, which also counts a new best share or new merged work (see
+/// the header). `job_prev_block` is the previous-block hash of the header the
+/// miner solved: header bytes 4..36, copied as they are (create_share_fn's
+/// memcpy). `current_prev_block_hex` is the work source's current tip
+/// (get_current_gbt_prevhash, display hex). No current tip (empty): no
+/// evidence, on time.
 inline bool solve_is_doa(const uint256& job_prev_block, const std::string& current_prev_block_hex)
 {
     if (current_prev_block_hex.empty())
@@ -276,11 +292,26 @@ private:
 /// on `best` (its previous share, the oracle's best_share_var at get_work)
 /// announces. Settles the deep verdicts first, so the live pass stays short.
 /// The caller holds the tracker guard.
+///
+/// Does not throw. place_minted_share calls get_acc_height outside its try,
+/// and a throw here would fail the whole ref_hash_fn: the job would get a null
+/// ref_hash. On a throw the job announces none and one warning is logged. The
+/// ledger stays consistent (an entry is folded whole or not at all) and the
+/// next job tries again.
 template <typename ChainT>
 inline StaleInfo job_stale_info(LocalStaleLedger& ledger, ChainT& chain, const uint256& best)
 {
-    ledger.settle(chain, best);
-    return next_stale_info(ledger.tally(chain, best));
+    try {
+        ledger.settle(chain, best);
+        return next_stale_info(ledger.tally(chain, best));
+    } catch (const std::exception& e) {
+        LOG_WARNING << "[BCH-STRATUM] stale_info pick failed: " << e.what()
+                    << " -- the job announces none";
+    } catch (...) {
+        LOG_WARNING << "[BCH-STRATUM] stale_info pick failed (unknown exception)"
+                       " -- the job announces none";
+    }
+    return StaleInfo::none;
 }
 
 } // namespace bch::mint

@@ -6,14 +6,19 @@
 // Oracle: p2pool work.py. get_stale_counts counts the node's shares not on
 // the best chain; get_work announces 'orphan' if orphans >
 // orphans_recorded_in_chain, else 'doa' if doas > doas_recorded_in_chain,
-// else none; a solve is dead on arrival when the BCH block changed since its
-// job (on_time, PERSIST).
+// else none. DOA rule: p2pool-merged-v36's parent_block_event rule (the BCH
+// block changed between the job and the solve), not the BCH oracle's
+// new_work_event count; see stale_report.hpp.
 //
 // Pinned:
 //   - next_stale_info over a hand table of get_stale_counts inputs (DOA
 //     shares out of the orphan count, orphan before doa, saturating);
 //   - solve_is_doa: DOA iff the work source's tip is not the block the solved
-//     header builds on;
+//     header builds on, with the header's previous-block bytes copied as
+//     create_share_fn copies them (bytes 4..36 of the header mining_submit
+//     builds);
+//   - job_stale_info does not throw: a chain whose height lookup throws
+//     gives none, and the ledger is unchanged for the next job;
 //   - LocalStaleLedger over a parent map: a mint that loses the head race is
 //     an orphan until an on-chain share of ours announces it; an off-chain
 //     DOA mint is a doa; a reorg back flips it; a share that leaves the
@@ -27,9 +32,12 @@
 //     DOA verdict before the tracker try-lock, mints with the job's frozen
 //     byte and records every minted share; a timer settles the ledger once a
 //     minute with a non-blocking tracker lock;
-//   - work_source.cpp copies the byte into the job's frozen fields.
+//   - work_source.cpp copies the byte into the job's frozen fields;
+//   - stale_report.hpp: job_stale_info's fallback to none (source pin).
 // The verify side (a minted share's byte is committed: another byte fails
-// verify_share) is BchV35Gentx.LocalShareCommitsItsStaleInfo.
+// verify_share) is BchV35Gentx.LocalShareCommitsItsStaleInfo. The path from
+// the job to the minted share, through the real BCHWorkSource, is
+// BchV35Gentx.JobStaleInfoReachesTheMintedShare.
 //
 // Rides bch_embedded_block_broadcast_test; its main() calls
 // run_stale_report_checks().
@@ -43,18 +51,24 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #ifndef BCH_POOL_ENTRYPOINT_SRC
 #error "BCH_POOL_ENTRYPOINT_SRC must point at src/impl/bch/pool_entrypoint.hpp"
 #endif
 #ifndef BCH_WORK_SOURCE_SRC
 #error "BCH_WORK_SOURCE_SRC must point at src/impl/bch/stratum/work_source.cpp"
+#endif
+#ifndef BCH_STALE_REPORT_SRC
+#error "BCH_STALE_REPORT_SRC must point at src/impl/bch/stale_report.hpp"
 #endif
 
 namespace {
@@ -85,7 +99,8 @@ StaleTally tally(uint64_t mine, uint64_t mine_doa, uint64_t in_chain, uint64_t d
 }
 
 // The three sharechain primitives the ledger uses, over an explicit parent
-// map (heights given), plus removal (a pruned share).
+// map (heights given), plus removal (a pruned share) and a height lookup
+// that throws for one share (throw_on_height_of; null: none throws).
 class FakeChain {
 public:
     void add(const uint256& h, const uint256& parent, int32_t height)
@@ -94,9 +109,12 @@ public:
         m_height[h] = height;
     }
     void remove(const uint256& h) { m_parent.erase(h); m_height.erase(h); }
+    void throw_on_height_of(const uint256& h) { m_throw_on = h; }
     bool contains(const uint256& h) const { return m_height.count(h) != 0; }
     int32_t get_acc_height(const uint256& h)
     {
+        if (!m_throw_on.IsNull() && h == m_throw_on)
+            throw std::runtime_error("height lookup failed");
         auto it = m_height.find(h);
         return it == m_height.end() ? 0 : it->second;
     }
@@ -113,6 +131,7 @@ public:
 private:
     std::map<uint256, uint256> m_parent;
     std::map<uint256, int32_t> m_height;
+    uint256 m_throw_on;
 };
 
 uint256 H(uint64_t n)
@@ -131,6 +150,17 @@ std::string read_file(const char* path)
     std::stringstream ss;
     ss << f.rdbuf();
     return ss.str();
+}
+
+// An 80-byte header as BCHWorkSource::mining_submit builds it, but only the
+// previous-block field set: bytes 4..36 are `prev_hex` (display hex, 64
+// digits) byte-reversed.
+std::vector<unsigned char> header_on(const std::string& prev_hex)
+{
+    std::vector<unsigned char> h(80, 0);
+    for (size_t i = 0; i < 32; ++i)
+        h[4 + i] = static_cast<unsigned char>(std::stoul(prev_hex.substr(62 - 2 * i, 2), nullptr, 16));
+    return h;
 }
 
 // ── The oracle formula ──────────────────────────────────────────────────────
@@ -176,6 +206,16 @@ void doa_is_the_parent_block_change()
     SCHECK(solve_is_doa(job_prev, new_hex), "a new BCH block since the job: dead on arrival");
     SCHECK(!solve_is_doa(job_prev, ""), "no tip: no evidence");
     SCHECK(solve_is_doa(uint256(), new_hex), "a job with no block against a live tip");
+
+    // As the code reads it: BCHWorkSource::mining_submit writes the job's
+    // gbt_prevhash (display hex) into header bytes 4..36 reversed, and
+    // create_share_fn copies those bytes into m_previous_block as they are.
+    const auto header = header_on(job_hex);
+    uint256 from_header;
+    std::memcpy(from_header.data(), header.data() + 4, 32);
+    SCHECK(from_header == job_prev, "header bytes 4..36 give the job's block");
+    SCHECK(!solve_is_doa(from_header, job_hex), "header bytes, same BCH block: on time");
+    SCHECK(solve_is_doa(from_header, new_hex), "header bytes, a new BCH block: dead on arrival");
 }
 
 // ── The ledger ──────────────────────────────────────────────────────────────
@@ -338,6 +378,38 @@ void ledger_is_bounded_and_forgets_the_oldest()
     SCHECK(L.my_shares() == LocalStaleLedger::kMaxPending, "a null hash is no mint");
 }
 
+// ref_hash_fn's pick never fails the job. place_minted_share calls
+// get_acc_height outside its try, so a chain whose height lookup of the tip
+// throws would throw out of the pick; job_stale_info gives none instead.
+void a_pick_that_throws_announces_none()
+{
+    FakeChain c;
+    c.add(H(0), uint256(), 1);
+    c.add(H(1), H(0), 2);   // ours
+    c.add(H(11), H(0), 2);
+    c.add(H(12), H(11), 3); // best: our H(1) lost
+    LocalStaleLedger L;
+    L.record_mint(H(1), false, StaleInfo::none);
+    SCHECK(bch::mint::job_stale_info(L, c, H(12)) == StaleInfo::orphan, "a sane chain: the orphan");
+
+    c.throw_on_height_of(H(12));   // the tip's height lookup throws
+    StaleInfo got = StaleInfo::doa;
+    bool threw = false;
+    try {
+        got = bch::mint::job_stale_info(L, c, H(12));
+    } catch (...) {
+        threw = true;
+    }
+    SCHECK(!threw, "the pick does not throw out of ref_hash_fn");
+    SCHECK(got == StaleInfo::none, "a failed pick announces none");
+    SCHECK(L.pending_count() == 1u, "the ledger keeps its entry");
+    SCHECK(L.my_shares() == 1u, "and its count");
+
+    c.throw_on_height_of(uint256());
+    SCHECK(bch::mint::job_stale_info(L, c, H(12)) == StaleInfo::orphan,
+           "the next pick on a sane chain is unchanged");
+}
+
 // ── On a real BCH sharechain ────────────────────────────────────────────────
 
 void add_share(bch::ShareTracker& tracker, const uint256& h, const uint256& prev, StaleInfo si)
@@ -464,6 +536,27 @@ void the_work_source_freezes_the_byte()
            "the job's frozen fields carry the byte ref_hash_fn chose");
 }
 
+// ref_hash_fn's pick is job_stale_info (pinned above); its body catches every
+// throw, logs it and falls back to none.
+void the_pick_falls_back_to_none()
+{
+    const std::string src = squeeze(read_file(BCH_STALE_REPORT_SRC));
+    SCHECK(!src.empty(), "stale_report.hpp readable");
+    const auto fn = src.find(
+        "inlineStaleInfojob_stale_info(LocalStaleLedger&ledger,ChainT&chain,constuint256&best)");
+    SCHECK(fn != std::string::npos, "job_stale_info present");
+    const std::string body = fn != std::string::npos ? src.substr(fn) : std::string();
+    const auto guarded = body.find(
+        "try{ledger.settle(chain,best);returnnext_stale_info(ledger.tally(chain,best));}");
+    const auto std_catch = body.find("catch(conststd::exception&e){LOG_WARNING<<");
+    const auto any_catch = body.find("catch(...){LOG_WARNING<<");
+    const auto fallback = body.find("returnStaleInfo::none;}");
+    SCHECK(guarded != std::string::npos && std_catch != std::string::npos
+           && any_catch != std::string::npos && fallback != std::string::npos
+           && guarded < std_catch && std_catch < any_catch && any_catch < fallback,
+           "the settle and the tally run in a try; every throw logs a warning and gives none");
+}
+
 void run_case(const char* name, void (*fn)())
 {
     const int before = g_fail;
@@ -489,8 +582,10 @@ int run_stale_report_checks()
     run_case("AShareAboveTheBestOnAnotherBranchIsOffTheChain",
              a_share_above_the_best_on_another_branch_is_off_the_chain);
     run_case("LedgerIsBoundedAndForgetsTheOldest", ledger_is_bounded_and_forgets_the_oldest);
+    run_case("APickThatThrowsAnnouncesNone", a_pick_that_throws_announces_none);
     run_case("RealChainJobAnnouncesTheOrphanThenTheDoa", real_chain_job_announces_the_orphan_then_the_doa);
     run_case("ThePoolEntrypointWiresTheLedger", the_pool_entrypoint_wires_the_ledger);
     run_case("TheWorkSourceFreezesTheByte", the_work_source_freezes_the_byte);
+    run_case("ThePickFallsBackToNone", the_pick_falls_back_to_none);
     return g_fail;
 }
