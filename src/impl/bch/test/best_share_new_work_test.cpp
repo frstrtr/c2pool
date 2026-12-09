@@ -24,19 +24,26 @@
 //       web block sets only web_refresh and never the node slot itself; the
 //       header-IBD job hold stays on; create_share_fn rings no stratum_notify
 //       (the election's best-share change is the push); stratum_notify is
-//       emptied right after ioc.run() returns;
+//       emptied by a guard declared right after stratum_server, so destroyed
+//       just before it on every path out of the function;
 //   [7] bch::think (think_gate.hpp): a run_think() request that loses the slot
 //       is remembered and served by one re-posted cycle, however many were
 //       lost; the clean slot records nothing when it loses; the clean cycle's
-//       best change is entry against exit; requesters on several threads never
-//       hold the slot twice and never lose a request;
+//       best change is entry against exit; the clean also notifies when Step 4
+//       replaced the best Step 1 had elected, even with the entry best;
+//       requesters on several threads never hold the slot twice and never lose
+//       a request; release_think_slot clears the slot before it takes the debt;
 //   [8] node.cpp: run_think takes the slot through acquire_think_slot and both
 //       its IO-phase paths (normal, throw) release it once and re-post one
 //       run_think when owed; clean_tracker takes the clean slot, snapshots the
-//       best at lock entry, records Step 1 and Step 4 moves, compares entry and
-//       exit after the compute-phase catch, re-advertises a change whether or
-//       not a slot is set, and its epilogue releases the slot after its own
+//       best at lock entry, records Step 1 and Step 4 moves (each assigns the
+//       elected best, then records it) and the best after Step 1, decides
+//       after the compute-phase catch, re-advertises a change whether or not
+//       a slot is set, and its epilogue releases the slot after its own
 //       try/catch and re-posts one run_think when owed.
+//
+// The same node.cpp paths are driven on a real node in
+// think_best_change_notify_test.cpp.
 //
 // HARNESS: plain int main()/CHECK; runs from the already-allowlisted
 // bch_embedded_block_broadcast_test executable
@@ -78,6 +85,9 @@
 #endif
 #ifndef BCH_POOL_ENTRYPOINT_SRC
 #error "BCH_POOL_ENTRYPOINT_SRC must point at src/impl/bch/pool_entrypoint.hpp"
+#endif
+#ifndef BCH_THINK_GATE_SRC
+#error "BCH_THINK_GATE_SRC must point at src/impl/bch/think_gate.hpp"
 #endif
 
 namespace {
@@ -400,17 +410,34 @@ void CreateShareRingsNoStratumNotify()
 }
 
 // [6] The daemon's on_tip_changed slot holds stratum_notify and outlives
-// stratum_server: emptied right after ioc.run() returns.
-void StratumNotifyIsEmptiedAfterTheRunLoop()
+// stratum_server. A guard declared right after stratum_server empties it: the
+// guard is destroyed just before the server, on the normal return and on an
+// exception out of anything declared later (ioc.run() included).
+void StratumNotifyGuardIsDestroyedJustBeforeTheServer()
 {
     const std::string code = code_of(slurp(BCH_POOL_ENTRYPOINT_SRC));
     REQUIRE(!code.empty(), "read " << BCH_POOL_ENTRYPOINT_SRC);
-    const auto run = code.find("ioc.run();");
-    const auto stop = code.find("node.stop_for_teardown();", run == npos ? 0 : run);
-    const auto cleared = code.find("*stratum_notify = nullptr;");
-    REQUIRE(run != npos && stop != npos, "the run loop and the node teardown");
-    CHECK(cleared != npos && cleared > run, "stratum_notify is emptied after ioc.run() returns");
-    CHECK(count_of(code, "*stratum_notify = nullptr;") == 1, "once");
+    const std::string server_decl = "std::unique_ptr<core::StratumServer> stratum_server;";
+    const auto server = code.find(server_decl);
+    REQUIRE(server != npos, "stratum_server declared");
+
+    const auto guard = code.find("struct StratumNotifyGuard {");
+    REQUIRE(guard != npos, "the guard");
+    const auto server_end = server + server_decl.size();
+    CHECK(guard > server_end
+          && code.substr(server_end, guard - server_end).find_first_not_of(" \t\r\n") == npos,
+          "the guard is the next declaration after stratum_server (destroyed just before it)");
+    const auto holds = code.find("std::shared_ptr<std::function<void()>> notify;", guard);
+    const auto clears = code.find("~StratumNotifyGuard() { *notify = nullptr; }", guard);
+    const auto object = code.find("} stratum_notify_guard{stratum_notify};", guard);
+    CHECK(holds != npos && clears != npos && object != npos && holds < clears && clears < object,
+          "the guard holds stratum_notify and empties it in its destructor");
+    const auto bind = code.find("if (stratum_port != 0) {", server);
+    CHECK(object != npos && bind != npos && object < bind, "the guard exists before the server is built");
+    CHECK(count_of(code, "StratumNotifyGuard") == 2 && count_of(code, "stratum_notify_guard") == 1,
+          "one guard type, one guard object");
+    CHECK(count_of(code, "*stratum_notify = nullptr;") == 0,
+          "no clear left that only the normal path reaches");
 }
 
 // [7]
@@ -448,6 +475,57 @@ void CleanCycleBestChangedIsEntryAgainstExit()
     CHECK(bch::think::clean_cycle_best_changed(uint256(), a), "the first election");
     CHECK(!bch::think::clean_cycle_best_changed(uint256(), uint256()), "nothing elected");
     CHECK(!bch::think::clean_cycle_best_changed(a, uint256()), "a null exit is not a change");
+}
+
+// A best that Step 1 elected and Step 4 replaced was in m_best_share_hash in
+// between: a job built in the clean window can carry it, so the exit best is
+// pushed even when it is the entry best again.
+void CleanCycleMustNotifyCountsAStep1BestThatStep4Replaced()
+{
+    using bch::think::clean_cycle_best_changed;
+    using bch::think::clean_cycle_must_notify;
+    const uint256 e(1), x(2), y(3);
+    const uint256 none{};
+    CHECK(!clean_cycle_must_notify(e, e, e), "nothing moved");
+    CHECK(clean_cycle_must_notify(e, x, x), "Step 1 moved it, Step 4 kept it");
+    CHECK(clean_cycle_must_notify(e, e, x), "Step 4 moved it");
+    CHECK(clean_cycle_must_notify(e, x, y), "both steps moved it");
+    CHECK(clean_cycle_must_notify(e, x, e),
+          "Step 1 elected X, Step 4 returned to the entry best: one push of it over any job on X");
+    CHECK(clean_cycle_must_notify(none, x, x), "the first election, by Step 1");
+    CHECK(clean_cycle_must_notify(none, none, x), "the first election, by Step 4");
+    CHECK(!clean_cycle_must_notify(none, none, none), "nothing elected");
+    CHECK(!clean_cycle_must_notify(e, none, e), "a null best after Step 1 is no intermediate best");
+    CHECK(!clean_cycle_must_notify(e, x, none), "a null exit is not a change");
+
+    // With no separate Step-1 best it is LTC's entry-against-exit compare.
+    for (const uint256& a : {e, x, none})
+        for (const uint256& b : {e, x, none}) {
+            CHECK(clean_cycle_must_notify(a, a, b) == clean_cycle_best_changed(a, b),
+                  "Step 1 elected nothing: entry against exit");
+            CHECK(clean_cycle_must_notify(a, b, b) == clean_cycle_best_changed(a, b),
+                  "Step 4 kept Step 1's best: entry against exit");
+        }
+}
+
+// release_think_slot clears the slot, then takes the debt. The other order
+// loses a request made between the two statements: the requester sees the
+// slot held and leaves its request for an owner that has already looked.
+void ReleaseClearsTheSlotBeforeTakingTheDebt()
+{
+    const std::string code = code_of(slurp(BCH_THINK_GATE_SRC));
+    REQUIRE(!code.empty(), "read " << BCH_THINK_GATE_SRC);
+    const auto fn = code.find("inline bool release_think_slot(");
+    REQUIRE(fn != npos, "release_think_slot defined");
+    const auto fn_end = code.find("\n}\n", fn);
+    REQUIRE(fn_end != npos, "release_think_slot ends");
+    const std::string body = code.substr(fn, fn_end - fn);
+    const auto clear = body.find("running.store(false);");
+    const auto debt = body.find("return rethink_pending.exchange(false);");
+    CHECK(clear != npos && debt != npos && clear < debt,
+          "running.store(false) comes before rethink_pending.exchange(false)");
+    CHECK(count_of(body, "running.store(") == 1 && count_of(body, "rethink_pending.") == 1,
+          "one clear and one exchange, nothing else touches the flags");
 }
 
 // The epilogue protocol on a real io_context, as run_think and clean_tracker
@@ -580,17 +658,52 @@ void CleanNotifiesEveryBestChangeAndServesSkippedRequests()
     CHECK(lock != npos && entry != npos && lock < entry, "the best at entry is taken under the lock");
     CHECK(count_of(body, "best_at_exit = m_best_share_hash;") == 3,
           "entry, Step 1 and Step 4 set the exit best, " << count_of(body, "best_at_exit = m_best_share_hash;"));
+
+    // Each step assigns the elected best and then records it; the other order
+    // records the best the step replaced. Step 1 runs from the entry snapshot
+    // to the prune, Step 4 from the known-txs eviction to its publish.
+    auto assigns_then_records = [&body](std::size_t from, std::size_t to) {
+        if (from == npos || to == npos || from >= to)
+            return false;
+        const std::string step = body.substr(from, to - from);
+        const auto assign = step.find("m_best_share_hash = result.best;");
+        const auto record = step.find("best_at_exit = m_best_share_hash;");
+        return assign != npos && record != npos && assign < record
+            && count_of(step, "m_best_share_hash = result.best;") == 1
+            && count_of(step, "best_at_exit = m_best_share_hash;") == 1;
+    };
+    const std::string entry_line = "best_at_entry = best_at_exit = m_best_share_hash;";
+    const auto step1_begin = entry == npos ? npos : entry + entry_line.size();
+    const auto step1_end = body.find("auto now_sec = static_cast<int64_t>(std::time(nullptr));");
+    const auto step4_begin = body.find("core::evict_known_txs_to_cap(");
+    const auto step4_end = step4_begin == npos ? npos : body.find("publish_snapshot();", step4_begin);
+    CHECK(assigns_then_records(step1_begin, step1_end), "Step 1 assigns the elected best, then records it");
+    CHECK(assigns_then_records(step4_begin, step4_end), "Step 4 assigns the elected best, then records it");
+    CHECK(step1_end != npos && step4_begin != npos && step1_end < step4_begin, "Step 1 comes before Step 4");
+
+    // The best after Step 1: the entry best, replaced by what Step 1 elected.
+    const auto mid_entry = body.find("best_after_step1 = best_at_entry;");
+    const auto mid_step1 = body.find("best_after_step1 = best_at_exit;");
+    CHECK(mid_entry != npos && step1_begin != npos && mid_entry >= step1_begin
+          && body.substr(step1_begin, mid_entry - step1_begin).find_first_not_of(" \t\r\n") == npos,
+          "the best after Step 1 starts as the entry best, under the lock");
+    const auto step1_record = step1_begin == npos ? npos : body.find("best_at_exit = m_best_share_hash;", step1_begin);
+    CHECK(mid_step1 != npos && step1_record != npos && step1_end != npos
+          && step1_record < mid_step1 && mid_step1 < step1_end,
+          "Step 1 records the best it elected as the best after Step 1");
+    CHECK(count_of(body, "best_after_step1 = ") == 2, "nothing else sets it, " << count_of(body, "best_after_step1 = "));
     CHECK(body.find("clean_best_changed = (m_best_share_hash != result.best)") == npos,
           "Step 4 is not compared against Step 1");
 
     // The compare runs after the compute-phase catch (a later throw keeps a move).
     const auto compute_catch = body.find("[CLEAN] failed on compute thread: unknown error");
     const auto compare = body.find(
-        "clean_best_changed = bch::think::clean_cycle_best_changed(best_at_entry, best_at_exit);");
+        "clean_best_changed = bch::think::clean_cycle_must_notify(best_at_entry, best_after_step1, best_at_exit);");
     const auto post = body.find("boost::asio::post(*m_context, [this, clean_best_changed]() {");
     CHECK(compute_catch != npos && compare != npos && post != npos
           && compute_catch < compare && compare < post,
-          "entry against exit, after the compute-phase catch, before the IO post");
+          "entry, Step 1 and exit decide, after the compute-phase catch, before the IO post");
+    CHECK(count_of(body, "clean_best_changed = ") == 2, "the initial false and that one decision");
 
     // Re-advertise on a change whether or not a slot is set.
     REQUIRE(post != npos, "clean's IO-phase post");
@@ -640,10 +753,13 @@ int run_best_share_new_work_checks()
     run_case("TeardownClearsTheSlot", TeardownClearsTheSlot);
     run_case("EntrypointWiresTheStratumPushOutsideTheWebBlock", EntrypointWiresTheStratumPushOutsideTheWebBlock);
     run_case("CreateShareRingsNoStratumNotify", CreateShareRingsNoStratumNotify);
-    run_case("StratumNotifyIsEmptiedAfterTheRunLoop", StratumNotifyIsEmptiedAfterTheRunLoop);
+    run_case("StratumNotifyGuardIsDestroyedJustBeforeTheServer", StratumNotifyGuardIsDestroyedJustBeforeTheServer);
     run_case("LostRequestsAreServedOnceByTheRelease", LostRequestsAreServedOnceByTheRelease);
     run_case("CleanSlotRecordsNothingWhenItLoses", CleanSlotRecordsNothingWhenItLoses);
     run_case("CleanCycleBestChangedIsEntryAgainstExit", CleanCycleBestChangedIsEntryAgainstExit);
+    run_case("CleanCycleMustNotifyCountsAStep1BestThatStep4Replaced",
+             CleanCycleMustNotifyCountsAStep1BestThatStep4Replaced);
+    run_case("ReleaseClearsTheSlotBeforeTakingTheDebt", ReleaseClearsTheSlotBeforeTakingTheDebt);
     run_case("SkippedRequestsAreServedByOneRepost", SkippedRequestsAreServedByOneRepost);
     run_case("ConcurrentRequestersNeverDoubleHoldAndNeverLoseARequest",
              ConcurrentRequestersNeverDoubleHoldAndNeverLoseARequest);

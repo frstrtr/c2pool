@@ -2369,6 +2369,14 @@ void NodeImpl::clean_tracker()
     // Post the entire clean_tracker body to the compute thread.
     // This guarantees chain modifications happen under exclusive lock,
     // never concurrent with think() or IO-thread reads.
+    //
+    // No think watchdog here, unlike LTC (ltc/node.cpp clean_tracker arms it
+    // before this post and disarms it in the IO phase). Deliberate: the
+    // watchdog's only recovery is a reset of m_think_running. A clean still
+    // inside its prune would then share the slot with a new cycle, and its
+    // own late epilogue would release a slot it no longer owns (the stale
+    // release a watchdog-reset run_think() cycle already has, not extended to
+    // clean). m_think_generation therefore counts run_think() dispatches only.
     boost::asio::post(m_think_pool, [this]() {
       m_compute_thread_id.store(std::this_thread::get_id(), std::memory_order_relaxed);
 
@@ -2378,12 +2386,16 @@ void NodeImpl::clean_tracker()
       // set it. Step 1 and Step 4 both run think() and set the best share;
       // the change the miners and peers must hear about is entry -> exit,
       // wherever in the cycle it happened (a Step-1 move used to be compared
-      // away).
+      // away). The best after Step 1 is kept too: a best Step 1 elected and
+      // Step 4 replaced was in m_best_share_hash in between, where a stratum
+      // job built during the clean can take it (clean_cycle_must_notify).
       uint256 best_at_entry;
+      uint256 best_after_step1;
       uint256 best_at_exit;
       try {
         std::unique_lock lock(m_tracker_mutex);  // exclusive
         best_at_entry = best_at_exit = m_best_share_hash;
+        best_after_step1 = best_at_entry;
 
         // Step 1: Run think() inline (already holds the lock)
         {
@@ -2417,6 +2429,7 @@ void NodeImpl::clean_tracker()
             if (!result.best.IsNull()) {
                 m_best_share_hash = result.best;
                 best_at_exit = m_best_share_hash;
+                best_after_step1 = best_at_exit;
             }
 
             flush_verified_to_leveldb();
@@ -2618,8 +2631,10 @@ void NodeImpl::clean_tracker()
       }
       // Entry against exit: a best share Step 1 moved and Step 4 kept is a
       // change (it was compared Step 4 against Step 1 and never notified),
-      // and one a later step threw past still is. Notified once, below.
-      clean_best_changed = bch::think::clean_cycle_best_changed(best_at_entry, best_at_exit);
+      // and one a later step threw past still is. Also a Step-1 best that
+      // Step 4 replaced (even back to the entry best): one push of the exit
+      // best goes over any job taken from it. Notified once, below.
+      clean_best_changed = bch::think::clean_cycle_must_notify(best_at_entry, best_after_step1, best_at_exit);
       // Lock released — post work refresh + drain to IO thread.
       // Work refresh (1-5s) runs WITHOUT any lock so shared_lock readers
       // (handle_get_share, send_shares) are never blocked.

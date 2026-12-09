@@ -22,7 +22,8 @@
 // clean_tracker() runs think() twice (Step 1 and, after the prune, Step 4).
 // The best share it reports is the one at cycle exit against the one at cycle
 // entry (clean_cycle_best_changed); comparing Step 4 with Step 1 missed every
-// change Step 1 made.
+// change Step 1 made. BCH also notifies when Step 4 replaced the best Step 1
+// had elected (clean_cycle_must_notify, not in LTC).
 //
 // THREADING. BCH run_think() runs on the IO thread. acquire_think_slot() is
 // written for any thread (see its note); release happens on the IO thread
@@ -91,6 +92,26 @@ inline bool clean_cycle_best_changed(const uint256& best_at_entry,
                                      const uint256& best_at_exit)
 {
     return !best_at_exit.IsNull() && best_at_exit != best_at_entry;
+}
+
+/// Must the CLEAN cycle's IO phase fire the best-share slot? Yes when the tip
+/// moved (clean_cycle_best_changed), and also when Step 1 elected a best that
+/// Step 4 then replaced, even with the entry best. Between the two steps that
+/// best was in m_best_share_hash, so a stratum job built during the clean
+/// (authorize, vardiff, keepalive, the 1 s retry) can carry it as its prev
+/// share; with entry == exit nothing would push work over that job. The cost
+/// is one clean push of an unchanged best in that cycle. `best_after_step1`
+/// is the best after Step 1: the entry best when Step 1 elected nothing. A
+/// null one is no intermediate best. BCH only: LTC #2266 has the two-argument
+/// compare alone, kept above unchanged.
+inline bool clean_cycle_must_notify(const uint256& best_at_entry,
+                                    const uint256& best_after_step1,
+                                    const uint256& best_at_exit)
+{
+    if (clean_cycle_best_changed(best_at_entry, best_at_exit))
+        return true;
+    return !best_after_step1.IsNull() && !best_at_exit.IsNull()
+        && best_after_step1 != best_at_exit;
 }
 
 } // namespace bch::think

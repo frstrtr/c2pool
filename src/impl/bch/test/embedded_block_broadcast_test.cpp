@@ -89,6 +89,7 @@ int run_remembered_txs_cap_checks();   // remembered_txs_cap_test.cpp
 int run_one_link_per_peer_checks();    // one_link_per_peer_test.cpp
 int run_explorer_api_checks();         // explorer_api_kat_test.cpp
 int run_best_share_new_work_checks();  // best_share_new_work_test.cpp
+int run_think_best_change_notify_checks();   // think_best_change_notify_test.cpp
 
 int main() {
     boost::asio::io_context ioc;
@@ -221,6 +222,9 @@ int main() {
 
     // A best-share change pushes clean stratum work beside the web refresh.
     failures += run_best_share_new_work_checks();
+
+    // Think/clean cycles on a real node: every best change fires the slot once.
+    failures += run_think_best_change_notify_checks();
 
     if (failures == 0) {
         std::cout << "embedded_block_broadcast_test: ALL PASS\n";

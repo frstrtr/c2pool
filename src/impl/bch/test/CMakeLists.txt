@@ -409,6 +409,18 @@ if(BUILD_TESTING)
     # and its teardown, node.cpp and pool_entrypoint.hpp pins. Same target;
     # main() calls run_best_share_new_work_checks().
     target_sources(bch_embedded_block_broadcast_test PRIVATE best_share_new_work_test.cpp)
+    # Its think_gate.hpp pin (the release order) reads the header.
+    target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
+        BCH_THINK_GATE_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/think_gate.hpp")
+    # Think/clean best-change KAT (think_best_change_notify_test.cpp, port of the
+    # LTC share_test file of that name; think_pipeline_settle.hpp beside it): a
+    # real bch::NodeImpl with its compute thread and a test io_context. A best
+    # elected by clean Step 1 fires the slot once and is re-advertised; a
+    # run_think() skipped while a cycle holds the slot is served by one re-post;
+    # a share minted between lock release and the epilogue is elected; a
+    # throwing handler releases both flags. Same target; main() calls
+    # run_think_best_change_notify_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE think_best_change_notify_test.cpp)
 
     # #1437 topology KAT (child-without-parent + intra-template double-spend)
     # rides this EXISTING allowlisted target (bch tree is plain main()/CHECK,

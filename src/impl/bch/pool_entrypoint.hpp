@@ -839,6 +839,15 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
              << " ref_hash/pplns are a follow-up slice.";
 
     std::unique_ptr<core::StratumServer> stratum_server;
+    // The daemon outlives stratum_server, and its chain's on_tip_changed slot
+    // holds stratum_notify, which points at the server. This guard empties
+    // stratum_notify. It is declared right after stratum_server, so it is
+    // destroyed just before it: on the normal return and on an exception out
+    // of anything below (ioc.run() included).
+    struct StratumNotifyGuard {
+        std::shared_ptr<std::function<void()>> notify;
+        ~StratumNotifyGuard() { *notify = nullptr; }
+    } stratum_notify_guard{stratum_notify};
     if (stratum_port != 0) {
         stratum_server = std::make_unique<core::StratumServer>(
             ioc, stratum_addr, stratum_port, work_source);
@@ -1489,9 +1498,8 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     // may be inside a won block, calling the sink into `daemon`) and clear its
     // callbacks, so no node code runs against a destroyed object.
     node.stop_for_teardown();
-    // The daemon outlives stratum_server, and its chain's on_tip_changed slot
-    // holds stratum_notify: empty it so that slot cannot reach the server.
-    *stratum_notify = nullptr;
+    // stratum_notify is emptied by stratum_notify_guard, before stratum_server
+    // is destroyed.
 
     // LTC-parity site 3/3 (the TRUE third, missing until now): save the stat log
     // on clean shutdown. load-on-start (site 1) + periodic-100s (site 2) only
