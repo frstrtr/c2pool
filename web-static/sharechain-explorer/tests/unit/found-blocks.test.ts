@@ -16,7 +16,10 @@ import {
   buildFoundBlockStrip,
   renderFoundBlockStrip,
   safeBlockExplorerUrl,
+  sameFoundBlockStrip,
   UNKNOWN_FIELD,
+  UNKNOWN_CHAIN,
+  FOUND_BLOCKS_RECONNECT_GAP_MS,
   DEFAULT_FOUND_BLOCKS_CAP,
   MAX_FOUND_BLOCKS_CAP,
   type FoundBlockEntry,
@@ -56,6 +59,7 @@ function sh(h: string, over: Partial<ShareForClassify> & { H?: string } = {}): S
 
 interface MockTransport extends Transport {
   fireTip(ev: TipEvent): void;
+  fireReconnect(): void;
   ledgerCalls(): number;
 }
 
@@ -66,6 +70,7 @@ function makeTransport(o: {
   merged?: () => unknown;
 }): MockTransport {
   const subs: Array<(ev: TipEvent) => void> = [];
+  const recs: Array<() => void> = [];
   let calls = 0;
   const t: MockTransport = {
     kind: 'demo',
@@ -77,11 +82,13 @@ function makeTransport(o: {
     negotiate: async () => ({ apiVersion: '1.0' }),
     fetchCurrentPayouts: async () => ({}),
     fetchMinerDetail: async () => ({}),
-    subscribeStream(onTip) {
+    subscribeStream(onTip, _onErr, onRec) {
       subs.push(onTip);
+      if (onRec) recs.push(onRec);
       return { unsubscribe() { const i = subs.indexOf(onTip); if (i >= 0) subs.splice(i, 1); } };
     },
     fireTip(ev) { for (const s of subs) s(ev); },
+    fireReconnect() { for (const r of recs) r(); },
     ledgerCalls: () => calls,
   };
   if (o.recent) {
@@ -443,6 +450,7 @@ test('render: one row per block hash, text and checked links only', () => {
   assert.equal(a1.tag, 'a');
   assert.equal(a1.getAttribute('href'), LTC_EXPLORER + H('d1'));
   assert.equal(a1.getAttribute('rel'), 'noopener noreferrer');
+  assert.equal(a1.getAttribute('target'), '_blank');
   assert.equal(a1.textContent, '…' + H('d1').slice(-12));
   assert.equal(r1.find('c2p-fb-height')!.textContent, '#3,012,345');
   assert.equal(r1.find('c2p-fb-chain')!.textContent, 'LTC');
@@ -488,7 +496,7 @@ test('detail: tx count, value and confirmations shown as the node serves them', 
   assert.equal(e!.txCount, 1234);
   assert.equal(e!.value, 6.25184432, 'block_reward, in coins');
   assert.equal(e!.confirmations, 12);
-  assert.deepEqual(detailOf(e!), { txs: '1,234 tx', value: '6.25184432 LTC', conf: '12 conf' });
+  assert.deepEqual(detailOf(e!), { txs: '1,234 tx', value: '6.25184432 LTC', conf: '≥12 conf' });
   // The node's own 0 (pending) is a value, not a missing field.
   const [p] = parseFoundBlocks([ltcRow(H('ad2'), 3_012_346, 1_700_000_100, {
     status: 'pending', tx_count: 1, block_reward: 0, confirmations: 0,
@@ -525,7 +533,7 @@ test('detail: a merged entry shows what /recent_merged_blocks serves, "—" wher
   assert.equal(own!.txCount, 37);
   assert.equal(own!.value, 10001.17205332);
   assert.equal(own!.confirmations, 12);
-  assert.deepEqual(detailOf(own!), { txs: '37 tx', value: '10,001.17205332 DOGE', conf: '12 conf' });
+  assert.deepEqual(detailOf(own!), { txs: '37 tx', value: '10,001.17205332 DOGE', conf: '≥12 conf' });
   // A peer-learned DOGE block: the coinbase value only.
   const [peer] = parseMergedBlocks([dogeRow(H('af2'), 6_308_394, 1_700_000_060, {
     verified: true, tx_count: null, block_reward: 10000, confirmations: null,
@@ -569,18 +577,20 @@ test('detail: a new confirmation count from the node re-renders the strip', asyn
     onFoundBlocks: (e) => renderFoundBlockStrip(box as unknown as HTMLElement, e),
   });
   await o.start();
-  assert.equal(box.children[0]!.find('c2p-fb-conf')!.textContent, '3 conf');
+  assert.equal(box.children[0]!.find('c2p-fb-conf')!.textContent, '≥3 conf');
   confs = 6;   // same status, more confirmations
   transport.fireTip({ hash: '0000000000000002', height: 2 });
   await settle();
   assert.equal(o.getState().foundBlocks[0]!.confirmations, 6);
-  assert.equal(box.children[0]!.find('c2p-fb-conf')!.textContent, '6 conf');
+  assert.equal(box.children[0]!.find('c2p-fb-conf')!.textContent, '≥6 conf');
   await o.stop();
 });
 
 test('safeBlockExplorerUrl: http(s) without markup characters only', () => {
   assert.equal(safeBlockExplorerUrl(' https://x.example/b/00ab '), 'https://x.example/b/00ab');
   assert.equal(safeBlockExplorerUrl('http://x.example/b'), 'http://x.example/b');
+  assert.equal(safeBlockExplorerUrl('HTTPS://X.EXAMPLE/b'), 'HTTPS://X.EXAMPLE/b', 'the scheme in any case');
+  assert.equal(safeBlockExplorerUrl('https://x.example/a\\b'), null, 'no backslash');
   for (const bad of ['javascript:alert(1)', 'data:text/html,<b>', 'https://x/"><b>', 'https://x/a b',
     "https://x/'", '//x.example/b', 'ftp://x/b', 42, null, undefined]) {
     assert.equal(safeBlockExplorerUrl(bad), null, String(bad));
@@ -652,4 +662,220 @@ test('HttpTransport reads /recent_blocks and /recent_merged_blocks; middleware p
   } finally {
     g.fetch = prev;
   }
+});
+
+// ── one test per rule ───────────────────────────────────────────────
+
+/** An orchestrator with a hand-driven clock. */
+function clocked(transport: MockTransport, extra: Record<string, unknown> = {}) {
+  let t = 1_000_000;
+  const seen: Array<readonly FoundBlockEntry[]> = [];
+  const o = new RealtimeOrchestrator({
+    transport, userContext: CONTEXT, containerWidth: () => 800,
+    now: () => t, onFoundBlocks: (e) => seen.push(e), ...extra,
+  });
+  return { o, seen, advance: (ms: number) => { t += ms; } };
+}
+
+test('rule: a settled status wins over pending for the same block, in either order', () => {
+  const pending = parseFoundBlocks([ltcRow(H('e01'), 1, 1, { status: 'pending' })])!;
+  const confirmed = parseFoundBlocks([ltcRow(H('e01'), 1, 1, { status: 'confirmed' })])!;
+  assert.equal(buildFoundBlockStrip([confirmed, pending])[0]!.status, 'confirmed');
+  assert.equal(buildFoundBlockStrip([pending, confirmed])[0]!.status, 'confirmed');
+});
+
+test('rule: the same block hash in both lists is one entry', () => {
+  const parent = parseFoundBlocks([ltcRow(H('e02'), 7, 1_700_000_000)])!;
+  const merged = parseMergedBlocks([dogeRow(H('e02'), 7, 1_700_000_000)])!;
+  assert.deepEqual(hashes(buildFoundBlockStrip([parent, merged])), [H('e02')]);
+});
+
+test('rule: parent status values -- stale stays stale, an unknown string is pending', () => {
+  const [stale, odd, orphan] = parseFoundBlocks([
+    ltcRow(H('e03'), 1, 3, { status: 'stale' }),
+    ltcRow(H('e04'), 1, 2, { status: 'weird' }),
+    ltcRow(H('e05'), 1, 1, { status: 'orphaned' }),
+  ])!;
+  assert.equal(stale!.status, 'stale');
+  assert.equal(odd!.status, 'pending');
+  assert.equal(orphan!.status, 'orphaned');
+});
+
+test('rule: a merged row reads the ledger status before verified', () => {
+  const rows = parseMergedBlocks([
+    dogeRow(H('e10'), 1, 6, { status: 'orphaned', verified: true }),   // the ledger says orphaned
+    dogeRow(H('e11'), 1, 5, { status: 'pending', verified: true }),    // own find, not yet checked
+    dogeRow(H('e12'), 1, 4, { status: 'stale', verified: null }),
+    dogeRow(H('e13'), 1, 3, { status: null, verified: true }),         // manager-only
+    dogeRow(H('e14'), 1, 2, { verified: false }),                      // no status served
+    dogeRow(H('e15'), 1, 1, { verified: null }),
+    dogeRow(H('e16'), 1, 1, { status: 5 }),                            // malformed: dropped
+  ])!;
+  assert.deepEqual(rows.map((e) => `${e.hash.slice(0, 3)} ${e.status}`), [
+    'e10 orphaned', 'e11 pending', 'e12 stale', 'e13 confirmed', 'e14 orphaned', 'e15 pending',
+  ]);
+});
+
+test('rule: every rendered field is in the change check', () => {
+  const [base] = parseFoundBlocks([ltcRow(H('e20'), 9, 9, {
+    tx_count: 3, block_reward: 6.25, confirmations: 7, coinbase_txid: H('cb1'),
+  })])!;
+  const b = base!;
+  assert.ok(sameFoundBlockStrip([b], [{ ...b }]));
+  for (const change of [
+    { txCount: 4 }, { value: 6.5 }, { confirmations: 8 }, { coinbaseTxid: H('cb2') },
+    { status: 'pending' as const }, { height: 10 }, { explorerUrl: null },
+  ]) {
+    assert.ok(!sameFoundBlockStrip([b], [{ ...b, ...change }]), JSON.stringify(change));
+  }
+});
+
+test('rule: an empty first ledger is reported once, so the host can show "none"', async () => {
+  const transport = makeTransport({ window: () => ({ shares: [] }), recent: () => [], merged: () => [] });
+  const { o, seen } = clocked(transport);
+  await o.start();
+  assert.deepEqual(seen, [[]]);
+  await o.refreshFoundBlocks();
+  assert.equal(seen.length, 1, 'an unchanged empty ledger is not reported again');
+  await o.stop();
+});
+
+test('rule: refresh() re-reads the ledger', async () => {
+  const transport = makeTransport({ window: () => ({ shares: [] }), recent: () => [] });
+  const { o } = clocked(transport);
+  await o.start();
+  await o.refresh();
+  assert.equal(transport.ledgerCalls(), 2);
+  await o.stop();
+});
+
+test('rule: a delta naming a new merged block share reads the ledger at once', async () => {
+  const transport = makeTransport({
+    window: () => ({ shares: [sh('aaaa000000000000')], doge_blocks: [] }),
+    delta: () => ({ shares: [sh('bbbb000000000000')], tip: 'bbbb000000000000', doge_blocks: ['bbbb000000000000'] }),
+    recent: () => [],
+  });
+  const { o } = clocked(transport);
+  await o.start();
+  transport.fireTip({ hash: 'bbbb000000000000', height: 2 });
+  await settle();
+  assert.equal(transport.ledgerCalls(), 2, 'doge_blocks named a new share');
+  await o.stop();
+});
+
+test('rule: a reconnect reads the ledger, at most once per 5 s', async () => {
+  const transport = makeTransport({ window: () => ({ shares: [] }), recent: () => [] });
+  const { o, advance } = clocked(transport);
+  await o.start();
+  transport.fireReconnect();
+  await settle();
+  assert.equal(transport.ledgerCalls(), 1, 'the start read is less than 5 s old');
+  advance(FOUND_BLOCKS_RECONNECT_GAP_MS);
+  transport.fireReconnect();
+  await settle();
+  assert.equal(transport.ledgerCalls(), 2);
+  advance(1_000);
+  transport.fireReconnect();
+  transport.fireReconnect();
+  await settle();
+  assert.equal(transport.ledgerCalls(), 2, 'a reconnect storm reads nothing more');
+  await o.stop();
+});
+
+test('rule: a read asked for during a read runs once more after it', async () => {
+  let release: () => void = () => {};
+  let rows: unknown[] = [];
+  let n = 0;
+  const transport = makeTransport({ window: () => ({ shares: [] }) });
+  transport.fetchRecentBlocks = async () => {
+    n++;
+    if (n === 2) await new Promise<void>((r) => { release = r; });
+    return rows;
+  };
+  const { o } = clocked(transport);
+  await o.start();                                     // read 1
+  const first = o.refreshFoundBlocks();                // read 2, held
+  rows = [ltcRow(H('e30'), 1, 1)];                     // the block lands meanwhile
+  const second = o.refreshFoundBlocks();               // asked during read 2
+  release();
+  await first; await second; await settle();
+  assert.equal(n, 3, 'one more read after the one in flight');
+  assert.deepEqual(hashes(o.getState().foundBlocks), [H('e30')]);
+  await o.stop();
+});
+
+test('rule: a timer re-reads the ledger with no tips (a stalled chain still updates)', async () => {
+  let status = 'pending';
+  const transport = makeTransport({
+    window: () => ({ shares: [] }),
+    recent: () => [ltcRow(H('e40'), 1, 1, { status })],
+  });
+  const o = new RealtimeOrchestrator({
+    transport, userContext: CONTEXT, containerWidth: () => 800,
+    foundBlocks: true, foundBlocksRefreshMs: 20,
+  });
+  await o.start();
+  status = 'confirmed';
+  await new Promise((r) => setTimeout(r, 120));
+  assert.ok(transport.ledgerCalls() >= 2, `reads: ${transport.ledgerCalls()}`);
+  assert.equal(o.getState().foundBlocks[0]!.status, 'confirmed');
+  await o.stop();
+  const after = transport.ledgerCalls();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(transport.ledgerCalls(), after, 'stop() ends the timer');
+});
+
+test('rule: a parent row naming no chain is kept, under the node symbol or "?"', async () => {
+  const row = { ...ltcRow(H('e50'), 1, 1), chain: '' };
+  const transport = makeTransport({ window: () => ({ shares: [] }), recent: () => [row] });
+  const { o } = clocked(transport, { foundBlocksChain: 'LTC' });
+  await o.start();
+  assert.equal(o.getState().foundBlocks[0]!.chain, 'LTC');
+  await o.stop();
+  assert.equal(parseFoundBlocks([row])![0]!.chain, UNKNOWN_CHAIN);
+  assert.equal(parseFoundBlocks([{ ...row, chain: undefined }])![0]!.chain, UNKNOWN_CHAIN);
+});
+
+test('rule: confirmations show as a floor ("≥N") on a confirmed block only', () => {
+  const [c, p, x] = parseFoundBlocks([
+    ltcRow(H('e60'), 1, 3, { status: 'confirmed', confirmations: 6 }),
+    ltcRow(H('e61'), 1, 2, { status: 'pending', confirmations: 0 }),
+    ltcRow(H('e62'), 1, 1, { status: 'orphaned', confirmations: 0 }),
+  ])!;
+  assert.equal(detailOf(c!).conf, '≥6 conf');
+  assert.equal(detailOf(p!).conf, '0 conf');
+  assert.equal(detailOf(x!).conf, '0 conf');
+});
+
+test('rule: the coinbase txid shows on LTC and DOGE rows, linked through the tx explorer', () => {
+  const ltcTx = H('cb10'), dogeTx = H('cb20');
+  const strip = buildFoundBlockStrip([
+    parseFoundBlocks([ltcRow(H('e70'), 1, 3, { coinbase_txid: ltcTx.toUpperCase() })]),
+    parseMergedBlocks([
+      dogeRow(H('e71'), 1, 2, { coinbase_txid: dogeTx }),
+      dogeRow(H('e72'), 1, 1, { coinbase_txid: null }),
+    ]),
+  ]);
+  const tx = {
+    LTC: 'https://blockchair.com/litecoin/transaction/',
+    DOGE: 'javascript:alert(1)//',               // not http(s): no link
+  };
+  const box = new FakeDoc().createElement('section');
+  renderFoundBlockStrip(box as unknown as HTMLElement, strip, { txExplorer: tx });
+  const [l, d, n] = box.children.map((r) => r.find('c2p-fb-cb')!) as [FakeEl, FakeEl, FakeEl];
+  assert.equal(l.tag, 'a');
+  assert.equal(l.getAttribute('href'), tx.LTC + ltcTx, 'the txid lower-cased');
+  assert.equal(l.getAttribute('target'), '_blank');
+  assert.equal(l.getAttribute('rel'), 'noopener noreferrer');
+  assert.equal(l.textContent, `cb …${ltcTx.slice(-8)}`);
+  assert.equal(d.tag, 'span', 'an unsafe prefix gives no link');
+  assert.equal(d.textContent, `cb …${dogeTx.slice(-8)}`);
+  assert.equal(d.getAttribute('title'), `Coinbase transaction ${dogeTx}`);
+  assert.equal(n.textContent, `cb ${UNKNOWN_FIELD}`);
+  // No explorer map: short text only.
+  renderFoundBlockStrip(box as unknown as HTMLElement, strip);
+  assert.equal(box.children[0]!.find('c2p-fb-cb')!.tag, 'span');
+  // A malformed coinbase_txid drops the row.
+  assert.deepEqual(parseFoundBlocks([ltcRow(H('e73'), 1, 1, { coinbase_txid: 'xyz' })]), []);
+  assert.deepEqual(parseMergedBlocks([dogeRow(H('e74'), 1, 1, { coinbase_txid: 7 })]), []);
 });

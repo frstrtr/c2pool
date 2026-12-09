@@ -13,22 +13,26 @@
 //                          confirmations
 //   /recent_merged_blocks  the merged chains' rows (e.g. DOGE): pow_hash
 //                          (the aux block hash), height, ts, symbol,
-//                          verified, explorer_url, tx_count, block_reward,
-//                          confirmations
+//                          status, verified, explorer_url, tx_count,
+//                          block_reward, confirmations, coinbase_txid
 //
 // Block detail, shown as the node serves it and never computed here:
 //   tx_count       transactions in the block (null until the node has
 //                  seen the block body)
 //   block_reward   the block's coinbase value in whole coins (null when
 //                  not recorded)
-//   confirmations  the confirmation count the node last recorded for the
-//                  block (0 while pending or once orphaned)
+//   confirmations  the confirmation count the node recorded when it last
+//                  checked the block (0 while pending or once orphaned).
+//                  The node stops checking a block once it is confirmed,
+//                  so a confirmed block shows it as "≥N".
+//   coinbase_txid  the block's coinbase transaction id (null until known)
 // Both routes serve them under these names. A node that does not (a
 // merged row from a node before it served them) shows them as unknown.
 //
 // Status: a /recent_blocks row carries it ("pending" | "confirmed" |
-// "orphaned" | "stale"); a merged row's `verified` maps true ->
-// confirmed, false -> orphaned, null -> pending, as the dashboard's
+// "orphaned" | "stale"). A merged row's `status` (the found-block
+// ledger's verdict) is read first; without one, its `verified` maps
+// true -> confirmed, false -> orphaned, null -> pending, as the dashboard's
 // Merged Blocks table reads it (dashboard.html renderMergedBlocks).
 //
 // A row that is not an object, has no 64-hex block hash, or carries a
@@ -59,6 +63,8 @@ export interface FoundBlockEntry {
   value: number | null;
   /** The node's last recorded confirmation count; null when not sent. */
   confirmations: number | null;
+  /** The coinbase transaction id (64 hex, lowercase); null when not sent. */
+  coinbaseTxid: string | null;
 }
 
 /** Entries the strip keeps by default. */
@@ -69,6 +75,9 @@ export const MAX_FOUND_BLOCKS_CAP = 200;
 const HASH64 = /^[0-9a-fA-F]{64}$/;
 /** LTC, tLTC, DOGE, tDOGE, DASH, BTC, ... */
 const SYMBOL = /^[A-Za-z][A-Za-z0-9]{0,11}$/;
+/** The chain label of a row that names none, when no fallback is given. */
+export const UNKNOWN_CHAIN = '?';
+const STATUSES: readonly FoundBlockStatus[] = ['pending', 'confirmed', 'orphaned', 'stale'];
 /** http(s) with no whitespace, quotes or angle brackets. */
 const SAFE_URL = /^https?:\/\/[^\s"'<>`\\]+$/i;
 
@@ -108,11 +117,19 @@ function amountOf(v: unknown): Field<number | null> {
   return v;
 }
 
+/** A chain symbol. A row naming none ("" , null or absent) takes the
+ *  fallback, else UNKNOWN_CHAIN: it is kept, not dropped. */
 function symbolOf(v: unknown, fallback: string | undefined): Field<string> {
   if (v === undefined || v === null || v === '') {
-    return fallback !== undefined && SYMBOL.test(fallback) ? fallback : BAD;
+    return fallback !== undefined && SYMBOL.test(fallback) ? fallback : UNKNOWN_CHAIN;
   }
   return typeof v === 'string' && SYMBOL.test(v) ? v : BAD;
+}
+
+/** A transaction id: 64 hex (lower-cased); null or absent = not sent. */
+function txidOf(v: unknown): Field<string | null> {
+  if (v === undefined || v === null) return null;
+  return typeof v === 'string' && HASH64.test(v) ? v.toLowerCase() : BAD;
 }
 
 function hashOf(v: unknown): string | null {
@@ -140,8 +157,9 @@ export function parseFoundBlockRow(row: unknown, fallbackChain?: string): FoundB
   const txCount = countOf(row.tx_count);
   const value = amountOf(row.block_reward);
   const confirmations = countOf(row.confirmations);
-  if (height === BAD || ts === BAD || chain === BAD
-      || txCount === BAD || value === BAD || confirmations === BAD) return null;
+  const coinbaseTxid = txidOf(row.coinbase_txid);
+  if (height === BAD || ts === BAD || chain === BAD || txCount === BAD || value === BAD
+      || confirmations === BAD || coinbaseTxid === BAD) return null;
   if (st !== undefined && st !== null && typeof st !== 'string') return null;
   // The node serves the four values; anything else reads as pending, as
   // the dashboard's Recent Blocks table does.
@@ -159,6 +177,7 @@ export function parseFoundBlockRow(row: unknown, fallbackChain?: string): FoundB
     txCount,
     value,
     confirmations,
+    coinbaseTxid,
   };
 }
 
@@ -170,25 +189,33 @@ export function parseMergedBlockRow(row: unknown, fallbackChain?: string): Found
   const height = heightOf(row.height);
   const ts = tsOf(row.ts);
   const chain = symbolOf(row.symbol !== undefined ? row.symbol : row.network, fallbackChain);
+  const st = row.status;
   const v = row.verified;
   const txCount = countOf(row.tx_count);
   const value = amountOf(row.block_reward);
   const confirmations = countOf(row.confirmations);
-  if (height === BAD || ts === BAD || chain === BAD
-      || txCount === BAD || value === BAD || confirmations === BAD) return null;
+  const coinbaseTxid = txidOf(row.coinbase_txid);
+  if (height === BAD || ts === BAD || chain === BAD || txCount === BAD || value === BAD
+      || confirmations === BAD || coinbaseTxid === BAD) return null;
+  if (st !== undefined && st !== null && typeof st !== 'string') return null;
   if (v !== undefined && v !== null && typeof v !== 'boolean') return null;
+  // The ledger's verdict when the node serves one; else `verified`.
+  const status: FoundBlockStatus = STATUSES.includes(st as FoundBlockStatus)
+    ? st as FoundBlockStatus
+    : v === true ? 'confirmed' : v === false ? 'orphaned' : 'pending';
   return {
     hash,
     chain,
     kind: 'merged',
     height,
     ts,
-    status: v === true ? 'confirmed' : v === false ? 'orphaned' : 'pending',
+    status,
     explorerUrl: safeBlockExplorerUrl(row.explorer_url),
     share: null,
     txCount,
     value,
     confirmations,
+    coinbaseTxid,
   };
 }
 
@@ -269,7 +296,7 @@ export function sameFoundBlockStrip(
     if (x.hash !== y.hash || x.chain !== y.chain || x.kind !== y.kind || x.height !== y.height
         || x.ts !== y.ts || x.status !== y.status || x.explorerUrl !== y.explorerUrl
         || x.share !== y.share || x.txCount !== y.txCount || x.value !== y.value
-        || x.confirmations !== y.confirmations) return false;
+        || x.confirmations !== y.confirmations || x.coinbaseTxid !== y.coinbaseTxid) return false;
   }
   return true;
 }
@@ -299,6 +326,10 @@ export interface FoundBlockStripOptions {
   emptyText?: string;
   /** Characters of the block hash shown (its tail). Default 12. */
   hashChars?: number;
+  /** Transaction-explorer URL prefix per chain symbol (the node's
+   *  currency_info tx_explorer_url_prefix). The coinbase txid links to
+   *  prefix + txid when the result is plain http(s). */
+  txExplorer?: Readonly<Record<string, string>>;
 }
 
 /** Minimal element surface the renderer uses (a real HTMLElement or a
@@ -316,7 +347,7 @@ interface StripEl {
  *  `div.c2p-found-block` with data-block-hash = the block hash; the
  *  hash links to the block explorer when the node gave an http(s) URL.
  *  Each row ends with the block detail (.c2p-fb-txs, .c2p-fb-value,
- *  .c2p-fb-conf), "—" for a field the node does not send. */
+ *  .c2p-fb-conf, .c2p-fb-cb), "—" for a field the node does not send. */
 export function renderFoundBlockStrip(
   container: HTMLElement,
   entries: readonly FoundBlockEntry[],
@@ -375,9 +406,36 @@ export function renderFoundBlockStrip(
       `${e.value !== null ? e.value.toLocaleString('en-US', { maximumFractionDigits: 8 }) : UNKNOWN} ${e.chain}`);
     val.setAttribute('title', 'Block value (coinbase)');
     row.appendChild(val);
-    const conf = el('span', 'c2p-fb-conf', `${e.confirmations !== null ? e.confirmations.toLocaleString('en-US') : UNKNOWN} conf`);
-    conf.setAttribute('title', 'Confirmations the node last recorded');
+    // The node stops counting once a block is confirmed: its count is a
+    // floor then.
+    const floor = e.status === 'confirmed' && e.confirmations !== null;
+    const conf = el('span', 'c2p-fb-conf', `${e.confirmations !== null
+      ? `${floor ? '≥' : ''}${e.confirmations.toLocaleString('en-US')}` : UNKNOWN} conf`);
+    conf.setAttribute('title', floor
+      ? 'At least this many: the count the node recorded when it confirmed the block'
+      : 'Confirmations the node last recorded');
     row.appendChild(conf);
+    // The coinbase transaction: a link through the chain's tx explorer
+    // when one is configured, else its short id.
+    if (e.coinbaseTxid !== null) {
+      const shortTx = `cb …${e.coinbaseTxid.slice(-8)}`;
+      const prefix = opts.txExplorer !== undefined
+        && Object.prototype.hasOwnProperty.call(opts.txExplorer, e.chain)
+        ? opts.txExplorer[e.chain] : undefined;
+      const href = prefix !== undefined ? safeBlockExplorerUrl(prefix + e.coinbaseTxid) : null;
+      const cb = el(href !== null ? 'a' : 'span', 'c2p-fb-cb', shortTx);
+      if (href !== null) {
+        cb.setAttribute('href', href);
+        cb.setAttribute('target', '_blank');
+        cb.setAttribute('rel', 'noopener noreferrer');
+      }
+      cb.setAttribute('title', `Coinbase transaction ${e.coinbaseTxid}`);
+      row.appendChild(cb);
+    } else {
+      const cb = el('span', 'c2p-fb-cb', `cb ${UNKNOWN}`);
+      cb.setAttribute('title', 'Coinbase transaction');
+      row.appendChild(cb);
+    }
     root.appendChild(row);
   }
 }

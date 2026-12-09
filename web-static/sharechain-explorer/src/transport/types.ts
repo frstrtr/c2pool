@@ -45,6 +45,8 @@ export interface WireFoundBlockRow {
   block_reward?: number | null;
   /** The confirmation count the node last recorded. */
   confirmations?: number;
+  /** The coinbase transaction id; null until known. */
+  coinbase_txid?: string | null;
 }
 
 /** A /recent_merged_blocks row: a found block of a merged-mined (aux)
@@ -62,6 +64,10 @@ export interface WireMergedBlockRow {
   tx_count?: number | null;
   block_reward?: number | null;
   confirmations?: number | null;
+  coinbase_txid?: string | null;
+  /** The found-block ledger's verdict; null for a block only the merged
+   *  manager holds. Read before `verified`. */
+  status?: 'pending' | 'confirmed' | 'orphaned' | 'stale' | null;
 }
 
 export interface RequestOptions {

@@ -73,6 +73,11 @@ export interface LayoutParams {
   minHeight: number;
 }
 
+/** Least gap between found-block ledger reads made on SSE reconnects. */
+export const FOUND_BLOCKS_RECONNECT_GAP_MS = 5_000;
+/** The found-block refresh timer's check period (at most). */
+const FOUND_BLOCKS_TIMER_TICK_MS = 5_000;
+
 const DEFAULT_LAYOUT_PARAMS: LayoutParams = Object.freeze({
   cellSize: 10,
   gap: 1,
@@ -186,10 +191,20 @@ export interface RealtimeConfig {
   /** Found-block strip: most entries kept, newest first. Default 20,
    *  at most 200. */
   foundBlocksCap?: number;
-  /** Least time between found-block ledger fetches made on new tips,
-   *  in ms (default 60 000). A tip whose window names a block share not
-   *  named before fetches at once; start() and refresh() always do. */
+  /** Found-block ledger refresh interval, in ms (default 60 000). A
+   *  timer re-reads the ledger once this long has passed since the last
+   *  read, so statuses update on a stalled chain too; a tip reads it once
+   *  this long has passed, or at once when its delta names a block share
+   *  not named before; start() and refresh() always read it; an SSE
+   *  reconnect reads it when the last read is at least 5 s old. 0: no
+   *  timer, every tip reads. */
   foundBlocksRefreshMs?: number;
+  /** Chain symbol for a /recent_blocks row that names none (the node's
+   *  own coin, e.g. currency_info.symbol). Without it such a row shows
+   *  "?". */
+  foundBlocksChain?: string;
+  /** Clock for the found-block pacing, ms (default Date.now). */
+  now?: () => number;
   /** Called with the found-block strip whenever it changes. */
   onFoundBlocks?: (entries: readonly FoundBlockEntry[]) => void;
 }
@@ -230,10 +245,11 @@ export class RealtimeOrchestrator {
   private readonly config:
       Required<Omit<RealtimeConfig,
         'onError' | 'layoutParams' | 'containerHeight' | 'minCellSize' | 'maxCellSize'
-        | 'onFoundBlocks'>>
+        | 'onFoundBlocks' | 'foundBlocksChain'>>
     & {
       onError?: (err: ExplorerError) => void;
       onFoundBlocks?: (entries: readonly FoundBlockEntry[]) => void;
+      foundBlocksChain?: string;
       layoutParams: LayoutParams;
       containerHeight?: () => number;
       minCellSize?: number;
@@ -278,6 +294,7 @@ export class RealtimeOrchestrator {
    *  it, so a block recorded during the first read is not missed. */
   private _foundAgain = false;
   private _foundNotified = false;
+  private _foundTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(config: RealtimeConfig) {
     const layoutParams: LayoutParams = {
@@ -302,9 +319,11 @@ export class RealtimeOrchestrator {
       foundBlocksCap: clampFoundBlocksCap(config.foundBlocksCap),
       foundBlocksRefreshMs: typeof config.foundBlocksRefreshMs === 'number'
         && config.foundBlocksRefreshMs >= 0 ? config.foundBlocksRefreshMs : 60_000,
+      now: config.now ?? (() => Date.now()),
       layoutParams,
       ...(config.onError       ? { onError:       config.onError       } : {}),
       ...(config.onFoundBlocks ? { onFoundBlocks: config.onFoundBlocks } : {}),
+      ...(config.foundBlocksChain !== undefined ? { foundBlocksChain: config.foundBlocksChain } : {}),
       ...(config.containerHeight ? { containerHeight: config.containerHeight } : {}),
       ...(config.minCellSize !== undefined ? { minCellSize: config.minCellSize } : {}),
       ...(config.maxCellSize !== undefined ? { maxCellSize: config.maxCellSize } : {}),
@@ -333,6 +352,7 @@ export class RealtimeOrchestrator {
     this._stopped = false;
     this.abort = new AbortController();
     await Promise.all([this.rebuildWindow(), this.refreshFoundBlocks()]);
+    this.startFoundBlocksTimer();
     this.subscribe();
   }
 
@@ -341,6 +361,8 @@ export class RealtimeOrchestrator {
     this._stopped = true;
     this._started = false;  // allow a subsequent start() (toggle support)
     this.abort?.abort();
+    if (this._foundTimer !== null) clearInterval(this._foundTimer);
+    this._foundTimer = null;
     this.subscription?.unsubscribe();
     this.subscription = null;
     this.anim.reset();
@@ -377,7 +399,7 @@ export class RealtimeOrchestrator {
       this._foundAgain = true;
       return this._foundInFlight;
     }
-    this._foundFetchedAt = Date.now();
+    this._foundFetchedAt = this.config.now();
     const signal = this.abort?.signal;
     const opts: RequestOptions = signal !== undefined ? { signal } : {};
     const run = async (): Promise<void> => {
@@ -387,7 +409,9 @@ export class RealtimeOrchestrator {
       ]);
       if (this._stopped) return;
       // Not a list (failed or foreign response): keep the previous rows.
-      if (p.status === 'fulfilled') this._foundParent = parseFoundBlocks(p.value) ?? this._foundParent;
+      if (p.status === 'fulfilled') {
+        this._foundParent = parseFoundBlocks(p.value, this.config.foundBlocksChain) ?? this._foundParent;
+      }
       if (m.status === 'fulfilled') this._foundMerged = parseMergedBlocks(m.value) ?? this._foundMerged;
       if (this._foundParent === null && this._foundMerged === null) return;  // nothing loaded yet
       const next = buildFoundBlockStrip([this._foundParent, this._foundMerged], this.config.foundBlocksCap);
@@ -776,7 +800,9 @@ export class RealtimeOrchestrator {
 
   private async onReconnect(): Promise<void> {
     if (this._stopped) return;
-    void this.refreshFoundBlocks();
+    if (this.config.now() - this._foundFetchedAt >= FOUND_BLOCKS_RECONNECT_GAP_MS) {
+      void this.refreshFoundBlocks();
+    }
     // Catch-up per delta v1 §A.3 — fetch tip, apply if changed.
     try {
       const signal = this.abort?.signal;
@@ -964,6 +990,21 @@ export class RealtimeOrchestrator {
    *  block share the window did not, or foundBlocksRefreshMs passed
    *  since the last read (status changes such as pending -> confirmed
    *  arrive this way). */
+  /** The refresh timer (see foundBlocksRefreshMs): checks every
+   *  min(interval, 5 s) and reads once the interval has passed since the
+   *  last read. Not started when the strip is off or the interval is 0. */
+  private startFoundBlocksTimer(): void {
+    const t = this.config.transport;
+    const ms = this.config.foundBlocksRefreshMs;
+    if (!this.config.foundBlocks || ms <= 0 || this._foundTimer !== null) return;
+    if (typeof t.fetchRecentBlocks !== 'function' && typeof t.fetchRecentMergedBlocks !== 'function') return;
+    this._foundTimer = setInterval(() => {
+      if (!this._stopped && this.config.now() - this._foundFetchedAt >= ms) void this.refreshFoundBlocks();
+    }, Math.min(ms, FOUND_BLOCKS_TIMER_TICK_MS));
+    // Never keep a non-browser host (tests, SSR) alive on this timer.
+    (this._foundTimer as unknown as { unref?: () => void }).unref?.();
+  }
+
   private maybeRefreshFoundBlocks(raw: unknown): void {
     const known = new Set([...(this.window.primaryBlocks ?? []), ...(this.window.dogeBlocks ?? [])]);
     let fresh = false;
@@ -973,7 +1014,7 @@ export class RealtimeOrchestrator {
         if (Array.isArray(list) && list.some((h) => typeof h === 'string' && !known.has(h))) fresh = true;
       }
     }
-    if (fresh || Date.now() - this._foundFetchedAt >= this.config.foundBlocksRefreshMs) {
+    if (fresh || this.config.now() - this._foundFetchedAt >= this.config.foundBlocksRefreshMs) {
       void this.refreshFoundBlocks();
     }
   }
@@ -1023,6 +1064,9 @@ export interface RealtimeDOMOptions extends RealtimeConfig {
   /** Element the found-block strip (#946) is rendered into. Omit to
    *  render none (getState().foundBlocks still has the entries). */
   foundBlocksContainer?: HTMLElement;
+  /** Transaction-explorer URL prefix per chain symbol, for the strip's
+   *  coinbase txid links (the node's currency_info tx_explorer_url_prefix). */
+  foundBlocksTxExplorer?: Readonly<Record<string, string>>;
   /** Optional override; defaults to window.devicePixelRatio. */
   getDevicePixelRatio?: () => number;
 }
@@ -1057,7 +1101,8 @@ export function createRealtime(opts: RealtimeDOMOptions): RealtimeController {
   const orchestrator = new RealtimeOrchestrator(stripEl === undefined ? opts : {
     ...opts,
     onFoundBlocks: (entries) => {
-      renderFoundBlockStrip(stripEl, entries);
+      renderFoundBlockStrip(stripEl, entries,
+        opts.foundBlocksTxExplorer !== undefined ? { txExplorer: opts.foundBlocksTxExplorer } : {});
       opts.onFoundBlocks?.(entries);
     },
   });
