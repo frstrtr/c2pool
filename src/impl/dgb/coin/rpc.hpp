@@ -143,6 +143,8 @@ public:
     // param injected by the implementation (V36 Scrypt-only).
     nlohmann::json getblocktemplate(std::vector<std::string> rules);
     nlohmann::json getnetworkinfo();
+    // digibyted's connected peers (the coin peer pool's candidates).
+    nlohmann::json getpeerinfo();
 	nlohmann::json getblockchaininfo();
 	nlohmann::json getdeploymentinfo();
 	nlohmann::json getmininginfo();

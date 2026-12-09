@@ -261,10 +261,16 @@ void MiningInterface::setup_methods()
     // from its own PoW-validated header chain). The hook returns a refusal
     // object naming the blocking condition when it cannot answer; forward it
     // verbatim rather than flattening it to a zero or an empty string.
-    Add("getblockchaininfo", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
+    // The explorer callbacks answer here only as on /api/explorer: the
+    // explorer is on and the request is direct local (loopback, no proxy
+    // headers). Otherwise each method gives its not-enabled answer.
+    const auto explorer_rpc_ok = [this]() {
+        return is_explorer_enabled() && t_direct_local_request;
+    };
+    Add("getblockchaininfo", jsonrpccxx::MethodHandle([this, explorer_rpc_ok](const nlohmann::json& params) -> nlohmann::json {
         if (has_coin_chain_query_fn())
             return call_coin_chain_query("getblockchaininfo", params, primary_chain_key());
-        if (has_explorer_chaininfo_fn())
+        if (explorer_rpc_ok() && has_explorer_chaininfo_fn())
             return call_explorer_chaininfo(primary_chain_key());
         return nlohmann::json{{"error", "explorer not enabled"}};
     }));
@@ -278,30 +284,30 @@ void MiningInterface::setup_methods()
                       "call set_coin_chain_query_fn)"}};
     }));
 
-    Add("getblockhash", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
+    Add("getblockhash", jsonrpccxx::MethodHandle([this, explorer_rpc_ok](const nlohmann::json& params) -> nlohmann::json {
         if (has_coin_chain_query_fn())
             return call_coin_chain_query("getblockhash", params, primary_chain_key());
-        if (!has_explorer_blockhash_fn() || params.empty())
+        if (!explorer_rpc_ok() || !has_explorer_blockhash_fn() || params.empty())
             return nullptr;
         uint32_t h = params[0].get<uint32_t>();
         return call_explorer_blockhash(h, primary_chain_key());
     }));
 
-    Add("getblock", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
-        if (!has_explorer_getblock_fn() || params.empty())
+    Add("getblock", jsonrpccxx::MethodHandle([this, explorer_rpc_ok](const nlohmann::json& params) -> nlohmann::json {
+        if (!explorer_rpc_ok() || !has_explorer_getblock_fn() || params.empty())
             return nullptr;
         std::string hash = params[0].get<std::string>();
         return call_explorer_getblock(hash, primary_chain_key());
     }));
 
-    Add("getmempoolinfo", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
-        if (has_explorer_mempoolinfo_fn())
+    Add("getmempoolinfo", jsonrpccxx::MethodHandle([this, explorer_rpc_ok](const nlohmann::json& params) -> nlohmann::json {
+        if (explorer_rpc_ok() && has_explorer_mempoolinfo_fn())
             return call_explorer_mempoolinfo(primary_chain_key());
         return nlohmann::json::object();
     }));
 
-    Add("getrawmempool", jsonrpccxx::MethodHandle([this](const nlohmann::json& params) -> nlohmann::json {
-        if (has_explorer_rawmempool_fn()) {
+    Add("getrawmempool", jsonrpccxx::MethodHandle([this, explorer_rpc_ok](const nlohmann::json& params) -> nlohmann::json {
+        if (explorer_rpc_ok() && has_explorer_rawmempool_fn()) {
             bool verbose = (!params.empty() && params[0].get<bool>());
             return call_explorer_rawmempool(primary_chain_key(), verbose, 500);
         }
@@ -5161,67 +5167,6 @@ void MiningInterface::precompute_delta(const std::string& prev_tip_hash)
     m_delta_cache_result = std::move(result);
 }
 
-nlohmann::json MiningInterface::rest_control_mining_start()
-{
-    std::lock_guard<std::mutex> lock(m_control_mutex);
-    m_mining_enabled = true;
-    return nlohmann::json::object({
-        {"ok", true},
-        {"action", "start"},
-        {"mining_enabled", m_mining_enabled}
-    });
-}
-
-nlohmann::json MiningInterface::rest_control_mining_stop()
-{
-    std::lock_guard<std::mutex> lock(m_control_mutex);
-    m_mining_enabled = false;
-    return nlohmann::json::object({
-        {"ok", true},
-        {"action", "stop"},
-        {"mining_enabled", m_mining_enabled}
-    });
-}
-
-nlohmann::json MiningInterface::rest_control_mining_restart()
-{
-    std::lock_guard<std::mutex> lock(m_control_mutex);
-    m_mining_enabled = true;
-    return nlohmann::json::object({
-        {"ok", true},
-        {"action", "restart"},
-        {"mining_enabled", m_mining_enabled}
-    });
-}
-
-nlohmann::json MiningInterface::rest_control_mining_ban(const std::string& target)
-{
-    std::lock_guard<std::mutex> lock(m_control_mutex);
-    if (!target.empty()) {
-        m_banned_targets.insert(target);
-    }
-    return nlohmann::json::object({
-        {"ok", !target.empty()},
-        {"action", "ban"},
-        {"target", target},
-        {"banned_count", static_cast<uint64_t>(m_banned_targets.size())}
-    });
-}
-
-nlohmann::json MiningInterface::rest_control_mining_unban(const std::string& target)
-{
-    std::lock_guard<std::mutex> lock(m_control_mutex);
-    if (!target.empty()) {
-        m_banned_targets.erase(target);
-    }
-    return nlohmann::json::object({
-        {"ok", !target.empty()},
-        {"action", "unban"},
-        {"target", target},
-        {"banned_count", static_cast<uint64_t>(m_banned_targets.size())}
-    });
-}
-
 void MiningInterface::record_found_block(uint64_t height, const uint256& hash, uint64_t ts,
                                           const std::string& chain,
                                           const std::string& miner,
@@ -7921,9 +7866,11 @@ nlohmann::json MiningInterface::rest_local_stats()
         }
     }
 
-    // Warnings: daemon health, version alerts, merged chain status
+    // Warnings: daemon health, version alerts, merged chain status.
+    // Notices: neutral node state that is not a fault (rendered as info).
     {
         auto warnings = nlohmann::json::array();
+        auto notices = nlohmann::json::array();
 
         // #940 D-EMB.940: coin-P2P dial-reachability snapshot, taken ONCE and
         // used both as a top-level node-state field (result["coin_p2p"]) and for
@@ -8098,9 +8045,22 @@ nlohmann::json MiningInterface::rest_local_stats()
                 warnings.push_back("No pool peers connected — share propagation disabled");
         }
 
-        // 5. No miners connected
-        if (effective_stratum_workers().empty() && !m_solo_mode)
-            warnings.push_back("No miners connected — pool is idle");
+        // 5. No miners on this node. The pool is one share chain served by
+        // many nodes, so a node with no local stratum sessions is normal while
+        // the share chain carries hashrate from other nodes: that is a notice,
+        // not a warning. The warning stays when the pool rate is 0 or the share
+        // chain tip has not moved within kShareChainLiveWindowS.
+        if (effective_stratum_workers().empty() && !m_solo_mode) {
+            double pool_hr = 0.0;
+            if (m_pool_hashrate_fn) {
+                try { pool_hr = m_pool_hashrate_fn(); } catch (...) { pool_hr = 0.0; }
+            }
+            if (std::isfinite(pool_hr) && pool_hr > 0.0 && observe_share_chain_live(now_s))
+                notices.push_back("No miners on this node — the pool is active on other nodes. "
+                                  "Connect a miner to this node's stratum port to mine through it.");
+            else
+                warnings.push_back("No miners connected — pool is idle (no new shares on the share chain)");
+        }
 
         // 6. Version signaling: majority voting for unsupported version
         if (m_node) {
@@ -8124,6 +8084,7 @@ nlohmann::json MiningInterface::rest_local_stats()
         }
 
         result["warnings"] = warnings;
+        result["notices"] = notices;
     }
 
     // #921: additive V36 crossing summary (see v36_crossing_summary). Reuses the
@@ -9806,21 +9767,6 @@ nlohmann::json MiningInterface::rest_luck_stats_at(double now)
         {"90d", period(pl.d90)},
         {"all", period(pl.all)},
     };
-    return result;
-}
-
-nlohmann::json MiningInterface::rest_ban_stats(bool reveal_ips)
-{
-    nlohmann::json result = nlohmann::json::object();
-    std::lock_guard<std::mutex> lock(m_control_mutex);
-    result["total_banned"] = static_cast<uint64_t>(m_banned_targets.size());
-    nlohmann::json banned = nlohmann::json::array();
-    // #1985: a banned IP is masked for a non-local viewer; a banned payout
-    // address or worker name is not an IP and is shown as-is.
-    for (const auto& t : m_banned_targets)
-        banned.push_back(!reveal_ips && core::is_ip_endpoint(t)
-                             ? core::mask_ip_endpoint(t) : t);
-    result["banned_targets"] = banned;
     return result;
 }
 
@@ -12269,6 +12215,99 @@ nlohmann::json MiningInterface::rest_network_difficulty()
     return arr;
 }
 
+nlohmann::json MiningInterface::rest_network_difficulty(const std::string& period)
+{
+    std::vector<std::pair<double, double>> samples;
+    {
+        std::lock_guard<std::mutex> lock(m_netdiff_mutex);
+        samples.reserve(m_netdiff_history.size());
+        for (const auto& s : m_netdiff_history)
+            samples.emplace_back(s.ts, s.difficulty);
+    }
+    return window_network_difficulty(
+        samples, static_cast<double>(std::time(nullptr)), period,
+        m_network_difficulty.load(std::memory_order_relaxed));
+}
+
+nlohmann::json MiningInterface::window_network_difficulty(
+    const std::vector<std::pair<double, double>>& samples,
+    double now, const std::string& period, double current_diff)
+{
+    // Same tables as p2pool-dash web.py get_network_difficulty_samples().
+    struct PeriodSpec { const char* name; double seconds; size_t max_points; int num_fill; };
+    static const PeriodSpec kSpecs[] = {
+        {"hour",  3600.0,             30, 6},
+        {"day",   86400.0,           600, 12},
+        {"week",  86400.0 * 7,      1000, 14},
+        {"month", 86400.0 * 30,     1500, 15},
+        {"year",  86400.0 * 365,    2000, 26},
+    };
+    const PeriodSpec* spec = &kSpecs[1];
+    for (const auto& k : kSpecs)
+        if (period == k.name) { spec = &k; break; }
+    const double min_time = now - spec->seconds;
+
+    struct Point { double ts; double diff; const char* source; };
+    std::vector<Point> out;
+    const std::pair<double, double>* prior = nullptr;
+    std::vector<Point> in_window;
+    for (const auto& s : samples) {
+        if (s.first < min_time) prior = &s;
+        else in_window.push_back({s.first, s.second, "sample"});
+    }
+
+    if (!in_window.empty()) {
+        if (prior) out.push_back({min_time, prior->second, "window_start"});
+        out.insert(out.end(), in_window.begin(), in_window.end());
+        if (current_diff > 0 && std::abs(out.back().ts - now) > 30)
+            out.push_back({now, current_diff, "current"});
+        if (out.size() > spec->max_points) {
+            // Keep every Nth point plus the first and last.
+            const double step = static_cast<double>(out.size()) / spec->max_points;
+            std::vector<Point> ds{out.front()};
+            for (double pos = step; static_cast<size_t>(pos) < out.size() - 1; pos += step)
+                ds.push_back(out[static_cast<size_t>(pos)]);
+            ds.push_back(out.back());
+            out.swap(ds);
+        }
+    } else {
+        // No sample inside the window: hold the last known value across it.
+        const double start = prior ? prior->second : current_diff;
+        if (start <= 0) return nlohmann::json::array();
+        out.push_back({min_time, start, "window_start"});
+        if (current_diff > 0) out.push_back({now, current_diff, "current"});
+        // Gap interpolation so a sparse window still draws a line.
+        const double step = spec->seconds / spec->num_fill;
+        const std::vector<Point> known = out;
+        for (int i = 1; i < spec->num_fill; ++i) {
+            const double t = min_time + i * step;
+            bool has_near = false;
+            for (const auto& r : known)
+                if (std::abs(r.ts - t) < step / 2) { has_near = true; break; }
+            if (has_near) continue;
+            const Point* prev = nullptr;
+            const Point* next = nullptr;
+            for (const auto& r : known) {
+                if (r.ts <= t) prev = &r;
+                else if (!next) next = &r;
+            }
+            double d = start;
+            if (prev && next && next->ts > prev->ts)
+                d = prev->diff + (t - prev->ts) / (next->ts - prev->ts) * (next->diff - prev->diff);
+            else if (prev) d = prev->diff;
+            else if (next) d = next->diff;
+            out.push_back({t, d, "interpolated"});
+        }
+        std::stable_sort(out.begin(), out.end(),
+                         [](const Point& a, const Point& b) { return a.ts < b.ts; });
+    }
+
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& p : out)
+        arr.push_back({{"ts", p.ts}, {"network_diff", p.diff}, {"source", p.source}});
+    return arr;
+}
+
 // ──────────── Stratum worker session tracking ───────────────────────────
 
 void MiningInterface::register_stratum_worker(const std::string& session_id, const WorkerInfo& info)
@@ -12985,10 +13024,34 @@ double MiningInterface::median_share_difficulty(std::vector<double> diffs)
     return (n % 2 == 1) ? diffs[n / 2] : (diffs[n / 2 - 1] + diffs[n / 2]) / 2.0;
 }
 
+bool MiningInterface::observe_share_chain_live(int64_t now_steady_s)
+{
+    if (!m_best_share_hash_fn)
+        return true;
+    uint256 tip;
+    try { tip = m_best_share_hash_fn(); } catch (...) { return false; }
+    std::lock_guard<std::mutex> lock(m_tip_live_mutex);
+    if (!tip.IsNull()) {
+        if (!m_tip_live_seen) {
+            m_tip_live_seen = true;
+            m_tip_live_hash = tip;
+        } else if (tip != m_tip_live_hash) {
+            m_tip_live_hash = tip;
+            m_tip_live_changed_s = now_steady_s;
+        }
+    }
+    return m_tip_live_changed_s > 0
+        && now_steady_s - m_tip_live_changed_s <= kShareChainLiveWindowS;
+}
+
 void MiningInterface::update_stat_log()
 {
     StatLogEntry entry;
     entry.time = static_cast<double>(std::time(nullptr));
+
+    // Share-chain liveness sample for the no-local-miners banner.
+    observe_share_chain_live(std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
 
     // Pool hash rate — use p2pool-correct callback (safe, runs on ioc thread)
     entry.pool_hash_rate = m_pool_hashrate_fn ? m_pool_hashrate_fn() : 0.0;
@@ -15492,6 +15555,8 @@ void WebServer::handle_accept(beast::error_code ec, tcp::socket socket)
 {
 
     if (!ec) {
+        if (const uint64_t n = accept_backoff_.on_accepted())
+            LOG_INFO << "HTTP accepting again after " << n << " failed accept(s)";
         const size_t cap = max_http_connections_.load();
         if (cap > 0 && http_live_->load() >= cap) {
             // At the cap the node's fd plan gives HTTP: closed at once.
@@ -15515,8 +15580,27 @@ void WebServer::handle_accept(beast::error_code ec, tcp::socket socket)
                                           std::chrono::milliseconds(http_request_timeout_ms_.load()))
                 ->run();
         }
-    } else {
-        LOG_ERROR << "HTTP accept error: " << ec.message();
+    } else if (ec != net::error::operation_aborted) {
+        // A failed accept is retried after a wait (100 ms doubling to 1 s) and
+        // reported at most once a minute: out of descriptors (EMFILE), an
+        // immediate retry fails again at once and the loop spins.
+        // The retry is armed before the report: a log sink that throws must
+        // not leave the listener deaf.
+        const auto f = accept_backoff_.on_failed(core::AcceptBackoff::clock::now());
+        if (running_) {
+            if (!accept_retry_timer_)
+                accept_retry_timer_ = std::make_unique<net::steady_timer>(http_ioc_);
+            accept_retry_timer_->expires_after(f.delay);
+            accept_retry_timer_->async_wait([this](beast::error_code wait_ec) {
+                if (!wait_ec && running_)
+                    accept_connections();
+            });
+        }
+        if (f.report)
+            LOG_ERROR << "HTTP accept error: " << ec.message()
+                      << (f.unreported ? " (" + std::to_string(f.unreported) + " more since the last report)" : std::string())
+                      << "; next accept in " << f.delay.count() << " ms";
+        return;
     }
     
     // Continue accepting new connections

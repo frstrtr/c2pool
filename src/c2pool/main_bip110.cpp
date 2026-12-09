@@ -36,6 +36,7 @@
 #include <impl/bip110/coin/broadcaster.hpp>        // M3 PR-C2 NODE_BLAKE2B fan-out pool
 #include <impl/bip110/coin/broadcaster_full.hpp>   // M3 PR-C2 found-block keystone
 #include <impl/bip110/coin/inbound_listener.hpp>   // coin-p2p INBOUND accept path (:8333)
+#include <impl/bip110/coin/network_plan.hpp>       // --offline: what --run reaches out to
 #include <impl/bip110/coin/chain_seeds.hpp>
 #include <impl/bip110/coin/mempool.hpp>            // M3 daemonless tx-serving
 #include <impl/bip110/coin/block_json.hpp>         // explorer getblock verbosity=2 JSON
@@ -127,6 +128,10 @@ void print_banner(const char* argv0)
         "  --run                embedded daemonless SPV header-follower\n"
         "  --coin-p2p-discover  discover NODE_BLAKE2B fork peers (DNS + fixed seeds)\n"
         "  --peer IP:PORT       add an explicit fork peer (repeatable)\n"
+        "  --offline            no coin P2P discovery, no inbound :8333 listener, no\n"
+        "                       default sharechain beacon; only --peer and\n"
+        "                       --sharechain-addnode are dialed (alias --no-discovery).\n"
+        "                       Without it, --run with no --peer turns discovery on\n"
         "  --fork-checkpoint    root the chain at the Knots 961640 checkpoint, for a\n"
         "                       fast proof\n"
         "  --http [HOST:]PORT   serve the shared coin-generic dashboard (HTML at\n"
@@ -256,9 +261,13 @@ int run_embedded(bool coin_p2p_discover,
                  bool sharechain_enabled,
                  const std::vector<std::pair<std::string, uint16_t>>& sharechain_addnodes,
                  bool explorer_enabled = true,
-                 const std::string& coin_externalip = std::string())
+                 const std::string& coin_externalip = std::string(),
+                 bool offline = false)
 {
     core::log::Logger::init();
+    if (offline)
+        LOG_INFO << "[EMB-BIP110] offline: coin P2P discovery off, no inbound listener, "
+                    "no default sharechain beacon (dialing only --peer / --sharechain-addnode)";
 
     LOG_INFO << "[EMB-BIP110] c2pool-bip110 " << C2POOL_VERSION
              << " starting — EMBEDDED daemonless BLAKE2b fork follower (mainnet)";
@@ -548,8 +557,11 @@ int run_embedded(bool coin_p2p_discover,
         // regtest > OurBeacon (default seed list). This whole block is INSIDE the
         // flag-ON guard: flag-OFF constructs no sharechain node and never dials.
         using PC = bip110::pool::PoolConfig;
-        const auto sc_mode = PC::select_bootstrap_mode(
-            /*has_explicit_peers=*/!sharechain_addnodes.empty(), /*regtest=*/false);
+        // --offline: no default beacon dial (explicit addnodes are still dialed).
+        const auto sc_mode = (offline && sharechain_addnodes.empty())
+            ? PC::BootstrapMode::RegtestIsolated
+            : PC::select_bootstrap_mode(
+                  /*has_explicit_peers=*/!sharechain_addnodes.empty(), /*regtest=*/false);
         auto& sc_addrs = sharechain_cfg->pool()->m_bootstrap_addrs;
         switch (sc_mode) {
         case PC::BootstrapMode::ExplicitPeers:
@@ -567,7 +579,8 @@ int run_embedded(bool coin_p2p_discover,
                      << " default seed(s) (prefix=" << PC::prefix_hex() << " :9337)";
             break;
         case PC::BootstrapMode::RegtestIsolated:
-            LOG_INFO << "[EMB-BIP110] sharechain bootstrap: regtest — 0 seeds (isolated)";
+            LOG_INFO << "[EMB-BIP110] sharechain bootstrap: " << (offline ? "offline" : "regtest")
+                     << " — 0 seeds (isolated)";
             break;
         }
 
@@ -2368,6 +2381,11 @@ int run_embedded(bool coin_p2p_discover,
             for (auto& [id, w] : ws->snapshot_stratum_workers()) total += w.hashrate;
             return total;
         });
+        // The local-hashrate graph reads the stratum RateMonitor's windowed
+        // per-user rates (as main_dash.cpp does), so it falls to zero when
+        // sessions stay connected but stop submitting. Display only.
+        if (auto* ss = stratum_server.get())
+            mi->set_local_rates_fn([ss]() { return ss->get_local_rates(); });
 
         // FINDING A1 — dashboard sharechain feeds. Under M3 flag-ON the
         // sharechain node EXISTS (sharechain_node != null), so wire the two
@@ -3123,6 +3141,7 @@ int main(int argc, char** argv)
     bool selftest = true;
     bool run = false;
     bool coin_p2p_discover = false;
+    bool offline = false;          // --offline / --no-discovery (network_plan.hpp)
     std::string coin_externalip;   // --coin-externalip: self-advertise override
     bool fork_checkpoint = false;
     std::string http_host = "0.0.0.0";
@@ -3182,6 +3201,7 @@ int main(int argc, char** argv)
         else if (arg == "--selftest") { selftest = true; run = false; }
         else if (arg == "--run") { run = true; selftest = false; }
         else if (arg == "--coin-p2p-discover") { coin_p2p_discover = true; }
+        else if (arg == "--offline" || arg == "--no-discovery") { offline = true; }
         else if (arg == "--coin-externalip" && i + 1 < argc) {
             // Operator-pinned reachable IP for self-address advertisement (Knots
             // -externalip). Optional: peer-echo scoring auto-discovers it on a
@@ -3305,11 +3325,14 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "c2pool-bip110: warning: --stratum-tls has no effect without --run (no stratum listener)\n");
 
     if (run) {
-        if (!coin_p2p_discover && explicit_peers.empty()) {
-            // Default to discovery so `--run` alone still finds fork peers.
-            coin_p2p_discover = true;
-        }
-        return run_embedded(coin_p2p_discover, explicit_peers, fork_checkpoint, http_host, http_port, stratum_addr, stratum_port, donation_address, give_author_pct, node_owner_fee_pct, serve_mempool_txs, sharechain_enabled, sharechain_addnodes, explorer_enabled, coin_externalip);
+        // `--run` alone turns discovery on so it still finds fork peers;
+        // --offline turns discovery, the inbound listener and the default
+        // beacon off (network_plan.hpp).
+        const auto plan = bip110::coin::plan_network({coin_p2p_discover, offline,
+                                                      explicit_peers.size(), sharechain_addnodes.size()});
+        if (plan.discover_ignored)
+            std::fprintf(stderr, "c2pool-bip110: --coin-p2p-discover is ignored with --offline\n");
+        return run_embedded(plan.discover, explicit_peers, fork_checkpoint, http_host, http_port, stratum_addr, stratum_port, donation_address, give_author_pct, node_owner_fee_pct, serve_mempool_txs, sharechain_enabled, sharechain_addnodes, explorer_enabled, coin_externalip, offline);
     }
 
     print_banner(argv[0]);

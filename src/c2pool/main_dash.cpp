@@ -159,6 +159,7 @@
 #include <impl/dash/dashboard_pplns.hpp>       // PPLNS payout read-model (pool-wide + per-share)
 
 #include <core/stratum_server.hpp>             // core::StratumServer — miner-facing accept-loop (run-path caller)
+#include <impl/dash/drain_controller.hpp>      // #866 staged stratum drain (SIGUSR1, opt-in)
 #include <impl/dash/stratum/work_source.hpp>   // dash::stratum::DASHWorkSource — concrete core::stratum::IWorkSource
 #include <impl/dash/mint_runloop.hpp>          // dash::mint — run-loop share minting (slice 3/3)
 #include <impl/dash/coin/v36_work_policy.hpp>    // dash::coin::resolve_v36_work_policy (DASH v36 network: work source)
@@ -473,6 +474,75 @@ static bool parse_alert_relay_int(const char* flag, const char* s, int64_t& out)
     return true;
 }
 
+// ── #866 action 2: staged stratum drain (opt-in, SIGUSR1) ──────────────────
+// --drain-on-sigusr1 arms it with the defaults (4 steps x 25 share periods).
+// --drain-steps N and --drain-step-share-periods N arm it with that value.
+// The settings-file keys stratum.drain_* do the same (the CLI wins).
+// Unarmed (the default) leaves SIGUSR1 alone, so the signal keeps its
+// default action and run_node behaves exactly as before. Same file-scope
+// posture as g_mn_bridge_max_blocks: written once during argument and
+// settings parsing, read afterwards. The policy and the parse rules live in
+// impl/dash/drain_controller.hpp (parse_drain_arg / apply_drain_file).
+dash::drain::DrainSettings g_drain;
+
+// One argv entry. Returns 0 = not a drain flag, 1 = consumed (i moved past
+// any value), 2 = bad value (message printed, main exits 2). The three
+// spellings are matched here as strcmp literals, so the catalog tripwire
+// (ci/check_param_catalog.py) sees them in this file; parse_drain_arg
+// (KAT-pinned) applies the values, bounds and arming.
+static int parse_drain_flag(int argc, char** argv, int& i)
+{
+    if (std::strcmp(argv[i], "--drain-on-sigusr1") != 0
+        && std::strcmp(argv[i], "--drain-steps") != 0
+        && std::strcmp(argv[i], "--drain-step-share-periods") != 0)
+        return 0;
+    std::string err;
+    switch (dash::drain::parse_drain_arg(g_drain, argc, argv, i, err)) {
+    case dash::drain::DrainArg::NotDrain: return 0;
+    case dash::drain::DrainArg::Consumed: return 1;
+    case dash::drain::DrainArg::Bad:
+        std::cerr << "error: " << err << "\n";
+        return 2;
+    }
+    return 0;
+}
+
+// What /api/stratum-drain/status reads. The HTTP thread reads it; the run
+// thread publishes the controller once, after the stratum acceptor is up.
+// This object OWNS the controller, so the route's reads stay valid for as long
+// as the route lambda holds it, whatever order run_node unwinds in. status()
+// reads only the controller's atomics, never the StratumServer.
+struct DrainRoute {
+    using Ctl = dash::drain::RampDownController<core::StratumServer>;
+    std::unique_ptr<Ctl> owned;      // run thread only, set once before publish
+    std::atomic<Ctl*>    ctl{nullptr};
+
+    nlohmann::json json() const
+    {
+        nlohmann::json j;
+        j["armed"]              = true;
+        j["steps"]              = g_drain.cfg.steps;
+        j["step_share_periods"] = g_drain.cfg.step_share_periods;
+        const Ctl* c = ctl.load(std::memory_order_acquire);
+        if (!c) {
+            j["state"]  = "unavailable";
+            j["reason"] = "no stratum acceptor, or no SIGUSR1 on this platform";
+            return j;
+        }
+        const dash::drain::DrainStatus s = c->status();
+        j["state"]                  = dash::drain::to_string(s.state);
+        j["step"]                   = s.step;
+        j["initial_sessions"]       = s.initial_sessions;
+        j["target_sessions"]        = s.target_sessions;
+        j["dropped_total"]          = s.dropped_total;
+        j["refused_while_draining"] = s.refused_while_draining;
+        j["off_thread_rejects"]     = s.off_thread_rejects;
+        j["step_errors"]            = s.step_errors;
+        j["begin_errors"]           = s.begin_errors;
+        return j;
+    }
+};
+
 // The body POST /api/tx-inject/submit and /api/tx-inject/validate share:
 // {raw_tx, flags?, expiry_height?, max_fee?}. A bad body answers its 400
 // reply (returned); nullopt = parsed into `out`.
@@ -522,6 +592,34 @@ static std::optional<nlohmann::json> parse_tx_inject_body(const std::string& bod
                               {"http_status", 400}};
     }
     return std::nullopt;
+}
+
+// The lock file (islock_persist.hpp): how often the held InstantSend locks are
+// written while the node runs (besides the write at shutdown), and how the
+// read-back locks are verified again once the lock checker is ready: every
+// second at most ISLOCK_RESTORE_SLICE_LOCKS of them, and for at most
+// ISLOCK_RESTORE_SLICE_MS of the io thread.
+constexpr int     ISLOCK_SAVE_SEC            = 60;
+constexpr size_t  ISLOCK_RESTORE_SLICE_LOCKS = 200;
+constexpr int64_t ISLOCK_RESTORE_SLICE_MS    = 100;
+
+// The InstantSend lock checker is ready (islock_verify.hpp
+// islock_checker_ready): the active set holds a full signing set of the
+// InstantSend LLMQ, and the header tip is within 2 blocks of the median start
+// height of the handshaked coin peers that announced a height above 0 (the
+// lower middle one for an even count). Read on the io thread, where the
+// quorum set and the peer set change.
+static bool islock_checker_ready(dash::coin::NodeCoinState& st, const dash::coin::HeaderChain& hc,
+                                 const dash::coin::p2p::CoinClient<dash::Config>& cp,
+                                 dash::coin::LlmqNetwork net)
+{
+    const auto* p = dash::coin::islock::islock_params(net);
+    if (p == nullptr) return false;
+    size_t rotated = 0;
+    for (const auto& e : st.qmgr().active_entries())
+        if (e.key.llmqType == p->type) ++rotated;
+    return dash::coin::islock::islock_checker_ready(rotated, *p, hc.height(),
+                                                    cp.median_peer_start_height());
 }
 
 // ── PR-2 FORWARD: mined-commitment index arming flags ─────────────────────
@@ -852,6 +950,10 @@ void print_banner(const char* argv0)
         << "        witness is an object you can never fetch. Holding N peers drops\n"
         << "        the miss probability geometrically -- which is what makes\n"
         << "        \"we hold no commitment, therefore mine null\" trustworthy.\n"
+        << "        --coin-p2p-tip-body-fanout N (default 3, 0 = off, at most 8): the\n"
+        << "        body of a new tip block is also requested (getdata block) from up to\n"
+        << "        N peers besides the announcer, at once; the first complete body\n"
+        << "        that binds to its header is used and later copies are dropped.\n"
         << "        --web-port PORT (alias --http-port, default 8080) serves the FULL\n"
         << "        c2pool web dashboard + JSON API on --web-host (default 0.0.0.0)\n"
         << "        from --dashboard-dir (default web-static); --web-port 0 disables.\n"
@@ -995,6 +1097,19 @@ void print_banner(const char* argv0)
         << "        also embedded into the message_data of locally minted v36 shares\n"
         << "        when it validates against that chain's authority key (else not\n"
         << "        embedded, logged). The public v16 wire has no message_data field.\n"
+        << "        --drain-on-sigusr1 [--drain-steps N] [--drain-step-share-periods N]\n"
+        << "        (#866, opt-in) arms a staged stratum drain: kill -USR1 <pid>\n"
+        << "        refuses new miner connections, then sheds the live sessions in\n"
+        << "        N equal steps (default 4) of M share periods each (default 25)\n"
+        << "        down to 0. Steps are equal in sessions, not hashrate: the\n"
+        << "        lowest-hashrate sessions go first and a large rig is dropped\n"
+        << "        whole (a node with one rig drops it at step 1). There is no\n"
+        << "        abort: new connections stay refused until restart. The node\n"
+        << "        keeps relaying shares and blocks; SIGTERM still stops it.\n"
+        << "        SIGUSR1 sent before the node is running is ignored; send it\n"
+        << "        after the \"SIGUSR1 trigger live\" log line.\n"
+        << "        Settings file: stratum.drain_on_sigusr1 / drain_steps /\n"
+        << "        drain_step_share_periods. Status: GET /api/stratum-drain/status.\n"
         << "Consensus: X11 PoW + block identity; 2.5 min spacing; 5 DASH post-V20\n"
         << "        base, -1/14 per 210240; masternode payment 3/4 of block value.\n";
 }
@@ -1500,6 +1615,21 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             stratum_server->stop();
         ioc.stop();
     });
+
+    // #866: armed, SIGUSR1 is ignored from here on (no default terminate, and
+    // nothing queued). It becomes the drain trigger on the first run-loop turn
+    // after the scheduler is attached (below), so a SIGUSR1 sent while the
+    // node starts is dropped instead of starting a drain at run-loop start
+    // with no miners connected. Without a stratum acceptor it stays ignored.
+    // Unarmed: SIGUSR1 is left alone. drain_sched and drain_trigger are
+    // declared after ioc and stratum_server, so they are destroyed before
+    // both (drain_trigger first); their handlers run only inside ioc.run(),
+    // so nothing runs once run_node unwinds.
+    std::unique_ptr<dash::drain::RampDownScheduler<core::StratumServer>> drain_sched;
+#if defined(SIGUSR1)
+    dash::drain::DrainSignalTrigger<dash::drain::RampDownScheduler<core::StratumServer>>
+        drain_trigger(ioc, g_drain.armed);
+#endif
 
     dash::interfaces::Node coin_state;
     std::unique_ptr<dash::coin::NodeRPC> rpc;
@@ -2048,6 +2178,11 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                " alert addressed to this node will be refused";
         }
     }
+
+    // #866: the drain's dashboard route state. Null unless a --drain-* flag
+    // armed it; the controller itself is attached after the stratum start.
+    const std::shared_ptr<DrainRoute> drain_route =
+        g_drain.armed ? std::make_shared<DrainRoute>() : nullptr;
 
     std::unique_ptr<core::WebServer> web_server;
     auto enhanced_node = std::make_shared<dash::EnhancedDashNode>(testnet);
@@ -3102,10 +3237,14 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // detector state). Installed BEFORE web_server->start() so the web
         // thread never races the std::function write; the lambda only reads
         // the snapshot the IO thread publishes under the service's mutex.
-        if (alert_relay) {
+        // #866: the stratum drain status shares this one override slot (a
+        // second set_rest_override_fn would replace the first). Read-only;
+        // DrainRoute::json() reads atomics only.
+        if (alert_relay || drain_route) {
             mi->set_rest_override_fn(
-                [ar = alert_relay](const std::string& path) -> std::optional<nlohmann::json> {
-                    if (path == "/api/alert-relay/status") return ar->status_json();
+                [ar = alert_relay, dr = drain_route](const std::string& path) -> std::optional<nlohmann::json> {
+                    if (ar && path == "/api/alert-relay/status") return ar->status_json();
+                    if (dr && path == "/api/stratum-drain/status") return dr->json();
                     return std::nullopt;
                 });
         }
@@ -5695,6 +5834,48 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // The TLS stratum listener (--stratum-tls), when set.
     core::configure_stratum_tls(stratum_server.get(), core::stratum_tls_setting());
 
+    // ── #866 action 2: staged stratum drain on SIGUSR1 (opt-in) ───────────
+    // kill -USR1 <pid> starts it: refuse new stratum connections, then shed
+    // the live sessions in g_drain.cfg.steps equal steps, one step every
+    // step_share_periods share periods, down to 0. The node keeps running as
+    // a share/block relay, and SIGTERM stops it as before, during a drain or
+    // after one. The signal handler and the step timer both run on ioc, the
+    // one thread drop_sessions() allows. The controller checks that at
+    // runtime (running_in_this_thread) instead of assuming it. src/core stays
+    // policy-free: this block only calls the #1870 hooks and polls
+    // get_refused_draining().
+    //
+    // Lifetime: drain_sched and drain_trigger are declared right after the
+    // SIGINT/SIGTERM set, after ioc and stratum_server, so they are destroyed
+    // before both. Nothing re-runs ioc after ioc.run() returns, so a pending
+    // step is dropped, never run, once stratum_server is reset. The
+    // controller lives in drain_route.
+    if (drain_route) {
+#if defined(SIGUSR1)
+        if (stratum_server) {
+            drain_route->owned = std::make_unique<DrainRoute::Ctl>(
+                *stratum_server, g_drain.cfg,
+                [&ioc]() { return ioc.get_executor().running_in_this_thread(); });
+            const std::chrono::seconds period = dash::drain::step_period(
+                g_drain.cfg, dash::SharechainConfig::share_period());
+            drain_sched = std::make_unique<dash::drain::RampDownScheduler<core::StratumServer>>(
+                ioc, *drain_route->owned, period);
+            drain_route->ctl.store(drain_route->owned.get(), std::memory_order_release);
+            // Live from the first run-loop turn; SIGUSR1 before that is dropped.
+            drain_trigger.attach(drain_sched.get());
+            std::cout << "[run] stratum drain ARMED (#866): once the node runs, kill -USR1 <pid> sheds miners over "
+                      << g_drain.cfg.steps << " step(s) of " << g_drain.cfg.step_share_periods
+                      << " share period(s) (" << period.count() << " s each);"
+                      << " status at /api/stratum-drain/status\n";
+        } else {
+            std::cout << "[run] stratum drain inactive: no stratum acceptor"
+                         " (SIGUSR1 stays ignored)\n";
+        }
+#else
+        std::cout << "[run] stratum drain NOT armed: this platform has no SIGUSR1\n";
+#endif
+    }
+
     // ── Think loop: initial election + 15 s keep-fresh tick ───────────────
     // Share arrivals trigger run_think() themselves (add_verified_shares);
     // the periodic tick covers quiet stretches (retries deferred broadcasts,
@@ -5870,6 +6051,13 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // Phase-1 mempool-ingest telemetry (30s); constructed only under
     // --embedded-mempool-ingest.
     std::unique_ptr<core::Timer>                               mempool_ingest_timer;
+    // The lock file (islock_persist.hpp), under --embedded-ingest-isdlock:
+    // read at start, the read-back locks verified again in batches
+    // (islock_verify_timer), written every ISLOCK_SAVE_SEC and at shutdown
+    // (islock_saver). Null: no lock file.
+    std::unique_ptr<dash::coin::IslockFileSaver>               islock_saver;
+    std::unique_ptr<core::Timer>                               islock_save_timer;
+    std::unique_ptr<core::Timer>                               islock_verify_timer;
     // #129 fresh-path header-sync stall watchdog (coin-p2p arm only).
     // Declared after header_chain/coin_p2p so it unwinds FIRST at return —
     // its callback reads both.
@@ -8849,6 +9037,79 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 return e->hash;
             });
 
+        // ── Lock file: the InstantSend locks held before this start ──────
+        // Dash Core keeps its locks in a database on disk (instantsend/db.h:
+        // 32-41, db.cpp:29-32@v24.0.5); the lock stores here are in memory,
+        // so the verified locks and the exclusion-only ones are written to
+        // <net>/dash_islocks.dat every ISLOCK_SAVE_SEC and at shutdown (temp
+        // file, fsync, rename, directory fsync) and read back here, before
+        // the first peer message (CoinStateMaintainer::restore_islocks): the
+        // ones a ChainLock on the active chain ended leave, the rest (within
+        // an outpoint budget) are held exclusion-only at once and verified
+        // again in time-boxed slices once the lock checker is ready, or after
+        // 600 s on the steady clock in any case (islock_verify_timer). A file
+        // that is damaged, larger than its bound or older than its bound is
+        // ignored as a whole, with one line. Under --embedded-ingest-isdlock
+        // only.
+        if (embedded_ingest_isdlock) {
+            const std::string islock_path =
+                (core::filesystem::config_path() / net_subdir / "dash_islocks.dat").string();
+            const auto net = testnet ? dash::coin::LlmqNetwork::Testnet
+                                     : dash::coin::LlmqNetwork::Mainnet;
+            try {
+                const int64_t now = static_cast<int64_t>(std::time(nullptr));
+                const auto rd = dash::coin::read_islock_file(islock_path, now);
+                if (rd.damaged || rd.stale) {
+                    LOG_WARNING << "[ISLOCK] lock file " << islock_path
+                                << " ignored as a whole: " << rd.why;
+                } else if (rd.file) {
+                    const auto r = maintainer->restore_islocks(*rd.file, now);
+                    LOG_INFO << "[ISLOCK] lock file " << islock_path << ": " << r.read
+                             << " lock(s) read; left at or below the saved ChainLock "
+                             << (r.chainlock_height ? std::to_string(*r.chainlock_height)
+                                                    : std::string("(none on the active chain)"))
+                             << ": confirmed=" << r.confirmed << " conflicting=" << r.conflicting
+                             << " chained=" << r.chained << "; past the budget of "
+                             << dash::coin::CoinStateMaintainer::kRestoreOutpointBudget
+                             << " outpoints: "
+                             << r.over_budget << "; held exclusion-only=" << r.held
+                             << " not held=" << r.not_held << " released=" << r.released
+                             << "; positions cleared=" << r.positions_cleared
+                             << "; to verify again: " << maintainer->restored_islocks_pending();
+                }
+            } catch (const std::exception& e) {
+                LOG_WARNING << "[ISLOCK] lock file " << islock_path << " ignored: " << e.what();
+            } catch (...) {
+                LOG_WARNING << "[ISLOCK] lock file " << islock_path << " ignored";
+            }
+            islock_verify_timer = std::make_unique<core::Timer>(&ioc, /*repeat=*/true);
+            islock_verify_timer->start(1,
+                [m = maintainer.get(), st = &node_coin_state, hc = header_chain.get(),
+                 cp = coin_p2p.get(), net]() {
+                    if (m->restored_islocks_pending() == 0) return;
+                    const bool ready = cp != nullptr && islock_checker_ready(*st, *hc, *cp, net);
+                    m->verify_restored_islocks(ISLOCK_RESTORE_SLICE_LOCKS, ready,
+                                               std::chrono::steady_clock::now(),
+                                               std::chrono::milliseconds(ISLOCK_RESTORE_SLICE_MS));
+                });
+            // The writer runs on this (io) thread: a snapshot within the
+            // read-back budget (12,500 outpoints, the saved inputs counted
+            // too, so at most 12,500 locks) is at most about 4 MB to encode
+            // and write, once a minute, with one fsync of the file and one of
+            // the directory.
+            islock_saver = std::make_unique<dash::coin::IslockFileSaver>(
+                islock_path,
+                [m = maintainer.get()]() { return m->islock_file_snapshot(); },
+                [m = maintainer.get()]() { return m->islock_file_writable(); });
+            islock_save_timer = std::make_unique<core::Timer>(&ioc, /*repeat=*/true);
+            islock_save_timer->start(ISLOCK_SAVE_SEC, [s = islock_saver.get()]() {
+                const auto failures = s->failures();
+                s->on_tick(static_cast<int64_t>(std::time(nullptr)));
+                if (s->failures() != failures)
+                    LOG_WARNING << "[ISLOCK] lock file " << s->path() << " not written";
+            });
+        }
+
         // Tip-changed callback: (a) fire Node::new_tip (leg 2 arms tip-readiness
         // -> the maintainer republishes once the MN list is ALSO seeded ->
         // populated() flips), and (b) #739 idle-notify: bump work-generation +
@@ -9147,6 +9408,21 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 });
         }
 
+        // Tip-body latency line (p2p_client.hpp tip_fanout_report): the first
+        // template served on each new tip closes the header -> body ->
+        // template measurement. Posted onto ioc, the client's thread;
+        // observation only, nothing served depends on it.
+        if (work_source && coin_p2p) {
+            std::weak_ptr<dash::coin::p2p::CoinClient<dash::Config>> cp_weak = coin_p2p;
+            work_source->set_on_tip_template_served(
+                [&ioc, cp_weak](uint32_t, const uint256& prev, int64_t served_ms) {
+                    boost::asio::post(ioc, [cp_weak, prev, served_ms]() {
+                        if (auto c = cp_weak.lock())
+                            c->note_tip_template_served(prev, served_ms);
+                    });
+                });
+        }
+
         header_chain->set_on_tip_changed(
             [&coin_state, &stratum_server, hc = header_chain.get(),
              // Dash Core v24: block version (ComputeBlockVersion) of the next
@@ -9290,7 +9566,16 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // longer strand the request base ahead of the cursor (the
                 // reception-time sml_base tracker's latch); the next advance
                 // re-requests the same contiguous span and is accepted.
-                if (cp && m) cp->send_getmnlistd(m->sml_current_hash(), new_tip);
+                if (cp && m) {
+                    cp->send_getmnlistd(m->sml_current_hash(), new_tip);
+                    // A second peer at the same moment: the primary may not
+                    // have the block yet and then never answers (see
+                    // CoinClient::send_getmnlistd_second). Only at the live
+                    // tip: during header catch-up each batch tip would double
+                    // a diff that can span days.
+                    if (hc->is_synced())
+                        cp->send_getmnlistd_second(m->sml_current_hash(), new_tip);
+                }
                 // #739 + stale-payee window close: event-driven stale-work
                 // notify. INVALIDATE the template cache FIRST (mirrors the
                 // #770/#772 fire_refresh trio: invalidate + bump + notify) so the
@@ -9369,8 +9654,14 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         if (embedded_mempool_ingest) {
             coin_p2p->set_tx_pull(true, /*cap=*/64);
             // The lock drain: `mempool` to up to two peers, isdlock invs of
-            // the reply only (see the BIP35 note at the handshake kick).
+            // the reply only (see the BIP35 note at the handshake kick). It
+            // starts once the lock checker is ready (islock_checker_ready).
             coin_p2p->set_lock_drain(true);
+            coin_p2p->set_lock_drain_ready_fn(
+                [st = &node_coin_state, hc = header_chain.get(), cp = coin_p2p.get(), net = (testnet
+                     ? dash::coin::LlmqNetwork::Testnet : dash::coin::LlmqNetwork::Mainnet)]() {
+                    return islock_checker_ready(*st, *hc, *cp, net);
+                });
             // Say what the lane is doing on a cadence: what we were offered,
             // what we asked for, what arrived, and what the pool now holds.
             // received==0 with getdata>0 sustained is the signature of a peer
@@ -12567,6 +12858,29 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     mn_service_timer.expires_after(std::chrono::seconds(3));
     mn_service_timer.async_wait(*mn_service_tick);
 
+    // Maintainer clock: 1 s. The SML re-request after an unanswered tip-change
+    // getmnlistd (min_quiet 4 s) and the 30 s doomed-tip demote are decided in
+    // CoinStateMaintainer::check_tip_body_overdue(), which otherwise runs only
+    // on maintainer events; with a quiet mempool the re-ask waited 27-48 s and
+    // the rigs hashed on the old tip meanwhile (orphan h=2584571, 2026-12-07).
+    // Timing only: the watchdog is time-based, so a tick never adds a request
+    // that an event at the same moment would not have sent.
+    io::steady_timer maint_clock_timer(ioc);
+    auto maint_clock_tick =
+        std::make_shared<std::function<void(const boost::system::error_code&)>>();
+    *maint_clock_tick =
+        [&maint_clock_timer, maint_clock_tick, &maintainer](
+            const boost::system::error_code& ec) {
+            if (ec) return;   // cancelled at shutdown
+            // Re-arm FIRST: if the tick throws, the run loop logs it and goes
+            // on, and the clock must still be running for the next second.
+            maint_clock_timer.expires_after(std::chrono::seconds(1));
+            maint_clock_timer.async_wait(*maint_clock_tick);
+            if (maintainer) maintainer->on_clock_tick();
+        };
+    maint_clock_timer.expires_after(std::chrono::seconds(1));
+    maint_clock_timer.async_wait(*maint_clock_tick);
+
     // ═════════════════════════════════════════════════════════════════════
     // SERVE-STALENESS SENTINEL — REPORT-ONLY (2026-08-07 dead-height incident)
     // ═════════════════════════════════════════════════════════════════════
@@ -12816,6 +13130,22 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
 
     if (replay_timer) replay_timer->stop();
     if (replay_lane) replay_lane->flush();
+
+    // The lock file: the locks held now, for the next start (not while the
+    // locks read back at this start wait to be verified again).
+    if (islock_verify_timer) islock_verify_timer->stop();
+    if (islock_save_timer) islock_save_timer->stop();
+    if (islock_saver) {
+        const uint64_t held_back = islock_saver->held_back();
+        if (islock_saver->on_shutdown(static_cast<int64_t>(std::time(nullptr))))
+            LOG_INFO << "[ISLOCK] lock file " << islock_saver->path() << " written: "
+                     << islock_saver->last_count() << " lock(s)";
+        else
+            LOG_WARNING << "[ISLOCK] lock file " << islock_saver->path() << " not written at"
+                           " shutdown (" << (islock_saver->held_back() != held_back
+                               ? "the locks read back at start are not verified again yet"
+                               : "write failed") << ")";
+    }
 
     // PoSe oracle: write the folded state so the next start RESUMES here
     // instead of re-folding from the last periodic snapshot.
@@ -13340,6 +13670,12 @@ int main(int argc, char** argv)
     std::string embedded_utxo_fold_fees_db;   // --embedded-utxo-fold-fees PATH
     std::string embedded_utxo_fold_expect;    // --embedded-utxo-fold-expect HEX
     for (int i = 1; i < argc; ++i) {
+        // #866: the --drain-* flags are parsed in parse_drain_flag, ahead of
+        // the chains below, so they add no else-if nesting.
+        if (const int drain_rc = parse_drain_flag(argc, argv, i)) {
+            if (drain_rc == 2) return 2;
+            continue;
+        }
         // The flags are matched by three consecutive else-if chains, because a
         // single chain over all of them nests deeper than MSVC allows (C1061,
         // "blocks nested too deeply"). The first two chains end in
@@ -13423,6 +13759,22 @@ int main(int argc, char** argv)
             coin_p2p_magic = argv[++i];
         else if (std::strcmp(argv[i], "--coin-p2p-peers") == 0 && i + 1 < argc)
             coin_p2p_peers = static_cast<std::size_t>(std::strtoul(argv[++i], nullptr, 10));
+        // --coin-p2p-tip-body-fanout N (default 3, 0 = off, at most 8): a new
+        // tip block's body is also requested from up to N peers besides the
+        // announcer; the first complete body that binds is used
+        // (tip_body_fanout.hpp). Process-wide, read by the coin-P2P client.
+        // Anything but an integer in [0, 8] stops the start.
+        else if (std::strcmp(argv[i], "--coin-p2p-tip-body-fanout") == 0 && i + 1 < argc) {
+            char* end = nullptr;
+            const long k = std::strtol(argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || k < 0
+                || k > dash::coin::kTipBodyFanoutMaxK) {
+                std::cerr << "--coin-p2p-tip-body-fanout: expected an integer in [0, "
+                          << dash::coin::kTipBodyFanoutMaxK << "], got '" << argv[i] << "'\n";
+                return 1;
+            }
+            dash::coin::set_tip_body_fanout_k(k);
+        }
         else if (std::strcmp(argv[i], "--regtest-force-won-block") == 0)
             force_won_block = true;
         else if (std::strcmp(argv[i], "--embedded-superblock") == 0)
@@ -13964,6 +14316,22 @@ int main(int argc, char** argv)
                                                          testnet, named_network, nid_err)) {
                 std::cerr << "error: " << nid_err << "\n";
                 return 1;
+            }
+        }
+        // #866: the stratum drain keys (the CLI wins). Same rules and bounds as
+        // the --drain-* flags; a bad or contradictory value refuses to start.
+        // Checked BEFORE the --dump-resolved-config exit, so the dump lane
+        // fails on a bad value exactly as --run does.
+        {
+            auto file_str = [&rc](const char* k) -> std::optional<std::string> {
+                return rc.file_set(k) ? rc.get_string(k) : std::nullopt;
+            };
+            const std::string why = dash::drain::apply_drain_file(
+                g_drain, file_str("stratum.drain_on_sigusr1"),
+                file_str("stratum.drain_steps"), file_str("stratum.drain_step_share_periods"));
+            if (!why.empty()) {
+                std::cerr << "settings: " << why << "\n";
+                return 78;
             }
         }
         if (want_dump_config) { cs::dump_resolved(rc); return 0; }

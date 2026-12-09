@@ -489,6 +489,16 @@ void StratumServer::handle_tls_accept(boost::system::error_code ec, tcp::socket 
 {
     if (ec == net::error::operation_aborted)
         return;   // stop() closed the listener
+    if (ec) {
+        retry_accept_after_failure(ec, "Stratum TLS accept error", tls_accept_backoff_, tls_accept_retry_timer_,
+                                   [this] {
+                                       if (running_ && tls_ && tls_->acceptor.is_open())
+                                           accept_tls_connections();
+                                   });
+        return;
+    }
+    if (const uint64_t n = tls_accept_backoff_.on_accepted())
+        LOG_INFO << "Stratum TLS accepting again after " << n << " failed accept(s)";
     std::shared_ptr<StratumTlsContext> ctx;
     std::shared_ptr<StratumTlsHandshakeGate::Slot> slot;
     bool refused = false;
@@ -827,6 +837,8 @@ void StratumServer::stop()
         stop_tls_listener();           // the TLS acceptor and its SIGHUP wait, if open
         idle_reap_timer_.cancel();     // stop the zombie-session reaper
         refusal_log_timer_.cancel();   // a pending refusal summary is dropped at shutdown
+        if (accept_retry_timer_) accept_retry_timer_->cancel();       // a pending accept retry
+        if (tls_accept_retry_timer_) tls_accept_retry_timer_->cancel();
         running_ = false;
 
         // Snapshot + clear the live-sessions set under the mutex, then close
@@ -868,12 +880,50 @@ void StratumServer::accept_connections()
 
 void StratumServer::handle_accept(boost::system::error_code ec, tcp::socket socket)
 {
+    if (ec && ec != net::error::operation_aborted) {
+        retry_accept_after_failure(ec, "Stratum accept error", accept_backoff_, accept_retry_timer_,
+                                   [this] {
+                                       if (running_)
+                                           accept_connections();
+                                   });
+        return;
+    }
+    if (!ec) {
+        if (const uint64_t n = accept_backoff_.on_accepted())
+            LOG_INFO << "Stratum accepting again after " << n << " failed accept(s)";
+    }
     admit(ec, std::move(socket), nullptr);
 
     // Continue accepting new connections
     if (running_) {
         accept_connections();
     }
+}
+
+void StratumServer::retry_accept_after_failure(const boost::system::error_code& ec, const char* what,
+                                               core::AcceptBackoff& backoff,
+                                               std::unique_ptr<net::steady_timer>& timer,
+                                               std::function<void()> rearm)
+{
+    // Out of descriptors (EMFILE) an immediate retry fails again at once: the
+    // loop spun and flooded the log. Wait 100 ms doubling to 1 s; report at
+    // most once a minute.
+    // The retry is armed before the report: a log sink that throws must not
+    // leave the listener deaf.
+    const auto f = backoff.on_failed(core::AcceptBackoff::clock::now());
+    if (running_) {
+        if (!timer)
+            timer = std::make_unique<net::steady_timer>(ioc_);
+        timer->expires_after(f.delay);
+        timer->async_wait([rearm = std::move(rearm)](boost::system::error_code wait_ec) {
+            if (!wait_ec)
+                rearm();
+        });
+    }
+    if (f.report)
+        LOG_ERROR << what << ": " << ec.message()
+                  << (f.unreported ? " (" + std::to_string(f.unreported) + " more since the last report)" : std::string())
+                  << "; next accept in " << f.delay.count() << " ms";
 }
 
 bool StratumServer::would_admit(const boost::asio::ip::address& peer) const
@@ -1114,6 +1164,15 @@ size_t StratumServer::get_session_count() const
 {
     std::lock_guard<std::mutex> lock(sessions_mutex_);
     return sessions_.size();
+}
+
+size_t StratumServer::get_live_session_count() const
+{
+    std::lock_guard<std::mutex> lock(sessions_mutex_);
+    size_t n = 0;
+    for (const auto& s : sessions_)
+        if (s->is_connected()) ++n;
+    return n;
 }
 
 size_t StratumServer::drop_sessions(size_t n)
@@ -2818,10 +2877,11 @@ nlohmann::json StratumSession::handle_submit(const nlohmann::json& params, const
     snapshot.frozen_ref.share_version = job.share_version;
     snapshot.frozen_ref.desired_version = job.desired_version;
     snapshot.gate_pow = gate_pow;
-    // NOTE: stale_info is NOT propagated here. It must match what ref_hash_fn
-    // used at job creation time (always 0 for now). Changing it at submit
-    // time would break ref_hash consistency. Future: compute stale_info
-    // at ref_hash_fn time and freeze it, matching p2pool's get_work() pattern.
+    // stale_info: the byte ref_hash_fn chose and the ref_hash committed to at
+    // job creation (p2pool get_work), never a value computed at submit time
+    // (that would break ref_hash consistency). The share carries it.
+    snapshot.frozen_ref.stale_info = job.frozen_stale_info;
+    snapshot.stale_info = job.frozen_stale_info;
 
     // ── Pseudoshare acceptance gate (VARDIFF level) ──
     // p2pool accepts ALL submissions meeting effective_target (VARDIFF).
@@ -3391,6 +3451,19 @@ void StratumSession::send_notify_work(bool force_clean, const uint256* frozen_be
                 merged_addrs.push_back({chain_id, std::move(script)});
         }
 
+        // No payout (an accepted empty login) on a lane whose work source
+        // pays it (StratumConfig::case4_from_login_given): case 4's parent
+        // from the addresses this login named itself, as update_case4_parent;
+        // none named: the payout is left to the work source.
+        if (!payout_unusable_ && authorized_ && payout_script.empty()
+            && mining_interface_->get_stratum_config().case4_from_login_given) {
+            auto c4 = core::merged_addr::case4_parent(login_given_, merged_table(), [this](uint32_t id) {
+                return mining_interface_ && mining_interface_->has_merged_chain(id);
+            });
+            if (!c4.script.empty())
+                payout_script = std::move(c4.script);
+        }
+
         // A payout decided here is the job's for good: a share submitted
         // for this job after a re-authorize (the job sent after subscribe,
         // built with no login) carries this payout and donation, not the
@@ -3702,6 +3775,7 @@ void StratumSession::send_notify_work(bool force_clean, const uint256* frozen_be
         je.frozen_witness_root = cbr.snapshot.frozen_ref.frozen_witness_root;
         je.frozen_ref_hash = cbr.snapshot.frozen_ref.ref_hash;
         je.frozen_last_txout_nonce = cbr.snapshot.frozen_ref.last_txout_nonce;
+        je.frozen_stale_info = cbr.snapshot.frozen_ref.stale_info;
         je.share_version = cbr.snapshot.frozen_ref.share_version;
         je.desired_version = cbr.snapshot.frozen_ref.desired_version;
         je.has_frozen = true;

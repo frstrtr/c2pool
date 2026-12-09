@@ -26,6 +26,7 @@
 #include <nlohmann/json.hpp>
 #include <jsonrpccxx/server.hpp>
 
+#include <core/accept_backoff.hpp>
 #include <core/log.hpp>
 #include <core/uint256.hpp>
 #include <core/coin_registry.hpp>
@@ -375,14 +376,13 @@ public:
     // lookups, and the optional forces the caller to handle "no tip".
     std::optional<SharechainTip> get_sharechain_tip();
     nlohmann::json rest_sharechain_delta(const std::string& since_hash);
-    nlohmann::json rest_control_mining_start();
-    nlohmann::json rest_control_mining_stop();
-    nlohmann::json rest_control_mining_restart();
-    nlohmann::json rest_control_mining_ban(const std::string& target);
-    nlohmann::json rest_control_mining_unban(const std::string& target);
 
     // p2pool-compatible legacy REST endpoints (enable original p2pool dashboards)
     nlohmann::json rest_local_stats();
+    // Samples the best share hash at now_steady_s and answers whether the
+    // share chain moved within kShareChainLiveWindowS. True when no
+    // best-share provider is wired (the pool rate alone decides then).
+    bool observe_share_chain_live(int64_t now_steady_s);
     nlohmann::json rest_p2pool_global_stats();
     nlohmann::json rest_web_version();
     nlohmann::json rest_web_currency_info();
@@ -410,7 +410,6 @@ public:
     /// /luck_stats as of `now` (unix seconds): the open round and the period
     /// windows end there. rest_luck_stats() is this at the wall clock.
     nlohmann::json rest_luck_stats_at(double now);
-    nlohmann::json rest_ban_stats(bool reveal_ips = false);  // /ban_stats — current ban statistics (IP targets masked, #1985)
     nlohmann::json rest_stratum_security();         // /stratum_security — DDoS detection metrics (stub)
     nlohmann::json rest_miner_stats(const std::string& address);  // /miner_stats/<addr> — detailed per-miner stats
     nlohmann::json rest_best_share();               // /best_share — node-wide best share (BitAxe style)
@@ -441,6 +440,18 @@ public:
     nlohmann::json rest_broadcaster_status();        // /broadcaster_status — parent chain broadcaster
     nlohmann::json rest_merged_broadcaster_status(); // /merged_broadcaster_status — merged broadcaster
     nlohmann::json rest_network_difficulty();         // /network_difficulty — historical network diff
+    /// /network_difficulty?period=hour|day|week|month|year (#1142 item 11,
+    /// p2pool-dash web.py get_network_difficulty_samples parity). An empty
+    /// period keeps the legacy whole-history answer above.
+    nlohmann::json rest_network_difficulty(const std::string& period);
+    /// Pure windowing used by the period overload: samples are (ts, diff)
+    /// oldest-first. Unknown period reads as "day". Anchors the window start
+    /// with the last pre-window sample, appends the live diff at `now`,
+    /// downsamples long windows, and interpolates a sparse window to a fixed
+    /// point count. Display-only.
+    static nlohmann::json window_network_difficulty(
+        const std::vector<std::pair<double, double>>& samples,
+        double now, const std::string& period, double current_diff);
 
     // /web/ sub-endpoints (share chain inspection)
     nlohmann::json rest_web_heads();                 // /web/heads
@@ -2999,11 +3010,6 @@ public:
     void update_stat_log();
 private:
 
-    // Lightweight runtime state for MVP mining controls.
-    bool m_mining_enabled{true};
-    std::set<std::string> m_banned_targets;
-    mutable std::mutex m_control_mutex;
-
     // Fallback address resolver for invalid/empty miner addresses (redistribute / DOGE→LTC)
     address_fallback_fn_t m_address_fallback_fn;
 
@@ -3195,6 +3201,17 @@ private:
     double m_phr_freeze_last{0.0};   // last RAW estimator value seen
     int m_phr_freeze_run{0};         // consecutive bit-identical raw samples
     bool m_phr_freeze_logged{false}; // one warning per freeze episode
+    // Share-chain liveness for the no-local-miners banner (display only).
+    // Most lanes compute the pool rate from the stored share-chain head with
+    // no "now", so a share chain that stopped keeps a nonzero rate. The best
+    // share hash is sampled by update_stat_log (60 s) and rest_local_stats;
+    // the chain is live only if that hash changed within the window. A null
+    // hash is never a change; the first non-null hash is only a baseline.
+    static constexpr int64_t kShareChainLiveWindowS = 900;
+    std::mutex m_tip_live_mutex;
+    uint256 m_tip_live_hash;
+    bool m_tip_live_seen{false};
+    int64_t m_tip_live_changed_s{0};   // steady seconds of the last change; 0 = none
     // Load-time self-heal for stores polluted BEFORE the ingest guard existed:
     // zero pool_hash_rate (and the desired_versions derived from it) across any
     // persisted run longer than the ingest guard could ever write. Caller holds
@@ -3392,6 +3409,9 @@ class WebServer
     net::io_context http_ioc_;           // Dedicated HTTP event loop (dashboard/REST)
     std::thread http_thread_;            // Thread driving http_ioc_
     tcp::acceptor acceptor_;
+    // After a failed accept, the next one waits (core/accept_backoff.hpp).
+    core::AcceptBackoff accept_backoff_;            // HTTP thread only
+    std::unique_ptr<net::steady_timer> accept_retry_timer_;   // on http_ioc_
     std::shared_ptr<MiningInterface> mining_interface_;
     std::string bind_address_;
     uint16_t port_;
@@ -3506,6 +3526,7 @@ public:
         http_request_timeout_ms_ = request.count();
     }
     size_t http_sessions() const { return http_live_->load(); }
+    const core::AcceptBackoff& accept_backoff() const { return accept_backoff_; }
 
     /// --stratum-http for the stratum acceptor this server starts itself
     /// (start() / start_solo(): the LTC lane). Set before start().

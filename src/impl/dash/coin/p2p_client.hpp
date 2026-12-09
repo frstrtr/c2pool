@@ -101,6 +101,7 @@
 #include <impl/dash/coin/compact_negotiation.hpp>        // #968a slice 2: BIP152 sendcmpct negotiation
 #include <impl/dash/coin/proactive_rotation_policy.hpp>  // PR-3: LOW-RATE proactive rotation decision helpers (pure, shared with the KAT)
 #include <impl/dash/coin/locked_tx_request.hpp>  // asks peers for the tx of a verified lock we hold without it
+#include <impl/dash/coin/tip_body_fanout.hpp>            // new tip body asked from up to K peers at once (pure policy + ledger)
 
 #include <algorithm>
 #include <array>
@@ -578,7 +579,9 @@ struct PeerSession
     struct LockDrain {
         bool     active{false};     // open (service_lock_drain closes it)
         int64_t  started{0};        // when `mempool` was sent
-        int64_t  reply_at{0};       // the first inv after it carrying a tx, dstx or clsig inv
+        uint64_t ping_nonce{0};     // the ping sent right after it
+        bool     pong_seen{false};  // its pong came: the peer has read `mempool`
+        int64_t  reply_at{0};       // the first inv after that pong carrying a tx, dstx or clsig inv
         int64_t  last_burst_at{0};  // the last inv carrying tx or dstx invs since then
         std::set<uint256> pending;  // isdlock invs asked for, not delivered yet
         uint64_t isdlock_invs{0};   // isdlock invs seen
@@ -1108,7 +1111,11 @@ private:
     //     best height come first, then Dash Core peers, then full
     //     (NODE_NETWORK) ones (lock_drain_rank), once LOCK_DRAIN_SETTLE_SEC
     //     have passed since the first handshake or LOCK_DRAIN_SETTLE_PEERS
-    //     peers are handshaked;
+    //     peers are handshaked, and once the lock checker is ready
+    //     (set_lock_drain_ready_fn: the signing quorums loaded, the header
+    //     tip synced), so the locks of the reply are verified when they
+    //     arrive; LOCK_DRAIN_READY_WAIT_SEC after the first handshake the
+    //     drain starts in any case;
     //   * while the drain is open on a peer, its tx and dstx invs are not
     //     pulled and take no dedup slot, so the pool stays fed by relay only;
     //     its isdlock invs are asked for in one getdata per inv message, at
@@ -1117,12 +1124,16 @@ private:
     //     asks are kept apart from the relay dedup (InvDedup), so a large
     //     reply evicts none of its entries; every other inv type is handled
     //     as always;
-    //   * the drain stays open until its reply has come and ended: the reply
-    //     starts with the first inv after `mempool` carrying a tx, dstx or
-    //     clsig inv, and the drain closes once LOCK_DRAIN_TAIL_SEC have passed
-    //     since then and LOCK_DRAIN_QUIET_SEC since the last inv carrying tx
-    //     or dstx invs (lock_drain_open). Dash Core sends tx invs to an
-    //     inbound peer only at its inv trickle, 5 s apart on average
+    //   * the drain stays open until its reply has come and ended. A ping
+    //     goes right after `mempool`: Dash Core reads a peer's messages in
+    //     order and holds the next one while that peer's getdata requests are
+    //     being served (net_processing.cpp:5899-5915@v24.0.5), sending
+    //     relayed tx invs meanwhile, so its pong marks that `mempool` has been
+    //     read. The reply starts with the first inv after that pong carrying a
+    //     tx, dstx or clsig inv, and the drain closes once LOCK_DRAIN_TAIL_SEC
+    //     have passed since then and LOCK_DRAIN_QUIET_SEC since the last inv
+    //     carrying tx or dstx invs (lock_drain_open). Dash Core sends tx invs
+    //     to an inbound peer only at its inv trickle, 5 s apart on average
     //     (net_processing.cpp:187, :6617-6620), and the whole reply in one
     //     trickle; the tail covers a first marker that is not the reply (a
     //     ChainLock relayed meanwhile). LOCK_DRAIN_CAP_SEC after the request
@@ -1133,7 +1144,8 @@ private:
     //     its isdlocks not delivered yet may be asked for by the next one;
     //   * an isdlock the drain asked for reaches the isdlock handler like any
     //     other, marked as drained (IsdLockEvent::from_drain): the maintainer
-    //     adopts it but does not ask peers for its tx.
+    //     adopts it but never asks peers for its tx, also not when a block
+    //     holding the tx later leaves the active chain.
     // OFF by default; main_dash arms it with the MSG_TX pull, which sends no
     // other `mempool`.
 public:
@@ -1141,6 +1153,7 @@ public:
     static constexpr int64_t  LOCK_DRAIN_QUIET_SEC    = 3;
     static constexpr int64_t  LOCK_DRAIN_CAP_SEC      = 600;
     static constexpr int64_t  LOCK_DRAIN_SETTLE_SEC   = 10;
+    static constexpr int64_t  LOCK_DRAIN_READY_WAIT_SEC = 600;
     static constexpr size_t   LOCK_DRAIN_SETTLE_PEERS = 3;
     static constexpr size_t   LOCK_DRAIN_PEERS        = 2;
     static constexpr size_t   LOCK_DRAIN_MAX_ATTEMPTS = 4;
@@ -1154,6 +1167,7 @@ public:
     static constexpr size_t   LOCK_DRAIN_WATCH_CAP    = 50'000;
 private:
     bool     m_lock_drain_enabled{false};
+    std::function<bool()> m_lock_drain_ready_fn;   // the lock checker is ready; unset = ready
     int64_t  m_first_handshake_at{0};
     size_t   m_lock_drains_done{0};      // drains closed with the peer connected
     size_t   m_lock_drain_attempts{0};   // `mempool` requests sent by the drain
@@ -1400,6 +1414,49 @@ private:
     struct BlockAnnouncer { uint256 hash; std::string key; };
     std::vector<BlockAnnouncer> m_block_announcers;
     static constexpr std::size_t ANNOUNCER_CAP = 64;
+
+    // ── tip-body fan-out (tip_body_fanout.hpp) ───────────────────────────
+    // A new tip body is asked from up to K peers at once besides the
+    // announcer; the first body that binds is folded, later copies are
+    // dropped before the ingest legs. K = 0 (--coin-p2p-tip-body-fanout 0)
+    // leaves every path below unused.
+    dash::coin::TipBodyFanoutLedger<uint256> m_tip_fanout;
+    int m_tip_fanout_global_cap{dash::coin::kTipBodyFanoutGlobalCap};
+    // Peers known to hold a block: every block inv (recorded before the inv
+    // fan-in collapse below keeps only the first) and the peer that sent it
+    // as the last header of a batch. Bounded FIFO of hashes; each list is
+    // bounded by the pool cap.
+    struct BlockHolders { uint256 hash; std::vector<std::string> keys; };
+    std::deque<BlockHolders> m_block_holders;
+    static constexpr std::size_t BLOCK_HOLDERS_CAP = 64;
+    uint64_t m_tip_fanout_started{0};     // tip bodies the lane took on
+    uint64_t m_tip_fanout_requests{0};    // fan-out getdata(MSG_BLOCK) sent
+    uint64_t m_tip_fanout_wins{0};        // first bodies that came from a fan-out peer
+    uint64_t m_tip_fanout_duplicates{0};  // later copies dropped before the ingest legs
+    uint64_t m_tip_fanout_capped{0};      // fan-out sends held back by the global cap
+    uint64_t m_tip_fanout_reports{0};     // latency lines written
+    uint64_t m_tip_fanout_reasks{0};      // peers asked once more after they announced the block
+public:
+    /// The values of the last latency line (KATs and the status page).
+    struct TipBodyReport
+    {
+        uint256     hash;
+        uint32_t    height{0};
+        int64_t     header_to_body_ms{-1};      // -1 = no body
+        int64_t     body_to_template_ms{-1};    // -1 = no template seen
+        int64_t     header_to_template_ms{-1};
+        bool        won{false};
+        bool        won_compact{false};
+        std::string won_peer;
+        bool        won_by_fanout{false};
+        int         fanout_sent{0};
+        uint32_t    duplicates{0};
+    };
+private:
+    TipBodyReport m_last_tip_report;
+    // Monotonic milliseconds for the fan-out ledger and its latency line.
+    // Same clock as arrival_now_ms(); a test may substitute its own.
+    std::function<int64_t()> m_now_ms_fn{[] { return arrival_now_ms(); }};
 
     std::unique_ptr<core::Timer> m_reconnect_timer;
     // ONE repeating tick for the whole pool (liveness, handshake deadlines,
@@ -1829,6 +1886,19 @@ public:
     /// honest answer to "how far behind are we" — a single lagging member
     /// cannot walk it backwards.
     uint32_t best_peer_height() const { return m_best_peer_height; }
+    /// The median start height of the handshaked peers that announced a
+    /// height above 0: the lower middle one for an even count; 0 when there
+    /// is none.
+    uint32_t median_peer_start_height() const
+    {
+        std::vector<uint32_t> h;
+        for (const auto& p : m_pool)
+            if (p->handshake.complete() && p->start_height > 0) h.push_back(p->start_height);
+        if (h.empty()) return 0;
+        const size_t mid = (h.size() - 1) / 2;
+        std::nth_element(h.begin(), h.begin() + static_cast<std::ptrdiff_t>(mid), h.end());
+        return h[mid];
+    }
     const std::string& chain_label() const { return m_chain_label; }
     int64_t peer_uptime_sec() const {
         auto* p = described(); return p ? p->age_sec() : 0;
@@ -1939,6 +2009,10 @@ public:
     /// TEST-ONLY: record a non-server strike directly (stands in for the live
     /// NOTFOUND/stall path the archival-rotation KATs demote a peer through).
     void note_bulk_nonserver_for_test(const std::string& key) { note_bulk_nonserver(key); }
+    /// TEST-ONLY: record `key` as the peer that announced block `hash`, as a
+    /// block inv does.
+    void record_block_announcer_for_test(const uint256& hash, const std::string& key)
+    { record_block_announcer(hash, key); }
     // ── archival outbound-rotation pump — test seams ──────────────────────
     /// TEST-ONLY: master switch. Default ON; OFF restores the byte-identical
     /// pre-port frozen-full-pool behaviour (the RED arm of the acquisition KATs).
@@ -2107,6 +2181,53 @@ public:
     void misbehaving_for_test(const std::string& key, int howmuch)
     { if (PeerSession* p = find_peer(key)) misbehaving(p, howmuch, "test"); }
     bool request_block_tracked_for_test(const uint256& h) { return request_block_tracked(h); }
+
+    // ── tip-body fan-out: reporting seam + observability ────────────────
+    /// The first template on the tip `prev_hash` was served at `served_ms`
+    /// (monotonic ms, the arrival_now_ms() clock). Wired from the work
+    /// source; io thread only. The latency line for that tip follows on the
+    /// pool tick once the copies of its body have settled.
+    void note_tip_template_served(const uint256& prev_hash, int64_t served_ms)
+    {
+        auto* e = m_tip_fanout.find(prev_hash);
+        if (!e || e->template_seen) return;
+        e->template_seen = true;
+        e->template_ms = served_ms;
+    }
+    const TipBodyReport& last_tip_body_report() const { return m_last_tip_report; }
+    uint64_t tip_fanout_started() const    { return m_tip_fanout_started; }
+    uint64_t tip_fanout_requests() const   { return m_tip_fanout_requests; }
+    uint64_t tip_fanout_wins() const       { return m_tip_fanout_wins; }
+    uint64_t tip_fanout_duplicates() const { return m_tip_fanout_duplicates; }
+    uint64_t tip_fanout_capped() const     { return m_tip_fanout_capped; }
+    uint64_t tip_fanout_reports() const    { return m_tip_fanout_reports; }
+    std::string tip_fanout_status() const
+    {
+        return "[TIP-FANOUT] k=" + std::to_string(dash::coin::tip_body_fanout_k())
+             + " started=" + std::to_string(m_tip_fanout_started)
+             + " requests=" + std::to_string(m_tip_fanout_requests)
+             + " reasks=" + std::to_string(m_tip_fanout_reasks)
+             + " won_by_fanout=" + std::to_string(m_tip_fanout_wins)
+             + " duplicates=" + std::to_string(m_tip_fanout_duplicates)
+             + " capped=" + std::to_string(m_tip_fanout_capped)
+             + " tracked=" + std::to_string(m_tip_fanout.size());
+    }
+    /// TEST-ONLY: the global cap on outstanding fan-out requests.
+    void set_tip_fanout_global_cap_for_test(int cap) { m_tip_fanout_global_cap = cap; }
+    /// TEST-ONLY: the millisecond clock of the fan-out ledger.
+    void set_now_ms_fn_for_test(std::function<int64_t()> fn) { if (fn) m_now_ms_fn = std::move(fn); }
+    /// TEST-ONLY: fan-out peers asked for `h` (empty when the lane did not take it).
+    std::vector<std::string> tip_fanout_peers_for_test(const uint256& h) const
+    {
+        std::vector<std::string> out;
+        if (const auto* e = m_tip_fanout.find(h))
+            for (const auto& a : e->fanout) out.push_back(a.key);
+        return out;
+    }
+    uint64_t tip_fanout_reasks() const { return m_tip_fanout_reasks; }
+    bool tip_fanout_tracks_for_test(const uint256& h) const { return m_tip_fanout.find(h) != nullptr; }
+    /// TEST-ONLY: fan-out requests currently counted against the global cap.
+    int tip_fanout_outstanding_for_test() const { return tip_fanout_outstanding(m_now_ms_fn()); }
     /// Register ONE historical-mnlistdiff consumer. Additive, not a slot: the
     /// Phase-L member source and the MN-checkpoint lane both source historical
     /// snapshots off this client and both must be offered every reply.
@@ -2250,6 +2371,7 @@ public:
         {
             invs.emplace_back(inventory_type::block, h);
             note_body_ask(h, p->key);
+            tip_fanout_close_on_request(h);
         }
         auto msg = message_getdata::make_raw(invs);
         p->write(msg);
@@ -2426,6 +2548,9 @@ public:
 
     /// Arm the lock drain (see LOCK DRAIN above). OFF by default.
     void set_lock_drain(bool on) { m_lock_drain_enabled = on; }
+    /// Whether the lock checker is ready (see LOCK DRAIN); called on the
+    /// pool tick. Unset: ready.
+    void set_lock_drain_ready_fn(std::function<bool()> fn) { m_lock_drain_ready_fn = std::move(fn); }
     bool lock_drain_enabled() const { return m_lock_drain_enabled; }
     size_t   lock_drains_done()          const { return m_lock_drains_done; }
     size_t   lock_drain_attempts()       const { return m_lock_drain_attempts; }
@@ -2582,6 +2707,7 @@ public:
         for (auto& pb : m_pending_bodies)
             if (pb.hash == block_hash) {
                 if (sent) pb.last_req = now;
+                maybe_fanout_tip_body(block_hash);
                 return sent;
             }
         if (m_pending_bodies.size() >= effective_pending_cap())
@@ -2596,6 +2722,8 @@ public:
         // if it does not answer in time.
         pb.last_peer = m_last_requested_peer;
         m_pending_bodies.push_back(std::move(pb));
+        // A tip body whose header is already known: ask more peers now.
+        maybe_fanout_tip_body(block_hash);
         return sent;
     }
 
@@ -2739,6 +2867,60 @@ public:
         // PR-0 instrumentation (record-only): stamp the mnlistdiff ask on this
         // carrier so the matching reply can be timed. Pure telemetry.
         p->note_request_sent(DatumClass::MnListDiff, arrival_now_ms());
+    }
+
+    /// Tip-change SECOND carrier. send_getmnlistd() asks m_primary only, and a
+    /// peer that does not have the block yet does not answer: Dash Core
+    /// v24.0.5 sends nothing back for a diff it cannot build and scores the
+    /// asking peer 1 point (src/net_processing.cpp:5629-5651). On mainnet
+    /// 2026-12-07 the pinned primary left 7.6% of 829 tip asks unanswered for
+    /// more than 4 s. Ask one more peer, not the primary, at the same moment.
+    /// Both replies carry the same (base, target): the first is applied, the
+    /// second is the maintainer's "diff target already held" no-op, and a
+    /// reply that lands after a newer tip is the base-continuity reject that
+    /// keeps the state. Every reply is still checked against the block's own
+    /// cbTx before it is used.
+    ///
+    /// The peer that announced the block holds it, so it is asked first;
+    /// otherwise the next peer in rotation. This ask does NOT become
+    /// m_last_stateful_peer: that slot names the carrier a later re-ask
+    /// strikes as a non-server (send_getmnlistd_reask), and it must stay the
+    /// carrier of the rotating/fold ask, not this extra one.
+    ///
+    /// Incremental asks only: a ZERO base asks for the full list, too large to
+    /// ask for twice. Returns the peer asked, or empty when none qualified.
+    std::string send_getmnlistd_second(const uint256& base_block_hash,
+                                       const uint256& block_hash)
+    {
+        if (base_block_hash.IsNull()) return {};
+        PeerSession* p = nullptr;
+        if (PeerSession* a = announced_source(block_hash);
+            a && a != m_primary && dash::coin::getmnlistd_emit_eligible(a->version))
+            p = a;
+        // Else the same order as next_stateful_peer() (round-robin,
+        // block-serving peers first, the same capability filter), minus the
+        // primary. Not next_stateful_peer() itself: it skips the last carrier
+        // first, so with one other peer it would keep returning the primary.
+        const std::size_t n = m_pool.size();
+        for (int pass = 0; pass < 2 && !p; ++pass) {
+            for (std::size_t i = 0; i < n; ++i) {
+                PeerSession* c = m_pool[(m_stateful_rr + i) % n].get();
+                if (c == m_primary || !c->handshake.complete()) continue;
+                if (pass == 0 && !bulk_eligible(c)) continue;
+                if (!dash::coin::getmnlistd_emit_eligible(c->version)) continue;
+                m_stateful_rr = (m_stateful_rr + i + 1) % n;
+                p = c;
+                break;
+            }
+        }
+        if (!p) return {};
+        LOG_INFO << "[COIN-P2P] getmnlistd(second) -> peer=" << p->key
+                 << " base=" << base_block_hash.GetHex()
+                 << " target=" << block_hash.GetHex();
+        auto msg = message_getmnlistd::make_raw(base_block_hash, block_hash);
+        p->write(msg);
+        p->note_request_sent(DatumClass::MnListDiff, arrival_now_ms());
+        return p->key;
     }
 
     /// TIMEOUT RE-ASK of the STATEFUL getmnlistd leg — the recovery half of
@@ -3835,6 +4017,7 @@ private:
 
     bool request_block_impl(const uint256& block_hash, bool allow_compact)
     {
+        tip_fanout_close_on_request(block_hash);
         // Announcer for a tip body; round-robin across the handshaked pool for
         // a bulk/historical body (dashd IBD spread). select_block_peer records
         // the chosen peer for the watchdog.
@@ -3978,7 +4161,41 @@ private:
         PendingBody* pb = nullptr;
         for (auto& s : m_pending_bodies)
             if (s.hash == h) { pb = &s; break; }
-        if (!pb) return;
+        if (!pb)
+        {
+            // Tip-body fan-out: a body for this header already bound and was
+            // folded, so this answer to our own request is not that block
+            // (dashcore BLOCK_MUTATED). The penalty is this peer's alone.
+            // Unless N1 rule F4 holds: the slot had latched SELF-BIND-FAULT
+            // before the fold, or SELF_BIND_FAULT_PEERS distinct peers (the
+            // slot's own answerers included) have answered so: our own codec
+            // is in doubt, and nobody is penalised.
+            auto* e = m_tip_fanout.find(h);
+            if (!e || !e->won || e->closed || !take_body_ask(h, p->key)) return;
+            if (e->unbound_peers.size() < UNBOUND_FROM_CAP
+                && std::find(e->unbound_peers.begin(), e->unbound_peers.end(), p->key)
+                       == e->unbound_peers.end())
+                e->unbound_peers.push_back(p->key);
+            const size_t latch_at = std::max<size_t>(
+                1, std::min<size_t>(SELF_BIND_FAULT_PEERS, handshaked_peer_count()));
+            if (!e->latched && e->unbound_peers.size() >= latch_at)
+            {
+                e->latched = true;
+                ++m_self_bind_faults;
+                LOG_ERROR << "[" << m_chain_label << "] SELF-BIND-FAULT body "
+                          << h.GetHex().substr(0, 16) << "... after it was folded: "
+                          << e->unbound_peers.size()
+                          << " distinct peers answered with a body that does not bind or"
+                             " does not decode. Suspect our own txid/codec; nobody is"
+                             " penalised for this body.";
+            }
+            if (e->latched) return;
+            ++m_unbound_blamed;
+            misbehaving(p, 100, "block body " + h.GetHex().substr(0, 16)
+                                + "... did not bind to its header; " + e->won_peer
+                                + "'s did");
+            return;
+        }
         if (!answered_unbound(*pb, p->key))
         {
             if (pb->unbound_from.size() >= UNBOUND_FROM_CAP)
@@ -4014,10 +4231,35 @@ private:
         if (!was_carrier) return;
         if (pb->answers_overflow) { pb->last_req = now_sec(); return; }   // R1: back off only
 
+        // Tip-body fan-out in flight: a peer it asked while that peer was a
+        // known holder, at most kTipBodyFanoutAwaitMs ago, is about to
+        // deliver; it becomes the carrier the watchdog times and nothing is
+        // sent again. Any other fan-out request may have been dropped (dashd
+        // ignores a getdata for a block it does not hold yet), so the next
+        // peer is asked at once: a peer not asked yet (a known holder first),
+        // and only then the usual choice, which may repeat a fan-out request.
+        TipFanoutEntry* fan = open_tip_fanout(h);
+        if (fan)
+            if (const TipFanoutAsk* a = recent_holder_ask(*fan, *pb, p->key, m_now_ms_fn()))
+            {
+                // Its stall window runs from when it was asked, not from now.
+                PeerSession* q = find_peer(a->key);
+                pb->last_req = std::min(now_sec(), a->sent_sec);
+                pb->last_peer = q->key;
+                pb->carrier_answered = false;
+                if (!pb->hol) pb->stall_timeout = BODY_STALL_TIMEOUT_INIT;
+                LOG_INFO << "[" << m_chain_label << "] cause=body-unbound-await peer="
+                         << q->key << " hash=" << h.GetHex().substr(0, 16)
+                         << "... after a non-binding answer from " << p->key
+                         << " (a holder the tip-body fan-out asked just now)";
+                return;
+            }
+
         // Ask a peer that has not answered yet for the full body now, instead
         // of waiting out a stall window. None left: the watchdog re-asks an
         // answered peer when due, with a doubling window, blaming nobody.
-        PeerSession* target = fresh_body_peer(*pb, p->key);
+        PeerSession* target = fan ? unasked_body_peer(*pb, p->key, /*holders_only=*/false) : nullptr;
+        if (!target) target = fresh_body_peer(*pb, p->key);
         if (!target) { pb->last_req = now_sec(); return; }
         send_block_getdata(target, h, /*cmpct=*/false);
         ++pb->rerequests;
@@ -4080,6 +4322,351 @@ private:
         if (auto e = m_cmpct_view.lookup(h))
             if (!m_body_tip || e->chain_work > m_body_tip->work)
                 m_body_tip = BodyTip{h, e->height, e->chain_work};
+    }
+
+    // ── tip-body fan-out (tip_body_fanout.hpp) ───────────────────────────
+
+    using TipFanoutEntry = dash::coin::TipBodyFanoutLedger<uint256>::Entry;
+    using TipFanoutAsk   = dash::coin::TipBodyFanoutLedger<uint256>::Ask;
+
+    /// `key` holds block `h`: it announced it, or sent it as its newest header.
+    void note_block_holder(const uint256& h, const std::string& key)
+    {
+        if (h.IsNull() || key.empty()) return;
+        for (auto& bh : m_block_holders)
+            if (bh.hash == h)
+            {
+                if (bh.keys.size() < UNBOUND_FROM_CAP
+                    && std::find(bh.keys.begin(), bh.keys.end(), key) == bh.keys.end())
+                    bh.keys.push_back(key);
+                return;
+            }
+        if (m_block_holders.size() >= BLOCK_HOLDERS_CAP) m_block_holders.pop_front();
+        m_block_holders.push_back(BlockHolders{h, {key}});
+    }
+
+    bool is_block_holder(const uint256& h, const std::string& key) const
+    {
+        for (const auto& bh : m_block_holders)
+            if (bh.hash == h)
+                return std::find(bh.keys.begin(), bh.keys.end(), key) != bh.keys.end();
+        return false;
+    }
+
+    PendingBody* pending_slot(const uint256& h)
+    {
+        for (auto& pb : m_pending_bodies) if (pb.hash == h) return &pb;
+        return nullptr;
+    }
+
+    /// Fan-out requests counted against the global cap: sent for a body
+    /// still wanted (entry not won, not closed), less than
+    /// kTipBodyFanoutActiveMs ago, to a peer we still hold that has not
+    /// delivered a body for it. `except`, when given, is left out.
+    int tip_fanout_outstanding(int64_t now_ms, const TipFanoutAsk* except = nullptr) const
+    {
+        int n = 0;
+        m_tip_fanout.for_each_open([&](const TipFanoutEntry& e) {
+            for (const auto& a : e.fanout)
+                if (&a != except && now_ms - a.sent_ms < dash::coin::kTipBodyFanoutActiveMs
+                    && holds_key(a.key) && has_body_ask(e.hash, a.key))
+                    ++n;
+        });
+        return n;
+    }
+
+    /// The entry for `h` while it still waits for its first body.
+    TipFanoutEntry* open_tip_fanout(const uint256& h)
+    {
+        auto* e = m_tip_fanout.find(h);
+        return (e && !e->won && !e->closed) ? e : nullptr;
+    }
+
+    /// Take on `hash` as a tip body and ask up to K more peers for it, when it
+    /// is the tip body (tip_fanout_eligible). Idempotent per hash: called when
+    /// a header batch moves the best header and when a tip body is tracked.
+    void maybe_fanout_tip_body(const uint256& hash)
+    {
+        const int k = dash::coin::tip_body_fanout_k();
+        if (k <= 0 || hash.IsNull() || !m_cmpct_view) return;
+        if (m_tip_fanout.find(hash)) return;
+        dash::coin::TipFanoutFacts f;
+        const auto entry = m_cmpct_view.lookup(hash);
+        const auto best  = m_cmpct_view.lookup(m_cmpct_view.tip_hash());
+        f.header_known = entry.has_value() && best.has_value();
+        if (f.header_known)
+        {
+            f.height = entry->height;
+            f.best_header_height = best->height;
+        }
+        f.have_body_tip   = m_body_tip.has_value();
+        f.body_tip_height = m_body_tip ? m_body_tip->height : 0;
+        f.have_body       = have_body(hash);
+        const PendingBody* pb = pending_slot(hash);
+        f.tracked         = pb != nullptr;
+        f.head_of_line    = (pb && pb->hol) || (!m_hol_hash.IsNull() && m_hol_hash == hash);
+        const auto skip = dash::coin::tip_fanout_eligible(f, k);
+        if (skip != dash::coin::TipFanoutSkip::None)
+        {
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] tip-body fan-out skipped for "
+                            << hash.GetHex().substr(0, 16) << "...: "
+                            << dash::coin::tip_fanout_skip_name(skip);
+            return;
+        }
+        const int64_t now_ms = m_now_ms_fn();
+        auto& e = m_tip_fanout.begin(hash, f.height, now_ms,
+            [this](TipFanoutEntry& old) { if (!old.reported) tip_fanout_report(old); });
+        ++m_tip_fanout_started;
+        tip_fanout_send(e, k, now_ms, nullptr);
+    }
+
+    /// getdata(MSG_BLOCK) for `e` to the best peers not asked yet, within the
+    /// per-hash and global caps. With `only`, that peer alone is considered
+    /// (it just announced the block).
+    void tip_fanout_send(TipFanoutEntry& e, int k, int64_t now_ms, PeerSession* only)
+    {
+        const int sent = static_cast<int>(e.fanout.size());
+        const int budget = dash::coin::tip_fanout_budget(
+            k, sent, tip_fanout_outstanding(now_ms), m_tip_fanout_global_cap);
+        if (budget < k - sent) ++m_tip_fanout_capped;   // the global cap held some back
+        if (budget <= 0) return;
+        const PeerSession* announcer = announced_source(e.hash);
+        std::vector<dash::coin::TipFanoutCandidate> cands;
+        cands.reserve(m_pool.size());
+        for (auto& up : m_pool)
+        {
+            PeerSession* q = up.get();
+            if (only && q != only) continue;
+            dash::coin::TipFanoutCandidate c;
+            c.key    = q->key;
+            c.usable = q->handshake.complete() && q->disconnect_reason.empty()
+                       && can_serve_blocks(q) && q != announcer;
+            c.asked  = has_body_ask(e.hash, q->key)
+                       || dash::coin::TipBodyFanoutLedger<uint256>::find_ask(e, q->key) != nullptr;
+            c.holds  = is_block_holder(e.hash, q->key);
+            const auto& lat = q->delivery.get(DatumClass::TipBody);
+            c.has_latency = lat.has_sample();
+            c.latency_ms  = lat.ewma_ms();
+            auto it = m_peer_bodies_delivered.find(q->key);
+            c.delivered = it == m_peer_bodies_delivered.end() ? 0 : it->second;
+            cands.push_back(std::move(c));
+        }
+        const auto keys = dash::coin::select_tip_fanout_peers(std::move(cands), budget);
+        for (const auto& key : keys)
+        {
+            PeerSession* q = find_peer(key);
+            if (!q) continue;
+            const bool holder = is_block_holder(e.hash, key);
+            send_block_getdata(q, e.hash, /*cmpct=*/false);
+            q->note_request_sent(DatumClass::TipBody, arrival_now_ms());
+            TipFanoutAsk a;
+            a.key = key;
+            a.sent_ms = now_ms;
+            a.sent_sec = now_sec();
+            a.holder = holder;
+            e.fanout.push_back(std::move(a));
+            ++m_tip_fanout_requests;
+        }
+        if (!keys.empty())
+        {
+            std::string to;
+            for (const auto& key : keys) to += (to.empty() ? "" : ",") + key;
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] tip-body fan-out h=" << e.height
+                            << " " << e.hash.GetHex().substr(0, 16) << "... getdata(block) to "
+                            << to << " (" << e.fanout.size() << "/" << k << ")";
+        }
+    }
+
+    /// `p` shows it holds block `h` (a block inv, the newest header of a
+    /// batch, a cmpctblock). While the tip body is still wanted:
+    ///  * asked by the fan-out before it was known to hold the block: dashd
+    ///    drops a getdata for a block it does not hold yet, so it is asked
+    ///    once more (same place among the K; the global cap still applies);
+    ///  * not asked yet: asked, within the per-hash and global caps.
+    void tip_fanout_on_holder(const uint256& h, PeerSession* p)
+    {
+        if (dash::coin::tip_body_fanout_k() <= 0 || !p) return;
+        note_block_holder(h, p->key);
+        TipFanoutEntry* e = open_tip_fanout(h);
+        if (!e) return;
+        const int64_t now_ms = m_now_ms_fn();
+        if (TipFanoutAsk* a = dash::coin::TipBodyFanoutLedger<uint256>::find_ask(*e, p->key))
+        {
+            if (a->holder || a->reasked || !has_body_ask(h, p->key)) return;
+            // It already answered (with a body that does not bind): N1 never
+            // re-asks an answerer while the watchdog has others to ask.
+            if (const PendingBody* pb = pending_slot(h); pb && answered_unbound(*pb, p->key))
+                return;
+            if (!p->handshake.complete() || !p->disconnect_reason.empty()) return;
+            if (tip_fanout_outstanding(now_ms, a) >= m_tip_fanout_global_cap)
+            {
+                ++m_tip_fanout_capped;
+                return;
+            }
+            send_block_getdata(p, h, /*cmpct=*/false);
+            p->note_request_sent(DatumClass::TipBody, arrival_now_ms());
+            a->holder = true;
+            a->reasked = true;
+            a->sent_ms = now_ms;
+            a->sent_sec = now_sec();
+            ++m_tip_fanout_requests;
+            ++m_tip_fanout_reasks;
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] tip-body fan-out: " << p->key
+                            << " now holds " << h.GetHex().substr(0, 16)
+                            << "... and was asked before it did: asked once more";
+            return;
+        }
+        tip_fanout_send(*e, dash::coin::tip_body_fanout_k(), now_ms, p);
+    }
+
+    /// A copy of a body whose first copy the fan-out already handed to the
+    /// ingest legs. It is an answer to our own request: counted as a
+    /// duplicate and dropped, never as unsolicited and never held against the
+    /// peer. Returns false when `h` is not such a body.
+    bool tip_fanout_drop_copy(const uint256& h, PeerSession* p, bool via_compact,
+                              bool consume_ask)
+    {
+        auto* e = m_tip_fanout.find(h);
+        if (!e || !e->won || e->closed) return false;
+        if (consume_ask) take_body_ask(h, p->key);
+        ++e->duplicates;
+        ++m_tip_fanout_duplicates;
+        LOG_DEBUG_COIND << "[" << m_chain_label << "] tip body " << h.GetHex().substr(0, 16)
+                        << "... copy from " << p->key << (via_compact ? " (compact)" : "")
+                        << " dropped: the first copy was already folded";
+        return true;
+    }
+
+    /// The body for `h` is being handed to the ingest legs.
+    void tip_fanout_note_win(const uint256& h, const std::string& key, bool via_compact)
+    {
+        auto* e = m_tip_fanout.find(h);
+        if (!e || e->won || e->closed) return;
+        e->won = true;
+        e->won_ms = m_now_ms_fn();
+        e->won_compact = via_compact;
+        e->won_peer = key;
+        e->won_by_fanout =
+            dash::coin::TipBodyFanoutLedger<uint256>::find_ask(*e, key) != nullptr;
+        if (e->won_by_fanout) ++m_tip_fanout_wins;
+    }
+
+    /// An explicit request for a body after its first copy was folded: the
+    /// caller wants it delivered again, so later copies are no longer dropped.
+    void tip_fanout_close_on_request(const uint256& h)
+    {
+        auto* e = m_tip_fanout.find(h);
+        if (e && e->won) e->closed = true;
+    }
+
+    /// A peer the fan-out asked for `pb`'s body that is worth waiting for: it
+    /// was a known holder of the block when asked, was asked at most
+    /// kTipBodyFanoutAwaitMs ago, has not answered, and is not `avoid`. The
+    /// best deliverer first. nullptr: ask another peer at once.
+    const TipFanoutAsk* recent_holder_ask(const TipFanoutEntry& e, const PendingBody& pb,
+                                          const std::string& avoid, int64_t now_ms)
+    {
+        const TipFanoutAsk* best = nullptr;
+        uint64_t best_n = 0;
+        for (const auto& a : e.fanout)
+        {
+            if (!a.holder || now_ms - a.sent_ms > dash::coin::kTipBodyFanoutAwaitMs) continue;
+            if (a.key == avoid || answered_unbound(pb, a.key) || !has_body_ask(pb.hash, a.key))
+                continue;
+            PeerSession* q = find_peer(a.key);
+            if (!q || !q->handshake.complete() || !q->disconnect_reason.empty()) continue;
+            auto it = m_peer_bodies_delivered.find(q->key);
+            const uint64_t n = it == m_peer_bodies_delivered.end() ? 0 : it->second;
+            if (!best || n > best_n) { best = &a; best_n = n; }
+        }
+        return best;
+    }
+
+    /// A peer not asked for `pb`'s body yet that serves blocks, has not
+    /// answered it, and is not `avoid`: the announcer first, then the peers
+    /// known to hold the block, then the rest in pool order. With
+    /// `holders_only`, only the announcer and known holders qualify.
+    PeerSession* unasked_body_peer(const PendingBody& pb, const std::string& avoid,
+                                   bool holders_only)
+    {
+        auto usable = [&](PeerSession* q) {
+            return q && q->handshake.complete() && q->disconnect_reason.empty()
+                   && can_serve_blocks(q) && q->key != avoid
+                   && !has_body_ask(pb.hash, q->key) && !answered_unbound(pb, q->key);
+        };
+        if (PeerSession* a = announced_source(pb.hash); usable(a)) return a;
+        for (auto& up : m_pool)
+            if (usable(up.get()) && is_block_holder(pb.hash, up->key)) return up.get();
+        if (holders_only) return nullptr;
+        for (auto& up : m_pool)
+            if (usable(up.get())) return up.get();
+        return nullptr;
+    }
+
+    /// Any peer we still hold has an unanswered body request for `h`.
+    bool body_copies_pending(const uint256& h) const
+    {
+        auto it = m_body_asks.find(h);
+        if (it == m_body_asks.end()) return false;
+        for (const auto& k : it->second) if (holds_key(k)) return true;
+        return false;
+    }
+
+    /// One INFO line per tip body: header -> first body -> first template,
+    /// which path and peer delivered the first body, and how many copies
+    /// followed it.
+    void tip_fanout_report(TipFanoutEntry& e)
+    {
+        e.reported = true;
+        TipBodyReport r;
+        r.hash = e.hash;
+        r.height = e.height;
+        r.won = e.won;
+        r.won_compact = e.won_compact;
+        r.won_peer = e.won_peer;
+        r.won_by_fanout = e.won_by_fanout;
+        r.fanout_sent = static_cast<int>(e.fanout.size());
+        r.duplicates = e.duplicates;
+        if (e.won) r.header_to_body_ms = std::max<int64_t>(0, e.won_ms - e.started_ms);
+        if (e.won && e.template_seen)
+        {
+            r.body_to_template_ms   = std::max<int64_t>(0, e.template_ms - e.won_ms);
+            r.header_to_template_ms = std::max<int64_t>(0, e.template_ms - e.started_ms);
+        }
+        m_last_tip_report = r;
+        ++m_tip_fanout_reports;
+        auto ms = [](int64_t v) { return v < 0 ? std::string("none") : std::to_string(v); };
+        LOG_INFO << "[" << m_chain_label << "] tip-body h=" << r.height << " "
+                 << r.hash.GetHex().substr(0, 16) << "..."
+                 << " header_to_body_ms=" << ms(r.header_to_body_ms)
+                 << " body_to_template_ms=" << ms(r.body_to_template_ms)
+                 << " header_to_template_ms=" << ms(r.header_to_template_ms)
+                 << " first_body=" << (r.won ? (r.won_compact ? "cmpct" : "full") : "none")
+                 << " peer=" << (r.won ? r.won_peer : std::string("none"))
+                 << " fanout_peer=" << (r.won_by_fanout ? 1 : 0)
+                 << " fanout_sent=" << r.fanout_sent << "/" << dash::coin::tip_body_fanout_k()
+                 << " duplicates=" << r.duplicates;
+    }
+
+    /// Pool tick: write the latency line once the first template was seen
+    /// and the copies settled (or after the report window), then retire old
+    /// entries.
+    void tip_fanout_tick(int64_t now_ms)
+    {
+        if (m_tip_fanout.size() == 0) return;
+        m_tip_fanout.for_each([&](TipFanoutEntry& e) {
+            if (e.reported) return;
+            const bool settled = e.won
+                && (now_ms - e.won_ms >= dash::coin::kTipBodyFanoutSettleMs
+                    || !body_copies_pending(e.hash));
+            if ((e.template_seen && settled)
+                || (e.won && now_ms - e.won_ms >= dash::coin::kTipBodyFanoutReportAfterMs)
+                || (!e.won && now_ms - e.started_ms >= dash::coin::kTipBodyFanoutGiveUpMs))
+                tip_fanout_report(e);
+        });
+        m_tip_fanout.retire_if([&](const TipFanoutEntry& e) {
+            return e.reported && now_ms - e.started_ms >= dash::coin::kTipBodyFanoutRetainMs;
+        });
     }
 
     /// The lost-body watchdog owns every compact fetch's timeout: a tracked
@@ -4887,6 +5474,7 @@ private:
         }
 
         service_pending_bodies(now);
+        tip_fanout_tick(m_now_ms_fn());
         drain_tx_retry_busy(now);
         service_locked_tx_requests(now);
         service_lock_drain(now);
@@ -4953,6 +5541,9 @@ private:
         if (handshaked_peer_count() < LOCK_DRAIN_SETTLE_PEERS
             && now - m_first_handshake_at < LOCK_DRAIN_SETTLE_SEC)
             return;
+        if (m_lock_drain_ready_fn && now - m_first_handshake_at < LOCK_DRAIN_READY_WAIT_SEC
+            && !m_lock_drain_ready_fn())
+            return;
         PeerSession* best = nullptr;
         int best_rank = -1;
         for (auto& up : m_pool) {
@@ -4992,7 +5583,10 @@ private:
         ++m_lock_drain_attempts;
         auto msg = message_mempool::make_raw();
         p.write(msg);
-        LOG_INFO << "[" << m_chain_label << "] lock drain: mempool -> " << p.key
+        p.lock_drain.ping_nonce = core::random::random_nonce() | 1u;
+        auto ping = message_ping::make_raw(p.lock_drain.ping_nonce);
+        p.write(ping);
+        LOG_INFO << "[" << m_chain_label << "] lock drain: mempool + ping -> " << p.key
                  << " (" << p.subver << " height=" << p.start_height << " services=0x"
                  << std::hex << p.services << std::dec << "); its isdlock invs are asked"
                     " for and its tx invs are not pulled until its reply has ended (at"
@@ -5226,6 +5820,12 @@ private:
                     target = cands[(static_cast<size_t>(pb.rerequests) + 1)
                                    % cands.size()];
             }
+            // Tip-body fan-out still waiting: every peer it asked stayed
+            // silent for the stall window, so prefer a peer not asked yet
+            // (announcer, then known holders, then the rest).
+            if (open_tip_fanout(pb.hash) && has_body_ask(pb.hash, target->key))
+                if (PeerSession* q = unasked_body_peer(pb, std::string{}, /*holders_only=*/false))
+                    target = q;
             send_block_getdata(target, pb.hash, /*cmpct=*/false);
             ++pb.rerequests;
             ++m_body_rerequests_total;
@@ -5333,6 +5933,8 @@ private:
                  << " body_stall_evictions=" << m_body_stall_evictions;
         if (compact_blocks_enabled())
             LOG_INFO << "[" << m_chain_label << "] " << compact_status();
+        if (dash::coin::tip_body_fanout_k() > 0)
+            LOG_INFO << "[" << m_chain_label << "] " << tip_fanout_status();
     }
 
     // ── PR-0 ARRIVAL INSTRUMENTATION (record-only) ────────────────────────
@@ -5492,6 +6094,10 @@ private:
         // ping. That isolation is the difference between a pool and a pool that
         // holds dead sockets open forever.
         const bool matched = p->liveness.on_pong(msg->m_nonce, now_sec());
+        // The lock drain's ping: the peer has read the `mempool` before it.
+        if (p->lock_drain.active && p->lock_drain.ping_nonce != 0
+            && msg->m_nonce == p->lock_drain.ping_nonce)
+            p->lock_drain.pong_seen = true;
         LOG_DEBUG_COIND << "[" << m_chain_label << "] pong from " << p->key
                         << " (nonce=" << msg->m_nonce
                         << (matched ? ") — ping answered" : ") — unsolicited/stale");
@@ -5544,7 +6150,7 @@ private:
                 else if (inv.m_type == inventory_type::clsig)
                     has_clsig = true;
             }
-            if (d.reply_at == 0 && (has_tx || has_clsig)) d.reply_at = now;
+            if (d.reply_at == 0 && d.pong_seen && (has_tx || has_clsig)) d.reply_at = now;
             if (d.reply_at != 0 && has_tx) d.last_burst_at = now;
         }
         for (auto& inv : msg->m_invs)
@@ -5602,6 +6208,10 @@ private:
                 gov_on_announce(p, inv, now, gov_pull_batch);
                 continue;
             }
+            // Every peer that announces a block holds it: remembered before
+            // the collapse below keeps only the first announcement, so the
+            // tip-body fan-out can prefer peers known to have the block.
+            if (is_block) tip_fanout_on_holder(inv.m_hash, p);
             if (!m_inv_dedup.admit(static_cast<uint32_t>(inv.m_type), inv.m_hash, now))
             {
                 // Already answered from an earlier peer's announcement. This
@@ -5790,6 +6400,13 @@ private:
                     m_hol_hash.SetNull();
                 // N1: this body binds, so the non-binding answers were not it.
                 if (!it->unbound_from.empty()) blame_unbound_answerers(*it, p->key);
+                // The tip-body fan-out keeps the slot's N1 state for the
+                // copies that land after the fold.
+                if (auto* fe = m_tip_fanout.find(blockhash))
+                {
+                    fe->unbound_peers = it->unbound_from;
+                    fe->latched = it->self_bind_fault;
+                }
                 m_pending_bodies.erase(it);
                 break;
             }
@@ -5806,6 +6423,11 @@ private:
             // re-home can rank this address as a demonstrated fast deliverer.
             ++m_peer_bodies_delivered[p->key];
         }
+        // Tip-body fan-out: the first copy of this body already went to the
+        // ingest legs. This one is an answer to our own request (credited
+        // above when asked): dropped here so the block is folded once.
+        if (tip_fanout_drop_copy(blockhash, p, via_compact, /*consume_ask=*/false))
+            return;
         // W2 bulk demux: a body the replay bulk lane has in flight is consumed
         // HERE (verified + folded + pruned by the lane) and never fires
         // full_block — the live ingest legs are tip-rate consumers and must
@@ -5828,6 +6450,7 @@ private:
         LOG_INFO << "[" << m_chain_label << "] block received from " << p->key
                  << ": " << blockhash.GetHex().substr(0, 16) << "..."
                  << (via_compact ? " (compact)" : "");
+        tip_fanout_note_win(blockhash, p->key, via_compact);
         m_coin->full_block.happened(block);
     }
 
@@ -5860,6 +6483,7 @@ private:
             return;
         }
         std::vector<BlockHeaderType> vheaders;
+        uint256 last_hash;
         for (auto& block : msg->m_headers)
         {
             auto header = static_cast<BlockHeaderType>(block);
@@ -5867,9 +6491,23 @@ private:
             auto blockhash = dash::crypto::hash_x11(packed_header.get_span());
             try { p->conn->get_header(blockhash, header); } catch (...) {}
             vheaders.push_back(header);
+            last_hash = blockhash;
         }
-        if (!vheaders.empty())
-            m_coin->new_headers.happened(vheaders);
+        if (vheaders.empty()) return;
+        // The newest header of a batch is in the sender's active chain, so the
+        // sender holds that block's body.
+        const std::string sender = p->key;
+        if (dash::coin::tip_body_fanout_k() > 0) note_block_holder(last_hash, sender);
+        m_coin->new_headers.happened(vheaders);
+        // The header chain has taken the batch: when it moved the best header
+        // to a block whose body is wanted, ask more peers for that body now.
+        if (dash::coin::tip_body_fanout_k() > 0 && m_cmpct_view)
+        {
+            const uint256 tip = m_cmpct_view.tip_hash();
+            maybe_fanout_tip_body(tip);
+            if (last_hash != tip) maybe_fanout_tip_body(last_hash);
+            tip_fanout_on_holder(last_hash, find_peer(sender));
+        }
     }
 
     ADD_P2P_HANDLER(addr)
@@ -6495,6 +7133,8 @@ private:
         auto packed_header = pack(cmpct.header);
         const uint256 blockhash = dash::crypto::hash_x11(packed_header.get_span());
         const auto tag = blockhash.GetHex().substr(0, 16);
+        // A cmpctblock shows its sender holds the block (tip-body fan-out).
+        tip_fanout_on_holder(blockhash, p);
 
         dash::coin::CompactGateFacts f;
         {
@@ -6504,6 +7144,12 @@ private:
         }
         if (!f.requested)
         {
+            // The answer to our own compact request, landing after a fan-out
+            // copy of the same body was folded (which ended the compact fetch):
+            // a duplicate of a body we asked this peer for, not unsolicited.
+            if (has_body_ask(blockhash, p->key)
+                && tip_fanout_drop_copy(blockhash, p, /*via_compact=*/true, /*consume_ask=*/true))
+                return;
             ++m_cmpct_unsolicited;
             LOG_DEBUG_COIND << "[" << m_chain_label << "] cmpctblock " << tag << "... from "
                             << p->key << " dropped: not an answer to our getdata"
@@ -6569,6 +7215,8 @@ private:
         case K::Complete:
             if (have_body(v.blockhash))
             {
+                // A copy of a body the fan-out already folded: counted, dropped.
+                tip_fanout_drop_copy(v.blockhash, p, /*via_compact=*/true, /*consume_ask=*/true);
                 LOG_DEBUG_COIND << "[" << m_chain_label << "] compact block " << tag
                                 << "... from " << p->key << ": body already held";
                 return;

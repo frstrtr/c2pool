@@ -255,7 +255,7 @@ check_c2_voting_mint() {
   # cover same-version admit + stale-pre-v36 reject, i.e. no premature v36 mint.
   if ctest --test-dir "$DASH_BUILD_DIR" -R 'test_dash_conformance' \
        --tests-regex-exclude 'NONE' >/dev/null 2>&1; then
-    log "  LOGIC PASS: DashConformanceVersionWiring (SameVersionAdmitted / StalePreV36ShareRejected)"
+    log "  LOGIC PASS: DashConformanceVersionWiring (SameVersionAdmitted / VoteBelow36OnV36VotingChainAdmitted)"
   else
     gated "C2 logic ctest unavailable in $DASH_BUILD_DIR"
   fi

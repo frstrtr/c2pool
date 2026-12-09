@@ -560,6 +560,10 @@ protected:
     // Top-5 scored heads from last think() — used by clean_tracker()
     // to protect the best chains from head pruning (p2pool node.py:363).
     std::vector<uint256> m_last_top5_heads;
+    // Head GC (DESIGN-LTC-HEAD-GC.md rule v3): when false, Step 2 ignores
+    // think()'s dead heads (p2pool's own top-5 retention). Tests only: the
+    // consensus-pin KAT's control node.
+    bool m_head_gc_enabled = true;
 
     // Restart-reorg supersede hint from the last think()/clean cycle
     // (ShareTracker::compute_supersede_hint). When active it names a genuine
