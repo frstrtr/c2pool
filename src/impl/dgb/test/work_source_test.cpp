@@ -24,6 +24,10 @@
 #include <impl/dgb/config_coin.hpp>   // dgb::CoinParams::subsidy (oracle SSOT)
 #include <impl/dgb/params.hpp>        // dgb::make_coin_params -- the LIVE production binding
 
+#include <impl/dgb/coin/block_broadcast.hpp>  // won_block_lost_count
+#include <c2pool/merged/merged_mining.hpp>      // MergedMiningManager (the merged submit's own path)
+
+#include <core/hash.hpp>                // Hash (the expected header's merkle root)
 #include <core/pow.hpp>                 // core::SubsidyFunc
 
 #include <core/stratum_work_source.hpp>
@@ -33,8 +37,13 @@
 
 #include <gtest/gtest.h>
 
+#include <boost/asio/io_context.hpp>
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <span>
 #include <string>
 #include <vector>
 #include <cstddef>
@@ -470,6 +479,288 @@ TEST(DgbWorkSource, MiningSubmitLowDifficultyRejectsNeitherDispatch)
     EXPECT_FALSE(result[0].get<bool>());   // reject form [false, [code,msg,null]]
     EXPECT_FALSE(fx.submit_called);
     EXPECT_FALSE(minted);
+}
+
+// -- The merged (DOGE) submit: once per accepted submission ----------------
+// set_merged_submit_fn_for_test stands in for the manager's
+// try_submit_merged_blocks (it runs with no manager). Exactly one call for a
+// share and for a won block whose job carries a frozen ref (after the mint),
+// and for a won block whose job carries none (no mint); none for a rejected
+// submission. A won block is dispatched before it.
+namespace {
+struct MergedWatch {
+    int calls = 0;
+    bool minted = false;
+    bool mint_before_merged = false;
+    bool block_before_merged = false;
+    std::string header_hex;
+    std::string coinbase_hex;
+    std::vector<std::string> branches;
+    uint256 parent_hash;
+
+    void bind(dgb::stratum::DGBWorkSource& ws, const Fixture& fx)
+    {
+        ws.set_mint_share_fn([this](const dgb::stratum::DGBWorkSource::MintShareInputs&) -> uint256 {
+            minted = true;
+            return uint256();
+        });
+        ws.set_merged_submit_fn_for_test(
+            [this, &fx](const std::string& header, const std::string& coinbase,
+                        const std::vector<std::string>& branch, const uint256& hash) {
+                ++calls;
+                mint_before_merged = minted;
+                block_before_merged = fx.submit_called;
+                header_hex = header;
+                coinbase_hex = coinbase;
+                branches = branch;
+                parent_hash = hash;
+            });
+    }
+};
+// The parent hash the merged submit gets is the scrypt PoW hash of the
+// header it gets (its 32 little-endian digest bytes).
+uint256 scrypt_hash_of(const std::string& header_hex)
+{
+    const std::vector<unsigned char> header = ParseHex(header_hex);
+    if (header.size() != 80)
+        return uint256();
+    unsigned char digest[32];
+    dgb::coin::scrypt_pow_hash(header.data(), digest);
+    return uint256(std::vector<unsigned char>(digest, digest + 32));
+}
+}  // namespace
+
+TEST(DgbWorkSource, MergedSubmitRunsOnceForAnAcceptedShare)
+{
+    Fixture fx;
+    MergedWatch mw;
+    auto ws = fx.make();
+    mw.bind(*ws, fx);
+    auto job = make_job(/*share_bits=*/0x2100ffffu, /*block_nbits=*/"03000001");
+    job.merkle_branches = {std::string(64, '1')};
+    auto result = ws->mining_submit("DGBaddr.worker1", "job-mm-share", kEN1, kEN2, kNT, kNON, "rid",
+                                    /*merged_addresses=*/{}, &job);
+    ASSERT_TRUE(result.is_boolean() && result.get<bool>()) << result.dump();
+    EXPECT_FALSE(fx.submit_called);   // a share, not a block
+    EXPECT_EQ(mw.calls, 1);
+    EXPECT_TRUE(mw.mint_before_merged) << "the merged submit ran before the mint";
+    EXPECT_EQ(mw.coinbase_hex, job.coinb1 + kEN1 + kEN2 + job.coinb2);
+    EXPECT_EQ(mw.branches, job.merkle_branches);
+    ASSERT_EQ(mw.header_hex.size(), 160u);
+    EXPECT_EQ(mw.parent_hash, scrypt_hash_of(mw.header_hex));
+}
+
+TEST(DgbWorkSource, MergedSubmitRunsOnceForAWonBlockWithAFrozenRef)
+{
+    Fixture fx;
+    MergedWatch mw;
+    auto ws = fx.make();
+    mw.bind(*ws, fx);
+    auto job = make_job(/*share_bits=*/0x2100ffffu, /*block_nbits=*/"2100ffff");
+    auto result = ws->mining_submit("DGBaddr.worker1", "job-mm-won", kEN1, kEN2, kNT, kNON, "rid",
+                                    /*merged_addresses=*/{}, &job);
+    ASSERT_TRUE(result.is_boolean() && result.get<bool>()) << result.dump();
+    EXPECT_TRUE(fx.submit_called);
+    EXPECT_EQ(mw.calls, 1);
+    EXPECT_TRUE(mw.block_before_merged) << "the merged submit ran before the block was dispatched";
+    EXPECT_TRUE(mw.mint_before_merged) << "the merged submit ran before the mint";
+    EXPECT_EQ(mw.coinbase_hex, job.coinb1 + kEN1 + kEN2 + job.coinb2);
+    EXPECT_EQ(mw.parent_hash, scrypt_hash_of(mw.header_hex));
+}
+
+TEST(DgbWorkSource, MergedSubmitRunsOnceForAWonBlockWithoutAFrozenRef)
+{
+    Fixture fx;
+    MergedWatch mw;
+    auto ws = fx.make();
+    mw.bind(*ws, fx);
+    auto job = make_job(/*share_bits=*/0x2100ffffu, /*block_nbits=*/"2100ffff");
+    job.frozen_ref.ref_hash.SetNull();
+    auto result = ws->mining_submit("DGBaddr.worker1", "job-mm-won-noref", kEN1, kEN2, kNT, kNON, "rid",
+                                    /*merged_addresses=*/{}, &job);
+    ASSERT_TRUE(result.is_boolean() && result.get<bool>()) << result.dump();
+    EXPECT_TRUE(fx.submit_called);
+    EXPECT_FALSE(mw.minted) << "a share was minted from a job not built here";
+    EXPECT_EQ(mw.calls, 1) << "a won block without a frozen ref skipped the merged submit";
+    EXPECT_TRUE(mw.block_before_merged) << "the merged submit ran before the block was dispatched";
+    EXPECT_EQ(mw.coinbase_hex, job.coinb1 + kEN1 + kEN2 + job.coinb2);
+    EXPECT_EQ(mw.parent_hash, scrypt_hash_of(mw.header_hex));
+}
+
+TEST(DgbWorkSource, MergedSubmitNeverRunsForARejectedSubmission)
+{
+    Fixture fx;
+    MergedWatch mw;
+    auto ws = fx.make();
+    mw.bind(*ws, fx);
+    auto job = make_job(/*share_bits=*/0x03000001u, /*block_nbits=*/"03000001");
+    auto result = ws->mining_submit("DGBaddr.worker1", "job-mm-rej", kEN1, kEN2, kNT, kNON, "rid",
+                                    /*merged_addresses=*/{}, &job);
+    ASSERT_TRUE(result.is_array()) << result.dump();
+    EXPECT_FALSE(result[0].get<bool>());
+    EXPECT_EQ(mw.calls, 0);
+    EXPECT_FALSE(mw.minted);
+}
+
+// The merged submit set_merged_mining_manager binds, through a real manager:
+// a share that meets the DOGE target reaches the DOGE daemon as a block whose
+// AuxPoW carries this submission's coinbase, its scrypt hash, the job's merkle
+// branches with the coinbase at index 0, and its header, in that order.
+namespace {
+// A DOGE backend with the easiest targets (the work's target is the maximum;
+// the bits of the block it builds, 0x20ffffff, refuse only a hash whose top 24
+// bits are all set); it keeps the blocks it is handed.
+struct EasyDogeBackend : c2pool::merged::IAuxChainBackend {
+    c2pool::merged::AuxChainConfig cfg;
+    std::string tip = std::string(62, '0') + "e1";
+    std::vector<std::string> blocks;
+    EasyDogeBackend()
+    {
+        cfg.symbol = "DOGE";
+        cfg.chain_id = 98;
+        cfg.multiaddress = true;
+    }
+    c2pool::merged::AuxWork get_work_template() override
+    {
+        c2pool::merged::AuxWork w;
+        w.chain_id = 98;
+        w.height = 5'100'001;
+        w.coinbase_value = 1000000000000ULL;
+        w.block_hash.SetHex(tip);
+        w.target.SetHex(std::string(64, 'f'));
+        w.prev_block_hash = tip;
+        w.block_template = {
+            {"previousblockhash", tip}, {"height", 5'100'001}, {"bits", "20ffffff"},
+            {"curtime", 1793210000}, {"version", 0x620004}, {"coinbasevalue", 1000000000000LL},
+            {"transactions", nlohmann::json::array()},
+        };
+        return w;
+    }
+    c2pool::merged::AuxWork create_aux_block(const std::string&) override { return get_work_template(); }
+    bool connect() override { return true; }
+    bool submit_block(const std::string& block_hex) override
+    {
+        blocks.push_back(block_hex);
+        return true;
+    }
+    bool submit_aux_block(const uint256&, const std::string&) override { return true; }
+    std::string get_block_hex(const std::string&) override { return {}; }
+    std::string get_best_block_hash() override { return tip; }
+    std::vector<NetService> getpeerinfo() override { return {}; }
+    const c2pool::merged::AuxChainConfig& config() const override { return cfg; }
+};
+
+// The 80-byte header mining_submit assembles for `job` (hex): version,
+// prevhash in internal order, the merkle root over the coinbase txid and the
+// job's branches, ntime, the job's header bits, nonce.
+std::string header_hex_of(const core::stratum::JobSnapshot& job, const std::string& en1,
+                          const std::string& en2, const std::string& ntime, const std::string& nonce)
+{
+    const std::vector<unsigned char> cb = ParseHex(job.coinb1 + en1 + en2 + job.coinb2);
+    uint256 root = Hash(std::span<const unsigned char>(cb.data(), cb.size()));
+    for (const auto& b_hex : job.merkle_branches) {
+        uint256 b;
+        const auto bb = ParseHex(b_hex);
+        std::memcpy(b.begin(), bb.data(), 32);
+        root = Hash(std::span<const unsigned char>(root.data(), 32), std::span<const unsigned char>(b.data(), 32));
+    }
+    std::vector<unsigned char> h;
+    auto u32 = [&h](uint32_t v) {
+        for (int i = 0; i < 4; ++i)
+            h.push_back(static_cast<unsigned char>(v >> (8 * i)));
+    };
+    auto be = [](const std::string& x) { return static_cast<uint32_t>(std::stoul(x, nullptr, 16)); };
+    u32(job.version);
+    const auto prev = ParseHex(job.gbt_prevhash);
+    h.insert(h.end(), prev.rbegin(), prev.rend());
+    h.insert(h.end(), root.data(), root.data() + 32);
+    u32(be(ntime));
+    u32(be(job.nbits));
+    u32(be(nonce));
+    return HexStr(Span<const unsigned char>(h.data(), h.size()));
+}
+}  // namespace
+
+TEST(DgbWorkSource, MergedSubmitGivesTheManagerTheSubmissionsHeaderCoinbaseAndBranches)
+{
+    boost::asio::io_context ioc;
+    c2pool::merged::MergedMiningManager mm(ioc);
+    auto backend = std::make_unique<EasyDogeBackend>();
+    auto* doge = backend.get();
+    mm.add_chain(doge->cfg, std::move(backend));
+    mm.set_payout_provider([](uint32_t, uint64_t value) {
+        std::vector<unsigned char> s{0x76, 0xa9, 0x14};
+        s.insert(s.end(), 20, 0x5b);
+        s.push_back(0x88);
+        s.push_back(0xac);
+        return std::vector<std::pair<std::vector<unsigned char>, uint64_t>>{{s, value}};
+    });
+    mm.refresh_aux_work();
+    const std::vector<uint8_t> commitment = mm.get_auxpow_commitment();
+    ASSERT_EQ(commitment.size(), 44u) << "no DOGE block to commit to";
+
+    Fixture fx;
+    auto ws = fx.make();
+    ws->set_merged_mining_manager(&mm);
+    // A share (not a block) whose coinbase commits to the DOGE block.
+    auto job = make_job(/*share_bits=*/0x2100ffffu, /*block_nbits=*/"03000001");
+    job.coinb1 = "01000000" + HexStr(Span<const unsigned char>(commitment.data(), commitment.size()));
+    job.merkle_branches = {std::string(64, '1'), std::string(64, '2')};
+    auto result = ws->mining_submit("DGBaddr.worker1", "job-mm-manager", kEN1, kEN2, kNT, kNON, "rid",
+                                    /*merged_addresses=*/{}, &job);
+    ASSERT_TRUE(result.is_boolean() && result.get<bool>()) << result.dump();
+    EXPECT_FALSE(fx.submit_called);
+    ASSERT_EQ(doge->blocks.size(), 1u) << "the share's DOGE block did not reach the DOGE daemon";
+
+    // After the 80-byte DOGE header, the AuxPoW: the parent coinbase, the
+    // parent's scrypt hash (its bytes as stored), the coinbase's merkle
+    // branch and its index 0, the chain branch of one chain (empty, index 0),
+    // the parent header.
+    const std::string cb = job.coinb1 + kEN1 + kEN2 + job.coinb2;
+    const std::string header = header_hex_of(job, kEN1, kEN2, kNT, kNON);
+    const uint256 pow = scrypt_hash_of(header);
+    const std::string auxpow = cb + HexStr(Span<const unsigned char>(pow.data(), 32)) + "02"
+                               + job.merkle_branches[0] + job.merkle_branches[1] + "00000000"
+                               + "00" + "00000000" + header;
+    const std::string& block = doge->blocks[0];
+    ASSERT_GE(block.size(), 160 + auxpow.size());
+    EXPECT_EQ(block.substr(160, auxpow.size()), auxpow);
+
+    // Without a manager, no merged submit.
+    ws->set_merged_mining_manager(nullptr);
+    auto again = job;
+    auto r2 = ws->mining_submit("DGBaddr.worker1", "job-mm-none", kEN1, kEN2, kNT, "00000001", "rid",
+                                /*merged_addresses=*/{}, &again);
+    ASSERT_TRUE(r2.is_boolean() && r2.get<bool>()) << r2.dump();
+    EXPECT_EQ(doge->blocks.size(), 1u) << "a merged submit ran with the manager unbound";
+}
+
+// A stratum won block no sink took (the submit function answers false, or
+// none is wired) is counted once; one a sink took is not.
+TEST(DgbWorkSource, AWonBlockNoSinkTookIsCounted)
+{
+    auto& lost = dgb::coin::won_block_lost_count();
+    Fixture fx;
+    for (const bool took : {false, true}) {
+        SCOPED_TRACE(took);
+        auto ws = std::make_unique<dgb::stratum::DGBWorkSource>(
+            fx.chain, fx.mempool, /*is_testnet=*/false,
+            [took](const std::vector<unsigned char>&, uint32_t) { return took; }, kSubsidyFunc);
+        auto job = make_job(/*share_bits=*/0x2100ffffu, /*block_nbits=*/"2100ffff");
+        const uint64_t before = lost.load();
+        auto result = ws->mining_submit("DGBaddr.worker1", "job-lost", kEN1, kEN2, kNT, kNON, "rid",
+                                        /*merged_addresses=*/{}, &job);
+        ASSERT_TRUE(result.is_boolean() && result.get<bool>()) << result.dump();
+        EXPECT_EQ(lost.load() - before, took ? 0u : 1u);
+    }
+    auto unwired = std::make_unique<dgb::stratum::DGBWorkSource>(
+        fx.chain, fx.mempool, /*is_testnet=*/false, nullptr, kSubsidyFunc);
+    auto job = make_job(/*share_bits=*/0x2100ffffu, /*block_nbits=*/"2100ffff");
+    const uint64_t before = lost.load();
+    auto result = unwired->mining_submit("DGBaddr.worker1", "job-lost-unwired", kEN1, kEN2, kNT, kNON, "rid",
+                                         /*merged_addresses=*/{}, &job);
+    ASSERT_TRUE(result.is_boolean() && result.get<bool>()) << result.dump();
+    EXPECT_EQ(lost.load() - before, 1u) << "no submit function wired";
 }
 
 TEST(DgbWorkSource, MiningSubmitStubRejectsWithoutCallingBroadcaster)

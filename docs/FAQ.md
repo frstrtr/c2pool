@@ -179,6 +179,15 @@ In integrated and solo modes the miner's address appears **directly in the
 coinbase** — the pool never holds the funds. Only `--custodial` routes
 everything to the operator for off-chain accounting.
 
+On DGB a coinbase carries at most 4000 PPLNS payout outputs (p2pool's
+`[-4000:]` rule): the 4000 largest by amount are kept (on equal amounts the
+larger script is kept; on V35, the larger address string). On V36 the donation
+is a separate output besides them; V35 shares count the donation among the
+4000 (at most 3999 payouts). The donation is the subsidy plus fees minus all
+window payouts, taken before the cut; on V36 it is at least 1 satoshi (if it
+would be 0, 1 satoshi moves from the largest payout). The payouts below the
+cut are in no output.
+
 `--solo` and `--custodial` are disabled in this release: c2pool-ltc refuses
 to start in them (their blocks were invalid: the coinbase had no room for
 the miners' extranonce). Use the integrated (default) mode.

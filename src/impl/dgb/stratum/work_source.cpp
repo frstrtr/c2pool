@@ -33,6 +33,7 @@
 #include <c2pool/merged/merged_mining.hpp>       // MergedMiningManager (--merged DOGE aux backend)
 #include <impl/dgb/coin/aux_doge_mm_commitment.hpp>  // AUX_MM_COMMITMENT_SIZE (44-byte MM blob)
 #include <impl/dgb/coin/won_block_serialize.hpp>   // serialize_won_block SSOT (won-block framing)
+#include <impl/dgb/coin/block_broadcast.hpp>       // won_block_lost_count
 #include <impl/dgb/coin/header_sample_build.hpp>// compact_to_target (compact bits -> u256)
 
 #include <core/author_fee.hpp>                     // kSplitShareDonation (--redistribute split)
@@ -171,6 +172,78 @@ extract_coinbase_scriptsig(const std::vector<uint8_t>& coinbase_tx) {
                                       coinbase_tx.begin() + off + len);
 }
 
+// A submission's coinbase and 80-byte block header, built from its job as the
+// miner built them (mining_submit, check_merged_submission). pow_hash, the
+// header's DGB-Scrypt digest, is set only for an 80-byte header.
+struct SubmitHeader {
+    std::vector<uint8_t> coinbase;
+    uint256              coinbase_txid;
+    std::vector<uint256> branch_hashes;   // the job's merkle branches, parsed
+    uint256              merkle_root;
+    std::vector<uint8_t> header;
+    dgb::coin::u256      pow_hash;
+};
+
+SubmitHeader build_submit_header(const core::stratum::JobSnapshot& job,
+                                 const std::string& extranonce1, const std::string& extranonce2,
+                                 const std::string& ntime, const std::string& nonce)
+{
+    SubmitHeader s;
+
+    // 1. coinbase = coinb1 || extranonce1 || extranonce2 || coinb2
+    auto coinb1_bytes = ParseHex(job.coinb1);
+    auto en1_bytes    = ParseHex(extranonce1);
+    auto en2_bytes    = ParseHex(extranonce2);
+    auto coinb2_bytes = ParseHex(job.coinb2);
+
+    s.coinbase.reserve(coinb1_bytes.size() + en1_bytes.size()
+                       + en2_bytes.size() + coinb2_bytes.size());
+    s.coinbase.insert(s.coinbase.end(), coinb1_bytes.begin(), coinb1_bytes.end());
+    s.coinbase.insert(s.coinbase.end(), en1_bytes.begin(),    en1_bytes.end());
+    s.coinbase.insert(s.coinbase.end(), en2_bytes.begin(),    en2_bytes.end());
+    s.coinbase.insert(s.coinbase.end(), coinb2_bytes.begin(), coinb2_bytes.end());
+
+    // 2. coinbase_txid = sha256d(coinbase) (non-witness txid for the merkle root)
+    s.coinbase_txid = Hash(
+        std::span<const uint8_t>(s.coinbase.data(), s.coinbase.size()));
+
+    // 3. merkle_root = ascend the frozen stratum merkle branches from the txid.
+    //    Branches are LE-internal bytes (ParseHex+memcpy, NOT SetHex which
+    //    reverses). Keep the parsed branches to hand to the share-mint path.
+    s.branch_hashes.reserve(job.merkle_branches.size());
+    s.merkle_root = s.coinbase_txid;
+    for (const auto& branch_hex : job.merkle_branches) {
+        uint256 b;
+        auto bb = ParseHex(branch_hex);
+        if (bb.size() == 32) std::memcpy(b.begin(), bb.data(), 32);
+        s.branch_hashes.push_back(b);
+        s.merkle_root = merkle_pair(s.merkle_root, b);
+    }
+
+    // 4. header = version(LE) || prev(LE) || merkle_root || ntime(LE)
+    //             || nbits(LE) || nonce(LE)  -- prevhash arrives BE-display, so
+    //    reverse to internal byte order.
+    auto prevhash_be = ParseHex(job.gbt_prevhash);
+    std::vector<uint8_t> prevhash_le(prevhash_be.rbegin(), prevhash_be.rend());
+
+    s.header.reserve(80);
+    push_u32_le(s.header, job.version);
+    s.header.insert(s.header.end(), prevhash_le.begin(), prevhash_le.end());
+    s.header.insert(s.header.end(), s.merkle_root.data(), s.merkle_root.data() + 32);
+    push_u32_le(s.header, parse_be_hex_u32(ntime));
+    push_u32_le(s.header, parse_be_hex_u32(job.nbits));   // header carries share bits
+    push_u32_le(s.header, parse_be_hex_u32(nonce));
+
+    // 5. DGB-Scrypt PoW digest (scrypt_1024_1_1_256, the ONLY algo V36 validates).
+    //    The vardiff gate's digest when it hashed these exact 80 bytes.
+    if (s.header.size() == 80) {
+        const unsigned char* gate_digest = job.gate_pow.digest_for(s.header.data(), s.header.size());
+        s.pow_hash = gate_digest ? dgb::coin::u256::from_le_bytes(gate_digest)
+                                 : counted_scrypt_pow_hash(s.header.data());
+    }
+    return s;
+}
+
 } // namespace
 
 DGBWorkSource::DGBWorkSource(c2pool::dgb::HeaderChain&     chain,
@@ -271,8 +344,16 @@ bool DGBWorkSource::embedded_chain_serves() const
     // stale (no header for an hour on a 15 s chain), its template is for an
     // old height and prevhash: digibyted's template when bound, else no work
     // (no latch).
-    if (!chain_.tip_hash())
+    // Only a tip whose own PoW the chain verified (template_tip_hash): a
+    // header appended unchecked on the tip is no parent to build on. Told
+    // once while it lasts.
+    if (!chain_.template_tip_hash()) {
+        if (chain_.tip_hash() && tip_state_.exchange(3) != 3)
+            LOG_WARNING << "[DGB-STRATUM] header chain tip " << u256_be_display_hex(*chain_.tip_hash())
+                        << " was appended without its proof of work checked: no work from the header chain "
+                           "until a verified header tops it";
         return false;
+    }
     const uint32_t recent = tip_recent_sec_.load();
     if (recent == 0)
         return true;
@@ -296,17 +377,17 @@ std::string DGBWorkSource::get_current_gbt_prevhash() const
 {
     // The tip block id as GBT-conventional big-endian display hex, drawn from
     // the SAME source as get_current_work_template()'s previousblockhash field
-    // (chain_.tip_hash(), the #216 HeaderChain accessor) through the SAME
-    // u256_be_display_hex formatter -- ONE truthful source, so the dedicated
-    // getter and the assembled template can never silently diverge. Empty
-    // string when the chain carries no real tip hash (tip_hash() == nullopt:
-    // an empty chain, or the block_hash==0 sentinel from the not-yet-wired
-    // embedded P2P header ingest) -- a truthful absence, never a fabricated id.
+    // (chain_.template_tip_hash(): the HeaderChain tip, when its own PoW was
+    // verified) through the SAME u256_be_display_hex formatter -- ONE truthful
+    // source, so the dedicated getter and the assembled template can never
+    // silently diverge. Empty string when the chain carries no verified real
+    // tip hash (an empty chain, the block_hash==0 sentinel, or a tip appended
+    // unchecked) -- a truthful absence, never a fabricated id.
     // The same source choice as the template (embedded_chain_serves): while
     // the embedded chain is behind its tip, the job push follows digibyted's
     // tip, not the syncing chain's.
     if (embedded_chain_serves())
-        if (auto th = chain_.tip_hash()) {
+        if (auto th = chain_.template_tip_hash()) {
             const std::string prev = u256_be_display_hex(*th);
             // digibyted's template for another block for kGbtDisagreeSec:
             // its prevhash, as the template serves it.
@@ -328,6 +409,21 @@ std::string DGBWorkSource::get_current_gbt_prevhash() const
 uint64_t DGBWorkSource::get_work_generation() const
 {
     return work_generation_.load(std::memory_order_relaxed);
+}
+
+void DGBWorkSource::set_merged_mining_manager(c2pool::merged::MergedMiningManager* mm)
+{
+    mm_manager_ = mm;
+    if (!mm) {
+        merged_submit_fn_ = nullptr;
+        return;
+    }
+    merged_submit_fn_ = [mm](const std::string& parent_header_hex, const std::string& parent_coinbase_hex,
+                             const std::vector<std::string>& parent_merkle_branch, const uint256& parent_hash) {
+        if (mm->has_chains())
+            mm->try_submit_merged_blocks(parent_header_hex, parent_coinbase_hex, parent_merkle_branch,
+                                         /*parent_merkle_index=*/0, parent_hash);
+    };
 }
 
 bool DGBWorkSource::has_merged_chain(uint32_t chain_id) const
@@ -500,7 +596,7 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
     bool from_gbt = false;
     bool embedded_behind = false;
     std::shared_ptr<const GbtTip> gbt_body;   // digibyted's reply the header came from (shared, not copied)
-    if (auto th = chain_.tip_hash()) {
+    if (auto th = chain_.template_tip_hash()) {
         // #179: derive the block-template bits from the synced header chain via
         // DigiByte-Core MultiShield V4 (chain_.next_scrypt_bits()), replacing the
         // fabricated diff-1 (0x1d00ffff) that made every won block INVALID and
@@ -1298,52 +1394,14 @@ nlohmann::json DGBWorkSource::mining_submit(
     // whatever the job, and only its share is skipped.
     const bool built_here = !job->frozen_ref.ref_hash.IsNull();
 
-    // 1. coinbase = coinb1 || extranonce1 || extranonce2 || coinb2
-    auto coinb1_bytes = ParseHex(job->coinb1);
-    auto en1_bytes    = ParseHex(extranonce1);
-    auto en2_bytes    = ParseHex(extranonce2);
-    auto coinb2_bytes = ParseHex(job->coinb2);
-
-    std::vector<uint8_t> coinbase;
-    coinbase.reserve(coinb1_bytes.size() + en1_bytes.size()
-                     + en2_bytes.size() + coinb2_bytes.size());
-    coinbase.insert(coinbase.end(), coinb1_bytes.begin(), coinb1_bytes.end());
-    coinbase.insert(coinbase.end(), en1_bytes.begin(),    en1_bytes.end());
-    coinbase.insert(coinbase.end(), en2_bytes.begin(),    en2_bytes.end());
-    coinbase.insert(coinbase.end(), coinb2_bytes.begin(), coinb2_bytes.end());
-
-    // 2. coinbase_txid = sha256d(coinbase) (non-witness txid for the merkle root)
-    uint256 coinbase_txid = Hash(
-        std::span<const uint8_t>(coinbase.data(), coinbase.size()));
-
-    // 3. merkle_root = ascend the frozen stratum merkle branches from the txid.
-    //    Branches are LE-internal bytes (ParseHex+memcpy, NOT SetHex which
-    //    reverses). Keep the parsed branches to hand to the share-mint path.
-    std::vector<uint256> branch_hashes;
-    branch_hashes.reserve(job->merkle_branches.size());
-    uint256 merkle_root = coinbase_txid;
-    for (const auto& branch_hex : job->merkle_branches) {
-        uint256 b;
-        auto bb = ParseHex(branch_hex);
-        if (bb.size() == 32) std::memcpy(b.begin(), bb.data(), 32);
-        branch_hashes.push_back(b);
-        merkle_root = merkle_pair(merkle_root, b);
-    }
-
-    // 4. header = version(LE) || prev(LE) || merkle_root || ntime(LE)
-    //             || nbits(LE) || nonce(LE)  -- prevhash arrives BE-display, so
-    //    reverse to internal byte order.
-    auto prevhash_be = ParseHex(job->gbt_prevhash);
-    std::vector<uint8_t> prevhash_le(prevhash_be.rbegin(), prevhash_be.rend());
-
-    std::vector<uint8_t> header;
-    header.reserve(80);
-    push_u32_le(header, job->version);
-    header.insert(header.end(), prevhash_le.begin(), prevhash_le.end());
-    header.insert(header.end(), merkle_root.data(), merkle_root.data() + 32);
-    push_u32_le(header, parse_be_hex_u32(ntime));
-    push_u32_le(header, parse_be_hex_u32(job->nbits));   // header carries share bits
-    push_u32_le(header, parse_be_hex_u32(nonce));
+    // 1-5. The coinbase, the 80-byte header and its DGB-Scrypt PoW digest
+    //      (build_submit_header).
+    const SubmitHeader built = build_submit_header(*job, extranonce1, extranonce2, ntime, nonce);
+    const std::vector<uint8_t>& coinbase      = built.coinbase;
+    const uint256&              coinbase_txid = built.coinbase_txid;
+    const std::vector<uint256>& branch_hashes = built.branch_hashes;
+    const uint256&              merkle_root   = built.merkle_root;
+    const std::vector<uint8_t>& header        = built.header;
 
     if (header.size() != 80) {
         LOG_WARNING << "[DGB-STRATUM] submit reject (reconstructed header "
@@ -1351,12 +1409,7 @@ nlohmann::json DGBWorkSource::mining_submit(
                     << " job=" << job_id;
         return reject(20, "Malformed header reconstruction");
     }
-
-    // 5. DGB-Scrypt PoW digest (scrypt_1024_1_1_256, the ONLY algo V36 validates).
-    //    The vardiff gate's digest when it hashed these exact 80 bytes.
-    const unsigned char* gate_digest = job->gate_pow.digest_for(header.data(), header.size());
-    dgb::coin::u256 pow_hash = gate_digest ? dgb::coin::u256::from_le_bytes(gate_digest)
-                                           : counted_scrypt_pow_hash(header.data());
+    const dgb::coin::u256& pow_hash = built.pow_hash;
 
     // Expand both compact targets to u256 (compact_to_target SSOT). Fall back to
     // a permissive diff-1 share target for jobs frozen before share_bits was set
@@ -1375,6 +1428,29 @@ nlohmann::json DGBWorkSource::mining_submit(
         for (auto& kv : workers_) {
             if (kv.second.username == username) { kv.second.accepted++; break; }
         }
+    };
+
+    // -- Merged mining (DOGE): submit any aux block THIS submission solves --
+    // Runs once per accepted submission: after the share mint for a share or
+    // a won block whose job carries a frozen ref, and on its own for a won
+    // block whose job carries none (no share is minted from it). A share whose
+    // job carries no frozen ref is refused before it. On the won-block arm it
+    // runs after submit_block_fn_ has returned (main_dgb's hands the block to
+    // the coin P2P relay and to submitblock's own thread, and waits on
+    // neither), so the parent block goes first. Analog of the live-proven
+    // BTC->NMC parent lane (btc work_source.cpp) and p2pool
+    // check_merged_mining. The aux (DOGE) target sits well below the parent
+    // DGB share target, so this runs per accepted share, not only on a won
+    // parent block -- most found DOGE blocks ride ordinary shares.
+    // try_submit_merged_blocks checks the parent hash against each aux target,
+    // rebuilds the AuxPoW proof from the frozen aux header committed in THIS
+    // job's coinbase (keyed by parent hash), and relays via the
+    // CoinBroadcaster. DGB coinb1/coinb2 are witness-free by construction --
+    // correct for the AuxPoW parent-coinbase merkle branch. The submit is
+    // check_merged_mining through merged_submit_fn_ (set_merged_mining_manager
+    // binds the manager's, run while it has chains); empty, it is a no-op.
+    auto submit_merged_blocks = [&]() {
+        check_merged_mining(header, coinbase, job->merkle_branches, pow_hash);
     };
 
     // -- Sharechain mint (#887) --
@@ -1532,41 +1608,7 @@ nlohmann::json DGBWorkSource::mining_submit(
                      << username << " job=" << job_id;
         }
 
-        // ── Merged-mining: submit any aux (DOGE) block THIS share solves ──────
-        // Analog of the live-proven BTC->NMC parent lane (btc work_source.cpp:
-        // 1103-1127) and p2pool check_merged_mining. The aux (DOGE) target sits
-        // far below the parent DGB share target, so this must run per ACCEPTED
-        // SHARE, not only on a won parent block -- most found DOGE blocks ride
-        // ordinary shares. try_submit_merged_blocks self-gates on the aux target
-        // (merged_mining.cpp ~:884), rebuilds the AuxPoW proof from the frozen
-        // aux header committed in THIS job's coinbase (keyed by parent hash), and
-        // relays via the CoinBroadcaster. DGB coinb1/coinb2 are witness-free by
-        // construction -- correct for the AuxPoW parent-coinbase merkle branch.
-        // On the won-block arm this runs AFTER the parent block was already
-        // dispatched (reward invariant preserved). Null manager => no-op.
-        if (mm_manager_ && mm_manager_->has_chains()) {
-            try {
-                std::string parent_header_hex =
-                    HexStr(Span<const uint8_t>(header.data(), 80));
-                std::string parent_coinbase_hex =
-                    HexStr(Span<const uint8_t>(coinbase.data(), coinbase.size()));
-                // dgb::coin::u256 -> core uint256: both hold a 32-byte
-                // little-endian image; serialize pow_hash's limbs LE and read
-                // them back through uint256's LE-vector ctor. The scrypt PoW hash
-                // IS the parent block hash the aux-target gate compares.
-                std::vector<unsigned char> ph_le(32, 0);
-                for (int i = 0; i < 4; ++i)
-                    for (int j = 0; j < 8; ++j)
-                        ph_le[i * 8 + j] =
-                            static_cast<unsigned char>((pow_hash.limb[i] >> (8 * j)) & 0xff);
-                uint256 parent_hash(ph_le);
-                mm_manager_->try_submit_merged_blocks(
-                    parent_header_hex, parent_coinbase_hex,
-                    job->merkle_branches, 0, parent_hash);
-            } catch (const std::exception& e) {
-                LOG_WARNING << "[DGB-MM] try_submit_merged_blocks threw: " << e.what();
-            }
-        }
+        submit_merged_blocks();
     };
 
     switch (klass) {
@@ -1647,11 +1689,13 @@ nlohmann::json DGBWorkSource::mining_submit(
                 LOG_ERROR << "[DGB-STRATUM-BLOCK] submit_block_fn threw: " << e.what();
             }
             if (!reached_network) {
+                dgb::coin::won_block_lost_count().fetch_add(1, std::memory_order_relaxed);
                 LOG_ERROR << "[DGB-STRATUM-BLOCK] WON BLOCK height=" << height
                           << " reached NEITHER P2P relay NOR submitblock RPC -- "
                           << "lost subsidy!";
             }
         } else {
+            dgb::coin::won_block_lost_count().fetch_add(1, std::memory_order_relaxed);
             LOG_ERROR << "[DGB-STRATUM-BLOCK] no submit_block_fn wired -- WON BLOCK"
                       << " height=" << height << " not broadcast -- lost subsidy!";
         }
@@ -1659,11 +1703,13 @@ nlohmann::json DGBWorkSource::mining_submit(
         // #887: the won block is a SHARE too. The dispatch above has already
         // happened, so nothing here can delay, gate or endanger the block
         // submit -- the mint is strictly downstream of it.
-        if (built_here)
+        if (built_here) {
             mint_solved_share(/*won_block=*/true);
-        else
+        } else {
             LOG_WARNING << "[DGB-STRATUM] won block dispatched; its job carries no frozen ref, so no share"
                            " is minted: user=" << username << " job=" << job_id;
+            submit_merged_blocks();
+        }
 
         bump_accepted();
         return nlohmann::json(true);
@@ -1688,6 +1734,62 @@ nlohmann::json DGBWorkSource::mining_submit(
         return reject(23, "Low difficulty share");
     }
 }
+
+void DGBWorkSource::check_merged_mining(const std::vector<uint8_t>& header,
+                                        const std::vector<uint8_t>& coinbase,
+                                        const std::vector<std::string>& merkle_branches,
+                                        const dgb::coin::u256& pow_hash)
+{
+    if (!merged_submit_fn_)
+        return;
+    try {
+        std::string parent_header_hex =
+            HexStr(Span<const uint8_t>(header.data(), 80));
+        std::string parent_coinbase_hex =
+            HexStr(Span<const uint8_t>(coinbase.data(), coinbase.size()));
+        // dgb::coin::u256 -> core uint256: both hold a 32-byte
+        // little-endian image; serialize pow_hash's limbs LE and read
+        // them back through uint256's LE-vector ctor. The scrypt PoW hash
+        // IS the parent block hash the aux-target gate compares.
+        std::vector<unsigned char> ph_le(32, 0);
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 8; ++j)
+                ph_le[i * 8 + j] =
+                    static_cast<unsigned char>((pow_hash.limb[i] >> (8 * j)) & 0xff);
+        uint256 parent_hash(ph_le);
+        merged_submit_fn_(parent_header_hex, parent_coinbase_hex, merkle_branches, parent_hash);
+    } catch (const std::exception& e) {
+        LOG_WARNING << "[DGB-MM] try_submit_merged_blocks threw: " << e.what();
+    } catch (...) {
+        LOG_WARNING << "[DGB-MM] try_submit_merged_blocks threw (non-std)";
+    }
+}
+
+double DGBWorkSource::merged_check_difficulty() const
+{
+    return mm_manager_ && mm_manager_->has_chains() ? mm_manager_->check_difficulty() : 0.0;
+}
+
+// core::StratumSession calls this for an accepted submission that is neither
+// a pool share nor a block, at or above merged_check_difficulty(). It runs
+// mining_submit's merged submit on mining_submit's header, coinbase and
+// scrypt (the gate's digest when it is of these 80 bytes); it mints no share
+// and sends no DGB block.
+void DGBWorkSource::check_merged_submission(const std::string& /*username*/,
+                                            const std::string& extranonce1,
+                                            const std::string& extranonce2,
+                                            const std::string& ntime,
+                                            const std::string& nonce,
+                                            const core::stratum::JobSnapshot* job)
+{
+    if (!job || extranonce1.empty() || !mm_manager_ || !mm_manager_->has_chains())
+        return;
+    const SubmitHeader built = build_submit_header(*job, extranonce1, extranonce2, ntime, nonce);
+    if (built.header.size() != 80)
+        return;
+    check_merged_mining(built.header, built.coinbase, job->merkle_branches, built.pow_hash);
+}
+
 double DGBWorkSource::compute_share_difficulty(
     const std::string& coinb1, const std::string& coinb2,
     const std::string& extranonce1, const std::string& extranonce2,

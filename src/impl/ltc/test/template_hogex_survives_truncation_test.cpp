@@ -516,6 +516,10 @@ TEST(LtcTemplateHogex, MempoolNotCleanedForTipMinesEmptyOnTheTip)
     EXPECT_FALSE(core::coin::template_refusal_code(wd->m_data));
     EXPECT_FALSE(core::coin::template_degraded_code(wd->m_data));
     EXPECT_EQ(wd->m_data["transactions"].size(), 2u);
+    // /local_stats ltc_mempool: the three templates, two of them degraded.
+    const auto st = pool.reject_stats_json();
+    EXPECT_EQ(st["templates_built"].get<uint64_t>(), 3u);
+    EXPECT_EQ(st["template_degraded"], (nlohmann::json{{"mempool-not-cleaned-for-tip", 2}}));
 
     // A late copy of another block cleaned after the tip's.
     clean_for(pool, synthetic_header(3));

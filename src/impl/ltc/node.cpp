@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "node.hpp"
 #include <future>
+#include <span>
 #include <thread>
 
 #include "share_tx_refs.hpp"
@@ -162,12 +163,30 @@ void NodeImpl::send_ping(peer_ptr peer)
 void NodeImpl::connected(std::shared_ptr<core::Socket> socket)
 {
     auto addr = socket->get_addr();
-    bool is_outbound = m_pending_outbound.erase(addr) > 0;
+    // Our dial is pending under the address it was made for: for a HOST:PORT
+    // name that is the name (the socket's dial target, core/factory.hpp), not
+    // the endpoint it landed on. Only that entry is this link's: an entry
+    // under the endpoint belongs to another dial to it, still in flight.
+    const NetService dialed = socket->dial_target().value_or(addr);
+    bool is_outbound = m_pending_outbound.erase(dialed) > 0;
 
     // Reject banned peers
     if (is_banned(addr))
     {
+        // A name we dialed that landed on a banned endpoint takes its ban.
+        if (is_outbound)
+            ban_name_with(dialed, addr);
         LOG_INFO << "[Pool] Rejecting connection from banned peer " << addr.to_string();
+        socket->close();
+        return;
+    }
+
+    // Our dial that landed on an endpoint which already has a link keeps that
+    // link (pool/peer_link_rule.hpp landed_on_live_link).
+    if (is_outbound && ::pool::link::landed_on_live_link(m_link_records, m_connections, m_peers, addr, dialed))
+    {
+        LOG_INFO << "[Pool] Dial " << dialed.to_string() << " landed on " << addr.to_string()
+                 << ", which already has a link: closed";
         socket->close();
         return;
     }
@@ -179,7 +198,11 @@ void NodeImpl::connected(std::shared_ptr<core::Socket> socket)
         m_outbound_addrs.insert(addr);
 
     auto peer = m_connections[addr];
-    send_version(peer);
+    // Links from some IPs get our version once they are kept
+    // (pool/peer_link_rule.hpp version_waits).
+    peer->m_version_waits = !is_outbound && m_link_records.version_waits(addr.address());
+    if (!peer->m_version_waits)
+        send_version(peer);
 }
 
 void NodeImpl::note_disconnect_for_reject_marks(const NetService& service, const std::string& reason,
@@ -232,6 +255,12 @@ void NodeImpl::error(const boost::system::error_code& ec, const NetService& serv
 
 void NodeImpl::error(const message_error_type& err, const NetService& service, const std::source_location where)
 {
+    // One-link records (pool/peer_link_rule.hpp): an early end of our dial,
+    // or a python link that ended unanswered.
+    const auto link_nonce = ::pool::link::nonce_at(m_peers, service);
+    ::pool::link::on_link_error(m_link_records, m_connections, m_peers, m_outbound_addrs, service,
+                                err, std::time(nullptr));
+
     // A peer-initiated drop right after we pushed OUR OWN shares may be the
     // canonical bad-share abort. Only that case holds those shares off
     // RE-broadcast, for a TTL. Nothing here ever affects serving them.
@@ -250,7 +279,8 @@ void NodeImpl::error(const message_error_type& err, const NetService& service, c
     m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
 
     // Clean outbound tracking before base removes the peer
-    m_pending_outbound.erase(service);
+    // m_pending_outbound stays: connected() took this link's own entry, and
+    // one still under this address is another dial in flight to it.
     m_outbound_addrs.erase(service);
     publish_peer_info_snapshot();   // IO thread: refresh after peer removal
 
@@ -270,18 +300,40 @@ void NodeImpl::error(const message_error_type& err, const NetService& service, c
         }
     }
 
+    ::pool::link::after_link_removed(m_link_records, m_peers, link_nonce, std::time(nullptr));
     base_t::error(err, service, where);
+}
+
+// A dial that ended without a socket never reaches connected(), error() or
+// close_connection(). Its address (the HOST:PORT name for a name dial) leaves
+// m_pending_outbound here, and backs off as an early end does (30 s doubling
+// to 30 min, 120 s at most for a bootstrap / --sharechain-addnode address), so
+// the dial loop dials it again once that runs out, an addnode peer that was
+// down at start included. m_outbound_addrs is cleared only when no connection
+// to the address is live. IO thread, as error().
+void NodeImpl::connect_failed(const NetService& addr)
+{
+    m_link_records.early_end(addr, std::time(nullptr));
+    const bool was_pending = m_pending_outbound.erase(addr) > 0;
+    const bool was_outbound = !m_connections.contains(addr) && m_outbound_addrs.erase(addr) > 0;
+    if (was_outbound)
+        publish_peer_info_snapshot();
+    if (was_pending)
+        LOG_DEBUG_POOL << "[Pool] Outbound dial to " << addr.to_string()
+                       << " failed; it is dialed again once its backoff runs out";
 }
 
 void NodeImpl::close_connection(const NetService& service)
 {
+    const auto link_nonce = ::pool::link::nonce_at(m_peers, service);
     // Every caller of close_connection is a close WE decided on (ban,
     // duplicate/self swap, misfit or pre-3601 sender, remembered-tx cap, admin
     // drop). The peer rejected nothing, so nothing we pushed it is marked.
     // (dba0be63d marked here too.)
     m_own_share_rejects.forget_peer(service);
 
-    m_pending_outbound.erase(service);
+    // m_pending_outbound stays: connected() took this link's own entry, and
+    // one still under this address is another dial in flight to it.
     m_outbound_addrs.erase(service);
 
     // Drop stale nonce->peer entries for this endpoint (parity with error()).
@@ -312,6 +364,7 @@ void NodeImpl::close_connection(const NetService& service)
     }
 
     base_t::close_connection(service);
+    ::pool::link::after_link_removed(m_link_records, m_peers, link_nonce, std::time(nullptr));
     publish_peer_info_snapshot();   // IO thread: refresh after close
 }
 
@@ -327,7 +380,7 @@ void NodeImpl::send_version(peer_ptr peer)
 {
     auto rmsg = ltc::message_version::make_raw(
         m_tracker.m_params->advertised_protocol_version,  // advertise our V36 capability, NOT the accept-floor (handle_version:328 keeps floor)
-        1,                                    // services
+        ::pool::link::OUR_SERVICES,         // services: c2pool + one-link rule (pool/peer_link_rule.hpp)
         addr_t{1, peer->addr()},              // addr_to (the remote)
         addr_t{1, NetService{"0.0.0.0", m_tracker.m_params->p2p_port}}, // addr_from (us)
         m_nonce,
@@ -365,6 +418,8 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
         {
                 LOG_WARNING << "[Pool] was connected to self";
                 ban_self_connection(peer->addr());
+                // A name we dialed resolves to this node: it is held with the host.
+                ::pool::link::ban_self_name(*this, peer);
                 return std::nullopt;
         }
 
@@ -391,30 +446,30 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
             throw std::runtime_error("peer protocol too old");
         }
 
-        // Duplicate-nonce policy: REPLACE-OLD (accept-then-drop busy-loop fix).
-        // A peer redialing with the same (per-process) nonce is signalling its
-        // previous connection is gone from its side. The existing m_peers entry is
-        // very likely a half-dead connection we have not yet timed out (up to
-        // PEER_TIMEOUT_TIME away). Silently dropping the NEW dial — the pre-fix
-        // behaviour — wastes the accepted socket and forces the peer into a ~3s
-        // redial busy-loop, starving it of the bulk chain download it is asking
-        // for. Instead close the stale connection and accept the newest one, so a
-        // behind/fresh peer is actually served. Logged at INFO with the reason.
-        if (auto dup = m_peers.find(msg->m_nonce); dup != m_peers.end())
-        {
-                NetService old_addr = dup->second ? dup->second->addr() : NetService{};
-                LOG_INFO << "[Pool] Replacing stale duplicate connection for peer "
-                         << msg->m_addr_from.m_endpoint.to_string()
-                         << " (nonce match): closing previous " << old_addr.to_string()
-                         << ", accepting new " << peer->addr().to_string();
-                m_peers.erase(dup);
-                m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
-                if (old_addr != peer->addr())
-                        close_connection(old_addr);
-        }
+        // A node whose links to us end unacknowledged: we dial it instead
+        // (pool/peer_link_rule.hpp take_over).
+        if (::pool::link::take_over(m_link_records, m_peers, peer, msg->m_nonce, std::time(nullptr),
+                                    [this](const NetService& a) { return m_connections.contains(a) || m_pending_outbound.contains(a); },
+                                    [this](const NetService& a) { return !is_banned(a); },
+                                    [this](const NetService& a) { m_pending_outbound.insert(a); core::Client::connect(a); }))
+            return std::nullopt;
+
+        // One link per peer node (pool/peer_link_rule.hpp). A python peer keeps
+        // the old link, as p2pool p2p.py handle_version does; a c2pool peer with
+        // the rule keeps the link dialed by the lower nonce (the new one when both
+        // links run the same way); a c2pool peer without it keeps the new one.
+        if (::pool::link::refuse_duplicate(m_link_records, m_peers, m_outbound_addrs, peer,
+                                           m_nonce, msg->m_nonce, msg->m_services,
+                                           [this](const NetService& a) { close_connection(a); }))
+            return std::nullopt;
+        m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
+
+        if (std::exchange(peer->m_version_waits, false))
+            send_version(peer);
 
         peer->m_nonce = msg->m_nonce;
         m_peers[peer->m_nonce] = peer;
+        ::pool::link::on_handshake(m_link_records, m_outbound_addrs, peer, peer->m_nonce);
         m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
         publish_peer_info_snapshot();   // IO thread: refresh the display snapshot
         // A new peer has been asked for none of the parents we are missing.
@@ -1586,26 +1641,49 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint
             return {};
     }
 
-    // Collect transactions that the peer doesn't know about
-    std::set<uint256> needed_txs;
+    // Per-peer remembered-tx cap, send side (ltc::remember_send_plan): the
+    // remember_tx below stays strictly under Peer::MAX_REMEMBER_TX_SEND, each
+    // tx charged as the receiver charges it. Only the longest prefix of
+    // `shares` that fits is sent. `shares` runs child first (broadcast_share,
+    // readvertise), so the prefix keeps the newest shares; the shares past it
+    // are not pushed, and a peer fetches them with sharereq.
+    //
+    // The prefix counts only this call's txs. The remember_tx, the shares and
+    // the forget_tx below go out in order on one io thread, so nothing this
+    // node sent stays remembered at the peer between calls. A remember_tx kept
+    // standing at the peer (DASH send_standing_remember is one) is not counted
+    // here, and with one in place a receiver capped at 2,500,000 bytes could be
+    // exceeded.
+    std::vector<std::span<const uint256>> per_share_refs;
+    per_share_refs.reserve(shares.size());
     for (auto& share : shares)
     {
+        std::span<const uint256> refs;
         share.invoke([&](auto* obj) {
-            // The list is nested in m_tx_info on v17/v33 and absent on v34+;
-            // probing obj->m_new_transaction_hashes directly (as this used to)
-            // matches NO share variant, which made the whole forwarding block
-            // below unreachable. See impl/ltc/share_tx_refs.hpp.
-            const auto* new_txs = ltc::new_tx_hashes(obj);
-            if (new_txs == nullptr)
-                return;
-            for (const auto& th : *new_txs)
-            {
-                if (!peer->m_remote_txs.count(th) &&
-                    !peer->m_remembered_txs.count(th))
-                    needed_txs.insert(th);
-            }
+            if (const auto* new_txs = ltc::new_tx_hashes(obj))
+                refs = *new_txs;
         });
+        per_share_refs.push_back(refs);
     }
+    const auto plan = ltc::remember_send_plan(*peer, m_known_txs, per_share_refs);
+    if (plan.fits < shares.size())
+    {
+        static int cap_log = 0;
+        if (cap_log++ % 20 == 0)
+            LOG_WARNING << "[send_shares] withholding " << (shares.size() - plan.fits)
+                        << " share(s) from " << peer->addr().to_string()
+                        << " this round: their txs would reach "
+                        << ltc::Peer::MAX_REMEMBER_TX_SEND
+                        << " remembered bytes at the peer";
+        shares.erase(shares.begin() + static_cast<std::ptrdiff_t>(plan.fits), shares.end());
+        if (shares.empty())
+            return {};
+    }
+
+    // The txs of the shares sent that the peer needs (ltc::remember_send_plan;
+    // the list is nested in m_tx_info on v17/v33 and absent on v34+, see
+    // impl/ltc/share_tx_refs.hpp).
+    const std::set<uint256>& needed_txs = plan.needed;
 
     // Send remember_tx for txs the peer needs
     if (!needed_txs.empty())
@@ -1855,6 +1933,26 @@ void NodeImpl::notify_local_share(const uint256& share_hash)
     }
 
     // Trigger async think() — will pick up the local share through scoring.
+    // The think goes through kick_think() (the caller may be the HTTP
+    // JSON-RPC thread, mining.submit).
+    kick_think();
+}
+
+void NodeImpl::kick_think()
+{
+    if (m_context != nullptr && !m_context->get_executor().running_in_this_thread()) {
+        m_think_kicks_posted.fetch_add(1, std::memory_order_relaxed);
+        boost::asio::post(*m_context, [this]() {
+            try {
+                run_think();
+            } catch (const std::exception& e) {
+                LOG_ERROR << "[kick_think] posted run_think threw: " << e.what();
+            } catch (...) {
+                LOG_ERROR << "[kick_think] posted run_think threw unknown";
+            }
+        });
+        return;
+    }
     run_think();
 }
 
@@ -2705,6 +2803,9 @@ void NodeImpl::start_outbound_connections()
             // Skip if already connected, already dialing, or banned
             if (m_connections.contains(ap.addr) || m_pending_outbound.contains(ap.addr) || is_banned(ap.addr))
                 continue;
+            // A node we already hold, or an address backed off (pool/peer_link_rule.hpp).
+            if (::pool::link::dial_held(m_link_records, m_peers, ap.addr, std::time(nullptr)))
+                continue;
             // A peer refused as too old for share version 3601: not redialed
             // for an hour (it is not banned).
             if (auto old = m_pre_3601_until.find(ap.addr);
@@ -3430,8 +3531,9 @@ void NodeImpl::clean_tracker()
 
     // Skip if think() is already in flight — the 5s timer will retry.
     // Taking the slot is one compare-exchange (it blocks think() re-entry
-    // during clean): a run_think() from another thread (the HTTP submit path)
-    // cannot take it between a check and a store.
+    // during clean); no run_think() can take it between a check and a store.
+    // run_think() runs on the io thread (kick_think() posts the HTTP submit
+    // path's think there); the slot protocol holds from any thread.
     if (!ltc::think::acquire_clean_slot(m_think_running)) {
         m_clean_running.store(false);
         return;
@@ -3460,6 +3562,9 @@ void NodeImpl::clean_tracker()
       // set), captured from Step-1's think() result and consulted by Step-2's head
       // GC so a head we are ACTIVELY downloading toward is not purged mid-catch-up.
       std::set<uint256> desired_parents;
+      // Head GC: the dead heads of Step-1's own think() (the same result its
+      // top-5 comes from), never run_think's.
+      std::map<uint256, ltc::TrackerThinkResult::DeadHead> dead_heads;
       // [CLEAN] pass line: the exclusive hold, timed with steady_clock from the
       // lock taken to its release (the guard below is destroyed just before
       // the lock is, on every exit from the scope).
@@ -3512,6 +3617,7 @@ void NodeImpl::clean_tracker()
                 std::chrono::steady_clock::now() - think_t0).count();
 
             m_last_top5_heads = std::move(result.top5_heads);
+            dead_heads = std::move(result.dead_heads);
 
             // #25(B): snapshot the parents think() still wants for Step-2's GC.
             for (const auto& [peer, hash] : result.desired)
@@ -3560,8 +3666,10 @@ void NodeImpl::clean_tracker()
                 ltc::HeadGcInput gc;
                 gc.now = now_sec;
 
-                // Guard 1: top-5 scored heads (p2pool node.py:363).
+                // Guard 1: top-5 scored heads (p2pool node.py:363), unless dead
+                // (head GC: Step-1 think's dead_heads).
                 gc.in_top5 = top5_set.count(head_hash) != 0;
+                gc.dead = m_head_gc_enabled && dead_heads.count(head_hash) != 0;
 
                 // Guard 1b (c2pool restart-reorg): converging challenger segment.
                 // Its verified height is below CHAIN_LENGTH so it is never in the
@@ -3616,6 +3724,14 @@ void NodeImpl::clean_tracker()
 
                 if (ltc::head_retained(gc)) continue;
 
+                if (gc.in_top5 && gc.dead) {
+                    const auto& d = dead_heads.at(head_hash);
+                    LOG_INFO << "[HEAD-GC] head=" << head_hash.GetHex().substr(0, 16)
+                             << " work_below=" << d.work_below
+                             << " age_ts=" << d.age_ts << "s age_seen=" << d.age_seen << "s"
+                             << " (N=" << ltc::kHeadGcDepth << ", T=" << ltc::kHeadGcAge
+                             << "): dead, not top-5 protected, removed";
+                }
                 to_remove.push_back(head_hash);
             }
 
@@ -3727,19 +3843,6 @@ void NodeImpl::clean_tracker()
         size_t total_heads = chain.get_heads().size();
         size_t verified_heads = verified.get_heads().size();
         size_t total_tails = chain.get_tails().size();
-
-        // Count c2pool's own shares in verified vs total
-        int local_in_chain = 0, local_in_verified = 0;
-        int total_in_chain = 0;
-        for (auto& [head_hash, tail_hash] : chain.get_heads()) {
-            auto height = chain.get_height(head_hash);
-            total_in_chain += height;
-            // Check if this head is in verified
-            if (verified.contains(head_hash)) {
-                // Walk backward and count local shares
-                // (expensive — only sample first 50)
-            }
-        }
 
         static int diag_count = 0;
         if (diag_count++ % 6 == 0) { // every 30s (5s * 6)
@@ -3885,6 +3988,7 @@ nlohmann::json NodeImpl::admin_dial_peer(const std::string& host, uint16_t port)
     if (host.empty() || port == 0)
         return {{"ok", false}, {"error", "host and port required"}};
     NetService addr(host, port);
+    m_link_records.pin(addr);   // an operator's peer: backoff cap 120 s
     if (m_connections.contains(addr))
         return {{"ok", true}, {"action", "dial"}, {"target", addr.to_string()},
                 {"note", "already connected"}};

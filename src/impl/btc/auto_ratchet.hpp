@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include <atomic>
+#include <mutex>
 
 // AutoRatchet: autonomous share version transition state machine.
 //
@@ -74,14 +75,21 @@ public:
         last_minted_version_.store(state_ == RatchetState::VOTING ? target_version_ - 1 : target_version_);
     }
 
-    RatchetState state() const { return state_; }
+    RatchetState state() const
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        return state_;
+    }
     int64_t target_version() const { return target_version_; }
 
-    /// The share version this node mints now: the version get_share_version
-    /// last returned (it is called for every job and every mint), read
-    /// without stepping the ratchet and safe from any thread. Not the state
-    /// alone: CONFIRMED mints the current version while a full window votes
-    /// below the deactivation threshold, ACTIVATED does with no chain.
+    /// The share version this node mints now, read without stepping the
+    /// ratchet and safe from any thread: the version get_share_version last
+    /// returned for a best share in the chain (it is called for every job
+    /// and every mint); before the first such call, what the loaded state
+    /// mints. A call with a null best share or one not in the chain (the
+    /// start-up warm-up) leaves it unchanged. Not the state alone: CONFIRMED
+    /// mints the current version while a full window votes below the
+    /// deactivation threshold.
     int64_t mint_version_peek() const
     {
         return last_minted_version_.load(std::memory_order_relaxed);
@@ -96,8 +104,17 @@ public:
         ShareTracker& tracker,
         const uint256& best_share_hash)
     {
+        // One caller at a time: the job builds call this under the SHARED
+        // tracker lock (several threads at once), the mint under the
+        // exclusive one; the state transitions and counters it writes are
+        // guarded here, not by the tracker lock.
+        std::lock_guard<std::mutex> lk(mu_);
         auto v = compute_share_version(tracker, best_share_hash);
-        last_minted_version_.store(v.first, std::memory_order_relaxed);
+        // A call with no best share in the chain (start-up warm-up, an empty
+        // chain) mints nothing: it leaves the peek at what the state or the
+        // last real mint says.
+        if (!best_share_hash.IsNull() && tracker.chain.contains(best_share_hash))
+            last_minted_version_.store(v.first, std::memory_order_relaxed);
         return v;
     }
 
@@ -317,6 +334,7 @@ private:
     std::string state_file_;
     int64_t target_version_;
     std::atomic<int64_t> last_minted_version_{35};   // mint_version_peek
+    mutable std::mutex mu_;                          // the state and its counters (get_share_version)
     RatchetState state_ = RatchetState::VOTING;
     int64_t activated_at_ = 0;
     int32_t activated_height_ = 0;

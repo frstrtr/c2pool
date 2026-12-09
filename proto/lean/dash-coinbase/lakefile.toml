@@ -1,0 +1,22 @@
+name = "dashcoinbase"
+version = "0.1.0"
+defaultTargets = ["DashSpec", "Challenge"]
+
+# Closed part: the reference model and the oracle codec (spec/challenge,
+# operator-signed; proof writers do not edit it). The static facet of DashSpec
+# is what the differential fuzzer links.
+[[lean_lib]]
+name = "DashSpec"
+srcDir = "spec/challenge"
+roots = ["DashSpec", "Mutants"]
+
+# Closed part: the theorem statements, every proof `sorry`.
+[[lean_lib]]
+name = "Challenge"
+srcDir = "spec/challenge"
+
+# The proofs, the only writable part. Helper modules live under
+# spec/solution/Solution/.
+[[lean_lib]]
+name = "Solution"
+srcDir = "spec/solution"

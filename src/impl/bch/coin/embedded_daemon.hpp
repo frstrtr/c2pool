@@ -271,7 +271,7 @@ public:
     /// A P2P peer connection issues NO qm/control op, so VM300 stays read-only.
     /// p2pool-merged-v36 surface: NONE (local SPV header state only).
     void start_ibd(const NetService& peer) {
-        m_chain.init();               // genesis/checkpoint origin (network-free)
+        init_chain();                 // genesis/checkpoint origin; throws when it cannot open
         assemble();                   // ABLA loop + CoinNode seam (network-free)
         wire_chain_ingest();          // new_headers --> HeaderChain (height advance)
         pin_cold_start_anchor();      // operator-approved floor-equivalent anchor
@@ -302,7 +302,7 @@ public:
     /// The anchor hash is the SAME static record run() pins (no new VM read).
     /// p2pool-merged-v36 surface: NONE (local SPV + ABLA budget only).
     void start_ibd_near_tip(const NetService& peer) {
-        m_chain.init();               // genesis/checkpoint origin (network-free)
+        init_chain();                 // genesis/checkpoint origin; throws when it cannot open
         // Seed the header origin at the operator-approved BCHN anchor so the
         // sync covers only anchor -> tip (a handful of blocks), letting the ABLA
         // feed actually fold real block sizes within one harness run.
@@ -316,9 +316,10 @@ public:
         bind_locator_provider();      // ContinueSync uses HeaderChain back-off locator
     }
 
-    /// Open the header chain: the stored one under <state_dir> when given (a
-    /// store another process still holds is retried 5 x 2 s, then refused, like
-    /// LTC's), else the in-memory genesis/checkpoint origin.
+    /// Open the header chain: the stored one under <state_dir> when given, else
+    /// the in-memory genesis/checkpoint origin. A store held by another open is
+    /// retried 5 x 2 s, then refused (like LTC's); any other failure (a read
+    /// error, a store that cannot be set aside) is refused at once.
     void init_chain() {
         for (int attempt = 1;; ++attempt) {
             if (m_chain.init()) {
@@ -328,11 +329,19 @@ public:
                          << ", tip height=" << m_chain.height();
                 return;
             }
+            if (!m_chain.init_lock_held()) {
+                const std::string why = m_chain.stored_chain_verdict();
+                throw std::runtime_error("bch::EmbeddedDaemon: the header store under '"
+                                         + m_state_dir + "' cannot be used ("
+                                         + (why.empty() ? std::string("it cannot be opened or set aside")
+                                                        : why)
+                                         + ")");
+            }
             if (attempt >= 5)
                 throw std::runtime_error("bch::EmbeddedDaemon: the header store under '"
-                                         + m_state_dir + "' cannot be opened"
-                                         " (store locked, or it cannot be set aside or removed)");
-            LOG_WARNING << "[EMB-BCH] header store open failed (attempt " << attempt
+                                         + m_state_dir + "' is held by another open: "
+                                         + core::LevelDBStore::held_advice());
+            LOG_WARNING << "[EMB-BCH] header store held by another open (attempt " << attempt
                         << "/5) -- retrying in 2 s";
             std::this_thread::sleep_for(std::chrono::seconds(2));
         }

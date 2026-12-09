@@ -697,18 +697,65 @@
             return difficulty * DUMB_SCRYPT_DIFF / VARDIFF_TARGET_SECONDS;
         }
         
+        // BEGIN c2pBanners (same copy in dashboard.html and miners.html)
+        // c2pObserveTip(hash): record /web/best_share_hash; c2pTipLive() is true
+        // when this page saw the share chain tip change within the last 15 min.
+        // The first hash seen is only a baseline, a null hash never counts.
+        function c2pObserveTip(hash) {
+            var t = window.__c2pTip || (window.__c2pTip = { hash: null, changedAt: 0 });
+            if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash) || /^0+$/.test(hash)) return;
+            if (t.hash !== null && t.hash !== hash) t.changedAt = Date.now();
+            t.hash = hash;
+        }
+        function c2pTipLive() {
+            var t = window.__c2pTip;
+            return !!(t && t.changedAt > 0 && Date.now() - t.changedAt <= 900000);
+        }
+        // c2pBanners(local_stats, global_stats) -> [{text, kind}] with kind
+        // 'warn' or 'notice'. Notices come from local_stats.notices. A node
+        // built before notices existed sends the no-miners line as a warning;
+        // while the share chain has hashrate (global_stats.pool_hash_rate > 0)
+        // and its tip moved recently (c2pTipLive) that line is shown as a
+        // notice instead.
+        function c2pBanners(local_stats, global_stats) {
+            var LEGACY_IDLE = 'No miners connected \u2014 pool is idle';
+            var NOTICE_IDLE = 'No miners on this node \u2014 the pool is active on other nodes. ' +
+                'Connect a miner to this node\'s stratum port to mine through it.';
+            var poolHr = global_stats ? Number(global_stats.pool_hash_rate) : 0;
+            var active = isFinite(poolHr) && poolHr > 0 && c2pTipLive();
+            var ls = local_stats || {};
+            var notices = Array.isArray(ls.notices) ? ls.notices.slice() : [];
+            var out = [];
+            (Array.isArray(ls.warnings) ? ls.warnings : []).forEach(function(w) {
+                if (w === LEGACY_IDLE && active) {
+                    if (notices.indexOf(NOTICE_IDLE) < 0) notices.push(NOTICE_IDLE);
+                    return;
+                }
+                out.push({ text: String(w), kind: 'warn' });
+            });
+            notices.forEach(function(n) { out.push({ text: String(n), kind: 'notice' }); });
+            return out;
+        }
+        // END c2pBanners
+
         // Load miners data (grouped by address) - using stratum_stats for real connected miners
         function loadMiners() {
             d3.json('../local_stats', function(local_stats) {
                 if (!local_stats) return;
                 
-                // Display warnings
-                d3.select('#warnings').selectAll('p').remove();
-                if (local_stats.warnings && local_stats.warnings.length > 0) {
-                    d3.select('#warnings').selectAll().data(local_stats.warnings).enter().append('p')
-                        .text(function(w){ return '⚠️ Warning: ' + w })
-                        .attr('style', 'color:#dc3545;border:1px solid #dc3545;background:rgba(220,53,69,0.1);padding:10px;border-radius:5px;margin-bottom:8px;font-weight:bold;');
-                }
+                // Display warnings (red) and notices (neutral). See c2pBanners.
+                d3.json('../web/best_share_hash', function(h) { c2pObserveTip(h); });
+                d3.json('../global_stats', function(global_stats) {
+                    d3.select('#warnings').selectAll('p').remove();
+                    var banners = c2pBanners(local_stats, global_stats);
+                    if (banners.length > 0) {
+                        d3.select('#warnings').selectAll().data(banners).enter().append('p')
+                            .text(function(b){ return b.kind === 'notice' ? '\u2139\uFE0F ' + b.text : '⚠️ Warning: ' + b.text; })
+                            .attr('style', function(b){ return b.kind === 'notice'
+                                ? 'color:inherit;border:1px solid rgba(108,117,125,0.6);background:rgba(108,117,125,0.12);padding:10px;border-radius:5px;margin-bottom:8px;'
+                                : 'color:#dc3545;border:1px solid #dc3545;background:rgba(220,53,69,0.1);padding:10px;border-radius:5px;margin-bottom:8px;font-weight:bold;'; });
+                    }
+                });
                 
                 var attempts_to_share = local_stats.attempts_to_share || 0;
                 

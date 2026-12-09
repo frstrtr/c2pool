@@ -148,7 +148,9 @@ DogePayouts doge_merged_payouts(TrackerT& tracker, const uint256& best, uint32_t
     // address) gets a placeholder of its own, so its amount is never merged
     // with an explicit DOGE address's before the split.
     // A vote-35 P2SH key (the V35 parent-key rule) arrives tagged already: it
-    // is the placeholder itself.
+    // is the placeholder itself. The donation's own key (the combined
+    // donation P2SH, a donate pick) is the merged donation, never split half
+    // to the owner.
     std::function<std::vector<unsigned char>(const std::vector<unsigned char>&)> resolve;
     if (p2sh_split)
         resolve = [split = c2pool::merged::p2sh_split_resolver(
@@ -157,6 +159,8 @@ DogePayouts doge_merged_payouts(TrackerT& tracker, const uint256& best, uint32_t
                       const std::vector<unsigned char>& key) -> std::vector<unsigned char> {
             if (c2pool::merged::p2sh_split_detail::is_tagged(key))
                 return key;
+            if (c2pool::merged::is_merged_donation_output(key))
+                return c2pool::merged::merged_donation_script();
             return split(key);
         };
     // The split routes a - floor(a/2) >= 1 of every placeholder amount a >= 1 to

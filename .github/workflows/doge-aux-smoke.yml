@@ -18,6 +18,36 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+    # Not run when every changed file is outside the LTC/DOGE build: other
+    # coins' sources and entrypoints, docs and UI. Push runs always run.
+    paths-ignore:
+      - 'src/impl/bch/**'
+      - 'src/impl/btc/**'
+      - 'src/impl/bip110/**'
+      - 'src/impl/dash/**'
+      - 'src/impl/dgb/**'
+      - 'src/impl/xmr/**'
+      - 'src/c2pool/main_bch*'
+      - 'src/c2pool/main_btc*'
+      - 'src/c2pool/main_bip110*'
+      - 'src/c2pool/main_dash*'
+      - 'src/c2pool/main_dgb*'
+      - 'src/c2pool/main_xmr*'
+      - 'src/c2pool/bch_*'
+      - 'src/c2pool/btc_*'
+      - 'src/c2pool/bip110_*'
+      - 'src/c2pool/dash_*'
+      - 'src/c2pool/dgb_*'
+      - 'src/c2pool/xmr_*'
+      - 'tests/gates/bch*'
+      - 'tests/gates/btc*'
+      - 'tests/gates/bip110*'
+      - 'tests/gates/dash*'
+      - 'tests/gates/dgb*'
+      - 'docs/**'
+      - 'web-static/**'
+      - 'ui/**'
+      - '**/*.md'
 
 env:
   # Fail-fast on a stalled git HTTP transfer instead of hanging to the job
@@ -37,7 +67,7 @@ concurrency:
 jobs:
   doge-aux-smoke:
     name: DOGE AuxPoW smoke — embedded per-coin gtests
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-heavy"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
     # ccache for the gate's from-source c2pool build: cmake reads
     # CMAKE_<LANG>_COMPILER_LAUNCHER from the env as cache-var defaults, so the
     # tests/gates/*.sh entrypoint stays untouched. Cache = runner-persistent
@@ -45,6 +75,8 @@ jobs:
     env:
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      # Build parallelism of the gate entrypoint on a c2pool-build runner.
+      GATE_BUILD_JOBS: '8'
     steps:
       - uses: actions/checkout@v6
 

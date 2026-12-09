@@ -67,6 +67,7 @@ void expect_txid_meets_share_target(const char* hex)
         EXPECT_LE(pow, target) << "derived coinbase txid " << txid.GetHex()
                                << " does not reproduce the share's PoW";
     });
+    share.destroy();
 }
 
 } // namespace
