@@ -9,6 +9,7 @@
 #include "idle_progress_gate.hpp"
 #include "local_addr.hpp"        // LocalAddrTable, SelfNonceRegistry (self-advertise)
 
+#include <chrono>
 #include <memory>
 
 #include <boost/asio.hpp>
@@ -120,13 +121,31 @@ private:
     bool m_eviction_enabled{true};
     NetService m_target_addr;
     bool m_reconnect_enabled = false;
+    // One dial at a time: the dials started and not yet ended (connected() /
+    // connect_failed() end one each). A TCP connect to a host that never
+    // answers stays in SYN-SENT for the kernel's SYN retries (~127 s by
+    // default), longer than the reconnect tick; a tick that dialed anyway
+    // stacked connects, and each pending connect also kept a driver its owner
+    // had dropped alive, so that driver kept redialing. When the latest dial
+    // is older than DIAL_IN_FLIGHT_MAX the tick dials again (a completion that
+    // never reported must not stop redials); counting, not a flag, so the end
+    // of the older dial does not count as the end of the newer one.
+    static constexpr std::chrono::seconds DIAL_IN_FLIGHT_MAX{180};
+    int m_dials_in_flight = 0;
+    std::chrono::steady_clock::time_point m_dial_started{};
+    // stop(): the owner dropped this driver; no dial starts, a dial that still
+    // completes is closed.
+    bool m_stopped = false;
+    int m_reconnect_interval_sec = 30;
     bool m_handshake_complete = false;
     std::string m_chain_label = "CoinP2P";
     // BIP 152 compact block state
     bool m_peer_supports_cmpct{false};
     uint64_t m_peer_cmpct_version{0};
     bool m_peer_wants_cmpct_announce{false};
-    // BIP 339 wtxidrelay state
+    // BIP 339 wtxidrelay state: we sent wtxidrelay (to a 70016 peer, before
+    // verack); the peer sent its own before its verack.
+    bool m_sent_wtxidrelay{false};
     bool m_peer_wtxidrelay{false};
     // Peer metadata from version message
     uint64_t m_peer_services{0};
@@ -240,28 +259,57 @@ public:
     {
     }
 
-    /// Connect with automatic reconnection on failure/disconnect (30s interval).
+    /// Connect with automatic reconnection on failure/disconnect (every
+    /// m_reconnect_interval_sec, 30 s). A tick dials only when no dial is in
+    /// flight.
     void connect(NetService addr)
     {
+        if (m_stopped) return;
         m_target_addr = addr;
         m_reconnect_enabled = true;
-        core::Factory<core::Client>::connect(addr);
+        start_dial();
 
-        // Periodic reconnect check: if m_peer is null, try again
+        // Periodic reconnect check: if m_peer is null and no dial is pending, try again
         m_reconnect_timer = std::make_unique<core::Timer>(m_context, true);
-        m_reconnect_timer->start(30, [this]() {
-            if (!m_peer && m_reconnect_enabled) {
+        m_reconnect_timer->start(m_reconnect_interval_sec, [this]() {
+            if (!m_peer && m_reconnect_enabled && !m_stopped && !dial_in_flight()) {
                 LOG_INFO << "" << "[" << m_chain_label << "] Reconnecting to " << m_target_addr.to_string() << "...";
-                core::Factory<core::Client>::connect(m_target_addr);
+                start_dial();
             }
         });
     }
 
+    /// The owner drops this driver: no further dial (a pending connect can
+    /// still hold it alive until it completes, and is then closed).
+    void stop()
+    {
+        m_stopped = true;
+        m_reconnect_enabled = false;
+        m_reconnect_timer.reset();
+    }
+
+    bool dial_in_flight() const
+    {
+        return m_dials_in_flight > 0
+            && std::chrono::steady_clock::now() - m_dial_started < DIAL_IN_FLIGHT_MAX;
+    }
+
+    /// Tests: the reconnect tick (default 30 s). Before connect().
+    void set_reconnect_interval(int sec) { m_reconnect_interval_sec = sec; }
+    bool stopped() const { return m_stopped; }
+
     // INetwork
     void connected(std::shared_ptr<core::Socket> socket) override
     {
+        dial_ended();
+        if (m_stopped) {   // dialed before the owner dropped this driver
+            socket->close();
+            return;
+        }
         m_peer = std::make_unique<Connection>(m_context, socket);
         m_handshake_complete = false;
+        m_sent_wtxidrelay = false;
+        m_peer_wtxidrelay = false;
         m_getaddr_sent = false;   // fresh Connection -> re-arm the one-shot getaddr
         m_self_addr_sent = false; // fresh Connection -> re-announce our self-addr
         m_connected_at = std::chrono::steady_clock::now();  // stamp THIS connection
@@ -334,6 +382,9 @@ public:
     // the driver/reconnect loop owns the actual retry (no retry-storm).
     void connect_failed(const NetService& addr) override
     {
+        dial_ended();
+        // Reported for a stopped driver too: the scorer counts the attempt
+        // (a dead peer pruned mid-dial is not redrawn as untried).
         if (m_on_dial_failed)
             m_on_dial_failed(addr);
     }
@@ -572,6 +623,19 @@ public:
     /// One transaction by its txid (getdata MSG_WITNESS_TX, as above).
     void request_tx(const uint256& txid) { request_tx(std::vector<uint256>{txid}); }
 
+    /// Transactions by their wtxids (getdata MSG_WTX, BIP 339), of a peer
+    /// that negotiated wtxidrelay (wtxidrelay_negotiated()).
+    void request_wtx(const std::vector<uint256>& wtxids)
+    {
+        if (!m_peer || wtxids.empty()) return;
+        std::vector<inventory_type> vinv;
+        vinv.reserve(wtxids.size());
+        for (const auto& h : wtxids)
+            vinv.emplace_back(inventory_type::wtx, h);
+        auto msg = message_getdata::make_raw(vinv);
+        m_peer->write(msg);
+    }
+
     /// Request a block via plain MSG_BLOCK (0x02) getdata.
     /// Works for any block regardless of MWEB support.
     void request_block(const uint256& block_hash)
@@ -586,6 +650,11 @@ public:
     /// Whether this peer supports compact blocks (BIP 152).
     bool supports_compact_blocks() const { return m_peer_supports_cmpct; }
     bool peer_wtxidrelay() const { return m_peer_wtxidrelay; }
+    /// BIP 339 negotiated: both sides sent wtxidrelay before verack, so the
+    /// peer announces transactions by wtxid (MSG_WTX) only.
+    bool wtxidrelay_negotiated() const { return m_sent_wtxidrelay && m_peer_wtxidrelay; }
+    /// The peer advertises NODE_WITNESS (its version's services).
+    bool peer_has_witness() const { return (m_peer_services & SVC_NODE_WITNESS) != 0; }
     /// Peer's service flags from version message (for NODE_BLOOM check etc.)
     uint64_t peer_services() const { return m_peer_services; }
     /// Check if peer supports NODE_BLOOM (required for BIP 35 mempool).
@@ -733,6 +802,19 @@ private:
             m_ping_timer = std::make_unique<core::Timer>(m_context, true);
     }
 
+    void start_dial()
+    {
+        ++m_dials_in_flight;
+        m_dial_started = std::chrono::steady_clock::now();
+        core::Factory<core::Client>::connect(m_target_addr);
+    }
+
+    void dial_ended()
+    {
+        if (m_dials_in_flight > 0)
+            --m_dials_in_flight;
+    }
+
     void stop_timeout_timer()
     {
         if (m_timeout_timer)
@@ -848,6 +930,12 @@ private:
         // Notify header chain of peer's tip height for fast-sync scrypt skip.
         if (m_on_peer_height && msg->m_start_height > 0)
             m_on_peer_height(msg->m_start_height);
+        // BIP 339: wtxidrelay before verack, to a peer of version 70016 or later.
+        if (msg->m_version >= 70016) {
+            auto wtxidrelay_msg = message_wtxidrelay::make_raw();
+            m_peer->write(wtxidrelay_msg);
+            m_sent_wtxidrelay = true;
+        }
         auto verack_msg = message_verack::make_raw();
         m_peer->write(verack_msg);
     }
@@ -986,12 +1074,19 @@ private:
         for (auto& inv : msg->m_invs)
         {
             auto btype = inv.base_type();
-            // BIP 339: MSG_WTX (type 5) uses wtxid instead of txid.
-            // Request via MSG_WITNESS_TX (0x40000001) since getdata doesn't accept MSG_WTX.
-            // Reference: Bitcoin Core protocol.h line 447, net_processing.cpp line 3036
+            // BIP 339 (Bitcoin Core net_processing): with wtxidrelay
+            // negotiated a peer announces by wtxid (MSG_WTX) only, without it
+            // by txid (MSG_TX) only; an announcement of the other kind is
+            // ignored.
+            if (inv.m_type == inventory_type::wtx || btype == inventory_type::tx) {
+                if ((inv.m_type == inventory_type::wtx) != wtxidrelay_negotiated())
+                    continue;
+            }
+            // A MSG_WTX announcement is fetched with a MSG_WTX getdata (the
+            // wtxid; a MSG_WITNESS_TX getdata looks the hash up as a txid).
             if (inv.m_type == inventory_type::wtx) {
                 if (wants_fetch(inv.m_hash, false))
-                    vinv.push_back(inventory_type(inventory_type::witness_tx, inv.m_hash));
+                    vinv.push_back(inventory_type(inventory_type::wtx, inv.m_hash));
                 continue;
             }
 
@@ -1430,7 +1525,9 @@ private:
 
     ADD_P2P_HANDLER(wtxidrelay)
     {
-        // BIP 339: Peer wants wtxid-based tx relay
+        // BIP 339: the peer's wtxidrelay counts before its verack only.
+        if (m_handshake_complete)
+            return;
         m_peer_wtxidrelay = true;
         LOG_DEBUG_COIND << "[" << m_chain_label << "] Peer supports wtxidrelay (BIP 339)";
     }

@@ -199,6 +199,14 @@ public:
     static_assert(UNDERFILL_MIN_FILL_BYTES == Mempool::LEFT_OUT_SCAN_BELOW_BYTES,
                   "the selection scans its left-out split exactly when the guard can warn");
 
+    /// ", N tx / BB <what>" for a non-empty bucket of the UNDERFILL split.
+    static std::string held_note(const Mempool::LeftOut& b, const char* what)
+    {
+        if (b.txs == 0)
+            return {};
+        return ", " + std::to_string(b.txs) + " tx / " + std::to_string(b.bytes) + "B " + what;
+    }
+
     /// litecoind's CBlockIndex::GetMedianTimePast (chain.h): the median of the
     /// timestamps of `tip` and up to 10 of its ancestors.
     static int64_t median_time_past(const HeaderChain& chain, const IndexEntry& tip)
@@ -629,7 +637,10 @@ public:
         // backlog is the priced txs only: an unpriced tx enters no template
         // (the field's alarms on a partial view were that backlog). The line
         // also names the priced txs no block on this view can carry yet (an
-        // unselected pool parent, an input absent from the view).
+        // unselected pool parent, an input absent from the view; and, when
+        // any, those the pool's own gates hold: senders that do not qualify
+        // yet, scripts not yet passed). Those stay in the backlog: the
+        // warning fires and says why.
         if (!degraded) {
             const uint64_t priced_wire_bytes = pool.priced_bytes();
             const uint64_t mempool_fees      = pool.total_fees();
@@ -644,6 +655,8 @@ public:
                             << left_out.parent_unselected.bytes << "B with an unselected parent, "
                             << left_out.coin_absent.txs << " tx / "
                             << left_out.coin_absent.bytes << "B with an input absent from the view"
+                            << held_note(left_out.relay_waiting, "awaiting relay quorum")
+                            << held_note(left_out.scripts_pending, "with scripts not yet passed")
                             << (left_out.capped ? ", view lookups capped" : "") << ")"
                             << " — near-empty block on a non-empty mempool; template-fill regression, gates cutover."
                             << (budget_gate.truncated() ? " (G2 fill-budget cut)" : "");
@@ -826,6 +839,8 @@ public:
                  << " tip_ts=" << tip.header.m_timestamp
                  << " now=" << now_ts
                  << " synced=" << chain.is_synced();
+        if (!refusal)
+            pool.note_template(degraded);   // /local_stats ltc_mempool: templates, degraded by code
         auto t1 = std::chrono::steady_clock::now();
         auto latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
         rpc::WorkData wd{std::move(data), std::move(tx_objects), std::move(tx_hashes), latency_ms};

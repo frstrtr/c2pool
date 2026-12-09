@@ -18,6 +18,7 @@
 // ---------------------------------------------------------------------------
 
 #include <impl/dgb/coin/block.hpp>
+#include <impl/dgb/coin/dgb_checkpoint.hpp>
 #include <impl/dgb/coin/header_chain.hpp>
 #include <impl/dgb/coin/header_ingest.hpp>
 #include <impl/dgb/coin/header_sample_build.hpp>
@@ -49,6 +50,12 @@ using c2pool::dgb::make_header_sample;
 using dgb::coin::BlockHeaderType;
 
 namespace {
+
+// These KATs pin the linking and fork logic on synthetic headers (no real
+// PoW, non-Scrypt ones work-neutral): the Scrypt-only chain. The all-algos
+// chain's links and forks are pinned on real headers and in
+// DgbHeaderLinkAllAlgos below.
+const c2pool::dgb::HeaderPolicy kScryptOnly{false, false};
 
 uint256 id_of(const BlockHeaderType& h)
 {
@@ -125,6 +132,7 @@ struct Mixed {
     HeaderChain chain{c2pool::dgb::dgb_live_header_params(false), 0};
     c2pool::dgb::ForkBuffer fork;
     std::vector<HeaderSample> a;
+    Mixed() { chain.set_policy(kScryptOnly); }
 };
 void build_mixed(Mixed& m, int n, int64_t t0 = 1790000000)
 {
@@ -160,6 +168,7 @@ std::vector<HeaderSample> wire_run(const c2pool::dgb::u256& parent, int n, uint3
 TEST(DgbHeaderLink, AppendsOnlyOntoItsParent)
 {
     HeaderChain chain;
+    chain.set_policy(kScryptOnly);
     c2pool::dgb::ForkBuffer fork;
     const auto a = build(chain, fork, 5);
     // Block 1 (the header on genesis) sits at height 1.
@@ -269,23 +278,33 @@ TEST(DgbHeaderLink, ARejectedForkLeavesTheChainUnchanged)
         Mixed m;
         build_mixed(m, 10);   // above a[7]: a[8] (w)
         auto f = branch(m.a[7].block_hash, 3, 1790000200, 1000, [](int i) { return i != 0; });
-        f[0].n_version = 0x20000100;   // unknown algo nibble: REJECT (no work)
-        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[0]), LinkResult::BUFFERED);
-        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[1]), LinkResult::BUFFERED);
-        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[2]), LinkResult::REJECTED) << "2 w > w: switched, then refused";
-        EXPECT_TRUE(unchanged(m)) << "a rejected switch changed the chain or its index";
+        f[0].n_version = 0x20000100;   // unknown algo nibble: refused where it arrives
+        c2pool::dgb::LinkRefusal why;
+        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[0], 0, nullptr, &why), LinkResult::REJECTED);
+        EXPECT_EQ(why.why, c2pool::dgb::HeaderRefusal::BAD_VERSION_OR_ALGO);
+        EXPECT_EQ(why.height, 9u);
+        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[1]), LinkResult::UNCONNECTED) << "its child";
+        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[2]), LinkResult::UNCONNECTED);
+        EXPECT_TRUE(unchanged(m)) << "a refused fork header changed the chain or its index";
         const auto next = sample(5000, m.a[9].block_hash, 1790000300, true);
         EXPECT_EQ(ingest_linked(m.chain, m.fork, next), LinkResult::APPENDED);
         EXPECT_EQ(m.chain.tip_height(), std::optional<uint32_t>(11u));
     }
     {
-        // A credited Scrypt header the median-time check refuses at the switch.
+        // A credited Scrypt header the median-time check refuses at the switch
+        // (11 headers retained below the fork point: the check runs).
         Mixed m;
-        build_mixed(m, 10);
-        auto f = branch(m.a[7].block_hash, 2, 1790000200, 1000, [](int) { return true; });
+        build_mixed(m, 20);
+        auto f = branch(m.a[17].block_hash, 2, 1790000400, 1000, [](int) { return true; });
         f[0].n_time = m.a[0].n_time;   // below the fork context's median time
-        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[0]), LinkResult::BUFFERED);
-        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[1]), LinkResult::REJECTED);
+        c2pool::dgb::LinkRefusal why;
+        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[0], 0, nullptr, &why), LinkResult::REJECTED)
+            << "refused where it arrives, in the fork's context";
+        EXPECT_EQ(why.why, c2pool::dgb::HeaderRefusal::TIME_TOO_OLD);
+        EXPECT_EQ(why.height, 19u);
+        ASSERT_EQ(why.ids.size(), 1u);
+        EXPECT_TRUE(why.ids[0] == f[0].block_hash);
+        EXPECT_EQ(ingest_linked(m.chain, m.fork, f[1]), LinkResult::UNCONNECTED);
         EXPECT_TRUE(unchanged(m));
     }
 }
@@ -325,6 +344,7 @@ TEST(DgbHeaderLink, BranchesWithoutMoreScryptWorkNeverMoveTheTip)
         EXPECT_EQ(*m.chain.tip_hash(), m.a[29].block_hash) << "above pow_limit: no work";
         // Without a pow_limit their work is still far below the branch's.
         HeaderChain open;
+        open.set_policy(kScryptOnly);
         c2pool::dgb::ForkBuffer fork;
         for (const auto& h : m.a)
             ASSERT_EQ(ingest_linked(open, fork, h, u_of(dgb_genesis())), LinkResult::APPENDED);
@@ -357,6 +377,7 @@ TEST(DgbHeaderLink, BranchesWithoutMoreScryptWorkNeverMoveTheTip)
     }
     {   // An empty chain takes only the header on genesis.
         HeaderChain chain(c2pool::dgb::dgb_live_header_params(false), 0);
+        chain.set_policy(kScryptOnly);
         dgb::interfaces::Node node;
         c2pool::dgb::HeaderIngestOptions opts;
         opts.genesis = u_of(dgb_genesis());
@@ -438,6 +459,7 @@ TEST(DgbHeaderLink, ANegativeOrOverflowingCompactIsRefused)
     // 0x207fffff with the sign bit dropped; refused all the same.
     const c2pool::dgb::u256 g = u_of(dgb_genesis());
     HeaderChain chain(c2pool::dgb::dgb_live_header_params(/*regtest=*/true), 0);
+    chain.set_policy(kScryptOnly);
     const auto negative = sample(1, g, 1790000000, true, 0x20ffffff);
     EXPECT_EQ(negative.target, c2pool::dgb::compact_to_target(0x207fffff));
     EXPECT_TRUE(chain.header_credit(negative).is_zero());
@@ -467,6 +489,7 @@ TEST(DgbHeaderLink, TheLocatorLeadsWithTheBufferedBranch)
               c2pool::dgb::wire_hash(m.a[9].block_hash));
     // The live ingest shares its fork buffer with the locator (main_dgb).
     HeaderChain chain;
+    chain.set_policy(kScryptOnly);
     dgb::interfaces::Node node;
     c2pool::dgb::HeaderIngestOptions opts;
     opts.genesis = u_of(dgb_genesis());
@@ -489,6 +512,7 @@ TEST(DgbHeaderLink, TheLocatorLeadsWithTheBufferedBranch)
 TEST(DgbHeaderLink, TheLiveIngestLinksTheBatch)
 {
     HeaderChain chain;
+    chain.set_policy(kScryptOnly);
     dgb::interfaces::Node node;
     int requests = 0;
     uint32_t published = 0;
@@ -520,6 +544,7 @@ TEST(DgbHeaderLink, TheLocatorHasCoresShape)
     uint256 genesis;
     genesis.SetHex("7497ea1b465eb39f1c8f507bc877078fe016d6fcb6dfad3a64c98dcc6e1e8496");
     HeaderChain chain;
+    chain.set_policy(kScryptOnly);
     c2pool::dgb::ForkBuffer fork;
     const auto a = run_on(genesis, 40, 1790000000);
     for (const auto& h : a)
@@ -534,6 +559,7 @@ TEST(DgbHeaderLink, TheLocatorHasCoresShape)
     EXPECT_EQ(loc.back(), genesis);
     // An empty chain: genesis alone.
     HeaderChain empty;
+    empty.set_policy(kScryptOnly);
     const auto g = c2pool::dgb::getheaders_locator(empty, genesis);
     ASSERT_EQ(g.size(), 1u);
     EXPECT_EQ(g[0], genesis);
@@ -546,31 +572,31 @@ TEST(DgbHeaderLink, MainDgbSendsTheFullLocatorAndUnknownCommandsAreQuiet)
     std::stringstream ss;
     ss << f.rdbuf();
     const std::string main = ss.str();
-    EXPECT_NE(main.find("const std::vector<uint256> locator = c2pool::dgb::getheaders_locator("), std::string::npos);
     EXPECT_EQ(main.find("(tip->limb[i] >> (8 * j))"), std::string::npos) << "a tip-only locator";
-    // The ingest knows genesis and asks for headers; the
-    // walk-forward and inv use the chain's locator; --coin-daemon keeps a
-    // driver; the HTTP thread reads the published tip. The live chain has
+    // The ingest knows genesis; the coin peer pool asks for headers with the
+    // chain's locator (its fork branch first) and places block 0 on genesis;
+    // the HTTP thread reads the published tip. The live chain has
     // DigiByte's Scrypt pow_limit; regtest without
     // --coin-genesis numbers the first header 1.
     for (const char* line : {
              "auto header_ingest_sub  = c2pool::dgb::wire_header_ingest(coin_iface, header_chain, header_opts);",
-             "coin_p2p->set_on_block_inv(header_opts.request_headers);",
-             "stop_coin_header_driver = dgb::start_periodic(ioc, std::chrono::milliseconds(12000),",
+             "w.genesis = dgb_genesis;",
+             "w.fork = header_fork;",
              "const uint32_t hh = header_tip_pub->load();",
              "c2pool::dgb::HeaderChain header_chain(c2pool::dgb::dgb_live_header_params(regtest), 0);",
              "if (regtest && coin_genesis.IsNull()) {\n        header_chain.set_base_height(1);",
              "header_opts.fork = header_fork;"})
         EXPECT_NE(main.find(line), std::string::npos) << line;
-    size_t fork_locators = 0;
-    for (size_t at = 0; (at = main.find("header_fork.get()", at)) != std::string::npos; ++at)
-        ++fork_locators;
-    EXPECT_EQ(fork_locators, 6u) << "every getheaders locator leads with a buffered branch";
     EXPECT_EQ(main.find("reset_tip_latch"), std::string::npos) << "the tip latch is gone (a stale tip stops serving)";
-    size_t n = 0;
-    for (size_t at = 0; (at = main.find("coin_p2p->set_locator_fn(", at)) != std::string::npos; ++at)
-        ++n;
-    EXPECT_EQ(n, 2u) << "both coin-node modes walk forward from the chain's locator";
+    EXPECT_EQ(main.find("set_locator_fn("), std::string::npos) << "a pooled driver walks forward on its own";
+
+    const auto pool = std::filesystem::path(DGB_MAIN_SRC).parent_path().parent_path() / "impl" / "dgb" / "coin"
+                      / "coin_peer_pool_p2p.hpp";
+    std::ifstream pf(pool);
+    std::stringstream sp;
+    sp << pf.rdbuf();
+    EXPECT_NE(sp.str().find("return c2pool::dgb::getheaders_locator(*chain, genesis, fork.get());"), std::string::npos)
+        << "the pool's locator leads with a buffered branch";
 
     const auto p2p = std::filesystem::path(DGB_MAIN_SRC).parent_path().parent_path() / "impl" / "dgb" / "coin"
                      / "p2p_node.hpp";
@@ -581,4 +607,175 @@ TEST(DgbHeaderLink, MainDgbSendsTheFullLocatorAndUnknownCommandsAreQuiet)
     EXPECT_NE(node.find("note_unknown_command(rmsg->m_command, rmsg->m_data.size());"), std::string::npos);
     EXPECT_EQ(node.find("LOG_ERROR << \"NodeP2P: \" << ec.what();"), std::string::npos)
         << "an ERROR line per unknown message";
+}
+
+// The all-algos chain (the default policy; V4 nBits off for these synthetic
+// bits): a header of any algo is credited its parent's multi-algo proof, so
+// a branch of SHA256D headers with more work than the tip's moves the tip
+// (the Scrypt-only chain never follows one: DgbHeaderLink above). A fork
+// header's work is taken in the fork's own context (HeaderChain::credit_on).
+TEST(DgbHeaderLinkAllAlgos, ABranchOfAnyAlgoWithMoreWorkIsFollowed)
+{
+    HeaderChain chain(c2pool::dgb::dgb_live_header_params(false), 0);
+    c2pool::dgb::HeaderPolicy policy;
+    policy.v4_bits = false;
+    policy.all_algos_from_height = 0;   // these synthetic heights are low
+    chain.set_policy(policy);
+    c2pool::dgb::ForkBuffer fork;
+    const int32_t versions[] = {0x20000202, 0x20000002, 0x20000602, 0x20000802, 0x20000e02};
+    const int64_t t0 = 1790000000;
+    std::vector<HeaderSample> a;
+    c2pool::dgb::u256 prev = u_of(dgb_genesis());
+    for (int i = 0; i < 80; ++i) {
+        HeaderSample s = sample(static_cast<uint64_t>(i + 1), prev, t0 + 15 * i, true);
+        s.n_version = versions[i % 5];
+        ASSERT_EQ(ingest_linked(chain, fork, s, u_of(dgb_genesis())), LinkResult::APPENDED) << i;
+        a.push_back(s);
+        prev = s.block_hash;
+    }
+    const auto fork_point = chain.find_index(a[69].block_hash);
+    ASSERT_TRUE(fork_point.has_value());
+    const c2pool::dgb::u256 tail_work = chain.work_after(*fork_point);
+    EXPECT_FALSE(tail_work.is_zero()) << "the tip's 10 headers credit no work";
+    // A branch of SHA256D headers from a[69]: it moves the tip once its work
+    // exceeds the 10 headers above the fork point.
+    prev = a[69].block_hash;
+    int reorged_at = -1;
+    for (int j = 0; j < 15; ++j) {
+        HeaderSample s = sample(static_cast<uint64_t>(1000 + j), prev, t0 + 15 * 70 + 15 * j + 7, false);
+        const LinkResult r = ingest_linked(chain, fork, s, u_of(dgb_genesis()));
+        prev = s.block_hash;
+        if (r == LinkResult::REORGED) {
+            reorged_at = j;
+            break;
+        }
+        EXPECT_EQ(r, LinkResult::BUFFERED) << j;
+    }
+    EXPECT_GE(reorged_at, 9) << "the branch moved the tip with less work";
+    ASSERT_GE(reorged_at, 0) << "a branch of SHA256D headers with more work was not followed";
+    EXPECT_TRUE(*chain.tip_hash() == prev);
+    EXPECT_TRUE(tail_work < chain.work_after(*chain.find_index(a[69].block_hash)))
+        << "the branch the tip follows has no more work";
+}
+
+// On the mainnet checkpoint: a fork from below its last header is refused
+// (DigiByte Core "bad-fork-prior-to-checkpoint"), the chain unchanged; the
+// checkpoint's child is appended; a fork from the checkpoint itself is
+// allowed (kept aside).
+TEST(DgbHeaderLinkCheckpoint, AForkFromBelowTheCheckpointIsRefused)
+{
+    HeaderChain chain;
+    ASSERT_TRUE(c2pool::dgb::seed_mainnet_checkpoint(chain));
+    const auto cp = c2pool::dgb::mainnet_checkpoint_samples();
+    c2pool::dgb::ForkBuffer fork;
+    const auto bits = chain.next_bits(dgb::coin::DgbAlgo::SCRYPT);
+    ASSERT_TRUE(bits.has_value());
+    const auto child = [&](uint64_t id, const c2pool::dgb::u256& prev, int64_t t) {
+        HeaderSample s;
+        s.n_version = 0x20000002;   // Scrypt
+        s.n_time = t;
+        s.n_bits = *bits;
+        s.target = dgb::coin::compact_to_target(*bits);
+        s.block_hash = c2pool::dgb::u256::from_u64(id);
+        s.prev_hash = prev;
+        return s;
+    };
+    const int64_t t = chain.median_time_past() + 30;
+    EXPECT_EQ(ingest_linked(chain, fork, child(1, cp[cp.size() - 2].block_hash, t)), LinkResult::REJECTED);
+    EXPECT_EQ(ingest_linked(chain, fork, child(2, cp[0].block_hash, t)), LinkResult::REJECTED);
+    EXPECT_TRUE(fork.headers.empty());
+    EXPECT_EQ(chain.size(), cp.size());
+    EXPECT_EQ(ingest_linked(chain, fork, child(3, cp.back().block_hash, t)), LinkResult::APPENDED);
+    EXPECT_EQ(chain.tip_height(), std::optional<uint32_t>(24'156'030u));
+    EXPECT_EQ(ingest_linked(chain, fork, child(4, cp.back().block_hash, t + 1)), LinkResult::BUFFERED);
+    EXPECT_EQ(fork.headers.size(), 1u);
+}
+
+// time-too-new (v9.26.7 ContextualCheckBlockHeader): a header more than 2
+// hours ahead of the chain's clock is refused, not kept; at 2 hours it is
+// taken. No clock (the default): unchecked.
+TEST(DgbHeaderLink, AHeaderMoreThanTwoHoursAheadIsRefused)
+{
+    const auto at = [](uint64_t id, const c2pool::dgb::u256& prev, int64_t t) {
+        HeaderSample s;
+        s.n_version = 0x20000002;   // Scrypt
+        s.n_time = t;
+        s.n_bits = 0x1e0fffffu;
+        s.target = dgb::coin::compact_to_target(s.n_bits);
+        s.block_hash = c2pool::dgb::u256::from_u64(id);
+        s.prev_hash = prev;
+        return s;
+    };
+    HeaderChain chain;
+    chain.set_clock([] { return int64_t(1'800'000'000); });
+    c2pool::dgb::ForkBuffer fork;
+    EXPECT_EQ(ingest_linked(chain, fork, at(1, {}, 1'800'007'201)), LinkResult::REJECTED);
+    EXPECT_EQ(chain.size(), 0u);
+    EXPECT_EQ(ingest_linked(chain, fork, at(1, {}, 1'800'007'200)), LinkResult::APPENDED);
+    EXPECT_EQ(ingest_linked(chain, fork, at(2, c2pool::dgb::u256::from_u64(1), 1'800'007'300)), LinkResult::REJECTED);
+    EXPECT_EQ(chain.size(), 1u);
+    HeaderChain unclocked;
+    EXPECT_EQ(ingest_linked(unclocked, fork, at(1, {}, 4'000'000'000)), LinkResult::APPENDED);
+}
+
+// The Odo PoW key's interval per network (main_dgb binds dgb_odo_interval):
+// mainnet and regtest 10 days, testnet 1 day.
+TEST(DgbHeaderLink, TheOdoIntervalPerNetwork)
+{
+    using c2pool::dgb::DgbNetwork;
+    EXPECT_EQ(c2pool::dgb::dgb_odo_interval(DgbNetwork::MAINNET), 864000u);
+    EXPECT_EQ(c2pool::dgb::dgb_odo_interval(DgbNetwork::TESTNET), 86400u);
+    EXPECT_EQ(c2pool::dgb::dgb_odo_interval(DgbNetwork::REGTEST), 864000u);
+}
+
+// A fork header whose PoW digest misses its target is refused where it
+// arrives (Core CheckProofOfWork per header), not kept aside work-neutral.
+TEST(DgbHeaderLink, AForkHeaderFailingItsPowIsRefusedOnArrival)
+{
+    Mixed m;
+    build_mixed(m, 10);
+    auto f = branch(m.a[7].block_hash, 1, 1790000200, 1000, [](int) { return true; });
+    f[0].pow_hash = f[0].target;
+    f[0].pow_hash += c2pool::dgb::u256(1);
+    c2pool::dgb::LinkRefusal why;
+    EXPECT_EQ(ingest_linked(m.chain, m.fork, f[0], 0, nullptr, &why), LinkResult::REJECTED);
+    EXPECT_EQ(why.why, c2pool::dgb::HeaderRefusal::BAD_POW);
+    EXPECT_EQ(why.height, 9u);
+    EXPECT_TRUE(m.fork.headers.empty());
+}
+
+// A fork header's nBits in the fork's own context: refused where it arrives
+// (bad-diffbits) when they are not the V4 next bits for its algo there, as
+// Core checks every header against its own parent. On a seeded mainnet
+// chain (V4 window full) a fork from the tip's parent.
+TEST(DgbHeaderLinkCheckpoint, AForkHeaderOffItsV4BitsIsRefusedOnArrival)
+{
+    HeaderChain chain;
+    ASSERT_TRUE(c2pool::dgb::seed_mainnet_checkpoint(chain));
+    const auto cp = c2pool::dgb::mainnet_checkpoint_samples();
+    c2pool::dgb::ForkBuffer fork;
+    const auto at = [&](uint64_t id, const c2pool::dgb::u256& prev, uint32_t bits, int64_t t) {
+        HeaderSample s;
+        s.n_version = 0x20000002;   // Scrypt
+        s.n_time = t;
+        s.n_bits = bits;
+        s.target = dgb::coin::compact_to_target(bits);
+        s.block_hash = c2pool::dgb::u256::from_u64(id);
+        s.prev_hash = prev;
+        return s;
+    };
+    const auto bits = chain.next_bits(dgb::coin::DgbAlgo::SCRYPT);
+    ASSERT_TRUE(bits.has_value());
+    const int64_t t = chain.median_time_past() + 30;
+    ASSERT_EQ(ingest_linked(chain, fork, at(1, cp.back().block_hash, *bits, t)), LinkResult::APPENDED);
+    // A fork on the checkpoint (the tip's parent): its V4 bits are those the
+    // tip's child had.
+    c2pool::dgb::LinkRefusal why;
+    EXPECT_EQ(ingest_linked(chain, fork, at(2, cp.back().block_hash, *bits + 1, t + 1), 0, nullptr, &why),
+              LinkResult::REJECTED);
+    EXPECT_EQ(why.why, c2pool::dgb::HeaderRefusal::BAD_DIFFBITS);
+    EXPECT_TRUE(fork.headers.empty());
+    EXPECT_EQ(ingest_linked(chain, fork, at(3, cp.back().block_hash, *bits, t + 1)), LinkResult::BUFFERED);
+    EXPECT_EQ(chain.context_refusal(chain.size() - 2, {}, at(4, cp.back().block_hash, *bits + 1, t)),
+              c2pool::dgb::HeaderRefusal::BAD_DIFFBITS);
 }

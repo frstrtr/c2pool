@@ -28,11 +28,16 @@
 //     out warns, with its wire bytes on the line;
 //   - the left-out scan runs only for a selection the guard can warn on: a
 //     full block makes no view lookups for its unselected backlog, and a
-//     near-empty one makes at most LEFT_OUT_MAX_COIN_LOOKUPS.
+//     near-empty one makes at most LEFT_OUT_MAX_COIN_LOOKUPS;
+//   - priced txs the pool's own gates hold stay in the backlog and are named:
+//     senders that do not qualify yet (relay_waiting), scripts not yet passed
+//     under the flags of the block being built (scripts_pending), and every
+//     priced tx while script checks are required and not set.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <sstream>
@@ -395,4 +400,112 @@ TEST(LtcTemplateUnderfill, AnUnselectedParentDecidesWithoutALookup)
     EXPECT_TRUE(lo.scanned);
     EXPECT_EQ(lo.parent_unselected.txs, 1u);
     EXPECT_EQ(lo.coin_lookups, 0u) << "the child's coin input is not looked up";
+}
+
+namespace {
+// `n` priced txs, each spending its own coin of the view: about 260 wire
+// bytes and a 2,000 sat fee each.
+uint64_t admit_priced(Rig& r, uint32_t n)
+{
+    uint64_t fees = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        EXPECT_FALSE(r.pool.admit(make_tx({r.coin()}, 1'000'000 - 2'000, 1, 200), &r.view)) << "tx " << i;
+        fees += 2'000;
+    }
+    return fees;
+}
+
+core::coin::ScriptVerdict pass(std::span<const uint8_t>, const std::vector<core::coin::SpentOutput>&, uint32_t)
+{
+    core::coin::ScriptVerdict v;
+    v.ok = true;
+    return v;
+}
+} // namespace
+
+// Relay quorum on, no sender qualifies: the selection takes nothing, the
+// priced backlog warns, and the line names the txs awaiting the quorum.
+TEST(LtcTemplateUnderfill, ARelayQuorumHoldIsInTheBacklogAndNamed)
+{
+    Rig r;
+    r.pool.enable_relay_quorum(true);
+    const uint64_t fees = admit_priced(r, 300);
+    r.clean();
+    LogCapture log;
+    const auto wd = r.build();
+    ASSERT_TRUE(wd);
+    EXPECT_EQ(wd->m_data["transactions"].size(), 0u);
+    const auto lo = r.left_out();
+    EXPECT_EQ(lo["relay_waiting"]["txs"], 300);
+    EXPECT_EQ(lo["relay_waiting"]["fee_sat"], fees);
+    const uint64_t bytes = lo["relay_waiting"]["bytes"].get<uint64_t>();
+    EXPECT_GT(bytes, TemplateBuilder::UNDERFILL_BACKLOG_SLACK);
+    EXPECT_EQ(lo["scripts_pending"]["txs"], 0);
+    EXPECT_EQ(lo["parent_unselected"]["txs"], 0);
+    EXPECT_EQ(lo["coin_absent"]["txs"], 0);
+    EXPECT_TRUE(log.has(kUnderfill)) << "the held txs are priced backlog";
+    EXPECT_TRUE(log.has(", 300 tx / " + std::to_string(bytes) + "B awaiting relay quorum")) << log.text();
+}
+
+// Script checks on: every tx passed under the flags it was checked with;
+// the block being built needs one flag more. The selection holds them all
+// (scripts_pending) and the line says so; with the flags back, the
+// selection takes them all and every bucket returns to 0.
+TEST(LtcTemplateUnderfill, ScriptsNotYetPassedUnderTheBlocksFlagsAreInTheBacklogAndNamed)
+{
+    std::atomic<uint32_t> extra{0};
+    Rig r;
+    r.pool.set_tip_height(1);   // checks run for the next block
+    r.pool.set_script_flags([&extra](uint32_t) { return 1u | extra.load(); }, pass);
+    const uint64_t fees = admit_priced(r, 300);
+    r.pool.wait_scripts_idle();
+    ASSERT_EQ(r.pool.reject_stats_json()["scripts_verified"], 300);
+    r.clean();
+
+    extra.store(2u);
+    {
+        LogCapture log;
+        const auto wd = r.build();
+        ASSERT_TRUE(wd);
+        EXPECT_EQ(wd->m_data["transactions"].size(), 0u);
+        const auto lo = r.left_out();
+        EXPECT_EQ(lo["scripts_pending"]["txs"], 300);
+        EXPECT_EQ(lo["scripts_pending"]["fee_sat"], fees);
+        const uint64_t bytes = lo["scripts_pending"]["bytes"].get<uint64_t>();
+        EXPECT_EQ(lo["relay_waiting"]["txs"], 0);
+        EXPECT_TRUE(log.has(kUnderfill));
+        EXPECT_TRUE(log.has(", 300 tx / " + std::to_string(bytes) + "B with scripts not yet passed")) << log.text();
+    }
+    extra.store(0u);
+    {
+        LogCapture log;
+        const auto wd = r.build();
+        ASSERT_TRUE(wd);
+        EXPECT_EQ(wd->m_data["transactions"].size(), 300u);
+        const auto lo = r.left_out();
+        EXPECT_EQ(lo["scripts_pending"]["txs"], 0);
+        EXPECT_FALSE(log.has(kUnderfill)) << log.text();
+    }
+}
+
+// Script checks required and not set: templates take no tx (the pool logs
+// it). The split counts every priced tx as scripts_pending, so the UNDERFILL
+// line names them.
+TEST(LtcTemplateUnderfill, ScriptChecksRequiredAndUnsetCountEveryPricedTx)
+{
+    Rig r;
+    r.pool.require_script_flags();
+    const uint64_t fees = admit_priced(r, 300);
+    r.clean();
+    LogCapture log;
+    const auto wd = r.build();
+    ASSERT_TRUE(wd);
+    EXPECT_EQ(wd->m_data["transactions"].size(), 0u);
+    const auto lo = r.left_out();
+    EXPECT_EQ(lo["scripts_pending"]["txs"], 300);
+    EXPECT_EQ(lo["scripts_pending"]["fee_sat"], fees);
+    EXPECT_EQ(lo["scanned"], true);
+    EXPECT_TRUE(log.has(kUnderfill));
+    EXPECT_TRUE(log.has(", 300 tx / " + std::to_string(lo["scripts_pending"]["bytes"].get<uint64_t>())
+                        + "B with scripts not yet passed")) << log.text();
 }

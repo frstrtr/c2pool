@@ -233,7 +233,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # HeaderChain + DarkGravityWave v3 retarget. header_chain.hpp pulls in the
     # additive dash_x11 primitive (hash_x11.hpp) + core (uint256/leveldb/pack/log);
     # no ltc/pool SCC dependency. Mirrors the test_dash_x11_kat link set.
-    add_executable(test_dash_header_chain test_dash_header_chain.cpp)
+    # test_dash_header_store_rules.cpp is folded in (same link set): the header
+    # store rules -- the work floor over a headers message, the fast-start
+    # anchor as checkpoint, a fully held DGW window, the two time rules.
+    add_executable(test_dash_header_chain test_dash_header_chain.cpp
+                   test_dash_header_store_rules.cpp)
     target_link_libraries(test_dash_header_chain PRIVATE
         GTest::gtest_main GTest::gtest
         dash_x11 core
@@ -420,6 +424,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # send_shares over a REAL loopback socket via the shared
     # dash_socket_harness.hpp, so it needs the same link set as
     # test_dash_addrme.cpp. FOLDED in for the same reason.
+    # test_dash_standing_current_template.cpp (#950 F1): the standing set is
+    # the CURRENT template (transition forget/remember, handshake seed) and the
+    # per-peer remote remembered-size stays strictly under the cap, decoded off
+    # the REAL loopback wire against a model of the canonical receiver. Same
+    # harness and link set; FOLDED in for the same reason.
     # test_dash_block_confirm_lane.cpp: the post-broadcast found-block
     # confirmation / orphan lane (daemonless resolve_status verdict + the
     # MiningInterface pending→confirmed / pending→orphaned status flip). FOLDED
@@ -479,7 +488,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # (disconnect, inbound refusal, decay, per-offence weights, public-network
     # oracle parity, whitelist). Same harness and link set; folded in for the
     # same reason.
-    add_executable(test_dash_node test_dash_node.cpp test_dash_dashboard_found_block.cpp test_dash_addrme.cpp test_dash_standing_forget.cpp test_dash_block_confirm_lane.cpp test_dash_dashboard_views.cpp test_dash_dashboard_pplns.cpp test_dash_shutdown_order.cpp test_dash_v36_live_variant.cpp test_dash_reload_block_flag.cpp test_dash_v36_flip.cpp test_dash_v36_e2e.cpp test_dash_v36_template_txs.cpp test_dash_v36_finder_block.cpp test_dash_share_precheck.cpp test_dash_outbound_redial.cpp test_dash_peer_misbehaviour.cpp test_dash_self_connection_ban.cpp test_dash_deferred_mint.cpp test_dash_listen_host.cpp)
+    # test_dash_stable_unlock_relay.cpp: share relay of Dash Core v24 version 2
+    # asset unlocks (tx_wire_identity.hpp): on the real testnet block 1599900
+    # bytes, which ids a peer keying txs by instance hash can find, and the REAL
+    # send_shares over a loopback socket withholding a share that lists an
+    # unlock by its stable txid from such a peer. Same harness and link set.
+    add_executable(test_dash_node test_dash_node.cpp test_dash_dashboard_found_block.cpp test_dash_addrme.cpp test_dash_standing_forget.cpp test_dash_standing_current_template.cpp test_dash_block_confirm_lane.cpp test_dash_dashboard_views.cpp test_dash_dashboard_pplns.cpp test_dash_shutdown_order.cpp test_dash_v36_live_variant.cpp test_dash_reload_block_flag.cpp test_dash_v36_flip.cpp test_dash_v36_e2e.cpp test_dash_v36_template_txs.cpp test_dash_v36_finder_block.cpp test_dash_share_precheck.cpp test_dash_outbound_redial.cpp test_dash_peer_misbehaviour.cpp test_dash_self_connection_ban.cpp test_dash_deferred_mint.cpp test_dash_listen_host.cpp test_dash_stable_unlock_relay.cpp test_dash_remembered_cap.cpp test_dash_actual_handlers.cpp test_dash_actual_shares.cpp)
     target_link_libraries(test_dash_node PRIVATE
         GTest::gtest_main GTest::gtest
         dash_x11 core
@@ -788,8 +802,10 @@ if (BUILD_TESTING AND GTest_FOUND)
     )
     target_link_libraries(test_dash_mempool PRIVATE c2pool_payout c2pool_hashrate c2pool_merged_mining)  # OBJECT-lib SCC direct-naming (#22/#39)
     # N1 K9: the tenant payout address's real getaddressutxos capture (170 rows).
+    # FoldLiveController.MainWiresLinkageAndServedChainGate reads main_dash.cpp.
     target_compile_definitions(test_dash_mempool PRIVATE
-        XDGF_GETADDRESSUTXOS_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/../ui/c2wallet-qt/src/family/bitcoin/dash/tests/fixtures/xdgf-getaddressutxos-tip2563986.json")
+        XDGF_GETADDRESSUTXOS_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/../ui/c2wallet-qt/src/family/bitcoin/dash/tests/fixtures/xdgf-getaddressutxos-tip2563986.json"
+        DASH_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/c2pool/main_dash.cpp")
     gtest_add_tests(test_dash_mempool "" AUTO)
 
     # DASH SimplifiedMNList (DIP-0004, S7 leaf): vendored CSimplifiedMNListEntry /
@@ -1426,6 +1442,16 @@ if (BUILD_TESTING AND GTest_FOUND)
         # cached template -- golden serve byte-identity (work-source API and a
         # real StratumServer on loopback) plus the sharing contract.
         test_dash_p5_shared_tx_hex.cpp
+        # test_dash_stratum_start_difficulty.cpp: a session that names no
+        # difficulty starts at StratumConfig::start_difficulty (DASH: 1) --
+        # a real StratumServer over a DASHWorkSource, and the vardiff range
+        # on the wire (simulated rigs).
+        test_dash_stratum_start_difficulty.cpp
+        # test_dash_mint_payout_from_job.cpp: a share carries the payout its
+        # job was built with (pre-authorize job, re-authorize, normal path,
+        # #961 door), through the work source, a real producer job + mint
+        # rebuild, and a real StratumServer on loopback.
+        test_dash_mint_payout_from_job.cpp
         ${CMAKE_SOURCE_DIR}/src/impl/dash/coin/zmq_tip_notify.cpp)
     target_link_libraries(test_dash_stratum_work_source PRIVATE
         GTest::gtest_main GTest::gtest
@@ -1464,6 +1490,9 @@ if (BUILD_TESTING AND GTest_FOUND)
         ${Boost_LIBRARIES}
     )
     target_link_libraries(test_dash_coin_state_maintainer PRIVATE c2pool_payout c2pool_hashrate c2pool_merged_mining)  # OBJECT-lib SCC direct-naming (#22/#39)
+    # Source pin: main_dash must wire the 1 s maintainer tick + second tip ask.
+    target_compile_definitions(test_dash_coin_state_maintainer PRIVATE
+        DASH_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/c2pool/main_dash.cpp")
     gtest_add_tests(test_dash_coin_state_maintainer "" AUTO)
 
     # NodeImpl embedded coin-state HOLD KAT -- constructs a real NodeImpl, so
@@ -1658,7 +1687,10 @@ if (BUILD_TESTING AND GTest_FOUND)
     # --target allowlist AND already compiles coin/replay_bulk_fetch.hpp, so its
     # link set resolves BulkBlockScheduler/bulkpolicy with no new deps; a
     # standalone executable was a NOT_BUILT/"Not Run" CTest sentinel.
-    add_executable(test_dash_p2p_node test_dash_p2p_node.cpp test_dash_coin_p2p_client.cpp test_dash_coin_peer_manager.cpp test_dash_coin_p2p_pool.cpp test_dash_qrinfo_wire.cpp test_dash_coin_peer_rearm.cpp test_dash_replay_bulk_fetch.cpp test_dash_spork.cpp test_dash_bulk_local_primary_kat.cpp test_dash_restart_reorg_supersede_kat.cpp test_dash_supersede_hint_equivalence.cpp test_dash_clean_drop_tails.cpp test_dash_drop_tails_bench.cpp test_dash_cmpct_client.cpp)
+    # test_dash_tip_body_fanout.cpp — a new tip body asked from up to K peers at
+    # once through the real CoinClient handlers (tip_body_fanout.hpp): the K
+    # requests, first body folded once, duplicates and caps, the stall fallback.
+    add_executable(test_dash_p2p_node test_dash_p2p_node.cpp test_dash_coin_p2p_client.cpp test_dash_coin_peer_manager.cpp test_dash_coin_p2p_pool.cpp test_dash_qrinfo_wire.cpp test_dash_coin_peer_rearm.cpp test_dash_replay_bulk_fetch.cpp test_dash_spork.cpp test_dash_bulk_local_primary_kat.cpp test_dash_restart_reorg_supersede_kat.cpp test_dash_supersede_hint_equivalence.cpp test_dash_clean_drop_tails.cpp test_dash_drop_tails_bench.cpp test_dash_cmpct_client.cpp test_dash_tip_body_fanout.cpp)
     target_compile_definitions(test_dash_p2p_node PRIVATE
         DASH_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
     target_link_libraries(test_dash_p2p_node PRIVATE

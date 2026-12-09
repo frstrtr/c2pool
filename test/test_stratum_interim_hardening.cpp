@@ -1927,6 +1927,9 @@ namespace {
 // The LTC node's compiled StratumConfig with each deadline that is ON cut to a
 // test-sized value; a deadline that is OFF stays off. So these KATs see the
 // node LTC actually runs: where LTC leaves a protection off, they see it off.
+// LTC's defaults require a job snapshot (require_job_snapshot): its work
+// source (MiningInterface) freezes each job's header with its coinbase, so
+// a test serving LTC's config sets snap_header on the fake source too.
 core::stratum::StratumConfig ltc_config_short(uint32_t handshake_s, uint32_t idle_s,
                                               uint32_t keepalive_notify_s)
 {
@@ -1981,6 +1984,7 @@ TEST(LtcStratumZombie, NeverAuthorizingConnectionIsDroppedAtTheDeadline)
 {
     ServerHarness h;
     h.ws->cfg = ltc_config_short(/*handshake*/ 1, /*idle*/ 1800, /*keepalive notify*/ 25);
+    h.ws->snap_header = true;   // as LTC's work source: each job's header frozen with its coinbase
     ASSERT_TRUE(h.start());
 
     Client miner;
@@ -2014,6 +2018,7 @@ TEST(LtcStratumZombie, IdleReaperReapsInboundSilenceButKeepsAQuietRig)
     // No authorize deadline here, so only the reaper can close a session. The
     // reaper sweeps every max(15 s, min(60 s, timeout / 2)): first sweep at 15 s.
     h.ws->cfg = ltc_config_short(/*handshake*/ 0, /*idle*/ 2, /*keepalive notify*/ 1);
+    h.ws->snap_header = true;   // as LTC's work source: each job's header frozen with its coinbase
     ASSERT_TRUE(h.start());
 
     Client rig;          // authorized, then silent
@@ -2055,6 +2060,7 @@ TEST(LtcStratumZombie, AtTheCapAZombieMakesRoomForANewMiner)
 {
     ServerHarness h;
     h.ws->cfg = ltc_config_short(/*handshake*/ 30, /*idle*/ 2, /*keepalive notify*/ 25);
+    h.ws->snap_header = true;   // as LTC's work source: each job's header frozen with its coinbase
     h.ws->cfg.max_stratum_connections = 2;
     ASSERT_TRUE(h.start());
 
@@ -2229,4 +2235,80 @@ TEST(StratumPerIpCap, Ipv6CountsByItsSlash64)
     EXPECT_EQ(key("::ffff:203.0.113.7"), key("203.0.113.7"));
     EXPECT_NE(key("203.0.113.7"), key("203.0.113.8"));
     EXPECT_EQ(key("203.0.113.7"), asio::ip::make_address("203.0.113.7"));
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Teardown — single-owner session close (EOF, then stop()).
+//
+// A session that ends on EOF closes its socket on the io thread but stays in
+// StratumServer::sessions_ (pruned lazily), so stop() reached it again and
+// closed the same socket a second time. When stop() ran on another thread
+// (the pre-#2207 SessionRig did) the two closes raced in the reactor: UBSan
+// "member access within null pointer of type descriptor_state" in
+// epoll_reactor::deregister_descriptor, flaking the ASan leg on unrelated PRs.
+// The close is now claimed once; whoever comes second does not touch the
+// socket. get_session_socket_closes() counts real closes: exactly one per
+// session, whatever the order (pre-fix: two for the EOF-ended session).
+// ════════════════════════════════════════════════════════════════════════════
+namespace {
+bool wait_socket_closes(ServerHarness& h, uint64_t want,
+                        std::chrono::milliseconds timeout = 5000ms)
+{
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (h.on_io([&] { return h.server->get_session_socket_closes(); }) >= want)
+            return true;
+        std::this_thread::sleep_for(10ms);
+    }
+    return false;
+}
+}  // namespace
+
+// Deterministic order: the EOF is fully processed on the io thread, then stop()
+// runs on the io thread. No sanitizer needed: the close counter is the oracle.
+TEST(StratumTeardown, EofThenStopClosesTheSessionSocketOnce)
+{
+    ServerHarness h;
+    ASSERT_TRUE(h.start());
+
+    auto c = std::make_unique<Client>();
+    ASSERT_TRUE(c->connect(h.port));
+    ASSERT_TRUE(c->subscribe());
+    c.reset();  // client FIN: the server read handler sees EOF
+
+    ASSERT_TRUE(wait_socket_closes(h, 1)) << "server never processed the EOF";
+    EXPECT_EQ(h.on_io([&] { return h.server->get_session_count(); }), 1u)
+        << "precondition: the EOF-ended session is still registered, so stop() reaches it";
+
+    h.on_io([&] { h.server->stop(); return 0; });
+    EXPECT_EQ(h.on_io([&] { return h.server->get_session_socket_closes(); }), 1u)
+        << "stop() after EOF must not close the session socket a second time";
+}
+
+// One session EOFs while stop() is queued on the io thread, the thread every
+// production caller runs it on (the signal handler), so the EOF handler and
+// stop() run in either order. Repeated to cover both orders; the counter must
+// still read exactly one close per session.
+TEST(StratumTeardown, EofRacingStopFromAnotherThreadClosesEachSocketOnce)
+{
+    for (int iter = 0; iter < 25; ++iter) {
+        ServerHarness h;
+        ASSERT_TRUE(h.start());
+
+        auto eof_client = std::make_unique<Client>();
+        Client live_client;
+        ASSERT_TRUE(eof_client->connect(h.port));
+        ASSERT_TRUE(eof_client->subscribe());
+        ASSERT_TRUE(live_client.connect(h.port));
+        ASSERT_TRUE(live_client.subscribe());
+
+        eof_client.reset();   // EOF in flight on the io thread...
+        h.on_io([&] { h.server->stop(); return 0; });   // ...stop() queued behind or ahead of it
+
+        // Quiesce: the aborted/EOF read handlers run on the io thread.
+        EXPECT_TRUE(wait_socket_closes(h, 2)) << "iter " << iter;
+        std::this_thread::sleep_for(20ms);
+        EXPECT_EQ(h.on_io([&] { return h.server->get_session_socket_closes(); }), 2u)
+            << "iter " << iter << ": each session socket must be closed exactly once";
+    }
 }

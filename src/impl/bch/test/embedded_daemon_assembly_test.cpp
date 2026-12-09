@@ -66,6 +66,9 @@ struct TestConfig {
 
 } // namespace
 
+int run_cold_start_origin_checks();    // cold_start_origin_kat_test.cpp
+int run_cold_start_restart_checks();   // cold_start_restart_kat_test.cpp
+
 int main() {
     boost::asio::io_context ioc;
     TestConfig config;
@@ -135,6 +138,9 @@ int main() {
     CHECK(config.m_coin.m_p2p.address.port() == 0); // precondition: no peer set
     CHECK(!daemon.maybe_start_p2p());                // no peer -> no-op, returns false
     CHECK(!daemon.node().has_p2p());                 // P2P leg stays dormant (RPC-only)
+
+    failures += run_cold_start_origin_checks();
+    failures += run_cold_start_restart_checks();
 
     if (failures == 0) {
         std::cout << "embedded_daemon_assembly_test: ALL PASS\n";

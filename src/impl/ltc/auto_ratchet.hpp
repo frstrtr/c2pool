@@ -183,10 +183,13 @@ public:
         const uint32_t chain_length = PoolConfig::chain_length();
         const uint32_t confirmation_window = chain_length * CONFIRMATION_MULTIPLIER;
 
-        // No chain — use persisted state for bootstrap
-        if (best_share_hash.IsNull() ||
-            !tracker.chain.contains(best_share_hash) ||
-            tracker.chain.get_height(best_share_hash) < 1)
+        // No chain — use persisted state for bootstrap. The chain depth is
+        // walked once and serves the sampling below too.
+        // p2pool uses tracker.get_height() (chain depth) for both sampling
+        // and confirmation counting. This matches data.py:2488,2576.
+        const int32_t height = (best_share_hash.IsNull() || !tracker.chain.contains(best_share_hash))
+            ? 0 : tracker.chain.get_height(best_share_hash);
+        if (height < 1)
         {
             if (state_ == RatchetState::CONFIRMED)
                 return {target_version_, target_version_};
@@ -194,9 +197,6 @@ public:
         }
 
         // Count votes and actual new-format shares in window.
-        // p2pool uses tracker.get_height() (chain depth) for both sampling
-        // and confirmation counting. This matches data.py:2488,2576.
-        int32_t height = tracker.chain.get_height(best_share_hash);
         int32_t sample = std::min(height, static_cast<int32_t>(chain_length));
 
         int32_t target_votes = 0;   // shares voting desired_version >= target
@@ -211,6 +211,10 @@ public:
         // so reading it here is consensus-neutral (see the ACTIVATE branch note).
         // All local YES-votes collapse to ONE self origin; each distinct non-self
         // peer_addr is one more. The gate below requires >= MIN_DISTINCT_ORIGINS.
+        // A share reloaded from LevelDB (restored_share_origin()) has no stored
+        // origin: its vote counts, but it adds no origin, neither self nor a
+        // peer. Counting the restored marker as a peer gave a lone node two
+        // origins after a restart: its reloaded votes plus its new mints.
         std::set<NetService> nonself_voting_authors;
         bool self_yes_present = false;
 
@@ -231,7 +235,7 @@ public:
                                            obj->peer_addr == NetService{});
                     if (is_local)
                         self_yes_present = true;
-                    else
+                    else if (!(obj->peer_addr == ltc::restored_share_origin()))
                         nonself_voting_authors.insert(obj->peer_addr);
                 }
                 else if (newest_nonsignal_depth < 0) {
@@ -324,9 +328,11 @@ public:
                 // ratchet state — so a stricter activation can only DELAY our own
                 // mint, never change the validity or work of any existing share.
                 //
-                // FAIL-SAFE: after a restart mid-VOTING, reconstructed shares may
-                // carry an empty peer_addr and transiently understate distinct
-                // origins — that DELAYS activation, never causes a false one.
+                // FAIL-SAFE: after a restart mid-VOTING, shares reloaded from
+                // LevelDB carry ltc::restored_share_origin() and add no origin,
+                // so distinct origins are transiently understated until live
+                // YES-votes arrive -- that DELAYS activation, never causes a
+                // false one.
                 const int distinct_origins =
                     static_cast<int>(nonself_voting_authors.size()) +
                     (self_yes_present ? 1 : 0);
