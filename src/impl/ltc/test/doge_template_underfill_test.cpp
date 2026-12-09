@@ -256,3 +256,29 @@ TEST(DogeTemplateUnderfill, SelectionRespectsWeightBudget)
     (void)capped_fees;
     EXPECT_TRUE(capped.empty());
 }
+
+// The DOGE template reads the same pool selection, so the pool's left-out
+// counters follow its selections too. A priced child of a priced parent the
+// selection left out (here for weight) is parent_unselected; the scan looks
+// up each unselected priced tx's confirmed input once (the 24 parents), not
+// the child's (its input is a pool tx).
+TEST(DogeTemplateUnderfill, ItsCountersNameAChildOfAParentLeftOutForWeight)
+{
+    Fixture f;
+    f.admit_all();
+    ASSERT_EQ(f.pool.size(), static_cast<size_t>(KNOWN));
+    const uint256 parent = compute_txid(f.txs[0]);
+    const int64_t parent_value = 1'000'000'000LL - 100000;   // txs[0]'s output
+    ASSERT_FALSE(f.pool.admit(pay_from(parent, parent_value - 50'000), f.t.cache.get()));
+    ASSERT_EQ(f.pool.size(), static_cast<size_t>(KNOWN + 1));
+
+    const auto t = f.tip.build(f.pool, /*max_weight=*/1);
+    EXPECT_TRUE(t["transactions"].empty());
+    const auto lo = f.pool.reject_stats_json()["template_left_out"];
+    EXPECT_EQ(lo["scanned"], true);
+    EXPECT_EQ(lo["parent_unselected"]["txs"], 1) << "the child of a parent left out for weight";
+    EXPECT_EQ(lo["parent_unselected"]["fee_sat"], 50'000);
+    EXPECT_EQ(lo["coin_absent"]["txs"], 0);
+    EXPECT_EQ(lo["coin_lookups"], KNOWN) << "one lookup per unselected priced parent";
+    EXPECT_EQ(lo["capped"], false);
+}

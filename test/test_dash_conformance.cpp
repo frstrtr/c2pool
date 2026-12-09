@@ -1052,14 +1052,14 @@ TEST(DashConformanceVersionNeg, SwitchClassifier5CaseKat) {
 }
 
 // === dash::verify_share: the WIRED accept-path entry (not the isolated
-// primitives above, and not the orphan verify_version_transition the S8-prep
-// KAT used). Proves the version-boundary gate fires through the SAME combined
-// entry a node calls -- closing the enforcement hole where the gate had ZERO
-// accept-path consumers. verify_init=false because Phase 1 (X11 PoW/hash_link)
-// runs in the node thread pool; these cases lock the Phase-2 chain-context
-// WIRING. The init-composition case below proves Phase 1 is wired too. CHAIN_LENGTH (CL) is small (20) so the [9/10..10/10] tail window is
-// reachable in a synthetic chain; the exact 60%/95% floors are pinned by the
-// isolation KATs above, so these lock the WIRING, not the thresholds.
+// primitives above). Phase 2 is the Share.check() share-type rule
+// (p2pool-dash data.py:341-358): a share whose parent has the same share type
+// is admitted; desired_version is not read. verify_init=false because Phase 1 (X11 PoW/hash_link) runs in the node
+// thread pool; these cases lock the Phase-2 chain-context WIRING. The
+// init-composition case below proves Phase 1 is wired too. CHAIN_LENGTH (CL)
+// is small (20) so the [9/10..10/10] tail window is reachable in a synthetic
+// chain. The type-change refusal is pinned by DashV36LiveVariant.
+// MixedTypeChainImpossibleOnBothProfiles.
 namespace {
 // Build a uniform run of `count` shares (all `version`/`bits`) on a fresh chain
 // and return the tip hash. The candidate is added separately by each test.
@@ -1074,7 +1074,8 @@ constexpr uint64_t CL = 20;  // synthetic CHAIN_LENGTH for the gate window
 core::CoinParams kVgParams;  // accept-entry param (unused when verify_init=false)
 }  // namespace
 
-// Same-version share is never a boundary -> always admitted (data.py:382).
+// Same vote as the parent, same type -> admitted (data.py:345 type(self) is
+// type(previous_share)).
 TEST(DashConformanceVersionWiring, SameVersionAdmitted) {
     SyntheticChain sc;
     const uint160 A = miner_h160(0x10);
@@ -1083,62 +1084,44 @@ TEST(DashConformanceVersionWiring, SameVersionAdmitted) {
     EXPECT_NO_THROW(dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false));
 }
 
-// Upgrade boundary with fewer than CHAIN_LENGTH ancestors -> rejected
-// ("switch without enough history"). data.py:385-387.
-TEST(DashConformanceVersionWiring, UpgradeWithoutHistoryRejected) {
+// desired_version 36 on a same-type parent with fewer than CHAIN_LENGTH
+// ancestors -> admitted (data.py:345).
+TEST(DashConformanceVersionWiring, VoteRaiseWithoutHistoryAdmitted) {
     SyntheticChain sc;
     const uint160 A = miner_h160(0x11);
     uint256 tip = build_uniform(sc, 5, 16, BITS_DIFF1, A);  // < CL ancestors
-    add_versioned(sc, 0x81, tip, 36, BITS_DIFF1, A);        // v16 -> v36 upgrade
-    try {
-        dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false);
-        FAIL() << "expected throw on upgrade without enough history";
-    } catch (const std::invalid_argument& e) {
-        EXPECT_NE(std::string(e.what()).find("enough history"), std::string::npos);
-    }
+    add_versioned(sc, 0x81, tip, 36, BITS_DIFF1, A);        // vote 16 -> 36
+    EXPECT_NO_THROW(dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false));
 }
 
-// Upgrade boundary, history present, tail window already on the successor
-// version -> admitted (>=60% plain successor votes). data.py:388-393.
+// A vote raise with history, the tail window already voting 36 -> admitted.
 TEST(DashConformanceVersionWiring, UpgradeWithSuccessorMajorityAdmitted) {
     SyntheticChain sc;
     const uint160 A = miner_h160(0x12);
     uint256 tip = build_uniform(sc, 22, 36, BITS_DIFF1, A);   // tail window = v36
     uint256 prev = add_versioned(sc, 0x82, tip, 16, BITS_DIFF1, A);  // a lone v16 prev
-    add_versioned(sc, 0x83, prev, 36, BITS_DIFF1, A);         // v16 -> v36 upgrade
+    add_versioned(sc, 0x83, prev, 36, BITS_DIFF1, A);         // desired_version 16 -> 36
     EXPECT_NO_THROW(dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false));
 }
 
-// Upgrade boundary, history present, but the tail window has NO successor votes
-// -> rejected ("without enough hash power upgraded"). data.py:392.
-TEST(DashConformanceVersionWiring, UpgradeWithoutSuccessorVotesRejected) {
+// desired_version 36 with history and no 36 votes in the tail window ->
+// admitted (data.py:345).
+TEST(DashConformanceVersionWiring, VoteRaiseWithoutSuccessorVotesAdmitted) {
     SyntheticChain sc;
     const uint160 A = miner_h160(0x13);
-    uint256 tip = build_uniform(sc, 22, 16, BITS_DIFF1, A);   // tail window = all v16
-    add_versioned(sc, 0x84, tip, 36, BITS_DIFF1, A);          // v16 -> v36 upgrade
-    try {
-        dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false);
-        FAIL() << "expected throw on upgrade without successor votes";
-    } catch (const std::invalid_argument& e) {
-        EXPECT_NE(std::string(e.what()).find("hash power upgraded"),
-                  std::string::npos);
-    }
+    uint256 tip = build_uniform(sc, 22, 16, BITS_DIFF1, A);   // tail window = all 16
+    add_versioned(sc, 0x84, tip, 36, BITS_DIFF1, A);          // vote 16 -> 36
+    EXPECT_NO_THROW(dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false));
 }
 
-// Obsolescence gate: a pre-v36 share whose CHAIN_LENGTH lookbehind is already
-// >=95% WEIGHTED v36 -> rejected ("share version too old"). Mirrors btc
-// should_punish_version; consumes the WEIGHTED tally (work.py v36_active).
-TEST(DashConformanceVersionWiring, StalePreV36ShareRejected) {
+// desired_version 16 on a chain whose CHAIN_LENGTH lookbehind votes 36 ->
+// admitted (data.py:345).
+TEST(DashConformanceVersionWiring, VoteBelow36OnV36VotingChainAdmitted) {
     SyntheticChain sc;
     const uint160 A = miner_h160(0x14);
-    uint256 tip = build_uniform(sc, 22, 36, BITS_DIFF1, A);   // lookbehind = all v36
-    add_versioned(sc, 0x85, tip, 16, BITS_DIFF1, A);          // stale v16 on v36 tip
-    try {
-        dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false);
-        FAIL() << "expected throw on stale pre-v36 share";
-    } catch (const std::invalid_argument& e) {
-        EXPECT_NE(std::string(e.what()).find("too old"), std::string::npos);
-    }
+    uint256 tip = build_uniform(sc, 22, 36, BITS_DIFF1, A);   // lookbehind = all 36
+    add_versioned(sc, 0x85, tip, 16, BITS_DIFF1, A);          // vote 16 on it
+    EXPECT_NO_THROW(dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false));
 }
 
 // Genesis / no-parent share is admitted unconditionally (nothing to gate).
@@ -1232,12 +1215,11 @@ TEST(DashConformanceVersionWiring, InitPhaseComposedAndRejectsBeforeGate) {
 }
 
 // ── Accept-path SEAM: dash::admit_chain_relative (chain_admit.hpp) ───────────
-// The DashConformanceVersionWiring group above proves the gate primitive
-// (verify_version_transition). These prove the FIRST src/ CONSUMER seam routes
-// through to that gate: dash::admit_chain_relative — the single call the S8 node
-// run-loop / launcher --run share-receive path makes after share_init_verify.
-// Before chain_admit.hpp the gate had ZERO src/ consumers (test-only). These
-// lock the consumer boundary; the 60%/95% floors stay pinned by the KATs above.
+// The DashConformanceVersionWiring group above proves the rule through
+// verify_share. These prove the FIRST src/ CONSUMER seam routes through to the
+// same rule: dash::admit_chain_relative — the single call the S8 node run-loop /
+// launcher --run share-receive path makes after share_init_verify.
+// desired_version is not read through the seam either.
 TEST(DashChainAdmitSeam, AdmitsSameVersionThroughSeam) {
     SyntheticChain sc;
     const uint160 A = miner_h160(0x16);
@@ -1246,44 +1228,31 @@ TEST(DashChainAdmitSeam, AdmitsSameVersionThroughSeam) {
     EXPECT_NO_THROW(dash::admit_chain_relative(*sc.pool.back(), sc.chain, CL));
 }
 
-// Seam rejects a stale pre-v36 share once the lookbehind is >=95% weighted v36
-// (routes to the obsolescence arm of the gate).
-TEST(DashChainAdmitSeam, RejectsStalePreV36ThroughSeam) {
+// Seam admits a vote of 16 on a chain whose lookbehind votes 36.
+TEST(DashChainAdmitSeam, AdmitsVoteBelow36ThroughSeam) {
     SyntheticChain sc;
     const uint160 A = miner_h160(0x17);
     uint256 tip = build_uniform(sc, 22, 36, BITS_DIFF1, A);
-    add_versioned(sc, 0x91, tip, 16, BITS_DIFF1, A);  // stale v16 on v36 tip
-    try {
-        dash::admit_chain_relative(*sc.pool.back(), sc.chain, CL);
-        FAIL() << "expected seam to reject stale pre-v36 share";
-    } catch (const std::invalid_argument& e) {
-        EXPECT_NE(std::string(e.what()).find("too old"), std::string::npos);
-    }
+    add_versioned(sc, 0x91, tip, 16, BITS_DIFF1, A);  // vote 16 on an all-36 tip
+    EXPECT_NO_THROW(dash::admit_chain_relative(*sc.pool.back(), sc.chain, CL));
 }
 
-// Seam rejects an upgrade boundary lacking CHAIN_LENGTH history (routes to the
-// successor-guard arm; no-history short-circuit throws "enough history").
-TEST(DashChainAdmitSeam, RejectsUpgradeWithoutHistoryThroughSeam) {
+// Seam admits a vote raise lacking CHAIN_LENGTH history.
+TEST(DashChainAdmitSeam, AdmitsVoteRaiseWithoutHistoryThroughSeam) {
     SyntheticChain sc;
     const uint160 A = miner_h160(0x18);
     uint256 tip = build_uniform(sc, 5, 16, BITS_DIFF1, A);  // < CL ancestors
-    add_versioned(sc, 0x92, tip, 36, BITS_DIFF1, A);        // v16 -> v36 upgrade
-    try {
-        dash::admit_chain_relative(*sc.pool.back(), sc.chain, CL);
-        FAIL() << "expected seam to reject upgrade without enough history";
-    } catch (const std::invalid_argument& e) {
-        EXPECT_NE(std::string(e.what()).find("enough history"), std::string::npos);
-    }
+    add_versioned(sc, 0x92, tip, 36, BITS_DIFF1, A);        // vote 16 -> 36
+    EXPECT_NO_THROW(dash::admit_chain_relative(*sc.pool.back(), sc.chain, CL));
 }
 
-// Seam admits an upgrade boundary whose tail window already carries the
-// successor version (>=60% successor votes) — the gate's admit path.
+// Seam admits a vote raise whose tail window already votes 36.
 TEST(DashChainAdmitSeam, AdmitsSuccessorMajorityThroughSeam) {
     SyntheticChain sc;
     const uint160 A = miner_h160(0x19);
     uint256 tip = build_uniform(sc, 22, 36, BITS_DIFF1, A);          // tail = v36
     uint256 prev = add_versioned(sc, 0x93, tip, 16, BITS_DIFF1, A);  // lone v16 prev
-    add_versioned(sc, 0x94, prev, 36, BITS_DIFF1, A);                // v16 -> v36 upgrade
+    add_versioned(sc, 0x94, prev, 36, BITS_DIFF1, A);                // desired_version 16 -> 36
     EXPECT_NO_THROW(dash::admit_chain_relative(*sc.pool.back(), sc.chain, CL));
 }
 

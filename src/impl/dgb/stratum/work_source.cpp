@@ -26,6 +26,7 @@
 #include <impl/dgb/config_pool.hpp>              // dgb::PoolConfig::BLOCK_MAX_WEIGHT
 #include <impl/dgb/params.hpp>                   // dgb::address_acceptance (#961 registry-sourced payout check)
 #include <impl/dgb/coin/hash_format.hpp>
+#include <impl/dgb/coin/coinbase_scriptsig.hpp>   // bip34_height_of (the won block's height)
 #include <impl/dgb/coin/scrypt_pow.hpp>        // scrypt_pow_hash (DGB-Scrypt PoW SSOT)
 #include <impl/dgb/coin/submit_classify.hpp>   // classify_submission (Stage-4d decision SSOT)
 #include <impl/dgb/coin/connection_coinbase.hpp>  // build_connection_coinbase_from_pplns SSOT
@@ -54,6 +55,7 @@
 #include <chrono>
 #include <ctime>
 #include <span>
+#include <sstream>
 #include <string>
 #include <limits>
 
@@ -270,6 +272,11 @@ DGBWorkSource::DGBWorkSource(c2pool::dgb::HeaderChain&     chain,
     // A repeated submit of the same header on a job is refused with error 22
     // (p2pool / kr1z1s work.py received_header_hashes).
     config_.reject_duplicate_submits = true;
+    // Case 4 (a login with no payout a share can carry that names a legacy
+    // DOGE address: its DGB parent paid to that address's own script) from
+    // the addresses the login named itself, by the core (login_given_);
+    // decide_job_payout pays the rest.
+    config_.case4_from_login_given = true;
     // Session hygiene, the LTC / BTC / DASH profile (ltc/stratum_defaults.hpp):
     // a NAT-dropped rig's half-open socket and a client that connects and
     // never authorizes would each hold a slot forever, until the node refuses
@@ -385,8 +392,14 @@ std::string DGBWorkSource::get_current_gbt_prevhash() const
     // the embedded chain is behind its tip, the job push follows digibyted's
     // tip, not the syncing chain's.
     if (embedded_chain_serves())
-        if (auto th = chain_.template_tip_hash())
-            return u256_be_display_hex(*th);
+        if (auto th = chain_.template_tip_hash()) {
+            const std::string prev = u256_be_display_hex(*th);
+            // digibyted's template for another block for kGbtDisagreeSec:
+            // its prevhash, as the template serves it.
+            if (auto pub = gbt_overrides_embedded(prev, chain_.next_block_height()))
+                return pub->previousblockhash;
+            return prev;
+        }
     // Embedded chain unfed (or behind) -> external-daemon GBT fallback (the mining.notify
     // prevhash path: stratum_server.cpp get_current_gbt_prevhash caller). Drawn
     // from the SAME single GBT source as get_current_work_template()'s
@@ -472,6 +485,15 @@ void DGBWorkSource::update_stratum_worker(const std::string& session_id,
     it->second.accepted      = accepted;
     it->second.rejected      = rejected;
     it->second.stale         = stale;
+}
+
+void DGBWorkSource::update_stratum_worker_rtt(const std::string& session_id, double rtt_ms)
+{
+    std::lock_guard<std::mutex> lk(workers_mutex_);
+    auto it = workers_.find(session_id);
+    if (it == workers_.end())
+        return;   // an unregistered session's: dropped, never inserted
+    it->second.rtt_ms = rtt_ms;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -614,6 +636,17 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
             in.bits = std::string(bits_buf);
         }
     }
+    // digibyted's fresh template for another block than the embedded tip for
+    // kGbtDisagreeSec: digibyted's template (header and body), as behind.
+    if (in.previousblockhash) {
+        if (auto pub = gbt_overrides_embedded(*in.previousblockhash, in.next_height)) {
+            in.previousblockhash = pub->previousblockhash;
+            in.bits              = pub->bits;
+            in.next_height       = pub->height;
+            gbt_body             = pub;
+            from_gbt             = true;
+        }
+    }
     if (!in.previousblockhash) {
         // Embedded HeaderChain unfed (or behind) -> external-daemon GBT fallback
         // (persist per V36). Sources previousblockhash, the daemon-authoritative
@@ -641,21 +674,46 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
     // The block's transactions, from one source with its header:
     //  - digibyted's header: its own body (GBT transactions[] and
     //    coinbasevalue), as python takes it;
-    //  - an embedded header that digibyted's fresh published template agrees
-    //    with (the same prevhash and height): that body;
+    //  - an embedded header that digibyted's fresh published template is
+    //    on (the same prevhash): that body, at digibyted's height and bits;
     //  - else none (the embedded mempool's transactions are not used yet).
     // None: coinbase-only, the subsidy alone. The body is the template's
     // parsed set (attach_parsed): the JSON copy only when asked for.
     if (!from_gbt && in.previousblockhash) {
         int state = 0;
+        int bits_state = 0;
+        int height_state = 0;
+        const uint32_t embedded_next = in.next_height;
         if (auto pub = fresh_published_gbt()) {
-            if (lower_hex(pub->previousblockhash) == lower_hex(*in.previousblockhash) && pub->height == in.next_height) {
+            if (lower_hex(pub->previousblockhash) == lower_hex(*in.previousblockhash)) {
                 gbt_body = pub;
                 state = 1;
+                // The same parent at another height: digibyted's, at once
+                // (the parent fixes the next height; this node's differs).
+                if (pub->height != 0 && pub->height != in.next_height) {
+                    note_height(*in.previousblockhash, in.next_height, &pub->height);
+                    in.next_height = pub->height;
+                    height_state = 1;
+                } else if (pub->height != 0) {
+                    note_height(*in.previousblockhash, embedded_next, nullptr);   // compared: agrees
+                }
+                // The same block, other bits: digibyted's (its own
+                // MultiShield), at once.
+                if (in.bits && !pub->bits.empty() && lower_hex(pub->bits) != lower_hex(*in.bits)) {
+                    note_bits(in.next_height, *in.bits, &pub->bits);
+                    in.bits = pub->bits;
+                    bits_state = 1;
+                } else if (in.bits && !pub->bits.empty()) {
+                    note_bits(in.next_height, *in.bits, nullptr);   // compared: agrees
+                }
             } else {
                 state = 2;
             }
         }
+        // A mismatch episode ends only on a same-parent comparison that
+        // agrees (above), not on a template for another parent or none.
+        (void)bits_state;
+        (void)height_state;
         const int was = gbt_body_state_.exchange(state);
         if (was != state && (state != 0 || was > 0)) {
             if (state == 1)
@@ -729,41 +787,51 @@ std::pair<std::string, std::string> DGBWorkSource::get_coinbase_parts() const
 // chain-98 entry that is the P2PKH of the P2SH payout's own hash. A DOGE
 // address the miner gave (any other key, or a P2SH of the same redeem script)
 // is kept.
+namespace {
+bool payout_carried(const std::vector<unsigned char>& s);
+} // namespace
+
 std::optional<uint16_t> DGBWorkSource::decide_job_payout(
     std::vector<unsigned char>& payout_script,
     std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged) const
 {
+    // A dgb1 P2WSH / P2TR login is refused at authorize (authorize_refusal);
+    // a job built for one anyway keeps its payout, which no share carries,
+    // and is held (build_coinbase_parts): its work is never redirected.
+    // Case 4 (an empty payout whose login named a legacy DOGE address
+    // itself: its DGB parent paid to that address's own script, the named
+    // entry kept) came from the core already (case4_from_login_given): such
+    // a job arrives with that script as its payout. Split applies only when
+    // nothing usable is named (#2347).
     if (payout_script.empty()) {
-        // Case 4 (p2pool work.py; core::merged_addr::case4_parent): a login
-        // with no DGB payout that names a DOGE address in a legacy form pays
-        // its DGB parent to that address's own script (P2PKH stays P2PKH,
-        // P2SH stays P2SH), with the node's donation, the named entry kept.
-        // Split applies only when nothing usable is named (#2347).
-        for (const auto& [chain_id, script] : merged) {
-            if (chain_id != kDogeChainId)
-                continue;
-            const bool legacy = (script.size() == 25 && script[0] == 0x76 && script[1] == 0xa9 && script[2] == 0x14
-                                 && script[23] == 0x88 && script[24] == 0xac)
-                                || (script.size() == 23 && script[0] == 0xa9 && script[1] == 0x14 && script[22] == 0x87);
-            if (legacy) {
-                payout_script = script;
-                return std::nullopt;
-            }
-        }
         // --redistribute split (the master default, #2347; dd049e9f1 on this
         // mint): a job with no payout pays the node owner with half its
         // weight to the donation. Its DOGE share follows the owner's DGB key
         // (a P2SH owner: the P2SH-owner rule, aux_doge_payout_provider.hpp).
         std::vector<unsigned char> owner;
+        FallbackPayoutFn fallback;
         {
             std::lock_guard<std::mutex> lk(fallback_payout_mutex_);
             owner = split_owner_script_;
+            fallback = fallback_payout_fn_;
         }
-        if (owner.empty())
-            return std::nullopt;
-        payout_script = std::move(owner);
-        merged.clear();
-        return core::kSplitShareDonation;
+        if (!owner.empty()) {
+            payout_script = std::move(owner);
+            merged.clear();
+            return core::kSplitShareDonation;
+        }
+        // Another --redistribute policy (pplns, fee, boost, donate): its pick
+        // is the job's payout, at the node's donation (main_dgb's
+        // redistribute_payout_script: no pick pays the donation); none here
+        // (the tracker busy): the job is held, as with no policy.
+        if (fallback) {
+            std::vector<unsigned char> picked = fallback();
+            if (payout_carried(picked)) {
+                payout_script = std::move(picked);
+                merged.clear();
+            }
+        }
+        return std::nullopt;
     }
     if (!(payout_script.size() == 23 && payout_script[0] == 0xa9 && payout_script[1] == 0x14
           && payout_script[22] == 0x87))
@@ -784,24 +852,34 @@ void DGBWorkSource::set_split_owner(std::vector<unsigned char> script)
     split_owner_script_ = std::move(script);
 }
 
+bool DGBWorkSource::payout_policy_bound() const
+{
+    std::lock_guard<std::mutex> lk(fallback_payout_mutex_);
+    return !split_owner_script_.empty() || static_cast<bool>(fallback_payout_fn_);
+}
+
+
 namespace {
 // The payouts a DGB share carries: a P2PKH, P2SH or 20-byte P2WPKH script (a
-// V35 share's address, a V36 share's 20-byte payout hash).
+// V35 share's address, a V36 share's 20-byte payout hash), whole:
+// 76a914<20>88ac, a914<20>87, 0014<20>.
 bool payout_carried(const std::vector<unsigned char>& s)
 {
-    return (s.size() == 25 && s[0] == 0x76 && s[1] == 0xa9 && s[2] == 0x14)
-           || (s.size() == 23 && s[0] == 0xa9 && s[1] == 0x14)
+    return (s.size() == 25 && s[0] == 0x76 && s[1] == 0xa9 && s[2] == 0x14 && s[23] == 0x88 && s[24] == 0xac)
+           || (s.size() == 23 && s[0] == 0xa9 && s[1] == 0x14 && s[22] == 0x87)
            || (s.size() == 22 && s[0] == 0x00 && s[1] == 0x14);
 }
 } // namespace
 
-// An empty login has no payout a share can carry
-// and DGB does not redistribute one (the DGB split comes with the
-// --redistribute split re-apply), and a V35 DGB share carries only a P2PKH,
-// P2SH or 20-byte P2WPKH address: a dgb1 P2WSH/P2TR login was paid to a P2PKH
-// of the first 20 bytes of its program (burned). Both are refused at
-// authorize, with the reason. Other logins (a DOGE address as the primary, a
-// foreign or undecodable one) are left to the core door.
+// An empty login has no payout a share can carry: with a --redistribute
+// policy bound it is accepted and its work is the policy's
+// (decide_job_payout: split, or the policy's pick, else the donation); with
+// none, refused at authorize, with the reason. A dgb1 P2WSH /
+// P2TR login is refused at authorize whatever the policy: c2pool-dgb pays
+// only P2PKH, P2SH and 20-byte P2WPKH (D..., S..., dgb1q...) addresses, and
+// its work is never redirected to another payout. Other logins (a DOGE
+// address as the primary, a foreign or undecodable one) are left to the
+// core door.
 std::string DGBWorkSource::authorize_refusal(const std::string& username) const
 {
     // The work gate first, as python's preprocess_request runs before the
@@ -809,14 +887,11 @@ std::string DGBWorkSource::authorize_refusal(const std::string& username) const
     if (std::string hold = work_hold(); !hold.empty())
         return hold;
     if (username.empty()) {
-        // --redistribute split armed: an empty login's work pays the node
-        // owner and the donation half and half (decide_job_payout), as
+        // A --redistribute policy bound: an empty login's work is the
+        // policy's (decide_job_payout: split, or the policy's pick), as
         // p2pool pays its node address for one.
-        {
-            std::lock_guard<std::mutex> lk(fallback_payout_mutex_);
-            if (!split_owner_script_.empty())
-                return {};
-        }
+        if (payout_policy_bound())
+            return {};
         return "a DGB payout address is required (DGB_ADDRESS, or DGB_ADDRESS,DOGE_ADDRESS to name the "
                "DOGE payout)";
     }
@@ -840,8 +915,8 @@ std::string DGBWorkSource::authorize_refusal(const std::string& username) const
         return {};
     if (payout_carried(script))
         return {};
-    return "DGB shares carry only a P2PKH (D...), P2SH (S...) or P2WPKH (dgb1q..., 20-byte) address; "
-           "a P2WSH or P2TR address cannot be paid (use one of those)";
+    return "P2WSH/P2TR payout addresses are not supported on this node yet; use a D..., S... or dgb1q... "
+           "(20-byte) address";
 }
 
 void DGBWorkSource::set_node_owner_fee(double pct, std::vector<unsigned char> script)
@@ -1026,12 +1101,13 @@ core::stratum::CoinbaseResult DGBWorkSource::build_coinbase(
     // verify. Default (fee 0 / no owner) => eff == payout_script, byte-identical.
     const std::vector<unsigned char> eff_payout_script =
         effective_payout_script(payout_script, prev_share_hash, extranonce1_hex);
-    // No payout a share can carry (an empty login, a P2WSH/P2TR one: both
-    // refused at authorize; this is the defence in depth, as the stratum
-    // session may still build for a refused login): no job. A share minted
-    // from an empty payout would carry one the submit path redistributes, so
-    // its fields would differ from the ref the coinbase committed to; a
-    // P2WSH/P2TR payout would be paid to a P2PKH of its program's first bytes.
+    // No payout a share can carry: no job. An empty login's job was given
+    // the --redistribute policy's pick (else the donation) or case 4's by
+    // decide_job_payout, so an empty payout here has no policy bound (or the
+    // tracker was busy); a P2WSH/P2TR login is refused at authorize and a job
+    // built for one anyway (the stratum session may still build for a
+    // refused login) keeps that payout: held here, never redirected, never
+    // paid to a P2PKH of its program's first bytes.
     if (!payout_carried(eff_payout_script))
         return held();
 
@@ -1506,22 +1582,10 @@ nlohmann::json DGBWorkSource::mining_submit(
                 merged_addresses.begin(), merged_addresses.end());
             in.merged_addrs = effective_merged_addrs(job_merged, payout_script, in.payout_script);
         }
-        // Redistribute V2 (#307): a miner with empty/broken stratum creds
-        // yields no payout script. When the operator opted into a
-        // --redistribute policy (fallback bound) let it choose the pubkey this
-        // node stamps onto the minted share; else leave it empty (byte-
-        // identical to before). Fail-safe: an empty fallback is left empty.
-        if (in.payout_script.empty()) {
-            FallbackPayoutFn fb;
-            { std::lock_guard<std::mutex> lk(fallback_payout_mutex_); fb = fallback_payout_fn_; }
-            if (fb) {
-                in.payout_script = fb();
-                if (!in.payout_script.empty())
-                    LOG_INFO << tag << " empty payout addr (user=" << username
-                             << ") -> redistribute policy stamped fallback script ("
-                             << in.payout_script.size() << "B)";
-            }
-        }
+        // A job with no payout is held (build_coinbase_parts), so none is
+        // submitted: the --redistribute pick is the job's, made when it was
+        // built (decide_job_payout), never at submit, where it would differ
+        // from the payout the coinbase committed to.
         in.segwit_active   = job->segwit_active;
         // A split job's donation (the core kept decide_job_payout's with the
         // job): the share carries the donation its ref_hash committed to.
@@ -1570,7 +1634,11 @@ nlohmann::json DGBWorkSource::mining_submit(
     switch (klass) {
     case dgb::coin::SubmitClass::WonBlock: {
         // pow_hash <= block_target -> a full network block. NEVER drop it.
-        const uint32_t height = chain_.next_block_height();
+        // The block's height: the BIP34 push of the coinbase the miner hashed
+        // (the job's template's, also when the work follows digibyted's),
+        // else the header chain's next.
+        const auto bip34 = dgb::coin::bip34_height_of(extract_coinbase_scriptsig(coinbase));
+        const uint32_t height = bip34 ? *bip34 : chain_.next_block_height();
         LOG_WARNING << "[DGB-STRATUM-BLOCK] *** BLOCK FOUND *** user=" << username
                     << " height~=" << height << " job=" << job_id;
 
@@ -1918,6 +1986,182 @@ void DGBWorkSource::publish_gbt(const GbtTip& tip)
     }
     if (bump)
         bump_work_generation();
+}
+
+int64_t DGBWorkSource::gbt_now() const
+{
+    std::lock_guard<std::mutex> lk(gbt_tip_mutex_);
+    return gbt_clock_ ? gbt_clock_() : static_cast<int64_t>(std::time(nullptr));
+}
+
+std::shared_ptr<const DGBWorkSource::GbtTip>
+DGBWorkSource::gbt_overrides_embedded(const std::string& prevhash, uint32_t height) const
+{
+    auto pub = fresh_published_gbt();
+    if (pub && pub->height == 0)
+        pub = nullptr;   // a template with no height is no second view
+    // Another parent. The same parent at another height is not one: the
+    // template takes digibyted's height at once (get_current_work_template).
+    const bool other_block = pub && lower_hex(pub->previousblockhash) != lower_hex(prevhash);
+    if (!other_block) {
+        // Agrees, or no fresh template (no second view to go by).
+        {
+            std::lock_guard<std::mutex> lk(cross_mutex_);
+            disagree_since_ = 0;
+            disagree_prev_.clear();
+        }
+        set_cross_state(pub ? kCrossAgree : kCrossNoTemplate, pub.get(), prevhash, height, 0);
+        return nullptr;
+    }
+    // The wait runs per digibyted prevhash: another one starts it again.
+    const int64_t now = gbt_now();
+    int64_t since = 0;
+    bool height_offset = false;
+    {
+        std::lock_guard<std::mutex> lk(cross_mutex_);
+        const std::string theirs = lower_hex(pub->previousblockhash);
+        if (disagree_since_ == 0 || disagree_prev_ != theirs) {
+            disagree_since_ = now;
+            disagree_prev_ = theirs;
+        }
+        since = disagree_since_;
+        height_offset = height_mismatch_active_;
+    }
+    if (now - since < kGbtDisagreeSec)
+        return nullptr;   // a block reaching one of them first: no change yet
+    // Which side is behind. digibyted's prevhash a retained header below
+    // the chain's tip (the tip is at height - 1): digibyted is behind,
+    // whatever height it gives.
+    bool known_below_tip = false;
+    if (const auto ph = dgb::coin::u256_from_be_display_hex(pub->previousblockhash))
+        if (const auto idx = chain_.find_index(*ph))
+            known_below_tip = static_cast<uint64_t>(chain_.base_height()) + *idx + 1 < height;
+    // While the block heights disagree (the same parent at another height,
+    // not yet seen agreeing), height is no evidence: only a prevhash below
+    // the tip decides (digibyted behind), else the chain's tip is kept.
+    int state;
+    if (known_below_tip || (!height_offset && pub->height < height))
+        state = kCrossDigibytedBehind;
+    else if (height_offset)
+        state = kCrossHeightsDisagree;
+    else if (pub->height > height)
+        state = kCrossEmbeddedBehind;
+    else
+        state = kCrossCompeting;
+    set_cross_state(state, pub.get(), prevhash, height, now - since);
+    return state == kCrossEmbeddedBehind || state == kCrossCompeting ? pub : nullptr;
+}
+
+void DGBWorkSource::set_cross_state(int state, const GbtTip* pub, const std::string& prevhash, uint32_t height,
+                                    int64_t for_sec) const
+{
+    const int was = gbt_cross_state_.exchange(state);
+    if (was == state)
+        return;
+    const bool was_disagreeing = was == kCrossEmbeddedBehind || was == kCrossDigibytedBehind || was == kCrossCompeting;
+    const auto views = [&]() {
+        std::ostringstream o;
+        o << "digibyted prev " << pub->previousblockhash << " height " << pub->height << ", header chain prev "
+          << prevhash << " height " << height << ", for " << for_sec << " s";
+        return o.str();
+    };
+    switch (state) {
+    case kCrossAgree:
+        if (was_disagreeing)
+            LOG_INFO << "[DGB-STRATUM] digibyted's template agrees with the header chain again";
+        break;
+    case kCrossNoTemplate:
+        if (was_disagreeing)
+            LOG_INFO << "[DGB-STRATUM] no fresh digibyted template: serving the header chain's tip";
+        break;
+    case kCrossEmbeddedBehind:
+        LOG_WARNING << "[DGB-STRATUM] embedded behind digibyted (" << views() << "): serving digibyted's template";
+        break;
+    case kCrossDigibytedBehind:
+        LOG_WARNING << "[DGB-STRATUM] digibyted behind (" << views() << "): serving the header chain's tip";
+        break;
+    case kCrossCompeting:
+        LOG_WARNING << "[DGB-STRATUM] competing tips at height " << height << " (" << views()
+                    << "): serving digibyted's template (its node validates fully)";
+        break;
+    case kCrossHeightsDisagree:
+        LOG_WARNING << "[DGB-STRATUM] digibyted's template is for another parent while the block heights disagree ("
+                    << views() << "): serving the header chain's tip";
+        break;
+    default:
+        break;
+    }
+}
+
+void DGBWorkSource::note_bits(uint32_t height, const std::string& embedded, const std::string* digibyted) const
+{
+    std::lock_guard<std::mutex> lk(cross_mutex_);
+    if (!digibyted) {
+        if (bits_mismatch_active_)
+            LOG_INFO << "[DGB-STRATUM] the header chain's bits agree with digibyted's again (height " << height << ")";
+        bits_mismatch_active_ = false;
+        return;
+    }
+    // One count per block served with digibyted's other bits.
+    if (!bits_mismatch_active_ || cross_stats_.last_mismatch_height != height) {
+        ++cross_stats_.bits_mismatches;
+        cross_stats_.last_mismatch_height = height;
+        cross_stats_.last_embedded_bits = embedded;
+        cross_stats_.last_digibyted_bits = *digibyted;
+    }
+    if (!bits_mismatch_active_)
+        ++cross_stats_.bits_mismatch_episodes;
+    if (!bits_mismatch_active_)
+        LOG_ERROR << "[DGB-STRATUM] DIFFICULTY MISMATCH at height " << height << ": the header chain's bits "
+                  << embedded << ", digibyted's " << *digibyted
+                  << " for the same block: serving digibyted's. This node's DGB difficulty calculation is"
+                     " wrong for this algo/height.";
+    bits_mismatch_active_ = true;
+}
+
+void DGBWorkSource::note_height(const std::string& parent, uint32_t embedded, const uint32_t* digibyted) const
+{
+    std::lock_guard<std::mutex> lk(cross_mutex_);
+    if (!digibyted) {
+        if (height_mismatch_active_)
+            LOG_INFO << "[DGB-STRATUM] the header chain's next height agrees with digibyted's again (" << embedded
+                     << " at parent " << parent << ")";
+        height_mismatch_active_ = false;
+        return;
+    }
+    // One count per parent (and digibyted height) served at digibyted's height.
+    const bool fresh = !height_mismatch_active_ || cross_stats_.last_height_parent != parent
+        || cross_stats_.last_height_digibyted != *digibyted;
+    if (fresh) {
+        ++cross_stats_.height_mismatches;
+        cross_stats_.last_height_parent = parent;
+        cross_stats_.last_height_embedded = embedded;
+        cross_stats_.last_height_digibyted = *digibyted;
+    }
+    if (!height_mismatch_active_) {
+        ++cross_stats_.height_mismatch_episodes;
+        LOG_ERROR << "[DGB-STRATUM] HEIGHT MISMATCH at parent " << parent << ": header chain next " << embedded
+                  << ", digibyted " << *digibyted << ": serving digibyted's height";
+    }
+    height_mismatch_active_ = true;
+}
+
+DGBWorkSource::GbtCrossStats DGBWorkSource::gbt_cross_stats() const
+{
+    GbtCrossStats s;
+    {
+        std::lock_guard<std::mutex> lk(cross_mutex_);
+        s = cross_stats_;
+    }
+    switch (gbt_cross_state_.load()) {
+    case kCrossNoTemplate:      s.state = "no_template"; break;
+    case kCrossEmbeddedBehind:  s.state = "embedded_behind"; break;
+    case kCrossDigibytedBehind: s.state = "digibyted_behind"; break;
+    case kCrossCompeting:       s.state = "competing_tips"; break;
+    case kCrossHeightsDisagree: s.state = "heights_disagree"; break;
+    default:                    s.state = "agree"; break;
+    }
+    return s;
 }
 
 std::shared_ptr<const DGBWorkSource::GbtTip> DGBWorkSource::fresh_published_gbt() const

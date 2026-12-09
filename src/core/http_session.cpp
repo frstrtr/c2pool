@@ -629,14 +629,16 @@ void HttpSession::process_request()
             };
 
             // ── Auth gate for sensitive endpoints ──────────────────────
-            // The logs show peer and miner IP addresses and /control/ changes
-            // pool state. With an auth token set they need ?token=. Without
-            // one they answer only direct local requests (is_direct_local()).
+            // The logs show peer and miner IP addresses. No route serves
+            // /control/ any more; the prefix stays behind this gate. With an
+            // auth token set they need ?token=. Without one they answer only
+            // direct local requests (is_direct_local()).
             const bool needs_auth = (target.substr(0, 9) == "/control/"
                                   || target == "/web/log"
                                   || target == "/logs/export");
-            // HEAD on /control/* and /api/admin/* (routes that change state
-            // on GET): 405 on the web port; 403 on the stratum port (below).
+            // HEAD on /api/admin/* (routes that change state on GET) and on
+            // the /control/ prefix: 405 on the web port; 403 on the stratum
+            // port (below).
             if (head_request_ && !opts_.stratum_port
                 && (target.substr(0, 9) == "/control/" || target.substr(0, 11) == "/api/admin/")) {
                 response.result(http::status::method_not_allowed);
@@ -798,16 +800,6 @@ void HttpSession::process_request()
                     return;  // Don't close connection
                 }
             }
-            else if (target == "/control/mining/start")
-                rest_result = mining_interface_->rest_control_mining_start();
-            else if (target == "/control/mining/stop")
-                rest_result = mining_interface_->rest_control_mining_stop();
-            else if (target == "/control/mining/restart")
-                rest_result = mining_interface_->rest_control_mining_restart();
-            else if (target == "/control/mining/ban")
-                rest_result = mining_interface_->rest_control_mining_ban(getQueryParam("target"));
-            else if (target == "/control/mining/unban")
-                rest_result = mining_interface_->rest_control_mining_unban(getQueryParam("target"));
             else if (target == "/web/log") {
                 // Return plain text log (not JSON)
                 response.set(http::field::content_type, "text/plain; charset=utf-8");
@@ -1002,8 +994,6 @@ void HttpSession::process_request()
                 route_matched = true;
                 if (target == "/luck_stats")
                     rest_result = mining_interface_->rest_luck_stats();
-                else if (target == "/ban_stats")
-                    rest_result = mining_interface_->rest_ban_stats(is_direct_local());
                 else if (target == "/stratum_security")
                     rest_result = mining_interface_->rest_stratum_security();
                 else if (target == "/best_share")

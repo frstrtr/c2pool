@@ -230,8 +230,8 @@ TEST(StratumPortHttpWire, GarbageIsAnInvalidStratumLineAsBefore)
 TEST(StratumPortHttpWire, LocalOnlyRoutesRefuseARemotePeerAsTheWebPortDoes)
 {
     const std::vector<std::string> targets = {
-        "/control/mining/stop", "/control/mining/ban?target=1.2.3.4",
         "/web/log", "/logs/export?scope=all&format=csv",
+        "/api/admin/pool/bans/add?ip=1.2.3.4", "/api/admin/pool/peers/drop?ip=1.2.3.4",
         "/api/config", "/api/config/schema",
         "/api/admin/pool/bans/list", "/api/admin/coin/peers/list",
         "/api/tx-inject-status", "/api/tx-inject/ledger",
@@ -290,7 +290,7 @@ TEST(StratumPortHttpWire, LoopbackPeerIsNotLocalOnTheStratumPort)
     // The web port lets a direct local request past the local-only gate (no
     // auth token configured: 200, or 404 where the feature is not wired); the
     // stratum port answers it as from a remote client.
-    for (const char* target : {"/control/mining/unban?target=x", "/web/log", "/api/admin/pool/bans/list",
+    for (const char* target : {"/logs/export?scope=all&format=csv", "/web/log", "/api/admin/pool/bans/list",
                                "/api/explorer/getblockchaininfo"}) {
         const auto web = exchange("127.0.0.1", node.web_port, request("GET", target));
         const auto st  = exchange("127.0.0.1", node.stratum_port, request("GET", target));

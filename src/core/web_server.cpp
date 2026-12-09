@@ -5167,67 +5167,6 @@ void MiningInterface::precompute_delta(const std::string& prev_tip_hash)
     m_delta_cache_result = std::move(result);
 }
 
-nlohmann::json MiningInterface::rest_control_mining_start()
-{
-    std::lock_guard<std::mutex> lock(m_control_mutex);
-    m_mining_enabled = true;
-    return nlohmann::json::object({
-        {"ok", true},
-        {"action", "start"},
-        {"mining_enabled", m_mining_enabled}
-    });
-}
-
-nlohmann::json MiningInterface::rest_control_mining_stop()
-{
-    std::lock_guard<std::mutex> lock(m_control_mutex);
-    m_mining_enabled = false;
-    return nlohmann::json::object({
-        {"ok", true},
-        {"action", "stop"},
-        {"mining_enabled", m_mining_enabled}
-    });
-}
-
-nlohmann::json MiningInterface::rest_control_mining_restart()
-{
-    std::lock_guard<std::mutex> lock(m_control_mutex);
-    m_mining_enabled = true;
-    return nlohmann::json::object({
-        {"ok", true},
-        {"action", "restart"},
-        {"mining_enabled", m_mining_enabled}
-    });
-}
-
-nlohmann::json MiningInterface::rest_control_mining_ban(const std::string& target)
-{
-    std::lock_guard<std::mutex> lock(m_control_mutex);
-    if (!target.empty()) {
-        m_banned_targets.insert(target);
-    }
-    return nlohmann::json::object({
-        {"ok", !target.empty()},
-        {"action", "ban"},
-        {"target", target},
-        {"banned_count", static_cast<uint64_t>(m_banned_targets.size())}
-    });
-}
-
-nlohmann::json MiningInterface::rest_control_mining_unban(const std::string& target)
-{
-    std::lock_guard<std::mutex> lock(m_control_mutex);
-    if (!target.empty()) {
-        m_banned_targets.erase(target);
-    }
-    return nlohmann::json::object({
-        {"ok", !target.empty()},
-        {"action", "unban"},
-        {"target", target},
-        {"banned_count", static_cast<uint64_t>(m_banned_targets.size())}
-    });
-}
-
 void MiningInterface::record_found_block(uint64_t height, const uint256& hash, uint64_t ts,
                                           const std::string& chain,
                                           const std::string& miner,
@@ -9828,21 +9767,6 @@ nlohmann::json MiningInterface::rest_luck_stats_at(double now)
         {"90d", period(pl.d90)},
         {"all", period(pl.all)},
     };
-    return result;
-}
-
-nlohmann::json MiningInterface::rest_ban_stats(bool reveal_ips)
-{
-    nlohmann::json result = nlohmann::json::object();
-    std::lock_guard<std::mutex> lock(m_control_mutex);
-    result["total_banned"] = static_cast<uint64_t>(m_banned_targets.size());
-    nlohmann::json banned = nlohmann::json::array();
-    // #1985: a banned IP is masked for a non-local viewer; a banned payout
-    // address or worker name is not an IP and is shown as-is.
-    for (const auto& t : m_banned_targets)
-        banned.push_back(!reveal_ips && core::is_ip_endpoint(t)
-                             ? core::mask_ip_endpoint(t) : t);
-    result["banned_targets"] = banned;
     return result;
 }
 
