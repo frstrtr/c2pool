@@ -955,7 +955,9 @@ void print_banner(const char* argv0)
         << "        implied by --embedded-mainnet), no sharechain seed; the sharechain\n"
         << "        dials only the --addnode/--connect peers, never a gossiped address,\n"
         << "        and binds no listener unless --listen is given. --coin-p2p-connect\n"
-        << "        peers are still dialed. Wins over --coin-p2p-discover.\n"
+        << "        peers are still dialed. Wins over --coin-p2p-discover. With the\n"
+        << "        embedded arm (--embedded-mainnet, or the daemonless default) it\n"
+        << "        needs --coin-p2p-connect; settings-file key coin_p2p.offline.\n"
         << "        --coin-p2p-peers N (default 8, cap 16) sets how many coin-network\n"
         << "        peers the embedded arm holds CONCURRENTLY. This is an EVIDENCE\n"
         << "        knob, not bandwidth: a DKG final commitment (qfcommit) and a\n"
@@ -2441,7 +2443,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         mi->set_pool_version("c2pool/" C2POOL_VERSION);
 #endif
         mi->set_worker_port(stratum_port);   // display only (see divergence note)
-        mi->set_p2p_port(bind_port);
+        // The bound sharechain port; 0 when nothing listens (--connect, --offline).
+        mi->set_p2p_port(p2p_node.core::Server::listen_port_or_none().value_or(0));
         // Serve the operator-advertised miner-facing host (--external-ip) so
         // the dashboard Stratum URL renders the NAT-external address miners
         // actually dial, not the auto-detected outbound gateway IP. Unset =>
@@ -3284,8 +3287,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         }
 
         // Auto-detect the public IP for the "connect to this pool" panel.
-        // Non-blocking, detached; identical to the LTC path.
-        mi->auto_detect_external_info();
+        // Non-blocking, detached; identical to the LTC path. Not under
+        // --offline (it asks public web services).
+        if (!peer.offline)
+            mi->auto_detect_external_info();
 
         if (web_server->start()) {
             std::cout << "[run] web dashboard LIVE on http://" << web_host << ":"
@@ -14344,6 +14349,7 @@ int main(int argc, char** argv)
         // lane exactly as on --run. Values are lower-cased in place; the
         // override itself is applied once, below, before the run dispatch.
         if (rc.file_set("sharechain.network_id")) network_id_hex = rc.get_string("sharechain.network_id").value_or(network_id_hex);
+        if (rc.file_set("coin_p2p.offline") && rc.get_string("coin_p2p.offline").value_or("") == "true") offline = true;   // --offline
         if (rc.file_set("sharechain.prefix"))     prefix_hex_cli = rc.get_string("sharechain.prefix").value_or(prefix_hex_cli);
         if (rc.file_set("sharechain.network"))    net_name       = rc.get_string("sharechain.network").value_or(net_name);
         {
@@ -14829,6 +14835,15 @@ int main(int argc, char** argv)
                        " ChainLock / isdlock / govvote / asset-unlock verification"
                        " is INERT (fail-closed). Do not cite this node for"
                        " verification, reward-parity or won-block-validity claims.\n";
+        }
+        // --offline: no coin discovery, implied or not. The embedded arm then
+        // needs a named coin peer, else it would have no coin feed and serve
+        // from dashd (dash/network_plan.hpp).
+        if (dash::offline_embedded_lacks_coin_peer(peer.offline, embedded_mainnet, !coin_p2p_targets.empty())) {
+            std::cout << "[run] --offline with the embedded arm (--embedded-mainnet, or the daemonless"
+                         " default) needs --coin-p2p-connect HOST:PORT: coin discovery is off, so the"
+                         " arm would have no coin feed. Name a coin peer, or run with --coin-rpc.\n";
+            return 2;
         }
         return run_node(testnet, rpc_endpoint, rpc_conf_path, submit_hex, peer,
                         stratum_host, stratum_port, web_host, web_port,

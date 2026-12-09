@@ -12,8 +12,9 @@
 // (bip110::coin::plan_network) and dgb's (dgb::plan_network): no coin
 // discovery (explicit or implied), no sharechain seed, and the sharechain
 // dials only the --addnode / --connect peers, never an address learned from a
-// peer. The --coin-p2p-connect peers are still dialed. --offline wins over
-// --coin-p2p-discover, which is reported as ignored. The sharechain listener
+// peer. The --coin-p2p-connect peers are still dialed; the embedded arm
+// needs one under --offline (offline_embedded_lacks_coin_peer). --offline
+// wins over --coin-p2p-discover, which is reported as ignored. The sharechain listener
 // is off unless --listen is given: as Dash Core's -connect, which sets
 // -listen=0 unless -listen is given (v24.0.5 src/init.cpp:1021-1027), and as
 // --connect here. c2pool-dash has no coin P2P inbound listener.
@@ -54,6 +55,15 @@ inline NetworkPlan plan_network(const NetworkPlanInputs& in)
     p.sharechain_seeds = true;
     p.sharechain_listener = true;
     return p;
+}
+
+/// --offline also turns off the coin discovery --embedded-mainnet implies
+/// (dash::coin::ArmInputs::offline). With no --coin-p2p-connect peer the
+/// embedded arm would then have no coin feed and serve from dashd instead;
+/// main_dash refuses that combination.
+inline bool offline_embedded_lacks_coin_peer(bool offline, bool embedded_mainnet, bool has_coin_targets)
+{
+    return offline && embedded_mainnet && !has_coin_targets;
 }
 
 } // namespace dash

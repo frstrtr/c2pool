@@ -92,6 +92,14 @@ TEST(DashNetworkPlan, OfflineEmbeddedOptInImpliesNoDiscovery)
     EXPECT_EQ(r.arm, dash::coin::WorkArm::EmbeddedEligible);
 }
 
+TEST(DashNetworkPlan, OfflineEmbeddedArmNeedsANamedCoinPeer)
+{
+    EXPECT_TRUE(dash::offline_embedded_lacks_coin_peer(true, true, false));
+    EXPECT_FALSE(dash::offline_embedded_lacks_coin_peer(true, true, true)) << "--coin-p2p-connect feeds the arm";
+    EXPECT_FALSE(dash::offline_embedded_lacks_coin_peer(true, false, false)) << "dashd arm: no coin feed needed";
+    EXPECT_FALSE(dash::offline_embedded_lacks_coin_peer(false, true, false)) << "without --offline discovery is implied";
+}
+
 TEST(DashNetworkPlan, MainDashRunsOnThePlan)
 {
     const std::string s = slurp(DASH_MAIN_SRC);
@@ -99,7 +107,16 @@ TEST(DashNetworkPlan, MainDashRunsOnThePlan)
     EXPECT_NE(s.find("else if (std::strcmp(argv[i], \"--offline\") == 0 || std::strcmp(argv[i], \"--no-discovery\") == 0)\n"
                      "            offline = true;"),
               std::string::npos);
-    EXPECT_NE(s.find("peer.offline = offline;"), std::string::npos);
+    const auto carried = s.find("peer.offline = offline;");
+    ASSERT_NE(carried, std::string::npos);
+    const auto overlay = s.find("if (rc.file_set(\"coin_p2p.offline\") && rc.get_string(\"coin_p2p.offline\").value_or(\"\") == \"true\") offline = true;");
+    ASSERT_NE(overlay, std::string::npos) << "the settings-file key coin_p2p.offline is applied";
+    EXPECT_LT(overlay, carried);
+    // --offline with the embedded arm and no named coin peer is refused before run_node.
+    const auto refuse = s.find("if (dash::offline_embedded_lacks_coin_peer(peer.offline, embedded_mainnet, !coin_p2p_targets.empty())) {");
+    ASSERT_NE(refuse, std::string::npos);
+    EXPECT_LT(refuse, s.find("return 2;", refuse));
+    EXPECT_LT(s.find("return 2;", refuse), s.find("return run_node(", refuse));
 
     const auto report = s.find("    report_peering(peer, testnet);\n");
     ASSERT_NE(report, std::string::npos);
@@ -134,4 +151,10 @@ TEST(DashNetworkPlan, MainDashRunsOnThePlan)
     ASSERT_NE(arm, std::string::npos);
     EXPECT_LT(planned, arm) << "the arm sees the planned discovery";
     EXPECT_LT(arm, s.find("const bool coin_p2p_discover_eff = coin_p2p_discover || run_arm.discover_implied;", arm));
+    // No public-IP probe offline; /node_info reports the bound port only.
+    EXPECT_NE(s.find("if (!peer.offline)\n            mi->auto_detect_external_info();"), std::string::npos);
+    EXPECT_EQ(s.find("mi->auto_detect_external_info();"), s.find("mi->auto_detect_external_info();",
+              s.find("if (!peer.offline)\n            mi->auto_detect_external_info();")));
+    EXPECT_NE(s.find("mi->set_p2p_port(p2p_node.core::Server::listen_port_or_none().value_or(0));"), std::string::npos);
+    EXPECT_EQ(s.find("mi->set_p2p_port(bind_port);"), std::string::npos);
 }
