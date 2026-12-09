@@ -2163,6 +2163,19 @@ void NodeImpl::readvertise_best_share()
              << " head share(s) to " << m_peers.size() << " peer(s) (ROOT-2)";
 }
 
+void NodeImpl::push_best_to_peers()
+{
+    // The best-change push, ahead of the work refresh. Advertise-only: a
+    // failure is logged and the work refresh after it still runs.
+    if (m_peers.empty())
+        return;
+    try {
+        readvertise_best_share();
+    } catch (const std::exception& e) {
+        LOG_WARNING << "[readvertise] best-share push failed: " << e.what();
+    }
+}
+
 void NodeImpl::download_shares(peer_ptr advertiser, const uint256& target_hash,
                                std::uint64_t walk_depth)
 {
@@ -3272,6 +3285,14 @@ void NodeImpl::run_think()
             // The tracker is not being modified during this window (think finished,
             // pending adds not yet drained), so reading it is safe.
             if (best_changed) {
+                // Peers first, then the miners' work. The oracle's broadcast
+                // is a best_share_var watcher registered at P2P start
+                // (p2pool node.py:240, main.py:376), ahead of the
+                // WorkerBridge's new_work_event trigger (work.py:1099,
+                // main.py:523): the new best share is queued to every peer
+                // before any job is rebuilt (written at once on a socket with
+                // nothing queued ahead of it).
+                push_best_to_peers();
                 LOG_INFO << "[ASYNC-THINK] IO-phase: best=" << m_best_share_hash.GetHex()
                          << " work refresh starting";
                 auto wr_t0 = std::chrono::steady_clock::now();
@@ -3286,13 +3307,11 @@ void NodeImpl::run_think()
             }
 
             // ROOT-2: re-advertise our head so a peer that handshook while our
-            // verified chain was empty can finally download it.  On best-change
-            // push immediately; additionally fire ONE delayed re-advert when the
-            // verified chain first becomes non-empty (covers peers that connected
-            // during the empty window and never see a best-change event).
-            if (best_changed && !m_peers.empty()) {
-                readvertise_best_share();
-            }
+            // verified chain was empty can finally download it.  A best change
+            // was pushed above, before the work refresh; additionally fire ONE
+            // delayed re-advert when the verified chain first becomes non-empty
+            // (covers peers that connected during the empty window and never
+            // see a best-change event).
             if (m_verified_was_empty && m_tracker.verified.size() > 0) {
                 m_verified_was_empty = false;
                 if (!m_readvert_timer)
@@ -3889,14 +3908,15 @@ void NodeImpl::clean_tracker()
             // Enforce the cache_max_* limits. This is the ONLY call site: the code
             // that used to do it (prune_shares) was never called at all.
             evict_caches_io_phase();
+            // Peers learn the new best share the way they do after a think
+            // (run_think's IO phase): re-push the head walk, before the work
+            // refresh (the oracle's order, see run_think).
+            if (clean_best_changed)
+                push_best_to_peers();
             if (clean_best_changed && m_on_best_share_changed) {
                 LOG_INFO << "[CLEAN] IO-phase: work refresh (best changed)";
                 m_on_best_share_changed();
             }
-            // Peers learn the new best share the way they do after a think
-            // (run_think's IO phase): re-push the head walk.
-            if (clean_best_changed && !m_peers.empty())
-                readvertise_best_share();
             drain_pending_adds();
         } catch (const std::exception& e) {
             LOG_ERROR << "[CLEAN] IO phase failed: " << e.what();
