@@ -53,6 +53,13 @@ if(BUILD_TESTING)
     # best-chain-only fold, reorg rewind + record fallback) rides the allowlisted
     # bch_abla_block_feed_gap_test; its main() calls run_abla_catchup_kat_checks().
     target_sources(bch_abla_block_feed_gap_test PRIVATE abla_catchup_kat_test.cpp)
+    # The sharechain window's my_addresses (payout + stratum workers, written
+    # as the window writes a share's miner) rides the allowlisted
+    # bch_cashaddr_kat_test, after its main() registers the CashAddr encoder;
+    # main() calls run_window_self_addresses_checks().
+    target_sources(bch_cashaddr_kat_test PRIVATE window_self_addresses_kat_test.cpp)
+    target_compile_definitions(bch_cashaddr_kat_test PRIVATE
+        BCH_POOL_ENTRYPOINT_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/pool_entrypoint.hpp")
     # Header rules on the mainnet anchored root (real 955701 header accepted,
     # PoW / genesis-child / MTP / future-time rejections): rides the allowlisted
     # bch_asert_kat_test; its main() calls run_seed_time_asert_checks().
