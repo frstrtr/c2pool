@@ -10,7 +10,7 @@
 // State machine (identical shape to ltc::AutoRatchet — bucket-2 v36-native
 // shared structure, standardized cross-coin toward the v37 unified form):
 //
-//   VOTING -------(95% desired_version >= target)------> ACTIVATED
+//   VOTING --(95% desired >= target, 2+ origins)-------> ACTIVATED
 //     ^                                                      |
 //     |---(<50% desired_version >= target)---<              |
 //                                                            |
@@ -36,6 +36,7 @@
 // unified shape stays clean. The compile default (target-1) only applies to
 // bare AutoRatchet(...) construction in tests.
 
+#include "auto_ratchet_origin.hpp"
 #include "config_pool.hpp"
 #include "share_tracker.hpp"
 #include <core/log.hpp>
@@ -122,14 +123,19 @@ public:
         int32_t target_votes = 0;   // shares voting desired_version >= target
         int32_t target_shares = 0;  // shares actually IN target format
         int32_t total = 0;
+        // Distinct origins of the YES-votes counted in target_votes, read in
+        // the same walk (#920, auto_ratchet_origin.hpp).
+        YesVoteOrigins yes_origins;
 
         auto chain_view = tracker.chain.get_chain(best_share_hash, sample);
         for (auto [hash, data] : chain_view)
         {
             ++total;
             data.share.invoke([&](auto* obj) {
-                if (static_cast<int64_t>(obj->m_desired_version) >= target_version_)
+                if (static_cast<int64_t>(obj->m_desired_version) >= target_version_) {
                     ++target_votes;
+                    yes_origins.add(obj->peer_addr);
+                }
                 if (static_cast<int64_t>(std::remove_pointer_t<decltype(obj)>::version) >= target_version_)
                     ++target_shares;
             });
@@ -188,6 +194,19 @@ public:
                                  << target_version_ << " desire < " << SWITCH_THRESHOLD << "%) — waiting";
                     // Don't transition yet
                 }
+                else if (yes_origins.count() < MIN_DISTINCT_ORIGINS)
+                {
+                    // #920: the YES-votes trace to one origin (this node
+                    // alone, or one peer IP address). Keep minting the
+                    // baseline; a second origin voting YES lifts this.
+                    static int origin_log = 0;
+                    if (origin_log++ % 20 == 0)
+                        LOG_INFO << "[AutoRatchet] VOTING: blocked-by=single-origin ("
+                                 << vote_pct << "% of " << total << " shares vote V"
+                                 << target_version_ << ", distinct_origins="
+                                 << yes_origins.count() << ", need "
+                                 << MIN_DISTINCT_ORIGINS << ") — waiting";
+                }
                 else
                 {
                 state_ = RatchetState::ACTIVATED;
@@ -202,6 +221,7 @@ public:
                 LOG_INFO << "[AutoRatchet] VOTING -> ACTIVATED ("
                          << vote_pct << "% of " << total << " shares vote V"
                          << target_version_ << ", window=" << chain_length
+                         << ", distinct_origins=" << yes_origins.count()
                          << ", retroactive=" << retroactive << ")";
 
                 // Skip to CONFIRMED if chain is already deep enough
@@ -214,7 +234,7 @@ public:
                              << retroactive << " >= " << confirmation_window << ")";
                 }
                 save();
-                } // else (tail guard passed)
+                } // else (tail guard and origin guard passed)
             }
         }
         else if (state_ == RatchetState::ACTIVATED)

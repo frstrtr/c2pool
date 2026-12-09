@@ -1271,7 +1271,10 @@ if (BUILD_TESTING AND GTest_FOUND)
     # inline 60%-by-WORK tail guard. Links the dgb OBJECT lib like
     # dgb_auto_ratchet_tail_guard_test (uint288 + share_tracker.hpp). MUST also
     # be in the build.yml --target allowlist (#143 NOT_BUILT trap).
-    add_executable(dgb_auto_ratchet_sim_test auto_ratchet_sim_test.cpp)
+    # auto_ratchet_origin_test.cpp: the #920 distinct-origin gate on
+    # VOTING -> ACTIVATED (auto_ratchet_origin.hpp), on a real testnet window.
+    add_executable(dgb_auto_ratchet_sim_test auto_ratchet_sim_test.cpp
+                   auto_ratchet_origin_test.cpp)
     target_link_libraries(dgb_auto_ratchet_sim_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb
