@@ -36,6 +36,15 @@
 // core::luck::RoundSplit::coverage() reads as complete; a caller that knows
 // the round's work passes it as `needed_hint`.
 //
+// A STALE MARK. A share chain that was reset or resynced lower leaves a
+// stored mark above everything held. The mark is dropped (with the
+// accumulator) and the walk runs as if none was set when the start share is
+// below the mark and either the mark's share is not held (the caller's
+// `mark_held`) or the mark is more than the held window above it
+// (set_held_window). on_removed() drops a mark more than the held window
+// above the pruned share the same way: a tracker never prunes that far below
+// a finder it recorded.
+//
 // One script has one spelling here: lower-case hex.
 
 #include <core/round_split.hpp>
@@ -43,6 +52,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -86,6 +96,7 @@ struct WalkInfo {
     size_t shares{0};              ///< shares the walk counted
     bool   reached_mark{false};    ///< stopped at the previous finder
     bool   took_accumulator{false};///< the accumulator's work is in the segment
+    bool   dropped_stale_mark{false};///< the mark was stale and was dropped first
 };
 
 /// Per chain: the mark, the accumulator of pruned work above it, and the
@@ -103,14 +114,19 @@ public:
     /// (false: the block has no share of its own and `start` is the share it
     /// was built on; the finder is then unknown).
     ///
+    /// `mark_held(id)`: the share a mark names is still held (unset: not
+    /// asked; only the held window then tells a stale mark).
+    ///
     /// nullopt, and nothing changes: the start share is not held, or it is
     /// the mark (this finder is recorded already). A start share at or below
-    /// the mark gives an empty segment and leaves mark and accumulator.
+    /// a mark that is not stale gives an empty segment and leaves mark and
+    /// accumulator.
     template <class Hash, class Lookup>
     std::optional<core::luck::RoundSegment>
     snapshot(const Hash& start, const std::string& start_id, bool start_is_finder,
              Lookup&& lookup, double needed_hint = 0.0, WalkInfo* info = nullptr,
-             size_t max_shares = kMaxWalkShares)
+             size_t max_shares = kMaxWalkShares,
+             const std::function<bool(const std::string&)>& mark_held = {})
     {
         std::lock_guard<std::mutex> lk(m_mutex);
         std::optional<Node<Hash>> cur = lookup(start);
@@ -118,11 +134,16 @@ public:
         if (m_mark.set && m_mark.share == start_id) return std::nullopt;
 
         const uint64_t start_height = cur->absheight;
+        WalkInfo wi;
+        if (m_mark.set && start_height < m_mark.absheight
+            && (beyond_window(start_height) || (mark_held && !mark_held(m_mark.share)))) {
+            drop_mark();
+            wi.dropped_stale_mark = true;
+        }
         const std::string finder = start_is_finder ? canonical_script(cur->script) : std::string();
         const bool advances = !m_mark.set || start_height > m_mark.absheight;
 
         std::map<std::string, double> by_script;
-        WalkInfo wi;
         while (cur) {
             if (m_mark.set && cur->absheight <= m_mark.absheight) {
                 wi.reached_mark = true;
@@ -173,11 +194,20 @@ public:
     {
         if (!kept_descendants) return false;
         std::lock_guard<std::mutex> lk(m_mutex);
+        if (m_mark.set && beyond_window(absheight)) drop_mark();
         if (m_mark.set && absheight <= m_mark.absheight) return false;
-        m_acc.add(canonical_script(script), work);
+        if (!m_acc.add(canonical_script(script), work)) return false;
         ++m_acc_shares;
         ++m_version;
         return true;
+    }
+
+    /// The most shares a tracker holds below its head (2 * chain length + 10
+    /// on a p2pool chain). 0: unknown, and no mark is stale by distance.
+    void set_held_window(uint64_t shares)
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_held_window = shares;
     }
 
     Mark mark() const
@@ -234,8 +264,11 @@ public:
 
     /// Start from a stored accumulator and state. false, and the walker is
     /// left empty: the state bytes do not parse (the accumulator's work has
-    /// no mark to sit above, so it is dropped as well).
-    bool restore(const core::luck::RoundAccumulator& acc, const std::vector<unsigned char>& state)
+    /// no mark to sit above, so it is dropped as well). `acc` nullopt: the
+    /// stored accumulator is missing or does not parse; the mark is kept and
+    /// the accumulator starts empty, with no shares behind it.
+    bool restore(const std::optional<core::luck::RoundAccumulator>& acc,
+                 const std::vector<unsigned char>& state)
     {
         using core::luck::RoundSegment;
         std::lock_guard<std::mutex> lk(m_mutex);
@@ -253,12 +286,27 @@ public:
             return false;
         mark.absheight = height;
         m_mark = std::move(mark);
-        m_acc_shares = shares;
-        m_acc = acc;
+        if (acc) {
+            m_acc = *acc;
+            m_acc_shares = shares;
+        }
         return true;
     }
 
 private:
+    /// The mark is more than the held window above `absheight`.
+    bool beyond_window(uint64_t absheight) const
+    {
+        return m_held_window > 0 && m_mark.absheight > absheight
+            && m_mark.absheight - absheight > m_held_window;
+    }
+    void drop_mark()
+    {
+        m_mark = Mark();
+        m_acc.take();
+        m_acc_shares = 0;
+        ++m_version;
+    }
     std::vector<unsigned char> state_bytes() const
     {
         using core::luck::RoundSegment;
@@ -285,6 +333,7 @@ private:
     Mark m_mark;
     core::luck::RoundAccumulator m_acc;
     uint64_t m_acc_shares{0};   ///< shares behind m_acc's work
+    uint64_t m_held_window{0};  ///< see set_held_window
     uint64_t m_version{0};        ///< grows with every change
     uint64_t m_saved_version{0};  ///< the newest stored checkpoint
 };

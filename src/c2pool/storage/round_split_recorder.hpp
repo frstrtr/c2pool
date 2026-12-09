@@ -7,13 +7,19 @@
 // reaches a share target, a PPLNS weight, a payout or a block.
 //
 // A lane holds one RoundSplitRecorder per chain label and calls
-//   * prepare()     when it records a found block, with the finding share,
-//                   under the tracker's lock; then commit() without it;
+//   * prepare()     for EVERY found block it records, with the finding share,
+//                   under the tracker's lock; then commit() without it. A
+//                   block whose start share is not held, or whose finder is
+//                   recorded already, gets an empty segment: a row without a
+//                   segment leaves the next round unattributed;
 //   * on_removed()  from the chain's removed signal (the share is still held);
 //   * flush()       on a timer and at shutdown, under no lock.
 //
 // Keys: "rwrk:<chain>:<block hash>" and "rwacc:<chain>" (RoundSplitStore), and
-// "rwmrk:<chain>" (the walker's mark). One batch per write.
+// "rwmrk:<chain>" (the walker's mark). One batch per write. A stored segment
+// is replaced only by one with a larger total (a repeated record of a block
+// walks nothing new and must not empty its row's segment). A write that
+// fails is kept and written again by the next commit() or flush().
 //
 // THREADS AND LOCKS. Two mutexes, neither held while the other's work waits
 // on a disk:
@@ -25,8 +31,8 @@
 //     batch. Neither needs the tracker's lock, and on_removed() never takes
 //     the store mutex.
 // Lock order: tracker, then store mutex, then the walker's. A write carries
-// the walker version it was read at; the accumulator and the mark of an
-// older version never replace a newer stored one.
+// the walker's current accumulator and mark with their version; an older
+// version never replaces a newer stored one.
 //
 // The chain is any sharechain::ShareChain: contains(hash), get(hash).share
 // .invoke(fn), get_tails(). `script_of(share*)` gives a share's payout
@@ -41,6 +47,9 @@
 #include <sharechain/round_split_walk.hpp>
 
 #include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -87,7 +96,8 @@ round_split_node(Chain& chain, const uint256& hash, ScriptOf& script_of,
 
 /// Inside the chain's removed signal: `hash` was dropped from the tail side
 /// and shares above it stay held (the chain made it the tail of their heads).
-/// A head taken off a fork is not one.
+/// A head taken off a fork is not one. Not a proof of ancestry of the best
+/// share: two forks, each deeper than the held window, can share one tail.
 template <class Chain>
 bool round_split_tail_side_removal(const Chain& chain, const uint256& hash)
 {
@@ -99,22 +109,34 @@ bool round_split_tail_side_removal(const Chain& chain, const uint256& hash)
 class RoundSplitRecorder
 {
 public:
-    /// A walked segment and the walker state after it, not yet stored.
+    /// A walked segment, not yet stored.
     struct Pending {
         std::string block_hash;
         core::luck::RoundSegment segment;
-        sharechain::round_walk::RoundWalker::Checkpoint checkpoint;
+        bool walked{false};   ///< false: start share not held, or finder recorded already
     };
 
-    /// Loads the chain's accumulator and mark from `db`. `db` must be open
-    /// and outlive the recorder.
-    RoundSplitRecorder(core::LevelDBStore& db, std::string chain_label)
-        : m_db(db), m_chain(std::move(chain_label))
+    /// At most this many segments of failed writes are kept (the oldest goes).
+    static constexpr size_t kMaxUnwritten = 64;
+
+    /// Loads the chain's accumulator and mark from `db` (open; shared with
+    /// the recorder for its lifetime). `held_window`: the most shares the
+    /// tracker holds below its head (0: unknown), see
+    /// RoundWalker::set_held_window. A stored accumulator that is missing or
+    /// does not parse next to a stored mark starts empty, with no shares.
+    RoundSplitRecorder(std::shared_ptr<core::LevelDBStore> db, std::string chain_label,
+                       uint64_t held_window = 0)
+        : m_db(std::move(db)), m_chain(std::move(chain_label))
     {
-        RoundSplitStore store(m_db);
+        m_walker.set_held_window(held_window);
         std::vector<uint8_t> state;
-        if (m_db.get(mark_key(m_chain), state))
-            m_walker.restore(store.load_accumulator(m_chain), state);
+        if (m_db->get(mark_key(m_chain), state)) {
+            std::optional<core::luck::RoundAccumulator> acc;
+            std::vector<uint8_t> bytes;
+            if (m_db->get(RoundSplitStore::accumulator_key(m_chain), bytes))
+                acc = core::luck::RoundAccumulator::parse(bytes);
+            m_walker.restore(acc, state);
+        }
     }
 
     /// Walk the segment of the found block `block_hash` (hex, as the
@@ -124,33 +146,39 @@ public:
     /// has no share: its finder is unknown). The segment's finder_script is
     /// the finding share's own script.
     ///
-    /// nullopt, and nothing changes: the start share is not held, or it is
-    /// the last recorded finder.
+    /// A start share that is not held, or that is the last recorded finder,
+    /// gives an empty segment without a finder (`walked` false) and changes
+    /// nothing in the walker.
     template <class Chain, class ScriptOf>
-    std::optional<Pending>
+    Pending
     prepare(Chain& chain, const uint256& start, bool start_is_finder,
             const std::string& block_hash, ScriptOf&& script_of, double needed_hint = 0.0)
     {
         std::unordered_map<uint32_t, double> memo;
         auto lookup = [&](const uint256& h) { return round_split_node(chain, h, script_of, &memo); };
-        auto seg = m_walker.snapshot(start, start.GetHex(), start_is_finder, lookup, needed_hint);
-        if (!seg) return std::nullopt;
-        return Pending{block_hash, std::move(*seg), m_walker.checkpoint()};
+        const std::function<bool(const std::string&)> mark_held = [&](const std::string& id) {
+            return chain.contains(uint256S(id));
+        };
+        auto seg = m_walker.snapshot(start, start.GetHex(), start_is_finder, lookup, needed_hint,
+                                     nullptr, sharechain::round_walk::kMaxWalkShares, mark_held);
+        Pending p;
+        p.block_hash = block_hash;
+        p.walked = seg.has_value();
+        p.segment = seg ? std::move(*seg) : core::luck::RoundSegment::make(std::string(), {}, 0.0);
+        return p;
     }
 
-    /// Store a prepared segment, and with it the accumulator and the mark
-    /// unless a newer version of them is stored already. Call it without the
-    /// tracker's lock. false: the write failed.
+    /// Store a prepared segment, and with it the walker's current accumulator
+    /// and mark unless that version of them is stored already. A segment stored
+    /// for the block already stays unless this one's total is larger. Call
+    /// it without the tracker's lock. false: the write failed; it is kept
+    /// and written again by the next commit() or flush().
     bool commit(const Pending& p)
     {
         std::lock_guard<std::mutex> lk(m_store_mutex);
-        core::LevelDBStore::BatchWriter batch(&m_db);
-        batch.put(RoundSplitStore::segment_key(m_chain, p.block_hash), p.segment.serialize());
-        const bool newer = !m_stored || p.checkpoint.version > m_stored_version;
-        if (newer) put_checkpoint(batch, p.checkpoint);
-        if (!batch.commit()) return false;
-        if (newer) stored(p.checkpoint.version);
-        return true;
+        if (m_unwritten.size() >= kMaxUnwritten) m_unwritten.erase(m_unwritten.begin());
+        m_unwritten.push_back(p);
+        return write_unwritten();
     }
 
     /// The body of the chain's removed signal for `hash` (still held).
@@ -166,19 +194,21 @@ public:
         }
     }
 
-    /// Save the accumulator and the mark when they changed since the last
-    /// save. Call it without the tracker's lock. false: the write failed.
+    /// Write what an earlier commit() could not, and save the accumulator
+    /// and the mark when they changed since the last save. Call it without
+    /// the tracker's lock. false: the write failed.
     bool flush()
     {
         std::lock_guard<std::mutex> lk(m_store_mutex);
-        if (!m_walker.dirty()) return true;
-        const auto cp = m_walker.checkpoint();
-        if (m_stored && cp.version <= m_stored_version) return true;
-        core::LevelDBStore::BatchWriter batch(&m_db);
-        put_checkpoint(batch, cp);
-        if (!batch.commit()) return false;
-        stored(cp.version);
-        return true;
+        if (m_unwritten.empty() && !m_walker.dirty()) return true;
+        return write_unwritten();
+    }
+
+    /// Segments whose write failed and waits for the next one.
+    size_t unwritten() const
+    {
+        std::lock_guard<std::mutex> lk(m_store_mutex);
+        return m_unwritten.size();
     }
 
     sharechain::round_walk::RoundWalker& walker() { return m_walker; }
@@ -187,23 +217,54 @@ public:
     static std::string mark_key(const std::string& chain) { return "rwmrk:" + chain; }
 
 private:
-    void put_checkpoint(core::LevelDBStore::BatchWriter& batch,
-                        const sharechain::round_walk::RoundWalker::Checkpoint& cp)
+    /// One batch: every kept segment that may be stored, and the walker's
+    /// current accumulator and mark when newer than the stored ones.
+    /// m_store_mutex is held.
+    bool write_unwritten()
     {
-        batch.put(RoundSplitStore::accumulator_key(m_chain), cp.accumulator.serialize());
-        batch.put(mark_key(m_chain), cp.state);
-    }
-    void stored(uint64_t version)
-    {
-        m_stored = true;
-        m_stored_version = version;
-        m_walker.saved(version);
+        core::LevelDBStore::BatchWriter batch(m_db.get());
+        std::map<std::string, double> batched;   // key -> total put in this batch
+        for (const Pending& p : m_unwritten) {
+            const std::string key = RoundSplitStore::segment_key(m_chain, p.block_hash);
+            bool have = false;
+            double total = 0.0;
+            if (const auto it = batched.find(key); it != batched.end()) {
+                have = true;
+                total = it->second;
+            } else {
+                std::vector<uint8_t> bytes;
+                if (m_db->get(key, bytes)) {
+                    if (const auto old = core::luck::RoundSegment::parse(bytes)) {
+                        have = true;
+                        total = old->total;
+                    }
+                }
+            }
+            if (have && !(p.segment.total > total)) continue;
+            batch.put(key, p.segment.serialize());
+            batched[key] = p.segment.total;
+        }
+        const auto cp = m_walker.checkpoint();
+        const bool newer = !m_stored || cp.version > m_stored_version;
+        if (newer) {
+            batch.put(RoundSplitStore::accumulator_key(m_chain), cp.accumulator.serialize());
+            batch.put(mark_key(m_chain), cp.state);
+        }
+        if (!batch.commit()) return false;
+        m_unwritten.clear();
+        if (newer) {
+            m_stored = true;
+            m_stored_version = cp.version;
+            m_walker.saved(cp.version);
+        }
+        return true;
     }
 
-    core::LevelDBStore& m_db;
+    std::shared_ptr<core::LevelDBStore> m_db;
     std::string m_chain;
     sharechain::round_walk::RoundWalker m_walker;
-    std::mutex m_store_mutex;         ///< commit() and flush(): one LevelDB batch at a time
+    mutable std::mutex m_store_mutex; ///< commit() and flush(): one LevelDB batch at a time
+    std::vector<Pending> m_unwritten; ///< segments of failed writes
     bool m_stored{false};             ///< a checkpoint was written by this recorder
     uint64_t m_stored_version{0};     ///< the walker version of the newest one
 };
