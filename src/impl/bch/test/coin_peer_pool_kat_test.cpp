@@ -165,6 +165,14 @@ struct FakePeer final : PoolPeer {
     void deliver(const BlockType& b) { if (hooks.full_block) hooks.full_block(b); }
 };
 
+// The dial hook every test installs: a FakePeer for the address, returned as
+// the pool's PoolPeer (a named function, so the conversion is one return).
+std::unique_ptr<PoolPeer> dial_fake_peer(const NetService& addr, PoolPeerHooks hooks)
+{
+    std::unique_ptr<PoolPeer> peer = std::make_unique<FakePeer>(addr.to_string(), std::move(hooks));
+    return peer;
+}
+
 FakePeer* peer(const std::string& k)
 {
     auto it = g_peers.find(k);
@@ -224,7 +232,7 @@ struct Rig {
         w.now = []() { return g_now; };
         auto host = bch::coin::make_pool_host(std::move(w));
         host.dial = [](const NetService& addr, PoolPeerHooks hooks) -> std::unique_ptr<PoolPeer> {
-            return std::make_unique<FakePeer>(addr.to_string(), std::move(hooks));
+            return dial_fake_peer(addr, std::move(hooks));
         };
         g_dial_order.clear();
         pool = std::make_unique<CoinPeerPool>(std::move(host), target, "[BCH-KAT]");
@@ -519,7 +527,7 @@ void DaemonPoolGetsAnUnservedBody()
         return out;
     });
     d.set_coin_pool_dial([](const NetService& addr, PoolPeerHooks hooks) -> std::unique_ptr<PoolPeer> {
-        return std::make_unique<FakePeer>(addr.to_string(), std::move(hooks));
+        return dial_fake_peer(addr, std::move(hooks));
     });
     std::vector<uint256> bodies;
     d.node().full_block.subscribe([&bodies](const BlockType& b) {
@@ -610,7 +618,7 @@ void WonBlockLegsRunInParallel()
         return out;
     });
     d.set_coin_pool_dial([](const NetService& addr, PoolPeerHooks hooks) -> std::unique_ptr<PoolPeer> {
-        return std::make_unique<FakePeer>(addr.to_string(), std::move(hooks));
+        return dial_fake_peer(addr, std::move(hooks));
     });
     std::mutex mu;
     std::vector<std::chrono::steady_clock::time_point> rpc_started;
@@ -717,7 +725,7 @@ void PinHostnameIsResolved()
     std::vector<std::string> dialed;
     d.set_coin_pool_dial([&dialed](const NetService& addr, PoolPeerHooks hooks) -> std::unique_ptr<PoolPeer> {
         dialed.push_back(addr.to_string());
-        return std::make_unique<FakePeer>(addr.to_string(), std::move(hooks));
+        return dial_fake_peer(addr, std::move(hooks));
     });
     CHECK(d.arm_p2p_no_rpc());
     CHECK(dialed.empty());   // not resolved yet: nothing to dial
@@ -758,7 +766,7 @@ void fill_daemon_pool(D& d, const std::vector<PeerEndpoint>& cands)
         return out;
     });
     d.set_coin_pool_dial([](const NetService& addr, PoolPeerHooks hooks) -> std::unique_ptr<PoolPeer> {
-        return std::make_unique<FakePeer>(addr.to_string(), std::move(hooks));
+        return dial_fake_peer(addr, std::move(hooks));
     });
 }
 

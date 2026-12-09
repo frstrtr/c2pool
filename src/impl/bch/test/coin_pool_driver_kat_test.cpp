@@ -250,7 +250,7 @@ BlockType synth_header(uint32_t salt)
 {
     BlockType b;
     b.m_version = 0x20000000;
-    b.m_previous_block = uint256S("11");
+    b.m_previous_block = uint256S(std::to_string(11));   // built like the merkle root below
     b.m_merkle_root = uint256S(std::to_string(1000 + salt));
     b.m_timestamp = 1700000000 + salt;
     b.m_bits = 0x207fffff;
