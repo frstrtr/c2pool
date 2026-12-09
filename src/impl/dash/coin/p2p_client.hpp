@@ -125,6 +125,7 @@
 #include <core/config.hpp>
 #include <core/log.hpp>
 #include <core/netaddress.hpp>   // classify_address / AddrClass (#154 protected-local primary predicate)
+#include <core/p2p_message_stats.hpp>   // core::obs::trim_command (wire command NUL padding)
 #include <core/random.hpp>
 #include <core/factory.hpp>
 #include <core/timer.hpp>
@@ -3701,12 +3702,16 @@ public:
         // Like Dash Core (net_processing.cpp:4186-4190), until the peer's
         // version is accepted every other message is logged and ignored: a
         // verack does not advance the handshake, and the message does not
-        // extend the pre-handshake deadline.
-        if (rmsg && rmsg->m_command != "version" && !peer->handshake.version_received())
+        // extend the pre-handshake deadline. A command off the wire is the
+        // header's 12 bytes, NUL padded (core::Packet::to_message() keeps the
+        // padding; MessageHandler::parse() strips it later), so it is compared
+        // and logged without the padding: "version\0\0\0\0\0" is "version".
+        if (rmsg && core::obs::trim_command(rmsg->m_command) != "version" && !peer->handshake.version_received())
         {
             LOG_DEBUG_COIND << "[" << m_chain_label
                             << "] non-version message before version handshake. Message \""
-                            << rmsg->m_command << "\" from peer=" << peer->key;
+                            << std::string(core::obs::trim_command(rmsg->m_command))
+                            << "\" from peer=" << peer->key;
             return;
         }
         m_active = peer;

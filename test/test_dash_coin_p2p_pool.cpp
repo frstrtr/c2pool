@@ -3721,3 +3721,67 @@ TEST(DashCoinP2PServiceFlags, verack_after_version_completes_the_handshake)
     rig.client.handle(p2p::message_ping::make_raw(0x78), a);
     EXPECT_EQ(rig.count(a, "pong"), 1u);
 }
+
+// ── wire framing: a command arrives NUL padded ───────────────────────────
+//
+// core::Socket::read_command reads the header's 12-byte command, and
+// core::Packet::to_message() keeps its NUL padding ("version\0\0\0\0\0"); only
+// MessageHandler::parse() strips it, after the pre-version gate. Dash Core
+// compares the parsed msg_type (net_processing.cpp:3944, 4186), so the gate
+// compares the command without the padding.
+
+namespace {
+
+/// `m` as core::Socket hands it over: rebuilt by core::Packet::to_message()
+/// from a 12-byte, NUL-padded command.
+std::unique_ptr<RawMessage> padded_off_the_wire(std::unique_ptr<RawMessage> m)
+{
+    core::Packet p(4);
+    p.command = m->m_command;
+    p.command.resize(12);
+    p.message_length = static_cast<uint32_t>(m->m_data.size());
+    const std::byte* b = m->m_data.data();
+    p.payload.assign(b, b + m->m_data.size());
+    return p.to_message();
+}
+
+} // namespace
+
+TEST(DashCoinP2PServiceFlags, padded_wire_commands_complete_the_handshake)
+{
+    ServiceRig rig;
+    const NetService a = PoolRig::peer_addr(1);
+    rig.client.attach_peer_for_test(a);
+
+    // A padded verack before the version is still ignored.
+    auto early = padded_off_the_wire(p2p::message_verack::make_raw());
+    ASSERT_EQ(early->m_command.size(), 12u) << "padded, as off the wire";
+    rig.client.handle(std::move(early), a);
+    EXPECT_FALSE(rig.handshaked(a));
+    EXPECT_FALSE(rig.is_primary(a));
+    EXPECT_FALSE(rig.client.is_handshake_complete());
+
+    // A padded version is the version: checked, accepted and answered.
+    auto version = padded_off_the_wire(
+        rig.version_msg(1000, "/Dash Core:24.0.5/", SVC_NETWORK));
+    ASSERT_EQ(version->m_command.size(), 12u) << "padded, as off the wire";
+    rig.client.handle(std::move(version), a);
+    EXPECT_FALSE(rig.flagged(a));
+    EXPECT_EQ(rig.count(a, "verack"), 1u) << "the peer gets our verack";
+    const PeerSession* s = rig.client.peer_session(a.to_string());
+    ASSERT_NE(s, nullptr);
+    EXPECT_EQ(s->services, SVC_NETWORK);
+    EXPECT_EQ(s->start_height, 1000u);
+    EXPECT_FALSE(rig.handshaked(a));
+
+    // The padded verack after it completes the handshake; a NODE_NETWORK
+    // peer becomes primary.
+    auto verack = padded_off_the_wire(p2p::message_verack::make_raw());
+    ASSERT_EQ(verack->m_command.size(), 12u) << "padded, as off the wire";
+    rig.client.handle(std::move(verack), a);
+    EXPECT_TRUE(rig.handshaked(a));
+    EXPECT_TRUE(rig.is_primary(a));
+    EXPECT_TRUE(rig.client.is_handshake_complete());
+    EXPECT_EQ(rig.client.best_peer_height(), 1000u);
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 0u);
+}
