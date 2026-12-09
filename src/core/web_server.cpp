@@ -12095,14 +12095,21 @@ bool is_coin_peer_address_key(const std::string& key)
 // with a port ("seed.example.org:9999", "<56 base32>.onion:9999": one colon,
 // a port in 1..65535, a host of letters, digits, '.', '-' and '_'), or an
 // I2P host with port 0 ("<52 base32>.b32.i2p:0", the form Bitcoin Core
-// writes for an I2P peer). Port 0 on any other host is not a peer.
+// writes for an I2P peer), or an onion or I2P host with no port
+// ("<56 base32>.onion", "<52 base32>.b32.i2p"). Port 0 on any other host
+// is not a peer, nor is a host name with no port. The .onion / .i2p
+// suffixes are matched in any case.
 bool is_coin_peer_endpoint(const std::string& s)
 {
     if (core::is_ip_endpoint(s))
         return true;
     const core::HostPort hp = core::parse_host_port(s);
-    const bool i2p_port0 = !hp.port && s.ends_with(".i2p:0");
-    if (!(hp.port || i2p_port0) || hp.host.empty())
+    std::string lower(s);
+    for (char& c : lower)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const bool i2p_port0 = !hp.port && lower.ends_with(".i2p:0");
+    const bool bare_overlay = s.find(':') == std::string::npos && (lower.ends_with(".onion") || lower.ends_with(".i2p"));
+    if (!(hp.port || i2p_port0 || bare_overlay) || hp.host.empty())
         return false;
     for (const char c : hp.host)
         if (!std::isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '-' && c != '_')

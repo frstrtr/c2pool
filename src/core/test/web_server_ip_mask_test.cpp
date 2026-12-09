@@ -34,6 +34,7 @@
 // timestamps, rates) never match them.
 #include <gtest/gtest.h>
 
+#include <cctype>
 #include <chrono>
 #include <memory>
 #include <regex>
@@ -1030,6 +1031,63 @@ TEST(IpMask, CoinPeerRowsNameRuleCharsetEmptyHostAndAddrbind)
     EXPECT_EQ(rows[1]["source"], "node.example.org");
     EXPECT_EQ(rows[2], ":9999");
     EXPECT_EQ(rows[3], (nlohmann::json::array({":9999", core::mask_ip_endpoint("seed-a.example.org")})));
+}
+
+// A host name token ignores case: every case of one host, on any port, as a
+// value and as a key, gives the token of the lower-case host.
+TEST(IpMask, CoinPeerHostNameTokenIgnoresCase)
+{
+    const std::string token = core::mask_ip_endpoint("seed.example.org");
+    ASSERT_TRUE(is_token(token));
+    for (const char* form : {"seed.example.org", "Seed.Example.org", "SEED.EXAMPLE.ORG:8333",
+                             "Seed.Example.org:9999"})
+        EXPECT_EQ(core::mask_coin_peer_endpoint(form), token) << form;
+    EXPECT_NE(core::mask_coin_peer_endpoint("seed2.example.org"), token);
+
+    std::string upper_onion = kOnionHost;
+    for (char& c : upper_onion)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    EXPECT_EQ(core::mask_coin_peer_endpoint(upper_onion + ":9999"),
+              core::mask_ip_endpoint(kOnionHost));
+
+    nlohmann::json rows = nlohmann::json::array({
+        {{"addr", "SEED.EXAMPLE.ORG:8333"}},
+        {{"by_peer", {{"Seed.Example.org:9999", 1}, {"seed.example.org:8333", 2}}}},
+    });
+    core::mask_coin_peer_rows(rows);
+    EXPECT_EQ(rows[0]["addr"], token);
+    EXPECT_EQ(keys(rows[1]["by_peer"]), (std::set<std::string>{token})) << rows.dump();
+    const std::string dump = rows.dump();
+    for (const char* raw : {"seed.example.org", "Seed.Example", "SEED.EXAMPLE"})
+        EXPECT_EQ(dump.find(raw), std::string::npos) << raw << " in " << dump;
+}
+
+// An onion or I2P host with no port names a peer too (fail closed): as a
+// row, an array element and under a key that is not an address key, in any
+// case. A host name with no port under such a key is kept.
+TEST(IpMask, CoinPeerRowsMaskBareOnionAndI2pHosts)
+{
+    std::string upper_i2p = kI2pHost;
+    for (char& c : upper_i2p)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    for (const std::string& host : {kOnionHost, kI2pHost, upper_i2p}) {
+        std::string lower = host;
+        for (char& c : lower)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const std::string token = core::mask_ip_endpoint(lower);
+        nlohmann::json rows = nlohmann::json::array({
+            host,
+            {{"seen", nlohmann::json::array({host, "text"})}},
+            {{"source", host}, {"label", "node.example.org"}},
+        });
+        core::mask_coin_peer_rows(rows);
+        ASSERT_EQ(rows.size(), 3u) << rows.dump();
+        EXPECT_EQ(rows[0], token) << host;
+        EXPECT_EQ(rows[1]["seen"], (nlohmann::json::array({token, "text"}))) << host;
+        EXPECT_EQ(rows[2]["source"], token) << host;
+        EXPECT_EQ(rows[2]["label"], "node.example.org");
+        EXPECT_EQ(rows.dump().find(host), std::string::npos) << rows.dump();
+    }
 }
 
 // The direct local view of the shapes above: the raw rows, byte for byte,
