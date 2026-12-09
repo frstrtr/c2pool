@@ -1012,7 +1012,7 @@ nlohmann::json Bip110WorkSource::mining_submit(
                                 << " (block relayed, no share minted)";
                 else {
                     block_share = create_share_fn_(mint_cb, hdr, *job, payout_script);
-                    if (!block_share.IsNull()) block_share_payout = payout_script;
+                    if (!block_share.IsNull()) block_share_payout = std::move(payout_script);
                 }
             }
         }

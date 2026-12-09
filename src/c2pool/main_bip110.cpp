@@ -551,7 +551,8 @@ int run_embedded(bool coin_p2p_discover,
     // made the e527abfe guard inert. Flag-ON exercises this hard (beacon :9337
     // self-dial + coin-P2P + ioc.stop() mid-resolve). All .get() sites unchanged.
     // #1830 round segments (display only): set with the sharechain when their
-    // LevelDB opens. Declared before the node, so they outlive its tracker.
+    // LevelDB opens. The recorder shares the store, so the store lives as long
+    // as any task that holds the recorder.
     std::shared_ptr<core::LevelDBStore>                    round_split_db;
     std::shared_ptr<c2pool::storage::RoundSplitRecorder>   round_split;
     std::shared_ptr<bip110::pool::Node>   sharechain_node;
@@ -613,8 +614,10 @@ int run_embedded(bool coin_p2p_discover,
         // TODO(#1830 slice 2): record blocks found by a peer's share, and keep
         // this lane's found-block rows across restarts.
         {
+            // One store per sharechain net: a mark of one chain never meets
+            // the shares of another.
             const std::string rs_path = (core::filesystem::config_path()
-                / "mainnet" / "bip110" / "round_split_db").string();
+                / bip110::stratum::round_split_db_dir(*sharechain_cfg) / "round_split_db").string();
             std::error_code rs_ec;
             std::filesystem::create_directories(
                 std::filesystem::path(rs_path).parent_path(), rs_ec);
@@ -625,7 +628,7 @@ int run_embedded(bool coin_p2p_discover,
                 round_split_db.reset();
             } else {
                 round_split = std::make_shared<c2pool::storage::RoundSplitRecorder>(
-                    *round_split_db, "BIP110");
+                    round_split_db, "BIP110", bip110::stratum::round_held_window());
                 bip110::stratum::watch_round_removals(node_raw, round_split);
                 work_source->set_block_share_fn(
                     [&ioc, node_raw, round_split](

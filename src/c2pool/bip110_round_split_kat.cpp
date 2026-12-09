@@ -28,7 +28,18 @@
 //      side;
 //   m  a walk writes nothing until it is committed; the accumulator and the
 //      mark of an older walker version never replace a newer stored one;
-//   n  removals on one thread and saves on another lose nothing.
+//   n  removals on one thread and saves on another lose nothing;
+//   o  a stored segment is replaced only by one with a larger total; every
+//      recorded block gets a segment, an empty one when nothing is walked;
+//   p  a write that fails is written by the next save;
+//   q  a stored accumulator that does not parse restores empty, with no
+//      shares behind it, and the mark stays;
+//   r  a mark above everything held (its share not held, or more than the
+//      held window above) is dropped, by the walk and by a removal;
+//   s  on a real ShareChain, a tail child's removal (remove() branches 3 and
+//      4) is accumulated and a head's is not;
+//   t  a finder off the best chain: its segment is its own ancestry above the
+//      mark, and the next finder's walk stops at its absheight.
 
 #include <c2pool/storage/found_block_store.hpp>
 #include <c2pool/storage/round_split_recorder.hpp>
@@ -37,6 +48,8 @@
 #include <core/uint256.hpp>
 #include <sharechain/round_split_walk.hpp>
 #include <btclibs/util/strencodings.h>
+#include <impl/bip110/pool/share.hpp>                  // (22s) a real ShareChain
+#include <impl/bip110/stratum/sharechain_wiring.hpp>   // (22s) RoundShareScript
 
 #include <unistd.h>
 
@@ -46,6 +59,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -78,6 +92,17 @@ struct FakeShares {
         n.absheight = static_cast<uint64_t>(id);
         n.prev = id - 1;
         n.has_prev = id > 1;
+        held[id] = n;
+    }
+    // A share with its own parent and absheight (a fork).
+    void add_at(int id, int prev, uint64_t absheight, const std::string& script, double work)
+    {
+        Node<int> n;
+        n.script = script;
+        n.work = work;
+        n.absheight = absheight;
+        n.prev = prev;
+        n.has_prev = true;
         held[id] = n;
     }
     auto lookup()
@@ -264,6 +289,81 @@ void walker_rules()
         bytes[0] = 2;
         rs_expect("[22k] an unknown state version is refused", !bad.restore(w.accumulator(), bytes));
     }
+    {   // r: a stale mark
+        const auto reset_chain = [&](FakeShares& fs) {
+            fs.held.clear();
+            for (int i = 1; i <= 5; ++i) fs.add(i, B, 10);
+        };
+        {   // by distance
+            FakeShares fs;
+            for (int i = 998; i <= 1000; ++i) fs.add(i, A, 10);
+            RoundWalker w;
+            w.set_held_window(10);
+            w.snapshot(1000, "1000", true, fs.lookup());
+            w.on_removed(C, 5, 1001, true);
+            reset_chain(fs);
+            WalkInfo wi;
+            auto seg = w.snapshot(5, "5", true, fs.lookup(), 0.0, &wi);
+            rs_expect("[22r] a mark more than the held window above the start share is dropped",
+                      seg && wi.dropped_stale_mark && wi.shares == 5 && close_to(seg->total, 50)
+                        && seg->work.count(C) == 0 && seg->needed == 0.0);
+            rs_expect("[22r] and the mark is the new finder", w.mark().set && w.mark().share == "5"
+                        && w.mark().absheight == 5);
+        }
+        {   // within the window, mark share held: an out-of-order finder, not a reset
+            FakeShares fs;
+            for (int i = 1; i <= 8; ++i) fs.add(i, A, 10);
+            RoundWalker w;
+            w.set_held_window(10);
+            w.snapshot(8, "8", true, fs.lookup());
+            WalkInfo wi;
+            auto seg = w.snapshot(5, "5", true, fs.lookup(), 0.0, &wi, sharechain::round_walk::kMaxWalkShares,
+                                  [](const std::string&) { return true; });
+            rs_expect("[22r] a start share below a held mark inside the window keeps the mark",
+                      seg && !wi.dropped_stale_mark && seg->total == 0.0 && w.mark().share == "8");
+        }
+        {   // the mark's share is not held
+            FakeShares fs;
+            for (int i = 6; i <= 8; ++i) fs.add(i, A, 10);
+            RoundWalker w;   // no window known
+            w.snapshot(8, "8", true, fs.lookup());
+            reset_chain(fs);
+            WalkInfo wi;
+            auto seg = w.snapshot(5, "5", true, fs.lookup(), 0.0, &wi, sharechain::round_walk::kMaxWalkShares,
+                                  [&](const std::string& id) { return fs.held.count(std::stoi(id)) != 0; });
+            rs_expect("[22r] a start share below a mark whose share is not held drops the mark",
+                      seg && wi.dropped_stale_mark && close_to(seg->total, 50) && w.mark().share == "5");
+        }
+        {   // a removal far below the mark
+            FakeShares fs;
+            for (int i = 998; i <= 1000; ++i) fs.add(i, A, 10);
+            RoundWalker w;
+            w.set_held_window(10);
+            w.snapshot(1000, "1000", true, fs.lookup());
+            rs_expect("[22r] a removal inside the window below the mark is not accumulated, the mark stays",
+                      !w.on_removed(B, 10, 995, true) && w.mark().set);
+            rs_expect("[22r] a removal more than the window below the mark drops the mark and is accumulated",
+                      w.on_removed(B, 10, 3, true) && !w.mark().set && w.accumulated_shares() == 1);
+        }
+    }
+    {   // t: a finder off the best chain
+        const std::string F = "0014ff";
+        FakeShares fs;
+        for (int i = 1; i <= 6; ++i) fs.add(i, A, 10);
+        fs.add_at(104, 3, 4, F, 7);     // a fork off share 3
+        fs.add_at(105, 104, 5, F, 7);
+        RoundWalker w;
+        w.snapshot(3, "3", true, fs.lookup());
+        WalkInfo wi;
+        auto orphan = w.snapshot(105, "105", true, fs.lookup(), 0.0, &wi);
+        rs_expect("[22t] the fork's finder: its own two shares above the mark, and its own script",
+                  orphan && wi.shares == 2 && wi.reached_mark && orphan->finder_script == F
+                    && orphan->work.size() == 1 && close_to(orphan->total, 14));
+        auto next = w.snapshot(6, "6", true, fs.lookup(), 0.0, &wi);
+        rs_expect("[22t] the next finder on the best chain stops at the fork finder's absheight",
+                  next && wi.shares == 1 && wi.reached_mark && close_to(next->total, 10)
+                    && next->work.count(F) == 0 && next->finder_script == A);
+    }
 }
 
 // A fake ShareChain of the shape the recorder reads.
@@ -332,16 +432,16 @@ void recorder_rules()
     std::filesystem::remove_all(dir, ec);
     const std::string block1(64, '1'), block2(64, '2'), block3(64, '3');
     {
-        core::LevelDBStore db(dir.string(), core::LevelDBOptions{});
-        rs_expect("[22l] the temporary LevelDB opens", db.open());
+        auto db = std::make_shared<core::LevelDBStore>(dir.string(), core::LevelDBOptions{});
+        rs_expect("[22l] the temporary LevelDB opens", db->open());
         st::RoundSplitRecorder rec(db, "BIP110");
-        st::RoundSplitStore store(db);
+        st::RoundSplitStore store(*db);
 
         auto pend = rec.prepare(fc, id_of(4), /*start_is_finder=*/true, block1, script_of);
         rs_expect("[22m] a prepared walk has written nothing",
-                  pend && !store.load_segment("BIP110", block1).has_value() && rec.walker().dirty());
-        rs_expect("[22m] the commit stores it", pend && rec.commit(*pend) && !rec.walker().dirty());
-        const core::luck::RoundSegment* seg = pend ? &pend->segment : nullptr;
+                  pend.walked && !store.load_segment("BIP110", block1).has_value() && rec.walker().dirty());
+        rs_expect("[22m] the commit stores it", rec.commit(pend) && !rec.walker().dirty());
+        const core::luck::RoundSegment* seg = &pend.segment;
         rs_expect("[22l] the segment's finder is the finding share's script (A)",
                   seg && seg->finder_script == hexA);
         rs_expect("[22l] its work is the shares' work by script: A three, B one",
@@ -351,9 +451,30 @@ void recorder_rules()
         rs_expect("[22l] the segment is stored under the block hash",
                   stored && seg && stored->finder_script == seg->finder_script
                     && stored->work == seg->work && stored->total == seg->total);
-        rs_expect("[22g] the same finder under another block hash gives nothing to store",
-                  !rec.prepare(fc, id_of(4), true, block3, script_of).has_value()
-                    && !store.load_segment("BIP110", block3).has_value());
+        {
+            const auto dup = rec.prepare(fc, id_of(4), true, block3, script_of);
+            rs_expect("[22g] the same finder under another block: nothing walked, an empty segment",
+                      !dup.walked && dup.segment.total == 0.0 && dup.segment.finder_script.empty()
+                        && !rec.walker().dirty());
+            const auto empty3 = rec.commit(dup) ? store.load_segment("BIP110", block3) : std::nullopt;
+            rs_expect("[22o] the empty segment is stored: every recorded block has one",
+                      empty3 && empty3->total == 0.0 && empty3->work.empty());
+            // The first block recorded again: by the same share, and with no share held.
+            rs_expect("[22o] a repeated record of a block commits",
+                      rec.commit(rec.prepare(fc, id_of(4), true, block1, script_of))
+                        && rec.commit(rec.prepare(fc, uint256::ZERO, false, block1, script_of)));
+            const auto kept = store.load_segment("BIP110", block1);
+            rs_expect("[22o] and its stored segment stays (an empty one does not replace it)",
+                      kept && kept->finder_script == hexA && close_to(kept->total, 4 * w1));
+            // A larger one replaces a smaller one.
+            st::RoundSplitRecorder::Pending bigger;
+            bigger.block_hash = block3;
+            bigger.segment = core::luck::RoundSegment::make(hexB, {{hexB, 5.0}}, 0.0);
+            bigger.walked = true;
+            const auto grown = rec.commit(bigger) ? store.load_segment("BIP110", block3) : std::nullopt;
+            rs_expect("[22o] a segment with a larger total replaces a stored one",
+                      grown && close_to(grown->total, 5.0) && grown->finder_script == hexB);
+        }
 
         // Share 5 leaves from the head side (no tails entry): not counted.
         rec.on_removed(fc, id_of(5), script_of);
@@ -374,10 +495,10 @@ void recorder_rules()
     }
     {
         // A restart: the mark and the accumulator come back from the store.
-        core::LevelDBStore db(dir.string(), core::LevelDBOptions{});
-        rs_expect("[22k] the LevelDB reopens", db.open());
+        auto db = std::make_shared<core::LevelDBStore>(dir.string(), core::LevelDBOptions{});
+        rs_expect("[22k] the LevelDB reopens", db->open());
         st::RoundSplitRecorder rec(db, "BIP110");
-        st::RoundSplitStore store(db);
+        st::RoundSplitStore store(*db);
         rs_expect("[22k] the mark is the last recorded finder after a restart",
                   rec.walker().mark().set && rec.walker().mark().share == id_of(4).GetHex()
                     && rec.walker().mark().absheight == 4);
@@ -390,7 +511,7 @@ void recorder_rules()
         // its own (start = the share it was built on).
         fc.items.erase(id_of(5));
         auto pend = rec.prepare(fc, id_of(6), /*start_is_finder=*/false, block2, script_of);
-        const core::luck::RoundSegment* seg = pend ? &pend->segment : nullptr;
+        const core::luck::RoundSegment* seg = &pend.segment;
         rs_expect("[22a] a block without a share: a segment without a finder",
                   seg && seg->finder_script.empty());
         rs_expect("[22c] the walk met the tail: share 6 and the accumulated share 5",
@@ -401,7 +522,7 @@ void recorder_rules()
         fc.tails[id_of(7)] = {id_of(8)};
         rec.on_removed(fc, id_of(7), script_of);
         rs_expect("[22m] a newer accumulator is saved first", rec.flush());
-        rs_expect("[22m] the older walk's commit stores its segment", pend && rec.commit(*pend));
+        rs_expect("[22m] the older walk's commit stores its segment", rec.commit(pend));
         const auto stored = store.load_segment("BIP110", block2);
         rs_expect("[22l] the second segment is stored under its block hash",
                   stored && seg && stored->work == seg->work);
@@ -414,8 +535,8 @@ void recorder_rules()
     {
         // (n) Removals on one thread, saves on another: after both end and a
         // last save, a restart reads every removal.
-        core::LevelDBStore db(dir.string(), core::LevelDBOptions{});
-        rs_expect("[22n] the LevelDB reopens", db.open());
+        auto db = std::make_shared<core::LevelDBStore>(dir.string(), core::LevelDBOptions{});
+        rs_expect("[22n] the LevelDB reopens", db->open());
         constexpr unsigned kRemovals = 2000;
         uint64_t before = 0;
         {
@@ -455,6 +576,103 @@ void recorder_rules()
                   again.walker().accumulated_shares() == before + kRemovals
                     && again.walker().accumulator().work().count(hexB)
                     && close_to(again.walker().accumulator().work().at(hexB), kRemovals * w1));
+    }
+    {
+        // (p) A failing store: the write is kept and the next save writes it.
+        // The mark is at share 6; shares 7 and 8 (A) are held above it.
+        const std::string block4(64, '4');
+        auto db = std::make_shared<core::LevelDBStore>(dir.string(), core::LevelDBOptions{});
+        rs_expect("[22p] the LevelDB reopens", db->open());
+        st::RoundSplitRecorder rec(db, "BIP110");
+        const auto pend = rec.prepare(fc, id_of(8), true, block4, script_of);
+        db->close();
+        rs_expect("[22p] with the store closed the commit fails and the segment is kept",
+                  pend.walked && !rec.commit(pend) && rec.unwritten() == 1 && rec.walker().dirty());
+        rs_expect("[22p] a save fails too while the store is closed", !rec.flush() && rec.unwritten() == 1);
+        rs_expect("[22p] the store opens again", db->open());
+        st::RoundSplitStore store(*db);
+        rs_expect("[22p] nothing of it was stored", !store.load_segment("BIP110", block4).has_value());
+        rs_expect("[22p] the next save writes it", rec.flush() && rec.unwritten() == 0 && !rec.walker().dirty());
+        const auto stored = store.load_segment("BIP110", block4);
+        rs_expect("[22p] the kept segment is stored: shares 8 and 7, finder A",
+                  stored && stored->finder_script == hexA && close_to(stored->total, 2 * w1));
+        st::RoundSplitRecorder again(db, "BIP110");
+        rs_expect("[22p] and the stored mark is its finder",
+                  again.walker().mark().set && again.walker().mark().share == id_of(8).GetHex());
+
+        // (q) An accumulator that does not parse, next to a good mark.
+        add(9, PB); add(10, PB);
+        fc.tails[id_of(9)] = {id_of(10)};
+        rec.on_removed(fc, id_of(9), script_of);
+        rs_expect("[22q] one pruned share saved", rec.walker().accumulated_shares() == 1 && rec.flush());
+        st::RoundSplitRecorder good(db, "BIP110");
+        rs_expect("[22q] a good accumulator restores with its share count",
+                  good.walker().accumulated_shares() == 1 && !good.walker().accumulator().empty());
+        rs_expect("[22q] the stored accumulator is overwritten with bytes that do not parse",
+                  db->put(st::RoundSplitStore::accumulator_key("BIP110"), std::vector<uint8_t>{0xff, 0x01}));
+        st::RoundSplitRecorder bad(db, "BIP110");
+        rs_expect("[22q] it restores empty, with no shares behind it, and the mark stays",
+                  bad.walker().accumulator().empty() && bad.walker().accumulated_shares() == 0
+                    && bad.walker().mark().set && bad.walker().mark().share == id_of(8).GetHex());
+    }
+    {
+        // (r) A share chain reset under a stored mark: the mark's share is not held.
+        auto db = std::make_shared<core::LevelDBStore>(dir.string(), core::LevelDBOptions{});
+        rs_expect("[22r] the LevelDB reopens", db->open());
+        st::RoundSplitRecorder rec(db, "BIP110");   // mark: share 8
+        FakeChain fresh;
+        for (unsigned n = 1; n <= 3; ++n) {
+            FakeShare sh;
+            sh.m_prev_hash = n > 1 ? id_of(100 + n - 1) : uint256::ZERO;
+            sh.m_bits = kBits;
+            sh.m_absheight = n;
+            sh.script = PB;
+            fresh.items[id_of(100 + n)].share.s = sh;
+        }
+        const auto pend = rec.prepare(fresh, id_of(103), true, std::string(64, '5'), script_of);
+        rs_expect("[22r] the recorder drops a mark whose share the chain does not hold, and walks",
+                  pend.walked && close_to(pend.segment.total, 3 * w1) && pend.segment.finder_script == hexB
+                    && rec.walker().mark().share == id_of(103).GetHex());
+    }
+    {
+        // (s) The removal rule on a real ShareChain (remove() branches 1..4).
+        // Shares 1-2-3-4-5 in a line; 6 is a second child of 4 and 12 a second
+        // child of 1. Heads: 5, 6, 12.
+        auto db = std::make_shared<core::LevelDBStore>(dir.string(), core::LevelDBOptions{});
+        rs_expect("[22s] the LevelDB reopens", db->open());
+        st::RoundSplitRecorder rec(db, "REAL");
+        bip110::pool::ShareChain chain;
+        auto real = [&](unsigned n, unsigned prev, uint32_t absheight, unsigned char fill) {
+            auto* sh = new bip110::pool::MergedMiningShare(id_of(200 + n), prev ? id_of(200 + prev) : uint256::ZERO);
+            sh->m_bits = kBits;
+            sh->m_max_bits = kBits;
+            sh->m_absheight = absheight;
+            sh->m_pubkey_type = 1;
+            std::memset(sh->m_pubkey_hash.data(), fill, 20);
+            chain.add(sh);
+        };
+        real(1, 0, 1, 0xa1); real(2, 1, 2, 0xa2); real(12, 1, 2, 0xac); real(3, 2, 3, 0xa3);
+        real(4, 3, 4, 0xa4); real(5, 4, 5, 0xa5); real(6, 4, 5, 0xa6);
+        chain.on_removed([&](const uint256& h) {
+            rec.on_removed(chain, h, bip110::stratum::RoundShareScript{});
+        });
+        const auto has = [&](unsigned char fill) {
+            return rec.walker().accumulator().work().count(HexStr(p2wpkh_of(fill))) != 0;
+        };
+        rs_expect("[22s] a fork's head is removed", chain.remove(id_of(206)));
+        rs_expect("[22s] a head's removal is not accumulated", rec.walker().accumulated_shares() == 0);
+        rs_expect("[22s] the tail's only child is removed (branch 3)", chain.remove(id_of(201)));
+        rs_expect("[22s] it is accumulated under its script",
+                  rec.walker().accumulated_shares() == 1 && has(0xa1)
+                    && close_to(rec.walker().accumulator().work().at(HexStr(p2wpkh_of(0xa1))), w1));
+        rs_expect("[22s] one of the tail's two children, with shares above it, is removed (branch 4)",
+                  chain.remove(id_of(202)));
+        rs_expect("[22s] it is accumulated", rec.walker().accumulated_shares() == 2 && has(0xa2));
+        rs_expect("[22s] the other child, a head with nothing above it, is removed (branch 1)",
+                  chain.remove(id_of(212)));
+        rs_expect("[22s] it is not accumulated: two shares, the scripts of 1 and 2 only",
+                  rec.walker().accumulated_shares() == 2 && !has(0xac) && !has(0xa6)
+                    && rec.walker().accumulator().work().size() == 2);
     }
     std::filesystem::remove_all(dir, ec);
 }

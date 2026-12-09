@@ -389,7 +389,8 @@ struct RoundShareScript {
 
 /// An IO-context task: store the round segment of the found block `id_hex`.
 /// `start` is the share minted on the block when `minted`, else the share the
-/// block's job was built on (no finder). `payout` is the payout the minted
+/// block's job was built on (no finder; a null `start` gives an empty
+/// segment). `payout` is the payout the minted
 /// share's job committed (checked against the share's script, logged only).
 ///
 /// The walk runs under the tracker's read lock (a try-lock); the store write
@@ -400,6 +401,8 @@ inline void record_round_segment(boost::asio::io_context& ioc, bip110::pool::Nod
                                  std::string id_hex, std::vector<unsigned char> payout, int tries)
 {
     if (!node || !recorder) return;
+    // Every found block gets a segment, an empty one included: a row without
+    // one leaves the next round unattributed.
     std::optional<c2pool::storage::RoundSplitRecorder::Pending> pending;
     bool busy = false;
     {
@@ -426,24 +429,37 @@ inline void record_round_segment(boost::asio::io_context& ioc, bip110::pool::Nod
         });
         return;
     }
-    if (!pending) {
-        LOG_INFO << "[BIP110-ROUND] no segment for block " << id_hex.substr(0, 16)
+    if (!pending) return;
+    const auto& seg = pending->segment;
+    if (!pending->walked)
+        LOG_INFO << "[BIP110-ROUND] empty segment for block " << id_hex.substr(0, 16)
                  << " (start share " << start.GetHex().substr(0, 16)
                  << " not held, or recorded already)";
-        return;
-    }
-    const auto& seg = pending->segment;
-    if (minted && seg.finder_script != HexStr(payout))
+    else if (minted && seg.finder_script != HexStr(payout))
         LOG_WARNING << "[BIP110-ROUND] the finding share's script differs from its job's "
                        "payout (block " << id_hex.substr(0, 16) << ")";
     if (!recorder->commit(*pending)) {
-        LOG_WARNING << "[BIP110-ROUND] segment write failed for block " << id_hex.substr(0, 16);
+        LOG_WARNING << "[BIP110-ROUND] segment write failed for block " << id_hex.substr(0, 16)
+                    << "; the next save writes it";
         return;
     }
     LOG_INFO << "[BIP110-ROUND] segment stored for block " << id_hex.substr(0, 16)
              << ": scripts=" << seg.work.size() << " work=" << seg.total
              << " needed=" << seg.needed << " finder="
              << (seg.finder_script.empty() ? std::string("unknown") : seg.finder_script);
+}
+
+/// The most shares the tracker holds below its head (node.cpp prune rule).
+inline uint64_t round_held_window()
+{
+    return 2 * static_cast<uint64_t>(bip110::pool::PoolConfig::chain_length()) + 10;
+}
+
+/// The directory of the round-segment LevelDB: one per sharechain net, as the
+/// share store is (bip110::pool::sharechain_net_name).
+inline std::string round_split_db_dir(const bip110::pool::Config& cfg)
+{
+    return bip110::pool::sharechain_net_name(cfg.m_regtest, cfg.m_testnet);
 }
 
 /// The body of Bip110WorkSource::set_block_share_fn. Runs on the won-block
@@ -462,7 +478,6 @@ inline void report_block_share(boost::asio::io_context& ioc, bip110::pool::Node*
     const uint256 start = minted ? share_hash : job.prev_share_hash;
     boost::asio::post(ioc, [&ioc, node, recorder = std::move(recorder), header = header_164b,
                             start, minted, payout = payout_script]() mutable {
-        if (start.IsNull()) return;   // no share chain under the block
         bip110::coin::BlockHeaderType hdr;
         try {
             PackStream ps(header);

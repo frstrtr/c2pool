@@ -498,10 +498,12 @@ void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
 {
     std::printf("(18r) a won block's round segment: posted, never on the won-block path\n");
     namespace st = c2pool::storage;
-    core::LevelDBStore db((tmp / "round_split_db").string(), core::LevelDBOptions{});
-    expect("[18r] the round-split LevelDB opens", db.open());
-    auto rec = std::make_shared<st::RoundSplitRecorder>(db, "BIP110");
-    st::RoundSplitStore store(db);
+    auto db = std::make_shared<core::LevelDBStore>((tmp / "round_split_db").string(),
+                                                   core::LevelDBOptions{});
+    expect("[18r] the round-split LevelDB opens", db->open());
+    auto rec = std::make_shared<st::RoundSplitRecorder>(db, "BIP110",
+                                                        bip110::stratum::round_held_window());
+    st::RoundSplitStore store(*db);
 
     // Two 164-byte headers, each a block of its own: the header the share was
     // mined with, and the same with another nonce (bytes 76..79). A block's
@@ -523,15 +525,19 @@ void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
     expect("[18r] two 164-byte headers with their own identities",
            h1.size() == 164 && id1 != id2 && id1 != uint256::ZERO.GetHex()
              && id2 != uint256::ZERO.GetHex());
-    std::vector<unsigned char> payout = {0x00, 0x14};   // the login's P2WPKH
+    std::vector<unsigned char> payout = {0x00, 0x14};   // the login's P2WPKH: the share's script
     payout.insert(payout.end(), 20, 0x5a);
+    std::vector<unsigned char> other_payout = {0x00, 0x14};   // a payout the share does not carry
+    other_payout.insert(other_payout.end(), 20, 0x77);
     core::stratum::JobSnapshot job;   // prev_share_hash null: the genesis job
 
     boost::asio::io_context rio;
     auto rwork = boost::asio::make_work_guard(rio);
 
     // (d) The report returns with nothing stored: the IO context has not run.
-    bip110::stratum::report_block_share(rio, node_raw, rec, h1, job, minted, payout);
+    // The payout handed over is NOT the share's: the finder must still be the
+    // share's own script.
+    bip110::stratum::report_block_share(rio, node_raw, rec, h1, job, minted, other_payout);
     expect("[18r-d] the report alone stores nothing and moves no mark",
            !store.load_segment("BIP110", id1).has_value() && !rec->walker().mark().set);
 
@@ -558,14 +564,26 @@ void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
         seg = store.load_segment("BIP110", id1);
     }
     expect("[18r-c] after the lock is released the retry stores the segment", seg.has_value());
-    expect("[18r] its finder is the minted share's script, the payout its job committed",
-           seg && seg->finder_script == HexStr(payout) && seg->work.count(HexStr(payout)) == 1
-             && seg->total > 0.0);
+    expect("[18r] its finder is the minted share's own script, not the payout handed to the report",
+           seg && seg->finder_script == HexStr(payout) && seg->finder_script != HexStr(other_payout)
+             && seg->work.count(HexStr(payout)) == 1 && seg->total > 0.0);
     expect("[18r] the mark is the minted share",
            rec->walker().mark().set && rec->walker().mark().share == minted.GetHex());
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    expect("[18r] the same finding share under a second block stores nothing",
-           !store.load_segment("BIP110", id2).has_value());
+    std::optional<core::luck::RoundSegment> seg2;
+    for (int i = 0; i < 30 && !seg2; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        seg2 = store.load_segment("BIP110", id2);
+    }
+    expect("[18r] the same finding share under a second block: an empty segment without a finder",
+           seg2 && seg2->total == 0.0 && seg2->work.empty() && seg2->finder_script.empty());
+    // The first block reported again (a repeated submit), with and without a share.
+    bip110::stratum::report_block_share(rio, node_raw, rec, h1, job, minted, payout);
+    bip110::stratum::report_block_share(rio, node_raw, rec, h1, job, uint256::ZERO, {});
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const auto again = store.load_segment("BIP110", id1);
+    expect("[18r] a block reported again keeps its stored segment",
+           again && seg && again->total == seg->total && again->finder_script == seg->finder_script
+             && again->work == seg->work);
 
     // The periodic save: what the removal watcher gathers reaches the store.
     rec->walker().on_removed(HexStr(payout), 7.0, 1u << 20, /*kept_descendants=*/true);
