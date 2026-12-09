@@ -37,6 +37,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         gentx_unpack_test.cpp
         header_source_step_test.cpp
         idle_progress_gate_test.cpp
+        known_txs_cap_test.cpp
         known_txs_retention_test.cpp
         legacy_addrme_self_probe_test.cpp
         listen_port_guard_test.cpp   # #925 (b): addrme only from a bound listener
@@ -93,7 +94,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # #1131 source-structural KAT: verified.remove(bad) must borrow (owns_data=false),
     # not own — folded into this EXISTING allowlisted target (no new executable).
     target_compile_definitions(btc_share_test PRIVATE
-        BTC_NODE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../node.cpp"   # one_link_per_peer_test.cpp
+        BTC_NODE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../node.cpp"   # one_link_per_peer_test.cpp, known_txs_cap_test.cpp
         BTC_SHARE_TRACKER_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../share_tracker.hpp")
     # found_block_bits_gate_test.cpp: its wiring checks read the shipped main_btc.cpp.
     # found_block_ledger_test.cpp: found_blocks_db across a restart, the
