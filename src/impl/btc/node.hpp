@@ -162,6 +162,15 @@ protected:
     /// fallback moves to the new decision, so a reader during the prune does
     /// not get the previous best share.
     void publish_best_decision() { (void)best_share_hash_and_publish(); }
+    /// The constructor, right after load_persisted_shares(): publish the
+    /// loaded chain's elected best share (its best verified head) before any
+    /// reader runs. While the first think holds the tracker lock, a job built
+    /// meanwhile gets it from best_share_hash()'s busy fallback, not ZERO.
+    void publish_loaded_best()
+    {
+        std::shared_lock<std::shared_mutex> lock(m_tracker_mutex);
+        publish_best_decision();
+    }
     mutable std::mutex m_snapshot_mutex;
     TrackerSnapshot m_snapshot;
     // The last VERIFIED best share best_share_hash() computed under the
@@ -276,6 +285,7 @@ public:
         std::string net_name = sharechain_net_name(config->m_regtest, config->m_testnet);
         m_storage = std::make_unique<c2pool::storage::SharechainStorage>(net_name);
         load_persisted_shares();
+        publish_loaded_best();
 
         // Wire up verified-hash persistence callback (p2pool known_verified pattern)
         m_tracker.m_on_share_verified = [this](const uint256& hash) {

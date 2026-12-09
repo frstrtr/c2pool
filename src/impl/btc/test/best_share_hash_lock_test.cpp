@@ -74,6 +74,7 @@ struct BestNode : public btc::NodeImpl
     using btc::NodeImpl::m_peer_count;
     using btc::NodeImpl::publish_snapshot;
     using btc::NodeImpl::publish_best_decision;
+    using btc::NodeImpl::publish_loaded_best;
 
     /// A share on `prev`, in the raw chain and (optionally) verified.
     void add(const uint256& hash, const uint256& prev, bool verified = true)
@@ -164,6 +165,8 @@ TEST(BtcBestShareHash, NothingPublishedYetGivesZeroWhileBusy)
     QuietLog quiet;
     BestNode node;
     node.add(H(1), uint256(), /*verified=*/false);
+    ASSERT_EQ(node.best_share_hash(), H(1))
+        << "lock free, genesis, no peers: the raw head (not verified: not published)";
     std::atomic<bool> holding{false}, release{false};
     std::thread compute([&] {
         std::unique_lock<std::shared_mutex> lk(node.tracker_mutex());
@@ -177,6 +180,29 @@ TEST(BtcBestShareHash, NothingPublishedYetGivesZeroWhileBusy)
     release = true;
     compute.join();
     EXPECT_EQ(node.best_share_hash(), H(1)) << "genesis, no peers: the raw head, under the lock";
+}
+
+// The compute thread holds the lock exclusively and reads the tracker itself:
+// a shared try-lock by the exclusive holder would fail and serve the last
+// published decision, one behind.
+TEST(BtcBestShareHash, TheComputeThreadReadsTheTrackerItself)
+{
+    QuietLog quiet;
+    BestNode node;
+    for (uint64_t i = 1; i <= 5; ++i)
+        node.add(H(i), i == 1 ? uint256() : H(i - 1));
+    node.m_best_share_hash = H(5);
+    ASSERT_EQ(node.best_share_hash(), H(5)) << "published";
+    uint256 got;
+    std::thread compute([&] {
+        node.become_compute_thread();
+        std::unique_lock<std::shared_mutex> lk(node.tracker_mutex());
+        node.add(H(6), H(5));
+        node.m_best_share_hash = H(6);   // think's new decision, not published yet
+        got = node.best_share_hash();
+    });
+    compute.join();
+    EXPECT_EQ(got, H(6)) << "the compute thread got the published value, not its own decision";
 }
 
 // "Any peers?" is the mirror the IO thread stores (publish_peer_info_snapshot,
@@ -349,6 +375,40 @@ TEST(BtcBestShareHash, ReadersAgainstTheComputeThread)
     EXPECT_EQ(node.best_share_hash(), H(kInitial + kRounds));
 }
 
+// Startup: the shares loaded from the store, no think yet. The constructor
+// publishes their best verified head right after load_persisted_shares(), so
+// a job built while the first think holds the lock builds on it, not on ZERO.
+TEST(BtcBestShareHash, TheLoadedBestIsPublishedBeforeTheFirstThink)
+{
+    QuietLog quiet;
+    for (const bool publish : {true, false}) {
+        BestNode node;
+        node.m_peer_count.store(2);   // a node with peers: no raw-chain bootstrap
+        for (uint64_t i = 1; i <= 8; ++i)
+            node.add(H(i), i == 1 ? uint256() : H(i - 1));
+        ASSERT_TRUE(node.m_best_share_hash.IsNull()) << "no think has run";
+        if (publish)
+            node.publish_loaded_best();
+
+        // The first think holds the lock exclusively.
+        std::unique_lock<std::shared_mutex> think(node.tracker_mutex());
+        uint256 got;
+        std::thread job([&] { got = node.best_share_hash(); });
+        job.join();
+        if (publish)
+            EXPECT_EQ(got, H(8)) << "the loaded best verified head";
+        else
+            EXPECT_TRUE(got.IsNull()) << "nothing published: the job gets ZERO";
+    }
+
+    const std::string node_hpp = read_src(std::string(BTC_NODE_SRC).replace(
+        std::string(BTC_NODE_SRC).rfind("node.cpp"), 8, "node.hpp"));
+    ASSERT_FALSE(node_hpp.empty());
+    EXPECT_EQ(count_of(node_hpp, "load_persisted_shares();\n        publish_loaded_best();"), 1u)
+        << "the constructor publishes right after the load";
+    EXPECT_EQ(count_of(node_hpp, "publish_loaded_best();"), 1u);
+}
+
 // Every m_best_share_hash write publishes the decision under the lock it was
 // made under; the callers that already hold a guard pass it; "any peers?"
 // reads the mirror.
@@ -365,8 +425,10 @@ TEST(BtcBestShareHash, TheNodeAndItsCallersKeepTheRule)
         ASSERT_NE(next, std::string::npos);
         EXPECT_LT(next - at, 1500u) << "a best-share write with no publish after it, at " << at;
     }
-    const size_t step1 = node_src.find("publish_best_decision();");
-    const size_t prune = node_src.find("// Steps 2-3: Prune");
+    const size_t clean = node_src.find("void NodeImpl::clean_tracker(");
+    ASSERT_NE(clean, std::string::npos);
+    const size_t step1 = node_src.find("publish_best_decision();", clean);
+    const size_t prune = node_src.find("// Steps 2-3: Prune", clean);
     ASSERT_NE(step1, std::string::npos);
     ASSERT_NE(prune, std::string::npos);
     EXPECT_LT(step1, prune) << "clean_tracker publishes the decision before the prune";
@@ -379,6 +441,19 @@ TEST(BtcBestShareHash, TheNodeAndItsCallersKeepTheRule)
         EXPECT_EQ(election.find("m_peers"), std::string::npos)
             << "best_share_hash reads the IO-owned peer map";
         EXPECT_NE(election.find("m_peer_count.load("), std::string::npos);
+    }
+    {
+        // notify_local_share's inline verify publishes under its own lock.
+        const size_t body = node_src.find("void NodeImpl::notify_local_share(");
+        ASSERT_NE(body, std::string::npos);
+        const size_t verify = node_src.find("m_tracker.attempt_verify(share_hash);", body);
+        const size_t publish = node_src.find("publish_best_decision();", body);
+        const size_t scope_end = node_src.find("run_think();", body);
+        ASSERT_NE(verify, std::string::npos);
+        ASSERT_NE(publish, std::string::npos);
+        ASSERT_NE(scope_end, std::string::npos);
+        EXPECT_LT(verify, publish);
+        EXPECT_LT(publish, scope_end) << "the inline verify's decision is published under its lock";
     }
 
     const std::string node_hpp = read_src(std::string(BTC_NODE_SRC).replace(

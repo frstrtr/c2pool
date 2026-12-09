@@ -5,8 +5,8 @@ if (BUILD_TESTING AND GTest_FOUND)
     add_executable(btc_share_test
         auto_ratchet_sim_test.cpp
         aux_pre36_parent_key_test.cpp
-        best_share_hash_lock_test.cpp
         aux_witness_commitment_test.cpp
+        best_share_hash_lock_test.cpp
         bip34_height_push_test.cpp
         block_assembly_test.cpp
         block_body_check_test.cpp

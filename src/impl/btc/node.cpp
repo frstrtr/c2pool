@@ -1309,8 +1309,13 @@ void NodeImpl::notify_local_share(const uint256& share_hash)
     // the share is already in-chain and run_think() below will score it next cycle.
     {
         std::unique_lock lock(m_tracker_mutex, std::try_to_lock);
-        if (lock.owns_lock() && m_tracker.chain.contains(share_hash))
+        if (lock.owns_lock() && m_tracker.chain.contains(share_hash)) {
             m_tracker.attempt_verify(share_hash);
+            // A share verified here can be the node's first verified head (a
+            // new chain): publish the decision under this lock, so a reader
+            // while the next think holds the lock gets it, not ZERO.
+            publish_best_decision();
+        }
     }
 
     // Trigger async think() — will pick up the local share through scoring.
