@@ -1234,16 +1234,16 @@ uint256 NodeImpl::best_share_hash(const TrackerReadGuard& held)
 
 uint256 NodeImpl::best_share_hash_and_publish()
 {
-    bool verified = false;
-    const uint256 best = best_share_hash_locked(verified);
+    bool is_verified = false;
+    const uint256 best = best_share_hash_locked(is_verified);
     std::lock_guard<std::mutex> lock(m_snapshot_mutex);
-    m_published_best = verified ? best : uint256();
+    m_published_best = is_verified ? best : uint256();
     return best;
 }
 
-uint256 NodeImpl::best_share_hash_locked(bool& verified)
+uint256 NodeImpl::best_share_hash_locked(bool& is_verified)
 {
-    verified = false;
+    is_verified = false;
     // p2pool's think() returns the best VERIFIED head — not the raw chain tip.
     // This ensures shares are built on a chain that all peers agree on.
     // Use think().best ONLY if it's on the VERIFIED chain.
@@ -1260,7 +1260,7 @@ uint256 NodeImpl::best_share_hash_locked(bool& verified)
                      << " verified=" << m_tracker.verified.size()
                      << " raw=" << (m_chain ? m_chain->size() : 0);
         }
-        verified = true;
+        is_verified = true;
         return m_best_share_hash;
     }
     // Fallback: if think() hasn't run yet, pick best verified head by work
@@ -1285,7 +1285,7 @@ uint256 NodeImpl::best_share_hash_locked(bool& verified)
                          << " work=" << best_work.GetHex().substr(0, 16)
                          << " verified=" << verified.size()
                          << " raw=" << (m_chain ? m_chain->size() : 0);
-            verified = true;
+            is_verified = true;
             return best;
         }
     }

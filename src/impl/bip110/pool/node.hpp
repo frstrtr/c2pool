@@ -169,8 +169,8 @@ protected:
         (void)best_share_hash_and_publish();
     }
     /// Elect the best share; the caller holds m_tracker_mutex (either mode).
-    /// `verified` says whether it is a verified head.
-    uint256 best_share_hash_locked(bool& verified);
+    /// `is_verified` says whether it is a verified head.
+    uint256 best_share_hash_locked(bool& is_verified);
     /// Elect and publish (m_published_best); the caller holds the lock.
     uint256 best_share_hash_and_publish();
     mutable std::mutex m_snapshot_mutex;
