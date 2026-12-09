@@ -44,6 +44,9 @@
 #include <impl/dash/coin/vendor/smldiff.hpp>     // vendor::CSimplifiedMNListDiff + apply_diff
 #include <impl/dash/coin/vendor/quorum_tail.hpp> // vendor::parse_quorum_tail
 #include <impl/dash/coin/vendor/cbtx.hpp>        // vendor::parse_cbtx (bestCL*/creditPool seed)
+#include <impl/dash/coin/tip_sml_auth.hpp>       // tip diff cbTx proof + SmlAuthMode + TipHeaderLookup
+#include <impl/dash/coin/tip_mnlist_ask_book.hpp> // TipDiffContext (solicited / unsolicited)
+#include <impl/dash/coin/quorum_root.hpp>        // compute_merkle_root_quorums (tip diff root check)
 #include <impl/dash/coin/credit_pool.hpp>        // CreditPool (independent per-block accrual, E2)
 #include <impl/dash/coin/subsidy.hpp>            // compute_dash_platform_reward_post_v20_mn_rr
 #include <impl/dash/coin/block_producer.hpp>     // block_body_binds_to_header (E2 finding A body↔header bind)
@@ -793,6 +796,77 @@ public:
             diag::mn_source_from_name(m_mn_source));
     }
 
+    // ── Tip mnlistdiff authentication (tip_sml_auth.hpp) ──────────────────
+
+    /// The best-chain header lookup a tip diff's cbTx is proven against.
+    /// Must return Held with the header's merkle root ONLY when `block_hash`
+    /// is the best-chain header at `height`; NotYetHeld when the best-chain
+    /// header height is below `height`; NotOnBestChain otherwise. Unset (KAT
+    /// and RPC postures): on_mnlistdiff behaves as it did before this hook.
+    void set_tip_header_root_fn(TipHeaderLookupFn fn) {
+        m_tip_header_root_fn = std::move(fn);
+    }
+
+    /// Strict (default) or Shadow — see on_mnlistdiff and tip_sml_auth.hpp.
+    void set_sml_auth_mode(SmlAuthMode mode) { m_sml_auth_mode = mode; }
+    SmlAuthMode sml_auth_mode() const { return m_sml_auth_mode; }
+
+    /// True when tip diffs are applied only after the Strict checks pass
+    /// (lookup wired and mode Strict). main_dash reads it so the request
+    /// tracker follows applied state only.
+    bool sml_auth_strict_active() const {
+        return static_cast<bool>(m_tip_header_root_fn)
+               && m_sml_auth_mode == SmlAuthMode::Strict;
+    }
+
+    /// Source of the context of the diff being handled: the peer that sent
+    /// it and whether we asked that peer for that target (main_dash points
+    /// this at CoinClient::current_tip_diff_context). Unset: every diff is
+    /// treated as solicited.
+    void set_tip_diff_context_fn(std::function<TipDiffContext()> fn) {
+        m_tip_diff_context_fn = std::move(fn);
+    }
+
+    /// A parked diff older than this is dropped by on_header_tip_changed.
+    static constexpr int64_t kParkedTipDiffMaxAgeSec = 600;
+    /// Consecutive solicited refusals for one target before one full resync.
+    static constexpr uint32_t kTipDiffRefusalsBeforeResync = 3;
+
+    /// Counters of the tip diff checks. Strict counters move only in Strict
+    /// mode, shadow_* only in Shadow mode.
+    struct TipDiffAuthCounters {
+        // Strict.
+        uint64_t proven{0};                       // cbTx proven against a held best-chain header
+        uint64_t refused_unproven{0};             // cbTx shape or merkle proof failed
+        uint64_t refused_not_on_best_chain{0};    // block is not the best-chain header at its height
+        uint64_t refused_mn_root{0};              // rebuilt SML root != cbTx.merkleRootMNList
+        uint64_t refused_quorum_root{0};          // rebuilt quorum root != cbTx.merkleRootQuorums
+        uint64_t refused_tail{0};                 // quorum tail does not parse
+        uint64_t refused_unsolicited{0};          // refusals (any reason) of diffs we did not ask for
+        uint64_t parked{0};                       // solicited diffs parked (header not held yet)
+        uint64_t park_superseded{0};              // a parked or arriving diff lost the slot to a higher one
+        uint64_t park_retries{0};                 // parked diffs retried on a header tip change
+        uint64_t parked_expired{0};               // parked diffs dropped for age
+        uint64_t dropped_unsolicited_not_held{0}; // unsolicited diffs whose header is not held yet
+        uint64_t solicited_rerequests{0};         // re-asks after a solicited refusal
+        uint64_t refusal_full_resyncs{0};         // full resyncs after kTipDiffRefusalsBeforeResync
+        // Shadow.
+        uint64_t shadow_checked{0};
+        uint64_t shadow_would_refuse_proof{0};
+        uint64_t shadow_would_park{0};
+        uint64_t shadow_would_refuse_not_best{0};
+        uint64_t shadow_mn_root_mismatch{0};
+        uint64_t shadow_quorum_root_mismatch{0};
+        uint64_t shadow_unsolicited{0};
+    };
+    const TipDiffAuthCounters& tip_diff_auth_counters() const { return m_tip_auth; }
+
+    /// Whether a diff is parked waiting for its header, and at which height.
+    bool has_parked_tip_diff() const { return m_parked_tip_diff.has_value(); }
+    uint32_t parked_tip_diff_height() const {
+        return m_parked_tip_diff ? m_parked_tip_diff->height : 0;
+    }
+
     /// Reception path (mnlistdiff, SML axis — DAEMONLESS CCbTx source): apply a
     /// raw deterministic-MN-list diff off the live coin-P2P feed. This is the
     /// consensus-commitment counterpart to on_mn_list_update (which drives the
@@ -808,8 +882,74 @@ public:
     /// next block's connect. Whether requesting mnlistdiff(base, TIP) leaves the
     /// SML at exactly the state dashd commits for TIP+1 is the #1 item the live
     /// byte-parity KAT against a running dashd must confirm; do not assume.
+    ///
+    /// TIP DIFF AUTHENTICATION (tip_sml_auth.hpp). With the header lookup
+    /// unset (set_tip_header_root_fn) the diff is handled as it always was.
+    /// With it set:
+    ///   * Strict (default): the cbTx is proven against the best-chain header
+    ///     at its own height before anything changes; the diff is applied to
+    ///     copies of the SML and quorum set, and the copies replace the live
+    ///     state only when their roots equal the cbTx roots. A diff whose
+    ///     header is not held yet is parked (solicited only) and retried by
+    ///     on_header_tip_changed(). A refused diff changes no state; only a
+    ///     solicited refusal asks again (see refuse_tip_diff).
+    ///   * Shadow: the diff is handled as without the lookup; every check runs
+    ///     on copies beside it and is counted (shadow_check_tip_diff).
     void on_mnlistdiff(const vendor::CSimplifiedMNListDiff& diff) {
         check_tip_body_overdue();
+        // Unset context source = every diff counts as solicited.
+        TipDiffContext ctx{std::string(), true};
+        if (m_tip_header_root_fn && m_tip_diff_context_fn)
+            ctx = m_tip_diff_context_fn();
+        if (m_tip_header_root_fn && m_sml_auth_mode == SmlAuthMode::Shadow)
+            shadow_check_tip_diff(diff, ctx);
+        apply_tip_mnlistdiff(diff, ctx, std::nullopt);
+    }
+
+    /// The best-chain header tip moved. A diff parked because its header was
+    /// not held yet is retried through the same checks: Held -> the full path;
+    /// NotOnBestChain -> refused like any other; still NotYetHeld -> parked
+    /// again with its original time. A parked diff older than
+    /// kParkedTipDiffMaxAgeSec is dropped without being applied. main_dash
+    /// calls this from the header-chain tip-changed callback.
+    void on_header_tip_changed() {
+        if (!m_parked_tip_diff) return;
+        const int64_t now = m_now_fn();
+        if (now - m_parked_tip_diff->parked_at > kParkedTipDiffMaxAgeSec) {
+            ++m_tip_auth.parked_expired;
+            LOG_INFO << "[SML] parked tip diff dropped: older than "
+                     << kParkedTipDiffMaxAgeSec << " s (h="
+                     << m_parked_tip_diff->height << " ..."
+                     << discriminating_hash_tail(m_parked_tip_diff->diff.blockHash)
+                     << ")";
+            m_parked_tip_diff.reset();
+            return;
+        }
+        if (!sml_auth_strict_active()) {   // mode or lookup changed since parking
+            m_parked_tip_diff.reset();
+            return;
+        }
+        ParkedTipDiff p = std::move(*m_parked_tip_diff);
+        m_parked_tip_diff.reset();
+        ++m_tip_auth.park_retries;
+        apply_tip_mnlistdiff(p.diff, p.ctx, p.parked_at);
+    }
+
+private:
+    /// The tip diff path. `parked_at` is set when the diff comes out of the
+    /// park slot (its original park time).
+    void apply_tip_mnlistdiff(const vendor::CSimplifiedMNListDiff& diff,
+                              const TipDiffContext& ctx,
+                              std::optional<int64_t> parked_at) {
+        // Strict: prove the cbTx against the best-chain header at its own
+        // height before any state is read for change. nullopt = parked,
+        // dropped or refused (already counted and logged).
+        const bool strict = sml_auth_strict_active();
+        std::optional<vendor::CCbTx> proven;
+        if (strict) {
+            proven = prove_tip_cbtx(diff, ctx, parked_at);
+            if (!proven) return;
+        }
         // E2 credit-pool persist locals: set when the diff's cbTx re-anchors the
         // pool, flushed (aligned with the SML persist) at the bottom so a restart
         // resumes the credit pool at the SAME tip as SMLDb/QuorumDb.
@@ -912,7 +1052,10 @@ public:
         // stays permissive: that IS the resync this guard must not block.
         if (diff.baseBlockHash.IsNull() && !have_at.IsNull()) {
             std::optional<uint32_t> snap_h;
-            if (diff.cbTx.type == 5 && !diff.cbTx.extra_payload.empty()) {
+            if (proven) {
+                // Strict: the proven cbTx's height (nHeight > 0 by the proof).
+                snap_h = static_cast<uint32_t>(proven->nHeight);
+            } else if (diff.cbTx.type == 5 && !diff.cbTx.extra_payload.empty()) {
                 vendor::CCbTx probe;
                 if (vendor::parse_cbtx(diff.cbTx.extra_payload, probe)
                     && probe.nHeight > 0)
@@ -941,6 +1084,15 @@ public:
         // this diff's SML — we are discarding it and re-syncing from zero.
         vendor::QuorumTail qt;
         if (!vendor::parse_quorum_tail(diff.quorum_tail, qt)) {
+            if (strict) {
+                // Strict: a tail that does not parse is a refusal like any
+                // other. Nothing was applied, so there is nothing to wipe:
+                // the held state stays as it is (refuse_tip_diff decides
+                // whether to ask again).
+                refuse_tip_diff(diff, ctx, TipRefusal::Tail,
+                                "quorum tail does not parse");
+                return;
+            }
             LOG_WARNING << "[SML] quorum tail parse FAILED (wire-format drift?) "
                            "— wiping SML/quorum state + forcing full re-sync (H-1)";
             m_state.set_quorum_healthy(false);
@@ -949,39 +1101,53 @@ public:
             return;
         }
 
-        // A ZERO-base diff is a FULL snapshot: it must REPLACE the state, not
-        // be upserted onto it — an MN deregistered between our held state and
-        // the snapshot would otherwise linger as a ghost entry (wrong
-        // merkleRootMNList on the next template). Cold/post-wipe states are
-        // empty so this is a no-op there; it only matters for the (now
-        // R1-guarded) forward full-resync over held state.
-        if (diff.baseBlockHash.IsNull()) {
-            m_state.sml().mnList.clear();
-            // Keeps the retained (recently rotated-out) quorums for isdlock
-            // pass 2: any ZERO-base snapshot (after a reorg wipe or a forward
-            // full resync over held state) must not empty them.
-            m_state.qmgr().clear_for_reorg();
+        vendor::ApplyDiffResult sml_r;
+        size_t q_added = 0;
+        size_t q_deleted = 0;
+        if (strict) {
+            // Strict: apply to copies, compare the recomputed roots with the
+            // proven cbTx, and move the copies in only when they match. On a
+            // mismatch nothing has changed (refused and counted inside).
+            if (!apply_proven_tip_diff(diff, qt, *proven, ctx,
+                                       sml_r, q_added, q_deleted))
+                return;
+        } else {
+            // A ZERO-base diff is a FULL snapshot: it must REPLACE the state, not
+            // be upserted onto it — an MN deregistered between our held state and
+            // the snapshot would otherwise linger as a ghost entry (wrong
+            // merkleRootMNList on the next template). Cold/post-wipe states are
+            // empty so this is a no-op there; it only matters for the (now
+            // R1-guarded) forward full-resync over held state.
+            if (diff.baseBlockHash.IsNull()) {
+                m_state.sml().mnList.clear();
+                // Keeps the retained (recently rotated-out) quorums for isdlock
+                // pass 2: any ZERO-base snapshot (after a branch-switch wipe or a forward
+                // full resync over held state) must not empty them.
+                m_state.qmgr().clear_for_reorg();
+            }
+
+            // 1) SML (merkleRootMNList). apply_diff erases deletedMNs, upserts
+            //    diff.mnList, and re-sorts by proRegTxHash (memcmp order — the
+            //    Bug-A-critical ordering, already pinned by test_dash_simplifiedmns).
+            sml_r = vendor::apply_diff(m_state.sml(), diff);
+            // F2: the list has just advanced to diff.blockHash UNCONDITIONALLY,
+            // but m_sml_current_height advances only if this diff's cbTx parses as
+            // a type-5 CCbTx with nHeight > 0 (below). An unparseable cbTx is NOT a
+            // rejection — the diff still applies — so the pair (list, height) can
+            // silently desynchronise, leaving a consumer folding a list that
+            // describes H2 at cursor H1. Break the pairing here and let the height branch below
+            // re-establish it; consumers that need the two to agree read
+            // sml_height_paired() and treat "unpaired" as "no height at all".
+            m_sml_height_paired = false;
+
+            // 2) Quorum set (merkleRootQuorums) — tail already parsed clean above.
+            auto qr = m_state.qmgr().apply(qt);
+            q_added = qr.added_or_updated;
+            q_deleted = qr.deleted;
         }
-
-        // 1) SML (merkleRootMNList). apply_diff erases deletedMNs, upserts
-        //    diff.mnList, and re-sorts by proRegTxHash (memcmp order — the
-        //    Bug-A-critical ordering, already pinned by test_dash_simplifiedmns).
-        auto sml_r = vendor::apply_diff(m_state.sml(), diff);
-        // F2: the list has just advanced to diff.blockHash UNCONDITIONALLY,
-        // but m_sml_current_height advances only if this diff's cbTx parses as
-        // a type-5 CCbTx with nHeight > 0 (below). An unparseable cbTx is NOT a
-        // rejection — the diff still applies — so the pair (list, height) can
-        // silently desynchronise, leaving a consumer folding a list that
-        // describes H2 at cursor H1. A peer can trigger that deliberately and
-        // choose H1. Break the pairing here and let the height branch below
-        // re-establish it; consumers that need the two to agree read
-        // sml_height_paired() and treat "unpaired" as "no height at all".
-        m_sml_height_paired = false;
-
-        // 2) Quorum set (merkleRootQuorums) — tail already parsed clean above.
-        auto qr = m_state.qmgr().apply(qt);
-        const size_t q_added = qr.added_or_updated;
-        const size_t q_deleted = qr.deleted;
+        // An applied diff ends any run of refusals for a target.
+        m_tip_refusal_target = uint256::ZERO;
+        m_tip_refusal_count  = 0;
         m_state.set_quorum_healthy(true);
 
         // 2b) qc-plan-underivable tee: newQuorums are COMPLETE DIP-4
@@ -1164,6 +1330,366 @@ public:
         notify_state_dirty();
     }
 
+    // ── Tip mnlistdiff authentication helpers ─────────────────────────────
+
+    enum class TipRefusal : uint8_t { Unproven, NotOnBestChain, MnRoot, QuorumRoot, Tail };
+
+    static const char* tip_refusal_name(TipRefusal r) {
+        switch (r) {
+        case TipRefusal::Unproven:       return "cbTx not proven";
+        case TipRefusal::NotOnBestChain: return "not on the best chain";
+        case TipRefusal::MnRoot:         return "merkleRootMNList mismatch";
+        case TipRefusal::QuorumRoot:     return "merkleRootQuorums mismatch";
+        case TipRefusal::Tail:           return "quorum tail";
+        }
+        return "unknown";
+    }
+
+    struct ParkedTipDiff {
+        vendor::CSimplifiedMNListDiff diff;
+        TipDiffContext                ctx;
+        uint32_t                      height{0};
+        int64_t                       parked_at{0};
+    };
+
+    /// Log rate limit for the tip diff lines: at most one line per `every`
+    /// seconds per slot; the lines held back are counted and reported on the
+    /// next line written for that slot.
+    struct TipLogGate {
+        std::optional<int64_t> last;
+        uint64_t held_back{0};
+        bool due(int64_t now, int64_t every) {
+            if (last && now - *last < every) { ++held_back; return false; }
+            last = now;
+            return true;
+        }
+    };
+    enum TipLogSlot : size_t {
+        kTipLogUnproven, kTipLogNotBest, kTipLogMnRoot, kTipLogQuorumRoot,
+        kTipLogTail, kTipLogPark, kTipLogUnsolicitedNotHeld,
+        kTipLogShadowInfo, kTipLogShadowWarn, kTipLogSlots
+    };
+    static constexpr int64_t kTipLogEverySec       = 10;
+    static constexpr int64_t kTipLogShadowWarnSec  = 1;
+    static constexpr uint64_t kTipShadowSummaryEvery = 100;
+
+    static TipLogSlot tip_log_slot(TipRefusal r) {
+        switch (r) {
+        case TipRefusal::Unproven:       return kTipLogUnproven;
+        case TipRefusal::NotOnBestChain: return kTipLogNotBest;
+        case TipRefusal::MnRoot:         return kTipLogMnRoot;
+        case TipRefusal::QuorumRoot:     return kTipLogQuorumRoot;
+        case TipRefusal::Tail:           return kTipLogTail;
+        }
+        return kTipLogUnproven;
+    }
+    bool tip_log_due(TipLogSlot slot, int64_t now, int64_t every = kTipLogEverySec) {
+        return m_tip_log[slot].due(now, every);
+    }
+    std::string tip_log_held_back(TipLogSlot slot) {
+        const uint64_t n = m_tip_log[slot].held_back;
+        m_tip_log[slot].held_back = 0;
+        return n ? " (+" + std::to_string(n) + " similar held back)" : std::string();
+    }
+
+    /// Strict, step 1: the cbTx shape, the best-chain header at the cbTx's
+    /// own height, and the merkle path into that header. Returns the proven
+    /// CCbTx, or nullopt when the diff was parked, dropped or refused.
+    std::optional<vendor::CCbTx> prove_tip_cbtx(const vendor::CSimplifiedMNListDiff& diff,
+                                                const TipDiffContext& ctx,
+                                                std::optional<int64_t> parked_at) {
+        vendor::CCbTx cbtx;
+        const CbTxProof shape = read_tip_cbtx(diff, cbtx);
+        if (shape != CbTxProof::Proven) {
+            refuse_tip_diff(diff, ctx, TipRefusal::Unproven, cbtx_proof_name(shape));
+            return std::nullopt;
+        }
+        const uint32_t h = static_cast<uint32_t>(cbtx.nHeight);
+        const TipHeaderLookup look = m_tip_header_root_fn(diff.blockHash, h);
+        switch (look.status) {
+        case TipHeaderLookup::Status::NotYetHeld:
+            park_tip_diff(diff, ctx, h, parked_at);
+            return std::nullopt;
+        case TipHeaderLookup::Status::NotOnBestChain:
+            refuse_tip_diff(diff, ctx, TipRefusal::NotOnBestChain,
+                            "the best-chain header at h=" + std::to_string(h)
+                                + " has another hash");
+            return std::nullopt;
+        case TipHeaderLookup::Status::Held:
+            break;
+        }
+        const CbTxProof path = prove_cbtx_merkle_path(diff, look.merkle_root);
+        if (path != CbTxProof::Proven) {
+            refuse_tip_diff(diff, ctx, TipRefusal::Unproven,
+                            std::string(cbtx_proof_name(path)) + " at h="
+                                + std::to_string(h));
+            return std::nullopt;
+        }
+        ++m_tip_auth.proven;
+        return cbtx;
+    }
+
+    /// Strict: the diff's header is not held yet. A solicited diff takes the
+    /// one park slot, which holds the highest-height parked diff (an expired
+    /// slot is free); an unsolicited one is dropped. No state changes and no
+    /// refusal is counted either way.
+    void park_tip_diff(const vendor::CSimplifiedMNListDiff& diff,
+                       const TipDiffContext& ctx, uint32_t h,
+                       std::optional<int64_t> parked_at) {
+        const int64_t now = m_now_fn();
+        if (!ctx.solicited) {
+            ++m_tip_auth.dropped_unsolicited_not_held;
+            if (tip_log_due(kTipLogUnsolicitedNotHeld, now))
+                LOG_INFO << "[SML] tip diff dropped: header h=" << h
+                         << " not held yet and the diff was not asked for (..."
+                         << discriminating_hash_tail(diff.blockHash) << " peer="
+                         << (ctx.peer_key.empty() ? std::string("?") : ctx.peer_key)
+                         << ")" << tip_log_held_back(kTipLogUnsolicitedNotHeld);
+            return;
+        }
+        if (m_parked_tip_diff && !parked_at) {
+            const bool slot_expired =
+                now - m_parked_tip_diff->parked_at > kParkedTipDiffMaxAgeSec;
+            ++m_tip_auth.park_superseded;
+            if (!slot_expired && h < m_parked_tip_diff->height) {
+                if (tip_log_due(kTipLogPark, now))
+                    LOG_INFO << "[SML] tip diff not parked: h=" << h
+                             << " is below the parked h=" << m_parked_tip_diff->height
+                             << tip_log_held_back(kTipLogPark);
+                return;
+            }
+        }
+        m_parked_tip_diff = ParkedTipDiff{diff, ctx, h, parked_at.value_or(now)};
+        if (!parked_at) ++m_tip_auth.parked;
+        if (tip_log_due(kTipLogPark, now))
+            LOG_INFO << "[SML] tip diff parked: header h=" << h << " (..."
+                     << discriminating_hash_tail(diff.blockHash)
+                     << ") not held yet; retried on the next header tip change"
+                     << tip_log_held_back(kTipLogPark);
+    }
+
+    /// Strict, step 2: apply the diff to COPIES of the SML and quorum set
+    /// (the same ZERO-base replacement as the in-place path), require the
+    /// rebuilt SML root == cbTx.merkleRootMNList and, for a cbTx of version
+    /// >= VERSION_MERKLE_ROOT_QUORUMS, the rebuilt quorum root ==
+    /// cbTx.merkleRootQuorums. Only then move the copies into the live state
+    /// through the non-const accessors (root-memo epoch bump, as in place).
+    /// Returns false (refused, nothing changed) on a mismatch.
+    bool apply_proven_tip_diff(const vendor::CSimplifiedMNListDiff& diff,
+                               const vendor::QuorumTail& qt,
+                               const vendor::CCbTx& cbtx,
+                               const TipDiffContext& ctx,
+                               vendor::ApplyDiffResult& sml_r,
+                               size_t& q_added, size_t& q_deleted) {
+        const NodeCoinState& cst = m_state;   // const view: no epoch bump while checking
+        vendor::CSimplifiedMNList sml_next = cst.sml();
+        QuorumManager             qmgr_next = cst.qmgr();
+        if (diff.baseBlockHash.IsNull()) {
+            sml_next.mnList.clear();
+            qmgr_next.clear_for_reorg();
+        }
+        const vendor::ApplyDiffResult sr = vendor::apply_diff(sml_next, diff);
+        const QuorumManager::ApplyResult qr = qmgr_next.apply(qt);
+
+        const uint256 mn_root = sml_next.CalcMerkleRoot();
+        if (mn_root != cbtx.merkleRootMNList) {
+            refuse_tip_diff(diff, ctx, TipRefusal::MnRoot,
+                            "rebuilt " + mn_root.GetHex().substr(0, 16)
+                                + " != cbTx " + cbtx.merkleRootMNList.GetHex().substr(0, 16)
+                                + " at h=" + std::to_string(cbtx.nHeight));
+            return false;
+        }
+        if (cbtx.nVersion >= vendor::CCbTx::VERSION_MERKLE_ROOT_QUORUMS) {
+            const uint256 q_root = compute_merkle_root_quorums(qmgr_next);
+            if (q_root != cbtx.merkleRootQuorums) {
+                refuse_tip_diff(diff, ctx, TipRefusal::QuorumRoot,
+                                "rebuilt " + q_root.GetHex().substr(0, 16)
+                                    + " != cbTx " + cbtx.merkleRootQuorums.GetHex().substr(0, 16)
+                                    + " at h=" + std::to_string(cbtx.nHeight));
+                return false;
+            }
+        }
+
+        m_state.sml() = std::move(sml_next);
+        // F2 (as in place): the pairing is re-established by the cbTx seed.
+        m_sml_height_paired = false;
+        m_state.qmgr() = std::move(qmgr_next);
+        sml_r     = sr;
+        q_added   = qr.added_or_updated;
+        q_deleted = qr.deleted;
+        return true;
+    }
+
+    /// Strict refusal. Counted per reason and logged (rate-limited). It never
+    /// changes SML, quorum, credit-pool, bestCL or currency state, and never
+    /// marks the target as held: an honest reply that arrives later for the
+    /// same target is applied.
+    ///   * unsolicited: also counted in refused_unsolicited; nothing else (no
+    ///     re-ask, no full resync, no wipe, no tracker change);
+    ///   * solicited: re-ask the same target (main_dash rotates the carrier),
+    ///     and on the kTipDiffRefusalsBeforeResync-th consecutive solicited
+    ///     refusal for one target ask once for a full list and restart the
+    ///     count. Each counted refusal answers a distinct ask, because an ask
+    ///     is consumed by its reply. Any applied diff restarts the count.
+    void refuse_tip_diff(const vendor::CSimplifiedMNListDiff& diff,
+                         const TipDiffContext& ctx, TipRefusal why,
+                         const std::string& detail) {
+        switch (why) {
+        case TipRefusal::Unproven:       ++m_tip_auth.refused_unproven; break;
+        case TipRefusal::NotOnBestChain: ++m_tip_auth.refused_not_on_best_chain; break;
+        case TipRefusal::MnRoot:         ++m_tip_auth.refused_mn_root; break;
+        case TipRefusal::QuorumRoot:     ++m_tip_auth.refused_quorum_root; break;
+        case TipRefusal::Tail:           ++m_tip_auth.refused_tail; break;
+        }
+        if (!ctx.solicited) ++m_tip_auth.refused_unsolicited;
+        const TipLogSlot slot = tip_log_slot(why);
+        if (tip_log_due(slot, m_now_fn()))
+            LOG_WARNING << "[SML] tip diff refused: " << tip_refusal_name(why)
+                        << " (" << detail << ") block ..."
+                        << discriminating_hash_tail(diff.blockHash) << " base ..."
+                        << discriminating_hash_tail(diff.baseBlockHash) << " peer="
+                        << (ctx.peer_key.empty() ? std::string("?") : ctx.peer_key)
+                        << " solicited=" << (ctx.solicited ? 1 : 0)
+                        << tip_log_held_back(slot);
+        if (!ctx.solicited) return;
+
+        if (m_tip_refusal_target != diff.blockHash) {
+            m_tip_refusal_target = diff.blockHash;
+            m_tip_refusal_count  = 0;
+        }
+        ++m_tip_refusal_count;
+        ++m_tip_auth.solicited_rerequests;
+        if (m_on_sml_rerequest)
+            m_on_sml_rerequest(m_state.sml_current_hash(), diff.blockHash);
+        if (m_tip_refusal_count >= kTipDiffRefusalsBeforeResync) {
+            m_tip_refusal_count = 0;
+            ++m_tip_auth.refusal_full_resyncs;
+            LOG_WARNING << "[SML] tip diff refused " << kTipDiffRefusalsBeforeResync
+                        << " times in a row for ..."
+                        << discriminating_hash_tail(diff.blockHash)
+                        << " -> asking for a full list";
+            if (m_on_full_resync) m_on_full_resync();
+        }
+    }
+
+    /// Shadow: run every Strict check on the side and count the results; the
+    /// caller then handles the diff exactly as without the lookup. Roots are
+    /// computed on copies, and only when the diff applies to the state held
+    /// (ZERO base, or base == the block the SML is current at) and its tail
+    /// parses; otherwise they read "na". One INFO line per 10 s, a WARNING
+    /// (at most one per second) for any proof=fail / mn=ne / q=ne, and a
+    /// summary every kTipShadowSummaryEvery diffs.
+    void shadow_check_tip_diff(const vendor::CSimplifiedMNListDiff& diff,
+                               const TipDiffContext& ctx) {
+        ++m_tip_auth.shadow_checked;
+        if (!ctx.solicited) ++m_tip_auth.shadow_unsolicited;
+
+        vendor::CCbTx cbtx;
+        const bool have_cbtx = read_tip_cbtx(diff, cbtx) == CbTxProof::Proven;
+        const char* proof = "fail";
+        bool proof_failed = true;
+        if (!have_cbtx) {
+            ++m_tip_auth.shadow_would_refuse_proof;
+        } else {
+            const TipHeaderLookup look = m_tip_header_root_fn(
+                diff.blockHash, static_cast<uint32_t>(cbtx.nHeight));
+            switch (look.status) {
+            case TipHeaderLookup::Status::NotYetHeld:
+                proof = "park";
+                proof_failed = false;
+                if (ctx.solicited) ++m_tip_auth.shadow_would_park;
+                break;
+            case TipHeaderLookup::Status::NotOnBestChain:
+                proof = "notbest";
+                proof_failed = false;
+                ++m_tip_auth.shadow_would_refuse_not_best;
+                break;
+            case TipHeaderLookup::Status::Held:
+                if (prove_cbtx_merkle_path(diff, look.merkle_root) == CbTxProof::Proven) {
+                    proof = "ok";
+                    proof_failed = false;
+                } else {
+                    ++m_tip_auth.shadow_would_refuse_proof;
+                }
+                break;
+            }
+        }
+
+        const char* mn = "na";
+        const char* q  = "na";
+        bool mn_ne = false;
+        bool q_ne  = false;
+        uint256 mn_root, q_root;
+        vendor::QuorumTail qt;
+        const uint256& have_at = m_state.sml_current_hash();
+        if (have_cbtx
+            && (diff.baseBlockHash.IsNull() || diff.baseBlockHash == have_at)
+            && vendor::parse_quorum_tail(diff.quorum_tail, qt)) {
+            const NodeCoinState& cst = m_state;   // const view: no epoch bump
+            vendor::CSimplifiedMNList sml_next = cst.sml();
+            QuorumManager             qmgr_next = cst.qmgr();
+            if (diff.baseBlockHash.IsNull()) {
+                sml_next.mnList.clear();
+                qmgr_next.clear_for_reorg();
+            }
+            vendor::apply_diff(sml_next, diff);
+            qmgr_next.apply(qt);
+            mn_root = sml_next.CalcMerkleRoot();
+            if (mn_root == cbtx.merkleRootMNList) {
+                mn = "eq";
+            } else {
+                mn = "ne";
+                mn_ne = true;
+                ++m_tip_auth.shadow_mn_root_mismatch;
+            }
+            if (cbtx.nVersion >= vendor::CCbTx::VERSION_MERKLE_ROOT_QUORUMS) {
+                q_root = compute_merkle_root_quorums(qmgr_next);
+                if (q_root == cbtx.merkleRootQuorums) {
+                    q = "eq";
+                } else {
+                    q = "ne";
+                    q_ne = true;
+                    ++m_tip_auth.shadow_quorum_root_mismatch;
+                }
+            }
+        }
+
+        const std::string text =
+            std::string("[SML-AUTH] shadow h=")
+            + std::to_string(have_cbtx ? static_cast<int64_t>(cbtx.nHeight) : -1)
+            + " proof=" + proof + " mn=" + mn + " q=" + q
+            + " solicited=" + (ctx.solicited ? "1" : "0");
+        const int64_t now = m_now_fn();
+        if (proof_failed || mn_ne || q_ne) {
+            if (tip_log_due(kTipLogShadowWarn, now, kTipLogShadowWarnSec)) {
+                std::string roots;
+                if (mn_ne)
+                    roots += " mn_rebuilt=" + mn_root.GetHex().substr(0, 16)
+                             + " mn_cbtx=" + cbtx.merkleRootMNList.GetHex().substr(0, 16);
+                if (q_ne)
+                    roots += " q_rebuilt=" + q_root.GetHex().substr(0, 16)
+                             + " q_cbtx=" + cbtx.merkleRootQuorums.GetHex().substr(0, 16);
+                LOG_WARNING << text << roots << " block ..."
+                            << discriminating_hash_tail(diff.blockHash) << " peer="
+                            << (ctx.peer_key.empty() ? std::string("?") : ctx.peer_key)
+                            << tip_log_held_back(kTipLogShadowWarn);
+            }
+        } else if (tip_log_due(kTipLogShadowInfo, now)) {
+            LOG_INFO << text << tip_log_held_back(kTipLogShadowInfo);
+        }
+        if (m_tip_auth.shadow_checked % kTipShadowSummaryEvery == 0) {
+            const auto& c = m_tip_auth;
+            LOG_INFO << "[SML-AUTH] shadow summary: checked=" << c.shadow_checked
+                     << " would_refuse_proof=" << c.shadow_would_refuse_proof
+                     << " would_park=" << c.shadow_would_park
+                     << " would_refuse_not_best=" << c.shadow_would_refuse_not_best
+                     << " mn_root_mismatch=" << c.shadow_mn_root_mismatch
+                     << " quorum_root_mismatch=" << c.shadow_quorum_root_mismatch
+                     << " unsolicited=" << c.shadow_unsolicited;
+        }
+    }
+
+public:
     /// Verifier seam for live ChainLock adoption: BLS-verifies a clsig's
     /// recovered threshold signature against the quorum that dashcore's
     /// SelectQuorumForSigning says must have signed it. Installed by main_dash
@@ -4160,6 +4686,16 @@ private:
     uint64_t m_block_buffer_inserts{0};
     uint64_t m_block_buffer_evictions{0};
     std::function<std::optional<uint256>(uint32_t)> m_chain_hash_at_height_fn;
+
+    // Tip mnlistdiff authentication (set_tip_header_root_fn / on_mnlistdiff).
+    TipHeaderLookupFn               m_tip_header_root_fn;   // unset = as before the hook
+    SmlAuthMode                     m_sml_auth_mode{SmlAuthMode::Strict};
+    std::function<TipDiffContext()> m_tip_diff_context_fn;  // unset = solicited
+    TipDiffAuthCounters             m_tip_auth;
+    std::optional<ParkedTipDiff>    m_parked_tip_diff;      // one slot, highest height
+    uint256                         m_tip_refusal_target;   // target of the current refusal run
+    uint32_t                        m_tip_refusal_count{0}; // consecutive solicited refusals for it
+    std::array<TipLogGate, kTipLogSlots> m_tip_log{};
 };
 
 } // namespace coin

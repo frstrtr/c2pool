@@ -1480,9 +1480,16 @@ if (BUILD_TESTING AND GTest_FOUND)
     # contiguous fold; the unrepairable-gap fail-closed floor (wipe + demote +
     # re-seed ask) unchanged; and the consumer half of the G7 split (below-tip
     # seed catch-up / refusal-to-arm). Links leveldb via core.
+    # Fourth TU: test_dash_tip_mnlistdiff_auth.cpp — a tip mnlistdiff is
+    # applied only when its cbTx is proven against the best-chain header at
+    # its height and the rebuilt roots equal the cbTx roots (Strict), park /
+    # retry, solicited vs unsolicited refusals, Shadow == master, the ask book,
+    # and source pins over main_dash.cpp + p2p_client.hpp. Reads the real
+    # testnet mnlistdiff capture via DASH_FIXTURE_DIR.
     add_executable(test_dash_coin_state_maintainer test_dash_coin_state_maintainer.cpp
                    test_dash_mn_gap_repair.cpp
-                   test_dash_payee_fold_feeder.cpp)   # ordered connect (payee + UTXO lanes)
+                   test_dash_payee_fold_feeder.cpp    # ordered connect (payee + UTXO lanes)
+                   test_dash_tip_mnlistdiff_auth.cpp) # tip mnlistdiff cbTx proof + root checks
     target_link_libraries(test_dash_coin_state_maintainer PRIVATE
         GTest::gtest_main GTest::gtest
         dash_x11 core
@@ -1490,9 +1497,12 @@ if (BUILD_TESTING AND GTest_FOUND)
         ${Boost_LIBRARIES}
     )
     target_link_libraries(test_dash_coin_state_maintainer PRIVATE c2pool_payout c2pool_hashrate c2pool_merged_mining)  # OBJECT-lib SCC direct-naming (#22/#39)
-    # Source pin: main_dash must wire the 1 s maintainer tick + second tip ask.
+    # Source pin: main_dash must wire the 1 s maintainer tick + second tip ask,
+    # and the tip mnlistdiff proof hook; p2p_client must record every getmnlistd.
     target_compile_definitions(test_dash_coin_state_maintainer PRIVATE
-        DASH_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/c2pool/main_dash.cpp")
+        DASH_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/c2pool/main_dash.cpp"
+        DASH_P2P_CLIENT_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/impl/dash/coin/p2p_client.hpp"
+        DASH_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
     gtest_add_tests(test_dash_coin_state_maintainer "" AUTO)
 
     # NodeImpl embedded coin-state HOLD KAT -- constructs a real NodeImpl, so

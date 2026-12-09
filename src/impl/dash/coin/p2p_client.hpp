@@ -92,6 +92,7 @@
 #include <impl/dash/crypto/hash_x11.hpp>   // block identity on Dash = X11(header)
 #include <impl/dash/coin/governance_object.hpp> // govobject_hash / govvote_signature_hash (dashcore-exact digests)
 #include <impl/dash/coin/historical_sml.hpp>    // HistoricalMnListDiffDemux (reward-critical tip/historical split)
+#include <impl/dash/coin/tip_mnlist_ask_book.hpp> // TipMnlistAskBook + TipDiffContext (solicited tip mnlistdiff replies)
 #include <impl/dash/coin/bulk_peer_policy.hpp>   // #154 select_bulk_eligible_keys (LEVER 1 pure logic)
 #include <impl/dash/coin/arrival_timing.hpp>     // PR-0: per-peer per-datum-class delivery-latency EWMA (instrumentation only)
 #include <impl/dash/coin/fresh_datum_race.hpp>   // PR-2: fresh-datum race (K-way fan-out selector + single-flight dedup; flag/K default-OFF)
@@ -1547,6 +1548,17 @@ private:
     using MnListDiffFilter = HistoricalMnListDiffDemux::Filter;
     HistoricalMnListDiffDemux m_historical_mnlistdiff_demux;
 
+    // Every getmnlistd we write is recorded here as (target, peer asked), so a
+    // tip mnlistdiff reply can be classified as solicited or not
+    // (tip_mnlist_ask_book.hpp). Each send site records the peer the message
+    // actually went to.
+    dash::coin::TipMnlistAskBook m_tip_ask_book;
+    // The context of the tip diff being handled: set in the mnlistdiff
+    // handler just before the tip feed runs and reset right after it, so it
+    // is valid only for the duration of new_mnlistdiff.happened().
+    std::optional<dash::coin::TipDiffContext> m_tip_diff_ctx;
+    int64_t tip_ask_now_sec() const { return m_now_ms_fn() / 1000; }
+
     // DIP-24 qrinfo consumers. Unlike mnlistdiff there is no tip-feed hazard
     // (nothing else consumes qrinfo, so nothing can be corrupted by a stray
     // reply); this is a plain additive fan-out, and no registered consumer
@@ -2235,6 +2247,14 @@ public:
     {
         m_historical_mnlistdiff_demux.add_filter(std::move(f));
     }
+    /// The context of the tip mnlistdiff being handled (peer + solicited).
+    /// Outside the tip feed of the mnlistdiff handler: no peer, unsolicited.
+    dash::coin::TipDiffContext current_tip_diff_context() const
+    {
+        return m_tip_diff_ctx.value_or(dash::coin::TipDiffContext{});
+    }
+    const dash::coin::TipMnlistAskBook& tip_ask_book() const { return m_tip_ask_book; }
+
     size_t historical_mnlistdiff_filter_count() const
     {
         return m_historical_mnlistdiff_demux.filter_count();
@@ -2834,6 +2854,7 @@ public:
                  << " target=" << block_hash.GetHex();
         auto msg = message_getmnlistd::make_raw(base_block_hash, block_hash);
         carrier->write(msg);
+        m_tip_ask_book.note_ask(block_hash, carrier->key, tip_ask_now_sec());
     }
 
     /// Fold-snapshot variant of send_getmnlistd that ROTATES its carrier across
@@ -2864,6 +2885,7 @@ public:
                  << " target=" << block_hash.GetHex();
         auto msg = message_getmnlistd::make_raw(base_block_hash, block_hash);
         p->write(msg);
+        m_tip_ask_book.note_ask(block_hash, p->key, tip_ask_now_sec());
         // PR-0 instrumentation (record-only): stamp the mnlistdiff ask on this
         // carrier so the matching reply can be timed. Pure telemetry.
         p->note_request_sent(DatumClass::MnListDiff, arrival_now_ms());
@@ -2919,6 +2941,7 @@ public:
                  << " target=" << block_hash.GetHex();
         auto msg = message_getmnlistd::make_raw(base_block_hash, block_hash);
         p->write(msg);
+        m_tip_ask_book.note_ask(block_hash, p->key, tip_ask_now_sec());
         p->note_request_sent(DatumClass::MnListDiff, arrival_now_ms());
         return p->key;
     }
@@ -3012,6 +3035,7 @@ public:
             if (!p) continue;
             auto msg = message_getmnlistd::make_raw(base_block_hash, block_hash);
             p->write(msg);
+            m_tip_ask_book.note_ask(block_hash, p->key, tip_ask_now_sec());
             // PR-0 instrumentation (record-only): time each carrier's leg.
             p->note_request_sent(DatumClass::MnListDiff, arrival_now_ms());
             ++sent;
@@ -3090,6 +3114,7 @@ public:
             m_last_stateful_peer = p->key;
             auto msg = message_getmnlistd::make_raw(base_block_hash, block_hash);
             p->write(msg);
+            m_tip_ask_book.note_ask(block_hash, p->key, tip_ask_now_sec());
             p->note_request_sent(DatumClass::MnListDiff, now);
             ++sent;
         }
@@ -6780,6 +6805,18 @@ private:
         const bool consumed = m_historical_mnlistdiff_demux.dispatch(
             msg->m_diff,
             [this](const vendor::CSimplifiedMNListDiff& d) {
+                // Tip diff only (the demux did not consume it): name the peer
+                // that sent it and whether we asked that peer for this target
+                // (consumes the ask: one ask covers one reply). The context is
+                // valid only while the tip feed runs, for the maintainer's
+                // CoinStateMaintainer::set_tip_diff_context_fn.
+                const std::string key = m_active ? m_active->key : std::string();
+                m_tip_diff_ctx = dash::coin::TipDiffContext{
+                    key, !key.empty() && m_tip_ask_book.consume(d.blockHash, key)};
+                struct ResetCtx {
+                    std::optional<dash::coin::TipDiffContext>& c;
+                    ~ResetCtx() { c.reset(); }
+                } reset_ctx{m_tip_diff_ctx};
                 m_coin->new_mnlistdiff.happened(d);
             });
         if (consumed) {

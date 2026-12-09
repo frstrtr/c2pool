@@ -104,6 +104,7 @@
 #include <impl/dash/alert_service.hpp>            // D-MINER.7 miner-offline alert relay over the sharechain p2p (non-consensus)
 #include <impl/dash/coin/bestblock_diag.hpp>     // #1046 bestblock out=0 diagnostic classifier (RpcNotString/BadHexLen/Ok)
 #include <impl/dash/coin/coin_state_maintainer.hpp>  // dash::coin::CoinStateMaintainer — populate ordering gate (E2a)
+#include <impl/dash/coin/tip_sml_auth.hpp>  // --coin-sml-auth (SmlAuthMode) + TipHeaderLookup for the tip mnlistdiff proof
 #include <impl/dash/coin/sml_quorum_db.hpp>      // dash::coin::SMLDb / QuorumDb — SML+quorum persistence (incremental restart)
 #include <impl/dash/coin/credit_pool_db.hpp>     // dash::coin::CreditPoolDb — credit-pool tip persistence (E2 restart resume)
 #include <impl/dash/coin/live_feed.hpp>          // E2a live-feed bridge (raw wire events -> derived ingest events)
@@ -831,6 +832,7 @@ void print_banner(const char* argv0)
         << "           [--pin-splice-xcheck-arm]  (let pins ride an xcheck-SWAPPED dashd template; default OFF)\n"
         << "           [--pin-splice-block-budget] (EXCLUDE a pin that pushes the template past the block size cap; default OFF)\n"
         << "           [--bestcl-policy consensus-exact|freshness]\n"
+        << "           [--coin-sml-auth strict|shadow]\n"
         << "           [--embedded-oracle-shadow]\n"
         << "           [--embedded-shadow-compare]\n"
         << "           [--serve-staleness-sentinel=off]\n"
@@ -954,6 +956,11 @@ void print_banner(const char* argv0)
         << "        body of a new tip block is also requested (getdata block) from up to\n"
         << "        N peers besides the announcer, at once; the first complete body\n"
         << "        that binds to its header is used and later copies are dropped.\n"
+        << "        --coin-sml-auth strict|shadow (default strict): a tip mnlistdiff is\n"
+        << "        applied only when its cbTx is proven into the best-chain header at\n"
+        << "        its height and the rebuilt SML and quorum roots equal the cbTx roots\n"
+        << "        (strict). shadow applies tip diffs as before and only counts and\n"
+        << "        logs ([SML-AUTH]) what strict would have refused.\n"
         << "        --web-port PORT (alias --http-port, default 8080) serves the FULL\n"
         << "        c2pool web dashboard + JSON API on --web-host (default 0.0.0.0)\n"
         << "        from --dashboard-dir (default web-static); --web-port 0 disables.\n"
@@ -6959,7 +6966,13 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         auto sml_base = std::make_shared<uint256>(uint256::ZERO);
         coin_feed_subs.push_back(
             coin_state.new_mnlistdiff.subscribe(
-                [sml_base](const dash::coin::vendor::CSimplifiedMNListDiff& d) {
+                [sml_base, m = maintainer.get()](const dash::coin::vendor::CSimplifiedMNListDiff& d) {
+                    // Strict tip diff authentication: the tracker follows
+                    // applied state only (this subscriber runs after the
+                    // maintainer's), so a refused or parked diff leaves it.
+                    if (m->sml_auth_strict_active()
+                        && m->sml_current_hash() != d.blockHash)
+                        return;
                     *sml_base = d.blockHash;
                 }));
 
@@ -8394,6 +8407,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // Reset the sml_base request tracker to ZERO and re-request a full
         // snapshot at the current tip, so the next mnlistdiff is base=ZERO (the
         // skipped delta cannot be silently ridden over by an incremental).
+        // Strict tip diff authentication calls it too, without a wipe, once
+        // per kTipDiffRefusalsBeforeResync consecutive solicited refusals for
+        // one target (CoinStateMaintainer::refuse_tip_diff).
         maintainer->set_on_full_resync(
             [sml_base, cp = coin_p2p.get(), hc = header_chain.get()]() {
                 *sml_base = uint256::ZERO;
@@ -8419,6 +8435,39 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // leg. Reward-safe: peer selection + dial count only.
                 if (cp) cp->send_getmnlistd_reask(base, target);
             });
+
+        // Tip mnlistdiff authentication (tip_sml_auth.hpp). A tip diff's cbTx
+        // is proven against the best-chain header at the cbTx's own height:
+        // Held (with that header's merkle root) only when the block is the
+        // best-chain header at that height; NotYetHeld while our best header
+        // is below it (the diff is parked and retried on the next header tip
+        // change); NotOnBestChain otherwise. --coin-sml-auth picks Strict
+        // (default) or Shadow. The diff context names the peer and whether we
+        // asked it for that target, from the coin-P2P ask book.
+        maintainer->set_sml_auth_mode(dash::coin::sml_auth_mode_setting());
+        maintainer->set_tip_header_root_fn(
+            [hc = header_chain.get()](const uint256& block_hash, uint32_t height) {
+                const uint32_t best = hc->height();
+                std::optional<dash::coin::HeldHeader> at;
+                if (best >= height) {
+                    if (auto e = hc->get_header_by_height(height))
+                        at = dash::coin::HeldHeader{e->hash, e->header.m_merkle_root};
+                }
+                return dash::coin::classify_tip_header(best, height, block_hash, at);
+            });
+        maintainer->set_tip_diff_context_fn(
+            [cp = coin_p2p.get()]() {
+                return cp ? cp->current_tip_diff_context()
+                          : dash::coin::TipDiffContext{std::string(), true};
+            });
+        std::cout << "[run] tip mnlistdiff auth: --coin-sml-auth="
+                  << dash::coin::sml_auth_mode_name(dash::coin::sml_auth_mode_setting())
+                  << " (cbTx proven against the best-chain header; SML + quorum"
+                     " roots must equal the cbTx roots"
+                  << (dash::coin::sml_auth_mode_setting() == dash::coin::SmlAuthMode::Shadow
+                          ? "; shadow: counted and logged only"
+                          : "")
+                  << ")\n";
 
         // ChainLock verifier: BLS-verify a relayed clsig against the quorum
         // dashcore's SelectQuorumForSigning says must have signed it, before
@@ -9553,6 +9602,11 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                                          : ", last refusal: " + fs.last_refusal)
                              << "]";
                 }
+                // A tip diff that arrived before its header was parked by the
+                // maintainer; the header tip moved, so retry it (applied when
+                // its header is now the best-chain header at its height).
+                // Before the request below, so the request base reflects it.
+                if (m) m->on_header_tip_changed();
                 // SML axis: pull the mnlistdiff current AT the new tip. dashcore
                 // computes block (tip+1)'s CbTx merkleRootMNList/Quorums from the
                 // DMN/quorum list as-of `tip` (GetListForBlock(pindexPrev)), so
@@ -13774,6 +13828,21 @@ int main(int argc, char** argv)
                 return 1;
             }
             dash::coin::set_tip_body_fanout_k(k);
+        }
+        // --coin-sml-auth strict|shadow (default strict): how the maintainer
+        // treats a tip mnlistdiff that fails the cbTx proof or the root
+        // checks (tip_sml_auth.hpp). Anything else stops the start.
+        else if (std::strcmp(argv[i], "--coin-sml-auth") == 0) {
+            const auto mode = (i + 1 < argc)
+                ? dash::coin::parse_sml_auth_mode(argv[i + 1])
+                : std::nullopt;
+            if (!mode) {
+                std::cerr << "error: --coin-sml-auth expects strict or shadow, got '"
+                          << (i + 1 < argc ? argv[i + 1] : "") << "'\n";
+                return 1;
+            }
+            ++i;
+            dash::coin::sml_auth_mode_setting() = *mode;
         }
         else if (std::strcmp(argv[i], "--regtest-force-won-block") == 0)
             force_won_block = true;
