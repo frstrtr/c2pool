@@ -6,6 +6,7 @@
 #include "address_utils.hpp"    // address utilities
 #include "stratum_username.hpp"  // pure login-field parsers
 #include "merged_chain_addr.hpp"  // merged chains' address versions (SSOT: aux_chain_params)
+#include "known_key_payout.hpp"   // payouts whose private key is public (login policy)
 
 #include <core/hash.hpp>
 #include <core/target_utils.hpp>
@@ -488,6 +489,16 @@ void StratumServer::handle_tls_accept(boost::system::error_code ec, tcp::socket 
 {
     if (ec == net::error::operation_aborted)
         return;   // stop() closed the listener
+    if (ec) {
+        retry_accept_after_failure(ec, "Stratum TLS accept error", tls_accept_backoff_, tls_accept_retry_timer_,
+                                   [this] {
+                                       if (running_ && tls_ && tls_->acceptor.is_open())
+                                           accept_tls_connections();
+                                   });
+        return;
+    }
+    if (const uint64_t n = tls_accept_backoff_.on_accepted())
+        LOG_INFO << "Stratum TLS accepting again after " << n << " failed accept(s)";
     std::shared_ptr<StratumTlsContext> ctx;
     std::shared_ptr<StratumTlsHandshakeGate::Slot> slot;
     bool refused = false;
@@ -826,6 +837,8 @@ void StratumServer::stop()
         stop_tls_listener();           // the TLS acceptor and its SIGHUP wait, if open
         idle_reap_timer_.cancel();     // stop the zombie-session reaper
         refusal_log_timer_.cancel();   // a pending refusal summary is dropped at shutdown
+        if (accept_retry_timer_) accept_retry_timer_->cancel();       // a pending accept retry
+        if (tls_accept_retry_timer_) tls_accept_retry_timer_->cancel();
         running_ = false;
 
         // Snapshot + clear the live-sessions set under the mutex, then close
@@ -867,12 +880,50 @@ void StratumServer::accept_connections()
 
 void StratumServer::handle_accept(boost::system::error_code ec, tcp::socket socket)
 {
+    if (ec && ec != net::error::operation_aborted) {
+        retry_accept_after_failure(ec, "Stratum accept error", accept_backoff_, accept_retry_timer_,
+                                   [this] {
+                                       if (running_)
+                                           accept_connections();
+                                   });
+        return;
+    }
+    if (!ec) {
+        if (const uint64_t n = accept_backoff_.on_accepted())
+            LOG_INFO << "Stratum accepting again after " << n << " failed accept(s)";
+    }
     admit(ec, std::move(socket), nullptr);
 
     // Continue accepting new connections
     if (running_) {
         accept_connections();
     }
+}
+
+void StratumServer::retry_accept_after_failure(const boost::system::error_code& ec, const char* what,
+                                               core::AcceptBackoff& backoff,
+                                               std::unique_ptr<net::steady_timer>& timer,
+                                               std::function<void()> rearm)
+{
+    // Out of descriptors (EMFILE) an immediate retry fails again at once: the
+    // loop spun and flooded the log. Wait 100 ms doubling to 1 s; report at
+    // most once a minute.
+    // The retry is armed before the report: a log sink that throws must not
+    // leave the listener deaf.
+    const auto f = backoff.on_failed(core::AcceptBackoff::clock::now());
+    if (running_) {
+        if (!timer)
+            timer = std::make_unique<net::steady_timer>(ioc_);
+        timer->expires_after(f.delay);
+        timer->async_wait([rearm = std::move(rearm)](boost::system::error_code wait_ec) {
+            if (!wait_ec)
+                rearm();
+        });
+    }
+    if (f.report)
+        LOG_ERROR << what << ": " << ec.message()
+                  << (f.unreported ? " (" + std::to_string(f.unreported) + " more since the last report)" : std::string())
+                  << "; next accept in " << f.delay.count() << " ms";
 }
 
 bool StratumServer::would_admit(const boost::asio::ip::address& peer) const
@@ -1347,12 +1398,21 @@ StratumSession::StratumSession(tcp::socket socket, std::shared_ptr<IWorkSource> 
     }
 
     // Apply stratum tuning from MiningInterface config (populated from CLI/YAML)
-    const auto& cfg = mining_interface_->get_stratum_config();
-    hashrate_tracker_.set_difficulty_bounds(cfg.min_difficulty, cfg.max_difficulty);
-    hashrate_tracker_.set_target_time_per_mining_share(cfg.target_time);
-    hashrate_tracker_.set_hashrate_vardiff(cfg.use_hashrate_vardiff);
+    configure_session_vardiff(hashrate_tracker_, mining_interface_->get_stratum_config());
+}
+
+void configure_session_vardiff(c2pool::hashrate::HashrateTracker& tracker,
+                               const core::stratum::StratumConfig& cfg)
+{
+    tracker.set_difficulty_bounds(cfg.min_difficulty, cfg.max_difficulty);
+    tracker.set_target_time_per_mining_share(cfg.target_time);
+    tracker.set_hashrate_vardiff(cfg.use_hashrate_vardiff);
     if (cfg.vardiff_enabled)
-        hashrate_tracker_.enable_vardiff();
+        tracker.enable_vardiff();
+    // After the hashrate vardiff is set: its grid applies to the start. A
+    // hint (mining.suggest_difficulty, "d=N", "+N", the work-source seed)
+    // replaces the start when it arrives.
+    tracker.set_start_difficulty(cfg.start_difficulty);
 }
 
 void StratumSession::start()
@@ -1584,7 +1644,8 @@ void StratumSession::process_message(std::size_t bytes_read)
         send_response(response);
 
         // After subscribe response is sent, follow up with difficulty + work.
-        // p2pool: pseudoshare difficulty starts low and VARDIFF ramps it up.
+        // p2pool: pseudoshare difficulty starts low and VARDIFF ramps it up:
+        // at StratumConfig::start_difficulty (0: the vardiff floor).
         // Do NOT floor at pool share_bits — that defeats VARDIFF.
         // A mining.suggest_difficulty received before subscribe is already
         // in the tracker (handle_suggest_difficulty), so the difficulty
@@ -1907,6 +1968,30 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
         if (!merged_addresses_.empty())
             LOG_INFO << "[Stratum] Merged addresses from login: " << merged_addresses_.size() << " chain(s)";
 
+        // ─── A payout whose private key is public (core/known_key_payout.hpp) ─
+        // Refused on every lane, with or without a published acceptance set
+        // and whatever redistribute_unusable_logins says: the miner is told why
+        // instead of mining to a key anyone can sweep.
+        {
+            std::string known_key;
+            if (core::is_known_key_payout_address(username_)) {
+                known_key = username_;
+            } else {
+                for (const auto& [id, addr] : merged_addresses_)
+                    if (core::is_known_key_payout_address(addr)) { known_key = addr; break; }
+            }
+            if (!known_key.empty()) {
+                const std::string why = core::known_key_payout_refusal(known_key);
+                LOG_WARNING << "[Stratum] REJECTED mining.authorize: " << why;
+                authorized_ = false;
+                nlohmann::json response;
+                response["id"] = request_id;
+                response["result"] = false;
+                response["error"] = nlohmann::json::array({24, "Unauthorized: " + why, nullptr});
+                return response;
+            }
+        }
+
         // ─── #961 B1: a foreign-coin payout at the door ──────────────────────
         // If this coin published its OWN acceptance set (StratumConfig.payout_*
         // — the LTC/DOGE merged-mining server does), a username that is neither
@@ -2089,7 +2174,8 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
         // Seeded start difficulty (IWorkSource::start_difficulty): a login
         // that names no difficulty (no "+N", no password "d=N", no
         // mining.suggest_difficulty) starts where the work source suggests,
-        // on the first authorize only. 0 (the default): unchanged.
+        // on the first authorize only, in place of
+        // StratumConfig::start_difficulty. 0 (the default): unchanged.
         if (mining_interface_ && !start_difficulty_applied_) {
             start_difficulty_applied_ = true;
             if (!fixed_diff && !password_diff_applied_ && !(suggested_difficulty_ > 0.0)) {
@@ -2445,6 +2531,20 @@ nlohmann::json StratumSession::handle_set_merged_addresses(const nlohmann::json&
         return response;
     }
 
+    // A payout whose private key is public (core/known_key_payout.hpp): the
+    // whole request is refused and nothing in it is stored.
+    for (auto& [key, val] : params[0].items()) {
+        if (val.is_string() && core::is_known_key_payout_address(val.get<std::string>())) {
+            const std::string why = core::known_key_payout_refusal(val.get<std::string>());
+            LOG_WARNING << "[Stratum] REJECTED mining.set_merged_addresses: " << why;
+            nlohmann::json response;
+            response["id"] = request_id;
+            response["result"] = false;
+            response["error"] = nlohmann::json::array({24, "Unauthorized: " + why, nullptr});
+            return response;
+        }
+    }
+
     for (auto& [key, val] : params[0].items()) {
         if (val.is_string()) {
             try {
@@ -2768,10 +2868,11 @@ nlohmann::json StratumSession::handle_submit(const nlohmann::json& params, const
     snapshot.frozen_ref.share_version = job.share_version;
     snapshot.frozen_ref.desired_version = job.desired_version;
     snapshot.gate_pow = gate_pow;
-    // NOTE: stale_info is NOT propagated here. It must match what ref_hash_fn
-    // used at job creation time (always 0 for now). Changing it at submit
-    // time would break ref_hash consistency. Future: compute stale_info
-    // at ref_hash_fn time and freeze it, matching p2pool's get_work() pattern.
+    // stale_info: the byte ref_hash_fn chose and the ref_hash committed to at
+    // job creation (p2pool get_work), never a value computed at submit time
+    // (that would break ref_hash consistency). The share carries it.
+    snapshot.frozen_ref.stale_info = job.frozen_stale_info;
+    snapshot.stale_info = job.frozen_stale_info;
 
     // ── Pseudoshare acceptance gate (VARDIFF level) ──
     // p2pool accepts ALL submissions meeting effective_target (VARDIFF).
@@ -3652,6 +3753,7 @@ void StratumSession::send_notify_work(bool force_clean, const uint256* frozen_be
         je.frozen_witness_root = cbr.snapshot.frozen_ref.frozen_witness_root;
         je.frozen_ref_hash = cbr.snapshot.frozen_ref.ref_hash;
         je.frozen_last_txout_nonce = cbr.snapshot.frozen_ref.last_txout_nonce;
+        je.frozen_stale_info = cbr.snapshot.frozen_ref.stale_info;
         je.share_version = cbr.snapshot.frozen_ref.share_version;
         je.desired_version = cbr.snapshot.frozen_ref.desired_version;
         je.has_frozen = true;

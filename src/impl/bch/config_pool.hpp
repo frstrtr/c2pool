@@ -287,7 +287,8 @@ public:
 // cannot fork it.
 // ---------------------------------------------------------------------------
 enum class SharechainBootstrapMode {
-    ExplicitPeers,    // --sharechain-addnode given: dial ONLY those peers
+    ExplicitPeers,    // --sharechain-addnode given: the pins replace the public seed list
+                      // (saved and gossiped peers are still dialed after them)
     RegtestIsolated,  // --regtest: 0 seeds (never dial public mainnet 9349 seeds)
     PublicDefault,    // public net, no explicit peers: DEFAULT_BOOTSTRAP_HOSTS
 };

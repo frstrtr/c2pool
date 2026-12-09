@@ -87,6 +87,33 @@ jobs:
             gtest: narrow
             gtest_sel: '^Doge[A-Za-z0-9]*[.]'
             paths_re: '^(src/impl/(ltc|doge|bitcoin_family)/|\.github/workflows/coin-matrix\.yml$)'
+          # BTC / DGB / BCH daemonless gtest cells. Same narrow build, but the
+          # selector is the coin's test directory (gtest_dir) instead of a name
+          # regex: btc_share_test has 52 unprefixed suites that a Btc*/BTC_*
+          # prefix would miss, and the DGB/BCH tests are spread over 89 and 45
+          # executables. ctest runs from that directory only. The DGB and BCH
+          # test trees sit behind COIN_DGB / COIN_BCH, which default OFF.
+          - coin: btc-daemonless
+            binary: btc
+            gate_file: src/impl/btc/coin/header_chain.hpp
+            gtest: narrow
+            gtest_dir: src/impl/btc/test
+            paths_re: '^(src/impl/(btc|doge|nmc|bitcoin_family)/|\.github/workflows/coin-matrix\.yml$)'
+          - coin: dgb-daemonless
+            binary: dgb
+            gate_file: src/impl/dgb/coin/header_chain.hpp
+            gtest: narrow
+            gtest_dir: src/impl/dgb/test
+            gtest_timeout: 60
+            cmake_extra: -DCOIN_DGB=ON
+            paths_re: '^(src/impl/(dgb|doge|ltc|nmc|bitcoin_family)/|\.github/workflows/coin-matrix\.yml$)'
+          - coin: bch-daemonless
+            binary: bch
+            gate_file: src/impl/bch/coin/header_chain.hpp
+            gtest: narrow
+            gtest_dir: src/impl/bch/test
+            cmake_extra: -DCOIN_BCH=ON
+            paths_re: '^(src/impl/(bch|bitcoin_family)/|\.github/workflows/coin-matrix\.yml$)'
     steps:
       - uses: actions/checkout@v6
 
@@ -264,7 +291,7 @@ jobs:
           # dashbls (bls=stub); without the opt-in that target fails by design.
           cmake -S . -B build_${{ matrix.coin }} \
             -DCMAKE_TOOLCHAIN_FILE=build_${{ matrix.coin }}/conan_toolchain.cmake \
-            -DCMAKE_BUILD_TYPE=Release -DC2POOL_DASH_BLS=OFF -DC2POOL_DASH_ALLOW_NO_BLS=ON
+            -DCMAKE_BUILD_TYPE=Release -DC2POOL_DASH_BLS=OFF -DC2POOL_DASH_ALLOW_NO_BLS=ON ${{ matrix.cmake_extra }}
 
       - name: Build c2pool-${{ matrix.coin }}
         if: steps.presence.outputs.exists == '1' && steps.scope.outputs.run == '1'
@@ -307,15 +334,20 @@ jobs:
         # resolves to share_test (gtest_add_tests AUTO, so names exist before
         # the build). An empty list or an empty selector match fails loud;
         # timeout-minutes turns a stuck build into a named failure.
-        timeout-minutes: 30
+        # gtest_dir (BTC/DGB/BCH) limits both the target list and ctest to that
+        # directory; gtest_sel then defaults to every test name in it.
+        timeout-minutes: ${{ matrix.gtest_timeout || 30 }}
         shell: bash
         env:
           SEL: ${{ matrix.gtest_sel }}
+          GTEST_DIR: ${{ matrix.gtest_dir }}
         run: |
           set -euo pipefail
           B=build_${{ matrix.coin }}
+          D="$B${GTEST_DIR:+/$GTEST_DIR}"
+          SEL="${SEL:-.}"
           mapfile -t TGTS < <(
-            grep -rhoE 'add_test\(\[=\[[^]]+\]=\] "[^"]+"' --include=CTestTestfile.cmake "$B" \
+            grep -rhoE 'add_test\(\[=\[[^]]+\]=\] "[^"]+"' --include=CTestTestfile.cmake "$D" \
               | sed -E 's/^add_test\(\[=\[([^]]+)\]=\] "([^"]+)"$/\1 \2/' \
               | awk -v sel="$SEL" '$1 ~ sel { n = split($2, p, "/"); print p[n] }' \
               | sort -u
@@ -326,7 +358,7 @@ jobs:
           fi
           echo "Building ${#TGTS[@]} test targets: ${TGTS[*]}"
           cmake --build "$B" -j"${BUILD_J:-4}" --target "${TGTS[@]}"
-          ctest --test-dir "$B" \
+          ctest --test-dir "$D" \
             --output-on-failure --no-tests=error \
             -R "$SEL"
 

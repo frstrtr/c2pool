@@ -17,10 +17,13 @@
 //     RED before: zero notifications for a moved tip.
 //   - A run_think() that finds a cycle in flight was dropped. The flag stays
 //     set after the compute thread released the tracker lock, until the
-//     epilogue runs, so a share minted in that window (notify_local_share ->
-//     run_think) was in the chain and never elected. Now the skipped request
-//     is served by one think posted from the epilogue. RED before: the minted
-//     share never became the best share, and a skipped think never ran.
+//     epilogue runs. A run_think() skipped in that window is served by one
+//     think posted from the epilogue, and a share minted in the window is
+//     elected. The window tests mint on the io thread, as the stratum path
+//     does (notify_local_share -> kick_think -> run_think inline, skipped):
+//     a handler queued on the io_context ahead of the cycle's epilogue.
+//   - A mint on a foreign thread (the HTTP JSON-RPC path) posts its kick to
+//     the io_context, behind the cycle's epilogue; that share is elected too.
 //   - The think path: a best change made by run_think() is notified exactly
 //     once, and a cycle that changes nothing notifies nothing (GREEN before
 //     and after; it pins that the fixes add no spurious refresh).
@@ -56,7 +59,11 @@
 #include <impl/ltc/node.hpp>
 #include <impl/ltc/share.hpp>
 
+#include "think_pipeline_settle.hpp"
+
 namespace {
+
+using ltc_test::settle;
 
 uint256 H(uint64_t n) { return uint256(0x100000 + n); }
 
@@ -88,6 +95,7 @@ struct ThinkNode : public ltc::NodeImpl
     using ltc::NodeImpl::m_best_share_hash;
     using ltc::NodeImpl::m_think_running;
     using ltc::NodeImpl::m_clean_running;
+    using ltc::NodeImpl::m_rethink_pending;
     using ltc::NodeImpl::m_think_generation;
     using ltc::NodeImpl::m_peers;
 
@@ -129,28 +137,6 @@ struct ThinkNode : public ltc::NodeImpl
         return m_best_share_hash;
     }
 };
-
-// Run the io_context until no cycle is in flight and nothing is left to run
-// for a while: every compute phase has posted its epilogue, every epilogue
-// ran, and every think an epilogue posted ran too.
-::testing::AssertionResult settle(ThinkNode& node, boost::asio::io_context& ioc)
-{
-    using namespace std::chrono;
-    const auto deadline = steady_clock::now() + seconds(60);
-    int quiet = 0;
-    while (steady_clock::now() < deadline) {
-        ioc.restart();
-        const std::size_t ran = ioc.poll();
-        if (ran == 0 && !node.m_think_running.load() && !node.m_clean_running.load()) {
-            if (++quiet >= 40)
-                return ::testing::AssertionSuccess();
-        } else {
-            quiet = 0;
-        }
-        std::this_thread::sleep_for(milliseconds(5));
-    }
-    return ::testing::AssertionFailure() << "think/clean pipeline did not go idle in 60 s";
-}
 
 // Wait (bounded) until `pred` holds, without running the io_context.
 template <typename Pred>
@@ -300,33 +286,100 @@ TEST(LtcThinkBestChangeNotify, SkippedRunThinkRunsExactlyOnceAfterTheCycle)
     EXPECT_EQ(f.node->m_think_generation.load(), gen0 + 2);
 }
 
+namespace {
+
+// A local mint in the window, made the way the stratum path makes it: a
+// handler on the io thread (notify_local_share -> kick_think -> run_think
+// inline). It is queued while the cycle is held in the locked-best hook
+// (compute thread, tracker lock held); it is ahead of the cycle's epilogue;
+// it then blocks on the tracker lock until the compute phase releases it.
+// Settles the pipeline; false if the handler did not run to its end.
+bool mint_on_the_io_thread_in_the_window(ThinkNode& node, boost::asio::io_context& ioc,
+                                         const uint256& tip, std::atomic<bool>& go)
+{
+    std::atomic<bool> minted{false};
+    boost::asio::post(ioc, [&] {
+        {
+            std::unique_lock<std::shared_mutex> lk(node.tracker_mutex());
+            node.add_verified(H(11), tip);
+        }
+        ASSERT_TRUE(node.m_think_running.load()) << "the epilogue must not have run yet";
+        ASSERT_FALSE(node.m_rethink_pending.load());
+        node.notify_local_share(H(11));   // the mint path's tail
+        EXPECT_TRUE(node.m_rethink_pending.load())
+            << "the mint's run_think() was not skipped and recorded: the window was not hit";
+        minted = true;
+    });
+    go = true;   // the cycle goes on; its epilogue is queued behind the mint
+    const ::testing::AssertionResult settled = settle(node, ioc);
+    EXPECT_TRUE(settled);
+    return settled && minted.load();
+}
+
+// The same mint on a foreign thread (the HTTP JSON-RPC path, mining.submit):
+// the kick is posted to the io_context. Whether it runs before or after the
+// cycle's epilogue is not fixed; either order elects the minted share.
+void mint_on_a_foreign_thread_in_the_window(ThinkNode& node, const uint256& tip)
+{
+    std::thread http([&] {
+        {
+            // Blocks until the cycle's compute phase releases the lock; its
+            // epilogue is then queued on the io_context, not run.
+            std::unique_lock<std::shared_mutex> lk(node.tracker_mutex());
+            node.add_verified(H(11), tip);
+        }
+        node.notify_local_share(H(11));
+    });
+    http.join();
+    // Nothing has run the io_context yet: the epilogue and the kick wait there.
+    EXPECT_TRUE(node.m_think_running.load()) << "the epilogue must not have run yet";
+    EXPECT_EQ(node.think_kicks_posted_count(), 1u) << "a foreign thread's kick is posted";
+}
+
+} // namespace
+
 // The production window: the compute thread has elected and released the
 // tracker lock, the epilogue has not run yet, and a local share is minted on
-// the new tip (notify_local_share -> run_think, skipped). The minted share
-// must become the best share and the miners must hear about it.
+// the new tip; its run_think() is skipped (the slot is held). The minted
+// share must become the best share and the miners must hear about it.
 TEST(LtcThinkBestChangeNotify, ShareMintedBetweenLockReleaseAndEpilogueIsElected)
 {
     QuietLog quiet;
+    std::atomic<int> decided{0};
+    std::atomic<bool> go{false};   // outlive the node: its hook reads them
     Fixture f;
     const uint256 tip = f.node->build_trunk(10);
-    std::atomic<int> decided{0};
+    f.node->set_locked_best_hook([&](ltc::ShareTracker&, const uint256&) {
+        decided.fetch_add(1);
+        (void)wait_for([&] { return go.load(); });   // no epilogue is posted until go
+    });
+
+    f.node->run_think();
+    ASSERT_TRUE(wait_for([&] { return decided.load() >= 1; })) << "cycle 1 never decided";
+    ASSERT_TRUE(mint_on_the_io_thread_in_the_window(*f.node, f.ioc, tip, go));
+
+    EXPECT_EQ(f.node->think_kicks_posted_count(), 0u) << "on the io thread the kick runs inline";
+    EXPECT_EQ(f.node->best_locked(), H(11))
+        << "the share minted in the window was never elected (its run_think was dropped)";
+    EXPECT_EQ(f.notified.load(), 2) << "null -> H(10), then H(10) -> H(11)";
+}
+
+// The window on the HTTP path: the posted kick elects the minted share.
+TEST(LtcThinkBestChangeNotify, ShareMintedOnTheHttpThreadInTheWindowIsElected)
+{
+    QuietLog quiet;
+    std::atomic<int> decided{0};   // outlives the node: its hook reads it
+    Fixture f;
+    const uint256 tip = f.node->build_trunk(10);
     f.node->set_locked_best_hook([&](ltc::ShareTracker&, const uint256&) { decided.fetch_add(1); });
 
     f.node->run_think();
     ASSERT_TRUE(wait_for([&] { return decided.load() >= 1; })) << "cycle 1 never decided";
-    {
-        // Blocks until cycle 1's compute phase releases the lock; its
-        // epilogue is then queued on the io_context, not run.
-        std::unique_lock<std::shared_mutex> lk(f.node->tracker_mutex());
-        f.node->add_verified(H(11), tip);
-    }
-    ASSERT_TRUE(f.node->m_think_running.load()) << "the epilogue must not have run yet";
-    f.node->notify_local_share(H(11));   // the mint path's tail
+    mint_on_a_foreign_thread_in_the_window(*f.node, tip);
 
     ASSERT_TRUE(settle(*f.node, f.ioc));
-    EXPECT_EQ(f.node->best_locked(), H(11))
-        << "the share minted in the window was never elected (its run_think was dropped)";
-    EXPECT_EQ(f.notified.load(), 2) << "null -> H(10), then H(10) -> H(11)";
+    EXPECT_EQ(f.node->best_locked(), H(11)) << "the posted kick never elected the minted share";
+    EXPECT_EQ(f.notified.load(), 2);
 }
 
 // A clean cycle holds the think slot too: a run_think() skipped during it is
@@ -334,20 +387,38 @@ TEST(LtcThinkBestChangeNotify, ShareMintedBetweenLockReleaseAndEpilogueIsElected
 TEST(LtcThinkBestChangeNotify, RunThinkSkippedDuringCleanRunsAfterIt)
 {
     QuietLog quiet;
+    std::atomic<int> decided{0};
+    std::atomic<bool> go{false};   // outlive the node: its hook reads them
     Fixture f;
     const uint256 tip = f.node->build_trunk(10);
-    std::atomic<int> decided{0};
+    f.node->set_locked_best_hook([&](ltc::ShareTracker&, const uint256&) {
+        // Step 4's publish is the clean's last decision under the lock: hold
+        // the clean there only.
+        if (decided.fetch_add(1) + 1 >= 2)
+            (void)wait_for([&] { return go.load(); });
+    });
+
+    f.node->clean_tracker();
+    ASSERT_TRUE(wait_for([&] { return decided.load() >= 2; })) << "clean never reached Step 4";
+    ASSERT_TRUE(mint_on_the_io_thread_in_the_window(*f.node, f.ioc, tip, go));
+
+    EXPECT_EQ(f.node->think_kicks_posted_count(), 0u);
+    EXPECT_EQ(f.node->best_locked(), H(11));
+    EXPECT_EQ(f.notified.load(), 2);
+}
+
+// The same on the HTTP path: the posted kick runs after the clean released.
+TEST(LtcThinkBestChangeNotify, ShareMintedOnTheHttpThreadDuringCleanIsElected)
+{
+    QuietLog quiet;
+    std::atomic<int> decided{0};   // outlives the node: its hook reads it
+    Fixture f;
+    const uint256 tip = f.node->build_trunk(10);
     f.node->set_locked_best_hook([&](ltc::ShareTracker&, const uint256&) { decided.fetch_add(1); });
 
     f.node->clean_tracker();
-    // Step 4's publish is the clean's last decision under the lock.
     ASSERT_TRUE(wait_for([&] { return decided.load() >= 2; })) << "clean never reached Step 4";
-    {
-        std::unique_lock<std::shared_mutex> lk(f.node->tracker_mutex());
-        f.node->add_verified(H(11), tip);
-    }
-    ASSERT_TRUE(f.node->m_think_running.load());
-    f.node->notify_local_share(H(11));
+    mint_on_a_foreign_thread_in_the_window(*f.node, tip);
 
     ASSERT_TRUE(settle(*f.node, f.ioc));
     EXPECT_EQ(f.node->best_locked(), H(11));

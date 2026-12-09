@@ -22,6 +22,7 @@
 // ---------------------------------------------------------------------------
 
 #include <core/address_utils.hpp>
+#include <core/known_key_payout.hpp>
 #include <core/merged_chain_addr.hpp>
 #include <core/stratum_server.hpp>
 #include <core/stratum_work_source.hpp>
@@ -67,6 +68,11 @@ using Bytes = std::vector<unsigned char>;
 const std::vector<uint8_t> kProg20 = {0x75, 0x1e, 0x76, 0xe8, 0x19, 0x91, 0x96, 0xd4, 0x54, 0x94,
                                       0x1c, 0x45, 0xd1, 0xb3, 0xa3, 0x23, 0xf1, 0x43, 0x3b, 0xd6};
 const std::string kProg20Hex = "751e76e8199196d454941c45d1b3a323f1433bd6";
+
+// The 20-byte program of the stratum rows: mining.authorize refuses kProg20
+// (core/known_key_payout.hpp), so the logins pay this one.
+const std::vector<uint8_t> kLoginProg20 = {0x3a, 0x8f, 0x52, 0x1c, 0x9e, 0x04, 0x7b, 0xd6, 0x61, 0x2f,
+                                           0xa8, 0x35, 0xc9, 0x70, 0x0e, 0xb4, 0x4d, 0x96, 0x13, 0xe7};
 
 // An LTC P2PKH address (version 0x30) in base58 that is all upper case and
 // starts with "LTC1", and its hash160.
@@ -506,11 +512,12 @@ void expect_job_pays(const core::CoinAddressAcceptance& acc, bool redistribute, 
     EXPECT_EQ(std::vector<uint8_t>(o.key->begin(), o.key->end()), key);
 }
 
-// The P2WPKH script of kProg20, under the login key kProg20.
+// The P2WPKH script of kLoginProg20, under the login key kLoginProg20.
 void expect_job_pays_the_address_script(const core::CoinAddressAcceptance& acc, bool redistribute,
                                         const std::string& login)
 {
-    expect_job_pays(acc, redistribute, login, witness_script(kProg20), kProg20);
+    ASSERT_FALSE(core::is_known_key_payout_address(login)) << login;
+    expect_job_pays(acc, redistribute, login, witness_script(kLoginProg20), kLoginProg20);
 }
 
 const core::CoinAddressAcceptance& ltc_acc()
@@ -536,18 +543,18 @@ const core::CoinAddressAcceptance& bip110_acc()
 // data pays the case-folded script, as before.
 TEST(StratumAllUpperLogin, LtcAllUpper)
 {
-    expect_job_pays_the_address_script(ltc_acc(), /*redistribute=*/true, spellings("ltc", kProg20).all_upper);
+    expect_job_pays_the_address_script(ltc_acc(), /*redistribute=*/true, spellings("ltc", kLoginProg20).all_upper);
 }
 
 TEST(StratumAllUpperLogin, LtcLower)
 {
-    expect_job_pays_the_address_script(ltc_acc(), /*redistribute=*/true, spellings("ltc", kProg20).lower);
+    expect_job_pays_the_address_script(ltc_acc(), /*redistribute=*/true, spellings("ltc", kLoginProg20).lower);
 }
 
 TEST(StratumAllUpperLogin, LtcLowerHrpMixed)
 {
     expect_job_pays_the_address_script(ltc_acc(), /*redistribute=*/true,
-                                       spellings("ltc", kProg20).lower_hrp_mixed);
+                                       spellings("ltc", kLoginProg20).lower_hrp_mixed);
 }
 
 // An all-upper-case base58 LTC address that starts with "LTC1": the job pays
@@ -563,23 +570,23 @@ TEST(StratumAllUpperLogin, LtcAllUpperBase58)
 TEST(StratumAllUpperLogin, BtcAllUpper)
 {
     expect_job_pays_the_address_script(btc_acc(), /*redistribute=*/false,
-                                       spellings(btc_acc().bech32_hrps.front(), kProg20).all_upper);
+                                       spellings(btc_acc().bech32_hrps.front(), kLoginProg20).all_upper);
 }
 
 TEST(StratumAllUpperLogin, BtcLower)
 {
     expect_job_pays_the_address_script(btc_acc(), /*redistribute=*/false,
-                                       spellings(btc_acc().bech32_hrps.front(), kProg20).lower);
+                                       spellings(btc_acc().bech32_hrps.front(), kLoginProg20).lower);
 }
 
 TEST(StratumAllUpperLogin, Bip110AllUpper)
 {
     expect_job_pays_the_address_script(bip110_acc(), /*redistribute=*/false,
-                                       spellings(bip110_acc().bech32_hrps.front(), kProg20).all_upper);
+                                       spellings(bip110_acc().bech32_hrps.front(), kLoginProg20).all_upper);
 }
 
 TEST(StratumAllUpperLogin, Bip110Lower)
 {
     expect_job_pays_the_address_script(bip110_acc(), /*redistribute=*/false,
-                                       spellings(bip110_acc().bech32_hrps.front(), kProg20).lower);
+                                       spellings(bip110_acc().bech32_hrps.front(), kLoginProg20).lower);
 }

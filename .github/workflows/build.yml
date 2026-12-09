@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master, btc-embedded, dash-spv-embedded, dgb/**, windows-build, service-update]
+    branches: [master, btc-embedded, dash-spv-embedded, windows-build, service-update]
     tags: ['v*']
   pull_request:
     branches: [master, btc-embedded, dash-spv-embedded, dgb/**]
@@ -20,11 +20,12 @@ on:
 # distinct PRs/branches never cancel each other.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Only cancel superseded PR runs; NEVER cancel a push (master/release/tag)
-  # run - back-to-back merges to master share this ref-group, so cancel-on-push
-  # would kill a merged SHA in-flight rollup before it verifies green (#626
-  # bit the #617 web-static lane exactly this way). PR churn still de-dupes.
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  # Cancel superseded PR runs and superseded pushes to non-master branches
+  # (a newer run on the same ref replaces the older one).
+  # NEVER cancel a master or tag push run - back-to-back merges to master share
+  # this ref-group, so cancel-on-push would kill a merged SHA in-flight rollup
+  # before it verifies green (#626 bit the #617 web-static lane exactly this way).
+  cancel-in-progress: ${{ github.event_name != 'push' || (github.ref != 'refs/heads/master' && !startsWith(github.ref, 'refs/tags/')) }}
 
 
 env:

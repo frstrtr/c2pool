@@ -36,20 +36,26 @@
 #include <nlohmann/json.hpp>
 
 #include <core/coin/node_iface.hpp>
+#include <core/hash.hpp>
 #include <core/coin/work_view.hpp>
 #include <core/target_utils.hpp>
 #include <core/uint256.hpp>
 #include <core/web_server.hpp>
+
+#include "embedded_relay_wait.hpp"
 #include <c2pool/merged/merged_mining.hpp>
 #include <btclibs/util/strencodings.h>
 #include <crypto/scrypt.h>
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <regex>
@@ -384,6 +390,7 @@ namespace {
 constexpr uint32_t kAuxBits = 0x207fffffu;   // easy aux target: about one parent hash in two
 
 struct GbtCoinNode : public core::coin::ICoinNode {
+    bool embedded = false;
     nlohmann::json work_data;
     std::vector<std::string> submitted;
     core::coin::WorkView get_work_view() override
@@ -397,8 +404,8 @@ struct GbtCoinNode : public core::coin::ICoinNode {
         submitted.push_back(hex);
         return true;
     }
-    bool is_embedded() const override { return false; }
-    bool has_rpc() const override { return true; }
+    bool is_embedded() const override { return embedded; }
+    bool has_rpc() const override { return !embedded; }
 };
 
 struct AuxDoge : c2pool::merged::IAuxChainBackend {
@@ -406,6 +413,7 @@ struct AuxDoge : c2pool::merged::IAuxChainBackend {
     std::string tip = std::string(62, '0') + "c1";
     uint32_t bits = kAuxBits;             // the aux target of the work it serves
     std::vector<std::string> submitted;   // every aux block handed to the daemon
+    std::function<void(const std::string&)> on_submit;
     AuxDoge()
     {
         cfg.symbol = "DOGE";
@@ -435,6 +443,8 @@ struct AuxDoge : c2pool::merged::IAuxChainBackend {
     bool submit_block(const std::string& hex) override
     {
         submitted.push_back(hex);
+        if (on_submit)
+            on_submit(hex);
         return true;
     }
     bool submit_aux_block(const uint256&, const std::string&) override { return true; }
@@ -637,6 +647,103 @@ TEST(SubmitScryptOnce, AuxBlocksThroughMiningSubmitMatchAScryptOracle)
     EXPECT_FALSE(parent_blocks[with_gate].empty());
     EXPECT_EQ(parent_blocks[with_gate], parent_blocks[without_gate]);
     EXPECT_EQ(parent_blocks[with_gate], parent_blocks[gate_of_other_bytes]);
+}
+
+// A block won over stratum on an embedded node (no daemon RPC): taken on the
+// proof of work mining_submit verified, with no second hash and no template.
+TEST(SubmitScryptOnce, AnEmbeddedNodeTakesAStratumWinWithoutASecondHash)
+{
+    struct EmbeddedNode : MockCoinNode {
+        bool is_embedded() const override { return true; }
+        bool has_rpc() const override { return false; }
+    } node;
+    for (const bool solo : {false, true}) {
+        SCOPED_TRACE(solo ? "solo" : "pool");
+        MiningInterface mi{/*testnet=*/true};
+        mi.set_coin_node(&node);
+        mi.set_solo_mode(solo);
+        std::vector<std::string> headers;
+        mi.set_on_block_submitted([&](const std::string& h, int) { headers.push_back(h); });
+        c2pool_test::EmbeddedRelayToken relay;
+        mi.set_on_block_relay(relay.callback());
+
+        const auto j = make_job();
+        const std::string lower = block_nonce(mi, j, 0x00abc000u);
+        std::string nonce = lower;   // a miner may send hex in upper case
+        for (char& c : nonce)
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        ASSERT_NE(nonce, lower);
+
+        const uint64_t c0 = MiningInterface::header_scrypt_count();
+        mi.mining_submit("embedded-miner", "j1", kEn1, kEn2, kNtime, nonce, "1", {}, &j);
+        EXPECT_EQ(MiningInterface::header_scrypt_count() - c0, 1u);
+        const auto h = oracle_header(j, lower);
+        EXPECT_EQ(headers, std::vector<std::string>{HexStr(std::span<const unsigned char>(h.data(), h.size()))});
+        // The relay thread is done before the test goes on.
+        mi.set_on_block_relay(nullptr);
+        EXPECT_TRUE(relay.wait_released());
+        EXPECT_EQ(*relay.relays, 1) << "the block is relayed once";
+    }
+}
+
+// A job-less share whose template changes between the proof-of-work check and
+// the block assembly: the rebuilt block is taken only when its own header has
+// the work, and the first header is not marked as submitted either way.
+TEST(SubmitScryptOnce, AJobLessBlockRebuiltOnANewTemplateNeedsItsOwnWork)
+{
+    const auto le = [](const std::string& be) {
+        auto b = ParseHex(be);
+        std::reverse(b.begin(), b.end());
+        return HexStr(std::span<const unsigned char>(b.data(), b.size()));
+    };
+    int taken = 0, dropped = 0;
+    c2pool_test::EmbeddedRelayToken relay;   // every rig's relay thread holds it
+    for (uint32_t n = 0; n < 32; ++n) {
+        AuxRig r;
+        r.ltc.embedded = true;
+        r.mi.set_on_block_relay(relay.callback());
+        // A job-less share is built from the live template's own coinbase,
+        // which refresh_work makes once it has a PPLNS split.
+        uint256 best;
+        best.SetHex(std::string(63, '0') + "7");
+        r.mi.set_best_share_hash_fn([best]() { return best; });
+        r.mi.set_pplns_fn([](const uint256&, const uint256&, uint64_t subsidy, const std::vector<unsigned char>&) {
+            std::vector<unsigned char> payee{0x76, 0xa9, 0x14};
+            payee.insert(payee.end(), 20, 0x5a);
+            payee.push_back(0x88);
+            payee.push_back(0xac);
+            return std::map<std::vector<unsigned char>, double>{{payee, static_cast<double>(subsidy)}};
+        });
+        r.mi.refresh_work();
+        std::vector<std::string> headers;
+        r.mi.set_on_block_submitted([&](const std::string& h, int) { headers.push_back(h); });
+        std::string first;   // the header the share's proof of work was checked on
+        r.doge->on_submit = [&](const std::string& hex) {
+            const auto at = hex.find(le("20000000") + le(kPrev));
+            if (at == std::string::npos)
+                return;
+            first = hex.substr(at, 160);
+            r.ltc.work_data["previousblockhash"] = std::string(62, '0') + "cd";
+            r.mi.refresh_work();
+        };
+        r.mi.mining_submit("job-less-miner", "j1", kEn1, kEn2, kNtime, nonce_hex(n), "1", {}, nullptr);
+        if (first.empty())
+            continue;   // the share met no target
+        EXPECT_FALSE(r.mi.already_submitted_block(Hash(ParseHex(first))));
+        if (headers.empty()) {
+            ++dropped;
+            continue;
+        }
+        ++taken;
+        ASSERT_EQ(headers.size(), 1u);
+        EXPECT_NE(headers[0], first);
+        EXPECT_TRUE(as_uint256(oracle_scrypt(ParseHex(headers[0]))) <= chain::bits_to_target(0x207fffffu));
+    }
+    EXPECT_GT(taken, 0);
+    EXPECT_GT(dropped, 0);
+    // Every rig is gone: the relay threads are done before the test ends.
+    EXPECT_TRUE(relay.wait_released());
+    EXPECT_EQ(*relay.relays, taken) << "each block taken is relayed once";
 }
 
 // For the same 80 bytes the snapshot's digest is the one the merged and the

@@ -209,7 +209,8 @@ add_test(NAME bip110_inbound_listener_kat COMMAND bip110_inbound_listener_kat)
 add_executable(bip110_coin_reachability_kat
     test/bip110_coin_reachability_kat.cpp
 )
-target_compile_definitions(bip110_coin_reachability_kat PRIVATE __C2POOL_COIN_BIP110__=1)
+target_compile_definitions(bip110_coin_reachability_kat PRIVATE __C2POOL_COIN_BIP110__=1
+    BIP110_MAIN_SRC="${CMAKE_SOURCE_DIR}/src/c2pool/main_bip110.cpp")   # t8: --offline wiring
 target_link_libraries(bip110_coin_reachability_kat
     bip110_coin
     c2pool_payout
@@ -267,11 +268,13 @@ add_executable(bip110_explorer_getblock_kat
     test/bip110_relay_eligibility_kat.cpp
     test/bip110_utxo_rollback_kat.cpp
     test/bip110_header_chain_checks_kat.cpp
+    test/bip110_utxo_resync_kat.cpp
     test/bip110_tx_admission_kat.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
 )
 target_compile_definitions(bip110_explorer_getblock_kat PRIVATE __C2POOL_COIN_BIP110__=1
-    BIP110_MAIN_SRC="${CMAKE_SOURCE_DIR}/src/c2pool/main_bip110.cpp")
+    BIP110_MAIN_SRC="${CMAKE_SOURCE_DIR}/src/c2pool/main_bip110.cpp"
+    BIP110_WORK_SOURCE_SRC="${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp")
 target_link_libraries(bip110_explorer_getblock_kat
     bip110_coin
     c2pool_payout
@@ -301,8 +304,11 @@ add_test(NAME bip110_explorer_getblock_kat COMMAND bip110_explorer_getblock_kat)
 # FULL getblock, while a SHA256d-keyed resolver (the pre-fix Hash() lookup) stores
 # nothing. Also proves the prune window stays bounded to ~288. Pure store/decode,
 # network-free, reward-safe. Same link closure as the sibling coin KATs.
+# Also runs bip110_genesis_header_kat.cpp: only an empty header store starts
+# from the genesis header.
 add_executable(bip110_explorer_retention_kat
     test/bip110_explorer_retention_kat.cpp
+    test/bip110_genesis_header_kat.cpp
     # The retention KAT drives a REAL v2 post-fork block, whose identity is the
     # BLAKE2b commitment hash — compile the lane-local primitive directly (same
     # pattern as the pool-lane BLAKE2b KATs).

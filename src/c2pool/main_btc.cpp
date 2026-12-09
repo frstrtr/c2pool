@@ -64,6 +64,8 @@
 #include <impl/btc/coin/template_other_txs.hpp>    // make_template_other_txs_fn bridge (#840)
 #include <impl/btc/coin/reconstruct_won_block.hpp> // make_reconstruct_closure — faithful won-block body (#839)
 #include <impl/btc/coin/won_block_dispatch.hpp>    // make_on_block_found — dual-path won-block dispatch (#744)
+#include <impl/btc/found_block_oracle.hpp>         // found-block relay: network bits for the parent
+#include <impl/btc/coin/won_block_relay_check.hpp> // last check on a rebuilt block before relay
 #include <impl/btc/coin/block_confirm.hpp>       // #995/#1155 found-block confirm/orphan resolver
 #include <impl/btc/found_block_ledger.hpp>       // found_blocks_db persistence + --import-found-blocks
 #include <impl/btc/coin/merged_spec.hpp>          // parse --merged SPEC -> AuxChainConfig (NMC PE host-wire slice 3)
@@ -938,8 +940,8 @@ int main(int argc, char* argv[])
                 auto nmc_sync = std::make_shared<NmcHeaderSync>(bcaster_ptr);
 
                 // The AuxPoW-carrying join point: parse the raw 'headers'
-                // payload to (header, optional<AuxPow>) and admit via
-                // add_auxpow_header (proof-verified) / add_header (own-PoW).
+                // payload to (header, optional<AuxPow>) and admit the message
+                // (AuxPoW headers proof-verified, plain ones on their own PoW).
                 // Serialized on a 1-thread pool (mirror DOGE/LTC-side NMC).
                 // The batch's ask is answered once the batch is taken, back on
                 // the io_context, so the tick asks no second peer meanwhile.
@@ -956,12 +958,7 @@ int main(int argc, char* argv[])
                                     auto parsed = nmc::coin::parse_nmc_headers_message(
                                         payload->data(), payload->size());
                                     total = parsed.size();
-                                    for (auto& wh : parsed) {
-                                        bool ok = wh.auxpow
-                                            ? nc->add_auxpow_header(wh.header, *wh.auxpow)
-                                            : nc->add_header(wh.header);
-                                        if (ok) ++acc;
-                                    }
+                                    acc = nc->add_headers(parsed);
                                 } catch (const std::exception& e) {
                                     LOG_WARNING << "[EMB-NMC] headers from " << peer << ": " << e.what();
                                 }
@@ -1259,9 +1256,12 @@ int main(int argc, char* argv[])
             // batch); otherwise we're caught up and bitcoind will push new
             // tips via inv/sendheaders.
             if (headers.size() >= 2000) {
-                *hdr_caught_up = false;
-                coin_node.send_getheaders(
-                    BTC_PROTOCOL_VERSION, {last_hash}, uint256::ZERO);
+                // Only from a batch the chain took to its last header.
+                if (header_chain.has_header(last_hash)) {
+                    *hdr_caught_up = false;
+                    coin_node.send_getheaders(
+                        BTC_PROTOCOL_VERSION, {last_hash}, uint256::ZERO);
+                }
             } else {
                 *hdr_caught_up = true;
                 LOG_INFO << "[BTC] Header sync caught up (last batch=" << headers.size()
@@ -2064,6 +2064,11 @@ int main(int argc, char* argv[])
     if (node_owner_fee > 0.0 && !node_owner_address.empty()) {
         auto owner_script = core::address_to_script(node_owner_address);
         if (!owner_script.empty()) {
+            if (btc::v35_share_address_for_script(
+                    owner_script, btc::v35_address_net(btc::PoolConfig::is_testnet)).empty())
+                LOG_WARNING << "[run] --node-owner-address '" << node_owner_address
+                            << "' has no V35 share form: while this node mints V35 shares "
+                               "the fee's jobs are held (use a base58 or a bech32 P2WPKH address)";
             work_source->set_node_owner_fee(node_owner_fee, std::move(owner_script));
             LOG_INFO << "[run] node-owner fee ARMED: " << node_owner_fee
                      << "% -> " << node_owner_address;
@@ -2167,6 +2172,52 @@ int main(int argc, char* argv[])
             }
         });
 
+    // V35 author outputs: the payouts generate_share_transaction rebuilds for
+    // the share (btc::compute_v35_payouts), the finder keyed by the address
+    // string create_local_share_v35 writes; nullopt when the authored share
+    // is V36 (the PPLNS map above runs).
+    work_source->set_v35_outputs_fn(
+        [p2p_node_raw, auto_ratchet, ws = work_source.get()](
+                       const uint256& prev_share_hash,
+                       const uint256& block_target,
+                       uint64_t subsidy,
+                       const std::vector<unsigned char>& payout_script)
+        -> std::optional<btc::stratum::BTCWorkSource::V35JobOutputs>
+        {
+            if (!p2p_node_raw) return std::nullopt;
+            auto guard = p2p_node_raw->read_tracker();
+            if (!guard) {
+                // The version last minted decides: a V35 job waits for the
+                // sharechain (the job is held), a V36 one takes the map path.
+                if (auto_ratchet->mint_version_peek() < 36)
+                    throw std::runtime_error("the sharechain is busy");
+                return std::nullopt;
+            }
+            auto [share_version, desired_ver] =
+                auto_ratchet->get_share_version(*guard, prev_share_hash);
+            if (share_version >= 36) return std::nullopt;
+            btc::stratum::BTCWorkSource::V35JobOutputs out;
+            out.donation_script = btc::PoolConfig::get_donation_script(share_version);
+            ws->set_donation_script(out.donation_script);
+            const std::string addr = btc::v35_share_address_for_script(
+                payout_script, btc::v35_address_net(btc::PoolConfig::is_testnet));
+            if (addr.empty())
+                throw std::invalid_argument("the payout address has no V35 share form");
+            auto v35 = btc::compute_v35_payouts(*guard, prev_share_hash, block_target, subsidy,
+                                                btc::v35_weight_key(addr),
+                                                /*padding_bugfix=*/share_version >= 35);
+            out.payouts = std::move(v35.payouts);
+            out.donation_amount = v35.donation_amount;
+            return out;
+        });
+
+    // The version this node mints: below 36, a login a V35 share cannot
+    // carry is refused at mining.authorize (the hook above would hold its
+    // every job).
+    work_source->set_author_version_fn([auto_ratchet]() -> int64_t {
+        return auto_ratchet->mint_version_peek();
+    });
+
     work_source->set_ref_hash_fn(
         [p2p_node_raw, auto_ratchet, donation_u16, &merged_configs,
          ws_bits = work_source.get()](const uint256& prev_share_hash,
@@ -2212,9 +2263,7 @@ int main(int argc, char* argv[])
             p.timestamp           = timestamp;
             // p.bits / p.max_bits set below from compute_share_target
 
-            // Pubkey extract — MUST mirror create_local_share_v35
-            // (share_check.hpp:2230-2242) so the address string the mint
-            // freezes into the share equals the one this ref_hash commits to.
+            // Pubkey extract (the V36 share's pubkey_hash / pubkey_type):
             // P2PKH  (25B): 76 a9 14 <20> 88 ac -> type 0
             // P2SH   (23B): a9 14 <20> 87        -> type 2
             // P2WPKH (22B): 00 14 <20>           -> type 1
@@ -2234,10 +2283,12 @@ int main(int argc, char* argv[])
                 std::memcpy(p.pubkey_hash.begin(), payout_script.data(), 20);
             }
             // V35 shares serialize the ADDRESS string (VarStr), not the
-            // pubkey_hash — populate it with the SAME derivation the mint
-            // uses (share_check.hpp:2242). Leaving it empty made the
-            // template ref_hash diverge from attempt_verify's recompute.
-            p.address = btc::pubkey_hash_to_address(p.pubkey_hash, p.pubkey_type);
+            // pubkey_hash: the string create_local_share_v35 writes
+            // (v35_share_address_for_script), so the template ref_hash equals
+            // attempt_verify's recompute. A payout without a V35 address form
+            // gets no V35 job (BTCWorkSource holds it).
+            p.address = btc::v35_share_address_for_script(
+                payout_script, btc::v35_address_net(btc::PoolConfig::is_testnet));
 
             // Segwit (v33+): the frozen ref serializes segwit_data (txid
             // merkle branches + wtxid merkle root) for segwit-active share
@@ -2742,7 +2793,8 @@ int main(int argc, char* argv[])
     // the connect-authoritative dual path — closing the silent won-block DROP.
     //
     // THREADING: m_on_block_found fires on the COMPUTE thread (think()'s single
-    // m_think_pool thread) while it holds m_tracker_mutex EXCLUSIVELY, so the
+    // m_think_pool thread), or on the io thread for an own share, while that
+    // thread holds m_tracker_mutex EXCLUSIVELY, so the
     // field/gentx providers read tracker().chain DIRECTLY and must NOT take
     // read_tracker() (self-deadlock). The two network sinks (NodeP2P relay,
     // NodeRPC submitblock) are single-thread-confined to the io_context, so each
@@ -2798,7 +2850,17 @@ int main(int argc, char* argv[])
             /*template_other_txs_fn=*/
             btc::coin::make_template_other_txs_fn(template_capture.provider()));
 
-        p2p_node_raw->tracker().m_on_block_found = btc::coin::make_on_block_found(
+        // Found-block relay: the tracker fires its found-block hook only for a
+        // share whose header bits are the bits this header chain computes for
+        // its parent (ShareTracker::fire_block_found_checked). The rebuilt
+        // block is checked once more before either arm: its header must hash
+        // to the share, carry those bits and meet their target
+        // (make_won_block_relay_check).
+        btc::bind_found_block_oracle(p2p_node_raw->tracker(), header_chain);
+        reconstruct = btc::coin::with_relay_check(
+            std::move(reconstruct), btc::make_won_block_relay_check(p2p_node_raw->tracker()));
+
+        p2p_node_raw->tracker().set_on_block_found(btc::coin::make_on_block_found(
             /*reconstruct=*/std::move(reconstruct),
             /*relay_p2p=*/[&ioc, coin = &coin_node, pool = &coin_pool](
                               const std::vector<unsigned char>& block_bytes)
@@ -2827,7 +2889,7 @@ int main(int argc, char* argv[])
                 // Forward to the dashboard/verdict producer once it is bound
                 // (below, under --http). No-op while unbound. Telemetry only.
                 if (*found_block_report) (*found_block_report)(sh, bytes, hex);
-            });
+            }));
     }
     LOG_INFO << "[BTC] won-block dispatch WIRED: m_on_block_found -> faithful"
              << " reconstruct (share fields + SSOT gentx + captured template txs)"
@@ -2940,7 +3002,17 @@ int main(int argc, char* argv[])
             []() { return c2pool::config_endpoint::resolved_config_json(); },
             []() { return c2pool::config_endpoint::catalog_schema_json(); });
         mi->set_io_context(&ioc);
-        web_server->set_stratum_port(stratum_port);
+        // set_stratum_port(0), not stratum_port: this node binds its OWN
+        // core::StratumServer on stratum_port (above, fed by BTCWorkSource).
+        // A nonzero port here makes WebServer::start() build a second
+        // StratumServer on the same port (start_stratum_server), served by
+        // the MiningInterface instead of BTCWorkSource: its bind fails where
+        // a listening port cannot be shared, and listens beside the first
+        // where SO_REUSEADDR lets it (Windows), taking miners at random. As
+        // bip110/dash/dgb/bch do. The call stays: the WebServer ctor defaults
+        // its stratum port to http_port+10. The worker port /node_info shows
+        // is set_worker_port below.
+        web_server->set_stratum_port(0);
         // Advertise this node's REAL runtime ports on /node_info (was reporting
         // the LTC-template defaults 9327/9326): stratum bind -> worker_port,
         // sharechain listen (--sharechain-port aware, 9333 default) -> p2p_port.
@@ -3530,6 +3602,11 @@ int main(int argc, char* argv[])
             for (auto& [id, w] : ws->snapshot_stratum_workers()) total += w.hashrate;
             return total;
         });
+        // The local-hashrate graph reads the stratum RateMonitor's windowed
+        // per-user rates (as main_dash.cpp does), so it falls to zero when
+        // sessions stay connected but stop submitting. Display only.
+        if (auto* ss = stratum_server_for_shutdown.get())
+            mi->set_local_rates_fn([ss]() { return ss->get_local_rates(); });
         // Best Share card: every accepted pseudoshare's achieved difficulty
         // (the stratum session reports it to the work source, which had no
         // sink, so the card stayed empty with rigs hashing). The card's hash
@@ -3634,9 +3711,9 @@ int main(int argc, char* argv[])
         // PRODUCER. The reconstructed parent block bytes carry the 80-byte header
         // first; the block IDENTITY hash is SHA256d(header) -- the same key the
         // embedded HeaderChain and bitcoind getblockheader answer on.
-        // This runs for every verified share of any member that meets the
-        // block target, one learned long after its block was found included:
-        // the row takes the block's own nTime, nBits, BIP34 height and
+        // This runs for a verified share of any member whose block the tracker
+        // relays (ShareTracker::fire_block_found_checked), one learned some
+        // blocks after its block was found included: the row takes the block's own nTime, nBits, BIP34 height and
         // coinbase value (btc::dashboard::row_from_won_block), not the clock,
         // the tip or the template at record time. What the block does not
         // say falls back: a coinbase without a BIP34 push takes the header

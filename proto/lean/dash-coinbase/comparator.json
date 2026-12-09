@@ -1,0 +1,143 @@
+{
+    "challenge_module": "Challenge",
+    "solution_module": "Solution",
+    "theorem_names": [
+        "Dash.Coinbase.subsidy_split",
+        "Dash.Coinbase.subsidy_le",
+        "Dash.Coinbase.blockReward_antitone",
+        "Dash.Coinbase.platform_le_mnShare",
+        "Dash.Coinbase.mnOutputs_conserve",
+        "Dash.Coinbase.splitAmountByShares_sum",
+        "Dash.Coinbase.ownerSplit_sum",
+        "Dash.Coinbase.ownerSplit_last",
+        "Dash.Coinbase.superblock_within_budget",
+        "Dash.Coinbase.coinbaseValue_eq",
+        "Dash.Coinbase.block_conserves",
+        "Dash.Coinbase.v36_conserves",
+        "Dash.Coinbase.v36_amount_bounds",
+        "Dash.Coinbase.v36_donation_pos",
+        "Dash.Coinbase.v36_floor_deficit",
+        "Dash.Coinbase.v36_mono",
+        "Dash.Coinbase.creditPool_platform_only",
+        "Dash.Coinbase.widths_subsidy",
+        "Dash.Coinbase.widths_mn",
+        "Dash.Coinbase.widths_proRata",
+        "Dash.Coinbase.widths_v36",
+        "Dash.Coinbase.shares_total_pos",
+        "Dash.Coinbase.v36_zero_total",
+        "Dash.Coinbase.accum_perm",
+        "Dash.Coinbase.builders_agree",
+        "Dash.Coinbase.findUnmatched_self",
+        "Dash.Coinbase.findUnmatched_strict_iff",
+        "Dash.Coinbase.findUnmatched_strict_loose",
+        "Dash.Coinbase.dmnPayeeOf_valid",
+        "Dash.Coinbase.dmnPayeeOf_legacy",
+        "Dash.Coinbase.findUnmatched_loose_iff",
+        "Dash.Coinbase.findUnmatched_loose_first",
+        "Dash.Coinbase.findUnmatched_strict_first",
+        "Dash.Coinbase.dmnPayeeOf_ext",
+        "Dash.Coinbase.dmnPayeeOf_shared",
+        "Dash.Coinbase.dmnPayeeOf_ext_list",
+        "Dash.Coinbase.dmnPayeeOf_conserve",
+        "Dash.Coinbase.platformReward_on",
+        "Dash.Coinbase.superblockAccepted_iff",
+        "Dash.Coinbase.packedPayments_total",
+        "Dash.Coinbase.v36_donation_rem",
+        "Dash.Coinbase.v36_miners_pos",
+        "Dash.Coinbase.v36_unique_max_loses",
+        "Dash.Coinbase.gentx_refuses",
+        "Dash.Coinbase.creditPool_balance",
+        "Dash.Coinbase.proRataFloor_wraps",
+        "Dash.Coinbase.nSubsidy_first",
+        "Dash.Coinbase.nSubsidy_const",
+        "Dash.Coinbase.nSubsidy_step",
+        "Dash.Coinbase.mnOutputs_operator_paid",
+        "Dash.Coinbase.mnOutputs_operator_guard",
+        "Dash.Coinbase.stratum_carries",
+        "Dash.Coinbase.gentx_carries",
+        "Dash.Coinbase.coinbase_passes_strict",
+        "Dash.Coinbase.gentx_passes_strict",
+        "Dash.Coinbase.payScript_spec",
+        "Dash.Coinbase.dmnPayeeOf_operator",
+        "Dash.Coinbase.nSubsidy_genesis",
+        "Dash.Coinbase.ownersValid_boundary",
+        "Dash.Coinbase.sharesValid_boundary",
+        "Dash.Coinbase.stateValid_boundary"
+    ],
+    "permitted_axioms": [
+        "propext",
+        "Quot.sound",
+        "Classical.choice"
+    ],
+    "spec_methods": [
+        "sat",
+        "mutation"
+    ],
+    "mutation": {
+        "module": "Mutants",
+        "imports": [
+            "DashSpec.Model"
+        ],
+        "model_file": "spec/challenge/DashSpec/Model.lean",
+        "namespace": "Dash.Coinbase",
+        "functions": [
+            "scriptLt",
+            "COIN",
+            "reduceSubsidy",
+            "nSubsidy",
+            "blockReward",
+            "platformReward",
+            "i64",
+            "splitSharesGo",
+            "ownerSplitGo",
+            "operatorCut",
+            "mnOutputs",
+            "OwnersValid",
+            "SharesValid",
+            "PayeeValid",
+            "superblockAccepted",
+            "blockValue",
+            "mnPayment",
+            "coinbaseValue",
+            "packedPayments",
+            "insertAdd",
+            "largestGo",
+            "v36Amounts",
+            "emitted",
+            "stratumOutputs",
+            "gentxOutputs",
+            "amountOf",
+            "creditPoolNext",
+            "findLooseGo",
+            "findStrictGo",
+            "ownerPayoutsOf",
+            "StateValid"
+        ],
+        "equivalent": [
+            {
+                "mutant": "superblockAccepted_mut5",
+                "reason": "0 < budget becomes 0 <= budget. A schedule the other conjuncts accept is non-empty with every amount positive, so its total is at least 1, and total <= budget already forces 0 < budget: the two functions agree on every input. Proved on every input: equiv_superblockAccepted_mut5 (spec/solution/Solution.lean)."
+            },
+            {
+                "mutant": "packedPayments_mut2",
+                "reason": "the EvoReward flag becomes 0 <= platform (always true). With platform = 0 the only change is an extra burn output of value 0 and r0 = mnReward - 0 = mnReward; packedPayments drops every output that is not positive, so the packed list is the same for every block. Proved on every input: equiv_packedPayments_mut2 (spec/solution/Solution.lean)."
+            },
+            {
+                "mutant": "packedPayments_mut3",
+                "reason": "the packing filter 0 < value becomes 0 <= value. mnOutputs never emits a zero or negative output here: owner and share outputs are filtered on 0 < value inside mnOutputs, the operator output is guarded by 0 < op, and the burn appears only when the flag 0 < platform holds. Both filters keep the same list for every block. Proved on every input: equiv_packedPayments_mut3 (spec/solution/Solution.lean)."
+            },
+            {
+                "mutant": "v36Amounts_mut4",
+                "reason": "the move condition 0 < wp becomes 0 <= wp. It differs only when wp = 0; then every floor w * 0 / T is 0, the positive-amount list is empty, largestGo finds nothing and no unit moves, as in the model. Proved on every input, with its callers: equiv_v36Amounts_mut4, equiv_stratumOutputs_v36Amounts_mut4, equiv_gentxOutputs_v36Amounts_mut4 (spec/solution/Solution.lean)."
+            },
+            {
+                "mutant": "v36Amounts_mut1",
+                "reason": "the positive-amount filter 0 < amount becomes 0 <= amount, keeping zero floors. On a weight map with distinct keys (every statement that constrains v36Amounts beyond T = 0 assumes KeysDistinct; the C++ input is a std::map) the zero entries never change the result: they are dropped from the miners, never win largestGo against a positive amount (and when all are zero no unit moves), and at most one entry is keyed on the donation script, so its value (0 either way) is the same. It differs only on a list that repeats a key. Proved under KeysDistinct for every model function it reaches: equiv_v36Amounts_mut1, equiv_stratumOutputs_v36Amounts_mut1, equiv_gentxOutputs_v36Amounts_mut1; on every map the oracle builds (accum, proved sorted with distinct keys by accum_sorted): equiv_v36Amounts_mut1_accum (spec/solution/Solution.lean)."
+            },
+            {
+                "mutant": "largestGo_mut1",
+                "reason": "the largest-amount scan picks the later of two equal amounts instead of the one with the larger script. On a weight map in strictly increasing script order (the std::map order, the only input compute_v36_amounts receives) the later entry is the one with the larger script, so the choice is the same. It differs only on an unsorted list, which the model admits but the C++ cannot produce. Proved under KeysSorted for every model function it reaches (v36Amounts, stratumOutputs, gentxOutputs): equiv_v36Amounts_largestGo_mut1, equiv_stratumOutputs_largestGo_mut1, equiv_gentxOutputs_largestGo_mut1; on every map the oracle builds: equiv_v36Amounts_largestGo_mut1_accum (spec/solution/Solution.lean)."
+            }
+        ]
+    }
+}

@@ -54,6 +54,10 @@ void Actual::HANDLER(addrs)
 
 void Actual::HANDLER(addrme)
 {
+    // One-link records: the link's first addrme is its node's listen address
+    // (a later one may be a relayed loopback peer's).
+    ::pool::link::on_addrme(m_link_records, peer, msg->m_port);
+
     if (peer->addr().address() == "127.0.0.1")
     {
         if (!m_peers.empty() && (core::random::random_float(0, 1) < 0.8))
@@ -269,16 +273,15 @@ void Actual::HANDLER(remember_tx)
         auto it = m_known_txs.find(tx_hash);
         if (it != m_known_txs.end())
         {
-            // p2pool parity: charge the packed size and drop the peer over cap.
-            // Nothing but this peer's own forget_tx ever erased from the map, so
-            // without the charge one peer could grow it without limit.
+            // p2pool p2p.py: the entry is charged its packed size with witness
+            // plus 100 bytes; a peer whose set reaches the cap is disconnected.
             peer->remember_tx(tx_hash, it->second,
                               static_cast<std::int64_t>(pack(coin::TX_WITH_WITNESS(it->second)).size()));
             if (peer->remembered_txs_over_cap())
             {
                 LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
                             << " exceeded remembered_txs cap ("
-                            << peer->m_remembered_txs_size << " > "
+                            << peer->m_remembered_txs_size << " >= "
                             << ltc::Peer::MAX_REMEMBERED_TXS_SIZE
                             << " bytes) — disconnecting";
                 close_connection(peer->addr());
@@ -309,7 +312,7 @@ void Actual::HANDLER(remember_tx)
         {
             LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
                         << " exceeded remembered_txs cap ("
-                        << peer->m_remembered_txs_size << " > "
+                        << peer->m_remembered_txs_size << " >= "
                         << ltc::Peer::MAX_REMEMBERED_TXS_SIZE
                         << " bytes) — disconnecting";
             close_connection(peer->addr());

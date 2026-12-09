@@ -237,10 +237,19 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                  << " pinned sharechain peer(s) (--sharechain-addnode)";
     }
     node.core::Server::listen(PoolConfig::P2P_PORT);
-    LOG_INFO << "[BCH-POOL] sharechain listening :" << PoolConfig::P2P_PORT
-             << " proto adv=" << PoolConfig::ADVERTISED_PROTOCOL_VERSION
-             << " min=" << PoolConfig::MINIMUM_PROTOCOL_VERSION
-             << " prefix=" << PoolConfig::prefix_hex();
+    // listen() logs a failed bind and returns; it does not throw. Report what
+    // actually happened, so a failed bind is not followed by a "listening" line.
+    if (const auto bound = node.core::Server::listen_port_or_none())
+        LOG_INFO << "[BCH-POOL] sharechain listening :" << *bound
+                 << " proto adv=" << PoolConfig::ADVERTISED_PROTOCOL_VERSION
+                 << " min=" << PoolConfig::MINIMUM_PROTOCOL_VERSION
+                 << " prefix=" << PoolConfig::prefix_hex();
+    else
+        LOG_WARNING << "[BCH-POOL] sharechain NOT listening (bind :"
+                    << PoolConfig::P2P_PORT << " failed), outbound only, no addrme"
+                    << " proto adv=" << PoolConfig::ADVERTISED_PROTOCOL_VERSION
+                    << " min=" << PoolConfig::MINIMUM_PROTOCOL_VERSION
+                    << " prefix=" << PoolConfig::prefix_hex();
     node.start_outbound_connections();
     LOG_INFO << "[BCH-POOL] outbound sharechain dialing started ("
              << config.pool()->m_bootstrap_addrs.size() << " bootstrap addr(s))";
@@ -1032,6 +1041,11 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             for (const auto& [id, w] : ws->snapshot_stratum_workers()) { (void)id; total += w.hashrate; }
             return total;
         });
+        // The local-hashrate graph reads the stratum RateMonitor's windowed
+        // per-user rates (as main_dash.cpp does), so it falls to zero when
+        // sessions stay connected but stop submitting. Display only.
+        if (auto* ss = stratum_server.get())
+            mi->set_local_rates_fn([ss]() { return ss->get_local_rates(); });
         // Best Share card: every accepted pseudoshare's achieved difficulty
         // (the stratum session reports it to the work source, which had no
         // sink, so the card stayed empty with rigs hashing). The card's hash

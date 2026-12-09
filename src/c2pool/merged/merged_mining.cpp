@@ -2847,11 +2847,11 @@ void MergedMiningManager::set_block_relay_fn(BlockRelayFn fn)
 
 // ─── Shared helpers ──────────────────────────────────────────────────────────
 
-// [v36-audit C4] Output ordering here is NODE-LOCAL and NOT consensus-bearing:
-// the assembled DOGE coinbase is submitted only to dogecoind, which accepts any
-// valid ordering. The sharechain commits to merged work via the AuxPoW merkle
-// proof, not by re-deriving these outputs across peers. Donation split + dust
-// tiebreak below are deterministic purely for stable local block assembly.
+// The output order, the donation split and the dust tie-break here are
+// consensus for LTC shares: LTC peers rebuild this coinbase
+// (src/impl/ltc/share_check.hpp verify_merged_coinbase_commitment) and refuse
+// a share whose merged block commits to another, so a change here splits the
+// share chain.
 // The donation output, always last, pays merged_donation_script() (the single
 // P2PKH key, merged_donation.hpp); every payout entry with that script or the
 // combined P2SH the aux coinbase paid before is folded into it.
