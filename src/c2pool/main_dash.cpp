@@ -7559,7 +7559,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         return std::nullopt;
                     },
                     [cp = coin_p2p.get()](const uint256& base, const uint256& tgt) {
-                        if (cp) cp->send_getmnlistd(base, tgt);
+                        // A work-block snapshot for the member sets, not a tip ask.
+                        if (cp) cp->send_getmnlistd(base, tgt, dash::coin::AskPurpose::Historical);
                     });
 
             // ── ONE admission path for EVERY commitment transport ──────────
@@ -8418,7 +8419,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 *sml_base = uint256::ZERO;
                 auto tip_entry = hc->tip();
                 const uint256 tip = tip_entry ? tip_entry->hash : uint256::ZERO;
-                if (cp) cp->send_getmnlistd(uint256::ZERO, tip);
+                if (cp) cp->send_getmnlistd(uint256::ZERO, tip, dash::coin::AskPurpose::Tip);
             });
 
         // Fourth-axis conjunct companion (#1153 policy wired to the ordering
@@ -8436,7 +8437,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // stay invisible to the outbound-acquisition pump. dashd
                 // rotate-on-stall + prefer-CanServeBlocks for the getmnlistd
                 // leg. Reward-safe: peer selection + dial count only.
-                if (cp) cp->send_getmnlistd_reask(base, target);
+                if (cp) cp->send_getmnlistd_reask(base, target, dash::coin::AskPurpose::Tip);
             });
 
         // The re-ask after a refused solicited tip diff
@@ -8471,6 +8472,16 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             [cp = coin_p2p.get()]() {
                 return cp ? cp->current_tip_diff_context()
                           : dash::coin::TipDiffContext{std::string(), true};
+            });
+        // The best-chain header tip, for the NotNewer rule: while the best
+        // chain is below the held height, or the held height is unknown, only
+        // a diff we asked for whose target is this tip is applied
+        // (CoinStateMaintainer::tip_diff_not_newer). No tip yet: a null hash,
+        // which no diff matches.
+        maintainer->set_best_header_tip_fn(
+            [hc = header_chain.get()]() {
+                auto tip_entry = hc->tip();
+                return tip_entry ? tip_entry->hash : uint256::ZERO;
             });
         std::cout << "[run] tip mnlistdiff auth: --coin-sml-auth="
                   << dash::coin::sml_auth_mode_name(dash::coin::sml_auth_mode_setting())
@@ -9633,7 +9644,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // reception-time sml_base tracker's latch); the next advance
                 // re-requests the same contiguous span and is accepted.
                 if (cp && m) {
-                    cp->send_getmnlistd(m->sml_current_hash(), new_tip);
+                    cp->send_getmnlistd(m->sml_current_hash(), new_tip,
+                                        dash::coin::AskPurpose::Tip);
                     // A second peer at the same moment: the primary may not
                     // have the block yet and then never answers (see
                     // CoinClient::send_getmnlistd_second). Only at the live
@@ -9911,7 +9923,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // handshake the maintainer is cold (cursor == ZERO) so this is
                 // the full cold snapshot; a reconnect after some sync re-requests
                 // from exactly what the SML has applied, never a stranded base.
-                cp->send_getmnlistd(maint ? maint->sml_current_hash() : uint256::ZERO, tip);
+                cp->send_getmnlistd(maint ? maint->sml_current_hash() : uint256::ZERO, tip,
+                                    dash::coin::AskPurpose::Tip);
                 // E-SUPERBLOCK govsync PRIME: NOT driven from here. The prime is
                 // emitted per session by the coin-P2P verack handler, beside its
                 // getsporks leg (routing class 3), so EVERY handshaked peer — the
@@ -10338,7 +10351,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         // Rotate the fold snapshot's getmnlistd across the
                         // eligible pool so a slow/non-serving primary cannot
                         // wedge the anchor->tip fold (dashd rotate-on-stall).
-                        cp->send_getmnlistd_rotating(uint256::ZERO, block_hash);
+                        cp->send_getmnlistd_rotating(uint256::ZERO, block_hash,
+                                                     dash::coin::AskPurpose::Historical);
                     });
                 // TIMEOUT RE-ASK of that same fold snapshot: besides rotating,
                 // strike the stalled carrier as a demonstrated non-server so
@@ -10349,7 +10363,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // count only.
                 mn_ckpt_lane->set_reask_snapshot_fn(
                     [cp](const uint256& block_hash) {
-                        cp->send_getmnlistd_reask(uint256::ZERO, block_hash);
+                        cp->send_getmnlistd_reask(uint256::ZERO, block_hash,
+                                                  dash::coin::AskPurpose::Historical);
                     });
                 // WALL-CLOCK STALL SIGNAL (dashd TipMayBeStale ->
                 // SetTryNewOutboundPeer). The lane's watchdog tick raises this
@@ -10732,7 +10747,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         };
                         pio.send_getmnlistd = [cp](const uint256& base,
                                                    const uint256& target) {
-                            cp->send_getmnlistd(base, target);
+                            cp->send_getmnlistd(base, target,
+                                                dash::coin::AskPurpose::Historical);
                         };
                         pio.send_getqrinfo = [cp](const uint256& cycle_hash) {
                             // EMPTY base hashes => FULL (self-authenticating)
