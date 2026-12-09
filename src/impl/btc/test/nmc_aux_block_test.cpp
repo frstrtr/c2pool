@@ -274,7 +274,9 @@ TEST(NmcAuxBlock, FrozenHeaderIsAuxpowVersionAndHashesToTheCommitment)
 
 TEST(NmcAuxBlock, FoundBlockOnBtcShareIsValidForNamecoin)
 {
-    NmcRig nmc(0x20000000);   // a BIP9-versioned tip must not leak into the block
+    // A BIP9-versioned tip must not leak into the block. Such a tip is on a
+    // chain without the strict chain-id rule (as on testnet).
+    NmcRig nmc(0x20000000, /*strict_chain_id=*/false);
     BtcRig btc(nmc.mm);
     Found f;
     ASSERT_TRUE(find_block(nmc, btc, f));
