@@ -6316,7 +6316,8 @@ void MiningInterface::correct_found_block_heights(const block_height_lookup_fn& 
 
 core::found_block_import::Report
 MiningInterface::import_found_blocks(const std::vector<core::found_block_import::Row>& rows,
-                                     const core::found_block_import::Source& source)
+                                     const core::found_block_import::Source& source,
+                                     double file_median_hint)
 {
     namespace fbi = core::found_block_import;
     fbi::Report rep;
@@ -6549,6 +6550,11 @@ MiningInterface::import_found_blocks(const std::vector<core::found_block_import:
                                  file_rates.end());
                 file_median = file_rates[file_rates.size() / 2];
             }
+            rep.file_median = file_median;
+            // A later pass of the file (a row that waited above the tip) has
+            // too few rows of its own: the file's earlier median.
+            if (!(file_median > 0.0) && file_median_hint > 0.0)
+                file_median = file_median_hint;
         }
         // A pool never hashes above its whole network: the rate a chain's
         // difficulty stands for over its block interval.
@@ -6814,6 +6820,7 @@ void MiningInterface::start_found_block_import(
         bool started{false};          // files[index] has begun
         std::vector<fbi::Row> rows;   // the next pass's rows
         uint64_t passes{0};           // of files[index]
+        double file_median{0.0};      // files[index]'s, from an earlier pass
         fbi::Report file_total;       // files[index]'s
         fbi::Report total;            // every file's
         fbi::Source source;
@@ -6847,6 +6854,7 @@ void MiningInterface::start_found_block_import(
             if (!st->started) {
                 st->started = true;
                 st->passes = 0;
+                st->file_median = 0.0;
                 st->file_total = fbi::Report{};
                 if (!f.parsed.error.empty()) {
                     LOG_ERROR << "[Pool] found-block import " << name << ": " << f.parsed.error
@@ -6866,7 +6874,8 @@ void MiningInterface::start_found_block_import(
             ++st->passes;
             std::vector<fbi::Row> rows = std::move(st->rows);
             st->rows.clear();
-            const fbi::Report r = import_found_blocks(rows, st->source);
+            const fbi::Report r = import_found_blocks(rows, st->source, st->file_median);
+            if (r.file_median > 0.0) st->file_median = r.file_median;
             st->file_total.add(r);
             // A file that had to wait logs each pass that decided anything.
             if ((st->passes > 1 || !r.deferred.empty()) && rows.size() > r.deferred.size())
@@ -6892,8 +6901,8 @@ void MiningInterface::start_found_block_import(
                 }
                 LOG_WARNING << "[Pool] found-block import " << name << ": "
                             << st->file_total.deferred.size()
-                            << " rows wait for a header chain and no event loop runs to retry"
-                               " them; they are NOT imported";
+                            << " rows wait for a header chain to sync or to reach their height,"
+                               " and no event loop runs to retry them; they are NOT imported";
             }
             LOG_INFO << "[Pool] found-block import " << name << ": "
                      << st->file_total.summary();
