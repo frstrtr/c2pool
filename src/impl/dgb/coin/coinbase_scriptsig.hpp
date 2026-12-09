@@ -24,6 +24,7 @@
 // ============================================================================
 
 #include <cstdint>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -65,6 +66,27 @@ inline std::vector<unsigned char> bip34_height_push(uint32_t h)
     out.push_back(static_cast<unsigned char>(enc.size()));  // OP_PUSHBYTES_n
     out.insert(out.end(), enc.begin(), enc.end());
     return out;
+}
+
+// The height a coinbase scriptSig's leading BIP34 push encodes (the inverse
+// of bip34_height_push); none when it starts with no height push.
+inline std::optional<uint32_t> bip34_height_of(const std::vector<unsigned char>& scriptsig)
+{
+    if (scriptsig.empty())
+        return std::nullopt;
+    const unsigned char op = scriptsig[0];
+    if (op == 0x00)
+        return 0u;
+    if (op >= 0x51 && op <= 0x60)
+        return static_cast<uint32_t>(op - 0x50);
+    if (op < 1 || op > 5 || scriptsig.size() < 1u + op)
+        return std::nullopt;
+    uint64_t h = 0;
+    for (unsigned i = 0; i < op; ++i)
+        h |= static_cast<uint64_t>(scriptsig[1 + i]) << (8 * i);
+    if (h > 0xffffffffull)
+        return std::nullopt;
+    return static_cast<uint32_t>(h);
 }
 
 // Build the full production coinbase scriptSig for the block at

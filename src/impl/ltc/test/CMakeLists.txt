@@ -227,6 +227,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # mintime are above the parent's median time past (time-too-old). Same
     # folding rule.
     #
+    # ltc_template_underfill_test.cpp: the [EMB-LTC] UNDERFILL guard counts
+    # the priced backlog only (an unpriced tx enters no template) and the
+    # selection counts the priced txs no block on this view can carry yet
+    # (template_left_out). Same folding rule: into the existing allowlisted
+    # target.
+    #
     # found_block_verify_test.cpp: the dashboard verdict on a found LTC block
     # and a found DOGE block (ltc::coin::found_block, the verifiers main_ltc
     # wires): a side-branch block is never confirmed, a block the chain never
@@ -645,6 +651,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         ltc_stratum_job_header_test.cpp
         ltc_stratum_merkle_fold_test.cpp
         ltc_template_time_test.cpp
+        ltc_template_underfill_test.cpp
         ltc_utxo_full_rerun_test.cpp
         ltc_utxo_lane_rerun_test.cpp
         mempool_bip68_test.cpp

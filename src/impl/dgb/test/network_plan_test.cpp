@@ -122,5 +122,5 @@ TEST(DgbNetworkPlan, MainDgbRunsOnThePlan)
     ASSERT_NE(named, std::string::npos);
     EXPECT_LT(named, s.find("p2p_node.set_outbound_named_only(std::move(named));", named));
     EXPECT_LT(named, s.find("p2p_node.start_outbound_connections();")) << "named-only is set before the first dial";
-    EXPECT_NE(s.find("v36_ratchet,\n                        coin_p2p_exclusive,\n                        offline);"), std::string::npos) << "--offline reaches run_node";
+    EXPECT_NE(s.find("v36_ratchet,\n                        coin_p2p_exclusive,\n                        offline,\n"), std::string::npos) << "--offline reaches run_node";
 }

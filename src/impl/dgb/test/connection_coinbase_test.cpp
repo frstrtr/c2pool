@@ -366,3 +366,17 @@ TEST(CoinbaseScriptSig, FullScriptSigPinsHeightAndTag) {
 }
 
 } // namespace
+// bip34_height_of reads back what bip34_height_push writes (the won block's
+// height from the coinbase the miner hashed); a scriptSig with no height
+// push gives none.
+TEST(DgbCoinbaseScriptSig, Bip34HeightReadsBackItsPush)
+{
+    for (uint32_t h : {0u, 1u, 16u, 17u, 127u, 128u, 255u, 256u, 32767u, 32768u, 24155942u, 0x7fffffffu, 0xffffffffu}) {
+        auto s = dgb::coin::bip34_height_push(h);
+        s.push_back(0x0b);   // a following pool-tag push
+        EXPECT_EQ(dgb::coin::bip34_height_of(s), std::optional<uint32_t>(h)) << h;
+    }
+    EXPECT_FALSE(dgb::coin::bip34_height_of({}).has_value());
+    EXPECT_FALSE(dgb::coin::bip34_height_of({0x03, 0x01}).has_value()) << "a truncated push";
+    EXPECT_FALSE(dgb::coin::bip34_height_of({0x4c, 0x01, 0x01}).has_value()) << "not a height push";
+}

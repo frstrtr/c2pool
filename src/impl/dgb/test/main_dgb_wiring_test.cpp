@@ -89,7 +89,11 @@ TEST(DgbMainWiring, TheRedistributeSplitIsWired)
              "work_source->set_split_owner(owner_script);",
              "req.donation          = core::job_share_donation(block.share_donation, give_author_pct);",
              "/*donation=*/core::job_share_donation(in.donation, give_author_pct));",
-             "dgb::coin::DogeP2shSplit{std::move(owner_doge), std::move(owner_parent)});"})
+             "dgb::coin::DogeP2shSplit{std::move(owner_doge), std::move(owner_parent)});",
+             // No usable owner: the spec's other terms, else pplns (#2347).
+             "redistributor_spec = dgb::spec_without_split(redistribute_spec);",
+             "if (!redistributor_spec.empty()) {",
+             "redistributor->set_hybrid_weights(dgb::parse_redistribute_spec(redistributor_spec));"})
         EXPECT_NE(s.find(line), std::string::npos) << line;
     EXPECT_EQ(s.find("split is not available on DGB yet"), std::string::npos);
 }
@@ -109,7 +113,14 @@ TEST(DgbMainWiring, TrackerReadsFromCallbacksAreGuarded)
     ASSERT_NE(fb, std::string::npos);
     const std::string body = s.substr(fb, s.find("});", fb) - fb);
     EXPECT_NE(body.find("auto guard = p2p_node.read_tracker();"), std::string::npos);
-    EXPECT_NE(body.find("redistributor->pick(*guard, best)"), std::string::npos);
+    // The pick, paid as its own script type, else the donation (as LTC), by
+    // the one helper; never a hand-built script.
+    EXPECT_NE(body.find("return dgb::redistribute_payout_script(*redistributor, *guard, best);"),
+              std::string::npos);
+    EXPECT_EQ(body.find("0x88"), std::string::npos) << "a hand-built script in the closure";
+    EXPECT_EQ(s.find("set_fallback_refusal_fn"), std::string::npos);
+    EXPECT_NE(s.find("\" pays only the donation: its fee terms need a usable --node-owner-address"), std::string::npos);
+    EXPECT_NE(s.find("dgb::donation_pick_for(dgb::DGB_BASE_VERSION)"), std::string::npos);
     const auto hr = s.find("mi->set_pool_hashrate_fn(");
     ASSERT_NE(hr, std::string::npos);
     EXPECT_EQ(s.substr(hr, s.find("});", hr) - hr).find("p2p_node.tracker()"), std::string::npos);
@@ -178,7 +189,9 @@ TEST(DgbMainWiring, TheMintRecordsTheShareBodyAndTheGbtPollerIsBound)
                              "ws->publish_gbt(tip);",
                              "if (gbt_poller) gbt_poller->stop();",
                              "req.segwit_data       = dgb::coin::segwit_data_of(block.txs());",
-                             "req.share_difficulty  = block.share_difficulty;"})
+                             "req.share_difficulty  = block.share_difficulty;",
+                             "r[\"gbt_cross_check\"] = g;",
+                             "g[\"height_mismatches\"] = x.height_mismatches;"})
         EXPECT_NE(s.find(line), std::string::npos) << line;
     EXPECT_EQ(s.find("work_source->set_gbt_tip_fn("), std::string::npos) << "the IO thread still asks digibyted";
 }
