@@ -16,6 +16,14 @@
 // instead of masking them (its entries are dial targets). This departs from
 // p2pool on purpose, for non-local viewers only.
 //
+// /broadcaster_status ("peers", "connected_peers") and
+// /merged_broadcaster_status ("peers") carry coin peer rows. For a viewer
+// that is not direct local every row goes through core::mask_coin_peer_rows():
+// the value of an address key (addr, address, addrlocal, addrbind, host, ip,
+// endpoint) becomes a token, a host name too, and so does any other string
+// value that is an IP literal. "" and "private" are kept. A direct local
+// viewer sees the raw rows.
+//
 // The no-IP checks are scoped: the address-carrying fields must each be a
 // token, and the whole-body IPv4 / IPv6 patterns are written so that the
 // numeric fields of a real /stratum_stats body (hashrates, difficulties,
@@ -23,6 +31,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <memory>
 #include <regex>
 #include <set>
 #include <string>
@@ -36,6 +45,8 @@
 
 #include <core/ip_mask.hpp>
 #include <core/web_server.hpp>
+#include <core/uint256.hpp>
+#include <c2pool/merged/merged_mining.hpp>
 
 namespace {
 
@@ -369,4 +380,357 @@ TEST(IpMask, RpcGetPeerInfoAlwaysMasksIncoming)
     EXPECT_FALSE(std::regex_search(body, kIpv4)) << body;
     EXPECT_FALSE(std::regex_search(body, kIpv6)) << body;
     EXPECT_EQ(nlohmann::json::parse(body).at("result").size(), 3u) << body;
+}
+
+// ── coin peer rows: /broadcaster_status, /merged_broadcaster_status ─────────
+
+namespace {
+
+// Each raw address of the coin peer fixtures below, as a body would show it.
+const std::vector<std::string> kCoinRaw{
+    "203.0.113.", "2001:db8", "seed.example.org", "192.0.2.44"};
+
+// No raw address in `body`: none of `raws`, no IPv4 / IPv6 literal.
+void expect_no_raw(const std::string& body, const std::vector<std::string>& raws)
+{
+    for (const auto& r : raws)
+        EXPECT_EQ(body.find(r), std::string::npos) << r << " in " << body;
+    EXPECT_FALSE(std::regex_search(body, kIpv4)) << body;
+    EXPECT_FALSE(std::regex_search(body, kIpv6)) << body;
+}
+
+// The coin peer list (set_coin_peer_info_fn): the "peers" of the non-merged
+// /broadcaster_status path.
+nlohmann::json coin_peer_info()
+{
+    return nlohmann::json::array({
+        {{"addr", "203.0.113.7:9999"}, {"subver", "/Dash Core:24.0.3/"},
+         {"startingheight", 2588000}, {"conntime", 1791600000}, {"connected", true}},
+        {{"addr", "[2001:db8::5]:9999"}, {"subver", "/Dash Core:24.0.3/"},
+         {"startingheight", 2588001}, {"conntime", 1791600100}, {"connected", true}},
+    });
+}
+
+// The lane's header-sync snapshot (set_coin_sync_status_fn). Its peers become
+// "connected_peers", and "peers" too when no other source filled that key.
+nlohmann::json coin_sync_status()
+{
+    return nlohmann::json{
+        {"header_height", 2588000},
+        {"target_height", 2588002},
+        {"peers", nlohmann::json::array({
+            // Pinned with --coin-p2p-connect, by address and by host name.
+            {{"addr", "203.0.113.9:9999"}, {"subver", "/Dash Core:24.0.3/"},
+             {"startingheight", 2588002}, {"connected", true}},
+            {{"addr", "seed.example.org:9999"}, {"startingheight", 2588002}, {"connected", true}},
+            {{"addr", "192.0.2.44:9999"}, {"startingheight", 2587990}, {"connected", false}},
+        })},
+    };
+}
+
+// A merged chain backend with no daemon behind it: one DOGE chain, so the
+// merged manager has_chains().
+struct AuxStub : c2pool::merged::IAuxChainBackend {
+    c2pool::merged::AuxChainConfig cfg;
+    AuxStub()
+    {
+        cfg.symbol = "DOGE";
+        cfg.chain_id = 98;
+        cfg.multiaddress = true;
+    }
+    c2pool::merged::AuxWork get_work_template() override
+    {
+        c2pool::merged::AuxWork w;
+        w.chain_id = 98;
+        w.height = 5'000'001;
+        return w;
+    }
+    c2pool::merged::AuxWork create_aux_block(const std::string&) override { return get_work_template(); }
+    bool connect() override { return true; }
+    bool submit_block(const std::string&) override { return true; }
+    bool submit_aux_block(const uint256&, const std::string&) override { return true; }
+    std::string get_block_hex(const std::string&) override { return {}; }
+    std::string get_best_block_hash() override { return {}; }
+    std::vector<NetService> getpeerinfo() override { return {}; }
+    const c2pool::merged::AuxChainConfig& config() const override { return cfg; }
+};
+
+// set_doge_peer_info_fn: the "peers" of /merged_broadcaster_status.
+nlohmann::json doge_peer_info()
+{
+    return nlohmann::json::array({
+        {{"addr", "203.0.113.21:22556"}, {"subver", "/Shibetoshi:1.14.9/"},
+         {"startingheight", 5000001}, {"connected", true}},
+        {{"addr", "[2001:db8::22]:22556"}, {"subver", "/Shibetoshi:1.14.9/"}, {"connected", true}},
+    });
+}
+
+// set_ltc_peer_info_fn: the "peers" of the merged-mining /broadcaster_status path.
+nlohmann::json ltc_peer_info()
+{
+    return nlohmann::json::array({
+        {{"addr", "203.0.113.31:9333"}, {"subver", "/LitecoinCore:0.21.4/"}, {"connected", true}},
+    });
+}
+
+}  // namespace
+
+// The helper: an address key masks its value (a host name too), another key
+// masks a value that is an IP literal; "", "private", non-string values,
+// non-object rows and a value that is not an array are left as they are.
+TEST(IpMask, CoinPeerRowsMaskAddressKeysAndIpValues)
+{
+    nlohmann::json rows = nlohmann::json::array({
+        {{"addr", "203.0.113.7:9999"}, {"subver", "/Dash Core:24.0.3/"},
+         {"startingheight", 2588000}, {"conntime", 1791600000}, {"connected", true}},
+        {{"addr", "[2001:db8::5]:9999"}, {"connected", true}},
+        {{"addr", "seed.example.org:9999"}, {"connected", true}},
+        {{"address", "192.0.2.10:9999"}, {"addrlocal", "192.0.2.11:50000"},
+         {"addrbind", "192.0.2.12:50001"}, {"host", "192.0.2.13"}, {"ip", "192.0.2.14"},
+         {"endpoint", "[2001:db8::14]:9999"}},
+        {{"peer", "198.51.100.15:9999"}, {"network", "ipv4"}},
+        {{"addr", "private"}, {"address", ""}, {"host", 7}, {"ip", nullptr},
+         {"endpoint", false}, {"addrlocal", nlohmann::json::array({1, 2})}},
+        "a text row",
+        42,
+    });
+    const nlohmann::json before = rows;
+    core::mask_coin_peer_rows(rows);
+
+    ASSERT_EQ(rows.size(), before.size());
+    EXPECT_EQ(rows[0]["addr"], core::mask_ip_endpoint("203.0.113.7"));
+    EXPECT_EQ(rows[1]["addr"], core::mask_ip_endpoint("2001:db8::5"));
+    // A host name under an address key: masked by its key.
+    EXPECT_EQ(rows[2]["addr"], core::mask_ip_endpoint("seed.example.org"));
+    EXPECT_EQ(rows[3]["address"], core::mask_ip_endpoint("192.0.2.10"));
+    EXPECT_EQ(rows[3]["addrlocal"], core::mask_ip_endpoint("192.0.2.11"));
+    EXPECT_EQ(rows[3]["addrbind"], core::mask_ip_endpoint("192.0.2.12"));
+    EXPECT_EQ(rows[3]["host"], core::mask_ip_endpoint("192.0.2.13"));
+    EXPECT_EQ(rows[3]["ip"], core::mask_ip_endpoint("192.0.2.14"));
+    EXPECT_EQ(rows[3]["endpoint"], core::mask_ip_endpoint("2001:db8::14"));
+    // Not an address key: masked because the value is an IP literal.
+    EXPECT_EQ(rows[4]["peer"], core::mask_ip_endpoint("198.51.100.15"));
+    const std::vector<std::pair<std::size_t, std::string>> masked_fields{
+        {0, "addr"}, {1, "addr"}, {2, "addr"}, {3, "address"}, {3, "addrlocal"},
+        {3, "addrbind"}, {3, "host"}, {3, "ip"}, {3, "endpoint"}, {4, "peer"}};
+    for (const auto& [i, key] : masked_fields)
+        EXPECT_TRUE(is_token(rows[i][key].get<std::string>())) << i << " " << key;
+
+    // Values that are not addresses are unchanged.
+    EXPECT_EQ(rows[0]["subver"], "/Dash Core:24.0.3/");
+    EXPECT_EQ(rows[0]["startingheight"], 2588000);
+    EXPECT_EQ(rows[0]["conntime"], 1791600000);
+    EXPECT_EQ(rows[0]["connected"], true);
+    EXPECT_EQ(rows[4]["network"], "ipv4");
+    // "private", "", non-string values: kept.
+    EXPECT_EQ(rows[5], before[5]);
+    // Rows that are not objects: kept.
+    EXPECT_EQ(rows[6], "a text row");
+    EXPECT_EQ(rows[7], 42);
+    for (std::size_t i = 0; i < 6; ++i)
+        EXPECT_EQ(keys(rows[i]), keys(before[i])) << i;
+
+    expect_no_raw(rows.dump(), {"203.0.113.7", "2001:db8", "seed.example.org", "192.0.2.1",
+                                "198.51.100.15"});
+
+    // A row that is not an object is left as it is, whatever it holds.
+    nlohmann::json bare = nlohmann::json::array({"203.0.113.7:9999"});
+    core::mask_coin_peer_rows(bare);
+    EXPECT_EQ(bare[0], "203.0.113.7:9999");
+
+    // A value that is not an array: no-op.
+    const std::vector<nlohmann::json> not_arrays{
+        nlohmann::json{{"addr", "203.0.113.7:9999"}}, nlohmann::json("203.0.113.7:9999"),
+        nlohmann::json(nullptr), nlohmann::json(5)};
+    for (const auto& was : not_arrays) {
+        nlohmann::json v = was;
+        core::mask_coin_peer_rows(v);
+        EXPECT_EQ(v, was);
+    }
+}
+
+// /broadcaster_status over real HTTP, non-merged path: "peers" from the coin
+// peer list, "connected_peers" from the header-sync rows. A proxied viewer
+// gets a token in every address field, pinned peers and a host name included.
+TEST(IpMask, BroadcasterStatusMaskedForProxiedViewer)
+{
+    net::io_context ioc;
+    core::WebServer ws(ioc, "127.0.0.1", 0, false);
+    ws.set_stratum_port(0);
+    auto* mi = ws.get_mining_interface();
+    mi->set_coin_peer_info_fn([] { return coin_peer_info(); });
+    mi->set_coin_sync_status_fn([] { return coin_sync_status(); });
+    ws.start();
+    const uint16_t port = ws.bound_port();
+
+    const std::string body = fetch(port, "/broadcaster_status", kProxied);
+    expect_no_raw(body, kCoinRaw);
+
+    const auto j = nlohmann::json::parse(body);
+    ASSERT_EQ(j["peers"].size(), 2u) << body;
+    EXPECT_EQ(j["peers"][0]["addr"], core::mask_ip_endpoint("203.0.113.7"));
+    EXPECT_EQ(j["peers"][1]["addr"], core::mask_ip_endpoint("2001:db8::5"));
+    EXPECT_EQ(j["peers"][0]["subver"], "/Dash Core:24.0.3/");
+    EXPECT_EQ(j["peers"][0]["startingheight"], 2588000);
+    EXPECT_EQ(j["peers"][0]["connected"], true);
+
+    ASSERT_EQ(j["connected_peers"].size(), 3u) << body;
+    EXPECT_EQ(j["connected_peers"][0]["addr"], core::mask_ip_endpoint("203.0.113.9"));
+    EXPECT_EQ(j["connected_peers"][1]["addr"], core::mask_ip_endpoint("seed.example.org"));
+    EXPECT_EQ(j["connected_peers"][2]["addr"], core::mask_ip_endpoint("192.0.2.44"));
+    EXPECT_EQ(j["connected_peers"][2]["connected"], false);
+
+    for (const char* arr : {"peers", "connected_peers"})
+        for (const auto& row : j[arr])
+            EXPECT_TRUE(is_token(row["addr"].get<std::string>())) << arr << " " << row.dump();
+    EXPECT_EQ(j["running"], true);
+    EXPECT_EQ(j["target_height"], 2588002);
+}
+
+TEST(IpMask, BroadcasterStatusRawForDirectLocalViewerAndSameShape)
+{
+    net::io_context ioc;
+    core::WebServer ws(ioc, "127.0.0.1", 0, false);
+    ws.set_stratum_port(0);
+    auto* mi = ws.get_mining_interface();
+    mi->set_coin_peer_info_fn([] { return coin_peer_info(); });
+    mi->set_coin_sync_status_fn([] { return coin_sync_status(); });
+    ws.start();
+    const uint16_t port = ws.bound_port();
+
+    const std::string body = fetch(port, "/broadcaster_status");
+    for (const char* raw : {"203.0.113.7:9999", "[2001:db8::5]:9999", "203.0.113.9:9999",
+                            "seed.example.org:9999", "192.0.2.44:9999"})
+        EXPECT_NE(body.find(raw), std::string::npos) << raw << " " << body;
+
+    const auto local = nlohmann::json::parse(body);
+    const auto proxied = nlohmann::json::parse(fetch(port, "/broadcaster_status", kProxied));
+    EXPECT_EQ(local["peers"][0]["addr"], "203.0.113.7:9999");
+    EXPECT_EQ(local["peers"][1]["addr"], "[2001:db8::5]:9999");
+    EXPECT_EQ(local["connected_peers"][0]["addr"], "203.0.113.9:9999");
+    EXPECT_EQ(local["connected_peers"][1]["addr"], "seed.example.org:9999");
+
+    // Same shape; only the address values differ.
+    EXPECT_EQ(keys(local), keys(proxied));
+    auto unmasked = proxied;
+    for (const char* arr : {"peers", "connected_peers"}) {
+        ASSERT_EQ(local[arr].size(), proxied[arr].size()) << arr;
+        for (std::size_t i = 0; i < local[arr].size(); ++i) {
+            EXPECT_EQ(keys(local[arr][i]), keys(proxied[arr][i])) << arr << " " << i;
+            unmasked[arr][i]["addr"] = local[arr][i]["addr"];
+        }
+    }
+    EXPECT_EQ(unmasked, local);
+}
+
+// A coin peer row on a stratum port (7903) is masked the same way for a
+// viewer that is not direct local: the port is dropped, the token is the
+// host's token on any port.
+TEST(IpMask, BroadcasterStatusMasksCoinPeerOnStratumPort)
+{
+    net::io_context ioc;
+    core::WebServer ws(ioc, "127.0.0.1", 0, false);
+    ws.set_stratum_port(0);
+    ws.get_mining_interface()->set_coin_peer_info_fn([] {
+        return nlohmann::json::array({
+            {{"addr", "198.51.100.4:7903"}, {"subver", "/c2pool/"}, {"connected", true}},
+            {{"addr", "198.51.100.4:9999"}, {"connected", true}},
+        });
+    });
+    ws.start();
+    const uint16_t port = ws.bound_port();
+
+    const std::string body = fetch(port, "/broadcaster_status", kProxied);
+    expect_no_raw(body, {"198.51.100.4"});
+    const auto j = nlohmann::json::parse(body);
+    ASSERT_EQ(j["peers"].size(), 2u) << body;
+    EXPECT_EQ(j["peers"][0]["addr"], core::mask_ip_endpoint("198.51.100.4"));
+    EXPECT_EQ(j["peers"][0]["addr"], j["peers"][1]["addr"]);
+    EXPECT_TRUE(is_token(j["peers"][0]["addr"].get<std::string>()));
+    EXPECT_EQ(j["peers"][0]["subver"], "/c2pool/");
+
+    const auto local = nlohmann::json::parse(fetch(port, "/broadcaster_status"));
+    EXPECT_EQ(local["peers"][0]["addr"], "198.51.100.4:7903");
+}
+
+// Fail closed: a caller that does not say who is viewing gets tokens. With
+// only the header-sync provider wired, "peers" and "connected_peers" are both
+// the rows augment_with_coin_sync_status() adds; both are masked.
+TEST(IpMask, BroadcasterStatusDefaultIsMasked)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::LITECOIN);
+    mi.set_coin_sync_status_fn([] { return coin_sync_status(); });
+
+    const auto def = mi.rest_broadcaster_status();
+    EXPECT_EQ(def, mi.rest_broadcaster_status(/*reveal_ips=*/false));
+    expect_no_raw(def.dump(), kCoinRaw);
+    for (const char* arr : {"peers", "connected_peers"}) {
+        ASSERT_EQ(def[arr].size(), 3u) << arr << " " << def.dump();
+        EXPECT_EQ(def[arr][0]["addr"], core::mask_ip_endpoint("203.0.113.9")) << arr;
+        EXPECT_EQ(def[arr][1]["addr"], core::mask_ip_endpoint("seed.example.org")) << arr;
+        EXPECT_EQ(def[arr][2]["addr"], core::mask_ip_endpoint("192.0.2.44")) << arr;
+    }
+    EXPECT_EQ(def["running"], true);
+
+    const auto raw = mi.rest_broadcaster_status(/*reveal_ips=*/true);
+    for (const char* arr : {"peers", "connected_peers"}) {
+        ASSERT_EQ(raw[arr].size(), 3u) << arr;
+        EXPECT_EQ(raw[arr][0]["addr"], "203.0.113.9:9999") << arr;
+        EXPECT_EQ(raw[arr][1]["addr"], "seed.example.org:9999") << arr;
+        EXPECT_EQ(raw[arr][2]["addr"], "192.0.2.44:9999") << arr;
+    }
+}
+
+// /merged_broadcaster_status over real HTTP with a merged manager: the DOGE
+// peer rows are masked for a proxied viewer and raw for a direct local one.
+// The merged-mining path of /broadcaster_status masks the parent coin rows.
+TEST(IpMask, MergedBroadcasterStatusMaskedForProxiedViewer)
+{
+    net::io_context ioc;
+    c2pool::merged::MergedMiningManager mm(ioc);
+    {
+        auto b = std::make_unique<AuxStub>();
+        const auto cfg = b->cfg;
+        mm.add_chain(cfg, std::move(b));
+    }
+    ASSERT_TRUE(mm.has_chains());
+
+    core::WebServer ws(ioc, "127.0.0.1", 0, false);
+    ws.set_stratum_port(0);
+    auto* mi = ws.get_mining_interface();
+    mi->set_merged_mining_manager(&mm);
+    mi->set_doge_peer_info_fn([] { return doge_peer_info(); });
+    mi->set_ltc_peer_info_fn([] { return ltc_peer_info(); });
+    ws.start();
+    const uint16_t port = ws.bound_port();
+
+    const std::string body = fetch(port, "/merged_broadcaster_status", kProxied);
+    expect_no_raw(body, {"203.0.113.21", "2001:db8::22"});
+    const auto j = nlohmann::json::parse(body);
+    ASSERT_EQ(j["peers"].size(), 2u) << body;
+    EXPECT_EQ(j["peers"][0]["addr"], core::mask_ip_endpoint("203.0.113.21"));
+    EXPECT_EQ(j["peers"][1]["addr"], core::mask_ip_endpoint("2001:db8::22"));
+    EXPECT_EQ(j["peers"][0]["subver"], "/Shibetoshi:1.14.9/");
+    EXPECT_EQ(j["peers"][0]["startingheight"], 5000001);
+    EXPECT_TRUE(j["chains"].contains("DOGE")) << body;
+
+    const std::string local_body = fetch(port, "/merged_broadcaster_status");
+    const auto local = nlohmann::json::parse(local_body);
+    EXPECT_EQ(local["peers"][0]["addr"], "203.0.113.21:22556") << local_body;
+    EXPECT_EQ(local["peers"][1]["addr"], "[2001:db8::22]:22556") << local_body;
+    EXPECT_EQ(keys(local), keys(j));
+
+    // The default argument is the masked view.
+    const auto def = mi->rest_merged_broadcaster_status();
+    EXPECT_EQ(def, mi->rest_merged_broadcaster_status(/*reveal_ips=*/false));
+    EXPECT_EQ(def["peers"][0]["addr"], core::mask_ip_endpoint("203.0.113.21"));
+    EXPECT_EQ(mi->rest_merged_broadcaster_status(/*reveal_ips=*/true)["peers"][0]["addr"],
+              "203.0.113.21:22556");
+
+    const std::string parent = fetch(port, "/broadcaster_status", kProxied);
+    expect_no_raw(parent, {"203.0.113.31"});
+    EXPECT_EQ(nlohmann::json::parse(parent)["peers"][0]["addr"],
+              core::mask_ip_endpoint("203.0.113.31"));
+    EXPECT_NE(fetch(port, "/broadcaster_status").find("203.0.113.31:9333"), std::string::npos);
 }
