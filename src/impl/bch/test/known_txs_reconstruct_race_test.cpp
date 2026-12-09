@@ -13,8 +13,10 @@
 //       with -fsanitize=thread this is red on the unlocked code (a data race
 //       on the map) and clean with the lock. In any build it checks that every
 //       insert landed and that the recency sidecar matches the map.
-//   [2] source pins: the lookup sits inside the lock and copies the bodies;
-//       both handlers insert under the lock; the eviction runs under it.
+//   [2] source pins: reconstruct's lookup sits inside the lock and copies
+//       the bodies; both handlers insert under the lock, and every handler
+//       lookup (shares, remember_tx's hash-only path) runs under it, since
+//       the compute thread's eviction erases; the eviction runs under it.
 //
 // HARNESS: plain main()/CHECK; run_known_txs_reconstruct_race_checks() rides
 // the already-allowlisted bch_embedded_block_broadcast_test executable, which
@@ -73,7 +75,7 @@ int g_case_failures = 0;
 constexpr std::size_t kKnownRefs = 64;   // refs the won share names, all known
 constexpr std::size_t kBatches = 120;    // remember_tx messages during the race
 constexpr std::size_t kPerBatch = 25;    // fresh txs per message
-constexpr std::size_t kMaxCalls = 1500;  // bounds reconstruct's log lines
+constexpr std::size_t kMaxCalls = 300;   // bounds reconstruct's log lines
 
 struct StubCommunicator : public core::ICommunicator
 {
@@ -304,22 +306,51 @@ std::string body_from(const std::string& src, const std::string& head)
     return {};
 }
 
-// `inner` comes after `lock_line` and before the '}' that closes the block
-// the lock is declared in.
-bool inside_locked_block(const std::string& body, const std::string& lock_line,
-                         const std::string& inner)
+// The position of the '}' that closes the block a lock at `lock` is declared
+// in (npos if none).
+std::size_t lock_scope_end(const std::string& body, std::size_t lock)
 {
-    const auto lock = body.find(lock_line);
-    const auto use = body.find(inner);
-    if (lock == std::string::npos || use == std::string::npos || use < lock)
-        return false;
     int depth = 0;
     for (std::size_t i = lock; i < body.size(); ++i) {
         if (body[i] == '{') ++depth;
         else if (body[i] == '}' && --depth < 0)
-            return use < i;
+            return i;
+    }
+    return std::string::npos;
+}
+
+// The use at `use` lies after some `lock_line` and before the '}' that closes
+// the block that lock is declared in.
+bool locked_at(const std::string& body, const std::string& lock_line, std::size_t use)
+{
+    for (auto lock = body.find(lock_line); lock != std::string::npos && lock < use;
+         lock = body.find(lock_line, lock + 1)) {
+        const auto end = lock_scope_end(body, lock);
+        if (end != std::string::npos && use < end)
+            return true;
     }
     return false;
+}
+
+// The first `inner` in `body` is under the lock.
+bool inside_locked_block(const std::string& body, const std::string& lock_line,
+                         const std::string& inner)
+{
+    const auto use = body.find(inner);
+    return use != std::string::npos && locked_at(body, lock_line, use);
+}
+
+// Every `inner` in `body` is under the lock; `count` receives how many.
+bool every_use_locked(const std::string& body, const std::string& lock_line,
+                      const std::string& inner, std::size_t& count)
+{
+    count = 0;
+    bool all = true;
+    for (auto use = body.find(inner); use != std::string::npos; use = body.find(inner, use + 1)) {
+        ++count;
+        all = all && locked_at(body, lock_line, use);
+    }
+    return all && count > 0;
 }
 
 const std::string kLock = "std::lock_guard<std::mutex> known_lk(m_known_txs_mutex);";
@@ -347,6 +378,16 @@ void HandlersInsertUnderTheLock()
 {
     for (const char* path : {BCH_PROTOCOL_ACTUAL_SRC, BCH_PROTOCOL_LEGACY_SRC}) {
         const auto src = read_file(path);
+        // Every lookup in the handlers (shares, and remember_tx's hash-only
+        // path) is under the lock: the compute thread's eviction erases.
+        std::size_t finds = 0;
+        CHECK(every_use_locked(src, kLock, "m_known_txs.find(", finds),
+              path << ": every m_known_txs lookup runs under m_known_txs_mutex");
+        CHECK(finds == 2, path << ": the shares and remember_tx lookups (" << finds << ")");
+        const auto shares = body_from(src, "::HANDLER(shares)");
+        REQUIRE(!shares.empty(), "HANDLER(shares) found in " << path);
+        CHECK(inside_locked_block(shares, kLock, "txs.emplace_back(it->second);"),
+              path << ": the shares handler copies the body under the lock");
         const auto body = body_from(src, "::HANDLER(remember_tx)");
         REQUIRE(!body.empty(), "HANDLER(remember_tx) found in " << path);
         CHECK(inside_locked_block(body, kLock, "m_known_txs.emplace(tx_hash"),

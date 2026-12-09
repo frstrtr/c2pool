@@ -93,11 +93,17 @@ protected:
     // Tx-forwarding only; no consensus/mint state. See core/known_txs_eviction.hpp.
     std::deque<uint256> m_known_txs_order;
     // Guards m_known_txs and m_known_txs_order across threads. The remember_tx
-    // handlers insert on the IO thread while reconstruct_won_block reads on the
-    // compute thread (think() -> attempt_verify -> m_on_block_found). Every
-    // write takes it: the remember_tx inserts and the cap eviction. So does
-    // every read made off the IO thread: reconstruct_won_block's tx lookup,
-    // which copies the bodies before it lets go. Lock order: m_tracker_mutex
+    // handlers insert on the IO thread; reconstruct_won_block reads on the
+    // compute thread (think() -> attempt_verify -> m_on_block_found); the cap
+    // eviction runs on the compute thread (clean_tracker). Taken by:
+    //   - every write: the remember_tx inserts and the cap eviction;
+    //   - reconstruct_won_block's lookup, which copies the bodies before it
+    //     lets go;
+    //   - the IO-thread lookups that hold no tracker lock: HANDLER(shares) and
+    //     remember_tx's hash-only path (they race the eviction otherwise).
+    // send_shares and advertise_known_txs read under the shared tracker lock,
+    // which already orders them against the eviction (exclusive tracker lock)
+    // and the inserts run on their own thread. Lock order: m_tracker_mutex
     // first, this second; never take the tracker lock while holding this.
     std::mutex m_known_txs_mutex;
 
@@ -327,18 +333,23 @@ public:
         // released.
         std::vector<coin::Transaction> other_tx_bodies;
         other_tx_bodies.reserve(other_tx_hashes.size());
+        const uint256* missing = nullptr;
         {
             std::lock_guard<std::mutex> known_lk(m_known_txs_mutex);
             for (const auto& th : other_tx_hashes) {
                 auto it = m_known_txs.find(th);
                 if (it == m_known_txs.end()) {
-                    LOG_INFO << "[BCH-POOL] reconstruct: other tx "
-                             << th.GetHex().substr(0, 16)
-                             << " not yet known -> as_block None (nullopt)";
-                    return std::nullopt;
+                    missing = &th;
+                    break;
                 }
                 other_tx_bodies.push_back(it->second);
             }
+        }
+        if (missing) {
+            LOG_INFO << "[BCH-POOL] reconstruct: other tx "
+                     << missing->GetHex().substr(0, 16)
+                     << " not yet known -> as_block None (nullopt)";
+            return std::nullopt;
         }
         for (const auto& tx : other_tx_bodies)
             other_txs.push_back(&tx);
