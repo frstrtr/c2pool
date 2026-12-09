@@ -427,14 +427,24 @@ int main(int argc, char* argv[])
             // --stratum [HOST:]PORT — bind a stratum TCP listener for miners.
             // HOST defaults to 0.0.0.0 (all interfaces). When omitted entirely,
             // stratum is disabled.
-            btc::split_bind_arg(argv[++i], stratum_addr, stratum_port);
+            const std::string ep = argv[++i];
+            if (!btc::split_bind_arg(ep, stratum_addr, stratum_port))
+            {
+                std::cerr << "--stratum malformed (want [HOST:]PORT): " << ep << "\n";
+                return 2;
+            }
         }
         else if (arg == "--http" && i + 1 < argc)
         {
             // --http [HOST:]PORT — bind the H-STATS.944 operator dashboard.
             // HOST defaults to 0.0.0.0. When omitted entirely, the dashboard
             // is disabled (mirrors --stratum).
-            btc::split_bind_arg(argv[++i], http_addr, http_port);
+            const std::string ep = argv[++i];
+            if (!btc::split_bind_arg(ep, http_addr, http_port))
+            {
+                std::cerr << "--http malformed (want [HOST:]PORT): " << ep << "\n";
+                return 2;
+            }
         }
         else if (arg == "--explorer")
         {
@@ -592,7 +602,14 @@ int main(int argc, char* argv[])
             std::make_shared<const cs::ResolvedConfig>(rc),
             c2pool::catalog::C_BTC, path);
         // Apply file-sourced (L1) values into the locals the node consumes.
-        const auto split_hostport = btc::split_bind_arg;
+        // [HOST:]PORT settings: a malformed value stops here with exit code 2.
+        const auto bind_setting = [&rc](const char* key, std::string& h, uint16_t& p) {
+            const std::string v = rc.get_string(key).value_or("");
+            if (btc::split_bind_arg(v, h, p))
+                return true;
+            std::cerr << key << " malformed (want [HOST:]PORT): " << v << "\n";
+            return false;
+        };
         if (rc.file_set("web.port"))          http_port = static_cast<uint16_t>(rc.get_u16("web.port").value_or(http_port));
         if (rc.file_set("web.explorer"))      // --explorer / --no-explorer
             explorer_enabled = rc.get_tri("web.explorer") != cs::TriBool::False;
@@ -610,9 +627,9 @@ int main(int argc, char* argv[])
                                                    core::stratum_http_limits_setting().per_ip);
         // --stratum-tls, -cert, -key and the four TLS limits (stratum.tls_*).
         core::apply_stratum_tls_file_settings(rc, core::stratum_tls_setting());
-        if (rc.file_set("stratum.bind"))      split_hostport(rc.get_string("stratum.bind").value_or(""), stratum_addr, stratum_port);
-        if (rc.file_set("sharechain.listen")) { std::string hh; split_hostport(rc.get_string("sharechain.listen").value_or(""), hh, sharechain_port); }
-        if (rc.file_set("daemon_rpc.endpoint")) split_hostport(rc.get_string("daemon_rpc.endpoint").value_or(""), bitcoind_host, bitcoind_port);
+        if (rc.file_set("stratum.bind") && !bind_setting("stratum.bind", stratum_addr, stratum_port)) return 2;
+        if (rc.file_set("sharechain.listen")) { std::string hh; if (!bind_setting("sharechain.listen", hh, sharechain_port)) return 2; }
+        if (rc.file_set("daemon_rpc.endpoint") && !bind_setting("daemon_rpc.endpoint", bitcoind_host, bitcoind_port)) return 2;
         if (rc.file_set("daemon_rpc.submit_endpoint")) rpc_endpoint = rc.get_string("daemon_rpc.submit_endpoint").value_or(rpc_endpoint);
         if (rc.file_set("daemon_rpc.auth_file"))       rpc_conf_path = rc.get_string("daemon_rpc.auth_file").value_or(rpc_conf_path);
         if (rc.file_set("coin_p2p.discover") && rc.get_string("coin_p2p.discover").value_or("") == "true") coin_p2p_discover = true;
@@ -626,6 +643,10 @@ int main(int argc, char* argv[])
     // --stratum-tls / --stratum-tls-cert / --stratum-tls-key (command line or
     // settings file): a complete set this build supports, whose certificate
     // and key load; else refused here, before anything starts.
+    if (auto bad = core::stratum_tls_bind_error(core::stratum_tls_setting())) {
+        std::cerr << *bad << "\n";   // #965: exit code 2
+        return 2;
+    }
     if (auto why = core::check_stratum_tls_settings(core::stratum_tls_setting())) {
         std::cerr << "c2pool-btc: " << *why << "\n";
         return 1;
