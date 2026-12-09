@@ -264,6 +264,23 @@ if (BUILD_TESTING)
     target_include_directories(v37_owed_retired_refusal_kat PRIVATE ${CMAKE_SOURCE_DIR}/src)
     add_test(NAME v37_owed_retired_refusal_kat COMMAND v37_owed_retired_refusal_kat)
 
+    # OWED RETIRED -- v37_owed_retired_binary_kat
+    #   Runs the BUILT c2pool-v37-btc and c2pool-v37-btc-dash (their paths are
+    #   the arguments) in a scratch cwd/HOME: every start each accepted before
+    #   exits 11 with exactly the refusal line on stderr, prints nothing on
+    #   stdout and creates no file; --help alone exits 0 with the help text.
+    #   add_dependencies orders both binaries before it, so every leg that
+    #   builds the KAT builds them. Listed in BOTH build.yml --target lists.
+    if (NOT WIN32 AND TARGET c2pool-v37-btc AND TARGET c2pool-v37-btc-dash)
+        add_executable(v37_owed_retired_binary_kat v37_owed_retired_binary_kat.cpp)
+        target_compile_features(v37_owed_retired_binary_kat PRIVATE cxx_std_20)
+        target_include_directories(v37_owed_retired_binary_kat PRIVATE ${CMAKE_SOURCE_DIR}/src)
+        add_dependencies(v37_owed_retired_binary_kat c2pool-v37-btc c2pool-v37-btc-dash)
+        add_test(NAME v37_owed_retired_binary_kat
+                 COMMAND v37_owed_retired_binary_kat $<TARGET_FILE:c2pool-v37-btc>
+                                                     $<TARGET_FILE:c2pool-v37-btc-dash>)
+    endif()
+
     # Track A2 / RDWR-OQ2 V37.1 CONSENSUS ACTIVATION — proves the SHIPPED default
     # is now V37.1 (the gate ON under the sybil-neutral Combined rule) via the
     # add-only LaneParams version marker (LaneParams::v37_0()/v37_1()/shipped(),
