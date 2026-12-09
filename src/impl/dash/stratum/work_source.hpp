@@ -551,10 +551,11 @@ public:
     /// submitting miner (stratum username), the pow-hash and the job's block
     /// nbits (8-char BE hex, the header's nBits: the block target the hash was
     /// checked against). main_dash.cpp binds this to
-    /// MiningInterface::record_share_difficulty so the dashboard "Best Share"
-    /// card shows how close DASH solo shares got to net difficulty even when
-    /// no share ever mints onto the sharechain. Display only — never touches
-    /// share/target/payout logic. While unbound this is a no-op.
+    /// dash::dashboard::record_stratum_best_share (Best Share legs only) so the
+    /// dashboard "Best Share" card shows how close DASH solo shares got to net
+    /// difficulty even when no share ever mints onto the sharechain. Display
+    /// only — never touches share/target/payout logic. While unbound this is a
+    /// no-op.
     using ShareDifficultyFn =
         std::function<void(double difficulty, const std::string& miner,
                            const uint256& pow_hash, const std::string& nbits_hex)>;

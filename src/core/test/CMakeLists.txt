@@ -382,6 +382,10 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # the session's authorize deadline: a timer wait armed before a disarm or
     # a re-arm does nothing; passed() for a pending deadline that is due. Same
     # fold-into-core_test reasoning as every TU here.
+    # dash_stratum_best_share_feed_test.cpp: the DASH stratum submit feed
+    # (impl/dash/dashboard_best_share.hpp, header-only over core) raises the
+    # Best Share legs only; the per-miner hashrate ring keeps the share-target
+    # rate. Same fold-into-core_test reasoning as every TU here.
     add_executable(core_test
         accepted_payout_script_test.cpp
         peer_link_rule_test.cpp
@@ -408,6 +412,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         coin_compressor_test.cpp
         coin_registry_symbol_test.cpp
         core_merkle_branches_test.cpp
+        dash_stratum_best_share_feed_test.cpp
         dashboard_hook_wiring_test.cpp
         dual_family_dial_test.cpp
         events_test.cpp

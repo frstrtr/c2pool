@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "PageMining.hpp"
 
+#include "NodeStats.hpp"
 #include "PageEmbedded.hpp"
 
 #include <QFormLayout>
@@ -84,10 +85,9 @@ void PageMining::refresh(ApiClient* api)
 
     api->getJson("/connected_miners",
         [this](const QJsonDocument& doc) {
-            if (!doc.isObject()) return;
-            const auto obj = doc.object();
+            if (!doc.isArray()) return;
             connectedMinersValue_->setText(
-                QString::number(obj.value("total_connected").toInt()));
+                QString::number(c2pool_qt::connectedMinerCount(doc)));
         },
         [](const QString&) { }
     );
@@ -99,22 +99,15 @@ void PageMining::refresh(ApiClient* api)
                 return;
             }
 
-            const auto root = doc.object();
-            acceptedValue_->setText(QString::number(root.value("accepted_shares").toInt()));
-            rejectedValue_->setText(QString::number(root.value("rejected_shares").toInt()));
-
-            const double hashrate = root.value("hashrate").toDouble();
-            hashrateValue_->setText(hashrate > 0
-                ? QString("%1 MH/s").arg(hashrate / 1e6, 0, 'f', 2)
-                : "0.00");
-
-            sharesPerMinValue_->setText(
-                QString::number(root.value("shares_per_minute").toDouble(), 'f', 2));
+            const auto st = c2pool_qt::parseStratumStats(doc.object());
+            acceptedValue_->setText(QString::number(st.accepted));
+            rejectedValue_->setText(QString::number(st.rejected));
+            hashrateValue_->setText(c2pool_qt::formatHashrate(st.hashrate));
+            sharesPerMinValue_->setText(QString::number(st.sharesPerMinute, 'f', 2));
             difficultyValue_->setText(
-                QString::number(root.value("difficulty").toDouble(), 'f', 4));
-
-            const int active = root.value("active_workers").toInt();
-            statusValue_->setText(QString("%1 active worker(s)").arg(active));
+                c2pool_qt::formatDifficultyRange(st.minDifficulty, st.maxDifficulty));
+            statusValue_->setText(QString("%1 of %2 connection(s) active")
+                .arg(st.activeConnections).arg(st.connections));
         },
         [this](const QString& error) {
             statusValue_->setText(error);
