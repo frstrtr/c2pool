@@ -3988,9 +3988,12 @@
         // Load node info for miner configuration (non-blocking, server responds instantly)
         d3.json('../node_info', function(nodeInfo) {
             if (nodeInfo) {
-                // Use configured external_ip, or fall back to browser hostname
-                var host = (nodeInfo.external_ip && nodeInfo.external_ip !== '0.0.0.0')
-                    ? nodeInfo.external_ip : window.location.hostname;
+                // The configured host name, else external_ip, else the
+                // browser's hostname.
+                var host = nodeInfo.external_host
+                    ? nodeInfo.external_host
+                    : (nodeInfo.external_ip && nodeInfo.external_ip !== '0.0.0.0')
+                        ? nodeInfo.external_ip : window.location.hostname;
                 // worker_port 0/absent = this node has no stratum listener
                 // (e.g. c2pool-dash without --stratum): say so, never show
                 // another coin's default port.

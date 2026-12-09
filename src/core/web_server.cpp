@@ -9276,45 +9276,114 @@ static std::string fetch_public_ip()
     return ip;
 }
 
+// An IPv4 or IPv6 address literal (not a host name).
+static bool is_address_literal(const std::string& s)
+{
+    boost::system::error_code ec;
+    boost::asio::ip::make_address(s, ec);
+    return !s.empty() && !ec;
+}
+
+// A configured value that is shown as it is: an address other than 0.0.0.0.
+static bool is_configured_address(const std::string& s)
+{
+    return s != "0.0.0.0" && is_address_literal(s);
+}
+
+std::string MiningInterface::resolve_host_address(const std::string& host)
+{
+    if (host.empty())
+        return {};
+    boost::asio::io_context tmp_ioc;
+    boost::asio::ip::tcp::resolver resolver(tmp_ioc);
+    boost::system::error_code ec;
+    // No AI_ADDRCONFIG: a name is resolved whatever interfaces are up.
+    const auto results = resolver.resolve(host, "0",
+        boost::asio::ip::resolver_base::flags(), ec);
+    if (ec)
+        return {};
+    std::string v6;
+    for (const auto& entry : results) {
+        const auto addr = entry.endpoint().address();
+        if (addr.is_v4())
+            return addr.to_string();
+        if (v6.empty())
+            v6 = addr.to_string();
+    }
+    return v6;
+}
+
 void MiningInterface::set_external_ip_probe(std::function<std::string()> fetch)
 {
     m_ip_probe_fetch = std::move(fetch);
 }
 
+void MiningInterface::set_external_host_resolver(std::function<std::string(const std::string&)> resolve)
+{
+    m_ip_host_resolver = std::move(resolve);
+}
+
 std::string MiningInterface::external_ip() const
 {
-    if (!m_external_ip.empty() && m_external_ip != "0.0.0.0")
+    if (is_configured_address(m_external_ip))
         return m_external_ip;
     std::lock_guard<std::mutex> lk(m_ip_probe->m);
     return m_ip_probe->ip.empty() ? "0.0.0.0" : m_ip_probe->ip;
 }
 
+std::string MiningInterface::external_host() const
+{
+    if (m_external_ip.empty() || is_address_literal(m_external_ip))
+        return {};
+    return m_external_ip;
+}
+
 void MiningInterface::auto_detect_external_info()
 {
-    // Auto-detect public IP if not configured. The thread is detached (the
-    // fetch can block without end) and holds the probe's state, never this
-    // object: from stop_background() on it writes and logs nothing.
-    if (m_external_ip.empty() || m_external_ip == "0.0.0.0") {
-        auto probe = m_ip_probe;
-        auto fetch = m_ip_probe_fetch ? m_ip_probe_fetch : std::function<std::string()>(fetch_public_ip);
-        std::thread([probe, fetch]() {
-            std::string ip, failure;
-            try {
-                ip = fetch();
-            } catch (const std::exception& e) {
-                failure = e.what();
-            }
-            std::lock_guard<std::mutex> lk(probe->m);
-            if (probe->closed)
-                return;
-            if (!ip.empty()) {
-                probe->ip = ip;
-                LOG_INFO << "[AUTO] Public IP detected: " << ip;
-            } else if (!failure.empty()) {
-                LOG_WARNING << "[AUTO] Public IP detection failed: " << failure;
-            }
-        }).detach();
+    // A configured address: nothing to find. A configured host name: its
+    // address, never the probe's. Nothing configured: the public-IP probe.
+    // The thread is detached (the lookup can block without end) and holds
+    // the probe's state, never this object: from stop_background() on it
+    // writes and logs nothing.
+    if (is_configured_address(m_external_ip))
+        return;
+    auto probe = m_ip_probe;
+    const std::string host = external_host();
+    std::function<std::string()> lookup;
+    if (!host.empty()) {
+        auto resolve = m_ip_host_resolver
+            ? m_ip_host_resolver
+            : std::function<std::string(const std::string&)>(resolve_host_address);
+        lookup = [resolve, host] { return resolve(host); };
+    } else {
+        lookup = m_ip_probe_fetch ? m_ip_probe_fetch : std::function<std::string()>(fetch_public_ip);
     }
+    std::thread([probe, lookup, host]() {
+        std::string ip, failure;
+        try {
+            ip = lookup();
+        } catch (const std::exception& e) {
+            failure = e.what();
+        }
+        std::lock_guard<std::mutex> lk(probe->m);
+        if (probe->closed)
+            return;
+        if (!ip.empty())
+            probe->ip = ip;
+        if (!host.empty()) {
+            if (!ip.empty())
+                LOG_INFO << "[AUTO] External host " << host << " resolves to " << ip;
+            else
+                LOG_WARNING << "[AUTO] External host " << host << " does not resolve"
+                            << (failure.empty() ? std::string() : ": " + failure)
+                            << "; external_ip stays 0.0.0.0";
+        } else if (!ip.empty()) {
+            LOG_INFO << "[AUTO] Public IP detected: " << ip;
+        } else {
+            LOG_WARNING << "[AUTO] Public IP detection failed: "
+                        << (failure.empty() ? std::string("no IPv4 address in the answer") : failure);
+        }
+    }).detach();
 
     // Version is set at build time via C2POOL_VERSION from git describe.
     // No runtime GitHub fetch needed (requires HTTPS which we can't do
@@ -9685,6 +9754,9 @@ nlohmann::json MiningInterface::rest_node_info()
     nlohmann::json result = nlohmann::json::object();
     result["version"] = m_pool_version;
     result["external_ip"] = external_ip();
+    // --external-ip given as a host name: the name, beside its address.
+    if (const std::string host = external_host(); !host.empty())
+        result["external_host"] = host;
     result["worker_port"] = m_worker_port;
     result["p2p_port"] = m_p2p_port;
 

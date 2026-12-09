@@ -11,6 +11,9 @@
 //
 // Known gaps are listed per binary; they are reported, not failed, until that
 // binary's lane wires them (then drop the entry).
+//
+// The same scan pins the public-IP probe call (auto_detect_external_info) in
+// every binary, gated on the network plan where the binary has --offline.
 
 #include <gtest/gtest.h>
 
@@ -226,4 +229,43 @@ TEST(DashboardHookWiring, KnownGapsAreCheckedHooks)
     for (const auto& b : kBinaries)
         for (const auto& h : b.known_gaps)
             EXPECT_TRUE(all.count(h)) << b.name << " known gap " << h << " is not a checked hook";
+}
+
+// Every binary runs the public-IP probe on its web MiningInterface
+// (core auto_detect_external_info): with no --external-ip, /node_info
+// external_ip is the probe's answer, and a configured host name is resolved.
+TEST(DashboardHookWiring, EveryBinaryRunsThePublicIpProbe)
+{
+    for (const auto& b : kBinaries)
+        EXPECT_TRUE(sets_hook(wiring_code(b), "auto_detect_external_info"))
+            << b.name << " never calls auto_detect_external_info (/node_info external_ip stays 0.0.0.0)";
+}
+
+// The binaries with --offline run the probe only when their network plan
+// says so (public_ip_probe, false under --offline), and nowhere else.
+TEST(DashboardHookWiring, OfflineBinariesProbeOnlyOnTheirPlan)
+{
+    const std::map<std::string, std::string> gates = {
+        {"dgb",    "if (net_plan.public_ip_probe)"},
+        {"bip110", "if (bip110::coin::plan_network({false, offline, 0, 0}).public_ip_probe)"},
+    };
+    for (const auto& b : kBinaries) {
+        const auto gate = gates.find(b.name);
+        if (gate == gates.end())
+            continue;
+        const std::string code = wiring_code(b);
+        std::size_t calls = 0;
+        for (auto p = code.find("auto_detect_external_info("); p != std::string::npos;
+             p = code.find("auto_detect_external_info(", p + 1))
+            ++calls;
+        EXPECT_EQ(calls, 1u) << b.name;
+        const auto at = code.find(gate->second);
+        ASSERT_NE(at, std::string::npos) << b.name << ": no " << gate->second;
+        std::size_t j = at + gate->second.size();
+        while (j < code.size() && std::isspace(static_cast<unsigned char>(code[j])))
+            ++j;
+        const std::string call = "mi->auto_detect_external_info();";
+        EXPECT_EQ(code.compare(j, call.size(), call), 0)
+            << b.name << ": the statement under " << gate->second << " is not " << call;
+    }
 }

@@ -204,8 +204,9 @@
         d3.json('../node_info', function(nodeInfo) {
             var el = document.getElementById('miner-url');
             if (el) {
-                if (nodeInfo && nodeInfo.external_ip) {
-                    el.textContent = 'stratum+tcp://' + nodeInfo.external_ip + ':' + nodeInfo.worker_port;
+                if (nodeInfo && (nodeInfo.external_host || nodeInfo.external_ip)) {
+                    el.textContent = 'stratum+tcp://' + (nodeInfo.external_host || nodeInfo.external_ip)
+                        + ':' + nodeInfo.worker_port;
                 } else {
                     el.textContent = 'unavailable';
                 }

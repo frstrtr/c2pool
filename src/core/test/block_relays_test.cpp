@@ -2,7 +2,8 @@
 // core::BlockRelays (core/block_relays.hpp): the threads that relay a block
 // taken on an embedded node, and their drain at shutdown. Also the public-IP
 // probe's thread (MiningInterface::auto_detect_external_info), which holds
-// the probe's state and not the MiningInterface.
+// the probe's state and not the MiningInterface, the lookup of a configured
+// host name, and the order of the /node_info external_ip value.
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -288,6 +289,96 @@ TEST(ExternalIpProbe, AnAnswerAfterTheStopIsNotWrittenOrLogged)
     ASSERT_TRUE(within_5s([&] { return answered->load(); }));
     std::this_thread::sleep_for(200ms);
     EXPECT_FALSE(logs.has("Public IP detected"));
+}
+
+// --external-ip given as a host name: /node_info external_ip is the address
+// the name resolves to, external_host the name. "localhost" is resolved from
+// the hosts file: no network.
+TEST(ExternalIpProbe, AConfiguredHostNameShowsItsAddress)
+{
+    core::MiningInterface mi(/*testnet=*/true);
+    auto probes = std::make_shared<std::atomic<int>>(0);
+    mi.set_external_ip_probe([probes] { ++*probes; return std::string("203.0.113.7"); });
+    mi.set_external_ip("localhost");
+    EXPECT_EQ(mi.external_host(), "localhost");
+    EXPECT_EQ(mi.external_ip(), "0.0.0.0");
+    mi.auto_detect_external_info();
+    EXPECT_TRUE(within_5s([&] { return mi.external_ip() == "127.0.0.1"; })) << mi.external_ip();
+    const auto ni = mi.rest_node_info();
+    EXPECT_EQ(ni["external_ip"], "127.0.0.1");
+    EXPECT_EQ(ni["external_host"], "localhost");
+    std::this_thread::sleep_for(100ms);
+    EXPECT_EQ(*probes, 0);
+    EXPECT_EQ(mi.external_ip(), "127.0.0.1");
+}
+
+TEST(ExternalIpProbe, ResolveHostAddressTakesIpv4First)
+{
+    EXPECT_EQ(core::MiningInterface::resolve_host_address("localhost"), "127.0.0.1");
+    EXPECT_EQ(core::MiningInterface::resolve_host_address("127.0.0.1"), "127.0.0.1");
+    EXPECT_EQ(core::MiningInterface::resolve_host_address("::1"), "::1");
+    EXPECT_EQ(core::MiningInterface::resolve_host_address(""), "");
+}
+
+// external_host is in /node_info only for a configured host name.
+TEST(ExternalIpProbe, ExternalHostOnlyForAName)
+{
+    for (const char* v : {"", "0.0.0.0", "198.51.100.1", "2001:db8::1"}) {
+        core::MiningInterface mi(/*testnet=*/true);
+        mi.set_external_ip(v);
+        EXPECT_EQ(mi.external_host(), "") << v;
+        EXPECT_FALSE(mi.rest_node_info().contains("external_host")) << v;
+    }
+}
+
+// /node_info external_ip: the configured address, else the address of the
+// configured host name, else (nothing configured) the probe's, else 0.0.0.0.
+// A configured name that does not resolve shows 0.0.0.0, not the probe's.
+TEST(ExternalIpProbe, TheValueOrder)
+{
+    struct Case {
+        const char* configured;
+        const char* resolved;   // the configured name's lookup answer
+        const char* probed;     // the public-IP probe's answer
+        const char* shown;
+        int lookups;            // name lookups run
+        int probes;             // probes run
+    };
+    const Case cases[] = {
+        {"",             "",          "",            "0.0.0.0",      0, 1},
+        {"",             "",          "203.0.113.7", "203.0.113.7",  0, 1},
+        {"0.0.0.0",      "",          "203.0.113.7", "203.0.113.7",  0, 1},
+        {"198.51.100.1", "192.0.2.5", "203.0.113.7", "198.51.100.1", 0, 0},
+        {"2001:db8::1",  "192.0.2.5", "203.0.113.7", "2001:db8::1",  0, 0},
+        {"pool.example", "192.0.2.5", "203.0.113.7", "192.0.2.5",    1, 0},
+        {"pool.example", "",          "203.0.113.7", "0.0.0.0",      1, 0},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(std::string("configured=\"") + c.configured + "\" resolved=\"" + c.resolved
+                     + "\" probed=\"" + c.probed + "\"");
+        core::MiningInterface mi(/*testnet=*/true);
+        auto probes = std::make_shared<std::atomic<int>>(0);
+        auto lookups = std::make_shared<std::atomic<int>>(0);
+        auto asked = std::make_shared<std::string>();
+        const std::string probed = c.probed, resolved = c.resolved;
+        mi.set_external_ip_probe([probes, probed] { ++*probes; return probed; });
+        mi.set_external_host_resolver([lookups, asked, resolved](const std::string& host) {
+            *asked = host;
+            ++*lookups;
+            return resolved;
+        });
+        mi.set_external_ip(c.configured);
+        mi.auto_detect_external_info();
+        if (c.lookups + c.probes > 0)
+            ASSERT_TRUE(within_5s([&] { return *lookups + *probes > 0; }));
+        std::this_thread::sleep_for(200ms);
+        EXPECT_EQ(mi.external_ip(), c.shown);
+        EXPECT_EQ(mi.rest_node_info()["external_ip"], c.shown);
+        EXPECT_EQ(*lookups, c.lookups);
+        EXPECT_EQ(*probes, c.probes);
+        if (c.lookups > 0)
+            EXPECT_EQ(*asked, c.configured);
+    }
 }
 
 } // namespace

@@ -3052,6 +3052,9 @@ int main(int argc, char* argv[])
             });
         }
         mi->set_p2p_port(effective_p2p_port);
+        // /node_info external_ip: the core public-IP probe (one lookup on a
+        // detached thread, as main_ltc / main_dash).
+        mi->auto_detect_external_info();
 
         // PA/PB: surface the merged-mining manager on the dashboard /merged
         // endpoints (mirror main_ltc :6251). null absent --merged.

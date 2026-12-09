@@ -2503,6 +2503,10 @@ int run_node(const core::CoinParams& params, bool testnet,
         // sharechain listen (--sharechain-port aware, 5024 default) -> p2p_port.
         mi->set_worker_port(stratum_port);
         mi->set_p2p_port(effective_p2p_port);
+        // /node_info external_ip: the core public-IP probe (one lookup on a
+        // detached thread, as main_ltc / main_dash); off under --offline.
+        if (net_plan.public_ip_probe)
+            mi->auto_detect_external_info();
 
         // Cross-coin dashboard parity: serve the shared refined web-static
         // dashboard over --http (same UI as LTC/DASH). NULL IMiningNode here

@@ -389,8 +389,10 @@
         if (p.connect !== true || !ni) return null;
         var port = Number(ni.worker_port);
         if (!(port > 0 && port < 65536)) return null;
-        var host = (typeof ni.external_ip === 'string' && ni.external_ip && ni.external_ip !== '0.0.0.0')
-            ? ni.external_ip : window.location.hostname;
+        var host = (typeof ni.external_host === 'string' && ni.external_host)
+            ? ni.external_host
+            : (typeof ni.external_ip === 'string' && ni.external_ip && ni.external_ip !== '0.0.0.0')
+                ? ni.external_ip : window.location.hostname;
         var u = 'stratum+tcp://' + host + ':' + port;
         return STRATUM_RE.test(u) ? u : null;
     }
