@@ -13,15 +13,31 @@
 //       IO-phase post (after `boost::asio::post(*m_context`);
 //   [5] node.cpp: evict_known_txs_io_phase() applies m_max_known_txs to
 //       m_known_txs / m_known_txs_order;
-//   [6] node.cpp: prune_shares() holds no evictor.
+//   [6] node.cpp: prune_shares() holds no evictor;
+//   [7] a real node: the IO thread learns txs and runs the IO-phase evictor
+//       while another thread registers template txs (register_template_txs,
+//       as the stratum thread does); the cap holds, the newest template's txs
+//       stay, and nothing races (run this target under ASan/TSan as well).
 //
 // Rides bip110_peer_info_snapshot_kat (BIP110_POOL_NODE_SRC); its main() calls
 // run_bip110_known_txs_cap_checks().
 // ---------------------------------------------------------------------------
 
 #include "../known_txs_retention.hpp"
+#include "../node.hpp"
 
+#include <btclibs/util/strencodings.h>
+#include <core/hash.hpp>
+#include <core/pack.hpp>
 #include <core/uint256.hpp>
+
+#include <boost/asio.hpp>
+
+#include <atomic>
+#include <future>
+#include <memory>
+#include <thread>
+#include <vector>
 
 #include <cstdint>
 #include <cstdio>
@@ -78,6 +94,47 @@ std::string node_src()
     std::stringstream ss;
     ss << in.rdbuf();
     return ss.str();
+}
+
+// [7]: the node as main_bip110 builds it (NodeImpl is a virtual base: the
+// most-derived class constructs it with the io_context).
+struct CapNode : public bip110::pool::Node
+{
+    CapNode(boost::asio::io_context* ctx, bip110::pool::Config* cfg)
+        : bip110::pool::NodeImpl(ctx, cfg), bip110::pool::Node(ctx, cfg) {}
+
+    // As the remember_tx handler stores a tx it did not know (IO thread).
+    void learn_tx(const bip110::coin::MutableTransaction& tx)
+    {
+        const uint256 h = Hash(pack(bip110::coin::TX_WITH_WITNESS(tx)).get_span());
+        if (!this->m_known_txs.contains(h)) {
+            this->m_known_txs.emplace(h, bip110::coin::Transaction(tx));
+            this->m_known_txs_order.push_back(h);
+        }
+    }
+    std::size_t known() const { return this->m_known_txs.size(); }
+    bool knows(const uint256& h) const { return this->m_known_txs.contains(h); }
+};
+
+bip110::coin::MutableTransaction tx_n(uint32_t n)
+{
+    bip110::coin::MutableTransaction tx;
+    tx.version = 2;
+    tx.locktime = n;
+    bip110::coin::TxIn in;
+    in.prevout.hash = uint256(static_cast<uint64_t>(n) + 1);
+    in.prevout.index = n;
+    in.sequence = 0xffffffff;
+    tx.vin.push_back(in);
+    bip110::coin::TxOut out;
+    out.value = 1000 + n;
+    tx.vout.push_back(out);
+    return tx;
+}
+
+uint256 hash_of(const bip110::coin::MutableTransaction& tx)
+{
+    return Hash(pack(bip110::coin::TX_WITH_WITNESS(tx)).get_span());
 }
 
 } // namespace
@@ -145,6 +202,60 @@ int run_bip110_known_txs_cap_checks()
         kexpect("[6] prune_shares() holds no evictor",
                 !body.empty() && body.find("evict_known_txs_to_cap") == std::string::npos
                     && body.find("enforce_known_txs_cap") == std::string::npos);
+    }
+    {
+        // [7] Concurrency on a real node. The data dir is the private one the
+        // peer_info KAT's main() sets.
+        constexpr std::size_t kNodeCap = 64;
+        constexpr uint32_t kRounds = 300;
+        boost::asio::io_context ioc;
+        auto guard = boost::asio::make_work_guard(ioc);
+        std::thread io([&ioc] { ioc.run(); });
+        bip110::pool::Config cfg;
+        auto node = std::make_shared<CapNode>(&ioc, &cfg);
+        node->set_cache_limits(10000, kNodeCap, 10000);
+
+        std::atomic<bool> stop{false};
+        std::vector<uint256> last_template;
+        std::thread stratum([&] {
+            for (uint32_t r = 0; r < kRounds; ++r) {
+                nlohmann::json txs = nlohmann::json::array();
+                std::vector<uint256> hashes;
+                for (uint32_t k = 0; k < 3; ++k) {
+                    const auto tx = tx_n(1'000'000 + r * 3 + k);
+                    txs.push_back({{"data", HexStr(pack(bip110::coin::TX_WITH_WITNESS(tx)).get_span())}});
+                    hashes.push_back(hash_of(tx));
+                }
+                node->register_template_txs(uint256(static_cast<uint64_t>(r) + 7), txs);
+                last_template = hashes;
+            }
+        });
+        for (uint32_t r = 0; r < kRounds; ++r) {
+            std::promise<void> done;
+            boost::asio::post(ioc, [&, r] {
+                for (uint32_t k = 0; k < 10; ++k)
+                    node->learn_tx(tx_n(r * 10 + k));
+                node->evict_known_txs_io_phase();
+                done.set_value();
+            });
+            done.get_future().wait();
+        }
+        stratum.join();
+        std::promise<std::pair<std::size_t, bool>> fin;
+        boost::asio::post(ioc, [&] {
+            node->evict_known_txs_io_phase();
+            bool kept = true;
+            for (const auto& h : last_template)
+                kept = kept && node->knows(h);
+            fin.set_value({node->known(), kept});
+        });
+        const auto [size, kept] = fin.get_future().get();
+        std::printf("      node cache: %zu tx(s), cap %zu\n", size, kNodeCap);
+        kexpect("[7] with template txs registered concurrently, the IO-phase pass holds the cap", size <= kNodeCap);
+        kexpect("[7] the newest template's txs stay (the retention window owns them)", kept);
+        guard.reset();
+        ioc.stop();
+        io.join();
     }
     return g_kfail;
 }
