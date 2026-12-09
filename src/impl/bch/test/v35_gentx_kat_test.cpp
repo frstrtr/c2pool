@@ -23,7 +23,10 @@
 //       passes verify_share(); with another byte it does not.
 //   JobStaleInfoReachesTheMintedShare  (#2250) a real BCHWorkSource job that
 //       announces orphan (253) gives a minted share that carries 253, commits
-//       to the job's ref_hash and passes verify_share(); see the case.
+//       to the job's ref_hash and passes verify_share(). A solve on a job
+//       built before a peer share became best is dead on arrival, and the
+//       next job announces it as doa (254), not orphan (253); a solve after
+//       the BCH block changed is dead on arrival too. See the case.
 //
 // HARNESS: plain int main()/CHECK. Runs from the already-allowlisted
 // bch_embedded_block_broadcast_test executable (run_v35_gentx_kat_checks()).
@@ -489,10 +492,17 @@ constexpr uint16_t kJobDonation  = 66;           // the author donation (u16), o
 //   mints with create_local_share from the job's coinbase bytes (has_frozen).
 // Checked: the minted share carries 253, its fields give the ref_hash the
 // job's coinbase commits to, and verify_share() accepts it. The next job,
-// built on that share, announces none. A solve whose header builds on the
-// work source's tip is on time; after the BCH tip moves, a solve on the old
-// job is dead on arrival (header bytes 4..36 against the new tip), and the
-// next job, its share being off the best chain, announces doa (254).
+// built on that share, announces none. The DOA rule is the BCH oracle's
+// on_time (p2poolBCH@6603b79 work.py:730, new_work_event :294-302):
+//   - a solve on the job's previous share (still best) and BCH block (still
+//     the tip) is on time;
+//   - a peer share becomes best after a job on our share, the BCH block
+//     unchanged: a solve on that job is dead on arrival, and the next job,
+//     on the peer share, announces it as doa (254), not orphan (253);
+//   - the BCH tip moves after a job on the best share, the best share
+//     unchanged: a solve on that job is dead on arrival (header bytes 4..36
+//     against the new tip); our share carrying the doa is on top of the best
+//     share, so the next job announces none.
 //
 // Real: BCHWorkSource (template, coinbase, frozen fields, mining_submit),
 // LocalStaleLedger, job_stale_info, solve_is_doa, create_local_share,
@@ -501,9 +511,10 @@ constexpr uint16_t kJobDonation  = 66;           // the author donation (u16), o
 // that pool_entrypoint.hpp's hooks make, with the same arguments (those
 // hooks are lambdas inside standup_pool_run, which needs the embedded
 // daemon). They take no tracker lock, and the share target is pinned to an
-// easy one, as BCH_DEMO_SHARE_BITS pins it. The JobSnapshot is filled as
-// core::StratumServer fills it from the job (send_notify_work's job entry,
-// then the submit snapshot).
+// easy one, as BCH_DEMO_SHARE_BITS pins it. The node's best share
+// (node.best_share_hash()) is a variable the case sets, as think() would. The
+// JobSnapshot is filled as core::StratumServer fills it from the job
+// (send_notify_work's job entry, then the submit snapshot).
 void JobStaleInfoReachesTheMintedShare()
 {
     const auto payout = unhex(X_SCRIPT);
@@ -618,9 +629,13 @@ void JobStaleInfoReachesTheMintedShare()
             return r;
         });
 
+    // The node's best share (node.best_share_hash()): the job's previous
+    // share until the case moves it, as think() would.
+    uint256 best = prev;
+
     // pool_entrypoint.hpp create_share_fn: the header fields (the previous
-    // block copied from bytes 4..36), the DOA verdict against the work
-    // source's tip, the job's frozen byte, the mint, the ledger record.
+    // block copied from bytes 4..36), the best share and the DOA verdict, the
+    // job's frozen byte, the mint, the ledger record.
     std::vector<bool> doa_verdicts;   // one per submit that reached create_share_fn
     std::vector<uint256> minted;
     ws.set_create_share_fn(
@@ -640,7 +655,9 @@ void JobStaleInfoReachesTheMintedShare()
             min_header.m_bits      = le32(72);
             min_header.m_nonce     = le32(76);
 
+            const uint256 best_now = best;
             const bool solve_doa = bch::mint::solve_is_doa(
+                job.prev_share_hash, best_now,
                 min_header.m_previous_block, ws.get_current_gbt_prevhash());
             doa_verdicts.push_back(solve_doa);
             const auto job_stale = static_cast<bch::StaleInfo>(job.frozen_ref.stale_info);
@@ -676,58 +693,68 @@ void JobStaleInfoReachesTheMintedShare()
             return h;
         });
 
-    // The job, built on our previous share.
+    // A job built on `on` (BCHWorkSource), and the snapshot core::StratumServer
+    // hands to mining_submit for it. Empty coinb1: the work source built none.
     const std::string en1 = "00000000";
-    const auto cbr = ws.build_connection_coinbase(prev, en1, payout, {});
-    REQUIRE(!cbr.coinb1.empty() && cbr.snapshot.has_header, "the work source built no job");
-    const core::stratum::RefHashResult& fr = cbr.snapshot.frozen_ref;
+    struct Issued { core::stratum::JobSnapshot job; std::string ntime; };
+    auto issue = [&](const uint256& on) -> Issued {
+        Issued out;
+        const auto c = ws.build_connection_coinbase(on, en1, payout, {});
+        if (c.coinb1.empty() || !c.snapshot.has_header)
+            return out;
+        const core::stratum::RefHashResult& r = c.snapshot.frozen_ref;
+        core::stratum::JobSnapshot& j = out.job;
+        j.coinb1          = c.coinb1;
+        j.coinb2          = c.coinb2;
+        j.gbt_prevhash    = c.snapshot.gbt_prevhash;
+        j.nbits           = c.snapshot.block_nbits_hex;
+        j.version         = c.snapshot.header_version;
+        j.merkle_branches = c.snapshot.merkle_branches;
+        j.tx_data         = c.snapshot.tx_data;
+        j.prev_share_hash = on;
+        j.subsidy         = c.snapshot.subsidy;
+        j.share_bits      = core::stratum::pool_share_bits(r.bits, ws.get_share_bits());
+        j.share_max_bits  = core::stratum::pool_share_bits(r.max_bits, ws.get_share_max_bits());
+        j.block_nbits     = "03000001";   // a block target no hash meets: the share arm
+        j.frozen_ref      = r;
+        j.stale_info      = r.stale_info;
+        j.has_payout      = true;
+        j.payout_script   = payout;
+        char ntime[9];
+        std::snprintf(ntime, sizeof ntime, "%08x", static_cast<unsigned>(c.snapshot.curtime));
+        out.ntime = ntime;
+        return out;
+    };
+    // Submits until one solve meets the share target and reaches create_share_fn.
+    auto submit = [&](const Issued& j, const char* en2, uint32_t first_nonce) {
+        const size_t before = doa_verdicts.size();
+        for (uint32_t n = first_nonce; n < first_nonce + 256 && doa_verdicts.size() == before; ++n) {
+            char nonce[9];
+            std::snprintf(nonce, sizeof nonce, "%08x", static_cast<unsigned>(n));
+            (void)ws.mining_submit(X_L, "job-2250", en1, en2, j.ntime, nonce, "rid", {}, &j.job);
+        }
+        return doa_verdicts.size() == before + 1;
+    };
+
+    // The job, built on our previous share.
+    const Issued first = issue(prev);
+    REQUIRE(!first.job.coinb1.empty(), "the work source built no job");
+    const core::stratum::RefHashResult& fr = first.job.frozen_ref;
     CHECK(fr.stale_info == static_cast<uint8_t>(bch::StaleInfo::orphan),
           "the job announces our orphan (253), got " << int(fr.stale_info));
     CHECK(fr.bits == kJobShareBits, "the job's share bits are ref_hash_fn's");
     REQUIRE(!fr.ref_hash.IsNull(), "the job has no ref_hash");
     // coinb1 ends with OP_RETURN PUSH_40 ref_hash; the 8-byte nonce slot follows.
-    const auto cb1 = unhex(cbr.coinb1);
+    const auto cb1 = unhex(first.job.coinb1);
     REQUIRE(cb1.size() > 34, "coinb1 holds no commitment");
     CHECK(cb1[cb1.size() - 34] == 0x6a && cb1[cb1.size() - 33] == 0x28, "the commitment output");
     CHECK(std::equal(fr.ref_hash.data(), fr.ref_hash.data() + 32, cb1.end() - 32),
           "the job's coinbase commits to its ref_hash");
 
-    // The snapshot core::StratumServer hands to mining_submit for this job.
-    core::stratum::JobSnapshot job;
-    job.coinb1          = cbr.coinb1;
-    job.coinb2          = cbr.coinb2;
-    job.gbt_prevhash    = cbr.snapshot.gbt_prevhash;
-    job.nbits           = cbr.snapshot.block_nbits_hex;
-    job.version         = cbr.snapshot.header_version;
-    job.merkle_branches = cbr.snapshot.merkle_branches;
-    job.tx_data         = cbr.snapshot.tx_data;
-    job.prev_share_hash = prev;
-    job.subsidy         = cbr.snapshot.subsidy;
-    job.share_bits      = core::stratum::pool_share_bits(fr.bits, ws.get_share_bits());
-    job.share_max_bits  = core::stratum::pool_share_bits(fr.max_bits, ws.get_share_max_bits());
-    job.block_nbits     = "03000001";   // a block target no hash meets: the share arm
-    job.frozen_ref      = fr;
-    job.stale_info      = fr.stale_info;
-    job.has_payout      = true;
-    job.payout_script   = payout;
-
-    char ntime[9];
-    std::snprintf(ntime, sizeof ntime, "%08x", static_cast<unsigned>(cbr.snapshot.curtime));
-    // Submits until one solve meets the share target and reaches create_share_fn.
-    auto submit = [&](const char* en2, uint32_t first_nonce) {
-        const size_t before = doa_verdicts.size();
-        for (uint32_t n = first_nonce; n < first_nonce + 256 && doa_verdicts.size() == before; ++n) {
-            char nonce[9];
-            std::snprintf(nonce, sizeof nonce, "%08x", static_cast<unsigned>(n));
-            (void)ws.mining_submit(X_L, "job-2250", en1, en2, ntime, nonce, "rid", {}, &job);
-        }
-        return doa_verdicts.size() == before + 1;
-    };
-
-    REQUIRE(submit("00000000", 0), "no solve met the share target in 256 nonces");
+    REQUIRE(submit(first, "00000000", 0), "no solve met the share target in 256 nonces");
     REQUIRE(minted.size() == 1, "create_share_fn minted no share");
     const uint256 created = minted[0];
-    CHECK(!doa_verdicts[0], "a solve on the job's BCH block, still the tip, is on time");
+    CHECK(!doa_verdicts[0], "a solve on the best share and the BCH tip the job was built on is on time");
 
     bool ran = false;
     tracker.chain.get_share(created).invoke([&](auto* obj) {
@@ -770,29 +797,65 @@ void JobStaleInfoReachesTheMintedShare()
     });
     CHECK(ran, "the minted share is not a v35 share");
 
-    // The next job, on our share that announces the orphan, announces none.
-    const auto next = ws.build_connection_coinbase(created, en1, payout, {});
-    REQUIRE(!next.coinb1.empty(), "the work source built no job on our share");
-    CHECK(next.snapshot.frozen_ref.stale_info == 0,
+    // think() elects our share. The next job, on it, announces none: the
+    // orphan is announced.
+    best = created;
+    const Issued on_ours = issue(created);
+    REQUIRE(!on_ours.job.coinb1.empty(), "the work source built no job on our share");
+    CHECK(on_ours.job.frozen_ref.stale_info == 0,
           "the orphan is announced: the next job announces none, got "
-          << int(next.snapshot.frozen_ref.stale_info));
+          << int(on_ours.job.frozen_ref.stale_info));
 
-    // The BCH tip moves: a solve on the old job is dead on arrival.
+    // A peer share on ours becomes best after that job; the BCH block is
+    // unchanged. A solve on the job is dead on arrival (work.py:302).
+    const uint256 peer = row_hash(2251);
+    {
+        auto* s = new bch::PaddingBugfixShare(peer, created);
+        s->m_bits = B1;
+        s->m_max_bits = B1;
+        s->m_desired_version = 35;
+        s->m_address.m_data.assign(X_L.begin(), X_L.end());
+        s->m_min_header.m_bits = kBlockBits;
+        tracker.chain.get_share(created).invoke([&](auto* c) {
+            s->m_absheight = c->m_absheight + 1;
+            s->m_timestamp = c->m_timestamp + 1;
+            s->m_abswork   = c->m_abswork;
+        });
+        tracker.add(s);
+    }
+    best = peer;
+    CHECK(ws.get_current_gbt_prevhash() == on_ours.job.gbt_prevhash, "the BCH tip is still the job's block");
+    REQUIRE(submit(on_ours, "00000001", 0x1000), "no solve on our share's job met the share target in 256 nonces");
+    CHECK(doa_verdicts.back(), "a solve on a job built before a peer share became best is dead on arrival");
+    REQUIRE(minted.size() == 2, "create_share_fn minted no share on our share's job");
+
+    // That share is a sibling of the peer share, off the best chain: the next
+    // job, on the peer share, announces it as doa (254), not orphan (253).
+    const Issued on_peer = issue(peer);
+    REQUIRE(!on_peer.job.coinb1.empty(), "the work source built no job on the peer share");
+    CHECK(on_peer.job.frozen_ref.stale_info != static_cast<uint8_t>(bch::StaleInfo::orphan),
+          "a share that lost to a peer share that became best after its job is no orphan (253)");
+    CHECK(on_peer.job.frozen_ref.stale_info == static_cast<uint8_t>(bch::StaleInfo::doa),
+          "the next job announces the doa (254), got " << int(on_peer.job.frozen_ref.stale_info));
+
+    // The BCH tip moves after that job; the best share is unchanged. A solve
+    // on the job is dead on arrival (work.py:296-300).
     const auto& tip = blocks.back();
     const auto newer = bch::test::synth_chain(headers.params(), tip.height, tip.hash,
                                               tip.block.m_timestamp, 1, 30, /*salt=*/51);
     REQUIRE(headers.add_headers(bch::test::headers_of(newer)) == 1, "the BCH tip did not move");
     CHECK(ws.get_current_gbt_prevhash() == newer.back().hash.GetHex(), "the work source's tip is the new block");
-    REQUIRE(submit("00000001", 0x1000), "no solve on the old job met the share target in 256 nonces");
-    CHECK(doa_verdicts.back(), "a solve on the old job after the BCH block changed is dead on arrival");
+    CHECK(best == on_peer.job.prev_share_hash, "the best share is still the job's previous share");
+    REQUIRE(submit(on_peer, "00000002", 0x2000), "no solve on the peer share's job met the share target in 256 nonces");
+    CHECK(doa_verdicts.back(), "a solve on the job after the BCH block changed is dead on arrival");
+    CHECK(minted.size() == 3, "create_share_fn minted no share on the peer share's job");
 
-    // That DOA share is a sibling of our share, off the best chain: the next
-    // job on our share announces it as doa (254); the orphan is announced.
-    REQUIRE(minted.size() == 2, "create_share_fn minted no share on the old job");
-    const auto after_doa = ws.build_connection_coinbase(created, en1, payout, {});
-    REQUIRE(!after_doa.coinb1.empty(), "the work source built no job on our share");
-    CHECK(after_doa.snapshot.frozen_ref.stale_info == static_cast<uint8_t>(bch::StaleInfo::doa),
-          "the next job announces the doa (254), got " << int(after_doa.snapshot.frozen_ref.stale_info));
+    // Our share carrying the doa sits on top of the best share (on chain,
+    // election pending): the next job announces none.
+    const Issued after = issue(peer);
+    REQUIRE(!after.job.coinb1.empty(), "the work source built no job on the new BCH block");
+    CHECK(after.job.frozen_ref.stale_info == 0,
+          "the doa is announced: the next job announces none, got " << int(after.job.frozen_ref.stale_info));
 }
 
 void run_case(const char* name, void (*fn)())

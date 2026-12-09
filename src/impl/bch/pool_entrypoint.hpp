@@ -412,10 +412,12 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             settle_timer->expires_after(std::chrono::seconds(60));
             settle_timer->async_wait(*settle_fn);
             try {
+                // The best share is read before the tracker lock is taken:
+                // best_share_hash() reads the tracker itself.
+                const uint256 best = node.best_share_hash();
                 std::shared_lock<std::shared_mutex> lk(node.tracker_mutex(), std::try_to_lock);
                 if (!lk.owns_lock())
                     return;
-                const uint256 best = node.best_share_hash();
                 stale_ledger->settle(node.tracker().chain, best);
             } catch (const std::exception& e) {
                 LOG_WARNING << "[BCH-POOL] stale ledger settle: " << e.what();
@@ -736,13 +738,16 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             min_header.m_bits      = read_le32(header_80b.data() + 72);
             min_header.m_nonce     = read_le32(header_80b.data() + 76);
 
-            // #2250: dead on arrival when the BCH block changed since the job
-            // (p2pool-merged-v36's parent_block_event rule; the BCH oracle
-            // also counts a new best share, see stale_report.hpp): the block
-            // the solved header builds on is not the work source's current
-            // tip. Read before the tracker lock is taken (the chain has its
-            // own lock).
+            // #2250: dead on arrival when there is new work since the job (the
+            // BCH oracle's on_time, p2poolBCH work.py:730; see
+            // stale_report.hpp): the job's previous share is no longer the
+            // best share, or the block the solved header builds on is no
+            // longer the work source's tip. Both are read before the tracker
+            // lock is taken: best_share_hash() reads the tracker itself, and
+            // the header chain has its own lock.
+            const uint256 best_now = node.best_share_hash();
             const bool solve_doa = bch::mint::solve_is_doa(
+                job.prev_share_hash, best_now,
                 min_header.m_previous_block, stale_work_source->get_current_gbt_prevhash());
             // The byte the job's ref_hash committed to; the share carries it.
             const auto job_stale = static_cast<StaleInfo>(job.frozen_ref.stale_info);

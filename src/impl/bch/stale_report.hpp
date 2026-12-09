@@ -6,22 +6,28 @@
 // (share_info stale_info), for every BCH share version. Port of the LTC
 // ledger (src/impl/ltc/stale_report.hpp, #2396); issue #2250.
 //
-// ORACLE: p2pool work.py (my_share_hashes, get_stale_counts, get_work).
+// ORACLE: p2poolBCH@6603b79 work.py (my_share_hashes, get_stale_counts,
+// get_work, got_response).
 //   - Every share the node mints is remembered (my_share_hashes). A share
 //     whose solve was not on time (dead on arrival) is also remembered in
 //     my_doa_share_hashes.
-//   - DOA rule used here: p2pool-merged-v36 work.py:3499-3508 on a PERSIST
-//     network (parent_block_event). A solve is dead on arrival when the BCH
-//     block changed between the job and the solve. A new best share does not
-//     make a solve DOA.
-//   - Divergence from the BCH oracle, p2poolBCH@6603b79 work.py:294-302 and
-//     :730: there on_time counts new_work_event, which fires when
-//     best_share_var changes and when merged work changes, and there is no
-//     PERSIST branch. A share that loses because a peer share became best
-//     after its job is recorded as orphan (253) here; the BCH oracle records
-//     it as doa (254). Only the 253/254 split differs: orphans + doas from
-//     stale_counts() is still the number of the node's shares off the best
-//     chain (not_in_chain).
+//   - DOA rule, the BCH oracle's: on_time = new_work_event.times == lp_count
+//     (work.py:730; lp_count is read when the job is built, :657). A solve is
+//     dead on arrival when new_work_event fired between the job and the
+//     solve. It fires (:294-302) when:
+//       * the best share changes (best_share_var, :302). node.py:325-331
+//         set_best_share re-elects it on every new share (node.py:47), on
+//         every new BCH work (node.py:252) and after each tracker clean
+//         (node.py:395);
+//       * the work's previous_block, version or bits change, or its
+//         transaction list stops being empty (:296-300). A new BCH block alone
+//         counts: compute_work (:268-291) gives it a new previous_block;
+//       * merged work changes (:301; BCH has no merged work).
+//     The rule (solve_is_doa) compares what those events track: the job's
+//     previous share against the best share now, and the solved header's
+//     previous block against the work source's tip now.
+//   - A share that loses because a peer share became best after its job is
+//     therefore doa (254), not orphan (253).
 //   - At job time (get_work) the node counts how many of its shares are NOT
 //     on the best chain (get_stale_counts) and compares that with how many of
 //     its on-chain shares already announced a stale event:
@@ -104,17 +110,41 @@ inline StaleInfo next_stale_info(const StaleTally& t)
     return StaleInfo::none;
 }
 
-/// The DOA rule this node uses (p2pool-merged-v36 work.py:3499-3508,
-/// parent_block_event on a PERSIST network): a solve is dead on arrival when
-/// the BCH block changed between the job and the solve. This is not the BCH
-/// oracle's rule, which also counts a new best share or new merged work (see
-/// the header). `job_prev_block` is the previous-block hash of the header the
-/// miner solved: header bytes 4..36, copied as they are (create_share_fn's
-/// memcpy). `current_prev_block_hex` is the work source's current tip
-/// (get_current_gbt_prevhash, display hex). No current tip (empty): no
-/// evidence, on time.
-inline bool solve_is_doa(const uint256& job_prev_block, const std::string& current_prev_block_hex)
+/// The BCH oracle's on_time, negated (p2poolBCH@6603b79 work.py:730): a solve
+/// is dead on arrival when there is new work since its job. c2pool keeps no
+/// count of new_work_event, so the rule compares the two values whose changes
+/// fire it (work.py:296-302):
+///   - `job_prev_share`, the job's previous share (the best share when the
+///     job was built), against `best_share`, the node's best share now
+///     (node.best_share_hash(), read with no tracker lock held);
+///   - `job_prev_block`, the previous block of the header the miner solved
+///     (header bytes 4..36, copied as they are: create_share_fn's memcpy),
+///     against `current_prev_block_hex`, the work source's tip now
+///     (get_current_gbt_prevhash, display hex).
+/// The job's version, bits and transactions change only with its previous
+/// block: BCHWorkSource rebuilds the template when the tip moves (nothing
+/// bumps its work generation on BCH). If a mempool roll is ever wired to
+/// rebuild it, the oracle's "transactions stop being empty" event
+/// (work.py:299) is not counted here.
+///
+/// Differences from the oracle's count:
+///   - A change that comes back before the solve (best share A -> B -> A, or
+///     the BCH tip X -> Y -> X) is two events there, so dead on arrival; here
+///     it is on time.
+///   - The oracle's punish re-fire (node.py:328-329, an event with the best
+///     share unchanged) has no counterpart: c2pool's think does not re-issue
+///     work on it.
+///   - A null `best_share` or an empty tip is no evidence (on time).
+///     best_share_hash() may answer ZERO while the tracker is busy and no
+///     verified best share is known, and the share chain does not go from
+///     shares back to none.
+inline bool solve_is_doa(const uint256& job_prev_share, const uint256& best_share,
+                         const uint256& job_prev_block, const std::string& current_prev_block_hex)
 {
+    // The best share changed (work.py:302).
+    if (!best_share.IsNull() && best_share != job_prev_share)
+        return true;
+    // The BCH block changed (work.py:296-300).
     if (current_prev_block_hex.empty())
         return false;
     uint256 current;
@@ -174,7 +204,7 @@ public:
     /// from every counter, so they count neither way).
     static constexpr std::size_t kMaxPending = 1024;
 
-    /// Every local mint; `doa` = solved after the BCH block changed;
+    /// Every local mint; `doa` = the solve was not on time (solve_is_doa);
     /// `announced` = the stale_info byte the share carries.
     void record_mint(const uint256& hash, bool doa, StaleInfo announced)
     {
