@@ -21,6 +21,7 @@
 
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -275,16 +276,28 @@ TEST(DashboardHookWiring, EveryBinaryProbesOnceUnderItsGate)
         const auto set_at = code.find("set_external_ip(");
         EXPECT_NE(set_at, std::string::npos) << b.name << " never passes --external-ip to set_external_ip";
         EXPECT_LT(set_at, call_at) << b.name << ": set_external_ip comes after the probe call";
-        if (gate->second.empty())
+        if (gate->second.empty()) {
+            // Not under a condition: before the call's receiver
+            // (mi->, web_server.get_mining_interface()->) no `if (...)` ends.
+            std::size_t k = call_at;
+            while (k > 0 && (is_ident(code[k - 1]) || std::strchr(".->()", code[k - 1]) != nullptr))
+                --k;
+            while (k > 0 && std::isspace(static_cast<unsigned char>(code[k - 1])))
+                --k;
+            EXPECT_TRUE(k == 0 || code[k - 1] != ')') << b.name << ": the probe call is under a condition";
             continue;
-        const auto at = code.find(gate->second);
-        ASSERT_NE(at, std::string::npos) << b.name << ": no " << gate->second;
-        std::size_t j = at + gate->second.size();
-        while (j < code.size() && std::isspace(static_cast<unsigned char>(code[j])))
-            ++j;
-        const std::string call = "mi->auto_detect_external_info();";
-        EXPECT_EQ(code.compare(j, call.size(), call), 0)
-            << b.name << ": the statement under " << gate->second << " is not " << call;
+        }
+        // The one call is the statement under the gate.
+        bool gated = false;
+        for (auto at = code.find(gate->second); at != std::string::npos && !gated;
+             at = code.find(gate->second, at + 1)) {
+            std::size_t j = at + gate->second.size();
+            while (j < code.size() && std::isspace(static_cast<unsigned char>(code[j])))
+                ++j;
+            const std::string call = "mi->auto_detect_external_info();";
+            gated = code.compare(j, call.size(), call) == 0;
+        }
+        EXPECT_TRUE(gated) << b.name << ": the probe call is not under " << gate->second;
     }
 }
 
