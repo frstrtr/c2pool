@@ -7,9 +7,11 @@ Follows the node log and probes the node. Each event gets exactly one class:
   PAGE    money loss: a won block that reached no sink or was rejected, a
           found block orphaned, a payout sum mismatch in our coinbase, stale
           work served to attached miners, the node down. Sent to page_cmd at
-          once. A steady fault (stale work served, node down) pages once;
-          stale work served pages again every hour it continues, with a count.
-  NOTIFY  a block found or confirmed, the node back up, stale work stopped.
+          once. A steady fault (node down, stale work served, payout sum
+          mismatch) pages once; the last two page again every hour they
+          continue, with a count.
+  NOTIFY  a block found or confirmed, the node back up, a latched fault
+          stopped.
           Sent to notify_cmd at once. Never pages.
   INFO    per-share stratum rejects (REJECT low-diff, stale, duplicate), peer
           churn, ledger/status summaries, one won-block relay arm missing, a
@@ -70,7 +72,9 @@ MAX_PENDING = 50        # undelivered pages kept for retry (the newest)
 FOUND_WINDOW = 3600     # s a BLOCK FOUND pow_hash stays matchable by a peer reject
 LATCH_REPAGE = 3600     # s between pages of a latched fault that continues
 LATCH_QUIET = 900       # s without a line before a latched fault counts as over
-LATCHED = ("stale-serve",)   # steady faults: page once, then hourly with a count
+# Steady faults: page once, then hourly with a count. [compute_dash_payouts]
+# sum mismatch repeats on every template build while it lasts.
+LATCHED = ("stale-serve", "payout-mismatch")
 
 # Log line prefix: "[HH:MM:SS.ffffff][level] " (src/core/log.cpp:97-110),
 # the older "[date time] [0xthread] [level] " file form, or "[HH:MM:SS] ".
@@ -159,7 +163,9 @@ def classify(line):
     return None, None
 
 
-_POW_HASH = re.compile(r"\bpow_hash=([0-9a-f]{16})\b")
+# The found line logs the first 16 hex digits (work_source.cpp:3115); a
+# longer pow_hash is accepted and its first 16 digits are compared.
+_POW_HASH = re.compile(r"\bpow_hash=([0-9a-f]{16,64})\b")
 _REJECT_HASH = re.compile(r"\bhash=([0-9a-f]{64})\b")
 
 
@@ -179,7 +185,7 @@ def classify_lines(lines, found=None, now=0):
         if rule == "block-found":
             m = _POW_HASH.search(line)
             if m:
-                found[m.group(1)] = now
+                found[m.group(1)[:16]] = now
         elif rule == "peer-reject-block":
             m = _REJECT_HASH.search(line)
             if m and any(m.group(1).startswith(p) for p in found):
@@ -215,7 +221,9 @@ def _read_from(path, off):
 
 def _file_with_inode(path, ino):
     """A file next to path that has inode ino (the log renamed by a
-    rotation), or None."""
+    rotation), or None. Only the log's own directory is searched: a rotation
+    into another directory (logrotate olddir, a logs/ subdirectory) or one
+    that compresses the renamed file at once loses the old file's tail."""
     d = os.path.dirname(os.path.abspath(path))
     try:
         with os.scandir(d) as it:

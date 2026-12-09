@@ -211,6 +211,12 @@ class ClassifyTest(unittest.TestCase):
                          [(dw.NOTIFY, "block-found"), (dw.INFO, "peer-reject-block"),
                           (dw.PAGE, "block-rejected")])
         self.assertEqual(dw.classify_lines([rej % ours])[0]["class"], dw.INFO)
+        # a full 64-digit pow_hash on the found line: its first 16 digits count
+        full = found_line.replace("pow_hash=00000000000abcde", "pow_hash=00000000000abcde" + "4" * 48)
+        found = {}
+        ev = dw.classify_lines([full, rej % ours], found, 200)
+        self.assertEqual(found, {"00000000000abcde": 200})
+        self.assertEqual(ev[-1]["class"], dw.PAGE)
 
     def test_no_context_after_info(self):
         lines = ["  ---  BLOCK ORPHANED \u2014 Dash height 2600000  ---", "  Chain:      Dash",
@@ -423,7 +429,14 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(len(pages), 1)
         held = dw.LATCH_REPAGE // 60
         self.assertIn("continues: %d line(s) since" % held, pages[0][1])
-        quiet_from = dw.LATCH_REPAGE
+        # the count restarts after each re-page: the second one counts 3
+        for dt in (dw.LATCH_REPAGE + 60, dw.LATCH_REPAGE + 120):
+            pages, notes = step(dt, 1)
+            self.assertEqual((pages, notes), ([], []))
+        pages, _ = step(2 * dw.LATCH_REPAGE, 1)
+        self.assertEqual(len(pages), 1)
+        self.assertIn("continues: 3 line(s) since", pages[0][1])
+        quiet_from = 2 * dw.LATCH_REPAGE
         pages, notes = step(quiet_from + dw.LATCH_QUIET - 1, 0)
         self.assertEqual((pages, notes), ([], []))
         pages, notes = step(quiet_from + dw.LATCH_QUIET, 0)
@@ -433,6 +446,21 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(state["latch"], {})
         pages, _ = step(quiet_from + dw.LATCH_QUIET + 60, 1)
         self.assertEqual(len(pages), 1, "a new episode pages again")
+
+    def test_payout_mismatch_is_latched(self):
+        bad = T + "[warning] [compute_dash_payouts] sum mismatch: worker_payout=100 check=99 diff=1"
+        state, t0 = {}, self.now
+        self.run_scan(state, FakeRun())
+        pages_seen = []
+        for dt in range(0, dw.LATCH_REPAGE + 1, 30):
+            self.now = t0 + dt
+            self.append([bad] * 2)
+            run = FakeRun()
+            self.run_scan(state, run)
+            pages_seen.append(len(self.calls_to(run, "pager")))
+        self.assertEqual(pages_seen[0], 1)
+        self.assertEqual(sum(pages_seen), 2, "first line and one hourly re-page")
+        self.assertIn("payout-mismatch", state["latch"])
 
     def test_peer_reject_window(self):
         found = (T + "[warning] [DASH-STRATUM-BLOCK] *** BLOCK FOUND *** user=XtestMiner000 "
