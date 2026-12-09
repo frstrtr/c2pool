@@ -292,6 +292,10 @@ public:
         std::string net_name = sharechain_net_name(config->m_regtest, config->m_testnet);
         m_storage = std::make_unique<c2pool::storage::SharechainStorage>(net_name);
         load_persisted_shares();
+        // The loaded chain's best share is the busy fallback until the first
+        // think() decides: a job built while that think holds the lock
+        // builds on it, not on zero.
+        (void)best_share_hash_and_publish();
 
         // Wire up verified-hash persistence callback (p2pool known_verified pattern)
         m_tracker.m_on_share_verified = [this](const uint256& hash) {

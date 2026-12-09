@@ -22,7 +22,10 @@
 //       added, and end on its last best share (run under TSan as well);
 //   [5] source: best_share_hash() takes the shared lock without waiting and
 //       serves published_best_share() when busy; the think-only branch of
-//       run_think publishes its decision.
+//       run_think publishes its decision;
+//   [6] a loaded chain: the constructor publishes its best share right after
+//       load_persisted_shares(), so a reader while the first think() holds
+//       the lock gets the loaded head (source pin + the step run directly).
 //
 // Rides bip110_peer_info_snapshot_kat (BIP110_POOL_NODE_SRC); its main() calls
 // run_bip110_best_share_lock_checks().
@@ -71,6 +74,7 @@ struct BestNode : public bip110::pool::NodeImpl
     using bip110::pool::NodeImpl::m_tracker;
     using bip110::pool::NodeImpl::m_best_share_hash;
     using bip110::pool::NodeImpl::publish_snapshot;
+    using bip110::pool::NodeImpl::best_share_hash_and_publish;
 
     void add(const uint256& hash, const uint256& prev, bool verified = true)
     {
@@ -216,6 +220,36 @@ int run_bip110_best_share_lock_checks()
             t.join();
         bexpect("[4] concurrent readers only see null or a share already added", bad.load() == 0);
         bexpect("[4] they end on the compute thread's last best share", node.best_share_hash() == H(kShares));
+    }
+    {
+        BestNode node;
+        for (uint64_t i = 1; i <= 5; ++i)
+            node.add(H(i), i == 1 ? uint256() : H(i - 1));   // what load_persisted_shares leaves
+        node.best_share_hash_and_publish();                  // the constructor's step
+        std::atomic<bool> holding{false}, release{false};
+        std::thread compute([&] {
+            std::unique_lock<std::shared_mutex> lk(node.tracker_mutex());   // the first think()
+            holding = true;
+            while (!release.load())
+                std::this_thread::yield();
+        });
+        while (!holding.load())
+            std::this_thread::yield();
+        const uint256 during = node.best_share_hash();
+        release = true;
+        compute.join();
+        bexpect("[6] loaded chain, first think holds the lock: the loaded head, not zero", during == H(5));
+
+        const std::string hdr = std::string(BIP110_POOL_NODE_SRC).substr(
+            0, std::string(BIP110_POOL_NODE_SRC).rfind('/')) + "/node.hpp";
+        std::ifstream hin(hdr);
+        std::stringstream hs;
+        hs << hin.rdbuf();
+        const std::string h = hs.str();
+        const auto at_load = h.find("        load_persisted_shares();\n");
+        const auto at_pub = h.find("(void)best_share_hash_and_publish();", at_load);
+        bexpect("[6] the constructor publishes right after load_persisted_shares()",
+                at_load != std::string::npos && at_pub != std::string::npos && at_pub - at_load < 300);
     }
     {
         std::ifstream in(BIP110_POOL_NODE_SRC);
