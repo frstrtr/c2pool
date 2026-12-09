@@ -56,10 +56,23 @@
 // ledger placed it (each tally and settle places every pending share), the
 // oracle's removed_unstales; otherwise as off chain. A pending share that is
 // a DESCENDANT of the best share (minted on top of it, not yet elected)
-// counts as on chain: the oracle makes its own share best synchronously
-// (:578-579), and a job built before c2pool elects it must not announce a
-// false orphan. The oracle's sets make a mint recorded twice count once;
-// record_mint ignores a hash already pending.
+// counts as on chain when it was solved on time: the oracle makes such a
+// share best synchronously (:578-579), and a job built before c2pool elects
+// it must not announce a false orphan. A DOA share is not elected at its
+// mint (:580-581, 'Not considering work switching to DOA share'): until a
+// later election makes it (or a share on it) the best, the oracle counts it
+// off the chain and its jobs announce doa. So does the ledger: the
+// descendant rule is for on-time shares only. With no best share in the
+// tracker there is no evidence either way: a share keeps the placement it
+// had (a new mint: on chain when on time, off it when DOA). The oracle's
+// sets make a mint recorded twice count once; record_mint ignores a hash
+// already pending.
+//
+// Neither the job's pick (job_stale_info) nor the settle timer's body
+// (settle_tick) throws: a sharechain lookup that throws gives a job that
+// announces none (the job is still built), and a settle that throws is
+// retried on the next tick. The ledger is folded one entry at a time, so a
+// throw leaves it consistent.
 //
 // Port of ltc::mint (src/impl/ltc/stale_report.hpp, #2396); the DOA rule is
 // the DGB oracle's. Header-only; KAT: test/stale_report_test.cpp (rides
@@ -68,9 +81,12 @@
 
 #include "share_types.hpp"   // dgb::StaleInfo
 
+#include <core/log.hpp>
 #include <core/uint256.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -168,24 +184,28 @@ inline bool solve_is_doa(const NewWorkState& job, const NewWorkState& now)
 
 /// Where one minted share sits relative to the best share.
 enum class StalePlacement {
-    in_chain,   ///< ancestor of (or equal to) best, or minted on top of best
+    in_chain,   ///< ancestor of (or equal to) best, or minted on time on top of best
     off_chain,  ///< not on the best chain
-    gone        ///< no longer in the tracker
+    gone,       ///< no longer in the tracker
+    unknown     ///< no best share in the tracker to place it against: no evidence
 };
 
 /// `depth` receives best_height - minted_height when the share is at or
-/// below the best share's height (0 otherwise). The caller holds the tracker
-/// guard (shared is enough): get_acc_height and get_nth_parent_via_skip guard
-/// their caches with their own mutexes, which take no other lock.
+/// below the best share's height (0 otherwise). `doa`: the share was solved
+/// after new work (the oracle does not elect it at its mint, see the
+/// header). The caller holds the tracker guard (shared is enough):
+/// get_acc_height and get_nth_parent_via_skip guard their caches with their
+/// own mutexes, which take no other lock. A height lookup that throws is not
+/// caught here: job_stale_info and settle_tick contain it.
 template <typename ChainT>
 inline StalePlacement place_minted_share(ChainT& chain, const uint256& best,
-                                         const uint256& minted, int32_t& depth)
+                                         const uint256& minted, int32_t& depth, bool doa = false)
 {
     depth = 0;
     if (!chain.contains(minted))
         return StalePlacement::gone;
     if (best.IsNull() || !chain.contains(best))
-        return StalePlacement::in_chain;       // no best chain yet: no evidence of a loss
+        return StalePlacement::unknown;
     if (minted == best)
         return StalePlacement::in_chain;
     const int32_t hm = chain.get_acc_height(minted);
@@ -196,8 +216,12 @@ inline StalePlacement place_minted_share(ChainT& chain, const uint256& best,
             return chain.get_nth_parent_via_skip(best, hb - hm) == minted
                 ? StalePlacement::in_chain : StalePlacement::off_chain;
         }
-        // Above the best share: on chain only while best is its ancestor
-        // (minted on top of best, election pending).
+        // Above the best share: an on-time share is on chain while best is
+        // its ancestor (minted on top of best, election pending); a DOA
+        // share is off it until it or a share on it is elected
+        // (work.py:580-581).
+        if (doa)
+            return StalePlacement::off_chain;
         return chain.get_nth_parent_via_skip(minted, hm - hb) == best
             ? StalePlacement::in_chain : StalePlacement::off_chain;
     } catch (const std::exception&) {
@@ -232,7 +256,9 @@ public:
         ++m_my_shares;
         if (doa)
             ++m_my_doa_shares;
-        m_pending.push_back(Entry{hash, doa, announced});
+        // Placed at its mint: on chain when on time (on top of the best
+        // share), off it when DOA (not elected, work.py:580-581).
+        m_pending.push_back(Entry{hash, doa, announced, !doa});
         while (m_pending.size() > kMaxPending) {
             const Entry& e = m_pending.front();
             --m_my_shares;
@@ -243,7 +269,8 @@ public:
     }
 
     /// The oracle tally against `best`: the settled counters plus a live pass
-    /// over the unsettled shares.
+    /// over the unsettled shares. With no best share in the tracker a share
+    /// counts where it was last placed.
     template <typename ChainT>
     StaleTally tally(ChainT& chain, const uint256& best) const
     {
@@ -257,12 +284,13 @@ public:
         t.doas_recorded_in_chain    = m_doas_recorded;
         for (const auto& e : m_pending) {
             int32_t depth = 0;
-            const auto where = place_minted_share(chain, best, e.hash, depth);
-            if (where != StalePlacement::gone)
+            const auto where = place_minted_share(chain, best, e.hash, depth, e.doa);
+            if (where == StalePlacement::in_chain || where == StalePlacement::off_chain)
                 e.last_in_chain = where == StalePlacement::in_chain;
-            if (where != StalePlacement::in_chain)
-                continue;
-            add_in_chain(t, e);
+            const bool in_chain = where == StalePlacement::in_chain
+                || (where == StalePlacement::unknown && e.last_in_chain);
+            if (in_chain)
+                add_in_chain(t, e);
         }
         return t;
     }
@@ -272,19 +300,23 @@ public:
     /// the best chain kSettleDepth past its height -> not in chain for good;
     /// gone -> in chain if it was on the best chain when last placed (the
     /// oracle's removed_unstales: pruned while is_child_of the best share),
-    /// else not in chain.
+    /// else not in chain. With no best share in the tracker a share stays
+    /// pending as it was (no evidence). May throw (a sharechain lookup); the
+    /// entries folded before the throw are folded whole.
     template <typename ChainT>
     void settle(ChainT& chain, const uint256& best)
     {
         std::lock_guard<std::mutex> lk(m_mutex);
         for (auto it = m_pending.begin(); it != m_pending.end();) {
             int32_t depth = 0;
-            const auto where = place_minted_share(chain, best, it->hash, depth);
+            const auto where = place_minted_share(chain, best, it->hash, depth, it->doa);
             bool done = false;
             if (where == StalePlacement::gone) {
                 if (it->last_in_chain)
                     fold_in_chain(*it);
                 done = true;
+            } else if (where == StalePlacement::unknown) {
+                // no evidence: left as it was
             } else if (depth >= kSettleDepth) {
                 if (where == StalePlacement::in_chain)
                     fold_in_chain(*it);
@@ -305,8 +337,8 @@ private:
         uint256 hash;
         bool doa{false};
         StaleInfo announced{StaleInfo::none};
-        // Where the last tally or settle placed it (a mint is on top of the
-        // best share: on chain).
+        // Where the last tally or settle placed it (record_mint: on chain
+        // when on time, off it when DOA).
         mutable bool last_in_chain{true};
     };
 
@@ -336,15 +368,70 @@ private:
     uint64_t m_doas_recorded{0};
 };
 
+namespace detail {
+/// One warning a minute per call site: a job is built per miner and per new
+/// work, so a pick that keeps throwing must not flood the log.
+inline bool warn_once_a_minute(std::atomic<int64_t>& last)
+{
+    const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t prev = last.load(std::memory_order_relaxed);
+    return (prev == 0 || now - prev >= 60) && last.compare_exchange_strong(prev, now);
+}
+inline std::atomic<int64_t> g_pick_warned{0};
+inline std::atomic<int64_t> g_settle_warned{0};
+} // namespace detail
+
 /// The job producer's step (main_dgb.cpp set_pplns_inputs_fn): the
 /// stale_info byte a job built on `best` (its previous share, the oracle's
 /// best_share_var at get_work) announces. Settles the deep verdicts first, so
 /// the live pass stays short. The caller holds the tracker guard.
+///
+/// Does not throw: a throw would fail the whole job build (the work source
+/// holds the job: its miners would get no work over a stats byte). On any
+/// exception from the ledger the job announces none and a warning is logged
+/// (at most once a minute); the ledger keeps its entries and the next job
+/// tries again.
 template <typename ChainT>
 inline StaleInfo job_stale_info(LocalStaleLedger& ledger, ChainT& chain, const uint256& best)
 {
-    ledger.settle(chain, best);
-    return next_stale_info(ledger.tally(chain, best));
+    try {
+        ledger.settle(chain, best);
+        return next_stale_info(ledger.tally(chain, best));
+    } catch (const std::exception& e) {
+        if (detail::warn_once_a_minute(detail::g_pick_warned))
+            LOG_WARNING << "[DGB-STRATUM] stale_info pick failed: " << e.what() << " -- the job announces none";
+    } catch (...) {
+        if (detail::warn_once_a_minute(detail::g_pick_warned))
+            LOG_WARNING << "[DGB-STRATUM] stale_info pick failed (unknown exception) -- the job announces none";
+    }
+    return StaleInfo::none;
+}
+
+/// The once-a-minute settle (main_dgb.cpp, on dgb::start_periodic): reads
+/// the best share, then takes the tracker guard (`read_tracker` returns a
+/// guard that tests false when the tracker is busy, and gives ->chain), then
+/// settles. Does not throw: a throw would skip start_periodic's re-arm and
+/// escape into ioc.run(). On any exception it logs a warning (at most once a
+/// minute) and returns false; the timer stays armed and the next tick tries
+/// again.
+template <typename BestFn, typename ReadTrackerFn>
+inline bool settle_tick(LocalStaleLedger& ledger, BestFn&& best_of, ReadTrackerFn&& read_tracker)
+{
+    try {
+        const uint256 best = best_of();
+        auto guard = read_tracker();
+        if (guard)
+            ledger.settle(guard->chain, best);
+        return true;
+    } catch (const std::exception& e) {
+        if (detail::warn_once_a_minute(detail::g_settle_warned))
+            LOG_WARNING << "[DGB-STRATUM] stale ledger settle failed: " << e.what() << " -- retried next minute";
+    } catch (...) {
+        if (detail::warn_once_a_minute(detail::g_settle_warned))
+            LOG_WARNING << "[DGB-STRATUM] stale ledger settle failed (unknown exception) -- retried next minute";
+    }
+    return false;
 }
 
 } // namespace dgb::mint

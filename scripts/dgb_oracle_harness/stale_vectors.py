@@ -156,6 +156,19 @@ def main():
             ["best", 17], ["query"],
             ["mint", 8, 17, "orphan", False], ["best", 8], ["query"],
         ],
+        # a DOA mint on the current best share is not elected at its mint
+        # (work.py:580-581): announced as doa until it, or a share on it,
+        # becomes the best
+        "doa_on_the_current_best": [
+            ["add", 1, None, None], ["best", 1], ["query"],
+            ["mint", 2, 1, None, True], ["query"],
+            ["best", 2], ["query"],
+            ["mint", 3, 2, None, False], ["best", 3], ["query"],
+            ["mint", 4, 3, None, True], ["query"],
+            ["mint", 5, 3, "doa", False], ["best", 5], ["query"],
+            ["mint", 6, 5, None, True], ["query"],
+            ["add", 7, 6, None], ["best", 7], ["query"],
+        ],
     }
 
     ledger = {}

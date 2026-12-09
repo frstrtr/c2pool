@@ -16,12 +16,16 @@
 //   - the ledger scenarios: the byte of a job after each step, replayed here
 //     on the c2pool ledger (job_stale_info, as main_dgb's producer calls it);
 //   - the new-work events: whether a solve after each kind of change is on
-//     time, against solve_is_doa (three documented differences).
+//     time, against solve_is_doa (the three events c2pool-dgb reads no
+//     state for are documented in stale_report.hpp and run through the work
+//     source in mint_round_trip_test.cpp).
 // Also pinned: the get_work table by hand, the merged commitment read from
-// a scriptSig, placement above the best share, the bound and the
-// once-per-hash record, the same walk on a real dgb::ShareTracker, and the
-// wiring as source (main_dgb's producer, mint and settle timer; the work
-// source's freeze and DOA read; the core hops of the byte).
+// a scriptSig, placement above the best share, no best share as no
+// evidence, a pick and a settle that throw (the job announces none, the
+// timer stays armed), the bound and the once-per-hash record, the same walk
+// on a real dgb::ShareTracker, and the wiring as source (main_dgb's
+// producer, mint and settle timer; the work source's freeze and DOA read;
+// the core hops of the byte).
 // The work-source round trip (the byte in the ref, the share, the DOA
 // verdict mining_submit hands the mint) is in mint_round_trip_test.cpp.
 // ---------------------------------------------------------------------------
@@ -30,17 +34,23 @@
 #include <impl/dgb/share.hpp>
 #include <impl/dgb/share_tracker.hpp>
 #include <impl/dgb/stale_report.hpp>
+#include <impl/dgb/stratum_work_gate.hpp>   // dgb::start_periodic (the settle timer)
 
 #include <core/uint256.hpp>
+
+#include <boost/asio/io_context.hpp>
 
 #include <gtest/gtest.h>
 
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -85,8 +95,11 @@ public:
     }
     void remove(const uint256& h) { m_parent.erase(h); m_height.erase(h); }
     bool contains(const uint256& h) const { return m_height.count(h) != 0; }
+    bool throws = false;   // the height lookup throws (a sharechain error)
     int32_t get_acc_height(const uint256& h)
     {
+        if (throws)
+            throw std::runtime_error("height lookup failed");
         auto it = m_height.find(h);
         return it == m_height.end() ? 0 : it->second;
     }
@@ -259,6 +272,25 @@ TEST(DgbStaleReport, LedgerFollowsTheOracleOnPrunedShares)
     EXPECT_EQ(replay(doa), (std::vector<StaleInfo>{N, N, D, N, O, N})) << "ledger.doa_pruned_and_announced";
 }
 
+// work.py:580-581: a DOA share is not elected at its mint. Minted on the
+// current best share (only the DGB block or the DOGE work changed), it is
+// announced as doa until it, or a share on it, becomes the best.
+TEST(DgbStaleReport, LedgerFollowsTheOracleOnADoaMintOnTheCurrentBest)
+{
+    const std::vector<Op> ops = {
+        add(1, 0), best(1), query(),
+        mint(2, 1, 0, true), query(),
+        best(2), query(),
+        mint(3, 2, 0, false), best(3), query(),
+        mint(4, 3, 0, true), query(),
+        mint(5, 3, 254, false), best(5), query(),
+        mint(6, 5, 0, true), query(),
+        add(7, 6), best(7), query(),
+    };
+    // python2 stale_vectors.py ~/dgb-oracle-src -> ledger.doa_on_the_current_best.stale_info
+    EXPECT_EQ(replay(ops), (std::vector<StaleInfo>{N, D, N, N, D, N, D, N}));
+}
+
 // ── The oracle's new-work events (stale_vectors.py "on_time") ───────────────
 
 TEST(DgbStaleReport, DoaFollowsTheOracleNewWorkEvents)
@@ -287,20 +319,14 @@ TEST(DgbStaleReport, DoaFollowsTheOracleNewWorkEvents)
         {"merged_work",            false, new_merged, false},
         {"transactions_changed",   true,  job,        true},
         {"time",                   true,  job,        true},
-        // Documented differences (stale_report.hpp): the bits and version of
-        // a DGB template follow from its previous block (no state of their
-        // own here); c2pool-dgb pushes no job when transactions arrive.
-        {"bits",                   false, job,        true},
-        {"version",                false, job,        true},
-        {"transactions_from_none", false, job,        true},
     };
-    int differ = 0;
+    // The oracle's bits, version and transactions_from_none events (not on
+    // time there) have no state of their own here: see stale_report.hpp, and
+    // DgbMintRoundTrip.ASolveAfterNewWorkIsDeadOnArrival for the work source.
     for (const auto& r : rows) {
         EXPECT_EQ(solve_is_doa(job, r.now), !r.on_time) << r.event;
-        if (r.on_time != r.oracle_on_time)
-            ++differ;
+        EXPECT_EQ(r.on_time, r.oracle_on_time) << r.event << ": not the oracle's verdict";
     }
-    EXPECT_EQ(differ, 3) << "only the documented events differ from the oracle";
 
     // A term the node cannot read at solve time is no evidence.
     NewWorkState unknown;
@@ -356,13 +382,132 @@ TEST(DgbStaleReport, AShareAboveTheBestOnAnotherBranchIsOffTheChain)
     EXPECT_EQ(depth, 0);
     EXPECT_EQ(dgb::mint::place_minted_share(c, H(2), H(4), depth), StalePlacement::in_chain)
         << "best H(2) is its ancestor";
+    EXPECT_EQ(dgb::mint::place_minted_share(c, H(2), H(4), depth, /*doa=*/true), StalePlacement::off_chain)
+        << "a DOA share is not elected at its mint";
+    EXPECT_EQ(dgb::mint::place_minted_share(c, H(4), H(4), depth, /*doa=*/true), StalePlacement::in_chain)
+        << "elected";
+    EXPECT_EQ(dgb::mint::place_minted_share(c, H(4), H(2), depth, /*doa=*/true), StalePlacement::in_chain)
+        << "below the best share the rule is the same for a DOA share";
     EXPECT_EQ(dgb::mint::place_minted_share(c, H(4), H(2), depth), StalePlacement::in_chain);
     EXPECT_EQ(depth, 2);
     EXPECT_EQ(dgb::mint::place_minted_share(c, H(11), H(99), depth), StalePlacement::gone);
+    EXPECT_EQ(dgb::mint::place_minted_share(c, uint256(), H(4), depth), StalePlacement::unknown);
+    EXPECT_EQ(dgb::mint::place_minted_share(c, H(98), H(4), depth), StalePlacement::unknown);
     LocalStaleLedger L;
     L.record_mint(H(4), false, N);
     EXPECT_EQ(next_stale_info(L.tally(c, H(11))), O);
     EXPECT_EQ(next_stale_info(L.tally(c, H(2))), N);
+}
+
+// No best share in the tracker (none yet, or not there) is no evidence: a
+// share keeps the placement it had, in the tally and in settle, and a share
+// pruned meanwhile folds by that placement.
+TEST(DgbStaleReport, NoBestShareIsNoEvidence)
+{
+    for (const uint256& no_best : {uint256(), H(98)}) {
+        SCOPED_TRACE(no_best.IsNull() ? "null best" : "best not in the tracker");
+        FakeChain c;
+        c.add(H(1), uint256());
+        c.add(H(2), H(1));    // ours, loses
+        c.add(H(21), H(1));
+        c.add(H(22), H(21));  // best
+        LocalStaleLedger L;
+        L.record_mint(H(2), false, N);
+        EXPECT_EQ(dgb::mint::job_stale_info(L, c, H(22)), O);
+        EXPECT_EQ(dgb::mint::job_stale_info(L, c, no_best), O) << "placed off the chain last";
+        L.settle(c, no_best);
+        EXPECT_EQ(L.pending_count(), 1u);
+        c.remove(H(2));
+        EXPECT_EQ(dgb::mint::job_stale_info(L, c, no_best), O) << "pruned off the chain: an orphan for good";
+        EXPECT_EQ(L.pending_count(), 0u);
+
+        // A new mint: on chain when on time, off it when DOA.
+        FakeChain d;
+        d.add(H(1), uint256());
+        d.add(H(2), H(1));
+        d.add(H(3), H(1));
+        LocalStaleLedger M;
+        M.record_mint(H(2), false, N);
+        EXPECT_EQ(dgb::mint::job_stale_info(M, d, no_best), N);
+        M.record_mint(H(3), true, N);
+        EXPECT_EQ(dgb::mint::job_stale_info(M, d, no_best), D);
+    }
+}
+
+// A sharechain lookup that throws in the job's pick gives a job that
+// announces none (main_dgb's producer still builds it); the ledger keeps
+// its entries and the next pick on a sane chain announces them.
+TEST(DgbStaleReport, APickThatThrowsAnnouncesNoneAndKeepsTheLedger)
+{
+    FakeChain c;
+    c.add(H(1), uint256());
+    c.add(H(2), H(1));    // ours, loses
+    c.add(H(21), H(1));
+    c.add(H(22), H(21));
+    LocalStaleLedger L;
+    L.record_mint(H(2), false, N);
+    c.throws = true;
+    StaleInfo got = O;
+    EXPECT_NO_THROW(got = dgb::mint::job_stale_info(L, c, H(22)));
+    EXPECT_EQ(got, N) << "a pick that throws announces none";
+    EXPECT_EQ(L.pending_count(), 1u);
+    EXPECT_EQ(L.my_shares(), 1u);
+    c.throws = false;
+    EXPECT_EQ(dgb::mint::job_stale_info(L, c, H(22)), O);
+}
+
+// The settle timer's body does not throw: a settle that throws is logged and
+// start_periodic re-arms the timer (ioc.run() sees no exception); once the
+// chain is sane the next tick settles.
+TEST(DgbStaleReport, ASettleThatThrowsKeepsTheTimerArmed)
+{
+    FakeChain c;
+    c.add(H(1), uint256());
+    c.add(H(2), H(1));    // ours, pruned off the chain below
+    c.add(H(21), H(1));
+    c.add(H(22), H(21));
+    LocalStaleLedger L;
+    L.record_mint(H(2), false, N);
+    EXPECT_EQ(dgb::mint::job_stale_info(L, c, H(22)), O) << "placed off the chain";
+    c.throws = true;
+    // The tracker guard settle_tick takes: tests true, gives ->chain.
+    struct ChainHolder { FakeChain& chain; };
+    ChainHolder holder{c};
+    struct HolderGuard {
+        ChainHolder* h;
+        explicit operator bool() const { return true; }
+        ChainHolder* operator->() const { return h; }
+    };
+    boost::asio::io_context ioc;
+    int ticks = 0, failed = 0;
+    std::function<void()> stop;
+    stop = dgb::start_periodic(ioc, std::chrono::milliseconds(1), [&]() {
+        ++ticks;
+        if (!dgb::mint::settle_tick(L, [] { return H(22); }, [&holder] { return HolderGuard{&holder}; }))
+            ++failed;
+        if (ticks == 3) {
+            c.throws = false;   // the chain is sane again
+            c.remove(H(2));
+        }
+        if (ticks == 4)
+            stop();
+    });
+    EXPECT_NO_THROW(ioc.run_for(std::chrono::seconds(5)));
+    EXPECT_EQ(ticks, 4) << "the timer did not survive a settle that throws";
+    EXPECT_EQ(failed, 3);
+    EXPECT_EQ(L.pending_count(), 0u) << "the tick after the error settled";
+    EXPECT_EQ(next_stale_info(L.tally(c, H(22))), O);
+
+    // A best-share read or a tracker guard that throws is contained too.
+    bool boom = true;
+    EXPECT_FALSE(dgb::mint::settle_tick(
+        L, [&boom]() { if (boom) throw std::runtime_error("best"); return H(22); },
+        [&holder] { return HolderGuard{&holder}; }));
+    EXPECT_FALSE(dgb::mint::settle_tick(
+        L, [] { return H(22); },
+        [&boom, &holder]() { if (boom) throw std::runtime_error("guard"); return HolderGuard{&holder}; }));
+    boom = false;
+    EXPECT_TRUE(dgb::mint::settle_tick(L, [] { return H(22); }, [&holder] { return HolderGuard{&holder}; }));
 }
 
 // Verdicts kSettleDepth deep fold into the permanent counters: the tally is
@@ -595,8 +740,10 @@ TEST(DgbStaleReport, MainDgbPicksTheJobsByteRecordsEveryMintAndSettles)
     // The once-a-minute settle (the best share read before the guard), and
     // its stop at shutdown.
     EXPECT_EQ(count_of(src, "stop_stale_settle=dgb::start_periodic(ioc,std::chrono::seconds(60),"), 1u);
-    EXPECT_EQ(count_of(src, "constuint256best=cell->get();autoguard=p2p_node.read_tracker();if(guard)"
-                            "stale_ledger->settle(guard->chain,best);"), 1u);
+    EXPECT_EQ(count_of(src, "dgb::mint::settle_tick(*stale_ledger,[&cell](){returncell->get();},"
+                            "[&p2p_node](){returnp2p_node.read_tracker();});"), 1u)
+        << "the settle timer's body is not settle_tick (a throw would stop the timer)";
+    EXPECT_EQ(count_of(src, "stale_ledger->settle("), 0u) << "a settle outside settle_tick";
     EXPECT_EQ(count_of(src, "if(stop_stale_settle)stop_stale_settle();"), 1u);
     EXPECT_EQ(count_of(src, "autostale_ledger=std::make_shared<dgb::mint::LocalStaleLedger>();"), 1u);
 }

@@ -56,10 +56,12 @@
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <shared_mutex>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <cstring>
 #include <type_traits>
@@ -150,6 +152,7 @@ struct RtRig {
     uint256 minted;
     std::string gbt_prev = std::string(56, '0') + "0badf00d";   // digibyted's previous block
     uint8_t job_stale_info = 0;                          // the producer's stale_info byte (#2250)
+    std::function<uint8_t(const uint256&)> pick_stale_info;   // set: main_dgb's pick, at the job's prev share
     std::optional<dgb::stratum::DGBWorkSource::MintShareInputs> last_mint_in;   // what the mint was handed
 
     explicit RtRig(uint32_t t0 = 1795600000u) : chain(12, t0)
@@ -180,7 +183,7 @@ struct RtRig {
             req.now = now ? now : chain.tip_ts + 15;
             req.donation = 66;
             req.aux_mm_scriptsig = aux;
-            req.stale_info = job_stale_info;
+            req.stale_info = pick_stale_info ? pick_stale_info(prev) : job_stale_info;
             last_payout = payout;
             last_merged = merged;
             last_inputs = dgb::build_conn_job_inputs(chain.tracker, params, req, [this]() {
@@ -1412,6 +1415,46 @@ TEST(DgbMintRoundTrip, AShareWithAnotherStaleInfoThanItsJobsIsNotCredited)
         }
 }
 
+// main_dgb's producer asks mint::job_stale_info under the tracker guard,
+// before the job's ref_hash is built. A sharechain lookup that throws there
+// must not cost the miners their work: the job is built and announces none,
+// and the share minted from it carries none.
+TEST(DgbMintRoundTrip, AStaleInfoPickThatThrowsStillGivesAJobWithNone)
+{
+    struct ThrowingChain {
+        bool contains(const uint256&) const { return true; }
+        int32_t get_acc_height(const uint256&) { throw std::runtime_error("height lookup failed"); }
+        uint256 get_nth_parent_via_skip(const uint256&, int32_t) const { return uint256(); }
+    };
+    for (int64_t ver : {int64_t(35), int64_t(36)}) {
+        SCOPED_TRACE(testing::Message() << "v" << ver);
+        RtRig rig;
+        rig.mint_version = ver;
+        ThrowingChain broken;
+        dgb::mint::LocalStaleLedger ledger;
+        ledger.record_mint(uint256(std::vector<unsigned char>(32, 0x5a)), false, dgb::StaleInfo::none);
+        int picks = 0;
+        rig.pick_stale_info = [&](const uint256& prev) {
+            ++picks;
+            return static_cast<uint8_t>(dgb::mint::job_stale_info(ledger, broken, prev));
+        };
+        const Bytes payout = stratum_payout(miner_login());
+        auto cbr = rig.ws->build_connection_coinbase(rig.chain.tip, "cafef00d", payout, {});
+        EXPECT_GE(picks, 1) << "the producer did not ask the ledger";
+        ASSERT_FALSE(cbr.held) << "a pick that throws held the job";
+        ASSERT_FALSE(cbr.coinb1.empty());
+        EXPECT_EQ(cbr.snapshot.frozen_ref.stale_info, 0);
+        EXPECT_EQ(ledger.pending_count(), 1u) << "the ledger keeps its entry";
+        auto j = rig.job(cbr, 0x2100ffffu, &payout);
+        const auto m = submit_and_read(rig, j, miner_login(), {}, ver);
+        ASSERT_TRUE(m.ok) << "the share was not minted";
+        EXPECT_TRUE(m.gentx_ok);
+        rig.chain.tracker.chain.get(rig.minted).share.invoke([&](auto* s) {
+            EXPECT_EQ(static_cast<int>(s->m_stale_info), 0);
+        });
+    }
+}
+
 namespace {
 
 dgb_test::DogeBackend* add_doge_backend(dgb_test::MergedMiningManager& mm)
@@ -1472,6 +1515,31 @@ TEST(DgbMintRoundTrip, ASolveAfterNewWorkIsDeadOnArrival)
         uint256 best;
         EXPECT_EQ(solve_doa_after(rig, best, [&rig] { rig.new_dgb_block(rig.gbt_prev); }),
                   std::optional<bool>(false)) << "digibyted's template again for the same block: on time";
+    }
+    // The oracle's bits and transactions_from_none events (not on time
+    // there) change nothing c2pool-dgb reads for the verdict: documented
+    // differences (stale_report.hpp). Its version event has no source of its
+    // own here (the template's version comes with its block).
+    {
+        RtRig rig;
+        uint256 best;
+        EXPECT_EQ(solve_doa_after(rig, best, [&rig] {
+                      rig.tip_bits = "1b0404cc";
+                      rig.ws->set_gbt_tip_fn(rig.gbt_fn());
+                  }),
+                  std::optional<bool>(false)) << "other bits on the same block: on time here (not in the oracle)";
+    }
+    {
+        RtRig rig;
+        uint256 best;
+        EXPECT_EQ(solve_doa_after(rig, best, [&rig] {
+                      const auto& tx = dgb_test::kOracleTxs[0];
+                      rig.gbt_transactions.push_back({{"data", tx.data}, {"txid", tx.txid}, {"hash", tx.data_hash},
+                                                      {"fee", 1000}, {"sigops", 4}});
+                      rig.gbt_coinbasevalue = kRtSubsidy(kRtBlockHeight) + 1000;
+                      rig.ws->set_gbt_tip_fn(rig.gbt_fn());
+                  }),
+                  std::optional<bool>(false)) << "transactions arrived on the same block: on time here (not in the oracle)";
     }
     // --merged DOGE: a new DOGE block changes the commitment.
     for (bool new_doge : {false, true}) {

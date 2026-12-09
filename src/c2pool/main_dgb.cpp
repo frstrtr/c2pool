@@ -1952,6 +1952,8 @@ int run_node(const core::CoinParams& params, bool testnet,
                 // the ref_hash commits to it.
                 req.donation          = core::job_share_donation(block.share_donation, give_author_pct);
                 req.aux_mm_scriptsig  = aux_mm_scriptsig;
+                // #2250: the node's orphan/DOA report. job_stale_info does not
+                // throw: a ledger error gives none, never a held job.
                 req.stale_info        = static_cast<uint8_t>(
                     dgb::mint::job_stale_info(*stale_ledger, guard->chain, prev_share_hash));
                 return dgb::build_conn_job_inputs(
@@ -2081,13 +2083,12 @@ int run_node(const core::CoinParams& params, bool testnet,
     }
     // #2250: the stale ledger also settles once a minute without jobs (no
     // miner, no job build), so a share pruned while on the best chain is
-    // folded as on it. The best share is read before the guard is taken.
+    // folded as on it. settle_tick reads the best share before it takes the
+    // guard, and does not throw (a throw is logged and the timer stays armed).
     std::function<void()> stop_stale_settle = dgb::start_periodic(ioc, std::chrono::seconds(60),
         [&p2p_node, cell = stratum_best_share, stale_ledger]() {
-            const uint256 best = cell->get();
-            auto guard = p2p_node.read_tracker();
-            if (guard)
-                stale_ledger->settle(guard->chain, best);
+            dgb::mint::settle_tick(*stale_ledger, [&cell]() { return cell->get(); },
+                                   [&p2p_node]() { return p2p_node.read_tracker(); });
         });
 
     // -- --redistribute: node-local payout policy (Redistribute V2, #307) ------
