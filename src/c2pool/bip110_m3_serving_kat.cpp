@@ -597,10 +597,10 @@ void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     expect("[18r] the armed flush saves the accumulator", saved && !rec->walker().dirty());
 
-    std::promise<void> cancelled;
-    boost::asio::post(rio, [&] { flush_timer->cancel(); cancelled.set_value(); });
-    cancelled.get_future().wait();
-    rwork.reset();   // run() ends once the cancelled wait has been delivered
+    // The flush re-arms itself; a cancel can miss a wait that has already
+    // completed, so the context is stopped (as the node's own is at shutdown).
+    rwork.reset();
+    rio.stop();
     if (rio_thread.joinable()) rio_thread.join();
 }
 
