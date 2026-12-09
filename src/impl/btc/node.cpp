@@ -2010,25 +2010,33 @@ void NodeImpl::evict_known_txs_io_phase()
 {
     // IO thread (clean_tracker's IO-phase post): remember_tx inserts into
     // m_known_txs on this thread without a lock; register_template_txs writes
-    // it from the stratum thread under the exclusive tracker lock, so this
-    // takes that lock without blocking and skips the cycle when it is held.
-    // Oldest-first down to m_max_known_txs, keeping the most recently learned
-    // txs (a wholesale clear would drop every forwardable tx at once).
-    // Tx-forward cache only; no consensus, mint or payout state.
-    std::unique_lock<std::shared_mutex> lk(m_tracker_mutex, std::try_to_lock);
-    if (!lk.owns_lock())
-        return;
-    btc::enforce_known_txs_cap(m_known_txs, m_known_txs_order, m_max_known_txs);
+    // it under the exclusive tracker lock, which the compute thread also
+    // takes, so this takes that lock without blocking and skips the cycle
+    // when it is held. The txs learned from peers are cut oldest-first down
+    // to m_max_known_txs, keeping the most recently learned (a wholesale clear
+    // would drop every forwardable tx at once); the template window's txs are
+    // left to the window (enforce_known_txs_cap). Tx-forward cache only; no
+    // consensus, mint or payout state. Never throws: an exception here would
+    // leave clean_tracker's running flags set.
+    try {
+        std::unique_lock<std::shared_mutex> lk(m_tracker_mutex, std::try_to_lock);
+        if (!lk.owns_lock())
+            return;
+        btc::enforce_known_txs_cap(m_known_txs, m_known_txs_order, m_max_known_txs,
+                                   m_template_recent_sets);
 
-    // /p2p_stats gauges (observe-only): the SEND-side truth behind a peer
-    // dashboard reporting TXPOOL=0 for us. Relaxed stores, no consensus, mint
-    // or payout state read or written.
-    core::obs::p2p_stats().known_txs_size.store(
-        m_known_txs.size(), std::memory_order_relaxed);
-    core::obs::p2p_stats().known_txs_order_size.store(
-        static_cast<std::int64_t>(m_known_txs_order.size()), std::memory_order_relaxed);
-    core::obs::p2p_stats().known_txs_updated_at.store(
-        static_cast<std::int64_t>(core::timestamp()), std::memory_order_relaxed);
+        // /p2p_stats gauges (observe-only): the SEND-side truth behind a peer
+        // dashboard reporting TXPOOL=0 for us. Relaxed stores, no consensus,
+        // mint or payout state read or written.
+        core::obs::p2p_stats().known_txs_size.store(
+            m_known_txs.size(), std::memory_order_relaxed);
+        core::obs::p2p_stats().known_txs_order_size.store(
+            static_cast<std::int64_t>(m_known_txs_order.size()), std::memory_order_relaxed);
+        core::obs::p2p_stats().known_txs_updated_at.store(
+            static_cast<std::int64_t>(core::timestamp()), std::memory_order_relaxed);
+    } catch (const std::exception& e) {
+        LOG_WARNING << "[Pool] known_txs cap pass skipped: " << e.what();
+    }
 }
 
 // (old phases 5-7 removed — replaced by p2pool-style pruning above)

@@ -10,10 +10,14 @@
 //   [2] under the cap a pass evicts nothing;
 //   [3] control: the same stream without a pass grows past the cap;
 //   [4] node.cpp: clean_tracker() calls evict_known_txs_io_phase() inside its
-//       IO-phase post (after `boost::asio::post(*m_context`);
+//       IO-phase post (after `boost::asio::post(*m_context`, before the
+//       post's drain_pending_adds());
 //   [5] node.cpp: evict_known_txs_io_phase() applies m_max_known_txs to
-//       m_known_txs / m_known_txs_order;
-//   [6] node.cpp: prune_shares() holds no evictor.
+//       m_known_txs / m_known_txs_order, with the template window;
+//   [6] node.cpp: prune_shares() holds no evictor;
+//   [7] the template window's txs (retain_template_txs) count toward neither
+//       the cap nor the eviction, a peer-sent tx the window also holds
+//       included.
 //
 // Folded into btc_share_test (BTC_NODE_SRC names src/impl/btc/node.cpp).
 // ---------------------------------------------------------------------------
@@ -24,10 +28,12 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 
@@ -128,15 +134,21 @@ TEST(BtcKnownTxsCap, TheLiveCleanPassCallsTheEvictor)
         const std::string body = function_body(src, "void NodeImpl::clean_tracker()");
         const auto io_post = body.find("boost::asio::post(*m_context");
         const auto call = body.find("evict_known_txs_io_phase();");
+        const auto drain = body.find("drain_pending_adds();", io_post);
         EXPECT_FALSE(body.empty());
         EXPECT_NE(io_post, std::string::npos);
         EXPECT_NE(call, std::string::npos);
+        EXPECT_NE(drain, std::string::npos);
         EXPECT_GT(call, io_post) << "[4] the evictor runs inside clean_tracker's IO-phase post";
+        EXPECT_LT(call, drain) << "[4] ahead of the post's drain_pending_adds()";
+        EXPECT_EQ(body.find("evict_known_txs_io_phase();", call + 1), std::string::npos);
     }
     {
         const std::string body = function_body(src, "void NodeImpl::evict_known_txs_io_phase()");
-        EXPECT_NE(body.find("btc::enforce_known_txs_cap(m_known_txs, m_known_txs_order, m_max_known_txs)"),
-                  std::string::npos) << "[5] the evictor applies m_max_known_txs to the node's containers";
+        const auto cap = body.find("btc::enforce_known_txs_cap(m_known_txs, m_known_txs_order, m_max_known_txs,");
+        EXPECT_NE(cap, std::string::npos) << "[5] the evictor applies m_max_known_txs to the node's containers";
+        EXPECT_NE(body.find("m_template_recent_sets);", cap), std::string::npos)
+            << "[5] with the template window";
         EXPECT_NE(body.find("std::try_to_lock"), std::string::npos)
             << "[5] the evictor never blocks the IO thread on the tracker lock";
     }
@@ -146,4 +158,53 @@ TEST(BtcKnownTxsCap, TheLiveCleanPassCallsTheEvictor)
         EXPECT_EQ(body.find("evict_known_txs_to_cap"), std::string::npos) << "[6] prune_shares holds no evictor";
         EXPECT_EQ(body.find("enforce_known_txs_cap"), std::string::npos) << "[6] prune_shares holds no evictor";
     }
+}
+
+// [7] Three templates of 40 txs in the window, which retain_template_txs puts
+// in the map without a recency entry. 50 peer-learned txs (under the cap): a
+// pass evicts nothing. 200 (over it): the newest 64 learned stay, and every
+// window tx.
+TEST(BtcKnownTxsCap, TheTemplateWindowIsLeftToTheWindow)
+{
+    for (const uint64_t n_learned : {uint64_t{50}, uint64_t{200}}) {
+        std::map<uint256, int> known;
+        std::deque<uint256> order;
+        std::deque<std::set<uint256>> window(3);
+        for (uint64_t t = 0; t < 3; ++t)
+            for (uint64_t i = 0; i < 40; ++i) {
+                const auto h = tx_hash(1000000 + t * 100 + i);
+                window[t].insert(h);
+                known.emplace(h, 2);
+            }
+        for (uint64_t i = 1; i <= n_learned; ++i)
+            learn(known, order, i);
+        const std::size_t want_evicted = n_learned > kCap ? n_learned - kCap : 0;
+        EXPECT_EQ(btc::enforce_known_txs_cap(known, order, kCap, window), want_evicted) << n_learned;
+        EXPECT_EQ(known.size(), 120 + std::min<std::size_t>(n_learned, kCap)) << n_learned;
+        for (const auto& s : window)
+            for (const auto& h : s)
+                EXPECT_TRUE(known.contains(h)) << "window tx kept, " << n_learned;
+        for (uint64_t i = n_learned - std::min<uint64_t>(n_learned, kCap) + 1; i <= n_learned; ++i)
+            EXPECT_TRUE(known.contains(tx_hash(i))) << "newest learned kept: " << i;
+        EXPECT_EQ(order.size(), std::min<std::size_t>(n_learned, kCap)) << n_learned;
+    }
+}
+
+// [7] Peers sent txs 1..100; txs 1 and 2 then landed in our own template. The
+// pass cuts the other 98 learned to 64: 3..36 go, 1 and 2 stay with the window.
+TEST(BtcKnownTxsCap, ALearnedTxTheWindowHoldsIsKept)
+{
+    std::map<uint256, int> known;
+    std::deque<uint256> order;
+    for (uint64_t i = 1; i <= 100; ++i)
+        learn(known, order, i);
+    std::deque<std::set<uint256>> window{{tx_hash(1), tx_hash(2)}};
+    EXPECT_EQ(btc::enforce_known_txs_cap(known, order, kCap, window), 34u);
+    EXPECT_EQ(known.size(), 2 + kCap);
+    EXPECT_TRUE(known.contains(tx_hash(1)));
+    EXPECT_TRUE(known.contains(tx_hash(2)));
+    for (uint64_t i = 3; i <= 36; ++i)
+        EXPECT_FALSE(known.contains(tx_hash(i))) << i;
+    for (uint64_t i = 37; i <= 100; ++i)
+        EXPECT_TRUE(known.contains(tx_hash(i))) << i;
 }

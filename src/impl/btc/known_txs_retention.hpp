@@ -227,19 +227,41 @@ inline std::size_t broadcast_and_mark(MarkedSet& marked, Peers& peers,
     return actually_sent.size();
 }
 
-// Cap enforcement for the remember_tx-fed m_known_txs cache: oldest-first down
-// to `cap` (core::evict_known_txs_to_cap), once per clean_tracker() cycle from
-// its IO-phase post (NodeImpl::evict_known_txs_io_phase). Returns how many map
-// entries were evicted.
+// Cap enforcement for the remember_tx-fed part of m_known_txs, once per
+// clean_tracker() cycle from its IO-phase post
+// (NodeImpl::evict_known_txs_io_phase). `window` is the template retention
+// window (m_template_recent_sets, retain_template_txs): its txs are owned by
+// the window, so they neither count toward `cap` nor are erased here, even
+// when a peer also sent one. The rest, the txs learned from peers, is cut
+// oldest-first (by `order`) down to `cap`. Returns how many map entries were
+// evicted.
 template <typename Map, typename Key>
 inline std::size_t enforce_known_txs_cap(Map& known_txs, std::deque<Key>& order,
-                                         std::size_t cap)
+                                         std::size_t cap,
+                                         const std::deque<std::set<Key>>& window = {})
 {
-    if (known_txs.size() <= cap)
-        return 0;
-    const std::size_t before = known_txs.size();
-    core::evict_known_txs_to_cap(known_txs, order, cap);
-    return before - known_txs.size();
+    std::set<Key> owned;
+    for (const auto& s : window)
+        for (const auto& k : s)
+            if (known_txs.find(k) != known_txs.end())
+                owned.insert(k);
+    std::size_t learned = known_txs.size() - owned.size();
+    std::size_t evicted = 0;
+    while (learned > cap && !order.empty()) {
+        const Key oldest = order.front();
+        order.pop_front();
+        if (owned.count(oldest))
+            continue;   // the window owns its bytes
+        if (known_txs.erase(oldest)) {
+            ++evicted;
+            --learned;
+        }
+    }
+    // Leading recency entries whose tx is gone (core::evict_known_txs_to_cap
+    // does the same), so `order` tracks the live set.
+    while (!order.empty() && known_txs.find(order.front()) == known_txs.end())
+        order.pop_front();
+    return evicted;
 }
 
 } // namespace btc

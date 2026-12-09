@@ -510,8 +510,8 @@ public:
     // coinbase, payee or won-block state is read or written here.
     void advertise_known_txs(peer_ptr only_peer = nullptr)
     {
-        // m_known_txs is written by register_template_txs (stratum thread,
-        // exclusive tracker lock); remember_tx inserts and the cap eviction
+        // m_known_txs is written by register_template_txs (exclusive tracker
+        // lock); remember_tx inserts and the cap eviction
         // (evict_known_txs_io_phase) run on the IO thread, as does this sweep.
         // Take the NON-BLOCKING shared lock the other IO-thread readers use
         // (the #828 freed-memory GP-fault class) and skip if it is held — the
@@ -591,7 +591,7 @@ public:
     /// Unified share retention: single-pass prune of chain + verified + LevelDB.
     /// Replaces multi-pass trim with work-based dead head detection and
     /// deferred destruction for verified cascade safety.
-    /// Called from run_think() on the ioc thread.
+    /// No caller at present; the m_known_txs cap is evict_known_txs_io_phase.
     void prune_shares(const uint256& best_share);
 
     /// Enforce m_max_known_txs on the m_known_txs tx-forward cache and publish
