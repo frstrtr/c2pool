@@ -151,9 +151,9 @@ successor_switch_allowed(const std::map<uint64_t, uint288>& weights,
     uint288 total(0);
     for (const auto& [v, w] : weights) total += w;
     // An empty tally rejects. The oracle would accept it (0 < 0*60//100 is
-    // false), but the gate never sees one: it runs only after the history check
-    // (negotiation_window), whose window is CHAIN_LENGTH/10 >= 1 shares, and every
-    // share weighs target_to_average_attempts(target) >= 1. Kept as a guard.
+    // false). A window from negotiation_window is never empty: it is
+    // CHAIN_LENGTH/10 >= 1 shares, and every share weighs
+    // target_to_average_attempts(target) >= 1. Kept as a guard.
     if (total == uint288(0)) return false;
     auto it = weights.find(successor_version);
     const uint288 have = (it == weights.end()) ? uint288(0) : it->second;
@@ -191,7 +191,7 @@ successor_switch_allowed(const std::map<uint64_t, uint288>& weights,
         return successor_switch_allowed(weights, successor_version);
     uint288 total(0);
     for (const auto& [v, w] : weights) total += w;
-    if (total == uint288(0)) return false;   // unreachable; see the 2-arg gate
+    if (total == uint288(0)) return false;   // empty tally; see the 2-arg gate
     auto it = weights.find(successor_version);
     const uint288 have = (it == weights.end()) ? uint288(0) : it->second;
     return have >= (total * uint288(CROSSING_SUCCESSOR_FLOOR_PCT)) / uint288(100);

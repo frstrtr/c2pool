@@ -1132,14 +1132,16 @@ TEST(DashConformanceVersionWiring, GenesisShareAdmitted) {
     EXPECT_NO_THROW(dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false));
 }
 
-// #1944 through the wired entry: a v16 -> v36 upgrade whose [9/10..10/10] tail
-// window (CL=20 -> 2 shares) holds 1 of 2 successor votes. The shares use bits
-// 0x2100ffff (target 0xffff << 240), whose work is exactly 1, so the weighted
-// tally equals the vote count: have = 1, total = 2. Floor threshold
-// floor(2*60/100) = 1, so the oracle accepts (1 < 1 is false); the
-// cross-multiplied form rejected it (100 < 120). With diff-1 shares (work
-// ~2^32 each) the same 1-of-2 window is 1*W < floor(1.2*W) and rejects under
-// both forms, which is why the unit-work bits are used here.
+// #1944 on a real chain: a desired_version 16 -> 36 share whose [9/10..10/10]
+// tail window (CL=20 -> 2 shares) holds 1 of 2 successor votes. The shares use
+// bits 0x2100ffff (target 0xffff << 240), whose work is exactly 1, so the
+// weighted tally equals the vote count: have = 1, total = 2. Floor threshold
+// floor(2*60/100) = floor(2*85/100) = 1, so both gates accept, as the oracle
+// does (1 < 1 is false); the cross-multiplied form rejected it (100 < 120,
+// 100 < 170). With diff-1 shares (work ~2^32 each) the same 1-of-2 window is
+// 1*W < floor(1.2*W) and rejects under both forms, which is why the unit-work
+// bits are used here. The share itself is admitted by verify_share (share-type
+// rule, data.py:345).
 namespace { constexpr uint32_t BITS_UNIT_WORK = 0x2100ffffu; }
 TEST(DashConformanceVersionWiring, UpgradeAtFloorBoundaryAdmitted) {
     SyntheticChain sc;
@@ -1159,15 +1161,17 @@ TEST(DashConformanceVersionWiring, UpgradeAtFloorBoundaryAdmitted) {
         << "fixture: the window must hold one v36 and one v16 vote";
     ASSERT_TRUE(weights[36u] == uint288(1u)) << "fixture: unit-work bits must weigh 1";
     ASSERT_TRUE(weights[16u] == uint288(1u)) << "fixture: unit-work bits must weigh 1";
-    add_versioned(sc, 0xc0, prev, 36, BITS_UNIT_WORK, A);      // v16 -> v36 upgrade
+    EXPECT_TRUE(dash::version_negotiation::successor_switch_allowed(weights, 36u));
+    EXPECT_TRUE(dash::version_negotiation::successor_switch_allowed(weights, 36u, /*crossing_active=*/true));
+    EXPECT_TRUE(dash::version_negotiation::successor_switch_allowed(weights, 36u, /*crossing_active=*/false));
+    add_versioned(sc, 0xc0, prev, 36, BITS_UNIT_WORK, A);      // desired_version 16 -> 36
     EXPECT_NO_THROW(dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false));
 }
 
-// #1944 total == 0: the gates keep rejecting an empty tally (the oracle would
-// accept 0 < 0), and that branch is unreachable in the wired path. The gate runs
-// only after negotiation_window, which returns a window only when CHAIN_LENGTH
-// ancestors exist; the window then holds CHAIN_LENGTH/10 >= 1 shares, each with
-// work >= 1, so total > 0 at every height from CL up.
+// #1944 total == 0: the gates reject an empty tally (the oracle would accept
+// 0 < 0). A window from negotiation_window is never empty: it exists only when
+// CHAIN_LENGTH ancestors exist, and then holds CHAIN_LENGTH/10 >= 1 shares, each
+// with work >= 1, so total > 0 at every height from CL up.
 TEST(DashConformanceVersionWiring, EmptyTallyUnreachableAfterHistoryCheck) {
     using namespace dash::version_negotiation;
     EXPECT_FALSE(successor_switch_allowed({}, 36u));
@@ -1185,14 +1189,14 @@ TEST(DashConformanceVersionWiring, EmptyTallyUnreachableAfterHistoryCheck) {
         prev = add_versioned(sc, static_cast<uint8_t>(0xd0 + n), prev, 16, BITS_DIFF1, A);
         auto win = negotiation_window(sc.chain, prev, CL);
         if (n < static_cast<int>(CL)) {
-            EXPECT_FALSE(win.has_value()) << "n=" << n;   // history check rejects first
+            EXPECT_FALSE(win.has_value()) << "n=" << n;   // no window below CL ancestors
             continue;
         }
         ASSERT_TRUE(win.has_value()) << "n=" << n;
         uint288 total(0);
         for (const auto& [v, w] : get_desired_version_weights(sc.chain, win->start_hash, win->dist))
             total += w;
-        EXPECT_TRUE(total > uint288(0)) << "empty tally reached the gate at n=" << n;
+        EXPECT_TRUE(total > uint288(0)) << "empty window tally at n=" << n;
     }
 }
 
