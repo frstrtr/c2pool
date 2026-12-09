@@ -51,6 +51,7 @@
 #include <impl/bch/share.hpp>
 #include <core/filesystem.hpp>
 #include <core/uint256.hpp>
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <exception>
@@ -401,11 +402,13 @@ void ReadersAgainstTheComputeThread()
             lk.unlock();
             std::this_thread::yield();
         }
-        // Verify whatever is left so the end state is fully verified.
+        // Verify whatever is left so the end state is fully verified. Shares
+        // below `oldest` were pruned from both chains: they are not there to
+        // verify (marking one throws "Hash out of chain!").
         writer_waiting = true;
         std::unique_lock<std::shared_mutex> lk(node.tracker_mutex());
         writer_waiting = false;
-        for (uint64_t i = kInitial + 1; i <= kInitial + kRounds; ++i)
+        for (uint64_t i = std::max<uint64_t>(oldest, kInitial + 1); i <= kInitial + kRounds; ++i)
             if (!node.is_verified(H(i)))
                 mark_verified(H(i));
         node.decide();
