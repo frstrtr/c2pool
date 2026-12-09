@@ -373,6 +373,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # fold-into-core_test reasoning as every TU here.
     add_executable(core_test
         accepted_payout_script_test.cpp
+        segwit_checksum_test.cpp
         peer_link_rule_test.cpp
         address_encoder_test.cpp
         stratum_submit_frozen_ref_test.cpp

@@ -7,6 +7,7 @@
 #include "stratum_username.hpp"  // pure login-field parsers
 #include "merged_chain_addr.hpp"  // merged chains' address versions (SSOT: aux_chain_params)
 #include "known_key_payout.hpp"   // payouts whose private key is public (login policy)
+#include "segwit_login.hpp"       // the segwit checksum / version rule at the door (login policy)
 
 #include <core/hash.hpp>
 #include <core/target_utils.hpp>
@@ -1992,6 +1993,25 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
             }
         }
 
+        // ─── A segwit address against the BIP350 rule (core/segwit_login.hpp) ─
+        // The checksum constant is the witness version's, and the version is
+        // 0, or 1 with a 32-byte program. Refused on every lane, for the
+        // primary and every merged address.
+        {
+            std::string why = core::segwit_login_refusal(username_);
+            for (auto it = merged_addresses_.begin(); why.empty() && it != merged_addresses_.end(); ++it)
+                why = core::segwit_login_refusal(it->second);
+            if (!why.empty()) {
+                LOG_WARNING << "[Stratum] REJECTED mining.authorize: " << why;
+                authorized_ = false;
+                nlohmann::json response;
+                response["id"] = request_id;
+                response["result"] = false;
+                response["error"] = nlohmann::json::array({24, "Unauthorized: " + why, nullptr});
+                return response;
+            }
+        }
+
         // ─── #961 B1: a foreign-coin payout at the door ──────────────────────
         // If this coin published its OWN acceptance set (StratumConfig.payout_*
         // — the LTC/DOGE merged-mining server does), a username that is neither
@@ -2536,6 +2556,22 @@ nlohmann::json StratumSession::handle_set_merged_addresses(const nlohmann::json&
     for (auto& [key, val] : params[0].items()) {
         if (val.is_string() && core::is_known_key_payout_address(val.get<std::string>())) {
             const std::string why = core::known_key_payout_refusal(val.get<std::string>());
+            LOG_WARNING << "[Stratum] REJECTED mining.set_merged_addresses: " << why;
+            nlohmann::json response;
+            response["id"] = request_id;
+            response["result"] = false;
+            response["error"] = nlohmann::json::array({24, "Unauthorized: " + why, nullptr});
+            return response;
+        }
+    }
+
+    // A segwit address against the BIP350 rule (core/segwit_login.hpp): the
+    // whole request is refused and nothing in it is stored.
+    for (auto& [key, val] : params[0].items()) {
+        if (!val.is_string())
+            continue;
+        const std::string why = core::segwit_login_refusal(val.get<std::string>());
+        if (!why.empty()) {
             LOG_WARNING << "[Stratum] REJECTED mining.set_merged_addresses: " << why;
             nlohmann::json response;
             response["id"] = request_id;
