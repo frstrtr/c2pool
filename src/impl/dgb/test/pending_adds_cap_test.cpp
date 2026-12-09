@@ -14,7 +14,10 @@
 //       queue stays at the cap and holds the newest batches, in order;
 //   (4) the drain after the lock is released adds exactly the kept batches;
 //   (5) a drain that finds the lock held again puts the batches back, in
-//       order, within the cap, dropping none.
+//       order, within the cap, dropping none;
+//   (6) the share objects of a dropped batch are freed, those and no others
+//       (by pointer identity: the oldest batch's objects, never the incoming
+//       batch's, which the queue still points at).
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
@@ -26,6 +29,7 @@
 #include <boost/asio.hpp>
 #include <boost/log/core.hpp>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -76,10 +80,16 @@ struct CapNode : public dgb::NodeImpl
     using dgb::NodeImpl::m_tracker_mutex;
     using dgb::NodeImpl::processing_shares_phase2;
 
+    // The share object of each batch offered, by n (an address, never read).
+    std::vector<const void*> offered;
+
     // One batch of one share, hash H(n), offered to phase 2.
     void offer(uint64_t n)
     {
         auto* s = new dgb::PaddingBugfixShare(H(n), H(n - 1));
+        if (offered.size() <= n)
+            offered.resize(n + 1, nullptr);
+        offered[n] = s;
         s->m_bits = 0x1e0fffff;
         s->m_max_bits = 0x1e0fffff;
         s->m_absheight = static_cast<uint32_t>(n);
@@ -151,6 +161,24 @@ private:
 
 const uint64_t CAP = CapNode::MAX_PENDING_ADDS;
 
+// The identity of every orphan share freed while one of these is alive.
+struct DestroyLog {
+    static std::vector<const void*>& freed()
+    {
+        static std::vector<const void*> v;
+        return v;
+    }
+    static void record(const void* id) { freed().push_back(id); }
+    uint64_t count_before;
+    DestroyLog() : count_before(dgb::orphan_share_destroy_counter().load())
+    {
+        freed().clear();
+        dgb::orphan_share_destroy_probe().store(&DestroyLog::record);
+    }
+    ~DestroyLog() { dgb::orphan_share_destroy_probe().store(nullptr); }
+    uint64_t counted() const { return dgb::orphan_share_destroy_counter().load() - count_before; }
+};
+
 } // namespace
 
 // (1) The cap is LTC's and BTC's.
@@ -176,6 +204,39 @@ TEST(DgbPendingAddsCap, UpToTheCapEveryDeferredBatchIsKeptInOrder)
     node.drain_pending_adds();
     EXPECT_TRUE(node.m_pending_adds.empty());
     EXPECT_EQ(node.m_tracker.chain.size(), CAP);
+}
+
+// (6) Each drop frees the share objects of the batch it dropped: the oldest
+// batch's, in order, one per drop. The incoming batch's object is never freed
+// (the queue points at it and the drain will read it), and below the cap
+// nothing is freed. Identities are compared as addresses and never read, so
+// this needs no sanitizer; the queue is not read here before the checks.
+TEST(DgbPendingAddsCap, ADroppedBatchsSharesAreFreedAndOnlyThose)
+{
+    QuietLog quiet;
+    DestroyLog log;
+    CapNode node;
+    const uint64_t extra = 7;
+    {
+        Holder hold(node);
+        for (uint64_t n = 1; n <= CAP; ++n)
+            node.offer(n);
+        ASSERT_TRUE(DestroyLog::freed().empty()) << "a share was freed below the cap";
+
+        for (uint64_t n = CAP + 1; n <= CAP + extra; ++n)
+            node.offer(n);
+        std::vector<const void*> oldest(node.offered.begin() + 1, node.offered.begin() + 1 + extra);
+        ASSERT_EQ(DestroyLog::freed(), oldest)
+            << "the shares freed are not those of the dropped (oldest) batches: "
+            << DestroyLog::freed().size() << " freed for " << extra << " drops";
+        ASSERT_EQ(log.counted(), extra);
+        ASSERT_EQ(node.m_pending_adds_dropped, extra);
+        hold.release();
+    }
+    // Every kept share is still alive: the drain reads and adds them all.
+    node.drain_pending_adds();
+    EXPECT_EQ(node.m_tracker.chain.size(), CAP);
+    EXPECT_EQ(log.counted(), extra) << "the drain freed a share";
 }
 
 // (3) At the cap: the queue stays at the cap, the oldest batches go, the

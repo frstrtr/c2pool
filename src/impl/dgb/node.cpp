@@ -552,7 +552,7 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
             // A queued batch was never offered to the tracker: it is the only
             // owner of its share objects, so they are freed with it.
             for (auto& dropped : oldest.data->m_items)
-                dropped.destroy();
+                destroy_orphan_share(dropped);
             m_pending_adds.erase(m_pending_adds.begin());
             ++m_pending_adds_dropped;
             // fall through: the incoming batch is queued below
