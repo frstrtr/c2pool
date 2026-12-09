@@ -148,6 +148,9 @@ struct RtRig {
     Bytes last_payout;                                   // what the producer was handed
     std::vector<std::pair<uint32_t, Bytes>> last_merged;
     uint256 minted;
+    std::string gbt_prev = std::string(56, '0') + "0badf00d";   // digibyted's previous block
+    uint8_t job_stale_info = 0;                          // the producer's stale_info byte (#2250)
+    std::optional<dgb::stratum::DGBWorkSource::MintShareInputs> last_mint_in;   // what the mint was handed
 
     explicit RtRig(uint32_t t0 = 1795600000u) : chain(12, t0)
     {
@@ -159,12 +162,7 @@ struct RtRig {
         // BIP34 height and its subsidy), header bits 0x1b0404cb.
         hc.set_base_height(kRtBlockHeight);
         ws = std::make_unique<dgb::stratum::DGBWorkSource>(hc, mempool, false, submit, kRtSubsidy);
-        ws->set_gbt_tip_fn([this]() -> std::optional<dgb::stratum::DGBWorkSource::GbtTip> {
-            dgb::stratum::DGBWorkSource::GbtTip t{std::string(56, '0') + "0badf00d", tip_bits, kRtBlockHeight};
-            t.transactions = gbt_transactions;
-            t.coinbasevalue = gbt_coinbasevalue;
-            return t;
-        });
+        ws->set_gbt_tip_fn(gbt_fn());
         ws->set_pplns_inputs_fn([this](const uint256& prev, const std::string&, const Bytes& payout,
                                        const std::vector<std::pair<uint32_t, Bytes>>& merged, const Bytes& aux, const dgb::stratum::DGBWorkSource::JobBlock& block)
                                     -> std::optional<dgb::coin::ConnCoinbasePplnsInputs> {
@@ -182,6 +180,7 @@ struct RtRig {
             req.now = now ? now : chain.tip_ts + 15;
             req.donation = 66;
             req.aux_mm_scriptsig = aux;
+            req.stale_info = job_stale_info;
             last_payout = payout;
             last_merged = merged;
             last_inputs = dgb::build_conn_job_inputs(chain.tracker, params, req, [this]() {
@@ -191,12 +190,32 @@ struct RtRig {
         });
         // main_dgb's mint closure: parse the header, mint at the job's frozen fields.
         ws->set_mint_share_fn([this](const dgb::stratum::DGBWorkSource::MintShareInputs& in) -> uint256 {
+            last_mint_in = in;
             auto hdr = dgb::parse_min_header_80(in.header_bytes);
             if (!hdr)
                 return uint256();
             minted = dgb::mint_local_share_at_frozen_version(in, *hdr, chain.tracker, params, 66);
             return minted;
         });
+    }
+
+    // digibyted's template: gbt_prev, tip_bits, the body.
+    dgb::stratum::DGBWorkSource::GbtTipFn gbt_fn()
+    {
+        return [this]() -> std::optional<dgb::stratum::DGBWorkSource::GbtTip> {
+            dgb::stratum::DGBWorkSource::GbtTip t{gbt_prev, tip_bits, kRtBlockHeight};
+            t.transactions = gbt_transactions;
+            t.coinbasevalue = gbt_coinbasevalue;
+            return t;
+        };
+    }
+
+    // A new DGB block: digibyted's template is for the block after `prev`
+    // (the rebind drops the cached template).
+    void new_dgb_block(const std::string& prev)
+    {
+        gbt_prev = prev;
+        ws->set_gbt_tip_fn(gbt_fn());
     }
 
     // The job core::StratumServer would freeze from this coinbase result
@@ -1336,4 +1355,145 @@ TEST(DgbMintRoundTrip, ALoginShareDifficultyReplacesTheCapInsideTheBand)
     (void)rig.ws->mining_submit(miner_login(), "job", "cafef00d", "00000030", "6a1b2c3d", "00c0ffee", "rid", {}, &j);
     ASSERT_FALSE(rig.minted.IsNull()) << "the /N share was not minted";
     rig.chain.tracker.chain.get_share(rig.minted).invoke([&](auto* s) { EXPECT_EQ(s->m_bits, want.bits); });
+}
+
+// ── #2250: the job's stale_info byte ────────────────────────────────────────
+
+// The byte main_dgb's producer picks for a job (mint::job_stale_info) is
+// committed in the job's ref_hash, frozen on the job and stamped by the
+// mint: the share carries it, and a peer rebuilds from the share the
+// coinbase the miner hashed (V35 and V36; 253 orphan, 254 doa, 0 none).
+TEST(DgbMintRoundTrip, TheMintedShareCarriesTheStaleInfoItsJobCommittedTo)
+{
+    for (int64_t ver : {int64_t(35), int64_t(36)})
+        for (uint8_t byte : {uint8_t(253), uint8_t(254), uint8_t(0)}) {
+            SCOPED_TRACE(testing::Message() << "v" << ver << " stale_info " << int(byte));
+            RtRig rig;
+            rig.mint_version = ver;
+            rig.job_stale_info = byte;
+            const Bytes payout = stratum_payout(miner_login());
+            auto cbr = rig.ws->build_connection_coinbase(rig.chain.tip, "cafef00d", payout, {});
+            ASSERT_FALSE(cbr.held);
+            EXPECT_EQ(cbr.snapshot.frozen_ref.stale_info, byte) << "the job does not carry its byte";
+            auto j = rig.job(cbr, 0x2100ffffu, &payout);
+            const auto m = submit_and_read(rig, j, miner_login(), {}, ver);
+            ASSERT_TRUE(m.ok) << "the share was not minted";
+            EXPECT_TRUE(m.gentx_ok) << "a peer would reject this share (gentx mismatch)";
+            ASSERT_TRUE(rig.last_mint_in.has_value());
+            EXPECT_EQ(rig.last_mint_in->stale_info, byte) << "mining_submit did not hand the mint the job's byte";
+            rig.chain.tracker.chain.get(rig.minted).share.invoke([&](auto* s) {
+                EXPECT_EQ(static_cast<int>(s->m_stale_info), static_cast<int>(byte));
+            });
+        }
+}
+
+// A share stamped with another byte than the one its job's ref_hash
+// committed to (a byte picked at submit time) is not the work the miner
+// hashed: it is never credited (the V35 mint declines it; a V36 share would
+// not be the coinbase the miner hashed).
+TEST(DgbMintRoundTrip, AShareWithAnotherStaleInfoThanItsJobsIsNotCredited)
+{
+    struct Case { uint8_t ref; uint8_t carried; };
+    for (int64_t ver : {int64_t(35), int64_t(36)})
+        for (const Case c : {Case{0, 253}, Case{253, 0}, Case{254, 253}}) {
+            SCOPED_TRACE(testing::Message() << "v" << ver << " ref " << int(c.ref) << " carried " << int(c.carried));
+            RtRig rig;
+            rig.mint_version = ver;
+            rig.job_stale_info = c.ref;
+            const Bytes payout = stratum_payout(miner_login());
+            auto cbr = rig.ws->build_connection_coinbase(rig.chain.tip, "cafef00d", payout, {});
+            ASSERT_FALSE(cbr.held);
+            auto j = rig.job(cbr, 0x2100ffffu, &payout);
+            j.frozen_ref.stale_info = c.carried;
+            const auto m = submit_and_read(rig, j, miner_login(), {}, ver);
+            EXPECT_FALSE(m.ok && m.gentx_ok) << "a share with another byte than its ref's was credited";
+            if (ver == 35)
+                EXPECT_TRUE(rig.minted.IsNull()) << "the V35 mint did not decline it";
+        }
+}
+
+namespace {
+
+dgb_test::DogeBackend* add_doge_backend(dgb_test::MergedMiningManager& mm)
+{
+    auto backend = std::make_unique<dgb_test::DogeBackend>();
+    auto* raw = backend.get();
+    mm.add_chain(raw->cfg, std::move(backend));
+    return raw;
+}
+
+// Submits one share on a job built now, after `between` ran; returns the
+// DOA verdict mining_submit handed the mint.
+template <typename Between>
+std::optional<bool> solve_doa_after(RtRig& rig, uint256& best, Between between)
+{
+    best = rig.chain.tip;
+    rig.ws->set_best_share_hash_fn([&best]() { return best; });
+    const Bytes payout = stratum_payout(miner_login());
+    auto cbr = rig.ws->build_connection_coinbase(rig.chain.tip, "cafef00d", payout, {});
+    if (cbr.held || cbr.coinb1.empty())
+        return std::nullopt;
+    auto j = rig.job(cbr, 0x2100ffffu, &payout);
+    between();
+    rig.last_mint_in.reset();
+    (void)rig.ws->mining_submit(miner_login(), "job", "cafef00d", "0000002a", "6a1b2c3d", "00c0ffee", "rid", {}, &j);
+    if (!rig.last_mint_in)
+        return std::nullopt;
+    return rig.last_mint_in->solve_doa;
+}
+
+} // namespace
+
+// p2pool-dgb work.py:517: a solve is on time only while no new work came
+// since its job (new_work_event, :125-133). mining_submit hands the mint
+// the verdict for the work c2pool-dgb pushes new jobs for: the best share,
+// the DGB block, the DOGE commitment.
+TEST(DgbMintRoundTrip, ASolveAfterNewWorkIsDeadOnArrival)
+{
+    {
+        RtRig rig;
+        uint256 best;
+        EXPECT_EQ(solve_doa_after(rig, best, [] {}), std::optional<bool>(false)) << "nothing changed: on time";
+    }
+    {
+        RtRig rig;
+        uint256 best;
+        EXPECT_EQ(solve_doa_after(rig, best, [&best] { best = uint256(std::vector<unsigned char>(32, 0x7e)); }),
+                  std::optional<bool>(true)) << "a new best share since the job";
+    }
+    {
+        RtRig rig;
+        uint256 best;
+        EXPECT_EQ(solve_doa_after(rig, best, [&rig] { rig.new_dgb_block(std::string(56, '0') + "0badf00e"); }),
+                  std::optional<bool>(true)) << "a new DGB block since the job";
+    }
+    {
+        RtRig rig;
+        uint256 best;
+        EXPECT_EQ(solve_doa_after(rig, best, [&rig] { rig.new_dgb_block(rig.gbt_prev); }),
+                  std::optional<bool>(false)) << "digibyted's template again for the same block: on time";
+    }
+    // --merged DOGE: a new DOGE block changes the commitment.
+    for (bool new_doge : {false, true}) {
+        SCOPED_TRACE(new_doge ? "a new DOGE block" : "the same DOGE work");
+        RtRig rig;
+        RtNode node{rig.chain.tracker, rig.chain.tip};
+        boost::asio::io_context ioc;
+        dgb_test::MergedMiningManager mm(ioc);
+        auto* doge = add_doge_backend(mm);
+        rig.ws->set_merged_mining_manager(&mm);
+        ASSERT_TRUE(dgb::coin::wire_doge_merged_payouts(&mm, node, rig.ws.get()));
+        mm.refresh_aux_work();
+        const auto before = mm.get_cached_header_infos_and_commitment().second;
+        ASSERT_EQ(before.size(), 44u);
+        uint256 best;
+        const auto doa = solve_doa_after(rig, best, [&] {
+            if (new_doge) {
+                doge->tip = std::string(62, '0') + "c2";
+                mm.refresh_aux_work();
+                ASSERT_NE(mm.get_cached_header_infos_and_commitment().second, before);
+            }
+        });
+        EXPECT_EQ(doa, std::optional<bool>(new_doge));
+    }
 }

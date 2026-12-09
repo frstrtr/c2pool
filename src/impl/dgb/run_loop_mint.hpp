@@ -166,6 +166,12 @@ inline uint256 mint_local_share_at_frozen_version(
         }
     }
 
+    // #2250: the stale_info byte the job's ref_hash committed to (none for
+    // inputs without one): a byte chosen here instead would not be the ref's.
+    StaleInfo stale_info = StaleInfo::none;
+    if constexpr (requires { in.stale_info; })
+        stale_info = static_cast<StaleInfo>(in.stale_info);
+
     const bool v35_segwit = !core::version_gate::is_v36_active(static_cast<int64_t>(in.share_version))
                             && static_cast<int64_t>(in.share_version) >= dgb::SEGWIT_ACTIVATION_VERSION;
     // The job's transactions (none: coinbase-only): its wtxid merkle root,
@@ -185,7 +191,7 @@ inline uint256 mint_local_share_at_frozen_version(
         in.payout_script,
         donation,
         merged_addrs,                        // the job's merged addresses (V36 shares carry them)
-        StaleInfo::none,
+        stale_info,                          // the job's (#2250)
         // V35 shares carry segwit_data (the producer's: txid_merkle_link over
         // the job's txids, the wtxid root under the P2Pool commitment).
         v35_segwit,                          // segwit_active

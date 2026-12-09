@@ -411,6 +411,23 @@ std::string DGBWorkSource::get_current_gbt_prevhash() const
     return {};
 }
 
+dgb::mint::NewWorkState DGBWorkSource::new_work_state() const
+{
+    // The sources the jobs are built from: the stratum best-share cell, the
+    // job prevhash (the job push compares the same), the DOGE commitment the
+    // next coinbase would carry.
+    dgb::mint::NewWorkState s;
+    if (auto best = get_best_share_hash_fn())
+        s.best_share = best();
+    s.prev_block_hex = get_current_gbt_prevhash();
+    if (mm_manager_ && mm_manager_->has_chains()) {
+        const auto commitment = mm_manager_->get_cached_header_infos_and_commitment().second;
+        if (commitment.size() == dgb::coin::AUX_MM_COMMITMENT_SIZE)
+            s.merged_commitment.assign(commitment.begin(), commitment.end());
+    }
+    return s;
+}
+
 uint64_t DGBWorkSource::get_work_generation() const
 {
     return work_generation_.load(std::memory_order_relaxed);
@@ -1354,6 +1371,9 @@ core::stratum::CoinbaseResult DGBWorkSource::build_coinbase(
     out.snapshot.frozen_ref.bits               = inputs->frozen_bits;
     out.snapshot.frozen_ref.timestamp          = inputs->frozen_timestamp;
     out.snapshot.frozen_ref.merged_payout_hash = inputs->frozen_merged_payout_hash;
+    // #2250: the stale_info byte the ref_hash committed to (the core carries
+    // it on the job to the submit snapshot; the mint stamps it).
+    out.snapshot.frozen_ref.stale_info         = inputs->frozen_stale_info;
     // The job's header is the template the coinbase was built for.
     out.snapshot.has_header      = true;
     out.snapshot.gbt_prevhash    = tmpl_prev;
@@ -1606,6 +1626,18 @@ nlohmann::json DGBWorkSource::mining_submit(
         in.frozen_bits               = job->frozen_ref.bits;
         in.frozen_timestamp          = job->frozen_ref.timestamp;
         in.frozen_merged_payout_hash = job->frozen_ref.merged_payout_hash;
+        // #2250: the share carries the stale_info byte its job's ref_hash
+        // committed to; the solve is dead on arrival when the node's work
+        // changed since the job (the DGB oracle's on_time, work.py:517: the
+        // best share, the DGB block or the DOGE commitment is not the job's).
+        in.stale_info = job->frozen_ref.stale_info;
+        {
+            dgb::mint::NewWorkState at_job;
+            at_job.best_share        = job->prev_share_hash;
+            at_job.prev_block_hex    = job->gbt_prevhash;
+            at_job.merged_commitment = dgb::mint::merged_commitment_in(in.coinbase_bytes);
+            in.solve_doa = dgb::mint::solve_is_doa(at_job, new_work_state());
+        }
 
         uint256 share_hash;
         try {

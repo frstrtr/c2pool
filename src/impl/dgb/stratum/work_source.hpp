@@ -46,6 +46,7 @@
 #include <core/pow.hpp>       // core::SubsidyFunc — embedded coinbasevalue SSOT feed
 #include <impl/dgb/coin/job_tx_set.hpp>
 #include <impl/dgb/coin/connection_coinbase.hpp>  // ConnCoinbasePplnsInputs (PPLNS->coinbase SSOT)
+#include <impl/dgb/stale_report.hpp>              // mint::NewWorkState (the DOA rule, #2250)
 
 #include <atomic>
 #include <cstdint>
@@ -140,6 +141,14 @@ public:
         std::shared_ptr<const std::vector<std::string>> tx_data;
         /// The solve also meets the block target (the won-block arm).
         bool                       won_block = false;
+        /// #2250: the stale_info byte the job's ref_hash committed to
+        /// (JobSnapshot::frozen_ref.stale_info: 0 none, 253 orphan, 254 doa);
+        /// the share carries it.
+        uint8_t                    stale_info = 0;
+        /// #2250: the solve came after new work (mint::solve_is_doa: the best
+        /// share, the DGB block or the DOGE commitment is not the job's); the
+        /// node's stale ledger counts the share dead on arrival.
+        bool                       solve_doa = false;
     };
 
     /// Callback invoked when `mining_submit` validates a submission whose
@@ -719,6 +728,10 @@ private:
         std::shared_ptr<const dgb::coin::TemplateBody> body;
     };
     TemplateView current_template(bool with_tx_json) const;
+    /// #2250: the work the node serves now, for the DOA rule of a solve
+    /// (mint::solve_is_doa): the best share, the template's previous block,
+    /// the DOGE commitment (merged mining on).
+    dgb::mint::NewWorkState new_work_state() const;
     /// Parse `tip.transactions` into `tip.parsed` unless already done.
     static void attach_parsed(GbtTip& tip);
     int64_t                     last_tx_bump_ = 0;   // under gbt_tip_mutex_ (kGbtTxRefreshSec)

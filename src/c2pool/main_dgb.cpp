@@ -79,6 +79,7 @@
 #include <impl/dgb/auto_ratchet_wire.hpp>          // dgb_select_mint_versions + DGB_BASE/TARGET_VERSION (#884)
 #include <impl/dgb/conn_pplns_producer.hpp>        // make_conn_pplns_inputs (ref-hash bind SSOT)
 #include <impl/dgb/conn_job_producer.hpp>          // build_conn_job_inputs (the job producer SSOT)
+#include <impl/dgb/stale_report.hpp>               // mint::LocalStaleLedger (the job's stale_info byte, #2250)
 #include <impl/dgb/coin/pplns_weight_walk.hpp>   // compute_pplns_weight_walk (PPLNS step-1 SSOT)
 #include <core/target_utils.hpp>                 // chain::bits_to_target / target_to_average_attempts
 #include <core/version_gate.hpp>                 // core::version_gate::is_v36_active
@@ -1907,10 +1908,18 @@ int run_node(const core::CoinParams& params, bool testnet,
     //
     // The version policy (dgb_versions) is made above, before the DOGE
     // wiring: the V35 DOGE payout rule reads it.
+    //
+    // #2250: the job's stale_info byte (p2pool-dgb work.py get_work): the
+    // node's own shares off the best chain that no on-chain share of ours
+    // announced yet, orphan before doa (stale_report.hpp). The producer picks
+    // it under the tracker guard against the job's previous share; the ref
+    // commits to it, the job carries it, the mint stamps it and records the
+    // share in the ledger.
+    auto stale_ledger = std::make_shared<dgb::mint::LocalStaleLedger>();
     {
         auto& pplns_tracker = p2p_node.tracker();
         work_source->set_pplns_inputs_fn(
-            [&pplns_tracker, &p2p_node, &params, give_author_pct, dgb_versions](
+            [&pplns_tracker, &p2p_node, &params, give_author_pct, dgb_versions, stale_ledger](
                 const uint256& prev_share_hash,
                 const std::string& /*extranonce1_hex*/,
                 const std::vector<unsigned char>& payout_script,
@@ -1943,6 +1952,8 @@ int run_node(const core::CoinParams& params, bool testnet,
                 // the ref_hash commits to it.
                 req.donation          = core::job_share_donation(block.share_donation, give_author_pct);
                 req.aux_mm_scriptsig  = aux_mm_scriptsig;
+                req.stale_info        = static_cast<uint8_t>(
+                    dgb::mint::job_stale_info(*stale_ledger, guard->chain, prev_share_hash));
                 return dgb::build_conn_job_inputs(
                     pplns_tracker, params, req,
                     [&]() -> std::pair<int64_t, uint64_t> {
@@ -1983,7 +1994,7 @@ int run_node(const core::CoinParams& params, bool testnet,
     // (the producer emits a non-segwit coinbase).
     {
         work_source->set_mint_share_fn(
-            [&p2p_node, &params, give_author_pct, &ioc, &template_capture, parent_rules](
+            [&p2p_node, &params, give_author_pct, &ioc, &template_capture, parent_rules, stale_ledger](
                 const dgb::stratum::DGBWorkSource::MintShareInputs& in) -> uint256
             {
                 // in.coinbase_bytes is the coinbase scriptSig (BIP34 height +
@@ -2004,8 +2015,8 @@ int run_node(const core::CoinParams& params, bool testnet,
                 // frozen fields, so a later mint makes the same share. The lock
                 // is released BEFORE broadcast_share / notify_local_share,
                 // which take their own locks / post to io.
-                auto attempt = [&p2p_node, &params, give_author_pct, &template_capture, parent_rules, in,
-                                hdr = *min_header]() -> std::optional<uint256> {
+                auto attempt = [&p2p_node, &params, give_author_pct, &template_capture, parent_rules, stale_ledger,
+                                in, hdr = *min_header]() -> std::optional<uint256> {
                     std::unique_lock<std::shared_mutex> lk(p2p_node.tracker_mutex(), std::try_to_lock);
                     if (!lk.owns_lock())
                         return std::nullopt;
@@ -2020,6 +2031,10 @@ int run_node(const core::CoinParams& params, bool testnet,
                         LOG_WARNING << "[DGB-MINT] create_local_share threw: " << e.what();
                         return uint256();
                     }
+                    // #2250: every minted share, with its DOA verdict (read by
+                    // mining_submit before this lock) and the byte it carries.
+                    if (!share_hash.IsNull())
+                        stale_ledger->record_mint(share_hash, in.solve_doa, static_cast<dgb::StaleInfo>(in.stale_info));
                     // Our own block: the found-block hook always dispatches it
                     // (parent_rules.hpp).
                     if (!share_hash.IsNull() && in.won_block)
@@ -2064,6 +2079,16 @@ int run_node(const core::CoinParams& params, bool testnet,
                      "create_local_share at the job's AutoRatchet version -> broadcast_share + "
                      "notify_local_share)" << std::endl;
     }
+    // #2250: the stale ledger also settles once a minute without jobs (no
+    // miner, no job build), so a share pruned while on the best chain is
+    // folded as on it. The best share is read before the guard is taken.
+    std::function<void()> stop_stale_settle = dgb::start_periodic(ioc, std::chrono::seconds(60),
+        [&p2p_node, cell = stratum_best_share, stale_ledger]() {
+            const uint256 best = cell->get();
+            auto guard = p2p_node.read_tracker();
+            if (guard)
+                stale_ledger->settle(guard->chain, best);
+        });
 
     // -- --redistribute: node-local payout policy (Redistribute V2, #307) ------
     // Opt-in ONLY. Chooses the pubkey this node stamps onto shares minted from
@@ -3237,6 +3262,7 @@ int run_node(const core::CoinParams& params, bool testnet,
     if (found_block_report) *found_block_report = nullptr;  // #995: unbind before mi dies
     if (stop_job_push) stop_job_push();   // before the server it pushes to goes
     if (stop_work_gate) stop_work_gate(); // it closes the server's sessions
+    if (stop_stale_settle) stop_stale_settle();
     // The owner drops the coin peer pool: every slot dropped, each driver
     // stopped, so a connect still pending (it pins the driver) is closed
     // unused, never adopted. The HTTP functions still running read an empty
