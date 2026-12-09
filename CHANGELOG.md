@@ -16,8 +16,7 @@
     - c2pool-btc: `--sharechain-addnode`, `--p2pool`;
     - c2pool-dgb, c2pool-bch, c2pool-bip110: `--sharechain-addnode`;
     - c2pool-dash: `--addnode`, `--connect`;
-  - no public-IP probe (c2pool and c2pool-dash are the binaries that run
-    one).
+  - no public-IP probe.
 - Named coin peers and daemons are still dialed. c2pool-btc without
   `--bitcoind`, c2pool-bch `--pool` without `--peer`, and c2pool-dash with
   the embedded arm but no `--coin-p2p-connect` exit with an error under
