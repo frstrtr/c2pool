@@ -277,8 +277,10 @@ void ComputeThreadElectsDirectly()
         ExclusiveHolder hold(node, [&] {
             node.add(H(6), H(5));
             node.set_best(H(6));
-            seen = node.best_share_hash();
+            // The advert first: the published value is still 5 here, so a
+            // try-lock fallback would answer 5, not the compute thread's 6.
             advert = node.advertised_best_share();
+            seen = node.best_share_hash();
         }, /*as_compute=*/true);
     }
     CHECK(seen == H(6), "the compute thread got " << hex16(seen) << ", not its own decision");
@@ -345,6 +347,56 @@ void PeerMirrorGatesTheRawHead()
     CHECK(node.best_share_hash() == uint256::ZERO, "peers, no verified chain: ZERO");
     node.drop_peers();
     CHECK(node.best_share_hash() == H(2), "no peers again: the raw head");
+}
+
+// [5b] think()'s best share is not verified yet: the election falls back
+// to the best verified head by work, and that answer is published like any
+// verified one. A busy reader gets it, not ZERO.
+void VerifiedFallbackIsPublished()
+{
+    PrivateDataDir dir;
+    BestNode node;
+    for (uint64_t i = 1; i <= 10; ++i)
+        node.add(H(i), i == 1 ? uint256() : H(i - 1));
+    node.add(H(11), H(10), /*verified=*/false);
+    node.set_best(H(11));   // think() picked a head that is not verified
+    REQUIRE(node.best_share_hash() == H(10), "lock free: the best verified head by work");
+    {
+        ExclusiveHolder hold(node, [] {});
+        CHECK(node.best_share_hash() == H(10),
+              "busy after a verified fallback answer: " << hex16(node.best_share_hash()));
+        CHECK(node.advertised_best_share() == H(10),
+              "busy after a verified fallback answer (advert): " << hex16(node.advertised_best_share()));
+    }
+}
+
+// [5c] The verified set empties (clean_tracker, drop-tails) after a verified
+// best share was published: the next election clears the published value. A
+// busy reader gets ZERO, never a hash whose share is gone.
+void EmptiedVerifiedSetClearsThePublishedValue()
+{
+    PrivateDataDir dir;
+    BestNode node;
+    for (uint64_t i = 1; i <= 5; ++i)
+        node.add(H(i), i == 1 ? uint256() : H(i - 1));
+    node.set_best(H(5));
+    REQUIRE(node.best_share_hash() == H(5), "published 5");
+    {
+        ExclusiveHolder hold(node, [&] {
+            for (uint64_t i = 5; i >= 1; --i)
+                node.prune(H(i));   // every verified share removed under the lock
+        });
+    }
+    node.add_peer(7);
+    CHECK(node.best_share_hash() == uint256::ZERO, "lock free, peers, no verified chain: ZERO");
+    {
+        ExclusiveHolder hold(node, [] {});
+        CHECK(node.best_share_hash() == uint256::ZERO,
+              "busy after the verified set emptied: " << hex16(node.best_share_hash()));
+        CHECK(node.advertised_best_share() == uint256::ZERO,
+              "busy after the verified set emptied (advert): " << hex16(node.advertised_best_share()));
+    }
+    node.drop_peers();
 }
 
 // [6] Three reader threads (a stratum job build, a web hook with its read
@@ -606,6 +658,8 @@ int run_best_share_hash_lock_checks()
     run_case("NothingPublishedYetGivesZeroWhileBusy", NothingPublishedYetGivesZeroWhileBusy);
     run_case("DecisionUnderTheLockIsPublished", DecisionUnderTheLockIsPublished);
     run_case("PeerMirrorGatesTheRawHead", PeerMirrorGatesTheRawHead);
+    run_case("VerifiedFallbackIsPublished", VerifiedFallbackIsPublished);
+    run_case("EmptiedVerifiedSetClearsThePublishedValue", EmptiedVerifiedSetClearsThePublishedValue);
     run_case("ReadersAgainstTheComputeThread", ReadersAgainstTheComputeThread);
     run_case("ElectionNeverTouchesThePeerMap", ElectionNeverTouchesThePeerMap);
     run_case("DecisionsArePublishedUnderTheLock", DecisionsArePublishedUnderTheLock);
