@@ -76,6 +76,16 @@ using PoolPeerHooks    = btc::coin::BasicPoolPeerHooks<Bip110PoolCoin>;
 using CoinPeerPoolHost = btc::coin::BasicCoinPeerPoolHost<Bip110PoolCoin>;
 using CoinPeerPool     = btc::coin::BasicCoinPeerPool<Bip110PoolCoin>;
 
+/// NODE_NETWORK (services bit 0): the peer serves every block. A peer with
+/// only NODE_NETWORK_LIMITED (bit 10, BIP 159) serves the last 288; a
+/// catch-up of deeper bodies (UtxoFollowHost::fetch) asks only peers with
+/// NODE_NETWORK.
+inline constexpr uint64_t POOL_NODE_NETWORK = 1;
+inline bool serves_all_blocks(const PoolPeer& peer)
+{
+    return (peer.services() & POOL_NODE_NETWORK) != 0;
+}
+
 inline uint256 pool_header_hash(const BlockHeaderType& header)
 {
     return Bip110PoolCoin::header_hash(header);

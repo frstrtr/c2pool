@@ -88,6 +88,7 @@ public:
     bool wtxidrelay() const override { return m_inner->wtxidrelay(); }
     void request_wtxs(const std::vector<uint256>& wtxids) override { m_inner->request_wtxs(wtxids); }
     bool witness() const override { return m_inner->witness(); }
+    uint64_t services() const override { return m_inner->services(); }
 
 private:
     std::unique_ptr<Inner> m_inner;

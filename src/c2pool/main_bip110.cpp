@@ -1203,10 +1203,12 @@ int run_embedded(bool coin_p2p_discover,
                            " from new blocks)";
             return true;
         };
-        // The bodies come through the coin peer pool (built below).
+        // The bodies come through the coin peer pool (built below), asked
+        // only of peers that serve every block (NODE_NETWORK): a catch-up
+        // body can be deeper than the 288 a NODE_NETWORK_LIMITED peer keeps.
         fh.fetch = [&coin_pool](const std::vector<uint256>& ids) {
             if (coin_pool)
-                coin_pool->fetch_bodies(ids);
+                coin_pool->fetch_bodies(ids, bip110::coin::serves_all_blocks);
         };
         // The best height the pooled peers reported (their version height):
         // the below-the-view deadline counts only while it is below the view.
