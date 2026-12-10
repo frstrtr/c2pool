@@ -472,3 +472,18 @@ TEST(FoundBlockRows, PreFixRowsRenderHonestly)
     // ... and the finder's DOGE row is on the merged list.
     EXPECT_TRUE(find_row(mi.rest_recent_merged_blocks(), "pow_hash", kDogeBlock).is_object());
 }
+
+// A P2TR finder's row stored in its earlier spelling (the bech32 checksum
+// constant) still counts under the finder after the encoder writes the
+// BIP350 spelling (bech32m): the stored string reads to the same script.
+TEST(FoundBlockRows, AStoredEarlierP2trSpellingStillMatchesItsFinder)
+{
+    const std::string earlier = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqh2y7hd";
+    const std::string bip350  = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0";
+    EXPECT_TRUE(MiningInterface::found_block_miner_pays(earlier, bip350));
+    EXPECT_TRUE(MiningInterface::found_block_miner_pays(bip350, earlier));
+    EXPECT_TRUE(MiningInterface::found_block_miner_pays(earlier, earlier));
+    // Another key: no match.
+    EXPECT_FALSE(MiningInterface::found_block_miner_pays(
+        earlier, "tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0c"));
+}
