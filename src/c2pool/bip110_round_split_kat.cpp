@@ -45,7 +45,9 @@
 // (23) the ordered round-record queue (c2pool/storage/round_record_queue.hpp)
 // over a test node (a shared_mutex, a real bip110 ShareChain, read_tracker())
 // and a real LevelDB recorder:
-//   a  report() posts one task and nothing else; the task only queues;
+//   a  report() appends under the queue's own mutex and posts the arm step,
+//      nothing else; a report is recorded by drain_now() with the IO context
+//      never run;
 //   b  the reports of one burst are walked in ascending absheight of their
 //      start shares, equal ones in arrival order (24 on one share included):
 //      each gets its own round;
@@ -1033,23 +1035,24 @@ void queue_rules()
                   noexcept(q->report(qst::RoundReport{})) && noexcept(q->drain_now()));
     }
 
-    {   // a: report only posts
+    {   // a: report appends and posts the arm
         QRig g(db, "QA", qtiming(1000, 3000, 100, 3));   // no drain is due while the tasks are polled
         g.line(1, 3);
         const std::string b1 = qblock(0xa1), b2 = qblock(0xa2);
         g.q->report(qrep(b1, qid(3), true));
-        rs_expect("[23a] report() alone queues nothing, reads no tracker and stores nothing",
-                  g.q->pending() == 0 && g.node.reads.load() == 0 && !g.seg(b1).has_value()
-                    && !g.rec->walker().mark().set);
+        rs_expect("[23a] report() alone puts the report on the pending list, reads no tracker and stores nothing",
+                  g.q->pending() == 1 && g.node.reads.load() == 0 && g.q->stats().drains == 0
+                    && !g.seg(b1).has_value() && !g.rec->walker().mark().set);
         {
             std::unique_lock<std::shared_mutex> hold(g.node.mtx);
             const auto t0 = QClock::now();
             g.q->report(qrep(b2, qid(2), true));
             rs_expect("[23a] report() returns at once while the tracker is locked exclusively",
-                      QClock::now() - t0 < milliseconds(200) && g.node.reads.load() == 0);
+                      QClock::now() - t0 < milliseconds(200) && g.node.reads.load() == 0
+                        && g.q->pending() == 2);
         }
-        g.io.poll();   // the posted tasks, nothing else is due yet
-        rs_expect("[23a] the posted task only queues the report: no tracker read, no drain, no row",
+        g.io.poll();   // the posted arm tasks, nothing else is due yet
+        rs_expect("[23a] the posted task only arms the timer: no tracker read, no drain, no row",
                   g.q->pending() == 2 && g.node.reads.load() == 0 && g.q->stats().drains == 0
                     && !g.seg(b1).has_value() && !g.seg(b2).has_value());
         const std::string b3 = qblock(0xa3);
@@ -1071,6 +1074,19 @@ void queue_rules()
                   s1 && s2 && close_to(s2->total, w1) && close_to(s1->total, w1)
                     && s1->finder_script == qscript(3) && s2->finder_script == qscript(2)
                     && g.q->pending() == 0);
+    }
+
+    {   // a: a report is pending without the IO context: drain_now() records it
+        QRig g(db, "QS", qtiming(150, 600, 100, 3));
+        g.line(1, 3);
+        const std::string b = qblock(0xa8);
+        g.q->report(qrep(b, qid(3), true));
+        g.q->drain_now();   // the IO context of this queue never runs
+        const auto s = g.seg(b);
+        rs_expect("[23a] report() then drain_now(), the IO context never run: the block's segment is stored",
+                  s && close_to(s->total, 3 * w1) && s->finder_script == qscript(3)
+                    && g.q->pending() == 0 && g.q->stats().walked == 1
+                    && g.rec->walker().mark().share == qid(3).GetHex());
     }
 
     {   // b: one burst, newest first

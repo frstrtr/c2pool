@@ -10,13 +10,16 @@
 // absheight of their start shares. A lane holds one RoundRecordQueue per
 // RoundSplitRecorder and hands it every found block as a RoundReport.
 //
-//   report(r)    posts one task to the IO context and returns. No tracker
-//                lock, no store write, no wait; nothing thrown reaches the
-//                caller.
-//   the task     report_on_io(r): appends `r` to the pending list and arms
-//                the drain timer: kSettle after the latest report, at most
-//                kSettleMax after the first pending one. A caller that is
-//                already in an IO-context task calls report_on_io() itself.
+//   report(r)    appends `r` to the pending list under the queue's own
+//                mutex, on the caller's thread, and posts one task to the IO
+//                context: the arm step. A report is pending as soon as
+//                report() returns, so drain_now() records it whether or not
+//                the IO context runs again. No tracker lock, no store write,
+//                no wait beyond that mutex; nothing thrown reaches the caller.
+//   the arm      (IO thread) arms the drain timer: kSettle after the latest
+//                report, at most kSettleMax after the first pending one.
+//   report_on_io(r)  for a caller that is already in an IO-context task: the
+//                append and the arm step in one call.
 //   the drain    (IO thread; nothing thrown leaves it)
 //     1. node->read_tracker(), a try-lock. Busy: the drain runs again after
 //        kRetry, kBusyTries times at most; after that every pending report
@@ -57,10 +60,15 @@
 // walked: a found-block row without a segment leaves the next round
 // unattributed.
 //
-// THREADS AND LOCKS. The pending list has its own mutex. It is held for list
-// work only and never while the tracker's lock or the recorder is taken, so
-// the lock order of the recorder is unchanged: tracker, store mutex, walker.
-// The timer is touched on the IO thread only.
+// THREADS AND LOCKS. The pending list has its own mutex, a leaf: it is held
+// for list work only (report()'s append, the drain's swap, put_back, the due
+// time of arm(), pending()), and nothing else is locked or called while it is
+// held. report() may be called from any thread, the tracker's exclusive owner
+// included: that order is tracker, then the list's mutex. The drain,
+// put_back and drain_now() never take the tracker's lock or the recorder
+// while they hold the list's mutex, so no thread waits for the tracker with
+// it held, and the lock order of the recorder is unchanged: tracker, store
+// mutex, walker. The timer is touched on the IO thread only.
 //
 // Template parameters:
 //   NodeT     read_tracker() returns a guard: `if (!guard)` is a busy tracker,
@@ -170,34 +178,28 @@ public:
     RoundRecordQueue(const RoundRecordQueue&) = delete;
     RoundRecordQueue& operator=(const RoundRecordQueue&) = delete;
 
-    /// A found-block record site's whole part: one task posted to the IO
-    /// context. No tracker lock, no store write, no wait.
+    /// A found-block record site's whole part, from any thread: the report
+    /// joins the pending list under the list's mutex, and one task posted to
+    /// the IO context arms the drain timer. No tracker lock, no store write,
+    /// no wait beyond the list's mutex.
     void report(const RoundReport& r) noexcept
     {
         try {
             if (r.block_hash.empty()) return;
-            boost::asio::post(m_ioc, [self = this->shared_from_this(), r]() mutable {
-                self->report_on_io(std::move(r));
-            });
+            append(r);
+            boost::asio::post(m_ioc, [self = this->shared_from_this()] { self->arm_on_io(); });
         } catch (...) {
         }
     }
 
-    /// The task of report(), for a caller that already runs as a task of the
-    /// IO context: the report joins the pending list and the drain timer is
-    /// armed. No tracker lock, no store write, no drain. IO thread only.
+    /// report() for a caller that already runs as a task of the IO context:
+    /// the report joins the pending list and the drain timer is armed, in
+    /// this call. No tracker lock, no store write, no drain. IO thread only.
     void report_on_io(RoundReport r) noexcept
     {
         try {
             if (r.block_hash.empty()) return;
-            {
-                std::lock_guard<std::mutex> lk(m_mutex);
-                Entry e;
-                e.r = std::move(r);
-                e.seq = m_seq++;
-                e.arrived = Clock::now();
-                m_pending.push_back(std::move(e));
-            }
+            append(std::move(r));
             arm();
         } catch (const std::exception& e) {
             LOG_WARNING << "[" << m_tag << "] round report not queued: " << e.what();
@@ -276,6 +278,29 @@ private:
           m_script_of(std::move(script_of)), m_tag(std::move(log_tag)), m_timing(timing),
           m_timer(ioc), m_busy_left(timing.busy_tries)
     {
+    }
+
+    /// The report joins the pending list. Any thread.
+    void append(RoundReport r)
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        Entry e;
+        e.r = std::move(r);
+        e.seq = m_seq++;
+        e.arrived = Clock::now();
+        m_pending.push_back(std::move(e));
+    }
+
+    /// The task report() posts. IO thread.
+    void arm_on_io() noexcept
+    {
+        try {
+            arm();
+        } catch (const std::exception& e) {
+            LOG_WARNING << "[" << m_tag << "] round drain not armed: " << e.what();
+        } catch (...) {
+            LOG_WARNING << "[" << m_tag << "] round drain not armed";
+        }
     }
 
     static Pending empty_segment(const std::string& block_hash)
