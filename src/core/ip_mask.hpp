@@ -55,7 +55,8 @@ bool is_ip_endpoint(std::string_view s);
 ///     and "2001:db8::5" give one token.
 ///   - An IPv4-mapped IPv6 address is hashed as its IPv4 address:
 ///     "::ffff:203.0.113.7" gives the token of "203.0.113.7".
-///   - A host name is hashed as written, without its port.
+///   - A host name is hashed in lower case, without its port:
+///     "Seed.Example.org:9999" gives the token of "seed.example.org".
 /// For "ip", "ip:port" and "[v6]:port" in canonical text this is the
 /// mask_ip_endpoint() token of the same host. Known limit: a bare IPv6
 /// address with no port whose last group is decimal after a "::" earlier in

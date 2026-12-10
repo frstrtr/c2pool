@@ -215,8 +215,10 @@ bool is_direct_local_request(const boost::asio::ip::address& peer,
 ///     core::mask_coin_peer_endpoint() token, a host name too.
 ///   - Any other string that names a peer becomes its token as well, as a
 ///     row, an array element or under any key: an IP endpoint, a host name
-///     with a port ("seed.example.org:9999", an onion endpoint), or an I2P
-///     host with port 0 ("<b32>.b32.i2p:0").
+///     with a port ("seed.example.org:9999", an onion endpoint), an I2P
+///     host with port 0 ("<b32>.b32.i2p:0"), or an onion or I2P host with
+///     no port ("<b32>.onion", "<b32>.b32.i2p"). A host name token ignores
+///     case.
 ///   - Under an address key a value that is not a string (a number, an
 ///     object such as PeerEndpoint's {"host","port"}, an array) is null.
 ///   - An object key that names a peer (the same rule) becomes its token.

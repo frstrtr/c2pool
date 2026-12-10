@@ -2,6 +2,7 @@
 #include "ip_mask.hpp"
 
 #include <array>
+#include <cctype>
 #include <cstdio>
 #include <fstream>
 #include <optional>
@@ -181,8 +182,12 @@ std::string mask_coin_peer_endpoint(std::string_view endpoint)
     if (!key)
         return "h:unavailable";
     const auto ip = coin_peer_ip_host(endpoint);
-    return mask_host_with_key(key->data(), key->size(),
-                              ip ? *ip : parse_host_port(endpoint).host);
+    std::string host = ip ? *ip : parse_host_port(endpoint).host;
+    // A host name is case-insensitive (RFC 4343): "Seed.Example.org" and
+    // "seed.example.org" give one token. Canonical IP text is lower case.
+    for (char& c : host)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return mask_host_with_key(key->data(), key->size(), host);
 }
 
 std::optional<CoinPeerIp> coin_peer_endpoint_ip(std::string_view endpoint)
