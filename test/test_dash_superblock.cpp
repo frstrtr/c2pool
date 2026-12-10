@@ -2698,3 +2698,184 @@ TEST(DashSuperblockTriState, GovSyncSettleFloorHoldsPastTheStageCap) {
     EXPECT_FALSE(s.is_complete(t0 + 349));
     EXPECT_TRUE(s.is_complete(t0 + 350)) << "settled and past the stage cap";
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Re-issued work when the verdict for superblock height H changes (#2214)
+// The work for H is built at tip H-1 from the verdict at that moment. A later
+// vote or trigger can change it; the next clock tick re-issues work then,
+// instead of the stale template staying served until the next rebuild.
+// ═══════════════════════════════════════════════════════════════════════════
+namespace {
+
+struct ReissueRig {
+    NodeCoinState st;
+    CoinStateMaintainer m{st};
+    int64_t now{1'700'000'000};
+    int dirty{0};
+
+    explicit ReissueRig(bool not_triggered_enabled = true) {
+        m.on_mn_list_update(single_mn(p2pkh_script(0x30)));
+        arm_tristate(m, now);
+        m.set_not_triggered_enabled(not_triggered_enabled);
+        m.set_object_verifier([](const CoinStateMaintainer::GovObjectContext&) {
+            return CoinStateMaintainer::GovSigCheck::Valid;
+        });
+        m.set_vote_verifier([](const CoinStateMaintainer::GovVoteContext&) { return true; });
+        m.set_on_state_dirty([this] { ++dirty; });
+    }
+    // The serve tip moves to h: the work for h + 1 is built from here on.
+    void tip(uint32_t h) {
+        m.on_new_tip(h, raw256(0xAB), 0x1e0ffff0u, 1'700'000'000u,
+                     140, 19, 1'700'000'100u, 0x20000000u);
+        dirty = 0;
+    }
+    void trigger(uint64_t id, uint32_t h, const char* amt) {
+        m.on_govobject(trig_obj(id, trig_plain(static_cast<int32_t>(h), amt)));
+        ASSERT_TRUE(m.gov_store().has_trigger(hash_of(id)));
+    }
+    void vote(uint64_t id, int mn, int32_t outcome) {
+        m.on_govvote(fund_vote(hash_of(id), outcome, 100), "mn-" + std::to_string(mn));
+    }
+    // Let R5 quiesce again.
+    void settle() {
+        for (int i = 0; i < 100 && !m.gov_sync_complete(); ++i) now += 10;
+        ASSERT_TRUE(m.gov_sync_complete());
+    }
+};
+
+}  // namespace
+
+// A YES that funds H lands after the serve tip reached H-1, before the first
+// tick: the tick re-issues work once, and an unchanged verdict re-issues
+// nothing. The vote alone does not: the check runs once per tick.
+TEST(DashSuperblockReissue, LateYesFundsHAndReissuesOnce) {
+    ReissueRig r;
+    r.trigger(101, SBH, "4.0");
+    r.tip(SBH - 1);
+    ASSERT_EQ(r.m.superblock_resolution(SBH).verdict, SuperblockVerdict::Unknown);
+    r.vote(101, 1, VOTE_OUTCOME_YES);
+    ASSERT_EQ(r.m.superblock_resolution(SBH).verdict, SuperblockVerdict::Triggered);
+    EXPECT_EQ(r.dirty, 0) << "re-issued per vote, not per tick";
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 1) << "the funded verdict must reach the miners now";
+    EXPECT_EQ(r.m.gov_sb_verdict_reissues(), 1u);
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 1) << "an unchanged verdict re-issues nothing";
+}
+
+// NO votes take the only trigger at H below the threshold after its outputs
+// went into H's work: H is Unknown now, and the work is re-issued.
+TEST(DashSuperblockReissue, LateNoVotesUnfundHAndReissue) {
+    ReissueRig r;
+    r.trigger(102, SBH, "4.0");
+    r.vote(102, 1, VOTE_OUTCOME_YES);
+    r.tip(SBH - 1);
+    ASSERT_EQ(r.m.superblock_resolution(SBH).verdict, SuperblockVerdict::Triggered);
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 0);
+    r.vote(102, 2, VOTE_OUTCOME_NO);
+    r.vote(102, 3, VOTE_OUTCOME_NO);
+    ASSERT_EQ(r.m.superblock_resolution(SBH).verdict, SuperblockVerdict::Unknown);
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 1) << "a template paying the unfunded trigger loses the block";
+}
+
+// The winner flips to a trigger with other payments: re-issued, and the
+// verdict now carries the new winner's payment.
+TEST(DashSuperblockReissue, WinnerFlipReissues) {
+    ReissueRig r;
+    r.trigger(103, SBH, "3.0");
+    r.trigger(104, SBH, "4.0");
+    r.vote(103, 1, VOTE_OUTCOME_YES);
+    r.vote(103, 2, VOTE_OUTCOME_YES);
+    r.vote(104, 3, VOTE_OUTCOME_YES);
+    r.tip(SBH - 1);
+    auto res = r.m.superblock_resolution(SBH);
+    ASSERT_EQ(res.verdict, SuperblockVerdict::Triggered);
+    ASSERT_EQ(res.payments.size(), 1u);
+    ASSERT_EQ(res.payments[0].amount, 300'000'000LL);
+    r.vote(104, 4, VOTE_OUTCOME_YES);
+    r.vote(104, 5, VOTE_OUTCOME_YES);
+    res = r.m.superblock_resolution(SBH);
+    ASSERT_EQ(res.verdict, SuperblockVerdict::Triggered);
+    ASSERT_EQ(res.payments.size(), 1u);
+    ASSERT_EQ(res.payments[0].amount, 400'000'000LL);
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 1) << "the served coinbase pays the old winner";
+}
+
+// A flip between two triggers with the same payments leaves the coinbase as
+// it is: nothing is re-issued.
+TEST(DashSuperblockReissue, FlipBetweenEqualPaymentsDoesNotReissue) {
+    ReissueRig r;
+    r.trigger(105, SBH, "4.0");
+    r.trigger(106, SBH, "4.0");
+    r.vote(105, 1, VOTE_OUTCOME_YES);
+    r.vote(105, 2, VOTE_OUTCOME_YES);
+    r.vote(106, 3, VOTE_OUTCOME_YES);
+    r.tip(SBH - 1);
+    auto best = r.m.gov_store().get_best_superblock(static_cast<int32_t>(SBH));
+    ASSERT_TRUE(best.has_value());
+    ASSERT_EQ(best->object_hash, hash_of(105));
+    r.vote(106, 4, VOTE_OUTCOME_YES);
+    r.vote(106, 5, VOTE_OUTCOME_YES);
+    best = r.m.gov_store().get_best_superblock(static_cast<int32_t>(SBH));
+    ASSERT_TRUE(best.has_value());
+    ASSERT_EQ(best->object_hash, hash_of(106));
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 0);
+}
+
+// The check runs only while the next height is a superblock height. At tip
+// H-2 a vote that funds H re-issues nothing; when the tip reaches H-1 the
+// work is built from the funded verdict, so the tick re-issues nothing either.
+TEST(DashSuperblockReissue, OnlyTheTipBeforeHChecks) {
+    ReissueRig r;
+    r.trigger(107, SBH, "4.0");
+    r.tip(SBH - 2);
+    r.vote(107, 1, VOTE_OUTCOME_YES);
+    r.settle();
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 0) << "H-1 is not a superblock height";
+    r.tip(SBH - 1);
+    ASSERT_EQ(r.m.superblock_resolution(SBH).verdict, SuperblockVerdict::Triggered);
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 0) << "the tip move already built H's work from this verdict";
+    EXPECT_EQ(r.m.gov_sb_verdict_reissues(), 0u);
+}
+
+// Mainnet posture (the unfunded verdict is off): an R5 re-arm never changes
+// what H serves, so a vote on another cycle's trigger re-issues nothing.
+TEST(DashSuperblockReissue, MainnetR5ReArmDoesNotReissue) {
+    ReissueRig r(/*not_triggered_enabled=*/false);
+    r.trigger(108, SBH + DASH_SUPERBLOCK_CYCLE_TESTNET, "4.0");
+    r.settle();
+    r.tip(SBH - 1);
+    ASSERT_EQ(r.m.superblock_resolution(SBH).reason, "not-triggered-disabled");
+    r.vote(108, 1, VOTE_OUTCOME_YES);
+    ASSERT_FALSE(r.m.gov_sync_complete()) << "an accepted vote re-arms R5";
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 0);
+    r.settle();
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 0);
+}
+
+// Testnet posture: H is proven unfunded and served with a normal coinbase. A
+// vote on another cycle's trigger re-arms R5, so H is Unknown until it
+// quiesces again. Each change alters what H serves, so each re-issues work.
+TEST(DashSuperblockReissue, TestnetR5ReArmAndQuiesceReissue) {
+    ReissueRig r;
+    r.trigger(109, SBH + DASH_SUPERBLOCK_CYCLE_TESTNET, "4.0");
+    r.settle();
+    r.tip(SBH - 1);
+    ASSERT_EQ(r.m.superblock_resolution(SBH).verdict, SuperblockVerdict::NotTriggered);
+    r.vote(109, 1, VOTE_OUTCOME_YES);
+    ASSERT_FALSE(r.m.gov_sync_complete()) << "an accepted vote re-arms R5";
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 1) << "H can no longer be served unfunded";
+    r.settle();
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 2) << "H is proven unfunded again";
+    EXPECT_EQ(r.m.superblock_resolution(SBH).verdict, SuperblockVerdict::NotTriggered);
+}
