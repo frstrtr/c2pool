@@ -6,7 +6,7 @@
 // poolhashps=0 while the node was fully peered + mining, because the embedded
 // prod build runs MiningInterface with an UNPOPULATED m_node (the enhanced_node
 // stub whose peer/hashrate/share accessors all return 0). It lied to the
-// operator TWICE in one night about contabo LTC+DOGE prod health.)
+// operator TWICE in one night about LTC+DOGE prod health.)
 //
 // This test pins the un-stub fix in place: it constructs MiningInterface with
 // node == nullptr -- the exact embedded-prod topology that produced the false
@@ -48,7 +48,7 @@ TEST(WebHonestyRegression, GetInfoSourcesLiveHooksNotZeroStubs) {
             peers.push_back(json{{"addr", "10.0.0." + std::to_string(i)}});
         return peers;
     });
-    // Real pool hashrate -- 62.2 GH/s was the verified contabo prod truth once
+    // Real pool hashrate -- 62.2 GH/s was the verified prod truth once
     // the stub was fixed (see founding-charter-verified-prod).
     mi.set_pool_hashrate_fn([] { return 62.2e9; });
     // Live sharechain stats (same truthful source #462 used for stale/DOA).
@@ -71,8 +71,8 @@ TEST(WebHonestyRegression, GetInfoSourcesLiveHooksNotZeroStubs) {
 }
 
 // #891 coin-side: the DASH path never fills m_cached_template, so getinfo
-// reported blocks=0 on a node synced to the mainnet tip (contabo :8082 /
-// :8087, 2026-10-30) while networkhashps was already live. blocks must fall
+// reported blocks=0 on a node synced to the mainnet tip while
+// networkhashps was already live. blocks must fall
 // back to the coin-work summary height.
 TEST(WebHonestyRegression, GetInfoBlocksFallsBackToCoinWorkHeight) {
     MiningInterface mi(/*testnet=*/false, /*node=*/nullptr);
@@ -701,7 +701,7 @@ TEST(WebHonestyRegression, TransitionBannerHiddenWhenNoHigherVersionSignalled) {
     EXPECT_FALSE(r["auto_ratchet"].value("v36_active", true));
 }
 
-// (b) LTC PROD (voidbind.com, captured live mid-cross): format v35 everywhere,
+// (b) LTC PROD (captured live mid-cross): format v35 everywhere,
 //     59.79% of the full-chain vote already desiring V36, 19.15% work-weighted in
 //     the sampling window. A genuinely higher version IS signalled -> banner SHOWN.
 //     Also pins the gauges the banner renders (chain maturity, propagation bar,

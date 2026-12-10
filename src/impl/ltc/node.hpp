@@ -440,7 +440,7 @@ protected:
         // try-locking the tracker and returning a cached last-good latch. That
         // latch emitted bit-identical repeats whenever the try-lock lost to a
         // think() chunk, and the web frozen-guard (kMaxIdenticalPoolRateRun) then
-        // zeroed those runs into false 0-drops — the rectangular ltc.voidbind
+        // zeroed those runs into false 0-drops — a rectangular hash-rate
         // graph. Head choice is the pure sharechain::select_pool_rate_head SSOT
         // (verified best when live, else the fastest live raw head). Display-only:
         // the vardiff retarget runs on the verified chain over TARGET_LOOKBEHIND

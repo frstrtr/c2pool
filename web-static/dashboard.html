@@ -2764,7 +2764,7 @@
     <script>
         // BEGIN c2pShareHref
         // The share detail page for `hash`, on the same node this dashboard
-        // reads. Behind a multipool proxy (dash.voidbind: /api/<id>/* is one
+        // reads. Behind a multipool proxy (/api/<id>/* is one
         // share chain's node, the site root is another) the dashboard talks
         // to /api/<id> (multipool.js: ?api= pin or the active tab), but a bare
         // share.html#<hash> page started on the site root, so it asked the
@@ -3922,7 +3922,7 @@
                 // Use configured explorer_url from the YAML (preferred — explicit
                 // and survives deployment topology changes). Otherwise auto-derive
                 // from the current hostname:
-                //   - DNS hostname (e.g. dash.voidbind.com) → <origin>/explorer
+                //   - DNS hostname (e.g. pool.example.com) → <origin>/explorer
                 //   - IP literal (e.g. 192.168.86.20)  → http://<host>:9090
                 //   - localhost                         → http://localhost:9090
                 // The /explorer PATH default matches our production layout
