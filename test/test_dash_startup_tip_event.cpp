@@ -78,6 +78,7 @@ StartupTipLegs all_at_tip()
     l.sml          = StartupBlockRef{kTip, kH};
     l.credit_pool  = StartupBlockRef{kTip, kH};
     l.payee_cursor = kH;
+    l.peer_tip_height = kH;
     return l;
 }
 
@@ -131,6 +132,37 @@ TEST(DashStartupTipEvent, NoHeaderTipDoesNotFire)
     l.header_tip->hash = uint256::ZERO;
     EXPECT_FALSE(decide_startup_tip_event(l, false).fire);
     EXPECT_STREQ(decide_startup_tip_event(l, false).reason, "no-header-tip");
+}
+
+TEST(DashStartupTipEvent, PeerTipUnknownOrAboveDoesNotFire)
+{
+    StartupTipLegs l = all_at_tip();
+    l.peer_tip_height = 0;
+    EXPECT_FALSE(decide_startup_tip_event(l, false).fire);
+    EXPECT_STREQ(decide_startup_tip_event(l, false).reason, "peer-tip-unknown");
+
+    l.peer_tip_height = kH + 1;
+    EXPECT_FALSE(decide_startup_tip_event(l, false).fire);
+    EXPECT_STREQ(decide_startup_tip_event(l, false).reason, "peer-tip-above");
+
+    // A peer at the tip, or one still behind it, does not hold the event.
+    l.peer_tip_height = kH;
+    EXPECT_TRUE(decide_startup_tip_event(l, false).fire);
+    l.peer_tip_height = kH - 5;
+    EXPECT_TRUE(decide_startup_tip_event(l, false).fire);
+}
+
+TEST(DashStartupTipEvent, SyncedButStaleTipWithAPeerAboveDoesNotFire)
+{
+    // A node down for an hour: every restored state names its tip, and the
+    // tip is young enough for the header-chain sync check (under 24 h), so
+    // nothing else refuses it. The peers are 24 blocks ahead.
+    StartupTipLegs l = all_at_tip();
+    l.peer_tip_height = kH + 24;
+    StartupTipEvent ev;
+    const StartupTipDecision d = ev.take(l);
+    EXPECT_FALSE(d.fire) << "a tip the network has moved past must not be promoted";
+    EXPECT_STREQ(d.reason, "peer-tip-above");
 }
 
 TEST(DashStartupTipEvent, UtxoBestMissingOrElsewhereDoesNotFire)
@@ -225,7 +257,8 @@ TEST(DashStartupTipEvent, TheLogLineNamesEveryState)
     l.sml->hash = kOther;
     l.payee_cursor.reset();
     EXPECT_EQ(dash::coin::describe_startup_legs(l),
-              "header=" + std::to_string(kH) + " utxo=" + std::to_string(kH)
+              "header=" + std::to_string(kH) + " peer=" + std::to_string(kH)
+                  + " utxo=" + std::to_string(kH)
                   + " sml=" + std::to_string(kH) + "! cp=" + std::to_string(kH)
                   + " payee=-");
 }
@@ -364,6 +397,7 @@ TEST(DashStartupTipEvent, MainDashFiresTheSameCallbackOnceWithoutABranchSwitch)
     const std::string build = code.substr(legs_begin, take - legs_begin);
     for (const char* src : {
              "legs.header_tip = dash::coin::StartupBlockRef{t->hash, t->height};",
+             "legs.peer_tip_height = header_chain->peer_tip_height();",
              "utxo_lane.cache()->get_best_block(),",
              "utxo_lane.cache()->get_best_height()};",
              "!cs.sml_current_hash().IsNull() && maintainer->sml_height_paired()",

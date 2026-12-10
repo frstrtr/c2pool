@@ -13020,6 +13020,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         dash::coin::StartupTipLegs legs;
         if (auto t = header_chain->tip())
             legs.header_tip = dash::coin::StartupBlockRef{t->hash, t->height};
+        // The handshake completes after the peer's version, which carries its
+        // start height; a peer that sent none leaves 0, and 0 does not fire.
+        legs.peer_tip_height = header_chain->peer_tip_height();
         if (utxo_lane.live() && utxo_lane.cache())
             legs.utxo_best = dash::coin::StartupBlockRef{
                 utxo_lane.cache()->get_best_block(),

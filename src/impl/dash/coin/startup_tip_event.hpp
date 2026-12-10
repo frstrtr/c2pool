@@ -13,7 +13,12 @@
 //   * the SML current block (hash, height);
 //   * the credit pool's block (hash, height);
 //   * the payee cursor (height): the payee machine's last applied height
-//     when it holds a set, else the MN checkpoint cursor restored from disk.
+//     when it holds a set, else the MN checkpoint cursor restored from disk;
+// and no coin peer has advertised a height above the header tip. The
+// header-chain sync check passes any tip less than 24 h old, so a node down
+// for an hour restores a tip that passes it while the network is blocks
+// ahead; the peer height is the only reference from outside the process
+// that says so. 0 (no peer height advertised yet) does not fire.
 // Every missing or different state leaves the node as it is without this
 // event: it waits for the next header. A real tip change before the check
 // also skips it, because that change already fired new_tip. The check runs
@@ -42,6 +47,9 @@ struct StartupTipLegs {
     std::optional<StartupBlockRef> sml;
     std::optional<StartupBlockRef> credit_pool;
     std::optional<uint32_t>        payee_cursor;
+    // The best height any coin peer advertised (HeaderChain::peer_tip_height);
+    // 0 = none advertised yet.
+    uint32_t                       peer_tip_height{0};
 };
 
 struct StartupTipDecision {
@@ -57,8 +65,8 @@ inline bool startup_leg_names(const std::optional<StartupBlockRef>& leg,
     return leg && leg->height == tip.height && leg->hash == tip.hash;
 }
 
-/// The rule, as a pure function of the five states and whether a real tip
-/// change was seen before the check.
+/// The rule, as a pure function of the five states, the peer height and
+/// whether a real tip change was seen before the check.
 inline StartupTipDecision decide_startup_tip_event(const StartupTipLegs& l,
                                                    bool tip_changed_before)
 {
@@ -67,6 +75,8 @@ inline StartupTipDecision decide_startup_tip_event(const StartupTipLegs& l,
     if (!l.header_tip || l.header_tip->hash.IsNull() || l.header_tip->height == 0)
         return {false, "no-header-tip"};
     const StartupBlockRef& tip = *l.header_tip;
+    if (l.peer_tip_height == 0)                return {false, "peer-tip-unknown"};
+    if (l.peer_tip_height > tip.height)        return {false, "peer-tip-above"};
     if (!l.utxo_best)                          return {false, "no-utxo-best"};
     if (!startup_leg_names(l.utxo_best, tip))  return {false, "utxo-best-differs"};
     if (!l.sml)                                return {false, "no-sml"};
@@ -78,8 +88,9 @@ inline StartupTipDecision decide_startup_tip_event(const StartupTipLegs& l,
     return {true, "fire"};
 }
 
-/// "header=H utxo=H sml=H cp=H payee=H", "-" for a missing state, and a
-/// trailing "!" on a state whose hash differs from the header tip's.
+/// "header=H peer=P utxo=H sml=H cp=H payee=H", "-" for a missing state or
+/// no peer height, and a trailing "!" on a state whose hash differs from the
+/// header tip's.
 inline std::string describe_startup_legs(const StartupTipLegs& l)
 {
     auto ref = [&](const char* name, const std::optional<StartupBlockRef>& leg) {
@@ -91,6 +102,8 @@ inline std::string describe_startup_legs(const StartupTipLegs& l)
     };
     std::string out = "header=" + (l.header_tip ? std::to_string(l.header_tip->height)
                                                 : std::string("-"));
+    out += " peer=" + (l.peer_tip_height ? std::to_string(l.peer_tip_height)
+                                         : std::string("-"));
     out += ref("utxo", l.utxo_best);
     out += ref("sml", l.sml);
     out += ref("cp", l.credit_pool);
