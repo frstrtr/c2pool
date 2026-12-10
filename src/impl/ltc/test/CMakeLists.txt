@@ -565,6 +565,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # NodeImpl::clean_tracker pass, and (C2POOL_REPLAY_STORE_LTC set) a
     # recorded store. Same folding rule.
     #
+    # drop_tails_hint_test.cpp (#2263): the supersede hint Step 3 hands to
+    # drop_tails keeps the challenger's bottom only for a non-null key that
+    # is not the incumbent's own segment (the incumbent taken after Step 1's
+    # think), with real compute_supersede_hint hints at CHAIN_LENGTH 400; and
+    # source pins on the Step 3 call and the hint's key. Same folding rule.
+    #
     # script_flags_test.cpp: the LTC/DOGE consensus script-flag tables
     # (impl/{ltc,doge}/coin/script_flags.hpp) pinned on both sides of every
     # activation height against litecoind's GetBlockScriptFlags and dogecoind's
@@ -632,6 +638,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         doge_utxo_full_test.cpp
         doge_utxo_full_wiring_test.cpp
         doge_utxo_lane_test.cpp
+        drop_tails_hint_test.cpp
         emergency_decay_overflow_test.cpp
         explorer_self_addresses_test.cpp
         f11_donation_invariance_test.cpp

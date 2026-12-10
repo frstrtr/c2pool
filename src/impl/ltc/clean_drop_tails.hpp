@@ -106,6 +106,37 @@ inline std::string clean_pass_log_line(const CleanPassTiming& t)
     return buf;
 }
 
+/// The supersede hint Step 3 hands to drop_tails (#2263): `hint` itself, or
+/// the same hint switched off when its tail exemption would keep the wrong
+/// shares:
+///   * a null segment key: every segment rooted at a null prev has that key;
+///   * the key of the incumbent best's own segment, the incumbent taken at
+///     Step 3 (Step 1's think can make the challenger the best): the challenger
+///     forked inside the incumbent's segment, or it is the incumbent, and the
+///     exemption would keep the incumbent's forest from draining;
+///   * a key that cannot be compared (chain.get_last threw).
+/// An incumbent that is null or not in the chain has no segment to protect.
+/// Only drop_tails reads the result; selection and Phase 2 use the hint as is.
+template <typename Tracker, typename Hint>
+Hint drop_tails_hint(Tracker& tracker, Hint hint, const uint256& incumbent_best)
+{
+    if (!hint.active)
+        return hint;
+    bool keep = !hint.target_segment_last.IsNull();
+    if (keep && !incumbent_best.IsNull()) {
+        try {
+            if (tracker.chain.contains(incumbent_best) &&
+                tracker.chain.get_last(incumbent_best) == hint.target_segment_last)
+                keep = false;
+        } catch (...) {
+            keep = false;
+        }
+    }
+    if (!keep)
+        hint.active = false;
+    return hint;
+}
+
 /// The drop-tails step. `Tracker` is ltc::ShareTracker (chain, verified);
 /// `Hint` is ltc::SupersedeHint. `diag_log` keeps the node's per-removal stderr
 /// markers and the QUALIFY warning (off in the tests). `removed`, if given,
@@ -139,18 +170,18 @@ DropTailsResult drop_tails(Tracker& tracker, const Hint& supersede_hint, int32_t
         auto tails_copy = tracker.chain.get_tails();
         for (auto& [tail_hash, head_hashes] : tails_copy)
         {
-            // Restart-reorg: never drop the tail of the converging challenger
-            // segment. An unrooted challenger needs its FULL ~2*CL depth to
-            // reach CHAIN_LENGTH verified shares; trimming its bottom mid-
-            // verification silently restarts convergence (looks like the
-            // original stickiness). The exemption lifts once it verifies to
-            // CHAIN_LENGTH and the hint deactivates, when normal drop-tails
-            // resumes. Matched by segment id (the shared missing parent):
-            // get_tails() is keyed by that missing parent, so tail_hash IS
-            // the segment id, the value compute_supersede_hint stores
-            // (chain.get_last(target_head)). The earlier guard required
-            // chain.contains(tail_hash), which a missing parent never is, so
-            // the exemption never fired.
+            // Restart-reorg: while the supersede hint is active, the bottom of
+            // the converging challenger segment is kept. Trimming it costs
+            // churn: the trimmed share is asked for again as a missing parent,
+            // re-added and trimmed again, a store write and delete each round
+            // (#2263). The challenger backfills to 2*CL+10, so its verified
+            // top reaches CHAIN_LENGTH either way. Matched by segment id:
+            // get_tails() is keyed by a segment's missing parent, the value
+            // compute_supersede_hint stores (chain.get_last(target_head)).
+            // Step 3 passes the hint through drop_tails_hint(), which turns it
+            // off for a null key and for the incumbent's own segment. The
+            // exemption ends with the hint: the challenger verified to
+            // CHAIN_LENGTH, out-worked, the best, or denylisted after a stall.
             if (supersede_hint.active && tail_hash == supersede_hint.target_segment_last) {
                 ++res.exempted;
                 continue;

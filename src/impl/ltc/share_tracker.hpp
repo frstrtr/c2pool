@@ -951,9 +951,14 @@ public:
 
         if (found && incumbent_work < best_ch_work)  // STRICTLY higher received work
         {
+            // No segment key, no hint: an active hint always carries the key
+            // its exemptions and Phase-2 priority match on (#2263).
+            uint256 segment_last;
+            try { segment_last = chain.get_last(best_ch); }
+            catch (...) { return hint; }
             hint.active = true;
             hint.target_head = best_ch;
-            try { hint.target_segment_last = chain.get_last(best_ch); } catch (...) {}
+            hint.target_segment_last = segment_last;
             hint.budget = budget;
             hint.challenger_work = best_ch_work;
             hint.incumbent_work = incumbent_work;

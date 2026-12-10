@@ -3906,10 +3906,13 @@ void NodeImpl::clean_tracker()
     // ensures only shares far beyond the PPLNS window are removed.
     // Each head's height is walked once per pass and then kept exact across
     // the removals (clean_drop_tails.hpp): same decisions, same order.
+    // The supersede exemption is checked against the incumbent as Step 1
+    // left it (m_best_share_hash after its think), not the one the hint was
+    // taken with (drop_tails_hint, #2263).
     {
         const auto drop_t0 = std::chrono::steady_clock::now();
-        const ltc::DropTailsResult dropped =
-            ltc::drop_tails(m_tracker, m_supersede_hint, CL);
+        const ltc::DropTailsResult dropped = ltc::drop_tails(
+            m_tracker, ltc::drop_tails_hint(m_tracker, m_supersede_hint, m_best_share_hash), CL);
         pass_timing.drop_us = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - drop_t0).count();
         pass_timing.removed = dropped.total_dropped;
