@@ -588,6 +588,14 @@ if (BUILD_TESTING AND GTest_FOUND)
     # (P2PKH, P2WPKH, P2TR key path, P2SH multisig, malformed requests).
     # Same folding rule.
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
+    # round_segment_wiring_test.cpp: the round segment of each LTC found block
+    # (#1830, impl/ltc/round_segment_wiring.hpp). A record site only posts a
+    # task; the task walks under the tracker's read guard and writes after
+    # releasing it; a busy tracker and a finder share not held yet are tried
+    # again by a timer; a block without a share has no finder; every reported
+    # block gets a segment. REAL NodeImpl, share chain and LevelDB; the two
+    # record sites of main_ltc.cpp through C2POOL_IMPL_DIR. Same folding rule.
+    #
     add_executable(share_test
         auto_ratchet_blocked_by_test.cpp
         auto_ratchet_sim_test.cpp
@@ -687,6 +695,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         remembered_txs_cap_test.cpp
         restart_reload_window_test.cpp
         restart_reorg_supersede_test.cpp
+        round_segment_wiring_test.cpp
         script_flags_test.cpp
         script_spend_fixtures.cpp
         script_vectors_test.cpp
