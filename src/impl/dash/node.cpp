@@ -206,9 +206,9 @@ void NodeImpl::disconnect_ip(const std::string& ip)
     for (const auto& [service, peer] : m_connections)
         if (service.address() == ip)
             to_close.push_back(service);
-    // error(), not close_connection(): error() also drops the peer's nonce
-    // entry from m_peers, so a reconnect after the ban expires is not refused
-    // as a duplicate, and it cancels the peer's pending share requests.
+    // error() logs the reason. Like close_connection() it drops the peer's
+    // nonce entry from m_peers, so a reconnect after the ban expires is not
+    // refused as a duplicate, and it cancels the peer's pending share requests.
     for (const auto& service : to_close)
         error("misbehaviour score crossed the ban threshold", service);
     for (auto it = m_pending_outbound.begin(); it != m_pending_outbound.end(); )
@@ -617,11 +617,12 @@ void NodeImpl::apply_min_protocol_ratchet()
 {
     // Runtime wiring of the v36 accept-floor ratchet (auto_ratchet.hpp pure fns).
     // Structural mirror of dgb::NodeImpl::apply_min_protocol_ratchet (src/impl/dgb/
-    // node.cpp:815), called at the same best-share-advance sites. Lifts the inbound
-    // P2P accept-floor 1700 -> 3600 once the best share's DESIRED version holds
-    // >= 95% of the work-weighted desired-version tally over the [9/10..10/10] window
-    // behind the best share's parent — the SAME window the 60% successor gate reads
-    // (version_negotiation.hpp). MUST run under the exclusive m_tracker_mutex.
+    // node.cpp:815), called at the same best-share-advance sites. Runs only on a
+    // best share of share type >= 36; then lifts the inbound P2P
+    // accept-floor 1700 -> 3600 once the best share's DESIRED version holds >= 95%
+    // of the work-weighted desired-version tally over the [9/10..10/10] window
+    // behind the best share's parent (version_negotiation.hpp negotiation_window).
+    // MUST run under the exclusive m_tracker_mutex.
     const uint32_t target  = SharechainConfig::NEW_MINIMUM_PROTOCOL_VERSION;  // 3600
     const uint32_t current =
         m_runtime_min_protocol_version.load(std::memory_order_relaxed);
@@ -642,27 +643,26 @@ void NodeImpl::apply_min_protocol_ratchet()
         return;
     }
 
-    // DASH DIVERGENCE FROM dgb (flagged for integrator): dgb keys the ratchet on the
-    // best share's static TYPE version (35 -> 36 after the format switch). On the
-    // public network DASH has no v36 share TYPE — DashShare is permanently wire-type
-    // 16 (the v36 type, DashV36Share, exists only on the private/isolated v36
-    // sharechain) — so "the best share is v36" is expressed by its m_desired_version
-    // VOTE reaching 36, and that vote is what the work-weighted tally is keyed by.
-    // Using the static type here would check weights[16] (always ~100% pre-crossing)
-    // and FALSELY lift the floor; using the vote checks weights[36], which is ~0
-    // until the crossing actually happens.
+    // Share-type rule: the ratchet runs only on a best share of share type
+    // >= 36. On a best share of type < 36 the floor is not changed (1700).
+    // The isolated v36 chain is latched at 3601 (the return above).
+    int64_t best_type = 0;
     int64_t best_desired = 0;
     uint256 prev_hash;
     m_tracker.chain.get_share(m_best_share_hash).invoke([&](auto* obj) {
+        best_type    = std::remove_pointer_t<decltype(obj)>::version;
         best_desired = static_cast<int64_t>(obj->m_desired_version);
         prev_hash    = obj->m_prev_hash;
     });
+    if (best_type < static_cast<int64_t>(
+            core::version_gate::V36_ACTIVATION_VERSION)) {             // type < 36
+        m_ratchet_origin_blocked_logged = false;
+        return;
+    }
 
-    // SAFETY GUARD (DASH-specific): only a best share that itself desires v36 can lift
-    // the floor. Without this, a fully-agreed pre-crossing chain (everyone desires 16)
-    // would satisfy weights[best_desired=16] >= 95% and spuriously ratchet to 3600,
-    // partitioning the pool from every legacy 1700 peer. dgb gets this for free because
-    // its target floor is reachable only once the best share TYPE is already 36.
+    // The tally is keyed on the best share's desired_version
+    // (weights[best_desired]). A best share with desired_version < 36 does not
+    // change the floor.
     if (best_desired < static_cast<int64_t>(
             core::version_gate::V36_ACTIVATION_VERSION)) {             // < 36
         m_ratchet_origin_blocked_logged = false;
@@ -677,7 +677,7 @@ void NodeImpl::apply_min_protocol_ratchet()
     const int32_t CL = static_cast<int32_t>(SharechainConfig::chain_length());
     const int32_t parent_height = m_tracker.chain.get_height(prev_hash);
 
-    // Sample the SAME window the 60% switch gate reads (version_negotiation.hpp
+    // Sample the [9/10..10/10] window (version_negotiation.hpp
     // negotiation_window): anchor = nth_parent(parent, CHAIN_LENGTH*9/10),
     // size = CHAIN_LENGTH/10.
     const uint32_t window_start = (static_cast<uint32_t>(CL) * 9) / 10;

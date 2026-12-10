@@ -1166,6 +1166,15 @@ size_t StratumServer::get_session_count() const
     return sessions_.size();
 }
 
+size_t StratumServer::get_live_session_count() const
+{
+    std::lock_guard<std::mutex> lock(sessions_mutex_);
+    size_t n = 0;
+    for (const auto& s : sessions_)
+        if (s->is_connected()) ++n;
+    return n;
+}
+
 size_t StratumServer::drop_sessions(size_t n)
 {
     if (n == 0) return 0;
@@ -3440,6 +3449,19 @@ void StratumSession::send_notify_work(bool force_clean, const uint256* frozen_be
             auto script = merged_script_for(chain_id, addr);
             if (!script.empty())
                 merged_addrs.push_back({chain_id, std::move(script)});
+        }
+
+        // No payout (an accepted empty login) on a lane whose work source
+        // pays it (StratumConfig::case4_from_login_given): case 4's parent
+        // from the addresses this login named itself, as update_case4_parent;
+        // none named: the payout is left to the work source.
+        if (!payout_unusable_ && authorized_ && payout_script.empty()
+            && mining_interface_->get_stratum_config().case4_from_login_given) {
+            auto c4 = core::merged_addr::case4_parent(login_given_, merged_table(), [this](uint32_t id) {
+                return mining_interface_ && mining_interface_->has_merged_chain(id);
+            });
+            if (!c4.script.empty())
+                payout_script = std::move(c4.script);
         }
 
         // A payout decided here is the job's for good: a share submitted

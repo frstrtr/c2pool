@@ -420,10 +420,9 @@ protected:
     // Runtime P2P accept-floor, seeded from the per-network share profile
     // (SharechainConfig::share_profile().ratchet_floor_protocol_version):
     //   * public network: the COLD config floor MINIMUM_PROTOCOL_VERSION (1700,
-    //     accept-all) — the same initial value as before the profile existed —
-    //     lifted to NEW_MINIMUM_PROTOCOL_VERSION (3600) by
-    //     apply_min_protocol_ratchet() once the work-weighted desired-version tally
-    //     over the [9/10..10/10] window behind the best share holds >= 95% for v36;
+    //     accept-all) — the same initial value as before the profile existed.
+    //     apply_min_protocol_ratchet() lifts it to NEW_MINIMUM_PROTOCOL_VERSION
+    //     (3600) only on a best share of share type >= 36;
     //   * private/isolated DASH v36 sharechain: ISOLATED_V36_PROTOCOL_VERSION
     //     (3601) from the start — the chain is v36 from genesis, so a pre-v36
     //     peer (1700) AND a build without v36 isolated support (advert 3600,
@@ -532,7 +531,8 @@ protected:
     // best-share election needs only "any peers?" and is reachable from the
     // WebServer HTTP thread + the compute thread (via best_share_hash), so
     // it reads this atomic mirror instead of touching the map. Updated at
-    // the two mutation sites (handle_version insert, error() erase).
+    // the two mutation sites (handle_version insert, erase_peer_nonce_entries
+    // from error() and close_connection()).
     std::atomic<size_t> m_peer_count{0};
 
     // ── Outbound dialing (btc/ltc start_outbound_connections port) ──────
@@ -603,8 +603,9 @@ protected:
 public:
     // DISPLAY-ONLY read of the live P2P accept-floor (v36 ratchet output). Read
     // atomically off any thread; the dashboard's /version_signaling surfaces this
-    // as the "min-protocol floor" gauge (1700 pre-crossing -> 3600 post-ratchet;
-    // 3601 from the start on the private/isolated v36 sharechain).
+    // as the "min-protocol floor" gauge (1700 on the public network; 3600 after
+    // the ratchet on a v36-type chain; 3601 from the start on the
+    // private/isolated v36 sharechain).
     // Consensus-neutral: a plain atomic load, no side effects.
     uint32_t runtime_min_protocol_version() const {
         return m_runtime_min_protocol_version.load(std::memory_order_relaxed);
@@ -877,12 +878,17 @@ public:
     // from m_peers (without this, reconnects are rejected as false
     // duplicates), and clear the outbound tracking. INLINE (vtable bodies must
     // stay link-free for the rig-free KAT targets).
-    using base_t::error;   // keep the error_code overload visible
-    void error(const message_error_type& err, const NetService& service,
-               const std::source_location where =
-                   std::source_location::current()) override
+    //
+    // Both peer-removal paths run it: error() and close_connection() (the
+    // remembered-tx cap, a duplicate or self connection). The base BaseNode
+    // keeps m_peers in neither, so a link closed
+    // without this keeps its nonce and every later connection of that peer
+    // is refused as a duplicate (handle_version) until a restart. Same rule
+    // as the ltc/btc/bch/dgb/bip110 close_connection.
+    void erase_peer_nonce_entries(const NetService& service)
     {
-        cancel_peer_share_requests(service);
+        // Keyed by the endpoint, not by the nonce: closing a second link that
+        // presents a nonce another link already holds leaves the holder's entry.
         for (auto it = m_peers.begin(); it != m_peers.end(); )
         {
             if (it->second && it->second->addr() == service)
@@ -891,6 +897,15 @@ public:
                 ++it;
         }
         m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
+    }
+
+    using base_t::error;   // keep the error_code overload visible
+    void error(const message_error_type& err, const NetService& service,
+               const std::source_location where =
+                   std::source_location::current()) override
+    {
+        cancel_peer_share_requests(service);
+        erase_peer_nonce_entries(service);
         m_pending_outbound.erase(service);
         m_outbound_addrs.erase(service);
         publish_peer_info_snapshot();   // IO thread: refresh the display snapshot
@@ -900,12 +915,11 @@ public:
     void close_connection(const NetService& service) override
     {
         cancel_peer_share_requests(service);
+        erase_peer_nonce_entries(service);
         m_pending_outbound.erase(service);
         m_outbound_addrs.erase(service);
-        // base close may drop the peer from m_peers; refresh AFTER so the
-        // snapshot reflects the post-close map (IO thread).
         base_t::close_connection(service);
-        publish_peer_info_snapshot();
+        publish_peer_info_snapshot();   // IO thread: refresh after the close
     }
 
     // ── Socket-less dial failure (#1835) ────────────────────────────────
@@ -1062,7 +1076,8 @@ public:
         // the NodeBridge close the connection (pool/node.hpp handle()). The
         // effective floor is the MAX of the operator knob (m_min_protocol_gate,
         // IO-thread-owned) and the auto-ratchet floor (m_runtime_min_protocol_version,
-        // lifted 1700 -> 3600 on the compute thread by apply_min_protocol_ratchet;
+        // lifted 1700 -> 3600 on the compute thread by apply_min_protocol_ratchet
+        // on a best share of share type >= 36;
         // seeded at 3601 on the private/isolated v36 sharechain).
         // Reading the atomic here is race-free; at the cold default (both 1700) every
         // real DASH peer is admitted (accept-all). A refusal is a disconnect, never a
@@ -1263,14 +1278,15 @@ public:
 
     /// v36 accept-floor AutoRatchet — runtime wiring of the pure decision in
     /// auto_ratchet.hpp (mirrors dgb::NodeImpl::apply_min_protocol_ratchet, the
-    /// three best-share-advance call sites in src/impl/dgb/node.cpp). Over the
-    /// [CHAIN_LENGTH*9/10 .. CHAIN_LENGTH] window behind the best share's parent
-    /// — the SAME window the 60% successor gate reads — lift the P2P accept floor
-    /// 1700 -> 3600 once >= 95% of the work-weighted desired-version tally desires
-    /// v36. Latched (never lowers), full-window-guarded (never lifts on a partial
-    /// window), and DASH-specific keyed on the best share's m_desired_version (DASH
-    /// has no v36 share TYPE — the vote carries v36-ness). MUST be called under the
-    /// exclusive m_tracker_mutex. Body in node.cpp.
+    /// three best-share-advance call sites in src/impl/dgb/node.cpp). Runs only
+    /// on a best share of share type >= 36; on a best share of type < 36 the
+    /// floor is not changed. Then, over the
+    /// [CHAIN_LENGTH*9/10 .. CHAIN_LENGTH] window behind the best share's parent,
+    /// lift the P2P accept floor 1700 -> 3600 once >= 95% of the work-weighted
+    /// desired-version tally desires v36, keyed on the best share's
+    /// m_desired_version. Latched (never lowers), full-window-guarded (never lifts
+    /// on a partial window). MUST be called under the exclusive m_tracker_mutex.
+    /// Body in node.cpp.
     void apply_min_protocol_ratchet();
 
     /// Periodic maintenance (btc node.cpp:1878-2173 / p2pool node.py:355-402

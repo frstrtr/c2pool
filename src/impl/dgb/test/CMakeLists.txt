@@ -375,6 +375,8 @@ if (BUILD_TESTING AND GTest_FOUND)
     # before the first witness tx.
     # merged_pseudoshare_test.cpp: the DOGE check of a submission that is not a pool share (check_merged_submission).
     # coin_peer_pool_test.cpp: the coin peer pool (pin, won-block relay, per-peer header score, body check).
+    # explorer_api_test.cpp: the read-only /api/explorer over a loopback web server (explorer.py parity, off = 404, kept bodies).
+    # explorer_self_addresses_test.cpp: the window's my_address / my_addresses (payout + stratum workers).
     add_executable(dgb_work_source_test work_source_test.cpp aux_doge_payout_provider_test.cpp
                    stratum_best_share_test.cpp stratum_job_rig_test.cpp
                    mint_round_trip_test.cpp doge_p2sh_split_test.cpp
@@ -386,7 +388,8 @@ if (BUILD_TESTING AND GTest_FOUND)
                    header_link_test.cpp dashboard_sharechain_test.cpp tx_inclusion_test.cpp
                    gbt_poller_test.cpp network_plan_test.cpp stratum_won_block_test.cpp merged_pseudoshare_test.cpp
                    coin_dial_in_flight_test.cpp found_block_rules_test.cpp hash_link_state_test.cpp coin_peer_pool_test.cpp
-                   mempool_job_body_test.cpp mempool_body_segwit_test.cpp)
+                   mempool_job_body_test.cpp mempool_body_segwit_test.cpp
+                   explorer_api_test.cpp explorer_self_addresses_test.cpp)
     target_link_libraries(dgb_work_source_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum
