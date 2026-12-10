@@ -1323,7 +1323,7 @@ void NodeImpl::check_version_best_share(std::weak_ptr<peer_t> weak_peer, const u
     request_or_park(std::move(weak_peer), best);
 }
 
-void NodeImpl::request_or_park(std::weak_ptr<peer_t> weak_peer, const uint256& hash)
+void NodeImpl::request_or_park(std::weak_ptr<peer_t> weak_peer, const uint256& hash, uint64_t seq)
 {
     auto peer = weak_peer.lock();
     if (!peer) {
@@ -1332,27 +1332,49 @@ void NodeImpl::request_or_park(std::weak_ptr<peer_t> weak_peer, const uint256& h
     }
     // False: the stops build found the tracker busy and sent nothing.
     if (!download_shares(peer, hash))
-        defer_tracker_busy(hash, std::move(weak_peer));
+        defer_tracker_busy(hash, std::move(weak_peer), seq);
 }
 
-void NodeImpl::defer_tracker_busy(const uint256& hash, std::weak_ptr<peer_t> peer)
+void NodeImpl::defer_tracker_busy(const uint256& hash, std::weak_ptr<peer_t> peer, uint64_t seq)
 {
     const uint64_t busy = ++m_download_busy_deferrals;
-    if (!m_download_retry_pending.contains(hash)
-        && m_download_retry_pending.size() >= kDownloadRetryPendingCap) {
-        auto oldest = m_download_retry_pending.begin();
-        for (auto e = m_download_retry_pending.begin(); e != m_download_retry_pending.end(); ++e)
-            if (e->second.seq < oldest->second.seq)
-                oldest = e;
-        m_download_retry_pending.erase(oldest);
-        const uint64_t dropped = ++m_download_retry_dropped;
-        if (dropped % 100 == 1)
-            LOG_WARNING << "[Pool] parked download dropped at the cap of "
-                        << kDownloadRetryPendingCap << " (oldest first): dropped=" << dropped;
+    auto it = m_download_retry_pending.find(hash);
+    if (it == m_download_retry_pending.end()) {
+        const bool full = m_download_retry_pending.size() >= kDownloadRetryPendingCap;
+        if (full) {
+            // At the cap, room comes first from entries whose peer has gone
+            // (counted as such)...
+            for (auto e = m_download_retry_pending.begin(); e != m_download_retry_pending.end(); ) {
+                if (e->second.peer.expired()) {
+                    e = m_download_retry_pending.erase(e);
+                    ++m_download_retry_peer_gone;
+                } else {
+                    ++e;
+                }
+            }
+        }
+        if (full && m_download_retry_pending.size() >= kDownloadRetryPendingCap) {
+            // ...and only then from the oldest live entry.
+            auto oldest = m_download_retry_pending.begin();
+            for (auto e = std::next(oldest); e != m_download_retry_pending.end(); ++e)
+                if (e->second.seq < oldest->second.seq)
+                    oldest = e;
+            m_download_retry_pending.erase(oldest);
+            const uint64_t dropped = ++m_download_retry_dropped;
+            if (dropped % 100 == 1)
+                LOG_WARNING << "[Pool] parked download dropped at the cap of "
+                            << kDownloadRetryPendingCap << " (oldest first): dropped=" << dropped;
+        }
+        it = m_download_retry_pending.emplace(hash, ParkedCheck{}).first;
+        it->second.peer = std::move(peer);
+    } else if (it->second.peer.expired()) {
+        // The peer the entry waited on has gone: the new namer takes over.
+        // A live one is kept, so a later namer leaving does not end it.
+        it->second.peer = std::move(peer);
     }
-    auto& entry = m_download_retry_pending[hash];
-    entry.peer = std::move(peer);
-    entry.seq = ++m_download_retry_seq;
+    // A new naming makes the entry the newest; a re-park from the drain
+    // (seq given) keeps the age it had.
+    it->second.seq = seq ? seq : ++m_download_retry_seq;
     if (busy % 100 == 1)
         LOG_INFO << "[Pool] download step deferred (tracker busy): deferrals=" << busy
                  << " queued=" << m_download_retry_pending.size()
@@ -1376,7 +1398,12 @@ void NodeImpl::run_download_retries()
     if (m_download_retry_pending.empty() || m_peers.empty())
         return;   // no peers: keep the queue (p2pool: no peers, sleep and retry)
 
-    std::vector<std::pair<uint256, std::weak_ptr<peer_t>>> todo;
+    struct Retry {
+        uint256 hash;
+        std::weak_ptr<peer_t> peer;
+        uint64_t seq;
+    };
+    std::vector<Retry> todo;
     {
         auto guard = read_tracker();
         if (!guard) {
@@ -1385,11 +1412,12 @@ void NodeImpl::run_download_retries()
         }
         for (const auto& [hash, parked] : m_download_retry_pending)
             if (!m_chain->contains(hash))
-                todo.emplace_back(hash, parked.peer);
+                todo.push_back({hash, parked.peer, parked.seq});
     }
     m_download_retry_pending.clear();
-    for (auto& [hash, peer] : todo)
-        request_or_park(std::move(peer), hash);
+    // A re-park (the stops build found the tracker busy) keeps its age.
+    for (auto& r : todo)
+        request_or_park(std::move(r.peer), r.hash, r.seq);
 }
 
 bool NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_hash)

@@ -25,9 +25,12 @@
 //       The IO phase of think() and of clean_tracker() runs the parked
 //       checks again: a share the chain holds by then is not asked for, a
 //       request whose stops build finds the tracker busy is parked again,
-//       and a busy drain keeps every entry. The queue drops its oldest entry
-//       at kDownloadRetryPendingCap, and the drain drops an entry whose peer
-//       has gone; both are counted;
+//       and a busy drain keeps every entry, as does a drain with no peers.
+//       An entry waits on a live peer that named it: a later namer leaving
+//       does not end it. Its age is its last naming; a re-park from the
+//       drain keeps it. At kDownloadRetryPendingCap entries those whose peer
+//       has gone go first, then the oldest; the drain drops an entry whose
+//       peer has gone; all of it is counted;
 //   (6) the same under a thread that keeps changing the chain under the
 //       exclusive lock: no handshake reads it unguarded (a ThreadSanitizer
 //       build reports the race otherwise) and none is dropped;
@@ -110,12 +113,17 @@ struct TestNode : public dgb::NodeImpl
                                       std::vector<uint256> stops) {
             sent_hashes.push_back(hashes);
             sent_stops.push_back(stops);
+            if (on_send)
+                on_send();
         };
     }
 
     // What each request the share getter was given asked for, in order.
     std::vector<std::vector<uint256>> sent_hashes;
     std::vector<std::vector<uint256>> sent_stops;
+    // Run after each request is recorded (download_shares has released the
+    // tracker lock by then).
+    std::function<void()> on_send;
 
     void handle(std::unique_ptr<RawMessage>, const NetService&) override {}
 
@@ -694,9 +702,12 @@ TEST(DgbIngestLockDiscipline, TwoPeersNamingOneBestShareParkOneEntry)
     node.m_peers.clear();
 }
 
-// (5) The queue is bounded: with the tracker held, kDownloadRetryPendingCap + 3
-// checks keep the newest kDownloadRetryPendingCap; the three oldest are dropped
-// and counted, and only the kept ones are asked for at the drain.
+// (5) The queue is bounded, and its age is the park order, not the hash order:
+// with the tracker held, kDownloadRetryPendingCap checks are parked in
+// descending hash order, the first one is named again (it becomes the newest),
+// and 3 more are parked. The 3 oldest that were not named again are dropped
+// and counted; the one named again is kept, and only the kept ones are asked
+// for at the drain.
 TEST(DgbIngestLockDiscipline, TheParkedQueueDropsItsOldestAtTheCap)
 {
     QuietLog quiet;
@@ -707,32 +718,154 @@ TEST(DgbIngestLockDiscipline, TheParkedQueueDropsItsOldestAtTheCap)
 
     const size_t cap = TestNode::kDownloadRetryPendingCap;
     ASSERT_EQ(cap, 256u);
-    const auto nth = [](size_t i) { return H(0x90000 + i); };
+    const auto nth = [](size_t i) { return H(0x90000 - i); };   // park order i: descending hashes
     {
         Holder hold(node);
-        for (size_t i = 0; i < cap + 3; ++i)
+        for (size_t i = 0; i < cap; ++i)
+            node.check_version_best_share(sp.peer, nth(i));
+        node.check_version_best_share(sp.peer, nth(0));   // named again: now the newest
+        for (size_t i = cap; i < cap + 3; ++i)
             node.check_version_best_share(sp.peer, nth(i));
         hold.release();
     }
-    EXPECT_EQ(node.m_download_busy_deferrals.load(), cap + 3);
+    EXPECT_EQ(node.m_download_busy_deferrals.load(), cap + 4);
     EXPECT_EQ(node.m_download_retry_dropped.load(), 3u) << "the drops at the cap were not counted";
+    EXPECT_EQ(node.m_download_retry_peer_gone.load(), 0u);
     ASSERT_EQ(node.m_download_retry_pending.size(), cap) << "the queue grew past its cap";
-    for (size_t i = 0; i < 3; ++i)
+    EXPECT_EQ(node.m_download_retry_pending.count(nth(0)), 1u)
+        << "the entry named again was dropped: naming it again did not make it the newest";
+    for (size_t i = 1; i < 4; ++i)
         EXPECT_EQ(node.m_download_retry_pending.count(nth(i)), 0u) << "entry " << i << " (one of the oldest) kept";
-    for (size_t i = 3; i < cap + 3; ++i)
+    for (size_t i = 4; i < cap + 3; ++i)
         EXPECT_EQ(node.m_download_retry_pending.count(nth(i)), 1u) << "entry " << i << " dropped, not the oldest";
 
     ASSERT_TRUE(think_cycle(node, ioc));
     EXPECT_EQ(node.sent_hashes.size(), cap);
     for (const auto& sent : node.sent_hashes)
-        for (size_t i = 0; i < 3; ++i)
+        for (size_t i = 1; i < 4; ++i)
             EXPECT_NE(sent, std::vector<uint256>{nth(i)}) << "a dropped entry was asked for";
     EXPECT_TRUE(node.m_download_retry_pending.empty());
     node.m_peers.clear();
 }
 
+// (5) At the cap, room comes first from entries whose peer has gone: one such
+// entry, parked last (the newest), is dropped and counted as gone, and the
+// oldest live entry is kept.
+TEST(DgbIngestLockDiscipline, AnExpiredEntryIsEvictedBeforeALiveOlderOne)
+{
+    QuietLog quiet;
+    SocketPeer stays;                  // outlives the node
+    auto leaves = std::make_unique<SocketPeer>();
+    TestNode node;
+    node.m_peers[1] = stays.peer;
+
+    const size_t cap = TestNode::kDownloadRetryPendingCap;
+    const auto nth = [](size_t i) { return H(0xa0000 - i); };
+    const uint256 gone_hash = H(0xb0001);
+    const uint256 next_hash = H(0xb0002);
+    {
+        Holder hold(node);
+        for (size_t i = 0; i + 1 < cap; ++i)
+            node.check_version_best_share(stays.peer, nth(i));
+        node.check_version_best_share(leaves->peer, gone_hash);
+        ASSERT_EQ(node.m_download_retry_pending.size(), cap);
+        leaves.reset();
+        node.check_version_best_share(stays.peer, next_hash);
+        hold.release();
+    }
+    EXPECT_EQ(node.m_download_retry_pending.count(gone_hash), 0u) << "the entry whose peer had gone was kept";
+    EXPECT_EQ(node.m_download_retry_peer_gone.load(), 1u) << "the entry whose peer had gone was not counted as such";
+    EXPECT_EQ(node.m_download_retry_dropped.load(), 0u) << "a live entry was dropped while one whose peer had gone was there";
+    EXPECT_EQ(node.m_download_retry_pending.count(nth(0)), 1u) << "the oldest live entry was dropped";
+    EXPECT_EQ(node.m_download_retry_pending.count(next_hash), 1u);
+    EXPECT_EQ(node.m_download_retry_pending.size(), cap);
+    node.m_peers.clear();
+}
+
+// (5) Two peers name one share; the later one leaves. The entry keeps waiting
+// on the earlier, still connected peer and is asked for at the drain. An entry
+// whose peer has gone is taken over by the next peer naming it.
+TEST(DgbIngestLockDiscipline, AnEarlierNamerSurvivesTheLaterNamerLeaving)
+{
+    QuietLog quiet;
+    SocketPeer first;                  // outlives the node
+    auto later = std::make_unique<SocketPeer>();
+    auto gone = std::make_unique<SocketPeer>();
+    TestNode node;
+    node.m_peers[1] = first.peer;
+
+    const uint256 x = H(0x5701), y = H(0x5702);
+    {
+        Holder hold(node);
+        node.check_version_best_share(first.peer, x);
+        node.check_version_best_share(later->peer, x);
+        node.check_version_best_share(gone->peer, y);
+        gone.reset();
+        node.check_version_best_share(first.peer, y);   // y's peer has gone: first takes it over
+        hold.release();
+    }
+    later.reset();
+    ASSERT_EQ(node.m_download_retry_pending.size(), 2u);
+
+    node.run_download_retries();
+    EXPECT_EQ(node.m_download_retry_peer_gone.load(), 0u)
+        << "a check was dropped as gone while a peer naming it is still connected";
+    ASSERT_EQ(node.sent_hashes.size(), 2u);
+    EXPECT_NE(std::find(node.sent_hashes.begin(), node.sent_hashes.end(), std::vector<uint256>{x}),
+              node.sent_hashes.end()) << "the share the earlier peer named was not asked for";
+    EXPECT_NE(std::find(node.sent_hashes.begin(), node.sent_hashes.end(), std::vector<uint256>{y}),
+              node.sent_hashes.end()) << "the entry was not taken over by the next peer naming it";
+    EXPECT_TRUE(node.m_download_retry_pending.empty());
+    node.m_peers.clear();
+}
+
+// (5) A drain whose request finds the tracker busy at the stops build parks
+// the share again with the age it had: after the first request goes out,
+// another thread takes the lock, and the second share's stops build is
+// abandoned. Its entry comes back with its old seq, not a new one.
+TEST(DgbIngestLockDiscipline, ADrainReParkKeepsItsAge)
+{
+    QuietLog quiet;
+    SocketPeer sp;   // outlives the node
+    TestNode node;
+    node.m_peers[1] = sp.peer;
+
+    const uint256 x = H(0x5801), y = H(0x5802);
+    {
+        Holder hold(node);
+        node.check_version_best_share(sp.peer, x);
+        node.check_version_best_share(sp.peer, y);
+        hold.release();
+    }
+    const uint64_t seq_x = node.m_download_retry_pending.find(x)->second.seq;
+    const uint64_t seq_y = node.m_download_retry_pending.find(y)->second.seq;
+    ASSERT_NE(seq_x, seq_y);
+
+    std::unique_ptr<Holder> late;   // takes the lock once the first request is out
+    node.on_send = [&] {
+        if (!late)
+            late = std::make_unique<Holder>(node);
+    };
+    node.run_download_retries();
+    node.on_send = nullptr;
+    late.reset();
+
+    ASSERT_EQ(node.sent_hashes.size(), 1u);
+    const uint256 sent = node.sent_hashes[0][0];
+    const uint256 reparked = sent == x ? y : x;
+    ASSERT_EQ(node.m_download_retry_pending.size(), 1u) << "the abandoned request was not parked again";
+    ASSERT_EQ(node.m_download_retry_pending.count(reparked), 1u);
+    EXPECT_EQ(node.m_download_retry_pending.find(reparked)->second.seq, reparked == x ? seq_x : seq_y)
+        << "the re-park took a new age: a check that keeps meeting a busy tracker would never be the oldest";
+    EXPECT_EQ(node.m_stops_lock_busy.load(), 1u);
+    EXPECT_EQ(node.m_download_busy_deferrals.load(), 3u) << "two parks and the re-park";
+    node.m_peers.clear();
+}
+
 // (5) A parked check whose peer has gone by the drain is dropped there and
-// counted, not asked for; another peer's parked check still is.
+// counted, not asked for, even when the drain finds the tracker busy (the
+// live entry is kept then); another peer's parked check is asked for once the
+// tracker is free.
 TEST(DgbIngestLockDiscipline, AParkedCheckWhosePeerLeftIsDroppedAtTheDrain)
 {
     QuietLog quiet;
@@ -747,18 +880,49 @@ TEST(DgbIngestLockDiscipline, AParkedCheckWhosePeerLeftIsDroppedAtTheDrain)
         Holder hold(node);
         node.check_version_best_share(leaves->peer, H(0x5401));
         node.check_version_best_share(stays.peer, H(0x5402));
+        leaves.reset();
+        ASSERT_TRUE(gone.expired()) << "the leaving peer is still held elsewhere";
+        node.run_download_retries();   // busy
         hold.release();
     }
-    ASSERT_EQ(node.m_download_retry_pending.size(), 2u);
-    leaves.reset();
-    ASSERT_TRUE(gone.expired()) << "the leaving peer is still held elsewhere";
+    EXPECT_EQ(node.m_download_retry_peer_gone.load(), 1u) << "the busy drain did not drop the check whose peer had gone";
+    ASSERT_EQ(node.m_download_retry_pending.size(), 1u);
+    EXPECT_EQ(node.m_download_retry_pending.count(H(0x5402)), 1u) << "the busy drain dropped the live check";
+    EXPECT_TRUE(node.sent_hashes.empty());
 
     ASSERT_TRUE(think_cycle(node, ioc));
     ASSERT_EQ(node.sent_hashes.size(), 1u) << "a check whose peer had gone was asked for";
     EXPECT_EQ(node.sent_hashes[0], std::vector<uint256>{H(0x5402)});
-    EXPECT_EQ(node.m_download_retry_peer_gone.load(), 1u) << "the dropped check was not counted";
+    EXPECT_EQ(node.m_download_retry_peer_gone.load(), 1u);
     EXPECT_TRUE(node.m_download_retry_pending.empty());
     node.m_peers.clear();
+}
+
+// (5) A drain with no peers keeps the queue as it is: no entry dropped, no
+// counter moved, nothing sent.
+TEST(DgbIngestLockDiscipline, ADrainWithNoPeersKeepsTheQueue)
+{
+    QuietLog quiet;
+    SocketPeer sp;   // outlives the node; never one of the node's peers
+    TestNode node;
+
+    {
+        Holder hold(node);
+        node.check_version_best_share(sp.peer, H(0x5901));
+        node.check_version_best_share(sp.peer, H(0x5902));
+        hold.release();
+    }
+    ASSERT_TRUE(node.m_peers.empty());
+    ASSERT_EQ(node.m_download_retry_pending.size(), 2u);
+    const uint64_t busy = node.m_download_busy_deferrals.load();
+
+    node.run_download_retries();
+    EXPECT_EQ(node.m_download_retry_pending.size(), 2u) << "a drain with no peers dropped parked checks";
+    EXPECT_EQ(node.m_download_busy_deferrals.load(), busy);
+    EXPECT_EQ(node.m_download_retry_dropped.load(), 0u);
+    EXPECT_EQ(node.m_download_retry_peer_gone.load(), 0u);
+    EXPECT_EQ(node.m_stops_lock_busy.load(), 0u);
+    EXPECT_TRUE(node.sent_hashes.empty());
 }
 
 // (5) The tracker is free when the check reads it and held when the stops are
