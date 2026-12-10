@@ -324,9 +324,10 @@ public:
     // Models dashcore CMasternodeSync's governance-phase completion (peer
     // coverage + time-quiescence) — the "is governance synced" gate the
     // NodeCoinState superblock guard consults via set_superblock_sync_complete_fn.
-    // Fed from the SAME reception path as the GovernanceStore (on_govobject /
-    // on_govvote re-arm quiescence) plus note_govsync_requested from the govsync
-    // send site. gov_sync_complete() is the production predicate main_dash wires.
+    // Fed from the SAME reception path as the GovernanceStore (a trigger stored
+    // or a vote the store kept re-arms quiescence) plus note_govsync_requested
+    // from the govsync send site and the first note_govsync_answered after
+    // it. gov_sync_complete() is the production predicate main_dash wires.
 
     /// Completeness tunables (main_dash sets these from the deployment; a
     /// single-peer deployment leaves min_peers unmet => permanently INCOMPLETE
@@ -459,11 +460,10 @@ public:
         // An object we already processed (stored, history, proposal, rejected)
         // is not news: it must not re-arm R5 quiescence (MED-3).
         if (m_objects_seen.count(o.object_hash)) return;
-        // R5: ANY NEW object arrival (trigger, proposal, or malformed) proves
-        // the peer is still streaming its set — re-arm the quiescence window
-        // BEFORE the type filter, so a stream of proposals still keeps us
-        // "mid-sync".
-        m_gov_sync_status.note_object_arrival(m_now_fn());
+        // R5: a NEW object is counted here; quiescence re-arms only once a
+        // trigger is verified and stored (admit_verified_trigger), as dashcore
+        // bumps only for an object it accepted (governance.cpp:372).
+        m_gov_sync_status.note_object_arrival();
         if (o.object_type == GOVERNANCE_OBJECT_PROPOSAL) {
             note_object_seen(o.object_hash);
             note_proposal(o.object_hash);
@@ -510,9 +510,10 @@ public:
             ++m_gov_votes_memo_hits;
             return;
         }
-        // R5: ANY NEW vote arrival re-arms the quiescence window (mid-sync
-        // signal), BEFORE the signal/outcome/known-trigger filters below.
-        m_gov_sync_status.note_vote_arrival(m_now_fn());
+        // R5: a NEW vote is counted here; quiescence re-arms only once it is
+        // verified and kept by the store (tally_vote), as dashcore bumps only
+        // after a successful ProcessVote (net_governance.cpp:246).
+        m_gov_sync_status.note_vote_arrival();
         if (v.signal != VOTE_SIGNAL_FUNDING) {                  // only the superblock tally axis
             note_vote_seen(v.vote_id);
             return;
@@ -3162,6 +3163,7 @@ private:
         }
         m_gov_store.clear_outstanding(o.object_hash);
         note_object_seen(o.object_hash);
+        m_gov_sync_status.note_accepted(m_now_fn());   // R5: accepted => re-arm
         LOG_INFO << "[GOVSYNC] trigger " << o.object_hash.GetHex().substr(0, 16)
                  << " (signature verified) for superblock h="
                  << trig->event_block_height << " with "
@@ -3181,7 +3183,11 @@ private:
     void tally_vote(const GovVoteContext& v, const std::string& key) {
         switch (check_vote(v)) {
             case GovSigCheck::Valid:
-                m_gov_store.add_verified_funding_vote(v.parent_hash, key, v.outcome, v.time);
+                // Re-arm only when the store kept the vote: an older vote, or
+                // a same-time lower outcome, from the same masternode is
+                // dropped (ProcessVote returns false, nothing is bumped).
+                if (m_gov_store.add_verified_funding_vote(v.parent_hash, key, v.outcome, v.time))
+                    m_gov_sync_status.note_accepted(m_now_fn());
                 note_vote_seen(v.vote_id);
                 return;
             case GovSigCheck::CannotVerify:

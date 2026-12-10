@@ -7207,10 +7207,15 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // R5 GOVSYNC-COMPLETENESS GATE (production wiring). Model:
                 // dashcore CMasternodeSync governance-phase completion — the
                 // view is COMPLETE only when the governance set was requested
-                // from >= min_peers distinct peers, a settle floor elapsed, and
-                // no new object/vote arrived for the quiescence window (the
-                // stream quiesced). Fed from the govobj/govobjvote reception
-                // path + note_govsync_requested at the send site (below). This
+                // from and answered by >= min_peers distinct peers, a settle
+                // floor elapsed, and nothing re-armed quiescence for the
+                // quiescence window: no object or vote was accepted (a
+                // verified trigger stored, a verified funding vote the store
+                // kept), no govsync request was issued and no peer gave its
+                // first answer to one; or the sync stage has run for more
+                // than 10 x the quiescence window. Fed from the govobj/
+                // govobjvote reception path + note_govsync_requested at the
+                // send site and the coverage callback (below). This
                 // is the gate that lets a VERIFIED-complete superblock actually
                 // serve; a PARTIAL view (missing the higher-yes competing
                 // trigger/votes) is the confidently-wrong-winner hazard, so the
