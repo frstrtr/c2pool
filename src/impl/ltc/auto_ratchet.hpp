@@ -161,6 +161,13 @@ public:
         std::lock_guard<std::mutex> lock(state_mutex_);
         return save_count_;
     }
+    /// OBSERVABILITY: the state file said ACTIVATED without the
+    /// distinct-origin marker, and the ratchet started in VOTING.
+    bool discarded_pre_origin_state() const
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return discarded_pre_origin_state_;
+    }
 
     /// OBSERVABILITY ONLY — pure, side-effect-free, no consensus surface.
     ///
@@ -616,6 +623,7 @@ private:
     int evals_since_block_log_ = 0;
     int activated_log_count_ = 0;   // the ACTIVATED progress line, every 20th evaluation
     uint64_t save_count_ = 0;       // state file writes
+    bool discarded_pre_origin_state_ = false;   // load() turned a pre-#920 ACTIVATED into VOTING
 
     /// OBSERVABILITY ONLY. Queues at most one line naming exactly ONE blocking
     /// condition, always carrying the measured value AND its threshold.
@@ -675,29 +683,60 @@ private:
             std::chrono::system_clock::now().time_since_epoch()).count();
     }
 
+    // The state file records the distinct-origin bar it was written under
+    // ("min_distinct_origins", on every save). A file without it, or with a
+    // lower bar, was written before the rule (#920): its ACTIVATED may rest on
+    // YES-votes of one origin, so it loads as VOTING with the activation and
+    // the count cleared, and the window is evaluated again. Its CONFIRMED is
+    // kept. Every field is read before any is committed: a file that does not
+    // parse, or holds a field of the wrong type, leaves the ratchet in VOTING.
+    // Called from the constructor only.
     void load()
     {
         if (state_file_.empty()) return;
+        RatchetState state = RatchetState::VOTING;
+        int64_t activated_at = 0, confirmed_at = 0;
+        int32_t activated_height = 0, confirm_count = 0;
+        bool discarded = false;
         try {
             std::ifstream f(state_file_);
             if (!f.is_open()) return;
             nlohmann::json j;
             f >> j;
-            std::string s = j.value("state", "voting");
-            if (s == "activated") state_ = RatchetState::ACTIVATED;
-            else if (s == "confirmed") state_ = RatchetState::CONFIRMED;
-            else state_ = RatchetState::VOTING;
-            activated_at_ = j.value("activated_at", int64_t(0));
-            activated_height_ = j.value("activated_height", int32_t(0));
-            confirmed_at_ = j.value("confirmed_at", int64_t(0));
-            confirm_count_ = j.value("confirm_count", int32_t(0));
-            LOG_INFO << "[AutoRatchet] Loaded state: " << ratchet_state_str(state_)
-                     << " (target=V" << target_version_
-                     << " confirmed_at=" << confirmed_at_
-                     << " confirm_count=" << confirm_count_ << ")";
+            const std::string s = j.value("state", "voting");
+            if (s == "activated") state = RatchetState::ACTIVATED;
+            else if (s == "confirmed") state = RatchetState::CONFIRMED;
+            activated_at = j.value("activated_at", int64_t(0));
+            activated_height = j.value("activated_height", int32_t(0));
+            confirmed_at = j.value("confirmed_at", int64_t(0));
+            confirm_count = j.value("confirm_count", int32_t(0));
+            const int bar = j.value("min_distinct_origins", 0);
+            if (state == RatchetState::ACTIVATED && bar < MIN_DISTINCT_ORIGINS) {
+                state = RatchetState::VOTING;
+                activated_at = 0;
+                activated_height = 0;
+                confirmed_at = 0;
+                confirm_count = 0;
+                discarded = true;
+            }
         } catch (const std::exception& e) {
-            LOG_WARNING << "[AutoRatchet] Failed to load state: " << e.what();
+            LOG_WARNING << "[AutoRatchet] Failed to load state (starting in VOTING): " << e.what();
+            return;
         }
+        state_ = state;
+        activated_at_ = activated_at;
+        activated_height_ = activated_height;
+        confirmed_at_ = confirmed_at;
+        confirm_count_ = confirm_count;
+        discarded_pre_origin_state_ = discarded;
+        if (discarded)
+            LOG_WARNING << "[AutoRatchet] state file " << state_file_
+                        << " says activated without min_distinct_origins >= "
+                        << MIN_DISTINCT_ORIGINS << " (#920): starting in VOTING";
+        LOG_INFO << "[AutoRatchet] Loaded state: " << ratchet_state_str(state_)
+                 << " (target=V" << target_version_
+                 << " confirmed_at=" << confirmed_at_
+                 << " confirm_count=" << confirm_count_ << ")";
     }
 
     // Called with state_mutex_ held.
@@ -717,6 +756,7 @@ private:
             j["confirmed_at"] = confirmed_at_;
             j["confirm_count"] = confirm_count_;
             j["target_version"] = target_version_;
+            j["min_distinct_origins"] = MIN_DISTINCT_ORIGINS;
 
             std::ofstream f(state_file_);
             f << j.dump(2);
