@@ -89,14 +89,14 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # tolerance. Same fold-into-core_test reasoning as every TU here (a new
     # add_executable is the #769 "Not Run" trap).
     # web_server_frozen_pool_rate_guard_test.cpp: the frozen-estimator
-    # graph-store guard (dash.voidbind.com 48.96 TH/s rectangle). Pins the
+    # graph-store guard (a 48.96 TH/s rectangle in a stored graph). Pins the
     # ingest cap (a bit-identical nonzero pool rate is recorded for at most
     # kMaxIdenticalPoolRateRun samples, then honest-absent 0), verbatim
     # recording of a live/varying estimator, and the load-time purge of
     # pre-guard plateau runs plus their derived desired_versions. Same
     # fold-into-core_test reasoning as every TU here.
     # web_server_daemonless_graph_feed_test.cpp: the daemonless graph-store feed
-    # fix (dash.voidbind.com ~6 days of all-zero /web/graph_data). Pins that
+    # fix (~6 days of an all-zero /web/graph_data). Pins that
     # network_difficulty is fed (not fabricated) — honest-absent 0 before the
     # embedded header follower feeds it, verbatim once fed — and that
     # unique_miner_count falls back to the pool-wide sharechain payout-address

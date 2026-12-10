@@ -13265,7 +13265,7 @@ void MiningInterface::update_stat_log()
     // ── Frozen-estimator ingest guard (see header) ───────────────────────────
     // Runs BEFORE desired_versions is derived below (dv[ver] = phr * pct), so
     // zeroing a frozen sample here keeps the derived series clean too. The
-    // frozen 48.96 TH/s rectangle on dash.voidbind.com was exactly this: a
+    // frozen 48.96 TH/s rectangle in a stored graph was exactly this: a
     // stuck estimator value recorded verbatim for 15 h and persisted, still
     // rendering after the estimator itself was fixed.
     {
@@ -13969,7 +13969,7 @@ void MiningInterface::save_stat_log()
         // do entry-by-entry below WITHOUT the lock so HTTP endpoints reading
         // m_stat_log don't block on disk I/O. Previously this function held
         // the lock while building a giant in-memory nlohmann::json array of
-        // every entry, then dumped it — heaptrack on contabo identified that
+        // every entry, then dumped it — heaptrack identified that
         // path as a top peak consumer (60+ MB transient per 100s save call,
         // contributing to heap fragmentation and observed RSS growth).
         std::vector<StatLogEntry> snapshot;

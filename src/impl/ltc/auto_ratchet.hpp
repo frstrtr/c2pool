@@ -118,16 +118,15 @@ public:
     //
     // #930 required only >= 1 distinct NON-self author, which still let a window
     // whose YES-votes ALL trace to a SINGLE origin activate the ratchet alone:
-    //   - a 100%-self window (contabo "72.25% on a ~100%-self window" incident)
-    //     — closed by #930; and
+    //   - a window whose YES-votes are all the node's own — closed by #930; and
     //   - a supermajority authored by ONE entity and injected through a SINGLE
     //     peer connection, arriving with one non-self peer_addr — NOT closed by
     //     #930, because one distinct non-self author cleared its bar of 1.
     // Counting self as an origin and requiring >= 2 distinct origins closes BOTH:
     // no single author/origin (local or one relay) can reach the threshold alone.
     //
-    // 2 = the tightest bar that still permits the intended 2-node prod crossing
-    // (voidbind + G2 dest): each node sees its own YES-votes (self origin) plus
+    // 2 = the tightest bar that still permits a crossing between two nodes:
+    // each node sees its own YES-votes (self origin) plus
     // the peer's relayed YES-votes (one non-self origin) = 2 distinct origins.
     // LIMITATION (unchanged from #930): origins are counted by transient
     // reception address, so a determined single operator holding N addresses can
@@ -476,8 +475,7 @@ private:
             {
                 // --- Distinct-origin precondition (#920, extends #930) ------
                 // Refuse to ACTIVATE on a window whose YES-votes all trace to a
-                // SINGLE origin. #930's mode-2 guard closed the 100%-self case
-                // (the contabo "72.25% on a ~100%-self window" incident) by
+                // SINGLE origin. #930's mode-2 guard closed the 100%-self case by
                 // requiring >= 1 distinct NON-self author, but left the general
                 // hole open: a supermajority authored by ONE entity and injected
                 // through a SINGLE peer connection arrives with one non-self
