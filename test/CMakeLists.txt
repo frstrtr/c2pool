@@ -493,7 +493,15 @@ if (BUILD_TESTING AND GTest_FOUND)
     # bytes, which ids a peer keying txs by instance hash can find, and the REAL
     # send_shares over a loopback socket withholding a share that lists an
     # unlock by its stable txid from such a peer. Same harness and link set.
-    add_executable(test_dash_node test_dash_node.cpp test_dash_dashboard_found_block.cpp test_dash_addrme.cpp test_dash_standing_forget.cpp test_dash_standing_current_template.cpp test_dash_block_confirm_lane.cpp test_dash_dashboard_views.cpp test_dash_dashboard_pplns.cpp test_dash_shutdown_order.cpp test_dash_v36_live_variant.cpp test_dash_reload_block_flag.cpp test_dash_v36_flip.cpp test_dash_v36_e2e.cpp test_dash_v36_template_txs.cpp test_dash_v36_finder_block.cpp test_dash_share_precheck.cpp test_dash_outbound_redial.cpp test_dash_peer_misbehaviour.cpp test_dash_self_connection_ban.cpp test_dash_deferred_mint.cpp test_dash_listen_host.cpp test_dash_stable_unlock_relay.cpp test_dash_remembered_cap.cpp test_dash_close_drops_nonce.cpp test_dash_actual_handlers.cpp test_dash_actual_shares.cpp test_dash_vote_type_rules.cpp)
+    # test_dash_round_segment_wiring.cpp: the round segment of each DASH found
+    # block (#1830, impl/dash/round_segment_wiring.hpp). A record site only
+    # posts a task; the task walks under the tracker's read guard and writes
+    # after releasing it; a busy tracker and a win's share not held yet are
+    # tried again by a timer; a block without a share has no finder; every
+    # reported block gets a segment. REAL NodeImpl, share chain and LevelDB;
+    # the two record sites of main_dash.cpp through C2POOL_IMPL_DIR. Same
+    # harness and link set; folded in for the same reason.
+    add_executable(test_dash_node test_dash_node.cpp test_dash_dashboard_found_block.cpp test_dash_addrme.cpp test_dash_standing_forget.cpp test_dash_standing_current_template.cpp test_dash_block_confirm_lane.cpp test_dash_dashboard_views.cpp test_dash_dashboard_pplns.cpp test_dash_shutdown_order.cpp test_dash_v36_live_variant.cpp test_dash_reload_block_flag.cpp test_dash_v36_flip.cpp test_dash_v36_e2e.cpp test_dash_v36_template_txs.cpp test_dash_v36_finder_block.cpp test_dash_share_precheck.cpp test_dash_outbound_redial.cpp test_dash_peer_misbehaviour.cpp test_dash_self_connection_ban.cpp test_dash_deferred_mint.cpp test_dash_listen_host.cpp test_dash_stable_unlock_relay.cpp test_dash_remembered_cap.cpp test_dash_close_drops_nonce.cpp test_dash_actual_handlers.cpp test_dash_actual_shares.cpp test_dash_vote_type_rules.cpp test_dash_round_segment_wiring.cpp)
     target_link_libraries(test_dash_node PRIVATE
         GTest::gtest_main GTest::gtest
         dash_x11 core
@@ -516,7 +524,8 @@ if (BUILD_TESTING AND GTest_FOUND)
     # deterministic red/green on a nondeterministic destruction-order UB.
     target_compile_definitions(test_dash_node PRIVATE
         DASH_NODE_HPP_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/impl/dash/node.hpp"
-        DASH_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/c2pool/main_dash.cpp")
+        DASH_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/c2pool/main_dash.cpp"
+        C2POOL_IMPL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../src/impl")
 
     # DASH S8 per-miner work-target MODULATION KAT (work.py:308-326 oracle pin):
     # pool-share cap (1.67%) + dust-threshold ease + average_attempts_to_target.

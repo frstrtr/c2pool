@@ -1908,6 +1908,13 @@ public:
                                 urgency);
     }
 
+    /// best_share_hash() for a caller that holds `held`, a read_tracker()
+    /// guard: the same election, read through that guard, with no lock taken
+    /// here (best_share_hash() locks the tracker itself, and a thread must not
+    /// lock a std::shared_mutex it already holds). A guard that is not held
+    /// gives the last published election. Body in node.cpp.
+    uint256 best_share_hash(const TrackerReadGuard& held);
+
     /// Acquire shared (reader) lock on the tracker mutex — BLOCKING. Only for
     /// consensus-critical paths (share creation) where skipping is unacceptable.
     std::shared_lock<std::shared_mutex> tracker_shared_lock() {
