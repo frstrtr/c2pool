@@ -309,28 +309,30 @@ TEST(BtcIoTrackerReads, TheComputeThreadReadsDirectly)
 
 // Reads on the test thread while another thread adds and removes shares under
 // the exclusive lock (ThreadSanitizer-clean); every read is a value or busy.
+// The reads go on until the churn has run all its rounds (at least 2000
+// reads), so the end state does not depend on which thread is faster.
 TEST(BtcIoTrackerReads, ReadsDuringChainChurnRaceNothing)
 {
     QuietLog quiet;
     boost::asio::io_context ioc;
     ReadsNode node(ioc);
-    std::atomic<bool> stop{false};
+    std::atomic<bool> churned{false};
     std::thread churn([&] {
-        for (uint64_t r = 0; !stop.load() && r < 200; ++r) {
+        for (uint64_t r = 0; r < 200; ++r) {
             std::unique_lock<std::shared_mutex> lk(node.tracker_mutex());
             node.add_raw(H(1000 + r), uint256());
             if (r > 0)
                 node.m_tracker.chain.remove(H(1000 + r - 1));
         }
+        churned = true;
     });
     uint64_t answered = 0;
-    for (int i = 0; i < 2000; ++i) {
+    for (int i = 0; i < 2000 || !churned.load(); ++i) {
         const auto v = node.io_chain_contains(H(1000 + (i % 200)));
         if (v.has_value())
             ++answered;
         (void)node.reply_should_ask_parent(H(1000 + (i % 200)));
     }
-    stop = true;
     churn.join();
     EXPECT_GT(answered + node.m_io_chain_busy.load(), 0u);
     EXPECT_EQ(node.io_chain_contains(H(1000 + 199)), std::optional<bool>(true));
