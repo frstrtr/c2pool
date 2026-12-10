@@ -11,7 +11,9 @@
 //        cleans collapse into one; the owed clean takes the free slot;
 //   [G3] acquire_think_slot() on six threads at once: the slot is never held
 //        twice, and when everything is quiet the last cycle started after the
-//        last request and nothing is left pending.
+//        last request and nothing is left pending;
+//   [G4] clean_cycle_best_changed compares the tip at the clean's entry with
+//        the tip at its exit.
 //
 // ThinkSlot (a REAL bip110::pool::Node with its compute thread; this thread
 // runs the test io_context and stands in for the io thread):
@@ -32,8 +34,19 @@
 //        on the io thread, the owed clean runs first, the queued think after.
 //   [N6] OwedCleanDispatchThrowStillPostsTheOwedThink: an owed clean whose
 //        dispatch throws: the owed think still runs.
+//   [N1c] WatchdogReportsAHeldCleanAndLeavesItTheSlot: a clean held at Step 1
+//        past the mark is reported; it keeps both flags, a run_think() made
+//        then is recorded and runs once after the clean.
+//   [N7t] ThinkEpilogueThrowReleasesTheSlotAndServesTheRecordedThink: the work
+//        refresh throws in a think's IO phase: the slot is released and the
+//        think recorded meanwhile runs once.
+//   [N7c] CleanEpilogueThrowReleasesBothFlags: the work refresh throws in a
+//        clean's IO phase: both flags are released, the next think runs.
+//   [N8] CleanStep1MoveIsNotified: a best share the owed clean's Step 1 moves
+//        (Step 4 keeps it) is notified.
 //
 // Every case runs 10 times (a case stops repeating at its first failing run).
+// A decision hook that holds a cycle past its 30 s cap is a failing row.
 //
 // Rides bip110_peer_info_snapshot_kat (node.cpp + protocol_actual.cpp); its
 // main() calls run_bip110_think_slot_checks().
@@ -148,6 +161,23 @@ bool wait_for(Pred pred)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return true;
+}
+
+// Holds made by the decision hooks that ran into the 30 s cap and let their
+// cycle go on their own: every one is a failure of the case that made it
+// (run_case reports it as a row once the case's node is gone).
+std::atomic<int> g_hook_cap_expired{0};
+
+// A decision hook's hold (compute thread, tracker lock held) until `pred`.
+// The cap keeps a broken case from holding the compute thread for good; an
+// expired cap is reported, never taken as a release.
+template <typename Pred>
+void hold_until(Pred pred)
+{
+    if (!wait_for(pred)) {
+        g_hook_cap_expired.fetch_add(1);
+        std::printf("  [info] hook cap expired: a held cycle was let go after 30 s\n");
+    }
 }
 
 // ── the node ────────────────────────────────────────────────────────────────
@@ -322,9 +352,9 @@ struct CycleLog {
                 threads.push_back(std::this_thread::get_id());
             }
             if (decided.fetch_add(1) == 0)
-                (void)wait_for([this] { return go.load(); });
+                hold_until([this] { return go.load(); });
             if (clean && clean_decided.fetch_add(1) == 0)
-                (void)wait_for([this] { return go_clean.load(); });
+                hold_until([this] { return go_clean.load(); });
         };
     }
     std::string seen()
@@ -406,6 +436,15 @@ void LostCleansAreOwedOnceToTheRelease(Case& c)
     c.row("[G2] nothing else is owed", !gate::take_owed_clean(clean_owed));
 }
 
+void CleanCycleBestChangedIsEntryAgainstExit(Case& c)
+{
+    const uint256 a(1), b(2);
+    c.row("[G4] a tip moved by Step 1 or Step 4 is a change", gate::clean_cycle_best_changed(a, b));
+    c.row("[G4] the same tip at entry and exit is no change", !gate::clean_cycle_best_changed(a, a));
+    c.row("[G4] the first election is a change", gate::clean_cycle_best_changed(uint256(), a));
+    c.row("[G4] nothing elected is no change", !gate::clean_cycle_best_changed(uint256(), uint256()));
+}
+
 // Requesters on several threads, each owner running its cycle and, when its
 // release owes a think, taking the slot again for it (the posted run_think).
 void ConcurrentRequestersNeverDoubleHoldAndNeverLoseARequest(Case& c)
@@ -472,7 +511,7 @@ void WatchdogFireLeavesTheSlotToTheWedgedCycle(Case& c)
     f.node->m_think_watchdog_timeout = std::chrono::milliseconds(20);
     f.node->on_decided = [&] {
         if (decided.fetch_add(1) == 0)
-            (void)wait_for([&] { return go.load(); });   // cycle 1 only
+            hold_until([&] { return go.load(); });   // cycle 1 only
     };
     // Cycle 1's IO phase (its work refresh): the cycles dispatched by then,
     // and whether cycle 1 still owned the slot.
@@ -619,6 +658,7 @@ void CleanLostToAThinkRunsOnceWhenTheThinkReleases(Case& c)
     c.row("[N3] m_clean_running ends clear", !f.node->m_clean_running.load());
     c.row("[N3] the tip is elected", f.node->best_locked() == tip);
     c.row("[N3] one notification", f.notified.load() == 1);
+    c.row("[N3] the served clean leaves no deadline armed", f.node->m_think_deadline_ns.load() == 0);
 }
 
 // The think's epilogue only DISPATCHES the owed clean: its decisions are made
@@ -701,6 +741,7 @@ void OwedCleanTakesTheSlotAheadOfAQueuedThink(Case& c)
     c.row("[N5] three cycles dispatched", f.node->m_think_generation.load() == gen0 + 3);
     c.row("[N5] nothing is left owed", !f.node->m_clean_owed.load());
     c.row("[N5] no think is left pending", !f.node->m_rethink_pending.load());
+    c.row("[N5] the cycles leave no deadline armed", f.node->m_think_deadline_ns.load() == 0);
 }
 
 // The epilogue owes a think and a clean, and the clean's dispatch throws. The
@@ -738,6 +779,144 @@ void OwedCleanDispatchThrowStillPostsTheOwedThink(Case& c)
     c.row("[N6] no think is left pending", !f.node->m_rethink_pending.load());
 }
 
+// A clean held under the tracker lock at its Step 1 decision past the mark is
+// reported like a think. It keeps the think slot and m_clean_running; a
+// run_think() made then is recorded and runs once after the clean.
+void WatchdogReportsAHeldCleanAndLeavesItTheSlot(Case& c)
+{
+    CycleLog cycles;                 // outlives the node: its hook reads it
+    Fixture f;
+    Unblock unblock{cycles.go, &cycles.go_clean};
+    f.node->build_trunk(10);
+    cycles.attach(*f.node);
+    f.node->m_think_watchdog_timeout = std::chrono::milliseconds(20);
+    const auto gen0 = f.node->m_think_generation.load();
+
+    f.node->clean_tracker();
+    if (!c.row("[N1c] the clean decides at Step 1", wait_for([&] { return cycles.decided.load() >= 1; })))
+        return;
+    const bool reported = wait_for([&] {
+        f.ioc.restart();
+        f.ioc.poll();
+        return f.node->m_think_watchdog_fired.load() >= 1;
+    });
+    if (!c.row("[N1c] the held clean is reported overdue", reported))
+        return;
+    f.node->m_think_watchdog_timeout = std::chrono::seconds(30);
+    c.row("[N1c] the report is the clean's", f.node->m_think_generation.load() == gen0 + 1);
+    c.row("[N1c] the watchdog leaves the think slot to the held clean", f.node->m_think_running.load());
+    c.row("[N1c] and m_clean_running", f.node->m_clean_running.load());
+    f.node->run_think();
+    c.row("[N1c] no think is dispatched over the held clean", f.node->m_think_generation.load() == gen0 + 1);
+    c.row("[N1c] the run_think() is recorded", f.node->m_rethink_pending.load());
+
+    cycles.go = true;
+    if (!c.row("[N1c] the pipeline settles", settle(*f.node, f.ioc)))
+        return;
+    c.row("[N1c] the clean, then the recorded think (CCT)", cycles.seen() == "CCT");
+    c.row("[N1c] the recorded think runs once", f.node->m_think_generation.load() == gen0 + 2);
+    c.row("[N1c] both flags end clear",
+          !f.node->m_think_running.load() && !f.node->m_clean_running.load());
+    c.row("[N1c] no deadline is left armed", f.node->m_think_deadline_ns.load() == 0);
+}
+
+// The work refresh throws in a think's IO phase while a run_think() made
+// during the cycle is recorded: the catch releases the slot and the recorded
+// think runs once.
+void ThinkEpilogueThrowReleasesTheSlotAndServesTheRecordedThink(Case& c)
+{
+    CycleLog cycles;                 // outlives the node: its hook reads it
+    std::atomic<int> threw{0};
+    Fixture f;
+    Unblock unblock{cycles.go, &cycles.go_clean};
+    f.node->build_trunk(10);
+    cycles.attach(*f.node);
+    f.node->set_on_best_share_changed([&threw] {
+        threw.fetch_add(1);
+        throw std::runtime_error("work refresh failed");
+    });
+    const auto gen0 = f.node->m_think_generation.load();
+
+    f.node->run_think();
+    if (!c.row("[N7t] the think decides", wait_for([&] { return cycles.decided.load() >= 1; })))
+        return;
+    f.node->run_think();           // recorded
+    c.row("[N7t] the run_think() is recorded", f.node->m_rethink_pending.load());
+
+    cycles.go = true;
+    if (!c.row("[N7t] the pipeline settles (the throw left no slot held)", settle(*f.node, f.ioc)))
+        return;
+    c.row("[N7t] the work refresh threw once", threw.load() == 1);
+    c.row("[N7t] the slot ends free", !f.node->m_think_running.load());
+    c.row("[N7t] the recorded think runs once after the throw",
+          cycles.seen() == "TT" && f.node->m_think_generation.load() == gen0 + 2);
+    c.row("[N7t] no think is left pending", !f.node->m_rethink_pending.load());
+    c.row("[N7t] no deadline is left armed", f.node->m_think_deadline_ns.load() == 0);
+}
+
+// The work refresh throws in a clean's IO phase (the clean is the node's
+// first election, so it notifies): both flags are released and the next
+// run_think() runs.
+void CleanEpilogueThrowReleasesBothFlags(Case& c)
+{
+    std::atomic<int> threw{0};
+    Fixture f;
+    f.node->build_trunk(10);
+    f.node->set_on_best_share_changed([&threw] {
+        threw.fetch_add(1);
+        throw std::runtime_error("work refresh failed");
+    });
+
+    f.node->clean_tracker();
+    if (!c.row("[N7c] the pipeline settles (the throw left no flag set)", settle(*f.node, f.ioc)))
+        return;
+    c.row("[N7c] the clean's work refresh ran and threw once", threw.load() == 1);
+    c.row("[N7c] the think slot ends free", !f.node->m_think_running.load());
+    c.row("[N7c] m_clean_running ends clear", !f.node->m_clean_running.load());
+    c.row("[N7c] no deadline is left armed", f.node->m_think_deadline_ns.load() == 0);
+
+    const auto gen = f.node->m_think_generation.load();
+    f.node->run_think();
+    if (!c.row("[N7c] the next think settles", settle(*f.node, f.ioc)))
+        return;
+    c.row("[N7c] run_think() runs after the throw", f.node->m_think_generation.load() == gen + 1);
+}
+
+// The think holds the lock at its decision (the tip H(10)) while a share H(11)
+// joins the chain on top of it, a run_think() is skipped and a clean is lost.
+// The owed clean's Step 1 elects H(11) and Step 4 keeps it: the move is the
+// clean's (entry H(10), exit H(11)) and the miners hear about it.
+void CleanStep1MoveIsNotified(Case& c)
+{
+    std::atomic<int> decided{0};
+    std::atomic<bool> go{false};     // outlive the node: its hooks read them
+    Fixture f;
+    Unblock unblock{go};
+    f.node->build_trunk(10);
+    ThinkNode* node = f.node.get();
+    f.node->on_decided = [&decided, &go, node] {
+        if (decided.fetch_add(1) == 0) {
+            node->add_verified(H(11), H(10));   // compute thread, lock held
+            hold_until([&go] { return go.load(); });
+        }
+    };
+
+    f.node->run_think();
+    if (!c.row("[N8] the think decides", wait_for([&] { return decided.load() >= 1; })))
+        return;
+    f.node->run_think();           // skipped: owed by the epilogue
+    f.node->clean_tracker();       // lost: owed by the epilogue
+    c.row("[N8] the skipped think is recorded", f.node->m_rethink_pending.load());
+    c.row("[N8] the lost clean is recorded", f.node->m_clean_owed.load());
+
+    go = true;
+    if (!c.row("[N8] the pipeline settles", settle(*f.node, f.ioc)))
+        return;
+    c.row("[N8] H(11) is elected", f.node->best_locked() == H(11));
+    c.row("[N8] the think's move and the clean's Step-1 move are each notified",
+          f.notified.load() == 2);
+}
+
 int run_case(const char* name, void (*fn)(Case&))
 {
     Case c;
@@ -745,6 +924,7 @@ int run_case(const char* name, void (*fn)(Case&))
     for (int i = 0; i < kRepeats; ++i) {
         c.begin_run();
         ++runs;
+        g_hook_cap_expired = 0;
         bool clean_exit = true;
         try {
             QuietLog quiet;
@@ -757,6 +937,9 @@ int run_case(const char* name, void (*fn)(Case&))
             clean_exit = false;
         }
         c.row("runs without an exception", clean_exit);
+        // fn's node is gone: every hook that held a cycle has returned.
+        c.row("no hook cap expired (a held cycle was let go by the 30 s cap)",
+              g_hook_cap_expired.load() == 0);
         if (c.run_failed())
             break;   // the first failing run is the report
     }
@@ -775,6 +958,8 @@ int run_bip110_think_slot_checks()
                        LostCleansAreOwedOnceToTheRelease);
     failed += run_case("ThinkGate.ConcurrentRequestersNeverDoubleHoldAndNeverLoseARequest",
                        ConcurrentRequestersNeverDoubleHoldAndNeverLoseARequest);
+    failed += run_case("ThinkGate.CleanCycleBestChangedIsEntryAgainstExit",
+                       CleanCycleBestChangedIsEntryAgainstExit);
     failed += run_case("ThinkSlot.WatchdogFireLeavesTheSlotToTheWedgedCycle",
                        WatchdogFireLeavesTheSlotToTheWedgedCycle);
     failed += run_case("ThinkSlot.DispatchThrowGivesTheSlotBack", DispatchThrowGivesTheSlotBack);
@@ -786,6 +971,13 @@ int run_bip110_think_slot_checks()
                        OwedCleanTakesTheSlotAheadOfAQueuedThink);
     failed += run_case("ThinkSlot.OwedCleanDispatchThrowStillPostsTheOwedThink",
                        OwedCleanDispatchThrowStillPostsTheOwedThink);
+    failed += run_case("ThinkSlot.WatchdogReportsAHeldCleanAndLeavesItTheSlot",
+                       WatchdogReportsAHeldCleanAndLeavesItTheSlot);
+    failed += run_case("ThinkSlot.ThinkEpilogueThrowReleasesTheSlotAndServesTheRecordedThink",
+                       ThinkEpilogueThrowReleasesTheSlotAndServesTheRecordedThink);
+    failed += run_case("ThinkSlot.CleanEpilogueThrowReleasesBothFlags",
+                       CleanEpilogueThrowReleasesBothFlags);
+    failed += run_case("ThinkSlot.CleanStep1MoveIsNotified", CleanStep1MoveIsNotified);
     std::printf("think_slot (bip110): %s\n", failed == 0 ? "PASS" : "FAIL");
     return failed;
 }

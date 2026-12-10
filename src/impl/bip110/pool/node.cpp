@@ -2150,13 +2150,13 @@ void NodeImpl::arm_think_watchdog()
 
     if (!m_watchdog_timer)
         m_watchdog_timer = std::make_unique<boost::asio::steady_timer>(*m_context);
-    wait_think_watchdog(gen, started, 0);
+    wait_think_watchdog(gen, started, 0, m_think_watchdog_timeout);
 }
 
 void NodeImpl::wait_think_watchdog(uint64_t gen, std::chrono::steady_clock::time_point started,
-                                   unsigned report)
+                                   unsigned report, std::chrono::steady_clock::duration wait)
 {
-    m_watchdog_timer->expires_after(m_think_watchdog_timeout);
+    m_watchdog_timer->expires_after(wait);
     m_watchdog_timer->async_wait([this, gen, started, report](const boost::system::error_code& ec) {
         if (ec) return;  // cancelled by disarm (normal completion)
         // Only report if this is still the cycle we armed for and it has not
@@ -2170,9 +2170,9 @@ void NodeImpl::wait_think_watchdog(uint64_t gen, std::chrono::steady_clock::time
         auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             now.time_since_epoch()).count();
         if (now_ns < dl) {
-            // Before the deadline: wait again, so a cycle that stays in
-            // flight is still reported.
-            wait_think_watchdog(gen, started, report);
+            // Before the deadline: wait out the rest of it, so a cycle that
+            // stays in flight is still reported at its mark.
+            wait_think_watchdog(gen, started, report, std::chrono::nanoseconds(dl - now_ns));
             return;
         }
 
@@ -2214,7 +2214,7 @@ void NodeImpl::wait_think_watchdog(uint64_t gen, std::chrono::steady_clock::time
                 (now + m_think_watchdog_timeout).time_since_epoch()).count(),
             std::memory_order_relaxed);
         try {
-            wait_think_watchdog(gen, started, report + 1);
+            wait_think_watchdog(gen, started, report + 1, m_think_watchdog_timeout);
         } catch (const std::exception& e) {
             LOG_ERROR << "[THINK-WATCHDOG] re-arm failed: " << e.what();
         }
@@ -2237,14 +2237,19 @@ void NodeImpl::abandon_cycle_dispatch(bool clean) noexcept
     const bool rethink = bip110::pool::think::release_think_slot(m_think_running, m_rethink_pending);
     if (clean)
         m_clean_running.store(false);
-    // What was recorded is served first, in its own try: nothing after it
-    // can drop the owed think.
+    // This cycle's watchdog goes first, in its own try: a clean served below
+    // arms its own, which a later disarm would cancel.
+    try {
+        disarm_think_watchdog();
+    } catch (...) {
+    }
+    // What was recorded is served next, in its own try: nothing after it can
+    // drop the owed think.
     try {
         serve_owed_cycles(rethink);
     } catch (...) {
     }
     try {
-        disarm_think_watchdog();
         LOG_ERROR << (clean ? "[CLEAN]" : "[ASYNC-THINK]")
                   << " dispatch failed — think slot released";
     } catch (...) {
@@ -2409,11 +2414,12 @@ void NodeImpl::run_think()
             slot_released = true;
             return bip110::pool::think::release_think_slot(m_think_running, m_rethink_pending);
         };
-        // Whether this cycle owes a think (a skipped run_think(), or a
-        // verification continuation). Decided inside the try, served after
-        // it: nothing the serving throws can reach the catches below, whose
-        // release_slot() reports nothing for a slot already released.
-        bool rethink = false;
+        // Whether this cycle owes a think (a verification continuation, or a
+        // skipped run_think() reported by the release). Decided inside the
+        // try and its catches, served after them: nothing the serving throws
+        // can reach the catches below, whose release_slot() reports nothing
+        // for a slot already released. A continuation is owed on every path.
+        bool rethink = needs_continue;
         try {
             // think() returned: disarm the watchdog for this cycle (it
             // reports the compute phase only).
@@ -2507,7 +2513,7 @@ void NodeImpl::run_think()
             // The IO thread processes network I/O between verification
             // batches. One post serves both.
             const bool rethink_owed = release_slot();
-            rethink = needs_continue || rethink_owed;
+            rethink = rethink || rethink_owed;
             LOG_INFO << "[ASYNC-THINK] cycle complete — IO thread free"
                      << (rethink_owed ? " (re-think queued)" : "");
         } catch (const std::exception& e) {
@@ -2746,6 +2752,12 @@ void NodeImpl::clean_tracker()
 
       bool clean_best_changed = false;
       bool bootstrap = false;
+      // The tip when this cycle took the lock, and after the last step that
+      // set it. Step 1 and Step 4 both run think() and set the best share;
+      // the change the miners must hear about is entry -> exit, wherever in
+      // the cycle it happened.
+      uint256 best_at_entry;
+      uint256 best_at_exit;
       // p2pool's clean_tracker() ends in set_best_share() which republishes
       // desired_var and re-arms the downloader (node.py:418→339). c2pool's
       // clean_tracker discarded think()'s desired set, so the 5s tick pruned
@@ -2757,6 +2769,7 @@ void NodeImpl::clean_tracker()
       std::vector<std::pair<NetService, uint256>> clean_desired;
       try {
         std::unique_lock lock(m_tracker_mutex);  // exclusive
+        best_at_entry = best_at_exit = m_best_share_hash;
 
         // Step 1: Run think() inline (already holds the lock)
         {
@@ -2780,6 +2793,7 @@ void NodeImpl::clean_tracker()
 
             if (!result.best.IsNull()) {
                 m_best_share_hash = result.best;
+                best_at_exit = m_best_share_hash;
             }
             // The decision, for best_share_hash()'s busy fallback.
             (void)best_share_hash_and_publish();
@@ -2952,8 +2966,8 @@ void NodeImpl::clean_tracker()
         auto result = m_tracker.think(block_rel_height, prev_block, bits, bootstrap);
         m_last_top5_heads = std::move(result.top5_heads);
         if (!result.best.IsNull()) {
-            clean_best_changed = (m_best_share_hash != result.best);
             m_best_share_hash = result.best;
+            best_at_exit = m_best_share_hash;
         }
         // Carry the re-scored desired set out to the IO phase so the tick
         // re-arms the parent-share download (p2pool clean_tracker→set_best_share).
@@ -3021,6 +3035,10 @@ void NodeImpl::clean_tracker()
       } catch (...) {
         LOG_ERROR << "[CLEAN] failed on compute thread: unknown error";
       }
+      // Entry against exit: a best share Step 1 moved and Step 4 kept is a
+      // change, and one a later step threw past still is. Notified once, in
+      // the IO phase below.
+      clean_best_changed = bip110::pool::think::clean_cycle_best_changed(best_at_entry, best_at_exit);
       // Lock released — post work refresh + drain to IO thread.
       // Work refresh (1-5s) runs WITHOUT any lock so shared_lock readers
       // (handle_get_share, send_shares) are never blocked.

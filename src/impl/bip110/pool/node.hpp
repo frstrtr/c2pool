@@ -282,10 +282,10 @@ protected:
     // Arm/disarm helpers (defined in node.cpp).
     void arm_think_watchdog();
     void disarm_think_watchdog();
-    // One timer wait for cycle `gen`, dispatched at `started`; `report` is
-    // the number of overdue reports already made for it.
+    // One timer wait of `wait` for cycle `gen`, dispatched at `started`;
+    // `report` is the number of overdue reports already made for it.
     void wait_think_watchdog(uint64_t gen, std::chrono::steady_clock::time_point started,
-                             unsigned report);
+                             unsigned report, std::chrono::steady_clock::duration wait);
 
     // ── cycle dispatch ────────────────────────────────────────────────────
     // Owns a taken think slot (and m_clean_running for a clean) from the

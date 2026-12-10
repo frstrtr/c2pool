@@ -26,6 +26,8 @@
 // share bytes, PPLNS weight or block-submit path.
 // ============================================================================
 
+#include <core/uint256.hpp>
+
 #include <atomic>
 
 namespace bip110::pool::think {
@@ -101,6 +103,17 @@ inline bool release_think_slot(std::atomic<bool>& running,
 inline bool take_owed_clean(std::atomic<bool>& clean_owed)
 {
     return clean_owed.exchange(false);
+}
+
+/// Did the CLEAN cycle move the sharechain tip? clean_tracker() runs think()
+/// twice (Step 1 and, after the prune, Step 4) and both assign the best share.
+/// The tip at cycle entry against the tip at exit catches a change made in
+/// either; comparing Step 4 with Step 1 misses every change Step 1 made. A
+/// null exit is a node that never elected anything, not a change.
+inline bool clean_cycle_best_changed(const uint256& best_at_entry,
+                                     const uint256& best_at_exit)
+{
+    return !best_at_exit.IsNull() && best_at_exit != best_at_entry;
 }
 
 } // namespace bip110::pool::think
