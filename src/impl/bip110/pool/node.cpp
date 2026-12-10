@@ -6,6 +6,7 @@
 #include "../coin/template_other_txs.hpp"  // deserialize_template_other_txs (GBT data[] -> MutableTransaction)
 
 #include <core/common.hpp>
+#include <core/log_text.hpp>
 #include <core/hash.hpp>
 #include <core/random.hpp>
 #include <core/target_utils.hpp>
@@ -215,6 +216,7 @@ void NodeImpl::error(const message_error_type& err, const NetService& service, c
         else
             ++it;
     }
+    m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
 
     // Clean outbound tracking before base removes the peer
     // m_pending_outbound stays: connected() took this link's own entry, and
@@ -294,6 +296,7 @@ void NodeImpl::close_connection(const NetService& service)
         else
             ++it;
     }
+    m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
 
     // Cancel pending share requests for this peer (same as in error())
     {
@@ -347,7 +350,7 @@ std::optional<::pool::PeerConnectionType> NodeImpl::handle_version(std::unique_p
                  << " says protocol version is "
                  << msg->m_version
                  << ", client version "
-                 << msg->m_subversion;
+                 << core::log_text(msg->m_subversion);
 
         if (peer->m_other_version.has_value())
         {
@@ -408,12 +411,15 @@ std::optional<::pool::PeerConnectionType> NodeImpl::handle_version(std::unique_p
                                            m_nonce, msg->m_nonce, msg->m_services,
                                            [this](const NetService& a) { close_connection(a); }))
             return std::nullopt;
+        // refuse_duplicate erases a stale m_peers entry.
+        m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
 
         if (std::exchange(peer->m_version_waits, false))
             send_version(peer);
 
         peer->m_nonce = msg->m_nonce;
         m_peers[peer->m_nonce] = peer;
+        m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
         ::pool::link::on_handshake(m_link_records, m_outbound_addrs, peer, peer->m_nonce);
         publish_peer_info_snapshot();   // IO thread: refresh the display snapshot
 
@@ -1210,6 +1216,37 @@ void NodeImpl::notify_local_share(const uint256& share_hash)
 
 uint256 NodeImpl::best_share_hash()
 {
+    // Reader discipline (m_tracker_mutex): never block, never read the tracker
+    // unlocked. The compute thread already holds the lock exclusively; any
+    // other thread takes the shared lock without waiting, and while the lock
+    // is busy gets the last VERIFIED best share published under it.
+    if (is_compute_thread())
+        return best_share_hash_and_publish();
+    std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);
+    if (!lock.owns_lock())
+        return published_best_share();
+    return best_share_hash_and_publish();
+}
+
+uint256 NodeImpl::best_share_hash(const TrackerReadGuard& held)
+{
+    if (!held)
+        return published_best_share();
+    return best_share_hash_and_publish();
+}
+
+uint256 NodeImpl::best_share_hash_and_publish()
+{
+    bool is_verified = false;
+    const uint256 best = best_share_hash_locked(is_verified);
+    std::lock_guard<std::mutex> lock(m_snapshot_mutex);
+    m_published_best = is_verified ? best : uint256();
+    return best;
+}
+
+uint256 NodeImpl::best_share_hash_locked(bool& is_verified)
+{
+    is_verified = false;
     // p2pool's think() returns the best VERIFIED head — not the raw chain tip.
     // This ensures shares are built on a chain that all peers agree on.
     // Use think().best ONLY if it's on the VERIFIED chain.
@@ -1219,13 +1256,14 @@ uint256 NodeImpl::best_share_hash()
     // This prevents building a self-reinforcing fork that never joins
     // the main chain.
     if (!m_best_share_hash.IsNull() && m_tracker.verified.contains(m_best_share_hash)) {
-        static int log_count = 0;
-        if (log_count++ % 60 == 0) {
+        static std::atomic<int> log_count{0};
+        if (log_count.fetch_add(1, std::memory_order_relaxed) % 60 == 0) {
             auto h = m_tracker.verified.get_height(m_best_share_hash);
             LOG_INFO << "[best_share] using think() result height=" << h
                      << " verified=" << m_tracker.verified.size()
                      << " raw=" << (m_chain ? m_chain->size() : 0);
         }
+        is_verified = true;
         return m_best_share_hash;
     }
     // Fallback: if think() hasn't run yet, pick best verified head by work
@@ -1243,13 +1281,14 @@ uint256 NodeImpl::best_share_hash()
             }
         }
         if (!best.IsNull()) {
-            static int log_count2 = 0;
+            static std::atomic<int> log_count2{0};
             auto best_height = verified.get_height(best);
-            if (log_count2++ % 60 == 0)
+            if (log_count2.fetch_add(1, std::memory_order_relaxed) % 60 == 0)
                 LOG_INFO << "[best_share] fallback VERIFIED head height=" << best_height
                          << " work=" << best_work.GetHex().substr(0, 16)
                          << " verified=" << verified.size()
                          << " raw=" << (m_chain ? m_chain->size() : 0);
+            is_verified = true;
             return best;
         }
     }
@@ -1261,11 +1300,14 @@ uint256 NodeImpl::best_share_hash()
     //
     // On a genesis node (no peers, fresh chain), this returns ZERO which
     // triggers genesis share creation with 100% donation payout.
-    if (!m_peers.empty()) {
-        static int wait_log = 0;
-        if (wait_log++ % 12 == 0)
+    // m_peers is the IO thread's; this runs on the compute thread too, so it
+    // reads the count mirror.
+    const size_t peers = m_peer_count.load(std::memory_order_relaxed);
+    if (peers > 0) {
+        static std::atomic<int> wait_log{0};
+        if (wait_log.fetch_add(1, std::memory_order_relaxed) % 12 == 0)
             LOG_INFO << "[best_share] waiting for verified chain (peers="
-                     << m_peers.size() << " raw="
+                     << peers << " raw="
                      << (m_chain ? m_chain->size() : 0) << ")";
         return uint256::ZERO;
     }
@@ -1283,8 +1325,8 @@ uint256 NodeImpl::best_share_hash()
             best_height = h;
         }
     }
-    static int raw_log = 0;
-    if (raw_log++ % 60 == 0)
+    static std::atomic<int> raw_log{0};
+    if (raw_log.fetch_add(1, std::memory_order_relaxed) % 60 == 0)
         LOG_INFO << "[best_share] using RAW head (genesis, no peers) height=" << best_height;
     return best;
 }
@@ -1299,6 +1341,15 @@ uint256 NodeImpl::best_share_hash()
 // stays on the verified head via best_share_hash().
 uint256 NodeImpl::advertised_best_share()
 {
+    // think()'s best share and the raw chain are the tracker's: read them like
+    // any reader (the compute thread holds the lock; elsewhere a shared
+    // try-lock, never a wait). Busy: the published best share (null when
+    // none); the re-advert timer and the next best-share change push the head
+    // once the lock is free.
+    std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::defer_lock);
+    if (!is_compute_thread() && !lock.try_lock())
+        return published_best_share();
+
     // Prefer think()s current best (verified or not) -- our canonical head.
     if (!m_best_share_hash.IsNull())
         return m_best_share_hash;
@@ -2627,6 +2678,8 @@ void NodeImpl::clean_tracker()
             if (!result.best.IsNull()) {
                 m_best_share_hash = result.best;
             }
+            // The decision, for best_share_hash()'s busy fallback.
+            (void)best_share_hash_and_publish();
 
             flush_verified_to_leveldb();
             // Work refresh deferred to IO thread (after lock release)

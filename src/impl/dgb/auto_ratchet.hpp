@@ -106,6 +106,12 @@ public:
     // A state file written before the distinct-origin rule held ACTIVATED or
     // CONFIRMED and was not honoured (#920); the ratchet starts in VOTING.
     bool discarded_pre_origin_state() const { return discarded_pre_origin_state_; }
+    /// Read-only views of the ACTIVATED count get_share_version keeps
+    /// (p2pool data.py:3267-3270): the shares counted toward CONFIRMED, and
+    /// the chain depth of the last call that counted (0: none since the
+    /// activation or the load).
+    int32_t confirm_count() const { return confirm_count_; }
+    int32_t last_seen_height() const { return last_seen_height_; }
 
     /// Determine which share version to produce based on network state.
     /// Returns (share_version, desired_version_to_vote).
