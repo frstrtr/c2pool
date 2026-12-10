@@ -46,8 +46,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <algorithm>
 #include <map>
+#include <set>
 #include <vector>
 #include <mutex>
 #include <shared_mutex>
@@ -782,9 +784,11 @@ public:
     std::optional<bool> chain_contains_try(const uint256& hash);
 
     /// The tracker lock was busy for `hash`: count it, and queue the hash
-    /// for the next IO phase of think() or clean_tracker() (at most
-    /// kDownloadRetryPendingCap queued; past that it is dropped and counted,
-    /// and the next think's desired list asks for it again). IO thread.
+    /// for the next IO phase of think() or clean_tracker(). The queue keeps
+    /// the order hashes were first parked; a hash parked again keeps its
+    /// slot. At most kDownloadRetryPendingCap queued: at the cap the OLDEST
+    /// queued hash is dropped and counted, and the new one kept (the next
+    /// think's desired list asks for a dropped one again). IO thread.
     void defer_tracker_busy(const uint256& hash);
 
     /// IO phase of think() and clean_tracker(): ask again for the queued
@@ -797,7 +801,12 @@ public:
     /// was busy, and hashes the full retry queue dropped.
     uint64_t download_busy_deferrals() const { return m_download_busy_deferrals; }
     uint64_t download_retry_dropped() const { return m_download_retry_dropped; }
-    std::size_t download_retry_pending() const { return m_download_retry_pending.size(); }
+    std::size_t download_retry_pending() const { return m_download_retry_order.size(); }
+    /// The queued hashes, oldest first. IO thread.
+    std::vector<uint256> download_retry_queue() const
+    {
+        return {m_download_retry_order.begin(), m_download_retry_order.end()};
+    }
 
     /// Return the best VERIFIED share head for work/template selection, or
     /// uint256::ZERO when no verified chain exists yet and peers are connected
@@ -1054,8 +1063,10 @@ protected:
     std::set<uint256> m_rejected_share_hashes; // shares rejected by peers — never re-broadcast
     std::set<uint256> m_downloading_shares;   // hashes currently being fetched
     // Hashes whose download step found the tracker lock busy, asked again in
-    // the next IO phase of think() / clean_tracker(). At most
-    // kDownloadRetryPendingCap; IO thread only.
+    // the next IO phase of think() / clean_tracker(), oldest first (the order
+    // they were first parked; the set dedupes). At most
+    // kDownloadRetryPendingCap; at the cap the oldest is dropped. IO thread only.
+    std::deque<uint256> m_download_retry_order;
     std::set<uint256> m_download_retry_pending;
     static constexpr std::size_t kDownloadRetryPendingCap = 256;
     uint64_t m_download_busy_deferrals = 0;   // IO thread
