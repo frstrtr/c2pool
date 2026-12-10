@@ -296,6 +296,41 @@ TEST(DgbMainWiring, AMisbehavingCoinPeerIsDropped)
         << "one score for every pooled peer";
 }
 
+// The dashboard's live node (embedded_coin.live_status(), read by
+// /api/node_topology and /api/spv_progress on the HTTP thread): set where the
+// coin peer pool starts, from the pool's snapshots: live is the coin side's
+// handshake, height the header tip, synced the caught-up flag. Without a
+// pool (--offline) nothing is set: "no live node".
+TEST(DgbMainWiring, TheLiveNodeIsTheCoinPeerPools)
+{
+    const std::string s = main_src();
+    ASSERT_FALSE(s.empty()) << DGB_MAIN_SRC;
+    const auto start = s.find("        coin_p2p->start();\n");
+    const auto probe = s.find(
+        "        embedded_coin.set_live_node_probe([&coin_p2p]() { return coin_p2p && coin_p2p->is_handshake_complete(); });");
+    const auto readings = s.find("        embedded_coin.set_live_node_readings(\n");
+    ASSERT_NE(start, std::string::npos);
+    ASSERT_NE(probe, std::string::npos);
+    ASSERT_NE(readings, std::string::npos);
+    // Inside the pool's block: after it starts, before the block closes.
+    EXPECT_LT(start, probe);
+    EXPECT_LT(probe, readings);
+    EXPECT_LT(readings, s.find("\n    }\n", start)) << "set only where the pool exists";
+    EXPECT_EQ(s.find("set_live_node_probe("), s.rfind("set_live_node_probe(")) << "set once";
+    const std::string body = s.substr(readings, s.find("});", readings) + 3 - readings);
+    EXPECT_NE(body.find("return coin_p2p->tip_height();"), std::string::npos);
+    EXPECT_NE(body.find("[&coin_p2p]() { return coin_p2p && coin_p2p->caught_up(); });"), std::string::npos);
+    EXPECT_EQ(body.find("header_chain"), std::string::npos) << "never the chain from the HTTP thread";
+    // Both dashboard rows read it.
+    EXPECT_NE(s.find("mi->set_spv_progress_fn([&embedded_coin, &coin_p2p]() {"), std::string::npos);
+    EXPECT_NE(s.find("mi->set_node_topology_fn([&embedded_coin, &coin_node, &coin_p2p,"), std::string::npos);
+    size_t reads = 0;
+    for (auto at = s.find("embedded_coin.live_status();"); at != std::string::npos;
+         at = s.find("embedded_coin.live_status();", at + 1))
+        ++reads;
+    EXPECT_EQ(reads, 2u);
+}
+
 // The sharechain window marks the stratum workers' shares as this node's: the
 // worker list is read before the tracker lock (the two locks never nest), each
 // login is read with the running network's acceptance, and a share's miner is
