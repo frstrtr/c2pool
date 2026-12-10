@@ -40,6 +40,11 @@
 //   (vii) a refresh made on a busy sharechain reads a hashless tip. The
 //         completed pass pushes the SSE event of the live tip and stores it
 //         for /sharechain/tip. RED without the rule: {"hash":""} is pushed;
+//   (viii) a think() cycle between the opening probe and the PPLNS
+//         snapshot's tip read: that read stores a hashless tip for
+//         /sharechain/tip and the closing probe finds the lock free. The
+//         completed pass stores the live tip there. RED without the store:
+//         the hashless tip stays;
 //   a handler still queued when the server goes away runs nothing.
 // ---------------------------------------------------------------------------
 
@@ -109,6 +114,11 @@ struct Rig {
     // the delta / payouts / window feeds answer {} (main_ltc, main_dash).
     bool busy = false;
     bool busy_from_snapshot = false;        // a think() cycle starts inside the pass
+    // A think() cycle that covers only the n-th read of the tip feed (1-based,
+    // as counted in tip_reads): it starts after the read before and ends
+    // before the read after.
+    int busy_tip_read = 0;
+    int tip_reads = 0;
 
     explicit Rig(bool start_server = true)
     {
@@ -124,9 +134,10 @@ struct Rig {
             return u;
         });
         mi->set_sharechain_tip_fn([this]() -> std::optional<core::SharechainTip> {
+            ++tip_reads;
             if (tip.empty())
                 return std::nullopt;
-            if (busy)
+            if (busy || tip_reads == busy_tip_read)
                 return core::SharechainTip{"", 1, 1};
             return core::SharechainTip{short16(tip), 1, 1};
         });
@@ -450,6 +461,27 @@ TEST(TipCachesAfterRefresh, ARefreshOnABusySharechainPushesTheLiveTipOnceFree)
     EXPECT_EQ(event.find("\"hash\":\"\""), std::string::npos) << event;
     EXPECT_EQ(http_tip(r).value("hash", std::string{"?"}), short16(tip_hex('a')))
         << "/sharechain/tip kept the hashless tip of the refresh after a completed pass";
+}
+
+// (viii) A think() cycle that starts after the opening probe and ends before
+// the closing one: the PPLNS snapshot's tip read stores a hashless tip for
+// /sharechain/tip and the snapshot is skipped; the closing probe finds the
+// lock free. The completed pass stores the live tip there.
+TEST(TipCachesAfterRefresh, ACycleInsideACompletedPassLeavesTheLiveTipForHttp)
+{
+    Rig r;
+    r.http_reads_the_caches();
+    SseSubscriber sse(r);
+    r.tip = tip_hex('a');
+    r.ws->trigger_work_refresh_debounced();
+    r.busy_tip_read = r.tip_reads + 2;        // the opening probe, then the snapshot's read
+    r.run_queued();
+    const std::string event = sse.received(r, milliseconds(1000));
+    ASSERT_NE(event.find("\"hash\":\"" + short16(tip_hex('a')) + "\""), std::string::npos)
+        << "the pass did not complete: the busy read was not inside it: " << event;
+    ASSERT_EQ(r.snapshots(), 0u) << "the busy read was not the PPLNS snapshot's";
+    EXPECT_EQ(http_tip(r).value("hash", std::string{"?"}), short16(tip_hex('a')))
+        << "/sharechain/tip kept the hashless tip read inside a completed pass";
 }
 
 // A later event while a busy pass waits: the waiting pass runs nothing, the

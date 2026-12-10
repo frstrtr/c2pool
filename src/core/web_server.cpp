@@ -15279,8 +15279,10 @@ bool WebServer::run_tip_caches(const std::string& prev_tip_hash)
     if (MiningInterface::tip_is_busy(tip))
         return false;
 
-    // The pass is complete. /sharechain/tip gets the live tip: a refresh made
-    // on a busy sharechain stored a hashless one there.
+    // The pass is complete. /sharechain/tip gets the live tip: a tip read made
+    // while a think() cycle held the lock stored a hashless one there (the
+    // refresh's on a busy sharechain, or the PPLNS snapshot's when the cycle
+    // ended before the probe above).
     (void)mining_interface_->get_sharechain_tip();
 
     // Push SSE event to RealTime subscribers, one push per completed pass:
