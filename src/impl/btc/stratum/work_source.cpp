@@ -16,6 +16,7 @@
 #include <impl/btc/stratum/finder_fee.hpp>  // D2 v35_finder_fee_split integer-exact SSOT
 #include <impl/btc/stratum/bip34_height.hpp> // BIP34 height push (OP_0/OP_1..OP_16 small heights)
 #include <impl/btc/stratum/job_block_fit.hpp> // the job's block weight / sigop fit, the nonce slot
+#include <impl/btc/stratum/job_merkle_check.hpp> // the merkle checks over a job's own leaves
 #include <memory>
 
 #include <impl/btc/coin/header_chain.hpp>
@@ -1145,6 +1146,41 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
         snap.tx_data = btc::stratum::detail::tx_data_memo_get_or_build(
             wd->m_hashes, *txs_field, tx_data_fp_, tx_data_memo_);
     }
+
+    // The job's own leaf set: its branches fold to the root over the
+    // template's txids, and its tx_data carries one transaction per txid. A
+    // job that fails either would win a block the network refuses
+    // (bad-txnmrklroot): it is not served. The branches and tx_data come from
+    // `wd` alone, so one check per template object.
+    {
+        bool checked = false, ok = false;
+        {
+            std::lock_guard<std::mutex> lk(template_mutex_);
+            if (merkle_checked_wd_.lock() == wd) {
+                checked = true;
+                ok = merkle_checked_ok_;
+            }
+        }
+        if (!checked) {
+            ok = job_leaves_ok(frozen_branches_u256, wd->m_hashes,
+                               snap.tx_data ? snap.tx_data->size() : 0);
+            std::lock_guard<std::mutex> lk(template_mutex_);
+            merkle_checked_wd_ = wd;
+            merkle_checked_ok_ = ok;
+        }
+        if (!ok) {
+            const uint64_t refused = jobs_refused_merkle_.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (log_due(merkle_log_at_, kRefusalLogIntervalSec))
+                LOG_ERROR << "[BTC-STRATUM] no job: its merkle branches do not fold to the root over its own "
+                          << wd->m_hashes.size() << " txids, or its transactions ("
+                          << (snap.tx_data ? snap.tx_data->size() : 0)
+                          << ") are not one per txid (refused so far: " << refused << ")";
+            core::stratum::CoinbaseResult held;
+            held.held = true;
+            held.held_reason = "the job's merkle branches do not match its own transactions";
+            return held;
+        }
+    }
     snap.merkle_branches = std::move(branch_hexes);
 
     return result;
@@ -1254,33 +1290,11 @@ nlohmann::json BTCWorkSource::mining_submit(
 
     uint256 pow_hash = Hash(std::span<const uint8_t>(header.data(), header.size()));
 
-    // ── Non-fatal merkle self-check (producer/consumer contract guard) ──
-    // Recompute the body merkle root over the full leaf set
-    // [coinbase_txid, tx1..txN] and compare it to the branch-folded header
-    // root above. If get_stratum_merkle_branches and the serialized body ever
-    // disagree on the leaf structure (the latent bad-txnmrklroot class), this
-    // logs a loud DIVERGENCE BEFORE the block is submitted and rejected. Uses
-    // the current cached template's leaf set; a template roll between job
-    // freeze and submit can produce a benign mismatch, so this is advisory
-    // only and never rejects the share.
-    if (auto wd_chk = cached_template()) {
-        std::vector<uint256> body_leaves;
-        body_leaves.reserve(wd_chk->m_hashes.size() + 1);
-        body_leaves.push_back(coinbase_txid);
-        body_leaves.insert(body_leaves.end(), wd_chk->m_hashes.begin(), wd_chk->m_hashes.end());
-        uint256 body_root = btc::coin::compute_merkle_root(body_leaves);
-        if (body_root == merkle_root) {
-            LOG_DEBUG_OTHER << "[BTC-STRATUM] merkle self-check OK: body root matches header"
-                            << " (" << body_leaves.size() << " leaves)";
-        } else {
-            LOG_WARNING << "[BTC-STRATUM] merkle self-check DIVERGENCE: header root="
-                        << HexStr(std::span<const uint8_t>(merkle_root.data(), 32))
-                        << " body root="
-                        << HexStr(std::span<const uint8_t>(body_root.data(), 32))
-                        << " over " << body_leaves.size() << " leaves"
-                        << " — block would be rejected bad-txnmrklroot (template roll or leaf-set bug)";
-        }
-    }
+    // The merkle root of this header is the job's own: the job's branches and
+    // its tx_data were frozen from one template, and the job was checked
+    // against its own leaves when it was built (job_merkle_check.hpp). The
+    // current template is not compared here: it follows the mempool, and a
+    // job built before a mempool change is not a fault.
 
     // Decode share target (separate from block target — pre-this-fix we
     // were comparing pow_hash against block target which is network
@@ -1547,6 +1561,24 @@ nlohmann::json BTCWorkSource::mining_submit(
         } else {
             LOG_ERROR << "[BTC-STRATUM-BLOCK] no submit_block_fn wired — WON BLOCK height="
                       << height << " not broadcast — lost subsidy!";
+        }
+
+        // The block's own body against its header, strictly after the
+        // dispatch above (nothing here can delay or gate it): the root over
+        // the txids of the transactions it carries must be its header's.
+        // Logged only.
+        {
+            const WonBlockBodyCheck chk = check_won_block_body(
+                std::span<const unsigned char>(block_bytes.data(), block_bytes.size()));
+            if (chk.ok) {
+                LOG_INFO << "[BTC-STRATUM-BLOCK] merkle check OK (" << chk.tx_count << " txs)";
+            } else {
+                won_blocks_merkle_mismatch_.fetch_add(1, std::memory_order_relaxed);
+                LOG_ERROR << "[BTC-STRATUM-BLOCK] merkle check FAILED: " << chk.reason
+                          << " header_root=" << chk.header_root.GetHex()
+                          << " body_root=" << chk.body_root.GetHex()
+                          << " txs=" << chk.tx_count;
+            }
         }
 
         // #887: the won block is a SHARE too. The dispatch above has already

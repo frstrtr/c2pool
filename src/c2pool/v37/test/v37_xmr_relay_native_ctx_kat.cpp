@@ -218,8 +218,10 @@ int main() {
     const bool w_ok = Cn.n->fetch_context(idW, 10);
     C(w_ok && Cn.has(idW) && Cn.hashed_count(W.hashing_blob) >= 1,
       "N2 W (held only by A's native node) resolved at C: verified, its work judged against G in C's index, into C's follower");
-    C(A.n->st().ctx_served.load() >= 1, "N2 A answered C's FB_GETCTX for W from its native body (" +
-      std::to_string(A.n->st().ctx_served.load()) + " served natively)");
+    // A counts a context it served after its FB_CTX is queued: C can resolve it before A's count moves.
+    const bool w_served = wait_until([&] { return A.n->st().ctx_served.load() >= 1; }, 5000ms);
+    C(w_served, "N2 A answered C's FB_GETCTX for W from its native body (" + std::to_string(A.n->st().ctx_served.load()) +
+                        " served natively)");
     C(wait_until([&] { return Cn.n->st().ctx_resolved.load() == Cn.n->st().ctx_wanted.load(); }, 5000ms) &&
       Cn.n->st().ctx_gave_up.load() == 0,
       "N1 every context want is cleared (" + std::to_string(Cn.n->st().ctx_resolved.load()) + " resolved of " +
@@ -566,9 +568,13 @@ int main() {
         const bool loaded = A.kept->load(lwhy) && A.kept->kept_blobs_loaded() == 1;
         const u64 served0 = A.n->st().ctx_served.load();
         const bool w2_ok = loaded && Cn.n->fetch_context(idW2, 10);
-        C(loaded && w2_ok && Cn.has(idW2) && A.n->st().ctx_served.load() > served0,
+        // A counts a context it served after its FB_CTX is queued: C can resolve W2 before A's count moves.
+        const bool served = w2_ok && wait_until([&] { return A.n->st().ctx_served.load() > served0; }, 5000ms);
+        C(loaded && w2_ok && Cn.has(idW2) && served,
           "N10 a kept alternative block (W2: no index holds it; A's kept files carry its row and block) is served by A from "
-          "its kept blob after a load, and resolves at C (" + lwhy + ")");
+          "its kept blob after a load, and resolves at C (kept blobs loaded " +
+                  std::to_string(A.kept->kept_blobs_loaded()) + ", resolved " + std::to_string(w2_ok) + ", A served " +
+                  std::to_string(A.n->st().ctx_served.load() - served0) + (lwhy.empty() ? "" : "; " + lwhy) + ")");
         fs::remove_all(fs::path(table).parent_path());
     }
 
