@@ -589,12 +589,15 @@ if (BUILD_TESTING AND GTest_FOUND)
     # Same folding rule.
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     # round_segment_wiring_test.cpp: the round segment of each LTC found block
-    # (#1830, impl/ltc/round_segment_wiring.hpp). A record site only posts a
-    # task; the task walks under the tracker's read guard and writes after
-    # releasing it; a busy tracker and a finder share not held yet are tried
-    # again by a timer; a block without a share has no finder; every reported
-    # block gets a segment. REAL NodeImpl, share chain and LevelDB; the two
-    # record sites of main_ltc.cpp through C2POOL_IMPL_DIR. Same folding rule.
+    # (#1830, impl/ltc/round_segment_wiring.hpp) through the ordered
+    # round-record queue. A record site only posts a report; the queue's drain
+    # walks under the tracker's read guard, oldest start share first, and
+    # writes after releasing it; a busy tracker and a minted share not held
+    # yet are tried again by a timer; a block without a share has no finder;
+    # every reported block gets a segment; drain_now() records what is
+    # pending. REAL NodeImpl, share chain and LevelDB; the record sites, the
+    # queue and the shutdown drain of main_ltc.cpp through C2POOL_IMPL_DIR.
+    # Same folding rule.
     #
     add_executable(share_test
         auto_ratchet_blocked_by_test.cpp
