@@ -58,6 +58,7 @@
 #include <impl/btc/dashboard_found_block.hpp> // btc::dashboard::row_from_won_block — a won block's own row facts
 #include <impl/btc/dashboard_pplns.hpp>  // btc::dashboard::pplns_payouts_current — pool-wide Current Payouts (read-only)
 #include <impl/btc/dashboard_sharechain.hpp> // btc::dashboard window / delta / tip / share detail (read-only)
+#include <impl/btc/explorer_self_addresses.hpp> // btc::explorer::write_self_addresses — the window's "this node" addresses
 #include <impl/btc/stratum/work_source.hpp>
 #include <impl/btc/config_coin.hpp>              // btc::address_acceptance (#961 cross-lane payout publish)
 #include <impl/btc/coin/template_capture.hpp>     // per-share template retain -> won-block reconstruct (slice 7/7)
@@ -3304,10 +3305,9 @@ int main(int argc, char* argv[])
                     std::lock_guard<std::mutex> l(last_payouts->m);
                     return last_payouts->j;
                 }
-                // btc::NodeImpl::best_share_hash() takes no lock of its own: it
-                // reads the tracker's verified chain, so it is read under the
-                // guard.
-                const uint256 best = p2p_node_raw->best_share_hash();
+                // The guard above holds the tracker lock: elect under it
+                // (best_share_hash() would take the shared lock again).
+                const uint256 best = p2p_node_raw->best_share_hash(guard);
                 if (best.IsNull()) return nlohmann::json::object();
                 auto [ver, dv] = auto_ratchet->get_share_version(*guard, best);
                 (void)dv;
@@ -3332,8 +3332,9 @@ int main(int argc, char* argv[])
         // Locking: each feeder copies what it needs under ONE read_tracker()
         // guard (a try-lock; busy -> the last document served, or the
         // not-found error for a share lookup) and builds the JSON after the
-        // guard is released. current_pplns() and get_found_blocks() take their
-        // own locks, so they run before the guard, never inside it.
+        // guard is released. current_pplns(), get_found_blocks() and the
+        // stratum worker list take their own locks, so they run before the
+        // guard, never inside it.
         struct LastDoc { std::mutex m; nlohmann::json j = nlohmann::json::object(); };
         auto found_share_hashes = [mi]() {
             std::vector<std::string> out;
@@ -3346,10 +3347,17 @@ int main(int argc, char* argv[])
         };
         auto last_window = std::make_shared<LastDoc>();
         mi->set_sharechain_window_fn(
-            [p2p_node_raw, mi, current_pplns, found_share_hashes, last_window, testnet]()
+            [p2p_node_raw, mi, ws = work_source.get(), current_pplns, found_share_hashes,
+             last_window, testnet]()
             -> nlohmann::json {
             auto cur = current_pplns();
             const auto found = found_share_hashes();
+            // This node's stratum workers: the address each one logged in with.
+            std::vector<std::string> worker_addresses;
+            if (ws) {
+                for (const auto& [session, worker] : ws->snapshot_stratum_workers())
+                    worker_addresses.push_back(worker.username);
+            }
             core::sharechain_views::ChainSnapshot snap;
             {
                 auto guard = p2p_node_raw->read_tracker();
@@ -3360,15 +3368,15 @@ int main(int argc, char* argv[])
                 snap = btc::dashboard::window_snapshot(*guard);
             }
 
-            std::string my_address;
-            if (mi && !mi->get_payout_address().empty()) {
-                auto script = core::address_to_script(mi->get_payout_address());
-                if (!script.empty())
-                    my_address = core::sharechain_views::script_address(script, testnet);
-            }
+            // The addresses the dashboard marks as this node's: my_address is
+            // the payout address; my_addresses is the payout address and every
+            // stratum worker's address, each written as the rows write "m".
+            const std::string payout = mi ? mi->get_payout_address() : std::string{};
             const std::string fee_hash160 = mi ? mi->get_node_fee_hash160() : std::string{};
             nlohmann::json result = core::sharechain_views::window_json(
-                snap, btc::PoolConfig::chain_length(), my_address, fee_hash160, found, testnet);
+                snap, btc::PoolConfig::chain_length(),
+                btc::explorer::window_address(payout, testnet), fee_hash160, found, testnet);
+            btc::explorer::write_self_addresses(result, payout, worker_addresses, testnet);
 
             // Attach the pool-wide PPLNS split so the "Current Payouts" card and
             // the per-share treemap have a present, honest source (parity with
