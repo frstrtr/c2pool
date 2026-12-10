@@ -353,6 +353,8 @@ TEST(BtcJobMerkle, TheJobCheckHoldsBranchesThatDoNotFoldToItsOwnLeaves)
     const auto hold = src.find("held.held_reason = \"the job's merkle branches do not match its own transactions\";", at);
     EXPECT_NE(hold, std::string::npos);
     EXPECT_LT(hold - at, 1500u) << "the hold follows the check";
+    const auto refuse = src.find("        if (!ok) {\n            const uint64_t refused = jobs_refused_merkle_", at);
+    EXPECT_LT(refuse, hold) << "a failed check, and only that, holds the job";
     EXPECT_EQ(src.find("cached_template()->m_hashes"), std::string::npos);
     EXPECT_EQ(src.find("wd_chk"), std::string::npos) << "no compare against the current template at submit";
 }
