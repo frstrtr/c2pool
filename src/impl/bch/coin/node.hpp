@@ -74,6 +74,14 @@ class Node : public bch::interfaces::Node
     void init_rpc(bool embedded_primary)
     {
         m_rpc = std::make_unique<NodeRPC>(m_context, this, m_config->m_testnet);
+        const bool endpoint_set = m_config->m_rpc.address.port() != 0
+                                  || !m_config->m_rpc.userpass.empty();
+        if (embedded_primary && !endpoint_set) {
+            // No --rpc-conf: the RPC client stays unconnected (has_rpc() false);
+            // the embedded source provides work.
+            LOG_INFO << "[EMB-BCH] init_rpc: no external BCHN-RPC configured.";
+            return;
+        }
         m_rpc->connect(m_config->m_rpc.address, m_config->m_rpc.userpass);
 
         // work (eager prime from external RPC)

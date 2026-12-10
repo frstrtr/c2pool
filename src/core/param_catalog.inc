@@ -707,6 +707,8 @@ C2P_PARAM("embedded.anchor", Embedded, STRING, RESTART, C_BCH, LIT, "", NONE, "B
 
 C2P_PARAM("embedded.abla_backfill_kbps", Embedded, INT64, RESTART, C_BCH, LIT, "1024", NONE, "BCH ABLA body catch-up between the anchor and the tip, KiB/s cap (0 = off)")
   C2P_ALIAS("embedded.abla_backfill_kbps", BIN_BCH, "--abla-backfill-kbps", VALUE)
+C2P_PARAM("coin_p2p.exclusive", CoinP2P, BOOL, RESTART, C_BCH, LIT, "false", NONE, "BCH coin peer pool: dial only the --peer pin")
+  C2P_ALIAS("coin_p2p.exclusive", BIN_BCH, "--coin-p2p-exclusive", FLAG)
 
 C2P_PARAM("embedded.mainnet", Embedded, TRISTATE_BOOL, MONEY_RESTART, C_DASH, NONE, "", NONE, "gate-lift: embedded template on MAINNET")
   C2P_ALIAS("embedded.mainnet", BIN_DASH, "--embedded-mainnet", FLAG)
@@ -888,6 +890,9 @@ C2P_PARAM("embedded.no_dashd_mn_seed", Embedded, BOOL, RESTART, C_DASH, LIT, "fa
 
 C2P_PARAM("embedded.fold_only_proof", Embedded, BOOL, RESTART, C_DASH, LIT, "false", NONE, "strict fold-only payee population")
   C2P_ALIAS("embedded.fold_only_proof", BIN_DASH, "--embedded-fold-only-proof", FLAG)
+
+C2P_PARAM("embedded.sml_auth", Embedded, ENUM_STR, RESTART, C_DASH, LIT, "strict", ENUM_MEMBER, "tip mnlistdiff check: strict (apply only a diff whose cbTx is proven against the best-chain header and whose roots match) or shadow (apply as before, count the same checks)")
+  C2P_ALIAS("embedded.sml_auth", BIN_DASH, "--coin-sml-auth", VALUE)
 
 C2P_PARAM("embedded.mn_bridge_max", Embedded, INT64, RESTART, C_DASH, LIT, "0", NONE, "anchor staleness bound")
   C2P_ALIAS("embedded.mn_bridge_max", BIN_DASH, "--embedded-mn-bridge-max", VALUE)

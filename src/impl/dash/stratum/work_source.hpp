@@ -579,6 +579,17 @@ public:
                            uint64_t subsidy)>;
     void set_on_found_block_fn(FoundBlockFn fn);
 
+    /// Called once per template re-source, on every exit of
+    /// resource_template_now (a sourcing exception and a re-source with no arm
+    /// armed included), with the final facts: whether the embedded arm sourced
+    /// `work` after the GBT-xcheck swap, and whether `work` is not mineable
+    /// (zero bits or null prev-block). main_dash.cpp binds this to
+    /// MiningInterface::set_served_arm through dash::publish_served_arm.
+    /// Display only and invoked under its own short leaf mutex, so the callee
+    /// must not block or take another lock. While unbound this is a no-op.
+    using ServedArmFn = std::function<void(bool embedded_arm_selected, bool no_work)>;
+    void set_on_served_arm_fn(ServedArmFn fn);
+
     /// Wire the CUMULATIVE cross-restart serve-gate ledger to its persisted
     /// backing file (<data-dir>/<net_subdir>/serve_gate_ledger.json). Loads any
     /// existing blob (folding the previous process's carry, bumping epochs) and
@@ -1121,6 +1132,8 @@ private:
     // Found-block reporter (dashboard recent-blocks card). Empty until wired.
     mutable std::mutex          found_block_mutex_;
     FoundBlockFn                on_found_block_fn_;
+    mutable std::mutex          served_arm_mutex_;
+    ServedArmFn                 on_served_arm_fn_;
 
     // Sharechain mint dispatch (stage 4d). Empty until wired.
     mutable std::mutex          mint_share_mutex_;
