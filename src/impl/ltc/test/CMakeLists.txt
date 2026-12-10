@@ -595,7 +595,9 @@ if (BUILD_TESTING AND GTest_FOUND)
         auto_ratchet_blocked_by_test.cpp
         # auto_ratchet_shared_lock_test.cpp: get_share_version from several
         # threads under a shared tracker lock, as the IO and PPLNS pre-compute
-        # threads call it (a case for ThreadSanitizer).
+        # threads call it: one transition and one state-file write, a new
+        # height counted once by several readers, 0 reports under
+        # ThreadSanitizer.
         auto_ratchet_shared_lock_test.cpp
         auto_ratchet_sim_test.cpp
         auto_ratchet_tail_guard_test.cpp

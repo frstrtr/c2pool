@@ -2,22 +2,24 @@
 // ltc_auto_ratchet_shared_lock_test: AutoRatchet::get_share_version called by
 // several threads at once, each under a shared lock on the tracker, as the
 // node calls it (ref_hash_fn on the IO thread and pplns_fn on the PPLNS
-// pre-compute thread both take read_tracker(), a shared lock).
-//
-// A case for ThreadSanitizer: the functional checks are that every call
-// returns one of the pairs the state allows and that the end state is the one
-// a single caller reaches. Whether the ratchet's own members are written by
-// two readers at once is what a ThreadSanitizer build reports.
+// pre-compute thread both take read_tracker(), a shared lock). The ratchet
+// state is read and updated under the ratchet's own mutex.
 //
 //   VOTING, window too short: the explain-line bookkeeping (log_voting_block).
-//   VOTING -> ACTIVATED: the transition and the ACTIVATED confirm counters.
+//   VOTING -> ACTIVATED: one transition, every call returns the target pair,
+//     the state file is written once.
+//   ACTIVATED: new shares are counted once however many readers see them at
+//     one height, and equal to a single caller's count.
 //   CONFIRMED (from a state file): the read-only path, the control.
+// Under ThreadSanitizer every case runs with 0 reports.
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <impl/ltc/auto_ratchet.hpp>
 #include <impl/ltc/share.hpp>
 #include <impl/ltc/share_tracker.hpp>
+#include <core/log.hpp>
 #include <core/uint256.hpp>
 
 #include <atomic>
@@ -76,12 +78,57 @@ uint256 build_chain(ltc::ShareTracker& tracker, int32_t count, int origins, size
     return prev;
 }
 
+// `count` more shares on `tip`, as build_chain makes them, numbered from `first`.
+uint256 extend_chain(ltc::ShareTracker& tracker, const uint256& tip, int32_t first,
+                     int32_t count, int origins, size_t salt)
+{
+    uint256 prev = tip;
+    for (int32_t i = first; i < first + count; ++i) {
+        char buf[24];
+        std::snprintf(buf, sizeof(buf), "%zx",
+                      static_cast<size_t>((salt << 20) + 0x7100 + static_cast<size_t>(i)));
+        const uint256 h = hx(buf);
+        auto* sh = new ltc::MergedMiningShare();
+        sh->m_hash = h;
+        sh->m_prev_hash = prev;
+        sh->m_desired_version = static_cast<uint64_t>(TARGET_VERSION);
+        sh->m_bits     = 0x1e0ffff0;
+        sh->m_max_bits = 0x1e0ffff0;
+        sh->peer_addr = NetService{"203.0.113." + std::to_string(7 + (i % origins)), 9333};
+        ltc::ShareType st;
+        st = sh;
+        tracker.add(st);
+        prev = h;
+    }
+    return prev;
+}
+
+struct TempDir {
+    std::filesystem::path path;
+    explicit TempDir(const std::string& tag)
+        : path(std::filesystem::temp_directory_path() /
+               ("c2pool_ltc_ratchet_shared_lock_" + tag + "_" + std::to_string(::getpid())))
+    {
+        std::filesystem::create_directories(path);
+    }
+    ~TempDir()
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
 // READERS threads, each taking a shared lock per call (as read_tracker()
 // does), call get_share_version CALLS_PER_READER times on the same tip.
 // Returns the distinct pairs returned.
 std::set<std::pair<int64_t, int64_t>> call_from_readers(
     AutoRatchet& ar, ltc::ShareTracker& tracker, const uint256& tip)
 {
+    // The process-wide logger and logging core are created on first use. The
+    // node writes log lines on its main thread before any of these threads
+    // start; one line here does the same, so the readers' first log lines do
+    // not run that set-up, which ThreadSanitizer cannot see into.
+    LOG_INFO << "[test] " << READERS << " readers on one ratchet";
     std::shared_mutex tracker_mutex;
     std::atomic<bool> go{false};
     std::vector<std::vector<std::pair<int64_t, int64_t>>> got(READERS);
@@ -132,47 +179,74 @@ TEST_F(LtcRatchetSharedLock, ABlockedVotingWindowFromFourReaders)
 
 TEST_F(LtcRatchetSharedLock, AnActivatingWindowFromFourReaders)
 {
+    TempDir dir("activating");
+    const auto state_file = dir.path / "ratchet.json";
     ltc::ShareTracker tracker;
     const uint256 tip = build_chain(tracker, 400, 2, 2);   // full window, 100%, two origins
-    AutoRatchet ar("", TARGET_VERSION);
+    AutoRatchet ar(state_file.string(), TARGET_VERSION);
+    ASSERT_EQ(ar.state(), RatchetState::VOTING);
 
     const auto pairs = call_from_readers(ar, tracker, tip);
 
-    // The first evaluation activates; every call returns the target pair
-    // after it. A call that ran before the transition returns the voting pair.
-    for (const auto& p : pairs) {
-        EXPECT_TRUE(p == std::make_pair(TARGET_VERSION, TARGET_VERSION) ||
-                    p == std::make_pair(TARGET_VERSION - 1, TARGET_VERSION))
-            << p.first << "/" << p.second;
+    // One evaluation activates and returns the target pair; every later one
+    // reads ACTIVATED.
+    const std::set<std::pair<int64_t, int64_t>> activated{{TARGET_VERSION, TARGET_VERSION}};
+    EXPECT_EQ(pairs, activated);
+    EXPECT_EQ(ar.state(), RatchetState::ACTIVATED);
+    EXPECT_EQ(ar.confirm_count(), 0);       // retroactive = max(0, 400 - 400)
+    EXPECT_EQ(ar.save_count(), 1u);         // one transition, one write
+
+    std::ifstream f(state_file);
+    nlohmann::json j;
+    f >> j;
+    EXPECT_EQ(j.value("state", ""), "activated");
+}
+
+TEST_F(LtcRatchetSharedLock, NewSharesAreCountedOnceByFourReaders)
+{
+    ltc::ShareTracker tracker;
+    uint256 tip = build_chain(tracker, 400, 2, 4);
+    AutoRatchet ar("", TARGET_VERSION);
+    AutoRatchet single("", TARGET_VERSION);     // the same calls from one caller
+    ar.get_share_version(tracker, tip);
+    single.get_share_version(tracker, tip);
+    ASSERT_EQ(ar.state(), RatchetState::ACTIVATED);
+    ASSERT_EQ(ar.confirm_count(), 0);
+
+    int32_t next = 400, added = 0;
+    for (int round = 0; round < 30; ++round) {
+        const int32_t k = 1 + round % 3;
+        tip = extend_chain(tracker, tip, next, k, 2, 4);
+        next += k;
+        added += k;
+        call_from_readers(ar, tracker, tip);
+        single.get_share_version(tracker, tip);
+        ASSERT_EQ(ar.confirm_count(), single.confirm_count()) << "round " << round;
+        ASSERT_EQ(ar.confirm_count(), added) << "round " << round;
     }
     EXPECT_EQ(ar.state(), RatchetState::ACTIVATED);
 }
 
 TEST_F(LtcRatchetSharedLock, AConfirmedRatchetFromFourReaders)
 {
-    const auto dir = std::filesystem::temp_directory_path() /
-                     ("c2pool_ltc_ratchet_shared_lock_" + std::to_string(::getpid()));
-    std::filesystem::create_directories(dir);
-    const auto state_file = dir / "ratchet.json";
+    TempDir dir("confirmed");
+    const auto state_file = dir.path / "ratchet.json";
     {
         std::ofstream f(state_file);
         f << R"({"state":"confirmed","confirm_count":1})";
     }
 
-    {
-        ltc::ShareTracker tracker;
-        const uint256 tip = build_chain(tracker, 400, 2, 3);
-        AutoRatchet ar(state_file.string(), TARGET_VERSION);
-        ASSERT_EQ(ar.state(), RatchetState::CONFIRMED);
+    ltc::ShareTracker tracker;
+    const uint256 tip = build_chain(tracker, 400, 2, 3);
+    AutoRatchet ar(state_file.string(), TARGET_VERSION);
+    ASSERT_EQ(ar.state(), RatchetState::CONFIRMED);
 
-        const auto pairs = call_from_readers(ar, tracker, tip);
+    const auto pairs = call_from_readers(ar, tracker, tip);
 
-        const std::set<std::pair<int64_t, int64_t>> confirmed{{TARGET_VERSION, TARGET_VERSION}};
-        EXPECT_EQ(pairs, confirmed);
-        EXPECT_EQ(ar.state(), RatchetState::CONFIRMED);
-    }
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+    const std::set<std::pair<int64_t, int64_t>> confirmed{{TARGET_VERSION, TARGET_VERSION}};
+    EXPECT_EQ(pairs, confirmed);
+    EXPECT_EQ(ar.state(), RatchetState::CONFIRMED);
+    EXPECT_EQ(ar.save_count(), 0u);
 }
 
 } // namespace
