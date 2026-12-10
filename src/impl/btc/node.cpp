@@ -829,13 +829,11 @@ std::vector<btc::ShareType> NodeImpl::handle_get_share(std::vector<uint256> hash
     parents = std::min(parents, (uint64_t)1000/hashes.size());
 
     // try_to_lock per the architectural rule (node.hpp:67) — IO thread MUST
-    // never block on m_tracker_mutex.  A blocking shared_lock here was the
-    // root cause of the periodic event-loop freeze + SIGABRT cycle on
-    // contabo (2026-04-12, -16, -19, -21, -25): when the compute thread
-    // held the exclusive lock for a long think+clean cycle on a wedged
-    // chain (~30+s), an incoming SHAREREQ on the IO thread would block
-    // here, the watchdog would fire after 30s of io_context unresponsive,
-    // and systemd would restart.
+    // never block on m_tracker_mutex. With a blocking shared_lock here, while
+    // the compute thread holds the exclusive lock for a long think+clean
+    // cycle on a wedged chain (~30+s), an incoming SHAREREQ on the IO thread
+    // would block here, the watchdog would fire after 30s of io_context
+    // unresponsive, and systemd would restart the node.
     std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);
     if (!lock.owns_lock())
     {
@@ -2868,11 +2866,11 @@ void NodeImpl::clean_tracker()
             for (const auto& aftertail : to_remove)
             {
                 try {
-                    // DIAG: contabo 2026-04-21 froze 40s inside
-                    // unordered_map::contains() on an aftertail at bucket 2332.
-                    // If we spin here again this is the last line flushed —
-                    // gives us the iter index, which aftertail triggered it,
-                    // and the queue size to correlate with the freeze.
+                    // DIAG: a per-aftertail marker flushed before the
+                    // lookups below. If a drop ever stalls inside
+                    // unordered_map::contains(), this is the last line
+                    // flushed: it gives the iter index, the aftertail and the
+                    // queue size.
                     std::fprintf(stderr,
                         "[drop-tails-PRE] iter=%d drop_idx=%zu/%zu aftertail=%.16s "
                         "chain_size=%zu\n",
