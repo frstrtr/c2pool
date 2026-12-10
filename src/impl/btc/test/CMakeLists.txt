@@ -24,6 +24,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         dashboard_pplns_current_test.cpp
         dashboard_sharechain_test.cpp
         explorer_api_test.cpp
+        explorer_self_addresses_test.cpp
         f10b_version_punish_removal_test.cpp
         f11_donation_invariance_test.cpp
         finder_fee_integer_exact_test.cpp
@@ -83,6 +84,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         version_follow_test.cpp
         job_guards_test.cpp
         job_snapshot_header_test.cpp
+        job_merkle_check_test.cpp
         template_finality_test.cpp
         web_stratum_once_test.cpp
         won_share_dualpath_test.cpp
