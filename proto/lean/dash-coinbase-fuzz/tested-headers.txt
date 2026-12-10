@@ -32,6 +32,7 @@ src/core/filesystem.hpp
 src/core/hash.hpp
 src/core/leveldb_store.hpp
 src/core/log.hpp
+src/core/log_level.hpp
 src/core/netaddress.hpp
 src/core/opscript.hpp
 src/core/pack.hpp
