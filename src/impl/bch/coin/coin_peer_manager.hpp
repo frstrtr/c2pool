@@ -171,6 +171,13 @@ struct BchPeerInfo
         backoff_sec = std::min(backoff_sec * 2, is_protected ? 600 : 3600);
     }
 
+    // A dial starts: can_retry() measures the backoff from here, so a peer
+    // being dialed is not drawn again before its backoff has passed.
+    void record_dialing()
+    {
+        last_attempt = std::chrono::steady_clock::now();
+    }
+
     bool can_retry() const
     {
         if (is_protected) return true;
@@ -474,7 +481,18 @@ public:
         return result;
     }
 
-    /// Notify that connection to a peer succeeded.
+    /// Notify that a dial to a peer starts (stamps its last attempt).
+    void notify_dialing(const std::string& key)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto* peer = ensure_working_entry_locked(key);
+        if (peer)
+            peer->record_dialing();
+    }
+
+    /// Notify that a peer completed its version/verack handshake (a TCP
+    /// connect alone is not a success: a host that accepts and never
+    /// handshakes is not promoted).
     void notify_connected(const std::string& key)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -1437,6 +1455,17 @@ private:
     /// Last member: destroyed first, so no seed round outlives the rest.
     c2pool::dns::ParallelSeedResolver m_dns_resolver;
 };
+
+/// Bank the addresses a coin peer gossiped (addr), with that peer as their
+/// source: the address bank bounds what one source group can fill
+/// (CoinAddrMan NEW_BUCKETS_PER_SOURCE_GROUP).
+inline void bank_gossip(BchCoinPeerManager& m, const std::vector<NetService>& addrs,
+                        const NetService& from)
+{
+    const std::string source = from.address();
+    for (const auto& a : addrs)
+        m.add_discovered_peer(a, source);
+}
 
 } // namespace coin
 } // namespace bch

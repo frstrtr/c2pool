@@ -150,6 +150,10 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                              // --abla-backfill-kbps: byte cap of the ABLA body
                              // catch-up between the anchor and the tip (0 = off).
                              uint32_t abla_backfill_kbps = coin::AblaBackfill::DEFAULT_KBPS,
+                             // --coin-p2p-exclusive: the coin peer pool dials
+                             // the --peer pin only (default: pin first, then
+                             // the peer manager's peers up to the pool target).
+                             bool coin_p2p_exclusive = false,
                              // --explorer / --no-explorer: /api/explorer
                              // (direct local requests only) and its body
                              // store (default on; the store needs --http).
@@ -189,6 +193,11 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     daemon.set_abla_backfill_kbps(abla_backfill_kbps);
     if (coin_p2p_discover)
         daemon.enable_coin_p2p_discover();   // arm BEFORE run(): configure_seed_tier() builds the manager
+    // The coin peer pool in every mode: the --peer (a local BCHN, say) is the
+    // pin, dialed first; the peer manager fills the rest. On regtest the pool
+    // dials the pins only unless --coin-p2p-discover is given (a LAN test
+    // network has no public peers).
+    daemon.enable_coin_pool(coin::coin_pool_pins_only(coin_p2p_exclusive, is_regtest, coin_p2p_discover));
     daemon.run();
     // Keep the bodies of the last explorer::DEPTH best-chain blocks for
     // /api/explorer getblock. Subscribed after run(): the connector's slot has
