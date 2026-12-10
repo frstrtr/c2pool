@@ -412,6 +412,12 @@ if(BUILD_TESTING)
         BCH_EXPLORER_PY_SRC="${CMAKE_SOURCE_DIR}/explorer/explorer.py")
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_NODE_HPP_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/node.hpp")
+    # best_share_hash() reader discipline (best_share_hash_lock_test.cpp, port
+    # of LTC #2150): real NodeImpl election against a thread holding the
+    # tracker lock, plus source pins on node.cpp, node.hpp and the entrypoint
+    # (BCH_NODE_SRC, BCH_NODE_HPP_SRC, BCH_POOL_ENTRYPOINT_SRC above). main()
+    # calls run_best_share_hash_lock_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE best_share_hash_lock_test.cpp)
     # m_known_txs across threads (known_txs_reconstruct_race_test.cpp): the real
     # remember_tx handlers race reconstruct_won_block (build with
     # -fsanitize=thread for the race report) + source pins that every write and
