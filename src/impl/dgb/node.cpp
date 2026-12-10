@@ -778,23 +778,26 @@ std::vector<dgb::ShareType> NodeImpl::handle_get_share(std::vector<uint256> hash
 }
 
 std::vector<uint256> NodeImpl::send_shares(peer_ptr peer,
-                                           const std::vector<uint256>& share_hashes)
+                                           const std::vector<uint256>& share_hashes,
+                                           const std::shared_lock<std::shared_mutex>& held)
 {
     // Returns the hashes of the shares actually WRITTEN to this peer (F2). The
     // caller marks only those as broadcast, so a share skipped here — by the
-    // try_to_lock miss below or by the F3 tx-completeness gate — is re-offered
-    // on the next broadcast instead of being silently dropped forever.
-    // try_to_lock per the architectural rule (node.hpp:67) — see freeze
-    // analysis in handle_get_share above.  If we can't acquire NOW, skip
-    // this batch.  The shares are still in our chain; the next broadcast
-    // cycle (or the next think() result) picks them up.
-    std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);
-    if (!lock.owns_lock())
+    // F3 tx-completeness gate, or all of them without the caller's lock — is
+    // re-offered on the next broadcast instead of being silently dropped
+    // forever.
+    //
+    // Runs under the caller's shared tracker lock (broadcast_share,
+    // readvertise_best_share took it without blocking, per the architectural
+    // rule, node.hpp:67). Taking the tracker lock again here would lock a
+    // std::shared_mutex twice on one thread, which is undefined. Without the
+    // caller's lock nothing is sent.
+    if (!held.owns_lock() || held.mutex() != &m_tracker_mutex)
     {
-        static int defer_log = 0;
-        if (defer_log++ % 50 == 0)
-            LOG_INFO << "[send_shares] tracker busy — skipping send to "
-                     << peer->addr().to_string() << " (will retry next cycle)";
+        static int unheld_log = 0;
+        if (unheld_log++ % 50 == 0)
+            LOG_WARNING << "[send_shares] called without the caller's tracker lock — nothing sent"
+                        << " (" << share_hashes.size() << " share(s) stay un-marked)";
         return {};
     }
 
@@ -981,12 +984,11 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer,
     return sent;
 }
 
-// PRE-WIRING — NOT REACHED ON DGB TODAY (#884). main_dgb.cpp binds no
-// create/mint-share fn, so this function and notify_local_share have zero
-// callers repo-wide: DGB never mints a local share. The F2 mark-after-send fix
-// below is applied so the seam is correct on the day #884 binds the mint path,
-// and so btc/dgb/bch stay symmetric — it protects nothing at runtime yet. DGB's
-// LIVE send path is readvertise_best_share() above.
+// Called for every locally minted share: the main_dgb.cpp mint path (#884)
+// calls broadcast_share and notify_local_share once the tracker lock it minted
+// under is released. The F2 mark-after-send rule below decides which of the
+// minted shares stay un-marked for the next broadcast. readvertise_best_share()
+// above is the other send path (peer-received heads, de-dup set bypassed).
 void NodeImpl::broadcast_share(const uint256& share_hash)
 {
     // try_to_lock per the architectural rule (node.hpp:67) — see freeze
@@ -1010,10 +1012,10 @@ void NodeImpl::broadcast_share(const uint256& share_hash)
     // Walk the chain back from share_hash, collecting un-broadcast shares.
     //
     // F2: do NOT mark them shared here. send_shares can abandon the whole batch
-    // — the tx-completeness gate skipped it, its tracker try_to_lock missed, or
-    // there are zero peers — and a share marked before that never gets another
-    // chance: the next walk breaks on the first marked hash, so the tip is
-    // permanently withheld from the sharechain and its PPLNS credit is lost.
+    // — the tx-completeness gate skipped it, or there are zero peers — and a
+    // share marked before that never gets another chance: the next walk breaks
+    // on the first marked hash, so the tip is permanently withheld from the
+    // sharechain and its PPLNS credit is lost.
     // We mark only what actually reached >= 1 peer, below.
     std::vector<uint256> to_send;
     int32_t height = m_chain->get_height(share_hash);
@@ -1033,7 +1035,7 @@ void NodeImpl::broadcast_share(const uint256& share_hash)
 
     auto now = std::chrono::steady_clock::now();
     broadcast_and_mark(m_shared_share_hashes, m_peers, to_send, [&](peer_ptr& peer) {
-        std::vector<uint256> sent = send_shares(peer, to_send);
+        std::vector<uint256> sent = send_shares(peer, to_send, lock);
         // Record what we ACTUALLY wrote, not what we offered: a peer that drops
         // within 10s marks this record's hashes rejected, and a rejected hash is
         // never re-broadcast. Blaming a share we withheld would turn a transient
@@ -1279,12 +1281,12 @@ void NodeImpl::readvertise_best_share()
     // marked here. But record only what was ACTUALLY written — a share the F3
     // completeness gate withheld must not be blamed for a later peer drop, which
     // would mark it rejected and make the walk above `continue` past it forever.
-    // This is DGB's LIVE reward-critical marking path; broadcast_share below is
-    // dead until the mint seam is bound (#884).
+    // This and broadcast_share below (the mint path's, #884) are DGB's two
+    // marking paths.
     auto now = std::chrono::steady_clock::now();
     readvertise_and_record(
         m_peers, to_send,
-        [&](peer_ptr& peer) { return send_shares(peer, to_send); },
+        [&](peer_ptr& peer) { return send_shares(peer, to_send, lock); },
         [&](peer_ptr& peer, const std::vector<uint256>& sent) {
             m_last_broadcast_to[peer->addr()] = {sent, now};
         });
