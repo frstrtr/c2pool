@@ -1380,8 +1380,10 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     // the own share path: on_own_share under the node lock; a RandomX failure keeps the share (job, nonce, pow hash)
     // and the serve loop runs it again until it is placed or its job is no longer issued
     pb::OwnShareRunner own_runner(
-            [&relay](const pb::OwnShare& o) {
-                return relay->with_node([&](pb::PathbNode& n) { return n.on_own_share(o.job, o.nonce, o.pow_hash); });
+            [&relay, &jobs](const pb::OwnShare& o) {
+                const bool marked = jobs.marked(o.template_id);  // the screen's mark, read before the node-lock hold
+                return relay->with_node(
+                        [&](pb::PathbNode& n) { return n.on_own_share(o.job, o.nonce, o.pow_hash, marked); });
             },
             [&jobs](const pb::OwnShare& o) { return jobs.issued(o.template_id, o.extra_nonce).has_value(); },
             [&](const std::string& l) {
@@ -1753,6 +1755,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             tstatus = t.status;
             tstatus_why.clear();
             fork_fuse = t.status == pb::TemplateStatus::ForkFuse;
+            // the builder's median row with a path: one Carrier-class want, outside the node lock (none without a path)
+            relay->want_for_template(t);
             if (t.status == pb::TemplateStatus::Ok) {
                 if (md->prev_id == t.p_r && md->height == t.h) {
                     net.known = true;
@@ -1804,9 +1808,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             (void)closed;
 #endif
         };
-        ops.tick = [&](const pb::Hash32& tip, std::uint64_t h) {
-            return relay->with_node([&](pb::PathbNode& n) { return n.carried_step(tip, h); });
+        ops.screen_in = [&] { return jobs.kept_templates(); };
+        ops.tick = [&](const pb::Hash32& tip, std::uint64_t h, const std::vector<pb::ScreenTemplate>& kept) {
+            return relay->with_node([&](pb::PathbNode& n) { return n.carried_step(tip, h, kept); });
         };
+        ops.mark = [&](const std::vector<std::uint32_t>& ids) { jobs.mark(ids); };
         ops.set_template = [&](const pb::PathbTemplate& t, const pb::JobNetwork& net) {
             const std::uint32_t tid = jobs.set_template(t, net);
             template_kept = false;

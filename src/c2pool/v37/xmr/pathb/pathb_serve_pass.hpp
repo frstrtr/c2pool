@@ -39,7 +39,10 @@
 //   view_best() -> Hash32                   the pass's node view's best tip
 //   has_template() -> bool, current() -> std::optional<PathbTemplate>
 //   drain(bool closed)                      the --mine hits queued
-//   tick(tip, h) -> PathbNode::CarriedStep  one node-lock hold
+//   screen_in() -> kept templates           the job source's, read before the hold
+//   tick(tip, h, kept) -> PathbNode::CarriedStep  one node-lock hold (the screen's
+//                                           resolves on both branches)
+//   mark(ids)                               the screen's marks, after the hold
 //   set_template(t, net) -> id, reissue(set) -> id, notify()
 //   apply_gate() -> bool                    true: closed
 //
@@ -51,6 +54,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include "c2pool/v37/xmr/pathb/pathb_job_source.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_serve_decision.hpp"
@@ -94,7 +98,9 @@ struct ServePassOps {
     std::function<bool()> has_template;
     std::function<std::optional<PathbTemplate>()> current;
     std::function<void(bool)> drain;
-    std::function<PathbNode::CarriedStep(const Hash32&, std::uint64_t)> tick;
+    std::function<std::vector<ScreenTemplate>()> screen_in;
+    std::function<PathbNode::CarriedStep(const Hash32&, std::uint64_t, const std::vector<ScreenTemplate>&)> tick;
+    std::function<void(const std::vector<std::uint32_t>&)> mark;
     std::function<std::uint32_t(const PathbTemplate&, const JobNetwork&)> set_template;
     std::function<std::uint32_t(const std::shared_ptr<const CarriedSet>&)> reissue;
     std::function<void()> notify;
@@ -145,7 +151,9 @@ ServePassOut serve_pass(Ops& ops, ServePassState& st, ServeDueIn in) {
     }
     if (out.subject != TickSubject::None) {
         const PathbTemplate& s = out.subject == TickSubject::Fresh ? *made : *cur;
-        const PathbNode::CarriedStep step = ops.tick(s.tip, s.h);
+        const std::vector<ScreenTemplate> kept = ops.screen_in ? ops.screen_in() : std::vector<ScreenTemplate>{};
+        const PathbNode::CarriedStep step = ops.tick(s.tip, s.h, kept);
+        if (ops.mark && !step.marked.empty()) ops.mark(step.marked);
         out.changed = step.changed;
         out.action = serve_tick_action(out.subject, step.tip_is_best, step.changed);
         switch (out.action) {

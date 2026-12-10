@@ -158,7 +158,8 @@ inline BranchStatus difficulty_window_for_child(const IBranchView& v, const Hash
 // epee median. A child at a height below the window has no median: `out` is
 // empty and the timestamp rule does not apply.
 inline BranchStatus timestamp_median_for_child(const IBranchView& v, const Hash32& parent,
-                                               std::optional<std::uint64_t>& out) {
+                                               std::optional<std::uint64_t>& out,
+                                               std::uint64_t* missing_height = nullptr) {
     constexpr std::uint64_t kWindow = ::c2pool::xmr::native::BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW;
     BranchBlock b;
     if (BranchStatus s = detail::fetch(v, parent, b); !s.selected()) return s;
@@ -172,7 +173,10 @@ inline BranchStatus timestamp_median_for_child(const IBranchView& v, const Hash3
         ts.push_back(b.timestamp);
         if (i + 1 < kWindow) {
             BranchBlock p;
-            if (BranchStatus s = detail::parent_of(v, b, p); !s.selected()) return s;
+            if (BranchStatus s = detail::parent_of(v, b, p); !s.selected()) {
+                if (missing_height != nullptr && b.height > 0) *missing_height = b.height - 1;  // the first row not held
+                return s;
+            }
             b = p;
         }
     }

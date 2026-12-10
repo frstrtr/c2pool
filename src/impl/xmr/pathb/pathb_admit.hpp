@@ -122,6 +122,7 @@ enum class Missing : std::uint8_t {
     NodeInternal,    // nothing; local alarm (E-46)
     ClaimAlarm,      // nothing; local alarm (a claim basis)
     CopyDeferred,    // nothing here; the owner fetches its own copy
+    RowBelowKept,    // nothing to fetch: a median row below the node's kept main rows, or a node-local id
 };
 
 // Node-internal and claim outcomes: a local alarm with the row and the basis. Kept as counts by (row, cause) and the
@@ -157,6 +158,36 @@ inline std::uint64_t coinbase_internal_count(const AlarmSink& s) {
            + s.count_of(RowId::R27, Missing::NodeInternal);
 }
 
+// A row of the 60 median blocks under a held P_r that the node does not hold: its id, its height and the cause of
+// its DEFER (MissingBlock: asked for; RowBelowKept: nothing to ask).
+struct MedianMissing {
+    Hash32 id{};
+    std::uint64_t h = 0;
+    Missing cause = Missing::MissingBlock;
+};
+
+// A kept median60: the value a selected walk read for a body (empty: the body's height is below the 60-block window,
+// so the timestamp rule does not apply).
+struct KeptMedian60 {
+    std::optional<std::uint64_t> value;
+};
+
+// The node's own share's kept value for one body: that body's id, its prev_id and the kept median60.
+struct KeptTriple {
+    Hash32 id{};
+    Hash32 prev_id{};
+    KeptMedian60 kept;
+};
+
+// The kept values of one own-share call: the own body's triple, one per carried body whose list entry keeps a value,
+// and the frame they belong to (the own body's id). A carried triple is read only in that frame's admission.
+struct OwnKept {
+    Hash32 frame_id{};
+    std::optional<KeptTriple> own;
+    std::vector<KeptTriple> carried;
+    std::uint64_t* applied = nullptr;  // counts each body whose inputs took a kept value
+};
+
 struct AdmitResult {
     AdmitVerdict verdict = AdmitVerdict::Defer;
     RowId row = RowId::None;
@@ -181,6 +212,14 @@ struct AdmitResult {
     std::optional<CarrierBodyV3> carrier;
     CarrierAnnounce announce{};
     std::vector<Placement> store_placements;     // the carried list (canonical order), then the own body
+    // a passed admission whose body (the first in check order) has a median row not held; read at the callers'
+    // pass points only
+    std::optional<MedianMissing> median;
+    RowId median_row = RowId::None;              // R8: the own body; R23: a carried body or a lone receipt
+    std::size_t median_body = 0;                 // 0 = own, k = carried k - 1
+    // AdmitPending: the median60 the body was judged on (a selected walk's, or the own share's kept value); none when
+    // a median row is not held
+    std::optional<KeptMedian60> kept;
 };
 
 inline bool admitted(const AdmitResult& r) noexcept {
@@ -192,6 +231,7 @@ struct PrInfo {
     enum class Status : std::uint8_t { Held, Missing, BadServed } status = Status::Missing;
     std::uint64_t height = 0;  // height(P_r)
     HeaderInputs in{};         // the header inputs of P_r's branch for a child (hf, median60, Z, Z_lt)
+    std::optional<MedianMissing> median_missing;  // Held, and a row of its 60 not held (median60 then empty)
 };
 
 struct AdmitEnv {
@@ -217,6 +257,7 @@ struct AdmitEnv {
     std::function<bool(const HashingBlob&, std::uint64_t d, const Hash32& seed)> randomx;
     AlarmSink& alarm;
     const ClaimView* claims = nullptr;  // the claim extension point: nullptr = the full node
+    const OwnKept* own_kept = nullptr;  // the node's own share's kept values, for its own call only
 };
 
 // ---------------------------------------------------------------------------
@@ -355,6 +396,16 @@ inline AdmitResult defer(Missing m, RowId row, std::size_t body = 0, const Hash3
     r.missing = m;
     r.body = body;
     r.fetch = fetch;
+    return r;
+}
+
+// The median DEFER of a passed admission that names a median row not held (taken at its caller's pass point).
+inline AdmitResult median_defer(const AdmitResult& a) {
+    AdmitResult r = defer(a.median ? a.median->cause : Missing::MissingBlock, a.median_row, a.median_body,
+                          a.median ? a.median->id : Hash32{});
+    r.randomx_called = a.randomx_called;
+    r.id = a.id;
+    r.digest = a.digest;
     return r;
 }
 
@@ -1093,6 +1144,7 @@ struct Body {
     HeaderInputs in{};        // P_r's branch for a child
     const CarrierNode* tip = nullptr;
     std::uint64_t f = 0;      // the tip's fork with the placing chain (row 17)
+    std::optional<MedianMissing> median_missing;  // P_r's median row not held (from the resolve)
 };
 
 // P_t: the Monero parent t committed (C-7: position 0 = the pool identity's block).
@@ -1104,7 +1156,8 @@ inline std::optional<Hash32> tip_prev_id(const AdmitEnv& env, const Hash32& tip)
 }
 
 // S1.3 #4 / S2.3 #5: P_r on a verified branch; h(r) = height(P_r) + 1.
-inline std::optional<AdmitResult> pr_row(const AdmitEnv& env, Body& b, RowId row, std::size_t idx) {
+inline std::optional<AdmitResult> pr_row(const AdmitEnv& env, Body& b, RowId row, std::size_t idx,
+                                         const Hash32* frame_own = nullptr) {
     const PrInfo pr = env.resolve_pr ? env.resolve_pr(b.r->blob.prev_id) : PrInfo{};
     const Resolve res = pr.status == PrInfo::Status::Held      ? Resolve::Ready
                         : pr.status == PrInfo::Status::Missing ? Resolve::DeferUnknownPr
@@ -1115,6 +1168,28 @@ inline std::optional<AdmitResult> pr_row(const AdmitEnv& env, Body& b, RowId row
     }
     b.h = pr.height + 1;
     b.in = pr.in;
+    b.median_missing = pr.median_missing;
+    // the node's own share: with a median row not held, a body of its own call reads the median60 its job kept (the
+    // own body by its id and prev_id; a carried body only inside the frame whose own body is the share's), and the
+    // timestamp rule runs on that value
+    if (b.median_missing && env.own_kept != nullptr) {
+        const OwnKept& k = *env.own_kept;
+        const KeptTriple* t = nullptr;
+        if (idx == 0) {
+            if (k.own && k.own->id == b.id && k.own->prev_id == b.r->blob.prev_id) t = &*k.own;
+        } else if (frame_own != nullptr && *frame_own == k.frame_id) {
+            for (const KeptTriple& c : k.carried)
+                if (c.id == b.id && c.prev_id == b.r->blob.prev_id) {
+                    t = &c;
+                    break;
+                }
+        }
+        if (t != nullptr) {
+            b.in.median60 = t->kept.value;
+            b.median_missing.reset();
+            if (k.applied != nullptr) ++*k.applied;
+        }
+    }
     return std::nullopt;
 }
 
@@ -1410,7 +1485,7 @@ inline AdmitResult admit_carrier(const AdmitEnv& env, std::span<const std::uint8
         // row 18 (S2.3 #4): epoch_at (ii) / (iii) for a carried receipt
         if (auto r = epoch_row(env, b, *b.tip, std::nullopt, RowId::R18, k + 1)) return *r;
         // row 19 (S2.3 #5): P_r
-        if (auto r = pr_row(env, b, RowId::R19, k + 1)) return *r;
+        if (auto r = pr_row(env, b, RowId::R19, k + 1, &own_id)) return *r;
         // row 20 (S2.3 #6): freshness, before any store call
         if (freshness(b.h, b.tip->h, env.p.fresh_max) == FreshVerdict::Refuse)
             return verdict(AdmitVerdict::Refuse, RowId::R20, k + 1);
@@ -1498,6 +1573,19 @@ inline AdmitResult admit_carrier(const AdmitEnv& env, std::span<const std::uint8
     out.store_placements.push_back(placement_of(c.own, own_id, own.body.h, q));
     out.announce = CarrierAnnounce{own_id, P.id, own.body.h, c.own.side.receipts_root, c.own.side.ballot,
                                    c.own.side.t_origin};
+    // the first median row not held in check order: the own body (row 8), else a carried body (row 23)
+    if (own.body.median_missing) {
+        out.median = own.body.median_missing;
+        out.median_row = RowId::R8;
+    } else {
+        for (std::size_t k = 0; k < bodies.size(); ++k)
+            if (bodies[k].median_missing) {
+                out.median = bodies[k].median_missing;
+                out.median_row = RowId::R23;
+                out.median_body = k + 1;
+                break;
+            }
+    }
     out.carrier = std::move(c);
     return out;
 }
@@ -1550,6 +1638,12 @@ inline AdmitResult admit_receipt_decoded(const AdmitEnv& env, const ReceiptBodyV
     out.randomx_called = rx;
     out.id = b.id;
     out.store_placements.push_back(placement_of(r, b.id, b.h, b.tip->pos + 1));
+    if (b.median_missing) {  // a median row of P_r not held: read at the caller's pass point
+        out.median = b.median_missing;
+        out.median_row = RowId::R23;
+    } else {
+        out.kept = KeptMedian60{b.in.median60};
+    }
     return out;
 }
 
@@ -2024,7 +2118,11 @@ inline HeaderBindResult bind_header(const AdmitEnv& env, const HeaderVariant& y)
     admit_detail::OwnRows own;
     const std::optional<AdmitResult> r =
             admit_detail::own_rows(env, y.header.own, encoded_length(y.header.own), y.id, CarrierRole::Closure, own);
-    if (!r) return own.not_carrier ? HeaderBindResult{} : HeaderBindResult{HeaderBind::Match, AdmitVerdict::AdmitCarrier};
+    if (!r) {
+        if (own.not_carrier) return {};
+        if (own.body.median_missing) return {};  // a median row not held: Wait, never Match
+        return HeaderBindResult{HeaderBind::Match, AdmitVerdict::AdmitCarrier};
+    }
     if ((r->verdict == AdmitVerdict::Ban || r->verdict == AdmitVerdict::Strike) && r->row != RowId::R5)
         return HeaderBindResult{HeaderBind::Mismatch, r->verdict, r->row};
     return {};
@@ -2121,12 +2219,28 @@ inline PrInfo resolve_pr_on_branch(const FollowerBranchView& view, const IMonero
     const std::optional<BranchBlock> b = view.block(p_r);
     if (!b) return out;
     std::optional<std::uint64_t> m;
-    const BranchStatus st = timestamp_median_for_child(view, p_r, m);
+    std::uint64_t mh = 0;
+    const BranchStatus st = timestamp_median_for_child(view, p_r, m, &mh);
+    // the walk's own read of P_r failed (P_r is no longer held): not held, as when the read above fails
+    if (!st.selected() && st.missing == p_r) return out;
     const std::optional<std::uint64_t> median = st.selected() ? m : std::nullopt;
+    // a row of the 60 not held: no path (RowBelowKept) when it lies below the oldest kept main row or is a node-local
+    // below-anchor id, as no context can make it held; any other row is asked for (MissingBlock)
+    std::optional<MedianMissing> mm;
+    if (!st.selected()) {
+        MedianMissing x;
+        x.id = st.missing;
+        x.h = mh;
+        const bool no_path = st.reason == DeferReason::MissingBlock
+                             && (below_anchor_height(st.missing).has_value() || mh < rows.oldest_kept_height());
+        x.cause = no_path ? Missing::RowBelowKept : Missing::MissingBlock;
+        mm = x;
+    }
     if (const std::optional<RowWeights> w = rows.weights(p_r)) {
         out.status = PrInfo::Status::Held;
         out.height = b->height;
         out.in = HeaderInputs{w->hf_child, median, w->z_child, w->ltem_child};
+        out.median_missing = mm;
         return out;
     }
     const std::optional<std::uint8_t> v = child_version(p_r);
@@ -2136,6 +2250,7 @@ inline PrInfo resolve_pr_on_branch(const FollowerBranchView& view, const IMonero
     out.status = PrInfo::Status::Held;
     out.height = b->height;
     out.in = *in;
+    out.median_missing = mm;
     return out;
 }
 
