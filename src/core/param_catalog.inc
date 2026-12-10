@@ -889,6 +889,9 @@ C2P_PARAM("embedded.no_dashd_mn_seed", Embedded, BOOL, RESTART, C_DASH, LIT, "fa
 C2P_PARAM("embedded.fold_only_proof", Embedded, BOOL, RESTART, C_DASH, LIT, "false", NONE, "strict fold-only payee population")
   C2P_ALIAS("embedded.fold_only_proof", BIN_DASH, "--embedded-fold-only-proof", FLAG)
 
+C2P_PARAM("embedded.sml_auth", Embedded, ENUM_STR, RESTART, C_DASH, LIT, "strict", ENUM_MEMBER, "tip mnlistdiff check: strict (apply only a diff whose cbTx is proven against the best-chain header and whose roots match) or shadow (apply as before, count the same checks)")
+  C2P_ALIAS("embedded.sml_auth", BIN_DASH, "--coin-sml-auth", VALUE)
+
 C2P_PARAM("embedded.mn_bridge_max", Embedded, INT64, RESTART, C_DASH, LIT, "0", NONE, "anchor staleness bound")
   C2P_ALIAS("embedded.mn_bridge_max", BIN_DASH, "--embedded-mn-bridge-max", VALUE)
 
