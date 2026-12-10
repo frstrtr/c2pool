@@ -264,8 +264,9 @@ bool run_until(boost::asio::io_context& ioc, Done done, std::chrono::millisecond
     return done();
 }
 
-// Waits until every task posted to the compute thread so far has run (it is
-// one thread): the cycle's compute phase is done and its IO phase posted.
+// Waits until every task posted to the compute thread before this call has
+// run (it is one thread): the cycle's compute phase is done and its IO phase
+// posted.
 void drain_compute(TestNode& node)
 {
     std::promise<void> done;
