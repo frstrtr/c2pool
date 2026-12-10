@@ -105,6 +105,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -158,10 +159,12 @@ inline std::string parse_net_error(const boost::system::error_code& ec)
 //   Connected --on_version()--> VersionReceived (peer version seen, verack sent)
 //   VersionReceived --on_verack()--> Complete   (peer verack seen)
 //
-// verack-before-version is tolerated (Connected --on_verack()--> Complete;
-// some implementations ack eagerly). Events received while Idle are ignored
-// (a stray message must not fabricate a session). reset() returns to Idle on
-// any disconnect/error.
+// verack-before-version is tolerated here (Connected --on_verack()-->
+// Complete; some implementations ack eagerly), but CoinClient never feeds it
+// one: like Dash Core it ignores every message other than version until the
+// peer's version is accepted (CoinClient::handle). Events received while Idle
+// are ignored (a stray message must not fabricate a session). reset() returns
+// to Idle on any disconnect/error.
 class HandshakeTracker
 {
 public:
@@ -173,6 +176,10 @@ private:
 public:
     State state() const { return m_state; }
     bool complete() const { return m_state == State::Complete; }
+    // The peer's version has been accepted (Dash Core pfrom.nVersion != 0).
+    // Complete counts: through CoinClient it is reached only after a version.
+    bool version_received() const
+    { return m_state == State::VersionReceived || m_state == State::Complete; }
 
     void on_connected() { m_state = State::Connected; }
 
@@ -531,6 +538,10 @@ struct PeerSession
     std::unique_ptr<Connection> conn;
     NetService  addr;
     std::string key;                 // addr.to_string() — the demux key
+    // Dialed for an operator-pinned --coin-p2p-connect target: the dial target
+    // (the plan entry as given; a HOST:PORT name stays a name) is in the
+    // protected set. `key` is the address the dial landed on. Set at attach.
+    bool        pinned{false};
 
     HandshakeTracker handshake;      // per-peer
     PeerLiveness     liveness;       // per-peer (own nonce, own deadlines)
@@ -834,6 +845,10 @@ private:
     int64_t m_last_outbound_rotate{0};
     // Just-evicted addresses held OFF redial: addr -> skip-until wall-second.
     std::map<std::string, int64_t> m_rotation_cooldown;
+    // Peers disconnected at their version only because the initial block
+    // download wanted NODE_NETWORK (they offer NODE_NETWORK_LIMITED): addr ->
+    // skip-until. Read only while the IBD flag is false (is_rotation_cooled).
+    std::map<std::string, int64_t> m_ibd_service_cooldown;
     // Telemetry: how many demoted slot-holders we have rotated out for a fresh
     // archival dial (asserted by the KATs, surfaced in the pool-status log).
     uint64_t m_outbound_rotations{0};
@@ -912,6 +927,29 @@ private:
     // last handshaked peer.
     static constexpr int     DISCOURAGEMENT_THRESHOLD = 100;
     static constexpr int64_t MISBEHAVE_BACKOFF_SEC = 30 * 60;
+public:
+    // Like Dash Core VERSION, an outbound peer that is not protected and does
+    // not offer the desirable services (has_all_desirable_service_flags) is
+    // disconnected (version handler). Its address stays off the dial plan this
+    // long, the misbehaving() backoff, so the refill does not dial it again at
+    // once.
+    static constexpr int64_t NO_BLOCK_SERVICE_BACKOFF_SEC = MISBEHAVE_BACKOFF_SEC;
+    // A full pool's worth of peers (max_peers()) in a row disconnected at the
+    // version for not offering the expected services, with no peer
+    // handshaked, logs one WARN, and at most one per this interval
+    // (note_no_block_service_drop).
+    static constexpr int64_t NO_BLOCK_SERVICE_WARN_INTERVAL_SEC = 10 * 60;
+private:
+    uint64_t m_no_block_service_disconnects{0};
+    // Such drops since a handshake last completed, counted while no peer is
+    // handshaked; a completed handshake resets it.
+    uint64_t m_unserved_no_block_service_drops{0};
+    uint64_t m_no_block_service_warnings{0};
+    int64_t  m_last_no_block_service_warn{0};
+    // Dash Core g_initial_block_download_completed (protocol.cpp:12): false
+    // until set_initial_block_download_completed() says the node has left its
+    // initial block download.
+    std::atomic<bool> m_initial_block_download_completed{false};
     std::set<std::string> m_protected_peer_keys;
     uint64_t m_cmpct_requests{0};          // getdata(MSG_CMPCT_BLOCK) sent
     uint64_t m_cmpct_reconstructed{0};     // bodies delivered via cmpctblock
@@ -1526,6 +1564,8 @@ private:
     // (coin/coin_peer_manager.hpp). Fired with the peer's "host:port" key so the
     // manager can score connects/disconnects and persist anchors. Both optional;
     // unset on the legacy single-peer --coin-p2p-connect path (no behaviour change).
+    // m_on_peer_connected fires when the peer's handshake completes (verack),
+    // m_on_peer_disconnected when any session is removed.
     using PeerLifecycleCallback = std::function<void(const NetService&)>;
     PeerLifecycleCallback m_on_peer_connected;
     PeerLifecycleCallback m_on_peer_disconnected;
@@ -1697,7 +1737,11 @@ public:
             return;
         }
         const NetService addr = socket ? socket->get_addr() : NetService{};
-        attach_peer(std::move(socket), addr);
+        // The plan entry this socket was dialed for (Factory set_dial_target; a
+        // HOST:PORT name stays a name). Read before the socket is handed on.
+        const std::optional<NetService> dialed =
+            socket ? socket->dial_target() : std::optional<NetService>{};
+        attach_peer(std::move(socket), addr, dialed);
     }
 
     void disconnect() override
@@ -2061,6 +2105,12 @@ public:
     {
         attach_peer(nullptr, addr);
     }
+    /// TEST-ONLY: as attach_peer_for_test(), for a dial made for `dialed` (a
+    /// plan entry, e.g. a HOST:PORT name) that landed on `addr`.
+    void attach_dialed_peer_for_test(const NetService& addr, const NetService& dialed)
+    {
+        attach_peer(nullptr, addr, dialed);
+    }
 
     // ── E2+ seams ────────────────────────────────────────────────────────
     /// addr-message peer discovery feed.
@@ -2103,9 +2153,10 @@ public:
         return dash::coin::embedded_compact_blocks_enabled()
             && static_cast<bool>(m_cmpct_view) && m_cmpct_rx.has_mempool_provider();
     }
-    /// Peers that misbehaving() never disconnects: the operator's
-    /// --coin-p2p-connect targets (the pinned local dashd among them). Peers on
-    /// loopback / private-LAN addresses are protected as well.
+    /// Peers that misbehaving() and the version service check never
+    /// disconnect: the operator's --coin-p2p-connect targets (the pinned local
+    /// dashd among them). Peers on loopback / private-LAN addresses are
+    /// protected as well.
     void set_protected_peer_keys(std::set<std::string> keys)
     { m_protected_peer_keys = std::move(keys); }
     /// One greppable line for the compact lane (logged with POOL-STATUS).
@@ -2154,6 +2205,44 @@ public:
     }
     uint64_t misbehavior_disconnects() const { return m_misbehavior_disconnects; }
     uint64_t misbehavior_spared() const    { return m_misbehavior_spared; }
+    /// Peers disconnected at their version for not offering the desirable
+    /// services.
+    uint64_t no_block_service_disconnects() const { return m_no_block_service_disconnects; }
+    /// WARN lines logged because no reachable peer serves blocks
+    /// (note_no_block_service_drop).
+    uint64_t no_block_service_warnings() const { return m_no_block_service_warnings; }
+    /// Dash Core SetServiceFlagsIBDCache (protocol.cpp:259-261). Fed the way
+    /// PeerManagerImpl::UpdatedBlockTip feeds it (net_processing.cpp:2281,
+    /// !fInitialDownload on every tip update): main_dash passes
+    /// !HeaderChain::is_initial_block_download() on every header tip change.
+    void set_initial_block_download_completed(bool state)
+    { m_initial_block_download_completed.store(state); }
+    bool initial_block_download_completed() const
+    { return m_initial_block_download_completed.load(); }
+    /// Dash Core GetDesirableServiceFlags (protocol.cpp:252-257): a peer that
+    /// offers NODE_NETWORK_LIMITED needs only that once the initial block
+    /// download is completed; every other peer needs NODE_NETWORK.
+    uint64_t desirable_service_flags(uint64_t services) const
+    {
+        if ((services & NODE_NETWORK_LIMITED) && m_initial_block_download_completed.load())
+            return NODE_NETWORK_LIMITED;
+        return NODE_NETWORK;
+    }
+    /// Dash Core HasAllDesirableServiceFlags (protocol.h:383-386).
+    bool has_all_desirable_service_flags(uint64_t services) const
+    { return !(desirable_service_flags(services) & ~services); }
+    /// Service flags as Dash Core logs them (%08x).
+    static std::string services_hex(uint64_t v)
+    {
+        static constexpr char digits[] = "0123456789abcdef";
+        std::string s;
+        do { s.insert(s.begin(), digits[v & 0xf]); v >>= 4; } while (v != 0);
+        if (s.size() < 8) s.insert(0, 8 - s.size(), '0');
+        return s;
+    }
+    /// TEST-ONLY: is `key` held off the dial plan right now?
+    bool rotation_cooled_for_test(const std::string& key) const
+    { return is_rotation_cooled(key, now_sec()); }
     /// TEST-ONLY: observe every message written to any peer (key, message).
     /// Stamped onto sessions attached AFTER the call and onto live ones.
     void set_write_tap_for_test(std::function<void(const std::string&, const RawMessage&)> tap)
@@ -2399,14 +2488,18 @@ public:
         return true;
     }
 
-    /// Fired on socket connect (before handshake) with the peer endpoint — the
-    /// DashCoinPeerManager scores the connect + tracks anchors off this.
+    /// Fired when a peer's handshake completes (its verack, after an accepted
+    /// version) with the peer endpoint — the DashCoinPeerManager scores the
+    /// connect, tracks anchors and marks the address good off this. A peer
+    /// disconnected at its version never fires it.
     void set_on_peer_connected(PeerLifecycleCallback cb) { m_on_peer_connected = std::move(cb); }
     /// Fired on disconnect/error with the peer endpoint — the DashCoinPeerManager
     /// scores the drop + applies exponential backoff off this.
     void set_on_peer_disconnected(PeerLifecycleCallback cb) { m_on_peer_disconnected = std::move(cb); }
     /// #940: fired when an outbound dial fails before the socket comes up — the
     /// DashCoinPeerManager penalises the dead target so it stops being reselected.
+    /// Also fired for a peer disconnected at its version for not offering the
+    /// expected services: it is scored as a dial that failed.
     void set_on_dial_failed(PeerLifecycleCallback cb) { m_on_dial_failed = std::move(cb); }
 
     // ── request/response legs — PRIMARY-TARGETED ─────────────────────────
@@ -3634,13 +3727,30 @@ public:
                             << service.to_string() << " — dropped";
             return;
         }
+        // The command as both gates below compare and log it. A command off
+        // the wire is the header's 12 bytes, NUL padded (core::Packet::
+        // to_message() keeps the padding; MessageHandler::parse() strips it
+        // later), so it is taken without the padding: "version\0\0\0\0\0" is
+        // "version".
+        const std::string wire_cmd = rmsg ? std::string(core::obs::trim_command(rmsg->m_command))
+                                          : std::string("<null>");
         // dashcore fDisconnect: a peer flagged by Misbehaving() is not
         // processed any further; the pool tick removes it.
         if (!peer->disconnect_reason.empty())
         {
-            LOG_DEBUG_COIND << "[" << m_chain_label << "] dropping '"
-                            << (rmsg ? rmsg->m_command : std::string("<null>"))
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] dropping '" << wire_cmd
                             << "' from " << peer->key << " (flagged for disconnect)";
+            return;
+        }
+        // Like Dash Core (net_processing.cpp:4186-4190), until the peer's
+        // version is accepted every other message is logged and ignored: a
+        // verack does not advance the handshake, and the message does not
+        // extend the pre-handshake deadline.
+        if (rmsg && wire_cmd != "version" && !peer->handshake.version_received())
+        {
+            LOG_DEBUG_COIND << "[" << m_chain_label
+                            << "] non-version message before version handshake. Message \""
+                            << wire_cmd << "\" from peer=" << peer->key;
             return;
         }
         m_active = peer;
@@ -4793,10 +4903,15 @@ private:
 
     /// A peer misbehaving() never disconnects: an operator-pinned target
     /// (--coin-p2p-connect, set_protected_peer_keys) or one on a loopback /
-    /// private-LAN address (the local dashd).
+    /// private-LAN address (the local dashd). A pinned target is matched by
+    /// its key or by the dial target it was dialed for (PeerSession::pinned),
+    /// so a HOST:PORT pin is protected at whatever address it resolved to. The
+    /// version handler's service check treats it as Dash Core treats a manual
+    /// connection: exempt (ExpectServicesFromConn, net.h:939-949).
     bool is_protected_peer(const PeerSession* p) const
     {
         if (!p) return false;
+        if (p->pinned) return true;
         if (m_protected_peer_keys.count(p->key)) return true;
         const AddrClass c = classify_address(p->addr.address());
         return c == AddrClass::loopback || c == AddrClass::private_net;
@@ -4845,6 +4960,35 @@ private:
         m_cmpct_rx.on_disconnect(p->key);
     }
 
+    /// One peer was disconnected at its version for not offering the expected
+    /// services. While no peer is handshaked, count it; once max_peers() such
+    /// drops come in a row, every peer this node reaches lacks block service
+    /// and nothing can move the header tip (nor, in the initial block
+    /// download, the flag that lets NODE_NETWORK_LIMITED peers in). Dash Core
+    /// is stuck the same way. Say so in one WARN, at most one per
+    /// NO_BLOCK_SERVICE_WARN_INTERVAL_SEC, with the remedy.
+    void note_no_block_service_drop()
+    {
+        if (handshaked_peer_count() != 0) return;
+        ++m_unserved_no_block_service_drops;
+        if (m_unserved_no_block_service_drops < m_max_peers) return;
+        const int64_t now = now_sec();
+        if (m_no_block_service_warnings != 0
+            && now - m_last_no_block_service_warn < NO_BLOCK_SERVICE_WARN_INTERVAL_SEC)
+            return;
+        m_last_no_block_service_warn = now;
+        ++m_no_block_service_warnings;
+        LOG_WARNING << "[" << m_chain_label << "] no coin peer serves blocks: "
+                    << m_unserved_no_block_service_drops
+                    << " peers in a row were disconnected at their version for not offering "
+                    << (initial_block_download_completed()
+                            ? "NODE_NETWORK or NODE_NETWORK_LIMITED"
+                            : "NODE_NETWORK (required during the initial block download)")
+                    << ", and no peer is handshaked, so the header tip cannot move."
+                       " Add a coin peer that offers NODE_NETWORK, or pin one with"
+                       " --coin-p2p-connect.";
+    }
+
     bool holds_key(const std::string& key) const
     {
         for (const auto& p : m_pool) if (p->key == key) return true;
@@ -4860,7 +5004,9 @@ private:
     /// Stand a peer session up: own Connection, own handshake tracker, own
     /// liveness policy (stamped with this client's thresholds), own
     /// pre-handshake deadline, own unhandled-command set. Then send OUR version.
-    void attach_peer(std::shared_ptr<core::Socket> socket, const NetService& addr)
+    /// `dialed` is the plan entry the socket was dialed for, when known.
+    void attach_peer(std::shared_ptr<core::Socket> socket, const NetService& addr,
+                     const std::optional<NetService>& dialed = std::nullopt)
     {
         const std::string key = addr.to_string();
         // Never hold two sockets to the same endpoint: it would burn a pool
@@ -4886,6 +5032,11 @@ private:
         session->conn = std::make_unique<Connection>(m_context, socket);
         session->addr = addr;
         session->key = key;
+        // A --coin-p2p-connect target given as a HOST:PORT name lands on an
+        // address that is not in the protected set: the pin is read from the
+        // dial target (Dash Core marks -connect/-addnode by connection type,
+        // ConnectionType::MANUAL, whatever the name; net.h:939-949).
+        session->pinned = dialed && m_protected_peer_keys.count(dialed->to_string()) != 0;
         session->liveness.configure(m_ping_interval_sec, m_peer_timeout_sec);
         session->write_tap = m_write_tap;
         session->handshake.on_connected();
@@ -4902,9 +5053,8 @@ private:
 
         LOG_INFO << "[" << m_chain_label << "] connected to " << key
                  << " — sending version (proto " << PROTOCOL_VERSION
-                 << "); pool " << m_pool.size() << "/" << m_max_peers;
-        if (m_on_peer_connected)
-            m_on_peer_connected(addr);
+                 << "); pool " << m_pool.size() << "/" << m_max_peers
+                 << (p->pinned ? " [pinned " + dialed->to_string() + "]" : std::string());
 
         ensure_pool_timer();
 
@@ -5002,15 +5152,24 @@ private:
     /// Pick a primary from the handshaked survivors, oldest-first (longest-held
     /// connection is the most proven one), and re-fire the handshake-complete
     /// seam so the sync legs re-ask on their new carrier — the same re-ask the
-    /// single-peer client performed on every reconnect.
+    /// single-peer client performed on every reconnect. The oldest peer that
+    /// can serve blocks (dashd CanServeBlocks) is preferred; the oldest
+    /// handshaked peer is taken only when none can. The version check drops
+    /// every other peer without block service, so that fallback is a protected
+    /// peer that advertises none.
     void elect_primary()
     {
         if (m_primary) return;
         PeerSession* best = nullptr;
-        for (auto& up : m_pool)
+        for (const bool need_blocks : {true, false})
         {
-            if (!up->handshake.complete()) continue;
-            if (!best || up->age_sec() > best->age_sec()) best = up.get();
+            for (auto& up : m_pool)
+            {
+                if (!up->handshake.complete()) continue;
+                if (need_blocks && !can_serve_blocks(up.get())) continue;
+                if (!best || up->age_sec() > best->age_sec()) best = up.get();
+            }
+            if (best) break;
         }
         if (!best) return;
         promote_primary(best);
@@ -5141,12 +5300,24 @@ private:
     bool is_rotation_cooled(const std::string& key, int64_t now) const
     {
         auto it = m_rotation_cooldown.find(key);
-        return it != m_rotation_cooldown.end() && it->second > now;
+        if (it != m_rotation_cooldown.end() && it->second > now) return true;
+        // A peer disconnected at its version only because the initial block
+        // download wanted NODE_NETWORK is held off only while the flag is
+        // false: once it is set, NODE_NETWORK_LIMITED passes the check. Dash
+        // Core has no backoff here; it skips such an address only while the
+        // flag is false (net.cpp:3255, protocol.cpp:252-257).
+        auto ibd = m_ibd_service_cooldown.find(key);
+        return ibd != m_ibd_service_cooldown.end() && ibd->second > now
+            && !m_initial_block_download_completed.load();
     }
     void prune_rotation_cooldown(int64_t now)
     {
         for (auto it = m_rotation_cooldown.begin(); it != m_rotation_cooldown.end(); )
             if (it->second <= now) it = m_rotation_cooldown.erase(it);
+            else ++it;
+        const bool ibd_done = m_initial_block_download_completed.load();
+        for (auto it = m_ibd_service_cooldown.begin(); it != m_ibd_service_cooldown.end(); )
+            if (ibd_done || it->second <= now) it = m_ibd_service_cooldown.erase(it);
             else ++it;
     }
 
@@ -5967,6 +6138,15 @@ private:
     {
         PeerSession* p = m_active;
         if (!p) return;
+        // Like Dash Core (net_processing.cpp:3944-3948), a version after the
+        // accepted one is logged and ignored: no misbehaviour, and nothing
+        // about the peer changes (services, version, subver, start height).
+        if (p->handshake.version_received())
+        {
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] redundant version message from peer="
+                            << p->key;
+            return;
+        }
         p->services = msg->m_services;
         p->version = msg->m_version;
         p->subver = msg->m_subversion;
@@ -5976,6 +6156,40 @@ private:
                  << " start_height=" << msg->m_start_height
                  << " services=0x" << std::hex << msg->m_services << std::dec
                  << " subver=" << msg->m_subversion;
+        // Like Dash Core (net_processing.cpp:3972-3977), a peer we expect
+        // services from that does not offer the desirable ones is disconnected:
+        // pfrom.ExpectServicesFromConn() && !HasAllDesirableServiceFlags.
+        // ExpectServicesFromConn (net.h:939-949) is false for inbound, manual
+        // and feeler connections. Every coin peer here is outbound; a protected
+        // peer (is_protected_peer) is our manual connection and is exempt.
+        // Until the initial block download is completed NODE_NETWORK is
+        // required; after it NODE_NETWORK_LIMITED is enough
+        // (desirable_service_flags). The peer is flagged like misbehaving()
+        // flags one: handle() drops its later messages and the pool tick
+        // removes it. It gets no verack, its height is not used, and its
+        // address stays off the dial plan for NO_BLOCK_SERVICE_BACKOFF_SEC;
+        // a peer that offers NODE_NETWORK_LIMITED was dropped only because of
+        // the initial block download, and its hold ends when the flag is set
+        // (is_rotation_cooled). The scorer counts it as a dial that failed
+        // (m_on_dial_failed): it never completed a handshake, so it earns no
+        // connect credit, no anchor and no addrman good().
+        if (!is_protected_peer(p) && !has_all_desirable_service_flags(p->services))
+        {
+            LOG_INFO << "[" << m_chain_label << "] peer=" << p->key
+                     << " does not offer the expected services ("
+                     << services_hex(p->services) << " offered, "
+                     << services_hex(desirable_service_flags(p->services))
+                     << " expected); disconnecting";
+            p->disconnect_reason = "does not offer the expected services";
+            const bool ibd_only = (p->services & NODE_NETWORK_LIMITED) != 0;
+            auto& until = (ibd_only ? m_ibd_service_cooldown : m_rotation_cooldown)[p->key];
+            until = std::max<int64_t>(until, now_sec() + NO_BLOCK_SERVICE_BACKOFF_SEC);
+            ++m_no_block_service_disconnects;
+            if (m_on_dial_failed)
+                m_on_dial_failed(p->addr);
+            note_no_block_service_drop();
+            return;
+        }
         // MONOTONE across the pool: the height callback drives a sync-progress
         // gauge, and with N peers a lagging member would otherwise walk the
         // target backwards every time it (re)connected. Only a NEW best is
@@ -5996,8 +6210,15 @@ private:
     {
         PeerSession* p = m_active;
         if (!p) return;
+        // Like Dash Core (net_processing.cpp:4194-4199), a verack after the
+        // handshake is ignored. A verack before the version never gets here
+        // (handle()).
         if (!p->handshake.on_verack())
-            return;   // stray verack outside a session
+        {
+            LOG_DEBUG_COIND << "[" << m_chain_label
+                            << "] ignoring redundant verack message from peer=" << p->key;
+            return;
+        }
 
         // Arm THIS peer's request matchers. The lambdas capture the session
         // pointer, not `this`+m_peer: a deferred request must be re-issued to
@@ -6020,6 +6241,16 @@ private:
                  << " (peer proto=" << p->version
                  << " height=" << p->start_height << "); handshaked "
                  << handshaked_peer_count() << "/" << m_pool.size();
+
+        // The scorer hears of a connect only now (CoinPeerManager
+        // notify_connected: score, backoff reset, anchor, addrman good()), so a
+        // peer disconnected at its version is never credited. Dash Core calls
+        // AddrMan::Good() only after the version check (net_processing.cpp:3972-3977
+        // returns before 4158) and AddrMan::Connected() only for a peer that
+        // completed the handshake (net_processing.cpp:1853-1858).
+        if (m_on_peer_connected)
+            m_on_peer_connected(p->addr);
+        m_unserved_no_block_service_drops = 0;   // a peer is handshaked
 
         // The handshake deadline has been met — retire it. From here liveness
         // is the ping/pong policy, NOT a bare "peer went quiet" stopwatch.
@@ -6062,6 +6293,11 @@ private:
         {
             // First peer to become answerable carries the request/response legs
             // and fires the sync kick — identical to the single-peer behaviour.
+            // No other peer is handshaked here, so this is elect_primary()'s
+            // pick. A verack is processed only after an accepted version
+            // (handle()), so after the version check only a protected peer
+            // reaches this point without block service; it may still be
+            // promoted.
             promote_primary(p);
         }
         else if (m_addr_callback)

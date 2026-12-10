@@ -598,15 +598,15 @@ TEST(DashCoinP2PClient, message_after_a_throwing_handler_is_still_processed)
     EXPECT_NO_THROW(rig.deliver(std::move(bad)));
 
     // The NEXT inbound message — in production this is exactly the qfcommit /
-    // clsig inv-push we exist to witness — must still be dispatched. A
-    // post-handshake version updates the peer metadata unconditionally
-    // (the handshake tracker only gates the verack reply), so it is a
-    // side-effect we can observe without a socket.
-    ASSERT_EQ(rig.client.peer_subver(), "/Dash Core:21.1.0/");
-    rig.deliver(rig.peer_version(70230, 1, 101, "/Dash Core:22.0.0/"));
-    EXPECT_EQ(rig.client.peer_subver(), "/Dash Core:22.0.0/")
+    // clsig inv-push we exist to witness — must still be dispatched. A ping
+    // is answered with a pong, a write we can observe without a socket (a
+    // second version is ignored, Dash Core net_processing.cpp:3944-3948).
+    const auto* s = rig.client.peer_session(NetService{}.to_string());
+    ASSERT_NE(s, nullptr);
+    const uint64_t sent = s->msgs_sent;
+    rig.deliver(dash::coin::p2p::message_ping::make_raw(0x5151));
+    EXPECT_EQ(s->msgs_sent, sent + 1)
         << "inbound dispatch stopped after a handler threw";
-    EXPECT_EQ(rig.client.peer_start_height(), 101u);
     EXPECT_TRUE(rig.client.is_connected());
 }
 

@@ -9484,6 +9484,12 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 payee_feeder.on_tip_changed();
                 utxo_lane.on_header_tip(new_height);
                 if (pose_oracle) pose_oracle->on_tick();
+                // Like Dash Core PeerManagerImpl::UpdatedBlockTip
+                // (net_processing.cpp:2281, SetServiceFlagsIBDCache(
+                // !fInitialDownload)) on every tip update: the coin client's
+                // desirable service flags follow the latched header-tip IBD
+                // state (HeaderChain::is_initial_block_download).
+                if (cp) cp->set_initial_block_download_completed(!hc->is_initial_block_download());
                 // #108 QC-PREFETCH: ask for the member sets this DKG cycle
                 // will need while the tip is still ~10 blocks short of the
                 // mining window, instead of at the first qfcommit that needs
