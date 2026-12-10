@@ -29,7 +29,9 @@
 //     nothing else, so the tracker's owner never waits on LevelDB;
 //   * the store mutex: commit() and flush() hold it across their LevelDB
 //     batch. Neither needs the tracker's lock, and on_removed() never takes
-//     the store mutex.
+//     the store mutex. prepare() holds it across its walk and queues the
+//     segment with it, so a save in between writes the walker's new mark
+//     together with that segment.
 // Lock order: tracker, then store mutex, then the walker's. A write carries
 // the walker's current accumulator and mark with their version; an older
 // version never replaces a newer stored one.
@@ -159,27 +161,34 @@ public:
         const std::function<bool(const std::string&)> mark_held = [&](const std::string& id) {
             return chain.contains(uint256S(id));
         };
+        std::lock_guard<std::mutex> lk(m_store_mutex);
         auto seg = m_walker.snapshot(start, start.GetHex(), start_is_finder, lookup, needed_hint,
                                      nullptr, sharechain::round_walk::kMaxWalkShares, mark_held);
         Pending p;
         p.block_hash = block_hash;
         p.walked = seg.has_value();
         p.segment = seg ? std::move(*seg) : core::luck::RoundSegment::make(std::string(), {}, 0.0);
+        if (m_unwritten.size() >= kMaxUnwritten) m_unwritten.erase(m_unwritten.begin());
+        m_unwritten.push_back(p);
         return p;
     }
 
-    /// Store a prepared segment, and with it the walker's current accumulator
-    /// and mark unless that version of them is stored already. A segment stored
-    /// for the block already stays unless this one's total is larger. Call
-    /// it without the tracker's lock. false: the write failed; it is kept
-    /// and written again by the next commit() or flush().
+    /// Store the prepared segments (prepare() queued `p`), and with them the
+    /// walker's current accumulator and mark unless that version of them is
+    /// stored already. A segment stored for the block already stays unless
+    /// this one's total is larger. Call it without the tracker's lock.
+    /// false: the write failed; it is kept and written again by the next
+    /// commit() or flush().
     bool commit(const Pending& p)
     {
+        (void)p;
         std::lock_guard<std::mutex> lk(m_store_mutex);
-        if (m_unwritten.size() >= kMaxUnwritten) m_unwritten.erase(m_unwritten.begin());
-        m_unwritten.push_back(p);
         return write_unwritten();
     }
+
+    /// Test seam: called at the start of every write, with the store mutex
+    /// held. Unset in the node.
+    std::function<void()> before_write_for_test;
 
     /// The body of the chain's removed signal for `hash` (still held).
     /// Memory only; flush() saves what it gathers. Never throws.
@@ -225,6 +234,7 @@ private:
     /// m_store_mutex is held.
     bool write_unwritten()
     {
+        if (before_write_for_test) before_write_for_test();
         core::LevelDBStore::BatchWriter batch(m_db.get());
         std::map<std::string, double> batched;   // key -> total put in this batch
         for (const Pending& p : m_unwritten) {

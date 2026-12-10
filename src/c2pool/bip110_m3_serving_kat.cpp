@@ -65,7 +65,9 @@
 #include <filesystem>
 #include <future>
 #include <memory>
+#include <atomic>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 
 #include <core/coin/utxo_view_db.hpp>
@@ -556,6 +558,30 @@ void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
         expect("[18r-c] the posted tasks record nothing while the tracker is busy",
                !store.load_segment("BIP110", id1).has_value()
                  && !store.load_segment("BIP110", id2).has_value() && !rec->walker().mark().set);
+        // The record tasks never block the IO context on the busy tracker: a
+        // task posted after them runs at once.
+        auto sentinel = std::make_shared<std::promise<void>>();
+        auto sentinel_ran = sentinel->get_future();
+        boost::asio::post(rio, [sentinel] { sentinel->set_value(); });
+        expect("[18r-c] the IO context stays free while the records wait for the tracker",
+               sentinel_ran.wait_for(std::chrono::milliseconds(150)) == std::future_status::ready);
+        // A busy record with one retry left tries once more after
+        // kRoundRecordRetry and gives up: its context runs out of work.
+        boost::asio::io_context tio;
+        const std::string id3(64, 'c');
+        boost::asio::post(tio, [&] {
+            bip110::stratum::record_round_segment(tio, node_raw, rec, minted, true, id3, payout, /*tries=*/1);
+        });
+        const auto t1 = std::chrono::steady_clock::now();
+        std::thread tio_thread([&] { tio.run_for(std::chrono::seconds(4)); });
+        tio_thread.join();
+        const auto spent = std::chrono::steady_clock::now() - t1;
+        expect("[18r-c] the retries are bounded: one retry left ends after one wait, nothing stored",
+               tio.stopped() && spent >= bip110::stratum::kRoundRecordRetry
+                 && spent < std::chrono::seconds(3) && !store.load_segment("BIP110", id3).has_value());
+        expect("[18r-c] a busy record is retried 30 times, 1 s apart",
+               bip110::stratum::kRoundRecordTries == 30
+                 && bip110::stratum::kRoundRecordRetry == std::chrono::seconds(1));
     }
     // The lock is released: the retry (a timer task) records the segment.
     std::optional<core::luck::RoundSegment> seg;
@@ -576,14 +602,75 @@ void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
     }
     expect("[18r] the same finding share under a second block: an empty segment without a finder",
            seg2 && seg2->total == 0.0 && seg2->work.empty() && seg2->finder_script.empty());
-    // The first block reported again (a repeated submit), with and without a share.
+    // The first block reported again (a repeated submit), with and without a
+    // share. The first write it makes is held open while the test checks
+    // that the tracker's lock is free during it.
+    auto armed = std::make_shared<std::atomic<bool>>(true);
+    auto in_write = std::make_shared<std::promise<void>>();
+    auto may_go = std::make_shared<std::promise<void>>();
+    auto in_write_f = in_write->get_future();
+    std::shared_future<void> may_go_f = may_go->get_future().share();
+    rec->before_write_for_test = [armed, in_write, may_go_f] {
+        if (!armed->exchange(false)) return;
+        in_write->set_value();
+        may_go_f.wait_for(std::chrono::seconds(2));
+    };
     bip110::stratum::report_block_share(rio, node_raw, rec, h1, job, minted, payout);
     bip110::stratum::report_block_share(rio, node_raw, rec, h1, job, uint256::ZERO, {});
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    bool lock_free_in_write = false;
+    if (in_write_f.wait_for(std::chrono::seconds(5)) == std::future_status::ready) {
+        std::unique_lock<std::shared_mutex> probe(node_raw->tracker_mutex(), std::try_to_lock);
+        lock_free_in_write = probe.owns_lock();
+    }
+    may_go->set_value();
+    expect("[18r-e] the store write runs with the tracker's lock free", lock_free_in_write);
+    // Both records have run once a task posted after them has.
+    auto after = std::make_shared<std::promise<void>>();
+    auto after_ran = after->get_future();
+    boost::asio::post(rio, [after] { after->set_value(); });
+    expect("[18r] the repeated reports have run",
+           after_ran.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
     const auto again = store.load_segment("BIP110", id1);
     expect("[18r] a block reported again keeps its stored segment",
            again && seg && again->total == seg->total && again->finder_script == seg->finder_script
              && again->work == seg->work);
+
+    // The node's removal watcher (watch_round_removals): a fork X1 <- X2
+    // above the mark, off the node's chain, added and pruned under the
+    // tracker's exclusive lock. X1 leaves from the tail side with X2 above
+    // it: accumulated. X2 leaves as a head: not accumulated.
+    {
+        std::unique_lock<std::shared_mutex> hold(node_raw->tracker_mutex());
+        bip110::stratum::watch_round_removals(node_raw, rec);
+        auto& chain = node_raw->tracker().chain;
+        const uint64_t above = rec->walker().mark().absheight + 5;
+        uint256 z, x1, x2;
+        z.SetHex("7a00000000000000000000000000000000000000000000000000000000000001");
+        x1.SetHex("7a00000000000000000000000000000000000000000000000000000000000002");
+        x2.SetHex("7a00000000000000000000000000000000000000000000000000000000000003");
+        auto make = [&](const uint256& h, const uint256& prev, uint64_t absheight, unsigned char fill) {
+            auto* sh = new bip110::pool::MergedMiningShare(h, prev);
+            sh->m_bits = 0x207fffff;
+            sh->m_max_bits = 0x207fffff;
+            sh->m_absheight = static_cast<uint32_t>(absheight);
+            sh->m_pubkey_type = 1;
+            std::memset(sh->m_pubkey_hash.data(), fill, 20);
+            chain.add(sh);
+        };
+        const size_t before = rec->walker().accumulated_shares();
+        make(x1, z, above, 0x61);
+        make(x2, x1, above + 1, 0x62);
+        const bool removed = chain.remove(x1) && chain.remove(x2);
+        std::vector<unsigned char> s61 = {0x00, 0x14};
+        s61.insert(s61.end(), 20, 0x61);
+        std::vector<unsigned char> s62 = {0x00, 0x14};
+        s62.insert(s62.end(), 20, 0x62);
+        const auto acc_now = rec->walker().accumulator();
+        const auto& acc = acc_now.work();
+        expect("[18r] the node's removal watcher accumulates a tail-side prune above the mark, not a head",
+               removed && rec->walker().accumulated_shares() == before + 1
+                 && acc.count(HexStr(s61)) == 1 && acc.count(HexStr(s62)) == 0);
+    }
 
     // The periodic save: what the removal watcher gathers reaches the store.
     rec->walker().on_removed(HexStr(payout), 7.0, 1u << 20, /*kept_descendants=*/true);

@@ -533,6 +533,8 @@ void recorder_rules()
         fc.tails[id_of(7)] = {id_of(8)};
         rec.on_removed(fc, id_of(7), script_of);
         rs_expect("[22m] a newer accumulator is saved first", rec.flush());
+        rs_expect("[22m] a save between a walk and its commit writes the walk's segment with its mark",
+                  store.load_segment("BIP110", block2).has_value());
         rs_expect("[22m] the older walk's commit stores its segment", rec.commit(pend));
         const auto stored = store.load_segment("BIP110", block2);
         rs_expect("[22l] the second segment is stored under its block hash",
