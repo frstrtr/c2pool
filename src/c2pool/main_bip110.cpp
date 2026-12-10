@@ -6,7 +6,7 @@
 // headers, applies the BLAKE2b PoW at/after Blake2bHeight=961640 (SHA256d below,
 // shared prefix), and FOLLOWS the BLAKE2b fork chain — rejecting the canonical
 // SHA256d chain past the fork despite its higher work — with NO Knots/bitcoind
-// daemon, exactly as btc.voidbind runs embedded today. --selftest keeps the
+// daemon, like the embedded BTC lane. --selftest keeps the
 // live BLAKE2b block-hash KAT arm. Mining (164-byte template assembly / the
 // Knots-GBT backend) is M2+; this milestone proves fork-following header sync.
 //
@@ -1584,7 +1584,7 @@ int run_embedded(bool coin_p2p_discover,
 
     // ── Shared coin-generic dashboard (--http) ───────────────────────────────
     // Serve the SAME refined web-static dashboard the BTC/DGB/DASH lanes serve
-    // (btc.voidbind parity), rendered per-coin from the runtime coin LABEL. This
+    // (BTC lane parity), rendered per-coin from the runtime coin LABEL. This
     // replaces the old bespoke StatusHttp JSON-on-every-path endpoint: the shared
     // core::WebServer routes REST endpoints (incl /node_info) BEFORE static files
     // in http_session.cpp, so "/" now resolves to the HTML dashboard while
