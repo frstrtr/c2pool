@@ -228,6 +228,16 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # keeps its last job (one pending retry, bounded); a work source with the
     # PPLNS at hand is unchanged. Same fold-into-core_test reasoning as every
     # TU here.
+    # web_server_job_pair_test.cpp: one share-version pair per job
+    # (set_pair_hooks): the job's split, V35 finder fee and ref_hash use the
+    # pair taken once at the start of the build; no pair holds the job; a
+    # cached split is reused only for its own pair (job decision, write
+    # guard, refresh_work's busy reuse); refresh_work writes the donation
+    # script and cached version; a partial hook set holds every job. Same
+    # fold-into-core_test reasoning as every TU here.
+    # web_server_job_build_unchanged_test.cpp: without the pair hooks a job's
+    # coinbase and ref_hash inputs are byte-for-byte those recorded from the
+    # same calls before the pair hooks existed. Same folding rule.
     # web_server_rpc_refresh_test.cpp: the coin daemon's template refresh
     # over RPC (one-shot fetch + the --no-embedded getblocktemplate poll) is
     # armed for a coin node attached after start() (c2pool-ltc starts its web
@@ -469,7 +479,9 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         web_server_frozen_pool_rate_guard_test.cpp
         web_server_http_cap_test.cpp
         web_server_ip_mask_test.cpp
+        web_server_job_build_unchanged_test.cpp
         web_server_job_held_test.cpp
+        web_server_job_pair_test.cpp
         web_server_local_hashps_test.cpp
         web_server_local_only_test.cpp
         web_server_local_share_hash_rates_test.cpp

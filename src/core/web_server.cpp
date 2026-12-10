@@ -1580,6 +1580,13 @@ MiningInterface::build_job_coinbase(
         ref_hash_fn_t ref_hash_fn;
         bool needs_pplns_recompute{false};
         int64_t share_version{36};
+        // Pair mode (set_pair_hooks): the three hooks, and the cache key the
+        // job compares with its pair once the pair is known.
+        int pair_hooks{0};
+        job_pair_fn_t job_pair_fn;
+        pplns_job_fn_t pplns_job_fn;
+        ref_hash_job_fn_t ref_hash_job_fn;
+        PplnsCacheKey cache_key;
     };
 
     WorkStateSnapshot ws;
@@ -1607,20 +1614,79 @@ MiningInterface::build_job_coinbase(
         ws.merkle_branches = m_cached_merkle_branches;
         ws.pplns_fn = m_pplns_fn;
         ws.ref_hash_fn = m_ref_hash_fn;
-        // Recompute unless the cached split is the one for this prev share
-        // at this template's coinbase value and bits (and this donation).
-        ws.needs_pplns_recompute = !prev_share_hash.IsNull()
-            && ws.pplns_fn
-            && !cached_pplns_matches(prev_share_hash, ws.tmpl->value("coinbasevalue", uint64_t(0)),
-                                     ws.tmpl->value("bits", std::string()), ws.donation_script);
+        ws.pair_hooks = pair_hook_count();
+        if (ws.pair_hooks == 3) {
+            // Pair mode: whether the cached split is reused is decided once
+            // the job's pair is known (below), against this copy of its key.
+            ws.job_pair_fn = m_job_pair_fn;
+            ws.pplns_job_fn = m_pplns_job_fn;
+            ws.ref_hash_job_fn = m_ref_hash_job_fn;
+            ws.cache_key = pplns_cache_key();
+        } else {
+            // Recompute unless the cached split is the one for this prev share
+            // at this template's coinbase value and bits (and this donation).
+            ws.needs_pplns_recompute = !prev_share_hash.IsNull()
+                && ws.pplns_fn
+                && !cached_pplns_matches(prev_share_hash, ws.tmpl->value("coinbasevalue", uint64_t(0)),
+                                         ws.tmpl->value("bits", std::string()), ws.donation_script);
+        }
     }
     const nlohmann::json& tmpl = *ws.tmpl;  // shared and immutable: no per-session copy
     // ── m_work_mutex RELEASED ──
     // From here on, NO mutex is held. All callbacks (PPLNS, ref_hash, MM, addr_rates)
     // can freely acquire their own locks without deadlock risk.
 
-    if (!ws.ref_hash_fn)
+    const bool pair_mode = (ws.pair_hooks == 3);
+    if (ws.pair_hooks != 0 && !pair_mode) {
+        // One or two of the three pair hooks: no job is built from a mix of
+        // a pair and the per-hook versions. Held.
+        const auto n = m_partial_pair_jobs.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 5 || n % 100 == 0)
+            LOG_ERROR << "[build_connection_cb] " << ws.pair_hooks
+                      << " of the 3 pair hooks set: every job is held (" << n << " so far)";
+        note_job_held("pair-hooks");
+        CoinbaseResult held;
+        held.held = true;
+        return held;
+    }
+    if (pair_mode ? !ws.ref_hash_job_fn : !ws.ref_hash_fn)
         return {};
+
+    // The template's curtime: an integer above zero, else 0 (none). The
+    // ref_hash timestamp, the job's pair and the job header's curtime are
+    // this one value.
+    const uint32_t tmpl_curtime = [&tmpl]() -> uint32_t {
+        const auto it = tmpl.find("curtime");
+        if (it == tmpl.end())
+            return 0;
+        if (it->is_number_unsigned())
+            return static_cast<uint32_t>(it->get<uint64_t>());
+        if (it->is_number_integer() && it->get<int64_t>() > 0)
+            return static_cast<uint32_t>(it->get<int64_t>());
+        return 0;
+    }();
+    const uint32_t timestamp = tmpl_curtime;
+
+    // ── Pair mode: the job's one pair ──
+    // Taken once, before anything of the job depends on it. No pair (the
+    // sharechain is busy): held, never built with another job's pair.
+    std::optional<JobSharePair> job_pair;
+    if (pair_mode) {
+        job_pair = ws.job_pair_fn(prev_share_hash, timestamp);
+        if (!job_pair) {
+            note_job_held("pair");
+            CoinbaseResult held;
+            held.held = true;
+            return held;
+        }
+        ws.share_version = job_pair->share_version;
+        ws.donation_script = job_pair->donation_script;
+        // Recompute unless the cached split is the one for this prev share,
+        // this template's coinbase value and bits, and this pair.
+        ws.needs_pplns_recompute = !prev_share_hash.IsNull()
+            && !ws.cache_key.matches(prev_share_hash, tmpl.value("coinbasevalue", uint64_t(0)),
+                                     tmpl.value("bits", std::string()), ws.donation_script, &*job_pair);
+    }
 
     // ── Phase 2: PPLNS recomputation (lock-free — callbacks may acquire their own locks) ──
     // CRITICAL: If frozen prev_share_hash differs from the share used for cached PPLNS,
@@ -1650,7 +1716,9 @@ MiningInterface::build_job_coinbase(
         uint256 block_target = chain::bits_to_target(nbits);
         uint64_t subsidy = tmpl.value("coinbasevalue", uint64_t(0));
 
-        auto expected = ws.pplns_fn(prev_share_hash, block_target, subsidy, ws.donation_script);
+        auto expected = pair_mode
+            ? ws.pplns_job_fn(*job_pair, prev_share_hash, block_target, subsidy)
+            : ws.pplns_fn(prev_share_hash, block_target, subsidy, ws.donation_script);
 
         if (expected.empty()) {
             // The PPLNS at this job's prev share could not be read (the tracker
@@ -1871,20 +1939,6 @@ MiningInterface::build_job_coinbase(
     if (tmpl.contains("bits"))
         bits = static_cast<uint32_t>(std::stoul(
             tmpl["bits"].get<std::string>(), nullptr, 16));
-    // The template's curtime: an integer above zero, else 0 (none). The
-    // ref_hash timestamp and the job header's curtime are this one value.
-    const uint32_t tmpl_curtime = [&tmpl]() -> uint32_t {
-        const auto it = tmpl.find("curtime");
-        if (it == tmpl.end())
-            return 0;
-        if (it->is_number_unsigned())
-            return static_cast<uint32_t>(it->get<uint64_t>());
-        if (it->is_number_integer() && it->get<int64_t>() > 0)
-            return static_cast<uint32_t>(it->get<int64_t>());
-        return 0;
-    }();
-    uint32_t timestamp = tmpl_curtime;
-
     std::vector<uint256> branches_u256;
     branches_u256.reserve(ws.merkle_branches.size());
     for (const auto& hex : ws.merkle_branches) {
@@ -1921,11 +1975,17 @@ MiningInterface::build_job_coinbase(
                  << tmpl["transactions"].size() << " txs: "
                  << effective_witness_root.GetHex();
     }
-    auto rhr = ws.ref_hash_fn(
-        prev_share_hash,
-        scriptsig_bytes, payout_script, rate_key, subsidy, bits, timestamp,
-        ws.segwit_active, ws.witness_commitment, effective_witness_root,
-        merged_addrs, branches_u256, share_donation, desired_share_difficulty);
+    auto rhr = pair_mode
+        ? ws.ref_hash_job_fn(
+            *job_pair, prev_share_hash,
+            scriptsig_bytes, payout_script, rate_key, subsidy, bits, timestamp,
+            ws.segwit_active, ws.witness_commitment, effective_witness_root,
+            merged_addrs, branches_u256, share_donation, desired_share_difficulty)
+        : ws.ref_hash_fn(
+            prev_share_hash,
+            scriptsig_bytes, payout_script, rate_key, subsidy, bits, timestamp,
+            ws.segwit_active, ws.witness_commitment, effective_witness_root,
+            merged_addrs, branches_u256, share_donation, desired_share_difficulty);
     LOG_TRACE << "[build_cb] ref_hash_fn returned, bits=" << std::hex << rhr.bits << std::dec;
     if (rhr.ref_hash.IsNull()) {
         // No ref_hash (the tracker is busy): every share of a coinbase
@@ -1996,11 +2056,12 @@ MiningInterface::build_job_coinbase(
         // Only a split recomputed for this job's prev share is cached (a valid
         // one: an empty recompute was held above), keyed by what it was
         // computed for: the prev share, this template's coinbase value and
-        // bits, the donation script.
+        // bits, the donation script, and in pair mode the job's pair.
         const uint64_t value = tmpl.value("coinbasevalue", uint64_t(0));
         const std::string bits_str = tmpl.value("bits", std::string());
+        const JobSharePair* key_pair = job_pair ? &*job_pair : nullptr;
         if (ws.needs_pplns_recompute && ws.pplns_best_share == prev_share_hash && !recomputed_split.empty()
-            && !self.cached_pplns_matches(prev_share_hash, value, bits_str, ws.donation_script)) {
+            && !self.cached_pplns_matches(prev_share_hash, value, bits_str, ws.donation_script, key_pair)) {
             self.note_pplns_payees(recomputed_split);
             self.m_cached_pplns_outputs = std::move(recomputed_split);
             self.m_cached_pplns_best_share = ws.pplns_best_share;
@@ -2009,6 +2070,7 @@ MiningInterface::build_job_coinbase(
             self.m_cached_pplns_value = value;
             self.m_cached_pplns_bits = bits_str;
             self.m_cached_pplns_donation = ws.donation_script;
+            self.m_cached_pplns_pair = job_pair;
         }
     }
 
@@ -2166,6 +2228,10 @@ void MiningInterface::refresh_work()
         bool pplns_valid = false;   // a real split (never a burn output)
         uint256 pplns_best;         // the best share it was computed for
         std::vector<unsigned char> pplns_donation;   // and the donation script
+        // Pair mode: this refresh's pair (none: the step found the sharechain
+        // busy), and the pair the split is for.
+        std::optional<JobSharePair> refresh_pair;
+        std::optional<JobSharePair> pplns_pair;
 
         try {
             // V36 PPLNS path: use share-tracker proportional payouts directly
@@ -2179,12 +2245,17 @@ void MiningInterface::refresh_work()
             // last valid split for the SAME best share is reused, else nothing
             // is cached as valid (jobs recompute or are held) and the global
             // coinbase is not built.
-            if (m_pplns_fn && m_best_share_hash_fn) {
+            const int pair_hooks = pair_hook_count();
+            const bool pair_mode = (pair_hooks == 3);
+            if (pair_hooks != 0 && !pair_mode) {
+                // One or two of the three pair hooks: no split (jobs are held).
+                const auto n = m_partial_pair_refreshes.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 5 || n % 100 == 0)
+                    LOG_ERROR << "[Pool] refresh_work: " << pair_hooks
+                              << " of the 3 pair hooks set: no PPLNS split (" << n << " so far)";
+            } else if ((pair_mode || m_pplns_fn) && m_best_share_hash_fn) {
                 auto best = m_best_share_hash_fn();
                 pplns_best = best;
-                LOG_INFO << "[Pool] refresh_work: PPLNS active, best_share="
-                         << (best.IsNull() ? std::string("null") : best.GetHex())
-                         << " donation_script_len=" << m_donation_script.size();
                 uint32_t nbits = std::stoul(
                     wd.m_data.value("bits", "1d00ffff"), nullptr, 16);
                 uint256 block_target = chain::bits_to_target(nbits);
@@ -2192,10 +2263,31 @@ void MiningInterface::refresh_work()
                 // Called for a null best share too: a solo / custodial split
                 // ignores it, and a pool's split of an empty sharechain is the
                 // whole subsidy to the donation script (p2pool's genesis rule).
-                auto expected = m_pplns_fn(best, block_target, coinbase_value, m_donation_script);
-                // (the LTC hook sets the donation script of the share version
-                // it computed for)
-                pplns_donation = m_donation_script;
+                std::map<std::vector<unsigned char>, double> expected;
+                std::vector<unsigned char> donation_script;
+                if (pair_mode) {
+                    // This refresh's pair, at the best share and the clock.
+                    // No pair (the sharechain is busy): no split computed; the
+                    // cached one is reused only for the pair it was computed
+                    // for, the last pair a refresh took.
+                    refresh_pair = m_job_pair_fn(best, static_cast<uint32_t>(std::time(nullptr)));
+                    if (refresh_pair) {
+                        donation_script = refresh_pair->donation_script;
+                        expected = m_pplns_job_fn(*refresh_pair, best, block_target, coinbase_value);
+                    } else {
+                        std::lock_guard<std::mutex> lock(m_work_mutex);
+                        donation_script = m_donation_script;
+                    }
+                } else {
+                    expected = m_pplns_fn(best, block_target, coinbase_value, m_donation_script);
+                    // (the LTC hook sets the donation script of the share
+                    // version it computed for)
+                    donation_script = m_donation_script;
+                }
+                pplns_donation = donation_script;
+                LOG_INFO << "[Pool] refresh_work: PPLNS active, best_share="
+                         << (best.IsNull() ? std::string("null") : best.GetHex())
+                         << " donation_script_len=" << donation_script.size();
 
                 // Debug: log PPLNS distribution
                 {
@@ -2218,7 +2310,7 @@ void MiningInterface::refresh_work()
 
                     // Convert donation script to hex for identification
                     std::string donation_script_hex;
-                    for (unsigned char b : m_donation_script) {
+                    for (unsigned char b : donation_script) {
                         donation_script_hex += HEX[b >> 4];
                         donation_script_hex += HEX[b & 0x0f];
                     }
@@ -2262,7 +2354,8 @@ void MiningInterface::refresh_work()
                         pplns_outputs.push_back(donation_entry);
 
                     pplns_raw_scripts = true;
-                    LOG_INFO << "[Pool] refresh_work: V" << m_cached_share_version
+                    LOG_INFO << "[Pool] refresh_work: V"
+                             << (refresh_pair ? refresh_pair->share_version : m_cached_share_version)
                              << " PPLNS coinbase with "
                              << pplns_outputs.size() << " outputs (donation_last="
                              << found_donation << ")";
@@ -2270,33 +2363,40 @@ void MiningInterface::refresh_work()
 
                 if (!pplns_outputs.empty()) {
                     pplns_valid = true;
+                    pplns_pair = refresh_pair;
                 } else if (best.IsNull()) {
                     // An empty sharechain and no split (the tracker busy at
                     // startup): p2pool's genesis rule, the whole subsidy to
                     // the donation script (as build_connection_coinbase does).
                     static const char* HEX = "0123456789abcdef";
                     std::string donation_hex;
-                    for (unsigned char b : m_donation_script) {
+                    for (unsigned char b : donation_script) {
                         donation_hex += HEX[b >> 4];
                         donation_hex += HEX[b & 0x0f];
                     }
-                    if (!donation_hex.empty()) {
+                    if (!donation_hex.empty() && (!pair_mode || refresh_pair)) {
                         pplns_outputs.push_back({donation_hex, coinbase_value});
                         pplns_raw_scripts = true;
                         pplns_valid = true;
+                        pplns_pair = refresh_pair;
                     }
                 } else {
                     // The tracker is busy: reuse the last valid split when it is
                     // for this same best share at this template's coinbase
                     // value and bits; else no valid split now (its amounts
                     // would not add up to this template's value).
+                    // In pair mode: for this refresh's pair, or with no pair
+                    // the last pair a refresh took (none: no reuse).
                     std::lock_guard<std::mutex> lock(m_work_mutex);
-                    if (cached_pplns_matches(best, coinbase_value, wd.m_data.value("bits", std::string()),
-                                             m_donation_script)
+                    const std::optional<JobSharePair> key_pair = refresh_pair ? refresh_pair : m_refresh_pair;
+                    if ((!pair_mode || key_pair)
+                        && cached_pplns_matches(best, coinbase_value, wd.m_data.value("bits", std::string()),
+                                                donation_script, pair_mode ? &*key_pair : nullptr)
                         && !m_cached_pplns_outputs.empty()) {
                         pplns_outputs = m_cached_pplns_outputs;
                         pplns_raw_scripts = m_cached_raw_scripts;
                         pplns_valid = true;
+                        pplns_pair = key_pair;
                     }
                 }
             }
@@ -2426,11 +2526,20 @@ void MiningInterface::refresh_work()
             m_cached_pplns_value      = coinbase_value;
             m_cached_pplns_bits       = wd.m_data.value("bits", std::string());
             m_cached_pplns_donation   = pplns_donation;
+            m_cached_pplns_pair       = pplns_pair;
         } else {
             // No valid split for this best share and template: the cached
             // pair is another share's or another template's; jobs must not
             // reuse it (they recompute, or are held).
             m_cached_pplns_valid = false;
+        }
+        if (refresh_pair) {
+            // Pair mode: refresh_work is the one writer of the node's
+            // donation script and share version (after start-up), from the
+            // pair it took.
+            m_donation_script      = refresh_pair->donation_script;
+            m_cached_share_version = refresh_pair->share_version;
+            m_refresh_pair         = refresh_pair;
         }
         m_cached_witness_commitment = std::move(witness_commitment);
         m_cached_witness_root       = witness_root;
