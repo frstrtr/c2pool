@@ -19,8 +19,8 @@ if (BUILD_TESTING AND GTest_FOUND)
         ${Boost_LIBRARIES}
     )
     # DISCOVERY_TIMEOUT 60 on every gtest_discover_tests() in this file: PRE_TEST
-    # discovery runs at ctest startup, where the 5s default expired under VM905
-    # oversubscription and failed the ASAN leg before any test ran (#898).
+    # discovery runs at ctest startup, where the 5s default expired under build
+    # host oversubscription and failed the ASAN leg before any test ran (#898).
     gtest_discover_tests(test_dgb_subsidy DISCOVERY_MODE PRE_TEST DISCOVERY_TIMEOUT 60)
 
     # DGB embedded-path coinbasevalue SSOT (forward-only #82 wiring TODO):
@@ -383,7 +383,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # test_dash_pool_rate_head_select.cpp: the dashboard pool-rate HEAD-SELECTION
     # KAT (coin/pool_rate_head_select.hpp) -- verified best-share head verbatim
     # when present, else the tallest RAW chain head so the pool-rate graph
-    # populates on a node running ZERO local miners (contabo/dash.voidbind.com
+    # populates on a node running ZERO local miners (relay-node
     # bootstrap). FOLDED in as a second TU on this already-allowlisted target
     # rather than a standalone executable: a fresh target would need a build.yml
     # --target edit and would trip CI's NOT_BUILT sentinel until it had one
@@ -517,6 +517,20 @@ if (BUILD_TESTING AND GTest_FOUND)
     target_compile_definitions(test_dash_node PRIVATE
         DASH_NODE_HPP_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/impl/dash/node.hpp"
         DASH_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/c2pool/main_dash.cpp")
+
+    # test_dash_round_segment_wiring.cpp: the round segment of each DASH found
+    # block (#1830, impl/dash/round_segment_wiring.hpp). A record site only
+    # reports to the lane's ordered round-record queue; the queue's drain
+    # walks the reports oldest first under the tracker's read guard and
+    # writes after releasing it; a busy tracker and a win's share not held
+    # yet are tried again by a timer; a block without a share has no finder;
+    # every reported block gets a segment. REAL NodeImpl, share chain and
+    # LevelDB; the record sites, the queue and the shutdown drain of
+    # main_dash.cpp through C2POOL_IMPL_DIR. Same harness and link set;
+    # folded in for the same reason.
+    target_sources(test_dash_node PRIVATE test_dash_round_segment_wiring.cpp)
+    target_compile_definitions(test_dash_node PRIVATE
+        C2POOL_IMPL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../src/impl")
 
     # DASH S8 per-miner work-target MODULATION KAT (work.py:308-326 oracle pin):
     # pool-share cap (1.67%) + dust-threshold ease + average_attempts_to_target.
@@ -1577,7 +1591,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # primitives (coin/lane_diag.hpp) plus the two lane-level properties they
     # exist for: the progress throttle never degenerates to a per-block flood,
     # and the stall watchdog fires from a path pump() CANNOT skip (the
-    # 2026-08-04 11-12 minute silent freeze on .211 and contabo, where the
+    # 11-12 minute silent freeze on two live nodes, where the
     # probe sat below the early-return that the freeze itself produced). Also
     # pins masternode-list SOURCE attribution end-to-end through the leg-4
     # event. FOLDED into this EXISTING allowlisted target for the same reason
