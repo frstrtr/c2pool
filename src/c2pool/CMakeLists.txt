@@ -552,7 +552,8 @@ add_test(NAME bip110_m2_workshape_kat COMMAND bip110_m2_workshape_kat)
 # the submit accepted.
 # Also (18r) and (22): the round segments of found blocks (#1830) -- the seams
 # of sharechain_wiring.hpp on the real Node, the sharechain walk against a fake
-# lookup, and the recorder against a fake chain and a LevelDB.
+# lookup, and the recorder against a fake chain and a LevelDB; (23): the
+# ordered round-record queue over a test node and a LevelDB recorder.
 add_executable(bip110_m3_serving_kat
     bip110_m3_serving_kat.cpp
     bip110_relay_template_kat.cpp
