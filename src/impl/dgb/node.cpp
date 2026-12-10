@@ -16,6 +16,7 @@
 #include <impl/dgb/coin/binomial_conf_interval.hpp>
 #include <impl/dgb/coin/share_tx_relay_refs.hpp>  // SSOT: per-share new-tx-ref probe (#905)
 #include <impl/dgb/stored_share_filter.hpp>
+#include <impl/dgb/auto_ratchet_origin.hpp>  // dgb::restored_share_origin
 
 #include <algorithm>
 #include <filesystem>
@@ -1529,7 +1530,10 @@ void NodeImpl::load_persisted_shares()
             std::vector<unsigned char> share_bytes(data.begin() + 8, data.end());
             PackStream ps(share_bytes);
 
-            auto share = dgb::load_share(static_cast<int64_t>(ver), ps, NetService{"database", 0});
+            // The restored marker: the AutoRatchet origin rule counts a share
+            // restored here as no origin (auto_ratchet_origin.hpp).
+            auto share = dgb::load_share(static_cast<int64_t>(ver), ps,
+                                         dgb::restored_share_origin());
             // m_hash is not part of the serialized format — it's computed
             // during share_check validation.  Restore it from the LevelDB key.
             share.ACTION({ obj->m_hash = hash; });

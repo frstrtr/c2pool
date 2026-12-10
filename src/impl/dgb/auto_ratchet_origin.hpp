@@ -13,11 +13,21 @@
 // peer refuses.
 //
 // Origins:
-//  - Self is one origin: every share whose peer_addr has port 0, i.e. every
-//    share that did not arrive from a peer. That covers shares minted here
-//    (NetService{} or 0.0.0.0:0) and shares restored from LevelDB at startup,
-//    which node.cpp loads with NetService{"database", 0}. A share received from
-//    a peer carries that connection's remote endpoint, whose port is never 0.
+//  - Self is one origin: every share minted here, i.e. whose peer_addr has
+//    port 0 (NetService{} or 0.0.0.0:0) and is not the restored marker below.
+//    A share received from a peer carries that connection's remote endpoint,
+//    whose port is never 0.
+//  - A share restored from LevelDB at startup adds no origin, neither self nor
+//    a peer. node.cpp loads it with restored_share_origin() (port 0, address
+//    RESTORED_SHARE_ADDRESS). DGB stores only the shares it received from a
+//    peer (node.cpp processing_shares), never one it minted, so every
+//    restored share arrived from another node; the address it arrived from
+//    was not stored. Counted as self, they would be an origin that nothing in
+//    this run has shown: after a restart, a node whose window holds YES-votes
+//    from one peer only would count 2 origins (the restored shares as self,
+//    plus that peer's new shares) and activate, where before the restart the
+//    same window held it in VOTING. The restored shares still count in the
+//    95% vote.
 //  - Each other origin is one peer IP address. The port is not part of the key,
 //    so a peer that reconnects from a new port counts once.
 //  - Only YES-votes count, the same set the 95% gate counts (desired_version >=
@@ -36,12 +46,14 @@
 //    live_since follows it (advance_live_since).
 //
 // What it allows: a crossing between two operators still activates (each sees
-// its own YES-votes plus the other's relayed ones = 2 origins), after a restart
-// once the other node's shares are stamped past live_since (about 10 minutes). A pool that is one node never
-// activates on its own; it keeps minting the V35 baseline, which every peer
-// accepts. peer_addr is reception metadata, not part of any share's hash, so
-// the guard can only delay this node's own switch to minting V36; it changes
-// no share's validity or work.
+// its own YES-votes plus the other's relayed ones = 2 origins). After a
+// restart the restored shares add no origin: self returns as soon as this node
+// mints a fresh YES share, which counts whatever its timestamp, and the other
+// node once its shares are stamped past live_since (about 10 minutes). A pool
+// that is one node never activates on its own; it keeps minting the V35
+// baseline, which every peer accepts. peer_addr is reception metadata, not
+// part of any share's hash, so the rule can only delay this node's own switch
+// to minting V36; it changes no share's validity or work.
 //
 // Scope (as on LTC and DASH): origins are counted by reception IP address. The
 // rule raises the minimum from 1 origin to 2; it is not an identity check.
@@ -74,16 +86,33 @@ inline int64_t advance_live_since(int64_t current, int64_t wall_now, int64_t ste
     return dated > current ? dated : current;
 }
 
-// Port 0 = not received from a peer (minted here, or restored from LevelDB).
+// The peer_addr of a share restored from LevelDB at startup: node.cpp passes
+// restored_share_origin() to load_share, so the loader and the origin rule
+// read the same value. NetService keeps the address string as given.
+inline constexpr const char* RESTORED_SHARE_ADDRESS = "database";
+
+inline NetService restored_share_origin()
+{
+    return NetService{RESTORED_SHARE_ADDRESS, 0};
+}
+
+// Restored from LevelDB at startup: port 0 and the restored address.
+inline bool is_restored_origin(const NetService& peer_addr)
+{
+    return peer_addr.port() == 0 && peer_addr.address() == RESTORED_SHARE_ADDRESS;
+}
+
+// Minted here: port 0 (not received from a peer) and not restored.
 inline bool is_self_origin(const NetService& peer_addr)
 {
-    return peer_addr.port() == 0;
+    return peer_addr.port() == 0 && !is_restored_origin(peer_addr);
 }
 
 // Distinct origins of the YES-votes in a window: self once, plus each distinct
-// peer IP address among the shares stamped at or after live_since. The caller
-// adds the peer_addr and m_timestamp of every share it counts as a YES-vote,
-// over the same shares the vote percentage reads.
+// peer IP address among the shares stamped at or after live_since. A restored
+// share adds none. The caller adds the peer_addr and m_timestamp of every
+// share it counts as a YES-vote, over the same shares the vote percentage
+// reads.
 class YesVoteOrigins
 {
 public:
@@ -91,6 +120,8 @@ public:
 
     void add(const NetService& peer_addr, int64_t share_timestamp)
     {
+        if (is_restored_origin(peer_addr))
+            return;
         if (is_self_origin(peer_addr))
             self_ = true;
         else if (share_timestamp >= live_since_)

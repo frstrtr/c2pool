@@ -39,7 +39,7 @@ constexpr int64_t TARGET = 36;
 
 const NetService SELF_DEFAULT{};                 // minted here
 const NetService SELF_ZERO{"0.0.0.0", 0};        // minted here
-const NetService RESTORED{"database", 0};        // node.cpp LevelDB reload
+const NetService RESTORED = dgb::restored_share_origin();  // LevelDB reload
 const NetService PEER_A{"203.0.113.7", 5024};
 const NetService PEER_A_PORT2{"203.0.113.7", 51234};
 const NetService PEER_B{"198.51.100.9", 5024};
@@ -223,17 +223,41 @@ TEST(DgbYesVoteOrigins, EmptyIsZero)
     EXPECT_EQ(o.count(), 0);
 }
 
+// Both markers of a share minted here are one self origin. The restored
+// marker is not self: it is port 0 with the restored address.
 TEST(DgbYesVoteOrigins, SelfMarkersCollapseToOneOrigin)
 {
     dgb::YesVoteOrigins o(100);
     o.add(SELF_DEFAULT, 200);
     o.add(SELF_ZERO, 200);
-    o.add(RESTORED, 200);
     EXPECT_EQ(o.count(), 1);
     EXPECT_TRUE(dgb::is_self_origin(SELF_DEFAULT));
     EXPECT_TRUE(dgb::is_self_origin(SELF_ZERO));
-    EXPECT_TRUE(dgb::is_self_origin(RESTORED));
+    EXPECT_FALSE(dgb::is_self_origin(RESTORED));
     EXPECT_FALSE(dgb::is_self_origin(PEER_A));
+
+    EXPECT_EQ(RESTORED.port(), 0);
+    EXPECT_EQ(RESTORED.address(), "database");
+    EXPECT_TRUE(dgb::is_restored_origin(RESTORED));
+    EXPECT_FALSE(dgb::is_restored_origin(SELF_DEFAULT));
+    EXPECT_FALSE(dgb::is_restored_origin(SELF_ZERO));
+    EXPECT_FALSE(dgb::is_restored_origin(PEER_A));
+    EXPECT_FALSE(dgb::is_restored_origin(NetService{"database", 5024}));
+}
+
+// A share restored from LevelDB adds no origin, whatever its stamp: not self,
+// and not a peer before, at or after live_since.
+TEST(DgbYesVoteOrigins, RestoredOnlyIsZeroOrigins)
+{
+    dgb::YesVoteOrigins o(100);
+    o.add(RESTORED, 1);
+    o.add(RESTORED, 100);
+    o.add(RESTORED, 200);
+    EXPECT_EQ(o.count(), 0);
+    o.add(SELF_DEFAULT, 1);
+    EXPECT_EQ(o.count(), 1);
+    o.add(RESTORED, 300);
+    EXPECT_EQ(o.count(), 1);
 }
 
 TEST(DgbYesVoteOrigins, PeerIsKeyedByIpNotPort)
@@ -282,13 +306,31 @@ TEST_F(DgbRatchetOrigin, SelfAuthoredSupermajorityStaysVoting)
     expect_voting(run(tip));
 }
 
-TEST_F(DgbRatchetOrigin, MintedAndRestoredSharesAreOneOrigin)
+// Shares restored from LevelDB add no origin, whatever their stamp; with this
+// node's own mints the window is one origin.
+TEST_F(DgbRatchetOrigin, RestoredSharesAddNoOrigin)
 {
     const uint256 tip = build_window([](int i) {
-        switch (i % 3) {
+        switch (i % 4) {
         case 0:  return Vote{TARGET, RESTORED, EARLIER};
-        case 1:  return Vote{TARGET, SELF_ZERO};
+        case 1:  return Vote{TARGET, RESTORED};
+        case 2:  return Vote{TARGET, SELF_ZERO};
         default: return Vote{TARGET, SELF_DEFAULT};
+        }
+    });
+    expect_voting(run(tip));
+}
+
+// After a restart: DGB stores only the shares it received, so the restored
+// shares came from other nodes and are no origin, neither self nor a peer,
+// whatever their stamp. One live peer on top is one origin.
+TEST_F(DgbRatchetOrigin, RestoredSharesPlusOnePeerStayVoting)
+{
+    const uint256 tip = build_window([](int i) {
+        switch (i % 4) {
+        case 1:  return Vote{TARGET, RESTORED, EARLIER};
+        case 3:  return Vote{TARGET, RESTORED};
+        default: return Vote{TARGET, PEER_A};
         }
     });
     expect_voting(run(tip));
@@ -407,12 +449,18 @@ TEST_F(DgbRatchetOrigin, TwoOperatorCrossingActivates)
     expect_activated(run(tip));
 }
 
-TEST_F(DgbRatchetOrigin, RestoredSharesPlusOnePeerActivate)
+// After a restart, restored shares plus one live peer stay in VOTING; self
+// returns with this node's first fresh YES share, which counts whatever its
+// stamp (here before live_since), and with the live peer that is two origins.
+TEST_F(DgbRatchetOrigin, RestoredPlusSelfPlusPeerActivates)
 {
-    const uint256 tip = build_window([](int i) {
+    uint256 tip = build_window([](int i) {
         return (i % 2) ? Vote{TARGET, RESTORED, EARLIER} : Vote{TARGET, PEER_A};
     });
-    expect_activated(run(tip));
+    dgb::AutoRatchet ar("", TARGET, BASE);
+    expect_voting(run(ar, tracker_, tip));
+    tip = build(1, [](int) { return Vote{TARGET, SELF_DEFAULT, RECENT}; });
+    expect_activated(run(ar, tracker_, tip));
 }
 
 TEST_F(DgbRatchetOrigin, TwoPeersActivate)
