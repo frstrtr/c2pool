@@ -600,6 +600,10 @@ if (BUILD_TESTING AND GTest_FOUND)
         broadcast_lock_discipline_test.cpp
         broadcast_tx_completeness_test.cpp
         build_stops_test.cpp
+        # chain_generation_paths_test.cpp: the LTC paths that change the share
+        # chains (add, verified add, drop tails, head GC, bad-share removal,
+        # clear_unowned) change their generation(), on that chain only.
+        chain_generation_paths_test.cpp
         chain_topology_endpoints_kat_test.cpp
         chain_walk_window_test.cpp
         clean_drop_tails_test.cpp
