@@ -12,6 +12,7 @@
 #include <pool/node.hpp>
 #include <pool/sharechain_node.hpp>
 #include <pool/protocol.hpp>
+#include <pool/share_download.hpp>     // shared downloader helpers (build_stops)
 #include <core/message.hpp>
 #include <core/tx_advertiser.hpp>
 #include <core/reply_matcher.hpp>
@@ -25,6 +26,7 @@
 #include <chrono>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <random>
 #include <thread>
@@ -98,6 +100,9 @@ protected:
     //   IO thread writes: unique_lock(try_to_lock)       — non-blocking, queue if busy
     boost::asio::thread_pool m_think_pool{1};
     std::atomic<bool> m_think_running{false};
+    // run_think() compute phases finished (the lock released, the IO phase
+    // posted but not necessarily run).
+    std::atomic<uint64_t> m_think_computed{0};
     std::atomic<bool> m_clean_running{false};
     mutable std::shared_mutex m_tracker_mutex;
 
@@ -150,11 +155,40 @@ protected:
             }
         } catch (...) { /* display-only; leave 0 on any transient */ }
 
-        std::lock_guard<std::mutex> lock(m_snapshot_mutex);
-        m_snapshot = s;
+        {
+            std::lock_guard<std::mutex> lock(m_snapshot_mutex);
+            m_snapshot = s;
+        }
+        publish_best_decision();
+    }
+    /// Compute thread, exclusive tracker lock held, right after
+    /// m_best_share_hash is set (publish_snapshot, and clean_tracker's Step 1
+    /// before its long prune under the same lock): best_share_hash()'s busy
+    /// fallback moves to the new decision, so a reader during the prune does
+    /// not get the previous best share.
+    void publish_best_decision() { (void)best_share_hash_and_publish(); }
+    /// The constructor, right after load_persisted_shares(): publish the
+    /// loaded chain's elected best share (its best verified head) before any
+    /// reader runs. While the first think holds the tracker lock, a job built
+    /// meanwhile gets it from best_share_hash()'s busy fallback, not ZERO.
+    void publish_loaded_best()
+    {
+        std::shared_lock<std::shared_mutex> lock(m_tracker_mutex);
+        publish_best_decision();
     }
     mutable std::mutex m_snapshot_mutex;
     TrackerSnapshot m_snapshot;
+    // The last VERIFIED best share best_share_hash() computed under the
+    // tracker lock (the compute thread at each best-share decision,
+    // publish_best_decision, or a reader under the shared lock); null when
+    // the last answer was not a verified head. What best_share_hash()
+    // returns while the lock is busy. Guarded by m_snapshot_mutex.
+    uint256 m_published_best;
+    // m_peers is IO-thread-owned and not under the tracker lock; this mirror
+    // lets best_share_hash() (any thread) ask "any peers?" without touching
+    // the map. Stored by publish_peer_info_snapshot(), which runs at every
+    // peer add and remove.
+    std::atomic<size_t> m_peer_count{0};
 
     // ── Lock-free peer-info snapshot (display-only) ──────────────────────
     // m_peers / m_outbound_addrs are IO-thread-owned with NO lock; the
@@ -166,7 +200,8 @@ protected:
     // (publish_peer_info_snapshot, at every peer add/remove + the think
     // IO-phase for uptime freshness) and get_peer_info_json returns this copy
     // lock-free — it NEVER touches the live maps. Guarded by the existing
-    // m_snapshot_mutex (held only for the swap; never nested with the tracker).
+    // m_snapshot_mutex (held only for the swap; a leaf: it may be taken under
+    // the tracker lock, never the other way round).
     nlohmann::json m_peer_info_snapshot = nlohmann::json::array();
 
     // Identity of the compute thread (m_think_pool's single thread).
@@ -255,6 +290,7 @@ public:
         std::string net_name = sharechain_net_name(config->m_regtest, config->m_testnet);
         m_storage = std::make_unique<c2pool::storage::SharechainStorage>(net_name);
         load_persisted_shares();
+        publish_loaded_best();
 
         // Wire up verified-hash persistence callback (p2pool known_verified pattern)
         m_tracker.m_on_share_verified = [this](const uint256& hash) {
@@ -394,6 +430,7 @@ public:
                 {"web_port", 0}
             });
         }
+        m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(m_snapshot_mutex);
         m_peer_info_snapshot = std::move(arr);
     }
@@ -461,16 +498,43 @@ public:
     /// Recursively fetches parents until the chain is connected or CHAIN_LENGTH reached.
     void download_shares(peer_ptr peer, const uint256& target_hash);
 
-    /// Return the best VERIFIED share head for work/template selection, or
-    /// uint256::ZERO when no verified chain exists yet and peers are connected
-    /// (so work never builds on a MAX_TARGET head).  NOT for the wire advert —
-    /// use advertised_best_share() there.
+    /// Share-chain membership as an IO-thread handler may read it: under the
+    /// tracker lock taken with try_to_lock, never blocking. nullopt while the
+    /// compute thread holds the lock, counted in m_io_chain_busy (logged every
+    /// 100th). The compute thread, which holds the lock, reads directly.
+    std::optional<bool> io_chain_contains(const uint256& hash);
+    /// A peer's advertised best share is held: false when it is not in the
+    /// chain or the chain cannot be read now (the download path runs).
+    bool peer_best_share_held(const uint256& best);
+    /// A share reply asks for the oldest share's parent: only when the chain
+    /// can be read and lacks it. A busy tracker asks for no parent this cycle.
+    bool reply_should_ask_parent(const uint256& oldest_parent);
+
+    /// The best share to build work on: think()'s best when it is verified,
+    /// else the best verified head by work, else ZERO (peers connected, no
+    /// verified chain yet: work never builds on a MAX_TARGET head) or the
+    /// tallest raw head (genesis, no peers).  NOT for the wire advert — use
+    /// advertised_best_share() there.
+    /// It reads the tracker, so it keeps the reader discipline of
+    /// m_tracker_mutex: on the compute thread directly (the exclusive lock is
+    /// held), elsewhere under a shared try-lock; while the lock is busy, the
+    /// last verified best share published under the lock (ZERO if none). It
+    /// used to read the tracker with no lock from the IO thread (every
+    /// stratum job build), racing think()'s verified.add and its
+    /// m_best_share_hash (the LTC fix, #2150).
     uint256 best_share_hash();
+    /// The same for a caller that already holds the tracker lock through
+    /// `held` (a std::shared_mutex must not be locked twice by one thread);
+    /// a failed guard gets the published value.
+    uint256 best_share_hash(const TrackerReadGuard& held);
 
     /// Head advertised to peers (version handshake + re-advertisement ONLY).
     /// Returns our tallest RAW chain head so a connecting peer always learns we
     /// have a chain and pulls it; unlike best_share_hash() it does not collapse
-    /// to ZERO once peers exist.  Root-2 genesis-null-advert fix.
+    /// to ZERO once peers exist.  Root-2 genesis-null-advert fix.  Reads the
+    /// tracker under the same discipline; while the lock is busy, the
+    /// published verified best share (the re-advert timer and the next
+    /// best-share change push the head once the lock is free).
     uint256 advertised_best_share();
 
     /// Load persisted shares from LevelDB storage into the tracker.
@@ -633,6 +697,14 @@ public:
     /// Triggers immediate work update for all stratum miners.
     void set_on_best_share_changed(std::function<void()> fn) { m_on_best_share_changed = std::move(fn); }
 
+    /// Called on the IO thread, no lock held, after the share chain's depth
+    /// at the best may have changed: the best share changed (think, or a
+    /// clean pass), or a clean pass dropped tails with the best unchanged.
+    /// main_btc samples the share-version ratchet here (RatchetEntry::tick),
+    /// so a node that builds no jobs still counts the best's heights, and a
+    /// pruned chain's lowered depth is seen before the next share raises it.
+    void set_on_share_chain_sample(std::function<void()> fn) { m_on_share_chain_sample = std::move(fn); }
+
     /// Callback to get local hashrate from stratum server (H/s)
     void set_local_hashrate_fn(std::function<double()> fn) { m_local_hashrate_fn = std::move(fn); }
 
@@ -684,6 +756,7 @@ protected:
     std::map<std::string, int> m_banscores;
     std::function<void(const uint256&)> m_on_bestblock;
     std::function<void()> m_on_best_share_changed;
+    std::function<void()> m_on_share_chain_sample;
     std::function<double()> m_local_hashrate_fn;
     std::function<LocalRateStats()> m_local_rate_stats_fn;
     std::function<std::vector<std::pair<std::string, uint64_t>>()> m_current_pplns_fn;
@@ -695,6 +768,12 @@ protected:
     std::atomic<uint64_t> m_broadcast_reached_send{0};
     std::set<uint256> m_rejected_share_hashes; // shares rejected by peers — never re-broadcast
     std::set<uint256> m_downloading_shares;   // hashes currently being fetched
+    // Busy tracker counts (try_to_lock misses on the IO thread), so the cost
+    // shows as a number on a live node: a download abandoned because think()
+    // held the lock while its stops were built, and a share-chain read
+    // deferred (io_chain_contains).
+    std::atomic<uint64_t> m_stops_lock_busy{0};
+    std::atomic<uint64_t> m_io_chain_busy{0};
 
     // Serve requested ancestor shares from the persistent LevelDB store instead
     // of the hot in-memory tracker. Used by handle_get_share on the two paths
@@ -777,8 +856,20 @@ protected:
     // Block depth function for chain scoring (set via set_block_rel_height_fn)
     block_rel_height_fn_t m_block_rel_height_fn;
 
-    // Cached best share hash from the most recent think() cycle
+    // Cached best share hash from the most recent think() cycle (written by
+    // the compute thread under the exclusive tracker lock)
     uint256 m_best_share_hash;
+    // best_share_hash()'s election; the tracker lock is held (either mode).
+    // `verified`: the answer is a verified head.
+    uint256 best_share_hash_locked(bool& verified);
+    // best_share_hash_locked(), publishing a verified answer (or clearing the
+    // published value) for the busy fallback; the tracker lock is held.
+    uint256 best_share_hash_and_publish();
+    uint256 published_best_share() const
+    {
+        std::lock_guard<std::mutex> lock(m_snapshot_mutex);
+        return m_published_best;
+    }
 
     // ── Restart-reorg supersede hint (see share_tracker.hpp SupersedeHint) ──
     // From the last think()/clean cycle. When active it names a genuine

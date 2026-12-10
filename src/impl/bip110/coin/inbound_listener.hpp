@@ -54,6 +54,7 @@
 #include <boost/asio.hpp>
 
 #include <core/log.hpp>
+#include <core/log_text.hpp>
 #include <core/timer.hpp>
 #include <core/random.hpp>
 #include <core/core_util.hpp>
@@ -291,8 +292,8 @@ public:
         try {
             result = m_handler.parse(rmsg);
         } catch (const std::exception& e) {
-            LOG_DEBUG_OTHER << "[" << m_label << "] parse(" << rmsg->m_command
-                            << ") from " << session->remote_key() << ": " << e.what();
+            LOG_DEBUG_OTHER << "[" << m_label << "] parse(" << core::log_text(rmsg->m_command)
+                            << ") from " << session->remote_key() << ": " << core::log_text(e.what(), 512);
             return;   // unknown/garbled command — ignore, keep the connection
         }
 
@@ -406,7 +407,7 @@ private:
 
         LOG_INFO << "[" << m_label << "] inbound version from " << session->remote_key()
                  << " services=0x" << std::hex << msg->m_services << std::dec
-                 << " subver=" << msg->m_subversion
+                 << " subver=" << core::log_text(msg->m_subversion)
                  << " start_height=" << msg->m_start_height;
 
         // Knots SeenLocal(): the dialer's version.addr_to is the address it dialed
@@ -422,7 +423,7 @@ private:
         if (!(msg->m_services & COIN_NODE_BLAKE2B)) {
             LOG_INFO << "[" << m_label << "] REJECT inbound " << session->remote_key()
                      << " — no NODE_BLAKE2B (services=0x" << std::hex << msg->m_services
-                     << std::dec << " subver=" << msg->m_subversion << "); not a fork peer";
+                     << std::dec << " subver=" << core::log_text(msg->m_subversion) << "); not a fork peer";
             session->drop("peer lacks NODE_BLAKE2B");
             return;
         }
@@ -470,7 +471,7 @@ private:
         session->set_handshake_complete();
         session->stop_handshake_timer();
         LOG_INFO << "[" << m_label << "] inbound handshake complete " << session->remote_key()
-                 << " subver=" << session->peer_subver();
+                 << " subver=" << core::log_text(session->peer_subver());
 
         // Knots MaybeSendAddr self-announce: push our reachable IP:listen-port +
         // NODE_BLAKE2B so this dialer banks + gossips us onward. This is the

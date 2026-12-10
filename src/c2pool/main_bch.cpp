@@ -100,6 +100,11 @@ void print_banner(const char* argv0)
         << "  --peer HOST:PORT          explicit BCHN coin-network peer to dial. No\n"
         << "                            default -- a public deploy must set this or\n"
         << "                            --coin-p2p-discover (never a hardcoded LAN IP).\n"
+        << "  --coin-p2p-exclusive      the coin peer pool dials only the --peer pin\n"
+        << "                            (default: the pin, kept connected outside the\n"
+        << "                            target, and up to 20 peers from the peer\n"
+        << "                            manager; a won block goes to all;\n"
+        << "                            --regtest: the pin only unless --coin-p2p-discover)\n"
         << "  --coin-p2p-discover       network-standalone discovery: reach the BCH\n"
         << "                            network via a scored, group-diverse CoinAddrMan\n"
         << "                            peer set bootstrapped from DNS/fixed/HTTP seeds\n"
@@ -739,6 +744,7 @@ int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
              const std::string& node_owner_address,
              bool coin_p2p_discover,
              uint32_t abla_backfill_kbps,
+             bool coin_p2p_exclusive,
              bool explorer_enabled)
 {
     bch::PoolConfig::is_testnet = testnet;
@@ -834,7 +840,7 @@ int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
                               stratum_addr, stratum_port, testnet || testnet4 || regtest, regtest,
                               http_addr, http_port, sharechain_addnodes.size(),
                               dev_donation, node_owner_fee, node_owner_address,
-                              coin_p2p_discover, abla_backfill_kbps, explorer_enabled);
+                              coin_p2p_discover, abla_backfill_kbps, coin_p2p_exclusive, explorer_enabled);
     } catch (const std::exception& e) {
         std::cout << "[pool] FATAL: " << e.what() << "\n";
         return 1;
@@ -874,6 +880,7 @@ int main(int argc, char** argv)
     std::string host;
     uint16_t port = 8333;   // default coin P2P port (mainnet); --testnet/4/regtest + --peer override it
     bool coin_p2p_discover = false;   // --coin-p2p-discover: CoinAddrMan-backed network-standalone coin-peer discovery (no explicit --peer needed)
+    bool coin_p2p_exclusive = false;  // --coin-p2p-exclusive: the coin peer pool dials the --peer pin only
     bool explorer_enabled = true;     // --explorer (default on) / --no-explorer: /api/explorer, direct local requests only
     uint32_t max_seconds = 600;
     std::string settings_path;       // --settings PATH (M0b; empty => default probe)
@@ -924,6 +931,7 @@ int main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--with-peer-verify") == 0) want_with_peer_verify = true;
         else if (std::strcmp(argv[i], "--pool") == 0)     want_pool = true;
         else if (std::strcmp(argv[i], "--coin-p2p-discover") == 0) coin_p2p_discover = true;
+        else if (std::strcmp(argv[i], "--coin-p2p-exclusive") == 0) coin_p2p_exclusive = true;
         else if (std::strcmp(argv[i], "--explorer") == 0)    explorer_enabled = true;
         else if (std::strcmp(argv[i], "--no-explorer") == 0) explorer_enabled = false;
         else if (std::strcmp(argv[i], "--regtest") == 0)  { regtest = true; testnet = true; port = 18444; }
@@ -1117,6 +1125,7 @@ int main(int argc, char** argv)
             }
         }
         if (rc.file_set("coin_p2p.discover") && rc.get_string("coin_p2p.discover").value_or("") == "true") coin_p2p_discover = true;
+        if (rc.file_set("coin_p2p.exclusive") && rc.get_string("coin_p2p.exclusive").value_or("") == "true") coin_p2p_exclusive = true;
         if (rc.file_set("embedded.anchor")) anchor_height = static_cast<uint32_t>(rc.get_i64("embedded.anchor").value_or(anchor_height));
         if (rc.file_set("embedded.abla_backfill_kbps"))
             abla_backfill_kbps = clamp_backfill_kbps(
@@ -1147,9 +1156,33 @@ int main(int argc, char** argv)
     // returned (the golden gate + help paths must still exit 0 with no --peer).
     // --pool accepts discovery; the single-peer --ibd / --with-peer-verify
     // harnesses require an explicit --peer (discovery does not apply there).
+    // --coin-p2p-exclusive (the coin peer pool dials the pin only) needs --peer.
     if (want_pool && host.empty() && !coin_p2p_discover) {
         std::cerr << "error: no coin peer configured: pass --peer HOST:PORT or --coin-p2p-discover\n";
         return 1;
+    }
+    if (want_pool && coin_p2p_exclusive && (host.empty() || port == 0)) {
+        std::cerr << "error: --coin-p2p-exclusive needs an explicit --peer HOST:PORT\n";
+        return 1;
+    }
+    if (want_pool && coin_p2p_exclusive && coin_p2p_discover) {
+        std::cerr << "error: --coin-p2p-exclusive (the --peer pin only) and --coin-p2p-discover"
+                     " exclude each other\n";
+        return 1;
+    }
+    // A pin must be a dialable address: 0.0.0.0:0 means no pin; an
+    // unspecified address with a port is refused.
+    if (port != 0 && !host.empty()) {
+        boost::system::error_code aec;
+        std::string h = host;
+        if (h.size() > 2 && h.front() == '[' && h.back() == ']')
+            h = h.substr(1, h.size() - 2);
+        const auto a = boost::asio::ip::make_address(h, aec);
+        if (!aec && a.is_unspecified()) {
+            std::cerr << "error: --peer " << host << ":" << port
+                      << " is not a dialable address (0.0.0.0:0 = no pin)\n";
+            return 1;
+        }
     }
     if ((want_ibd || want_with_peer_verify) && host.empty()) {
         std::cerr << "error: --ibd/--with-peer-verify require an explicit --peer HOST:PORT\n";
@@ -1176,7 +1209,7 @@ int main(int argc, char** argv)
         return run_pool(host, port, testnet, testnet4, regtest, anchor_height, stratum_addr, stratum_port, rpc_conf,
                         http_addr, http_port, sharechain_addnodes,
                         dev_donation, node_owner_fee, node_owner_address, coin_p2p_discover,
-                        abla_backfill_kbps, explorer_enabled);
+                        abla_backfill_kbps, coin_p2p_exclusive, explorer_enabled);
 
     if (want_with_peer_verify)
         return run_with_peer_verify(host, port, testnet, max_seconds);
