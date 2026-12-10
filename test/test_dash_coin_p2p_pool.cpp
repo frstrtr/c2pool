@@ -3412,9 +3412,11 @@ void expect_no_block_service_disconnect(uint64_t svc)
     EXPECT_EQ(rig.client.peer_session(a.to_string()), nullptr) << what;
     EXPECT_EQ(rig.client.connected_peer_count(), 0u) << what;
     EXPECT_TRUE(rig.client.rotation_cooled_for_test(a.to_string())) << what;
-    rig.fake_now = at + CoinClient<dash::Config>::NO_BLOCK_SERVICE_BACKOFF_SEC - 1;
+    // 1800 s, as a number: the symbol alone would follow any change to it.
+    EXPECT_EQ(CoinClient<dash::Config>::NO_BLOCK_SERVICE_BACKOFF_SEC, 1800) << what;
+    rig.fake_now = at + 1800 - 1;
     EXPECT_TRUE(rig.client.rotation_cooled_for_test(a.to_string())) << what;
-    rig.fake_now = at + CoinClient<dash::Config>::NO_BLOCK_SERVICE_BACKOFF_SEC;
+    rig.fake_now = at + 1800;
     EXPECT_FALSE(rig.client.rotation_cooled_for_test(a.to_string())) << what;
 
     // A peer that serves blocks is the first primary.
@@ -4068,6 +4070,71 @@ TEST(DashCoinP2PServiceFlags, verack_after_version_completes_the_handshake)
     EXPECT_TRUE(rig.is_primary(a));
     rig.client.handle(p2p::message_ping::make_raw(0x78), a);
     EXPECT_EQ(rig.count(a, "pong"), 1u);
+}
+
+// A second version between the version and the verack is ignored like one
+// after the verack: Dash Core's check is pfrom.nVersion != 0
+// (net_processing.cpp:3944-3948), and nVersion is set when the first version
+// is accepted, not at the verack. No misbehaviour, never the service check,
+// no second verack, and nothing about the peer changes.
+TEST(DashCoinP2PServiceFlags, second_version_before_the_verack_is_ignored)
+{
+    ServiceRig rig;
+    const NetService a = PoolRig::peer_addr(1);
+    rig.client.attach_peer_for_test(a);
+    rig.client.handle(rig.version_msg(1000, "/Dash Core:24.0.5/", SVC_NETWORK), a);
+    ASSERT_EQ(rig.count(a, "verack"), 1u);
+    const PeerSession* s = rig.client.peer_session(a.to_string());
+    ASSERT_NE(s, nullptr);
+    ASSERT_FALSE(s->handshake.complete()) << "between the version and the verack";
+    const uint32_t version = s->version;
+
+    rig.client.handle(p2p::message_version::make_raw(
+                          70231, /*services=*/0, 1234567890ull,
+                          addr_t{0, NetService{"127.0.0.1", 19999}},
+                          addr_t{0, NetService{"127.0.0.1", 19999}},
+                          0x99ull, "/Other:9.9/", /*height=*/9999),
+                      a);
+    EXPECT_FALSE(rig.flagged(a)) << "the second version never reaches the service check";
+    EXPECT_EQ(s->services, SVC_NETWORK);
+    EXPECT_EQ(s->version, version);
+    EXPECT_EQ(s->subver, "/Dash Core:24.0.5/");
+    EXPECT_EQ(s->start_height, 1000u);
+    EXPECT_EQ(s->misbehavior, 0);
+    EXPECT_EQ(rig.count(a, "verack"), 1u) << "no second verack";
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 0u);
+
+    rig.client.handle(p2p::message_verack::make_raw(), a);
+    EXPECT_TRUE(rig.handshaked(a));
+    EXPECT_TRUE(rig.is_primary(a));
+    EXPECT_EQ(rig.client.best_peer_height(), 1000u);
+}
+
+// A message before the version does not extend the pre-handshake deadline
+// (CONNECT_TIMEOUT_SEC, 10 s from the attach): Dash Core ignores it
+// (net_processing.cpp:4186-4190). The peer is removed at the deadline set when
+// it was attached.
+TEST(DashCoinP2PServiceFlags, a_message_before_the_version_does_not_extend_the_handshake_deadline)
+{
+    ServiceRig rig;
+    const NetService a = PoolRig::peer_addr(1);
+    rig.client.attach_peer_for_test(a);
+    const PeerSession* s = rig.client.peer_session(a.to_string());
+    ASSERT_NE(s, nullptr);
+    const int64_t deadline = s->handshake_deadline;
+    EXPECT_EQ(deadline, rig.fake_now + 10);
+
+    rig.fake_now = deadline - 1;
+    rig.client.handle(p2p::message_ping::make_raw(0x79), a);
+    rig.client.handle(p2p::message_verack::make_raw(), a);
+    EXPECT_EQ(s->handshake_deadline, deadline) << "not extended";
+    rig.client.tick_for_test();
+    ASSERT_NE(rig.client.peer_session(a.to_string()), nullptr) << "1 s before the deadline";
+
+    rig.fake_now = deadline;
+    rig.client.tick_for_test();
+    EXPECT_EQ(rig.client.peer_session(a.to_string()), nullptr)
+        << "removed at the deadline set at the attach";
 }
 
 // ── wire framing: a command arrives NUL padded ───────────────────────────

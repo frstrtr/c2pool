@@ -606,6 +606,38 @@ TEST(DashHeaderChainIbd, NoTipOrAStubTipIsInitialBlockDownload) {
     EXPECT_TRUE(stub.is_initial_block_download());
 }
 
+// A tip that does not run through the fast-start anchor is in the initial
+// block download whatever its time: the anchor rule stands in for Core's
+// minimum chain work term (validation.cpp:1995-1997). A --dash-header-checkpoint
+// tip (set_dynamic_checkpoint) holds no parent, so it does not run through the
+// anchor. The clock is set below the max tip age, so the time term passes on a
+// synthetic tip (time 0) and only the anchor term decides; the anchor itself,
+// as the tip, is the control.
+TEST(DashHeaderChainIbd, ATipNotThroughTheAnchorIsInitialBlockDownload) {
+    auto params = make_easy_test_params();
+    DashChainParams::Checkpoint cp{};
+    cp.height = 1000;
+    cp.hash.SetHex("00000000000000000000000000000000000000000000000000000000000000cc");
+    params.fast_start_checkpoint = cp;
+    constexpr int64_t kEarlyClock = 1000;   // < IBD_MAX_TIP_AGE_SEC: time 0 is not too old
+
+    HeaderChain at_anchor(params, /*db_path=*/"");
+    set_test_clock(at_anchor, kEarlyClock);
+    ASSERT_TRUE(at_anchor.init());
+    ASSERT_EQ(at_anchor.height(), 1000u);
+    EXPECT_FALSE(at_anchor.is_initial_block_download()) << "the anchor runs through itself";
+
+    uint256 off_tip;
+    off_tip.SetHex("00000000000000000000000000000000000000000000000000000000000000dd");
+    HeaderChain off(params, /*db_path=*/"");
+    set_test_clock(off, kEarlyClock);
+    ASSERT_TRUE(off.init());
+    off.set_dynamic_checkpoint(1100, off_tip);
+    ASSERT_EQ(off.height(), 1100u);
+    EXPECT_TRUE(off.is_initial_block_download()) << "the tip does not run through the anchor";
+    EXPECT_TRUE(off.is_initial_block_download()) << "nothing is latched while in IBD";
+}
+
 // getbestblockhash and getblockchaininfo are served by one backend, so they
 // can never report different tips.
 TEST(DashChainRpc, BestBlockHashAgreesWithChainInfo) {
