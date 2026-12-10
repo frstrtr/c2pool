@@ -1452,6 +1452,13 @@ if (BUILD_TESTING AND GTest_FOUND)
         # #961 door), through the work source, a real producer job + mint
         # rebuild, and a real StratumServer on loopback.
         test_dash_mint_payout_from_job.cpp
+        # test_dash_template_source_arm.cpp (D-DASH.1): the served template
+        # arm on /local_stats, /web/currency_info and /api/node_topology,
+        # published by the REAL resource_template_now (dashd arm, embedded
+        # arm, GBT-xcheck swap, no-work, sourcing exception) plus source
+        # guards over work_source.cpp, main_dash.cpp and dashboard.html.
+        # Here, not in test_dash_node, because it links dash_stratum.
+        test_dash_template_source_arm.cpp
         ${CMAKE_SOURCE_DIR}/src/impl/dash/coin/zmq_tip_notify.cpp)
     target_link_libraries(test_dash_stratum_work_source PRIVATE
         GTest::gtest_main GTest::gtest
@@ -1462,7 +1469,8 @@ if (BUILD_TESTING AND GTest_FOUND)
     target_link_libraries(test_dash_stratum_work_source PRIVATE c2pool_payout c2pool_hashrate c2pool_merged_mining)  # OBJECT-lib SCC direct-naming (#22/#39)
     target_compile_definitions(test_dash_stratum_work_source PRIVATE
         DASH_WORK_SOURCE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/impl/dash/stratum/work_source.cpp"
-        DASH_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/c2pool/main_dash.cpp")
+        DASH_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/c2pool/main_dash.cpp"
+        DASHBOARD_HTML_PATH="${CMAKE_SOURCE_DIR}/web-static/dashboard.html")
     # One BLS mode per binary: with the backend in the build, work_source.cpp
     # (dash_stratum) and this target's own TUs must all be backend-mode
     # (DashBlsModeGuard.StratumObjectsShareTheBuildsBlsMode).
