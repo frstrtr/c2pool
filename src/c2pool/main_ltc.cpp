@@ -7891,7 +7891,30 @@ int main(int argc, char* argv[]) {
                             }
                         }
                     }
-                    const uint256 desired_target = ltc::stratum::job_desired_share_target(target_in);
+                    const uint256 rate_desired_target = ltc::stratum::job_desired_share_target(target_in);
+                    // Stale-tip serve clamp (p2pool-merged-v36 work.py get_work
+                    // :3077, _clamp_stale_tip_serve_target :2157): while the
+                    // prev share's timestamp is more than 600 s behind the
+                    // wall clock, the job asks for at most 4x that share's
+                    // target. It only hardens the request: both
+                    // compute_share_target calls (here and in
+                    // ref_hash_chain_position) take this one target, and no
+                    // share check changes.
+                    const auto job_tip = ltc::stratum::serve_tip(guard->chain, frozen_prev_share);
+                    const double serve_now = ltc::stratum::serve_clock_now();
+                    const uint256 desired_target = ltc::stratum::clamp_stale_tip_serve_target(
+                        rate_desired_target, job_tip, serve_now);
+                    if (desired_target != rate_desired_target) {
+                        // Once per prev share.
+                        static std::atomic<uint64_t> stale_tip_logged{0};
+                        const uint64_t prev_key = frozen_prev_share.GetLow64();
+                        if (stale_tip_logged.exchange(prev_key) != prev_key)
+                            LOG_INFO << "[STALE-TIP] prev=" << frozen_prev_share.GetHex().substr(0, 16)
+                                     << " age=" << static_cast<int64_t>(serve_now - static_cast<double>(job_tip->timestamp))
+                                     << "s: job target capped at " << ltc::stratum::STALE_TIP_SERVE_MAX_EASING
+                                     << "x the prev share's: desired_diff=" << chain::target_to_difficulty(rate_desired_target)
+                                     << " served_diff=" << chain::target_to_difficulty(desired_target);
+                    }
                     // With fork shares excluded from verified, best_share (= frozen_prev)
                     // is always the main chain head. CST walks the main chain directly.
                     LOG_TRACE << "[ref_hash_fn] calling compute_share_target...";
