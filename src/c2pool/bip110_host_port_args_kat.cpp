@@ -109,6 +109,10 @@ int run_host_port_args_checks()
         hp_expect("--sharechain-addnode HOST:PORT:junk refused, no exception", required_refused("192.0.2.7:9337:"));
         hp_expect("--sharechain-addnode malformed bracket refused, no exception",
                   required_refused("[1.2.3.4]junk:9337"));
+        hp_expect("--sharechain-addnode [v6]:PORT:junk refused, no exception",
+                  required_refused("[::1]:9337:9338"));
+        hp_expect("--sharechain-addnode [v6]:PORTjunk refused, no exception",
+                  required_refused("[::1]:9337abc"));
     }
     return hp_fail;
 }

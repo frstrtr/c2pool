@@ -142,6 +142,8 @@ int run_host_port_args_checks()
         HP_CHECK(required_refused("92.53.224.27:abc"));
         HP_CHECK(required_refused("92.53.224.27:9349:"));
         HP_CHECK(required_refused("[1.2.3.4]junk:9349"));
+        HP_CHECK(required_refused("[::1]:9349:9350"));
+        HP_CHECK(required_refused("[::1]:9349abc"));
     }
     if (hp_failures == 0)
         std::cout << "bch host_port_args KAT: all checks passed\n";
