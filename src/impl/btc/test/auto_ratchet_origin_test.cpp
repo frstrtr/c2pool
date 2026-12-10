@@ -2,8 +2,10 @@
 // ---------------------------------------------------------------------------
 // #920: the BTC AutoRatchet activates V36 only when the window's YES-votes
 // trace to at least MIN_DISTINCT_ORIGINS (2) distinct origins. Self (minted
-// here) is one origin; each other origin is one peer IP address; a share
-// restored from the database adds none. Driven through AutoRatchet::get_share_version
+// here) is one origin; each other origin is one peer IP address, counted only
+// for a share stamped at or after the ratchet's live_since (its start plus
+// the 600 s timestamp lead); a share restored from the database adds none.
+// Driven through AutoRatchet::get_share_version
 // on a real ShareTracker holding a full CHAIN_LENGTH window, the call the node
 // makes for every job and mint. Rides btc_share_test.
 // ---------------------------------------------------------------------------
@@ -17,6 +19,7 @@
 #include <impl/btc/share.hpp>
 #include <impl/btc/share_tracker.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -25,9 +28,27 @@
 
 namespace {
 
+int64_t now_s()
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// Share timestamps: kLive is past the live_since of any ratchet a case builds
+// (its start + 600 s); kRecent a minute ago (shares minted just before a
+// restart); kEarlier a day ago.
+const uint32_t kLive    = static_cast<uint32_t>(now_s() + 3600);
+const uint32_t kRecent  = static_cast<uint32_t>(now_s() - 60);
+const uint32_t kEarlier = static_cast<uint32_t>(now_s() - 86400);
+
+// A wall clock off the system clock by g_wall_offset seconds.
+int64_t g_wall_offset = 0;
+int64_t test_wall() { return now_s() + g_wall_offset; }
+
 struct Vote {
     int64_t desired;
     NetService from;
+    uint32_t stamp = kLive;
 };
 
 const NetService kSelf{};                       // minted here
@@ -59,6 +80,8 @@ struct Rig {
     uint256 tip = uint256::ZERO;
     uint32_t next = 0;
 
+    explicit Rig(int64_t (*wall_clock)() = nullptr) : ratchet("", 36, wall_clock) {}
+
     void add(uint32_t count, const std::function<Vote(uint32_t)>& vote_of)
     {
         for (uint32_t k = 0; k < count; ++k, ++next) {
@@ -67,9 +90,9 @@ struct Rig {
             s->m_max_bits = 0x1d00ffffu;
             s->m_min_header.m_bits = 0x1a00ffffu;
             s->m_subsidy = 625000000ULL;
-            s->m_timestamp = 1700000000u + next;
             s->m_absheight = next;
             const Vote v = vote_of(next);
+            s->m_timestamp = v.stamp;
             s->m_desired_version = v.desired;
             s->peer_addr = v.from;
             tracker.add(s);
@@ -107,25 +130,63 @@ std::function<Vote(uint32_t)> alternate(NetService a, NetService b)
 
 TEST(BtcRatchetDistinctOrigin, OriginCount)
 {
-    btc::YesVoteOrigins o;
+    btc::YesVoteOrigins o(kLive);
     EXPECT_EQ(o.count(), 0);
-    o.add(kRestored);
+    o.add(kRestored, kLive);
     EXPECT_EQ(o.count(), 0) << "a restored share adds no origin";
-    o.add(kSelf);
-    o.add(kSelfAny);
-    o.add(kRestored);
+    o.add(kSelf, kLive);
+    o.add(kSelfAny, kLive);
+    o.add(kRestored, kLive);
     EXPECT_EQ(o.count(), 1) << "minted shares are one self origin";
     EXPECT_TRUE(btc::is_self_origin(kSelf));
     EXPECT_TRUE(btc::is_self_origin(kSelfAny));
     EXPECT_FALSE(btc::is_self_origin(kRestored));
     EXPECT_FALSE(btc::is_self_origin(kPeerA));
     EXPECT_EQ(btc::restored_share_origin(), kRestored);
-    o.add(kPeerA);
-    o.add(kPeerAOtherPort);
+    o.add(kPeerA, kLive);
+    o.add(kPeerAOtherPort, kLive);
     EXPECT_EQ(o.count(), 2) << "one peer IP on two ports is one origin";
-    o.add(kPeerB);
+    o.add(kPeerB, kLive);
     EXPECT_EQ(o.count(), 3);
     EXPECT_EQ(btc::MIN_DISTINCT_ORIGINS, 2);
+}
+
+// A peer share stamped before live_since adds no origin; at live_since it
+// does. Self counts whatever its timestamp.
+TEST(BtcRatchetDistinctOrigin, PeerSharesBeforeLiveSinceAddNoOrigin)
+{
+    const int64_t live_since = 1'000'000;
+    btc::YesVoteOrigins o(live_since);
+    o.add(kPeerA, live_since - 1);
+    EXPECT_EQ(o.count(), 0) << "a peer share stamped before live_since";
+    o.add(kSelf, live_since - 86400);
+    EXPECT_EQ(o.count(), 1) << "self, stamped long before";
+    o.add(kPeerA, live_since);
+    EXPECT_EQ(o.count(), 2) << "a peer share stamped at live_since";
+}
+
+// live_since is the start plus the share timestamp lead the accept check uses.
+TEST(BtcRatchetDistinctOrigin, LiveSinceIsTheStartPlusTheTimestampLead)
+{
+    EXPECT_EQ(btc::SHARE_TIMESTAMP_LEAD_S, 600);
+    const int64_t before = now_s();
+    btc::AutoRatchet ar;
+    const int64_t after = now_s();
+    EXPECT_GE(ar.live_since(), before + 600);
+    EXPECT_LE(ar.live_since(), after + 600);
+}
+
+// live_since only moves later: the start dated by today's wall clock plus the
+// lead, or the current value when that is later.
+TEST(BtcRatchetDistinctOrigin, LiveSinceOnlyMovesLater)
+{
+    // started at 1000 by a clock 3600 s behind, corrected since: 100 s later
+    // the wall clock reads 1000 + 3600 + 100.
+    EXPECT_EQ(btc::advance_live_since(1600, 1000 + 3600 + 100, 100), 1000 + 3600 + 600);
+    // the same clock, unchanged
+    EXPECT_EQ(btc::advance_live_since(1600, 1100, 100), 1600);
+    // a clock set back
+    EXPECT_EQ(btc::advance_live_since(1600, 1100 - 3600, 100), 1600);
 }
 
 TEST(BtcRatchetDistinctOrigin, SelfAuthoredSupermajorityDoesNotActivate)
@@ -209,4 +270,60 @@ TEST(BtcRatchetDistinctOrigin, OriginsDoNotOverrideTheVoteGate)
             return Vote{35, kPeerB};
         return Vote{36, (i % 2) ? kPeerA : kSelf};
     })));
+}
+
+// BTC stores only received shares, so after a restart this node's own earlier
+// YES-votes come back from its one peer with the peer's address. Stamped
+// before the start, they add no peer origin: its new mints alone stay held.
+TEST(BtcRatchetDistinctOrigin, ReDownloadedOwnSharesAddNoOrigin)
+{
+    EXPECT_TRUE(held(run([](uint32_t i) {
+        return (i % 2) ? Vote{36, kPeerA, kRecent} : Vote{36, kSelf};
+    }))) << "own shares from a minute ago, back from the peer";
+    EXPECT_TRUE(held(run([](uint32_t i) {
+        return (i % 2) ? Vote{36, kPeerA, kEarlier} : Vote{36, kSelf};
+    }))) << "a day ago";
+    // Control: the peer's own shares after the start are a second origin.
+    EXPECT_TRUE(activated(run(alternate(kSelf, kPeerA))));
+}
+
+// The same window grows by the peer's shares minted after the start: a peer
+// origin then counts, and the ratchet activates.
+TEST(BtcRatchetDistinctOrigin, APeerShareAfterTheStartActivates)
+{
+    const uint32_t len = btc::PoolConfig::chain_length();
+    Rig rig;
+    rig.add(len, [](uint32_t i) { return (i % 2) ? Vote{36, kPeerA, kRecent} : Vote{36, kSelf}; });
+    EXPECT_TRUE(held(rig.verdict()));
+    rig.add(10, [](uint32_t) { return Vote{36, kPeerA}; });
+    EXPECT_TRUE(activated(rig.verdict()));
+}
+
+// The host started with its wall clock two hours behind and NTP set it right
+// afterwards. The node's own shares from just before the restart (stamped by
+// the right clock a minute ago) came back from a peer; at the next evaluation
+// live_since follows the corrected clock, so they are still not an origin.
+TEST(BtcRatchetDistinctOrigin, AClockSetForwardAfterTheStartKeepsOwnSharesOut)
+{
+    g_wall_offset = -7200;
+    Rig rig(&test_wall);
+    EXPECT_LE(rig.ratchet.live_since(), now_s() - 7200 + 600);
+    rig.add(btc::PoolConfig::chain_length(),
+            [](uint32_t i) { return (i % 2) ? Vote{36, kPeerA, kRecent} : Vote{36, kSelf}; });
+    g_wall_offset = 0;   // NTP sets the clock right
+    EXPECT_TRUE(held(rig.verdict()));
+    EXPECT_GE(rig.ratchet.live_since(), now_s() + 600 - 2);
+}
+
+// A wall clock set back after the start leaves live_since where it was.
+TEST(BtcRatchetDistinctOrigin, AClockSetBackAfterTheStartLeavesLiveSince)
+{
+    g_wall_offset = 0;
+    Rig rig(&test_wall);
+    const int64_t before = rig.ratchet.live_since();
+    rig.add(btc::PoolConfig::chain_length(), [](uint32_t) { return Vote{36, kSelf}; });
+    g_wall_offset = -7200;
+    EXPECT_TRUE(held(rig.verdict()));
+    EXPECT_EQ(rig.ratchet.live_since(), before);
+    g_wall_offset = 0;
 }

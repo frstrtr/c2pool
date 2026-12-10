@@ -66,6 +66,29 @@ namespace btc
 // minimum from 1 origin to 2; it is not an identity check.
 inline constexpr int MIN_DISTINCT_ORIGINS = 2;
 
+// A peer origin counts only for a share stamped at or after live_since: this
+// process's start plus SHARE_TIMESTAMP_LEAD_S, the most a share's timestamp
+// may run ahead of the clock (share_check.hpp, "share timestamp is too far in
+// the future"). BTC stores only the shares it received (node.cpp
+// processing_shares), not the ones it minted, so after a restart this node's
+// own earlier shares come back from a peer and carry that peer's address.
+// Without this rule a node with one peer would count its own re-downloaded
+// YES-votes as a second origin. A share minted before the start, by anyone,
+// is stamped before live_since and adds no peer origin; the peer's shares
+// after that do. Self counts whatever the timestamp. (The DGB rule, #2614.)
+inline constexpr int64_t SHARE_TIMESTAMP_LEAD_S = 600;
+
+// live_since, kept monotone against a wall clock that is set forward after
+// the start (a host that boots with its clock behind and is corrected by NTP
+// later): the start as the wall clock now dates it (wall_now minus the steady
+// time since the start) plus the lead, or `current` when that is later. It
+// only moves later, so it can only delay an activation.
+inline int64_t advance_live_since(int64_t current, int64_t wall_now, int64_t steady_elapsed_s)
+{
+    const int64_t dated = wall_now - steady_elapsed_s + SHARE_TIMESTAMP_LEAD_S;
+    return dated > current ? dated : current;
+}
+
 // Self origin: minted here, peer_addr NetService{} or 0.0.0.0:0 (port 0, and
 // not the restored marker). A share received from a peer carries that
 // connection's remote endpoint, whose port is never 0.
@@ -76,26 +99,30 @@ inline bool is_self_origin(const NetService& peer_addr)
 
 // The distinct origins of a window's YES-votes. Self counts once; every other
 // origin is keyed by its IP address alone, so one peer seen on several ports
-// (a reconnect from a new ephemeral port) is one origin. A restored share
-// adds no origin: it may have come from a peer or from here, and counting it
-// as either gave a node two origins after a restart (its reloaded votes plus
-// its new mints, or its one peer's reloaded votes plus that peer's new ones)
-// where it had one before.
+// (a reconnect from a new ephemeral port) is one origin, and counts only for
+// a share stamped at or after live_since. A restored share adds no origin:
+// BTC restores only shares it received, so it may have come from any peer,
+// and counting it as self gave a node whose only YES-voter is one peer two
+// origins after a restart (the reloaded votes as self plus that peer's new
+// ones). DASH (#2052) and DGB (#2614) count a restored share as self.
 class YesVoteOrigins
 {
 public:
-    void add(const NetService& peer_addr)
+    explicit YesVoteOrigins(int64_t live_since) : live_since_(live_since) {}
+
+    void add(const NetService& peer_addr, int64_t share_timestamp)
     {
         if (peer_addr == restored_share_origin())
             return;
         if (is_self_origin(peer_addr))
             self_ = true;
-        else
+        else if (share_timestamp >= live_since_)
             peer_ips_.insert(peer_addr.address());
     }
     int count() const { return static_cast<int>(peer_ips_.size()) + (self_ ? 1 : 0); }
 
 private:
+    int64_t live_since_;
     bool self_ = false;
     std::set<std::string> peer_ips_;
 };
@@ -126,10 +153,15 @@ public:
     static constexpr int CONFIRMATION_MULTIPLIER = 2;  // confirm after 2x CHAIN_LENGTH
     static constexpr int SWITCH_THRESHOLD = 60;        // % required for format switch in validation
 
+    /// wall_clock: the wall-clock seconds the ratchet reads (null = the system
+    /// clock); tests set it to step the clock after the start.
     explicit AutoRatchet(const std::string& state_file_path = "",
-                         int64_t target_version = 36)
+                         int64_t target_version = 36,
+                         int64_t (*wall_clock)() = nullptr)
         : state_file_(state_file_path)
         , target_version_(target_version)
+        , wall_clock_(wall_clock ? wall_clock : &system_seconds)
+        , live_since_(wall_clock_() + SHARE_TIMESTAMP_LEAD_S)
     {
         load();
         // Before the first get_share_version: what the state mints.
@@ -142,6 +174,15 @@ public:
         return state_;
     }
     int64_t target_version() const { return target_version_; }
+
+    /// The earliest share timestamp whose peer counts as a ratchet origin:
+    /// the start plus SHARE_TIMESTAMP_LEAD_S, moved later if the wall clock
+    /// was set forward since (advance_live_since).
+    int64_t live_since() const
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        return live_since_;
+    }
 
     /// The share version this node mints now, read without stepping the
     /// ratchet and safe from any thread: the version get_share_version last
@@ -222,7 +263,9 @@ private:
         int32_t target_votes = 0;   // shares voting desired_version >= target
         int32_t target_shares = 0;  // shares actually IN target format
         int32_t total = 0;
-        YesVoteOrigins yes_origins; // #920: the origins of those YES-votes
+        if (state_ == RatchetState::VOTING)   // the one state that reads origins
+            live_since_ = advance_live_since(live_since_, now_seconds(), steady_elapsed_seconds());
+        YesVoteOrigins yes_origins(live_since_); // #920: the origins of those YES-votes
 
         auto chain_view = tracker.chain.get_chain(best_share_hash, sample);
         for (auto [hash, data] : chain_view)
@@ -232,7 +275,7 @@ private:
                 if (static_cast<int64_t>(obj->m_desired_version) >= target_version_) {
                     ++target_votes;
                     if (state_ == RatchetState::VOTING)   // read only there
-                        yes_origins.add(obj->peer_addr);
+                        yes_origins.add(obj->peer_addr, static_cast<int64_t>(obj->m_timestamp));
                 }
                 if (static_cast<int64_t>(std::remove_pointer_t<decltype(obj)>::version) >= target_version_)
                     ++target_shares;
@@ -316,7 +359,8 @@ private:
                         LOG_INFO << "[AutoRatchet] VOTING: blocked-by=single-origin: full window "
                                  << vote_pct << "% >= " << ACTIVATION_THRESHOLD << "% vote V"
                                  << target_version_ << " but distinct_origins=" << distinct_origins
-                                 << " (need " << MIN_DISTINCT_ORIGINS << ") — waiting";
+                                 << " (need " << MIN_DISTINCT_ORIGINS << "; peer shares count from "
+                                 << live_since_ << ") — waiting";
                     // Don't transition yet
                 }
                 else
@@ -435,11 +479,20 @@ private:
     int64_t confirmed_at_ = 0;
     int32_t confirm_count_ = 0;
     int32_t last_seen_height_ = 0;
+    int64_t (*wall_clock_)();                        // now_seconds
+    int64_t live_since_;                             // guarded by mu_ after construction
+    std::chrono::steady_clock::time_point started_ = std::chrono::steady_clock::now();
 
-    static int64_t now_seconds()
+    static int64_t system_seconds()
     {
         return std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
+    }
+    int64_t now_seconds() const { return wall_clock_(); }
+    int64_t steady_elapsed_seconds() const
+    {
+        return std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - started_).count();
     }
 
     void load()
