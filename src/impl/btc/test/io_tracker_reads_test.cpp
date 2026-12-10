@@ -7,7 +7,9 @@
 //
 // think() and clean_tracker() change the share chain on the compute thread
 // under the exclusive tracker lock, and a stratum mint changes the verified
-// chain under the same lock on the HTTP thread. The IO thread read the chain
+// chain under the same lock (the stratum server runs on the node's
+// io_context; the mint test below runs it on its own thread, as any caller
+// off the io thread would). The IO thread read the chain
 // with no lock in the version handler (the peer's best share), in a share
 // reply (the oldest share's parent), in download_shares' stops build (the
 // live heads container), and in run_think's IO phase (verified size, tails,
