@@ -2980,10 +2980,13 @@ int main(int argc, char* argv[]) {
                     std::_Exit(1);
                 }
                 // #1830: the round records still pending get their segments
-                // now. The compute thread is joined, nothing reports any more,
-                // and this thread is the one that runs the IO context, so no
-                // other drain runs meanwhile. drain_now() waits 1 s at most
-                // for the tracker's lock (20 tries, 50 ms apart).
+                // now. A report is on the queue's list as soon as report()
+                // returns, so every report made until the compute thread was
+                // joined above is on the list and is drained here, whether or
+                // not the IO context ran after it. This thread is the one
+                // that runs the IO context, so no other drain runs meanwhile.
+                // drain_now() waits 1 s at most for the tracker's lock (20
+                // tries, 50 ms apart).
                 if (round_queue)
                     round_queue->drain_now();
                 // 3. Flush, then the scope closes the stores.
@@ -6096,7 +6099,8 @@ int main(int argc, char* argv[]) {
                     core::MiningInterface::BlockAuthorship::this_node,
                     height_from_block);
                 // #1830: the row's round segment, through the recorder's
-                // queue. Only a task posted to the IO context: no tracker
+                // queue. report() puts the report on the queue's list and
+                // posts the timer's arming to the IO context: no tracker
                 // lock, no store write and no wait here, and nothing thrown
                 // reaches the submit. The start share is the share the submit
                 // minted (it is the block) and it is the finder; the queue
@@ -7561,8 +7565,9 @@ int main(int argc, char* argv[]) {
                         /*height_from_block=*/row.height != 0);
                     // #1830: the row's round segment, from this share (the
                     // finder), through the recorder's queue. This hook runs
-                    // under the tracker's lock: only a task is posted to the
-                    // IO context. The queue's drain walks under its own read
+                    // under the tracker's lock: report() puts the report on
+                    // the queue's list (its own leaf mutex) and posts the
+                    // timer's arming. The queue's drain walks under its own read
                     // guard, oldest start share first (the startup scan fires
                     // this hook newest first), and writes after releasing it.
                     try {

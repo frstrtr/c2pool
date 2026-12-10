@@ -590,7 +590,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     # round_segment_wiring_test.cpp: the round segment of each LTC found block
     # (#1830, impl/ltc/round_segment_wiring.hpp) through the ordered
-    # round-record queue. A record site only posts a report; the queue's drain
+    # round-record queue. A record site only queues a report; the queue's drain
     # walks under the tracker's read guard, oldest start share first, and
     # writes after releasing it; a busy tracker and a minted share not held
     # yet are tried again by a timer; a block without a share has no finder;

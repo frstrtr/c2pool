@@ -17,8 +17,11 @@
 //                         read_tracker(), its best share read through the
 //                         guard held, get_share_script. Every round record of
 //                         the recorder goes through it: a record site fills a
-//                         c2pool::storage::RoundReport and calls report(),
-//                         one task posted to the IO context. The queue's
+//                         c2pool::storage::RoundReport and calls report():
+//                         the report joins the queue's pending list at once
+//                         (the list's own leaf mutex; no tracker lock, no
+//                         store write, no wait) and one task posted to the
+//                         IO context arms the drain timer. The queue's
 //                         drain walks under the tracker's read guard (a
 //                         try-lock), oldest start share first, and writes
 //                         after the guard is released.

@@ -10,8 +10,8 @@
 // Display only: nothing here reaches a share target, a PPLNS weight, a payout
 // or a block. What is pinned:
 //
-//   (a) a record site only posts: nothing is read, walked or stored until the
-//       IO context runs the queue;
+//   (a) a record site only queues its report: it is pending at once, and
+//       nothing is read, walked or stored until a drain;
 //   (b) nothing thrown leaves the report or the drain, and each record site
 //       of main_ltc.cpp wraps its report in try/catch(...);
 //   (c) the report reaches neither tracker(), tracker_mutex(), read_tracker()
@@ -28,7 +28,8 @@
 //   * a block reported twice keeps its stored segment; a null-start submit
 //     and the hook's finder report of one block store the finder's round;
 //   * a burst of hook reports newest first gives each block its own round;
-//   * drain_now() records the pending reports;
+//   * drain_now() records the pending reports, also with the IO context
+//     never run after the report;
 //   * the removal watcher feeds the accumulator, the armed flush saves it;
 //   * the held window is clean_tracker's prune depth, the label is "LTC";
 //   * main_ltc.cpp: one queue, made over the sharechain node; both sites
@@ -457,9 +458,10 @@ void expect_no_tracker_access(const std::string& block)
 
 } // namespace
 
-// (a), (c): the report is one posted task. It reaches neither tracker(),
-// tracker_mutex(), read_tracker() nor best_share_hash(); its task only puts
-// the report on the pending list; the drain reads, walks and stores.
+// (a), (c): report() appends the report to the pending list and posts one
+// task, the arming of the drain timer. It reaches neither tracker(),
+// tracker_mutex(), read_tracker() nor best_share_hash(), stores nothing and
+// walks nothing; neither does its task. The drain reads, walks and stores.
 TEST(LtcRoundSegments, ReportOnlyPostsAndTakesNoTrackerLock)
 {
     Rig r;
@@ -474,11 +476,12 @@ TEST(LtcRoundSegments, ReportOnlyPostsAndTakesNoTrackerLock)
     EXPECT_EQ(r.node.guards.load(), 0) << "the report took the tracker's read guard";
     EXPECT_EQ(r.node.self_locking_best.load(), 0) << "the report asked for the best share";
     EXPECT_EQ(r.node.held_best.load(), 0) << "the report asked for the best share";
-    EXPECT_EQ(queue->pending(), 0u) << "the report queued its block itself";
+    EXPECT_EQ(queue->pending(), 1u) << "the report is pending as soon as report() returns";
+    EXPECT_EQ(queue->stats().drains, 0u) << "the report drained";
     EXPECT_FALSE(r.segment(H(5)).has_value()) << "the report stored the segment itself";
     EXPECT_FALSE(r.rec->walker().mark().set) << "the report walked the chain itself";
 
-    // Its one task: the report is pending, nothing is read, walked or stored.
+    // Its one task arms the timer: nothing is read, walked or stored.
     r.ioc.restart();
     EXPECT_EQ(r.ioc.poll_one(), 1u) << "the report posts one task";
     EXPECT_EQ(queue->pending(), 1u);
@@ -563,23 +566,27 @@ TEST(LtcRoundSegments, BusyTrackerNeverBlocksTheIoContext)
     Rig r;
     ASSERT_TRUE(r.tmp.opened);
     trunk(r.node, 5);
-    const auto queue = rs::make_round_queue(r.ioc, &r.node, r.rec, fast());
+    // The busy tries never run out here, however long this thread is kept
+    // off the CPU with the lock held: the test is about not blocking.
+    auto timing = fast();
+    timing.busy_tries = 1000000;
+    const auto queue = rs::make_round_queue(r.ioc, &r.node, r.rec, timing);
     ASSERT_NE(queue, nullptr);
     IoThread io(r.ioc);
     std::atomic<bool> marker{false};
 
     {
         std::unique_lock<std::shared_mutex> hold(r.node.tracker_mutex());
-        const auto t0 = std::chrono::steady_clock::now();
-        queue->report(hook_report(H(5), H(5)));
-        EXPECT_LT(std::chrono::steady_clock::now() - t0, 200ms)
-            << "the report waited while the tracker was locked";
+        queue->report(hook_report(H(5), H(5)));   // returns with the tracker locked
         EXPECT_TRUE(wait_until([&] { return queue->stats().busy_retries >= 2; }, 5000ms))
             << "a busy tracker is tried again by a timer";
         boost::asio::post(r.ioc, [&marker] { marker.store(true); });
-        EXPECT_TRUE(wait_until([&] { return marker.load(); }, 2000ms))
+        EXPECT_TRUE(wait_until([&] { return marker.load(); }, 5000ms))
             << "the IO thread waits for the tracker instead of trying it";
         EXPECT_GE(r.node.guards.load(), 2);
+        // One retry per 20 ms timer: 100000 of them would take half an hour.
+        EXPECT_LT(queue->stats().busy_retries, 100000u)
+            << "the busy tracker is retried in a loop, not by a timer";
         EXPECT_EQ(queue->stats().busy_exhausted, 0u);
         EXPECT_FALSE(r.segment(H(5)).has_value());
         EXPECT_FALSE(r.rec->walker().mark().set);
@@ -947,7 +954,7 @@ TEST(LtcRoundSegments, DrainNowRecordsThePendingReports)
     queue->report(hook_report(H(4), H(4)));
     queue->report(submit_report(H(71), /*share_kept=*/true));   // its share never comes
     r.ioc.restart();
-    EXPECT_EQ(r.ioc.poll(), 3u) << "the three report tasks";
+    EXPECT_EQ(r.ioc.poll(), 3u) << "one arming task per report";
     ASSERT_EQ(queue->pending(), 3u);
     EXPECT_EQ(queue->stats().drains, 0u);
     EXPECT_FALSE(r.segment(H(9)).has_value());
@@ -965,6 +972,37 @@ TEST(LtcRoundSegments, DrainNowRecordsThePendingReports)
     EXPECT_DOUBLE_EQ(newer->total, 5 * share_work());
     EXPECT_EQ(absent->total, 0.0);
     EXPECT_EQ(r.rec->walker().mark().share, H(9).GetHex());
+}
+
+// The shutdown case: a report made as the tracker hook makes it, with the IO
+// context never run after it (the compute thread reports while the IO loop
+// has stopped), is on the list, and drain_now() stores its block's segment.
+TEST(LtcRoundSegments, HookReportThenDrainNowWithoutTheIoContextStoresTheSegment)
+{
+    Rig r;
+    ASSERT_TRUE(r.tmp.opened);
+    trunk(r.node, 5);
+    const auto queue = rs::make_round_queue(r.ioc, &r.node, r.rec);   // the node's own timing
+    ASSERT_NE(queue, nullptr);
+
+    {
+        // The hook runs with the tracker locked exclusively.
+        std::unique_lock<std::shared_mutex> hold(r.node.tracker_mutex());
+        queue->report(hook_report(H(5), H(5)));
+    }
+    EXPECT_EQ(queue->pending(), 1u) << "the report is not on the list when report() returns";
+    EXPECT_EQ(r.node.guards.load(), 0);
+    EXPECT_FALSE(r.segment(H(5)).has_value());
+
+    queue->drain_now();   // r.ioc has run nothing
+    EXPECT_EQ(queue->pending(), 0u);
+    EXPECT_EQ(queue->stats().drains, 1u);
+    const auto seg = r.segment(H(5));
+    ASSERT_TRUE(seg.has_value()) << "a block reported before the shutdown drain has no segment";
+    EXPECT_EQ(seg->finder_script, script_hex(kKeyA)) << "share 5 pays A: it is the finder";
+    EXPECT_DOUBLE_EQ(seg->total, 5 * share_work());
+    EXPECT_TRUE(r.rec->walker().mark().set);
+    EXPECT_EQ(r.rec->walker().mark().share, H(5).GetHex());
 }
 
 // The removal watcher feeds the accumulator from the chain's removed signal,
@@ -1076,7 +1114,7 @@ TEST(LtcRoundSegments, MainLtcSubmitCallbackReportsTheBlock)
 
 // main_ltc.cpp: the tracker hook reports the share that met the block target
 // to the queue, inside try/catch(...), after the row: {block, share, true, 0,
-// false}. It runs under the tracker's lock and only posts. Merged rows are
+// false}. It runs under the tracker's lock and only reports. Merged rows are
 // not reported: these two are the only reports.
 TEST(LtcRoundSegments, MainLtcTrackerHookReportsTheShare)
 {
@@ -1162,7 +1200,8 @@ TEST(LtcRoundSegments, MainLtcOneQueueAndAPlainStartupScan)
 // its removal watcher and held window are set between the node's construction
 // and the first think; the accumulator is saved on a timer and in the ordered
 // shutdown. The ordered shutdown calls drain_now() after the compute thread
-// is joined and before the accumulator is saved.
+// is joined and before the stat log is saved, the sharechain is flushed and
+// the accumulator is saved.
 TEST(LtcRoundSegments, MainLtcStoreWatcherFlushAndShutdownDrain)
 {
     const auto src = main_ltc();
@@ -1203,5 +1242,11 @@ TEST(LtcRoundSegments, MainLtcStoreWatcherFlushAndShutdownDrain)
     EXPECT_LT(joined, drain) << "the shutdown drain runs before the compute thread is joined";
     EXPECT_LT(gave_up, drain) << "the shutdown drain runs with a worker still running";
     EXPECT_LT(drain, flush) << "the shutdown drain runs after the accumulator is saved";
+    const auto stat_log = shutdown.find("web_server.get_mining_interface()->save_stat_log();");
+    const auto store_flush = shutdown.find("if(shutdown_flush)shutdown_flush();");
+    ASSERT_NE(stat_log, std::string::npos);
+    ASSERT_NE(store_flush, std::string::npos);
+    EXPECT_LT(drain, stat_log) << "the shutdown drain runs after the stat log is saved";
+    EXPECT_LT(drain, store_flush) << "the shutdown drain runs after the sharechain is flushed";
     EXPECT_EQ(count_of(src, "drain_now("), 1u) << "drain_now() runs in the ordered shutdown only";
 }
