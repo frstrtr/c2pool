@@ -541,6 +541,9 @@ if (BUILD_TESTING AND GTest_FOUND)
     # to the peers as after a think — and a
     # run_think() skipped while a cycle holds the slot is served by one think
     # from the cycle's epilogue (the #854 pending re-think, ported from DASH).
+    # The think watchdog is log-only (a wedged cycle keeps its slot), and a
+    # clean that loses the slot to a think runs once from that think's epilogue.
+    # A dispatch that throws gives the slot back.
     # REAL NodeImpl with its compute thread and a test io_context, plus the
     # slot protocol under thread contention. Same folding rule.
     #
@@ -590,6 +593,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     add_executable(share_test
         auto_ratchet_blocked_by_test.cpp
+        # auto_ratchet_shared_lock_test.cpp: get_share_version from several
+        # threads under a shared tracker lock, as the IO and PPLNS pre-compute
+        # threads call it: one transition and one state-file write, a new
+        # height counted once by several readers, 0 reports under
+        # ThreadSanitizer.
+        auto_ratchet_shared_lock_test.cpp
         auto_ratchet_sim_test.cpp
         auto_ratchet_tail_guard_test.cpp
         auxpow_tree_slot_test.cpp
@@ -624,6 +633,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         doge_utxo_full_wiring_test.cpp
         doge_utxo_lane_test.cpp
         emergency_decay_overflow_test.cpp
+        explorer_self_addresses_test.cpp
         f11_donation_invariance_test.cpp
         fill_budget_kat_test.cpp
         fill_budget_runtime_kat_test.cpp

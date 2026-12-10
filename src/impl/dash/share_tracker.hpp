@@ -2687,9 +2687,11 @@ public:
     // get_desired_version_counts but weights each share by its work
     // (target_to_average_attempts), matching canonical p2pool
     // get_desired_version_counts (data.py:2651) — the COUNTS name is a
-    // misnomer; the canonical tally is WORK-weighted. The consensus accept
-    // gate keys the 60% switch rule off this work-weighted tally, so the
-    // AutoRatchet mint gate must evaluate the same weighting to stay coupled.
+    // misnomer; the canonical tally is WORK-weighted. Share admission applies
+    // the share-type rule (share_check.hpp verify_version_transition); this
+    // tally is not part of admission. The accept-floor ratchet (node.cpp
+    // apply_min_protocol_ratchet) reads version_negotiation.hpp
+    // get_desired_version_weights, which uses the same ShareIndex::work metric.
     // Returns map of version -> accumulated work weight.
     std::map<uint64_t, uint288> get_desired_version_weights(const uint256& share_hash, int32_t lookbehind)
     {
@@ -3206,8 +3208,10 @@ public:
 
     // F10/(b): should_punish_version (the 95%-obsolescence punish) was removed.
     // It was non-canonical — canonical p2pool check() has no 95% obsolescence
-    // rule; the AutoRatchet (work-weighted, per #290) plus the 60% weighted
-    // switch rule (share_check step 2) are the only version gates. Keeping it
+    // rule. The version rules are the share-type rule at admission
+    // (share_check.hpp verify_version_transition) and the work-weighted
+    // accept-floor ratchet (node.cpp apply_min_protocol_ratchet, per #290),
+    // which runs only on a best share of share type >= 36. should_punish_version
     // would punish/score-down shares canonical accepts, breaking the #81 zero-
     // divergence gate. Head-scoring (Phase 4) now punishes only naughty heads.
 

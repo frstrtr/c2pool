@@ -124,6 +124,7 @@
 #include <core/config.hpp>
 #include <core/log.hpp>
 #include <core/netaddress.hpp>   // classify_address / AddrClass (#154 protected-local primary predicate)
+#include <core/p2p_message_stats.hpp>   // core::obs::trim_command (wire command NUL padding)
 #include <core/random.hpp>
 #include <core/factory.hpp>
 #include <core/timer.hpp>
@@ -3654,8 +3655,12 @@ public:
         on_activity(*peer);
 
         // Copy the command BEFORE parse: parse() consumes rmsg, and the guard
-        // below has to be able to name what threw.
-        const std::string cmd = rmsg ? rmsg->m_command : std::string("<null>");
+        // below has to be able to name what threw. A command off the wire is
+        // the header's 12 bytes, NUL padded (core::Packet::to_message() keeps
+        // the padding; MessageHandler::parse() strips it later), so compare
+        // and log it without the padding: "block\0\0\0\0\0\0\0" is "block".
+        const std::string cmd = rmsg ? std::string(core::obs::trim_command(rmsg->m_command))
+                                     : std::string("<null>");
 
         // N1 (F3): a `block` our codec cannot decode is still that peer's
         // ANSWER (the codec may be what is wrong). Its 80-byte header names the

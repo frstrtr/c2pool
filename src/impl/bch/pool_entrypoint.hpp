@@ -151,6 +151,10 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                              // --abla-backfill-kbps: byte cap of the ABLA body
                              // catch-up between the anchor and the tip (0 = off).
                              uint32_t abla_backfill_kbps = coin::AblaBackfill::DEFAULT_KBPS,
+                             // --coin-p2p-exclusive: the coin peer pool dials
+                             // the --peer pin only (default: pin first, then
+                             // the peer manager's peers up to the pool target).
+                             bool coin_p2p_exclusive = false,
                              // --explorer / --no-explorer: /api/explorer
                              // (direct local requests only) and its body
                              // store (default on; the store needs --http).
@@ -190,6 +194,11 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     daemon.set_abla_backfill_kbps(abla_backfill_kbps);
     if (coin_p2p_discover)
         daemon.enable_coin_p2p_discover();   // arm BEFORE run(): configure_seed_tier() builds the manager
+    // The coin peer pool in every mode: the --peer (a local BCHN, say) is the
+    // pin, dialed first; the peer manager fills the rest. On regtest the pool
+    // dials the pins only unless --coin-p2p-discover is given (a LAN test
+    // network has no public peers).
+    daemon.enable_coin_pool(coin::coin_pool_pins_only(coin_p2p_exclusive, is_regtest, coin_p2p_discover));
     daemon.run();
     // Keep the bodies of the last explorer::DEPTH best-chain blocks for
     // /api/explorer getblock. Subscribed after run(): the connector's slot has
@@ -646,8 +655,9 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     // haircut afterward. Ref: share_check.hpp use_v36_pplns.
     auto derive_author_version = [&node]() -> int64_t {
         int64_t ver = 35;
-        uint256 tip = node.best_share_hash();
+        // The tip is elected under the same lock its version is read under.
         std::shared_lock<std::shared_mutex> lk(node.tracker_mutex());
+        uint256 tip = node.best_share_hash(lk);
         if (!tip.IsNull() && node.tracker().chain.contains(tip)) {
             node.tracker().chain.get_share(tip).invoke(
                 [&](auto* s) {
@@ -671,7 +681,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             // second shared_lock on the same thread == UB under a waiting writer).
             std::shared_lock<std::shared_mutex> lk(node.tracker_mutex());
             int64_t ver = 35;
-            uint256 tip = node.best_share_hash();
+            uint256 tip = node.best_share_hash(lk);   // under lk, not a second lock
             if (!tip.IsNull() && node.tracker().chain.contains(tip)) {
                 node.tracker().chain.get_share(tip).invoke(
                     [&](auto* s) {
@@ -1053,7 +1063,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         mi->set_best_share_hash_fn([&node, last_best]() -> uint256 {
             auto guard = node.read_tracker();
             std::lock_guard<std::mutex> l(last_best->m);
-            if (guard) last_best->h = node.best_share_hash();
+            if (guard) last_best->h = node.best_share_hash(guard);
             return last_best->h;
         });
         //   sharechain stats -- the LTC-family key set every stats consumer
@@ -1078,7 +1088,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                 auto guard = node.read_tracker();
                 if (guard) {
                     out = bch::dashboard::chain_stats(*guard);
-                    const uint256 best = node.best_share_hash();
+                    const uint256 best = node.best_share_hash(guard);
                     if (!best.IsNull() && guard->chain.contains(best)) {
                         guard->chain.get_share(best).invoke([&](auto* sh) {
                             using ST = std::remove_pointer_t<decltype(sh)>;
@@ -1210,11 +1220,9 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             auto guard = node.read_tracker();
             if (!guard) return nlohmann::json::object();
 
-            // best_share_hash() reads the tracker's published best head and takes
-            // no lock of its own (set_pplns_fn calls it under a shared_lock too),
-            // so calling it under our guard is safe — no nested shared acquire,
-            // the UB hazard the DASH/btc lanes call out.
-            const uint256 best = node.best_share_hash();
+            // Elected under our guard: best_share_hash() would take the shared
+            // lock again on this thread (a nested shared acquire is UB).
+            const uint256 best = node.best_share_hash(guard);
             if (best.IsNull()) return nlohmann::json::object();
 
             // Live share version for `best` (v35 flat vs v36 decayed allocator +
