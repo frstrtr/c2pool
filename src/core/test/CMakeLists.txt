@@ -26,6 +26,12 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # vector, UB). IPv4 loopback only, so it runs where the DualFamilyDial
     # cases that reached it skip. FOLDED into the EXISTING core_test target.
     #
+    # socket_payload_growth_test.cpp: core::Socket's inbound payload buffer
+    # grows with the bytes received (PAYLOAD_READ_CHUNK pieces), messages are
+    # delivered byte-identical across chunk boundaries, checksum and cap errors
+    # are unchanged, and a core::Factory gives its sockets its per-socket cap.
+    # IPv4 loopback only. FOLDED into the EXISTING core_test target.
+    #
     # socket_write_queue_test.cpp: the core::Socket OUTBOUND WRITE QUEUE (#863).
     # Drives a real loopback TCP pair with a small send buffer and submits
     # overlapping composed writes from off-io threads; without the queue those
@@ -442,6 +448,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         block_relays_test.cpp
         tx_finality_test.cpp
         socket_read_empty_prefix_test.cpp
+        socket_payload_growth_test.cpp
         stratum_port_http_test.cpp
         stratum_port_http_wire_test.cpp
         stratum_refusal_log_test.cpp
