@@ -4683,9 +4683,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     // tracker hook fired for (the row's block hash is that
                     // share's hash): it is the start and the finder, and it
                     // is not waited for. The report is the row's hash and
-                    // four constants, handed to the queue, which posts one
-                    // task: nothing here reads the tracker or takes its
-                    // lock, and nothing thrown leaves this handler.
+                    // four constants, handed to the queue, which puts it on
+                    // its pending list under the list's own mutex: nothing
+                    // here reads the tracker or takes its lock, and nothing
+                    // thrown leaves this handler.
                     try {
                         if (const auto queue = round_weak.lock()) {
                             c2pool::storage::RoundReport seg_report;
@@ -5251,9 +5252,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         // sent the block. Whatever we pinned rode it.
                         core::MiningInterface::BlockAuthorship::this_node);
                     // #1830: the row's round record, handed to the queue,
-                    // which posts one task: no tracker lock, no store write
-                    // and no wait here, and nothing thrown reaches the
-                    // submit. The win is minted as a share after this
+                    // which puts it on its pending list under the list's
+                    // own mutex: no tracker lock, no store write and no
+                    // wait here, and nothing thrown reaches the submit. The
+                    // win is minted as a share after this
                     // callback, under the block's own hash: the queue waits
                     // for that share, 10 drains at most, and it is the start
                     // and the finder. A win that is not minted has no share
@@ -13284,7 +13286,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // ioc simply never executes. Idempotent with the ~NodeImpl belt below.
     p2p_node.join_compute_pools();
 
-    // #1830: the round records still pending get their segments now. The run
+    // #1830: the round records still pending get their segments now: every
+    // report made before this line is on the queue's list, whether or not
+    // the IO context ran after it. The run
     // loop has returned and the compute thread is joined, so nothing reports
     // to the queue, no other drain runs and the tracker's lock is free.
     // drain_now() waits 1 s at most for that lock (20 tries, 50 ms apart) and

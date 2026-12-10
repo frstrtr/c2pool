@@ -14,8 +14,9 @@
 //
 // Every round record of the recorder goes through its one ordered queue
 // (c2pool/storage/round_record_queue.hpp): a record site fills a
-// c2pool::storage::RoundReport and calls the queue's report(), which posts
-// one task and reads nothing from the tracker. The queue's drain, an
+// c2pool::storage::RoundReport and calls the queue's report(), which puts
+// the report on the queue's pending list under the list's own mutex and
+// reads nothing from the tracker. The queue's drain, an
 // IO-context task, walks the reports oldest first under the tracker's read
 // guard and writes after the guard is released.
 //

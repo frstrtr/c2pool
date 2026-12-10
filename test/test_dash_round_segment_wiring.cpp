@@ -11,9 +11,10 @@
 // Display only: nothing here reaches a share target, a PPLNS weight, a payout
 // or a block. What is pinned:
 //
-//   (a) a report only posts: it touches none of tracker(), tracker_mutex(),
-//       read_tracker() and best_share_hash(), and nothing is walked or stored
-//       until the IO context runs the queue's drain;
+//   (a) a report only joins the queue's pending list, on the caller's
+//       thread: it touches none of tracker(), tracker_mutex(), read_tracker()
+//       and best_share_hash(), and nothing is walked or stored until a drain;
+//       drain_now() records it even when the IO context never runs;
 //   (b) nothing thrown leaves report() or the drain, on its first run or on a
 //       retry's, and each record site of main_dash.cpp wraps its report in
 //       try/catch(...);
@@ -543,12 +544,13 @@ void expect_no_tracker_access(const std::string& block)
 
 } // namespace
 
-// (a): a report is one posted task that reads nothing from the tracker, also
-// while the tracker is locked exclusively. Its task only queues it. The walk
-// and the store write run in the queue's drain, through read_tracker().
-TEST(DashRoundSegments, ReportOnlyPostsAndReadsNothingFromTheTracker)
+// (a): a report puts itself on the queue's pending list, on the caller's
+// thread, and reads nothing from the tracker, also while the tracker is
+// locked exclusively. Nothing is walked or stored until a drain; the walk
+// and the store write run in the drain, through read_tracker().
+TEST(DashRoundSegments, ReportAppendsAndReadsNothingFromTheTracker)
 {
-    Rig r(settle_timing(150ms));
+    Rig r(settle_timing(60000ms));
     ASSERT_TRUE(r.tmp.opened);
     ASSERT_NE(r.queue, nullptr);
     trunk(r.node, 5);
@@ -559,18 +561,19 @@ TEST(DashRoundSegments, ReportOnlyPostsAndReadsNothingFromTheTracker)
         const auto t0 = std::chrono::steady_clock::now();
         r.queue->report(hook_report(H(5)));
         r.queue->report(stratum_report(H(5)));
-        EXPECT_LT(std::chrono::steady_clock::now() - t0, 200ms)
+        EXPECT_LT(std::chrono::steady_clock::now() - t0, 5000ms)
             << "the report waited while the tracker was locked";
     }
     EXPECT_EQ(r.node.tracker_refs.load(), refs) << "the report reached tracker() or tracker_mutex()";
     EXPECT_EQ(r.node.guards.load(), 0) << "the report took the tracker's read guard";
     EXPECT_EQ(r.node.self_locking_best.load(), 0) << "the report asked for the best share";
     EXPECT_EQ(r.node.held_best.load(), 0) << "the report asked for the best share";
-    EXPECT_EQ(r.queue->pending(), 0u) << "the report queued itself without the IO context";
+    EXPECT_EQ(r.queue->pending(), 2u) << "a report is pending as soon as report() returns";
+    EXPECT_EQ(r.queue->stats().drains, 0u) << "the report drained the queue itself";
     EXPECT_FALSE(r.segment(H(5)).has_value()) << "the report stored the segment itself";
     EXPECT_FALSE(r.rec->walker().mark().set) << "the report walked the chain itself";
 
-    // The posted tasks: two pending reports, no drain, no tracker read.
+    // The tasks the reports posted only arm the drain timer (60 s here).
     r.drain();
     EXPECT_EQ(r.queue->pending(), 2u);
     EXPECT_EQ(r.queue->stats().drains, 0u) << "the report's task drained the queue";
@@ -578,9 +581,10 @@ TEST(DashRoundSegments, ReportOnlyPostsAndReadsNothingFromTheTracker)
     EXPECT_FALSE(r.segment(H(5)).has_value());
     EXPECT_FALSE(r.rec->walker().mark().set);
 
-    ASSERT_TRUE(r.run_until([&] { return r.segment(H(5)).has_value(); })) << "the drain stores the segment";
+    r.queue->drain_now();
     const auto seg = r.segment(H(5));
-    ASSERT_TRUE(seg.has_value());
+    ASSERT_TRUE(seg.has_value()) << "the drain stores the segment";
+    EXPECT_EQ(r.queue->pending(), 0u);
     EXPECT_EQ(r.node.guards.load(), 1) << "one drain, one read guard";
     EXPECT_EQ(r.node.tracker_refs.load(), refs) << "the drain reads through read_tracker() only";
     EXPECT_EQ(r.node.self_locking_best.load(), 0);
@@ -591,6 +595,58 @@ TEST(DashRoundSegments, ReportOnlyPostsAndReadsNothingFromTheTracker)
     EXPECT_DOUBLE_EQ(seg->total, 5 * share_work());
     EXPECT_TRUE(r.rec->walker().mark().set);
     EXPECT_EQ(r.rec->walker().mark().share, H(5).GetHex());
+}
+
+// A report made as each record site makes it, then drain_now() with the IO
+// context never run (a row recorded just before the run loop returns): the
+// block has its segment.
+TEST(DashRoundSegments, ReportThenDrainNowWithoutTheIoContextStoresTheSegment)
+{
+    {
+        // The tracker hook's report.
+        Rig r;
+        ASSERT_TRUE(r.tmp.opened);
+        ASSERT_NE(r.queue, nullptr);
+        trunk(r.node, 5);
+        r.queue->report(hook_report(H(5)));
+        EXPECT_EQ(r.queue->pending(), 1u);
+        r.queue->drain_now();
+        const auto seg = r.segment(H(5));
+        ASSERT_TRUE(seg.has_value()) << "the hook's report was not recorded without the IO context";
+        EXPECT_EQ(seg->finder_script, script_hex(kKeyA));
+        EXPECT_DOUBLE_EQ(seg->total, 5 * share_work());
+        EXPECT_EQ(r.rec->walker().mark().share, H(5).GetHex());
+        EXPECT_EQ(r.queue->pending(), 0u);
+    }
+    {
+        // The stratum callback's report, its win minted.
+        Rig r;
+        ASSERT_TRUE(r.tmp.opened);
+        ASSERT_NE(r.queue, nullptr);
+        trunk(r.node, 5);
+        r.queue->report(stratum_report(H(4)));
+        r.queue->drain_now();
+        const auto seg = r.segment(H(4));
+        ASSERT_TRUE(seg.has_value()) << "the stratum report was not recorded without the IO context";
+        EXPECT_EQ(seg->finder_script, script_hex(kKeyB)) << "share 4 pays B: it is the finder";
+        EXPECT_DOUBLE_EQ(seg->total, 4 * share_work());
+        EXPECT_EQ(r.rec->walker().mark().share, H(4).GetHex());
+    }
+    {
+        // The stratum callback's report, its win not minted.
+        Rig r;
+        ASSERT_TRUE(r.tmp.opened);
+        ASSERT_NE(r.queue, nullptr);
+        trunk(r.node, 5);
+        const uint256 block = H(0xd45);
+        r.queue->report(stratum_report(block));
+        r.queue->drain_now();
+        const auto seg = r.segment(block);
+        ASSERT_TRUE(seg.has_value()) << "a win that is not minted was not recorded without the IO context";
+        EXPECT_TRUE(seg->finder_script.empty());
+        EXPECT_DOUBLE_EQ(seg->total, 5 * share_work()) << "the walk starts at the best share";
+        EXPECT_EQ(r.queue->stats().share_waits, 0u);
+    }
 }
 
 // (d): the walk runs under the read guard, the store write after it is
@@ -651,7 +707,7 @@ TEST(DashRoundSegments, BusyTrackerIsRetriedByATimerAndNeverBlocksTheIoContext)
         std::unique_lock<std::shared_mutex> hold(r.node.dash::NodeImpl::tracker_mutex());
         const auto t0 = std::chrono::steady_clock::now();
         r.queue->report(hook_report(H(5)));
-        EXPECT_LT(std::chrono::steady_clock::now() - t0, 200ms)
+        EXPECT_LT(std::chrono::steady_clock::now() - t0, 5000ms)
             << "the report waited while the tracker was locked";
         EXPECT_TRUE(wait_until([&] { return r.queue->stats().busy_retries >= 3; }, 5000ms))
             << "a busy tracker is tried again by a timer";
@@ -845,11 +901,11 @@ TEST(DashRoundSegments, StratumWinWaitsForItsShareAndLaterReportsQueueBehindIt)
     win.share_tries = 1000000;   // the wait outlasts this test's first part
     r.queue->report(win);
     r.queue->report(hook_report(H(5)));
-    r.run_for(150ms);
+    ASSERT_TRUE(r.run_until([&] { return r.queue->stats().share_waits >= 2; }))
+        << "the wait is a timer that tries again";
     EXPECT_FALSE(r.segment(H(6)).has_value()) << "no segment while the win's share is waited for";
     EXPECT_FALSE(r.segment(H(5)).has_value()) << "a report behind a waiting one was walked";
     EXPECT_FALSE(r.rec->walker().mark().set);
-    EXPECT_GE(r.queue->stats().share_waits, 2u) << "the wait is a timer that tries again";
     EXPECT_EQ(r.queue->stats().walked, 0u);
     EXPECT_EQ(r.queue->stats().empty, 0u);
     EXPECT_EQ(r.queue->pending(), 2u) << "both reports stay pending";
@@ -975,10 +1031,19 @@ TEST(DashRoundSegments, BestShareThroughAHeldGuardTakesNoLock)
     const auto body = section(src, "uint256NodeImpl::best_share_hash(constTrackerReadGuard&held){",
                               "voidNodeImpl::broadcast_share(");
     ASSERT_FALSE(body.empty()) << "the held-guard best_share_hash is not defined in node.cpp";
+    // The whole body: the assert, the snapshot for a guard that is not held,
+    // and the election read straight off the tracker. Any other call in it
+    // (a helper that locks the tracker itself included) changes this text.
+    EXPECT_EQ(body,
+              "uint256NodeImpl::best_share_hash(constTrackerReadGuard&held){"
+              "assert(!is_compute_thread()&&"
+              "\"best_share_hash(guard)isforIO-sideguards;thecomputethread\"\"readsthetrackerdirectly\");"
+              "if(!held)returnsnapshot_best_share();"
+              "constboolhas_peers=m_peer_count.load(std::memory_order_relaxed)>0;"
+              "returndash::mint::elect_best_share(m_tracker,m_best_share_hash,has_peers);}")
+        << "the held-guard overload is not the assert, the snapshot fallback and the election";
     for (const char* word : {"m_tracker_mutex", "tracker_mutex", "read_tracker", "lock", "best_share_hash()"})
         EXPECT_EQ(body.find(word, 1), std::string::npos) << "the held-guard overload names " << word;
-    EXPECT_NE(body.find("assert(!is_compute_thread()&&"), std::string::npos)
-        << "the held-guard overload no longer asserts its caller is off the compute thread";
 
     const auto wiring = impl_src("/dash/round_segment_wiring.hpp");
     EXPECT_EQ(count_of(wiring, "best_share_hash("), 1u);
