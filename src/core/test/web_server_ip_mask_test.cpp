@@ -1521,8 +1521,11 @@ TEST(IpMask, CoinPeerSeedsNeverServeTheBchConnectedPeer)
 }
 
 // The seed rule entry by entry: an entry is kept only as "ip:port" with a
-// publicly routable IP (::classify_address()). The in-use sets match by IP,
-// on any port and in any written form, for their own coin only.
+// publicly routable IP (::classify_address()); an IPv6 form that carries an
+// IPv4 (6to4, NAT64, IPv4-compatible) is judged by that IPv4 too, and
+// fec0::/10 is never kept. The in-use sets match by IP, on any port and in
+// any written form, for their own coin only; a coin with no in-use entry
+// gets an empty list.
 TEST(IpMask, CoinPeerSeedRuleTable)
 {
     struct Row
@@ -1564,10 +1567,24 @@ TEST(IpMask, CoinPeerSeedRuleTable)
         {"seed.example.org:9333", false},
         {"", false},
         {"h:abcd1234", false},
+        // An IPv6 form that carries an IPv4 (11.22.33.44 = 0b16:212c).
+        {"[2002:b16:212c::1]:9333", true},     // 6to4, public IPv4
+        {"[2002:c0a8:114::1]:9333", false},    // 6to4 of 192.168.1.20
+        {"[2002:7f00:1::1]:9333", false},      // 6to4 of 127.0.0.1
+        {"[64:ff9b::b16:212c]:9333", true},    // NAT64, public IPv4
+        {"[64:ff9b::a01:203]:9333", false},    // NAT64 of 10.1.2.3
+        {"[64:ff9b::6440:102]:9333", false},   // NAT64 of 100.64.1.2
+        {"[::b16:212c]:9333", true},           // IPv4-compatible, public IPv4
+        {"[::7f00:1]:9333", false},            // IPv4-compatible 127.0.0.1
+        {"[::c0a8:114]:9333", false},          // IPv4-compatible 192.168.1.20
+        {"[2003::1]:9333", true},              // not 2002::/16
+        {"[fec0::1]:9333", false},             // site-local fec0::/10
+        {"[feff::1]:9333", false},
     };
     for (const auto& r : table) {
         const nlohmann::json out = core::coin_peer_seeds_for_remote_viewer(
-            nlohmann::json{{"ltc", nlohmann::json::array({r.entry})}}, nlohmann::json::object());
+            nlohmann::json{{"ltc", nlohmann::json::array({r.entry})}},
+            nlohmann::json{{"ltc", nlohmann::json::object()}});
         const nlohmann::json want =
             r.kept ? nlohmann::json::array({r.entry}) : nlohmann::json::array();
         EXPECT_EQ(out, (nlohmann::json{{"ltc", want}})) << r.entry;
@@ -1575,16 +1592,78 @@ TEST(IpMask, CoinPeerSeedRuleTable)
 
     const nlohmann::json feed{
         {"ltc", nlohmann::json::array({"11.22.33.44:9333", "2a01:4f8::10:9333",
-                                       "11.22.33.46:9333"})},
+                                       "11.22.33.46:9333", "11.22.33.47:9333",
+                                       "[2002:b16:212c::1]:9333", "[64:ff9b::b16:212e]:9333"})},
         {"doge", nlohmann::json::array({"11.22.33.44:22556"})},
     };
-    const nlohmann::json in_use{
+    nlohmann::json in_use{
         {"ltc", {{"connected", nlohmann::json::array({"11.22.33.44:61000",
                                                       "[2a01:4f8:0:0::10]:9333"})},
-                 {"pinned", nlohmann::json::array({"seed.example.org:9333", 7})}}}};
+                 {"pinned", nlohmann::json::array({"seed.example.org:9333", 7,
+                                                   "11.22.33.46:9333"})}}},
+        {"doge", {{"connected", nlohmann::json::array()}}}};
+    // 6to4 of the connected 11.22.33.44 and NAT64 of the pinned 11.22.33.46
+    // match by the IPv4 they carry.
     EXPECT_EQ(core::coin_peer_seeds_for_remote_viewer(feed, in_use),
-              (nlohmann::json{{"ltc", nlohmann::json::array({"11.22.33.46:9333"})},
+              (nlohmann::json{{"ltc", nlohmann::json::array({"11.22.33.47:9333"})},
                               {"doge", nlohmann::json::array({"11.22.33.44:22556"})}}));
+    // A coin with no in-use entry, or one that is not an object: empty.
+    for (const nlohmann::json& doge : {nlohmann::json(nullptr), nlohmann::json::array()}) {
+        if (doge.is_null())
+            in_use.erase("doge");
+        else
+            in_use["doge"] = doge;
+        EXPECT_EQ(core::coin_peer_seeds_for_remote_viewer(feed, in_use),
+                  (nlohmann::json{{"ltc", nlohmann::json::array({"11.22.33.47:9333"})},
+                                  {"doge", nlohmann::json::array()}}))
+            << in_use.dump();
+    }
+}
+
+// The peers in use are not known: the in-use hook is not wired, throws, or
+// returns no object. A viewer that is not direct local gets every coin with
+// an empty list; a feed that is not an object gives {}. A direct local
+// viewer still gets the feed.
+TEST(IpMask, CoinPeerSeedsFailClosedWhenTheInUseSetsAreNotKnown)
+{
+    const nlohmann::json feed{{"ltc", nlohmann::json::array({"11.22.33.44:9333"})},
+                              {"doge", nlohmann::json::array({"11.22.33.45:22556"})}};
+    const nlohmann::json none{{"ltc", nlohmann::json::array()}, {"doge", nlohmann::json::array()}};
+    int n = 0;
+    auto viewer = [&n] { return "198.51.100." + std::to_string(++n); };   // one request each
+    auto lane = [](const nlohmann::json& f) {
+        auto mi = std::make_unique<MiningInterface>(/*testnet=*/false, /*node=*/nullptr,
+                                                    c2pool::address::Blockchain::LITECOIN);
+        mi->set_coin_peers_fn([f] { return f; });
+        return mi;
+    };
+
+    // The hook throws.
+    {
+        auto mi = lane(feed);
+        mi->set_coin_peers_in_use_fn([]() -> nlohmann::json { throw std::runtime_error("lane stopped"); });
+        EXPECT_EQ(mi->rest_coin_peers(viewer()), none);
+        EXPECT_EQ(mi->rest_coin_peers(viewer(), /*reveal_ips=*/true), feed);
+    }
+    // The hook returns no object.
+    for (const nlohmann::json& bad : {nlohmann::json(nullptr), nlohmann::json::array({"ltc"}),
+                                      nlohmann::json("ltc"), nlohmann::json(7)}) {
+        auto mi = lane(feed);
+        mi->set_coin_peers_in_use_fn([bad] { return bad; });
+        EXPECT_EQ(mi->rest_coin_peers(viewer()), none) << bad.dump();
+    }
+    // The feed is not an object: {} with no hook, and with a hook that throws.
+    for (const nlohmann::json& f : {nlohmann::json::array({"11.22.33.44:9333"}),
+                                    nlohmann::json("11.22.33.44:9333"), nlohmann::json(nullptr)}) {
+        auto bare = lane(f);
+        EXPECT_EQ(bare->rest_coin_peers(viewer()), nlohmann::json::object()) << f.dump();
+        auto throwing = lane(f);
+        throwing->set_coin_peers_in_use_fn([]() -> nlohmann::json { throw std::runtime_error("x"); });
+        EXPECT_EQ(throwing->rest_coin_peers(viewer()), nlohmann::json::object()) << f.dump();
+    }
+    // Over HTTP, no hook: every coin empty.
+    const std::string body = fetch_coin_peers(feed, nullptr, kProxied);
+    EXPECT_EQ(nlohmann::json::parse(body), none) << body;
 }
 
 // rest_coin_peers(): the default argument is the filtered view; the "one

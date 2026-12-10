@@ -757,6 +757,19 @@ public:
 
     const std::string& symbol() const { return m_symbol; }
 
+    /// The keys ("ip:port") of every protected local node set_local_node()
+    /// registered: the pinned digibyted, and for a host-name pin each address
+    /// CoinPool::resolve_pin() resolved it to (any thread).
+    std::vector<std::string> protected_peer_keys() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::vector<std::string> keys;
+        for (const auto& [key, peer] : m_peers)
+            if (peer.is_protected)
+                keys.push_back(key);
+        return keys;
+    }
+
     /// Return a random subset of verified (tried) peers for sharing via API.
     /// Only includes peers we've successfully connected to AND that are globally
     /// routable — prevents serving unverified, private, or loopback addresses.

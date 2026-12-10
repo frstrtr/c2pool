@@ -8434,7 +8434,8 @@ nlohmann::json MiningInterface::rest_coin_peers(const std::string& remote_ip, bo
 
     // Any other viewer, a remote c2pool node fetching seeds included: the
     // publicly routable "ip:port" entries this node does not use now. With no
-    // in-use hook the peers in use are not known: every list is empty.
+    // in-use hook, a hook that throws or one that returns no object, the peers
+    // in use are not known: every list is empty.
     nlohmann::json in_use;   // null: the peers in use are not known
     if (m_coin_peers_in_use_fn) {
         try { in_use = m_coin_peers_in_use_fn(); } catch (...) { in_use = nullptr; }
@@ -12220,6 +12221,45 @@ std::set<std::string> coin_peer_in_use_ips(const nlohmann::json& in_use, const s
     return ips;
 }
 
+// The IPv4 address an IPv6 form carries (canonical IPv6 text in): 6to4
+// 2002:AABB:CCDD::/48 (RFC 3056), NAT64 64:ff9b::/96 (RFC 6052) and
+// IPv4-compatible ::/96 ([::7f00:1]). The shared classifier reads only
+// ::ffff:0:0/96 that way (canonical_ip already gives that form as IPv4), so
+// this feed judges the other three here.
+std::optional<std::string> coin_peer_embedded_ipv4(const std::string& ip)
+{
+    boost::system::error_code ec;
+    const auto a = boost::asio::ip::make_address(ip, ec);
+    if (ec || !a.is_v6())
+        return std::nullopt;
+    const auto b = a.to_v6().to_bytes();
+    auto v4_at = [&b](size_t i) {
+        return boost::asio::ip::address_v4(
+                   boost::asio::ip::address_v4::bytes_type{b[i], b[i + 1], b[i + 2], b[i + 3]})
+            .to_string();
+    };
+    if (b[0] == 0x20 && b[1] == 0x02)
+        return v4_at(2);   // 6to4
+    const bool zero_4_to_12 = std::all_of(b.begin() + 4, b.begin() + 12, [](unsigned char x) { return x == 0; });
+    if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && zero_4_to_12)
+        return v4_at(12);   // NAT64 well-known prefix
+    if (b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 && zero_4_to_12)
+        return v4_at(12);   // IPv4-compatible
+    return std::nullopt;
+}
+
+// fec0::/10, IPv6 site-local (deprecated by RFC 3879, never global); the
+// shared classifier counts it routable.
+bool coin_peer_site_local(const std::string& ip)
+{
+    boost::system::error_code ec;
+    const auto a = boost::asio::ip::make_address(ip, ec);
+    if (ec || !a.is_v6())
+        return false;
+    const auto b = a.to_v6().to_bytes();
+    return b[0] == 0xfe && (b[1] & 0xc0) == 0xc0;
+}
+
 }  // namespace
 
 nlohmann::json coin_peer_seeds_for_remote_viewer(const nlohmann::json& feed,
@@ -12236,6 +12276,11 @@ nlohmann::json coin_peer_seeds_for_remote_viewer(const nlohmann::json& feed,
             out[it.key()] = std::move(seeds);
             continue;
         }
+        const auto use = in_use.find(it.key());
+        if (use == in_use.end() || !use->is_object()) {
+            out[it.key()] = std::move(seeds);   // this coin's peers in use are not known
+            continue;
+        }
         for (const auto& e : it.value()) {
             if (!e.is_string())
                 continue;
@@ -12245,10 +12290,19 @@ nlohmann::json coin_peer_seeds_for_remote_viewer(const nlohmann::json& feed,
                 continue;   // not "ip:port"
             if (!::is_routable(ip->ip))
                 continue;   // not publicly routable
+            if (coin_peer_site_local(ip->ip))
+                continue;   // fec0::/10
+            const auto v4 = coin_peer_embedded_ipv4(ip->ip);
+            if (v4 && !::is_routable(*v4))
+                continue;   // carries an IPv4 that is not publicly routable
             if (connected.count(ip->ip) != 0)
                 continue;   // connected now, inbound or outbound
+            if (v4 && connected.count(*v4) != 0)
+                continue;   // connected now, by the IPv4 it carries
             if (pinned.count(ip->ip) != 0)
                 continue;   // a pinned or connect target
+            if (v4 && pinned.count(*v4) != 0)
+                continue;   // pinned, by the IPv4 it carries
             seeds.push_back(entry);
         }
         out[it.key()] = std::move(seeds);

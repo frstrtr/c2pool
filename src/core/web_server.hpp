@@ -246,11 +246,18 @@ void mask_coin_peer_rows(nlohmann::json& rows);
 ///     loopback, private LAN (10/8, 172.16/12, 192.168/16, fc00::/7),
 ///     link-local (169.254/16, fe80::/10), CGNAT (100.64/10), unspecified,
 ///     multicast, reserved (240/4), documentation or benchmark address;
-///   - its IP is not the IP of an entry of in_use["<coin>"]["connected"]
-///     (inbound peers too: the port is not compared);
-///   - its IP is not the IP of an entry of in_use["<coin>"]["pinned"].
+///   - not site-local fec0::/10 (the shared classifier counts it routable);
+///   - an IPv6 form that carries an IPv4 (6to4 2002::/16, NAT64
+///     64:ff9b::/96, IPv4-compatible ::/96) carries a publicly routable one;
+///   - its IP, and the IPv4 it carries, is not the IP of an entry of
+///     in_use["<coin>"]["connected"] (inbound peers too: the port is not
+///     compared);
+///   - its IP, and the IPv4 it carries, is not the IP of an entry of
+///     in_use["<coin>"]["pinned"].
 /// A coin with no entry left has an empty array; a coin value that is not an
-/// array is an empty array; a feed that is not an object gives {}.
+/// array is an empty array; a coin with no object in `in_use` is an empty
+/// array (its peers in use are not known); a feed that is not an object
+/// gives {}.
 nlohmann::json coin_peer_seeds_for_remote_viewer(const nlohmann::json& feed,
                                                  const nlohmann::json& in_use);
 
@@ -869,14 +876,16 @@ public:
     //   {"<coin>": {"connected": ["host:port", ...], "pinned": [...]}}
     // "connected": every coin peer connected now, inbound or outbound (on BCH
     // daemon.connected_peer() too); "pinned": the pinned and connect targets
-    // (the local daemon, connect-only peers, --peer / --coin-daemon).
+    // (the local daemon, connect-only peers, --peer / --coin-daemon, and a
+    // host-name pin as the IPs it resolved to). A feed key with no entry here
+    // is served empty to a viewer that is not direct local.
     void set_coin_peers_in_use_fn(coin_peers_fn_t fn) { m_coin_peers_in_use_fn = std::move(fn); }
     // /api/coin_peers, also the HTTP peer-seed feed other c2pool nodes fetch
     // (CoinPeerManager::http_fetch_coin_peers). reveal_ips (a direct local
     // viewer): the lane's feed as it is. Any other viewer:
     // core::coin_peer_seeds_for_remote_viewer() of the feed and the in-use
-    // sets; with no in-use hook wired every list is empty. The default is the
-    // filtered view.
+    // sets; with no in-use hook wired, a hook that throws or one that returns
+    // no object, every list is empty. The default is the filtered view.
     nlohmann::json rest_coin_peers(const std::string& remote_ip, bool reveal_ips = false);
 
     // D0.3 per-coin stats seam + D0.2 auto-detect. node_topology_fn, when set
