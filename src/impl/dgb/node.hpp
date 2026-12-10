@@ -422,7 +422,8 @@ public:
     /// Start downloading shares from a peer, beginning at `target_hash`.
     /// Recursively fetches parents until the chain is connected or CHAIN_LENGTH reached.
     /// Returns false only when the request was abandoned because the tracker
-    /// was busy (no stops could be built); true otherwise.
+    /// was busy (no stops could be built); true otherwise. A target the chain
+    /// already holds is not requested.
     bool download_shares(peer_ptr peer, const uint256& target_hash);
 
     /// The best share a peer names in its version message: downloaded when
@@ -711,6 +712,9 @@ protected:
     // Download requests abandoned because the tracker was busy when their
     // stops were built (download_shares).
     std::atomic<uint64_t> m_stops_lock_busy{0};
+    // Download requests not sent because the chain already held the target
+    // when the stops were built (download_shares).
+    std::atomic<uint64_t> m_download_target_held{0};
 
     // A version message's best share is checked again while the tracker is
     // busy (check_version_best_share): every VERSION_BEST_RETRY_STEP, at most

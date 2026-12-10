@@ -25,7 +25,12 @@
 //       goes out), at most VERSION_BEST_MAX_RETRIES times;
 //   (6) the same under a thread that keeps changing the chain under the
 //       exclusive lock: no handshake reads it unguarded (a ThreadSanitizer
-//       build reports the race otherwise) and none is dropped.
+//       build reports the race otherwise) and none is dropped;
+//   (7) download_shares asks for no share the chain already holds;
+//   (8) run_think()'s IO phase reads the verified chain only through the
+//       counts its compute phase took under the lock: a share minted after
+//       the unlock is seen by the next cycle, a mint while the IO phase runs
+//       races nothing, and the IO phase names no tracker member.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
@@ -45,8 +50,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <ctime>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -121,6 +128,11 @@ struct TestNode : public dgb::NodeImpl
     using dgb::NodeImpl::m_version_best_retry_gave_up;
     using dgb::NodeImpl::VERSION_BEST_MAX_RETRIES;
     using dgb::NodeImpl::VERSION_BEST_RETRY_STEP;
+    using dgb::NodeImpl::m_download_target_held;
+    using dgb::NodeImpl::m_think_pool;
+    using dgb::NodeImpl::m_think_running;
+    using dgb::NodeImpl::m_verified_was_empty;
+    using dgb::NodeImpl::m_readvert_timer;
 };
 
 dgb::PaddingBugfixShare* mk(const uint256& hash, const uint256& prev, uint32_t height)
@@ -250,6 +262,41 @@ bool run_until(boost::asio::io_context& ioc, Done done, std::chrono::millisecond
         }
     }
     return done();
+}
+
+// Waits until every task posted to the compute thread so far has run (it is
+// one thread): the cycle's compute phase is done and its IO phase posted.
+void drain_compute(TestNode& node)
+{
+    std::promise<void> done;
+    auto ran = done.get_future();
+    boost::asio::post(node.m_think_pool, [&done] { done.set_value(); });
+    ran.wait();
+}
+
+// A verified share on `prev`, as a mint adds it (the caller holds the lock).
+void add_verified(TestNode& node, const uint256& h, const uint256& prev)
+{
+    const auto now = static_cast<uint32_t>(std::time(nullptr));
+    auto* s = new dgb::MergedMiningShare();
+    s->m_hash = h;
+    s->m_prev_hash = prev;
+    s->m_desired_version = 36;
+    s->m_bits = 0x1e0fffff;
+    s->m_max_bits = 0x1e0fffff;
+    s->m_timestamp = now;
+    s->m_min_header.m_bits = 0x1b0404cb;
+    s->m_absheight = 100000;
+    dgb::ShareType st;
+    st = s;
+    node.m_tracker.add(st);
+    node.m_tracker.verified.add(node.m_tracker.chain.get_share(h));
+}
+
+void drop_verified(TestNode& node, const uint256& h)
+{
+    node.m_tracker.verified.remove(h, /*owns_data=*/false);   // the chain owns it
+    node.m_tracker.chain.remove(h);
 }
 
 std::string slurp(const char* path)
@@ -689,3 +736,118 @@ TEST(DgbIngestLockDiscipline, TheHandshakeCheckReadsTheChainOnlyInsideTheGuard)
         << "download_shares' result is not used: a request abandoned on a busy tracker is dropped";
 }
 
+// (7) A share the chain already holds is never requested, and the hash is not
+// left marked in flight; once the share is gone it is requested.
+TEST(DgbIngestLockDiscipline, ADownloadOfAShareAlreadyHeldIsNotRequested)
+{
+    QuietLog quiet;
+    SocketPeer sp;   // outlives the node
+    TestNode node;
+    node.m_tracker.add(var(mk(H(1), uint256(), 1)));
+    node.m_tracker.add(var(mk(H(2), H(1), 2)));
+    node.m_peers[1] = sp.peer;
+
+    EXPECT_TRUE(node.download_shares(sp.peer, H(2)));
+    EXPECT_TRUE(node.sent_hashes.empty()) << "a share the chain holds was requested";
+    EXPECT_EQ(node.m_downloading_shares.count(H(2)), 0u) << "the hash stayed marked in flight";
+    EXPECT_EQ(node.m_download_target_held.load(), 1u);
+
+    node.m_tracker.chain.remove(H(2));
+    EXPECT_TRUE(node.download_shares(sp.peer, H(2)));
+    ASSERT_EQ(node.sent_hashes.size(), 1u) << "a missing share was not requested";
+    EXPECT_EQ(node.sent_hashes[0], std::vector<uint256>{H(2)});
+    EXPECT_EQ(node.m_download_target_held.load(), 1u);
+    node.m_peers.clear();
+}
+
+// (8) The verified chain is empty when the compute phase counts it; a share is
+// minted on another thread after the lock is released and before the IO phase
+// runs. The IO phase acts on the empty count (no re-advert yet); the next cycle
+// sees the share and schedules the re-advert.
+TEST(DgbIngestLockDiscipline, TheThinkEpilogueActsOnTheCountsTakenUnderTheLock)
+{
+    QuietLog quiet;
+    boost::asio::io_context ioc;   // the node's IO thread; outlives it
+    TestNode node;
+    node.m_context = &ioc;
+    node.m_think_running.store(false);
+    const auto cycle_done = [&] { return !node.m_think_running.load(); };
+
+    node.run_think();
+    drain_compute(node);   // counted under the lock, IO phase posted, not run
+    std::thread mint([&] {
+        std::unique_lock<std::shared_mutex> l(node.m_tracker_mutex);
+        add_verified(node, H(0x7001), uint256());
+    });
+    mint.join();
+    ASSERT_TRUE(node.m_think_running.load()) << "the IO phase must not have run yet";
+    ASSERT_TRUE(run_until(ioc, cycle_done, std::chrono::seconds(10)));
+    EXPECT_TRUE(node.m_verified_was_empty)
+        << "the IO phase read the live tracker, not the counts its compute phase took";
+    EXPECT_EQ(node.m_readvert_timer, nullptr);
+
+    node.run_think();
+    drain_compute(node);
+    ASSERT_TRUE(run_until(ioc, cycle_done, std::chrono::seconds(10)));
+    EXPECT_FALSE(node.m_verified_was_empty) << "the next cycle does not see the minted share";
+    EXPECT_NE(node.m_readvert_timer, nullptr) << "the re-advert is not scheduled";
+}
+
+// (8) Each round a thread adds and removes a verified share under the
+// exclusive lock while this thread runs the cycle's IO phase (an empty chain
+// at the count, so the IO phase takes its no-best path). Nothing orders the
+// two, so a read of the live tracker there is a race a ThreadSanitizer build
+// reports. Logging stays on: the no-best warning's operands are evaluated only
+// when the record is written.
+TEST(DgbIngestLockDiscipline, AMintWhileTheThinkEpilogueRunsRacesNothing)
+{
+    boost::asio::io_context ioc;   // the node's IO thread; outlives it
+    TestNode node;
+    node.m_context = &ioc;
+    node.m_think_running.store(false);
+
+    for (int round = 0; round < 20; ++round) {
+        node.run_think();
+        drain_compute(node);
+        std::atomic<bool> stop{false};
+        std::thread mint([&] {
+            for (int k = 0; k < 200 && !stop.load(); ++k) {
+                std::unique_lock<std::shared_mutex> l(node.m_tracker_mutex);
+                add_verified(node, H(0x8000 + k), uint256());
+                drop_verified(node, H(0x8000 + k));
+            }
+        });
+        const bool done = run_until(ioc, [&] { return !node.m_think_running.load(); },
+                                    std::chrono::seconds(10));
+        stop.store(true);
+        mint.join();
+        ASSERT_TRUE(done) << "round " << round;
+    }
+    EXPECT_TRUE(node.m_verified_was_empty) << "every mint was removed in the same hold";
+    EXPECT_EQ(node.m_readvert_timer, nullptr);
+}
+
+// (8) Source: the IO phase run_think() posts to the io_context names no tracker
+// member; what it knows of the verified chain arrives in verified_counts.
+// Comments, string literals and whitespace are ignored.
+TEST(DgbIngestLockDiscipline, TheThinkEpilogueReadsNoTrackerMember)
+{
+    const std::string code = code_only(slurp(DGB_NODE_SRC));
+    ASSERT_FALSE(code.empty()) << "cannot read " << DGB_NODE_SRC;
+    const std::string think = body_of(code, "voidNodeImpl::run_think(");
+    ASSERT_FALSE(think.empty()) << "run_think not found";
+    const size_t post = think.find("boost::asio::post(*m_context,[this,result=std::move(result)");
+    ASSERT_NE(post, std::string::npos) << "the IO phase post not found";
+    const size_t open = think.find('{', post);
+    ASSERT_NE(open, std::string::npos);
+    const size_t close = match_brace(think, open);
+    ASSERT_NE(close, std::string::npos);
+    const std::string captures = think.substr(post, open - post);
+    const std::string io_phase = think.substr(open, close - open + 1);
+    EXPECT_NE(captures.find("verified_counts"), std::string::npos) << "the counts are not handed to the IO phase";
+    EXPECT_NE(io_phase.find("verified_counts"), std::string::npos) << "the IO phase does not use the counts";
+    EXPECT_EQ(io_phase.find("m_tracker"), std::string::npos)
+        << "the IO phase reads the tracker: " << io_phase.substr(io_phase.find("m_tracker"), 80);
+    const size_t taken = think.find("verified_counts=");
+    EXPECT_TRUE(taken != std::string::npos && taken < post) << "the counts are not taken before the IO phase";
+}
