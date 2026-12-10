@@ -32,7 +32,7 @@ if(BUILD_TESTING)
         share_tx_refs_kat_test    # #905: bch::new_tx_hashes accessor -- send-side flat-probe regression pin (v17/v33 nested, v34+ none) (pure)
         idle_watchdog_kat_test    # compact-relay: progress-gated block-download stall watchdog -- at-tip anti-churn + IBD stall-drop predicate (pure)
         seed_tier_kat_test        # Option-A discovery ladder: build_ladder tier-3 ordering/dedup + should_run_ladder explicit-peer-bypass gate + CandidateWalk tail-walk/wrap + EmergencyReArm backoff/re-entry/recovery (pure)
-        sharechain_bootstrap_test # contabo revival: seed_sharechain_bootstrap resolver+builder -- empty-before regression witness + explicit-pin/public-default/regtest-isolated modes + reward-safe identity-constant pins (pure)
+        sharechain_bootstrap_test # sharechain bootstrap: seed_sharechain_bootstrap resolver+builder -- empty-before regression witness + explicit-pin/public-default/regtest-isolated modes + reward-safe identity-constant pins (pure)
         graph_db_shutdown_persist_test # B-STATS.944: graph_db stat-log save-on-clean-shutdown -- Saved N == Loaded N across a graceful stop (site 3/3) (pure over core web_server)
         known_txs_evict_wiring_test # B-BCH.EVICT: clean_tracker() live-pass known_txs cap-enforcement wiring gate (wired bounded / unwired grows-past-cap perturbation) (pure over core::evict_known_txs_to_cap)
         seed_tier_recovery_gate_test # IMPLEMENTED!=PROVEN: drives live resolve_candidates() ladder recovery over a real io_context -- DNS->fixed->http-peer, each tier a SOURCE + each failure a NEGATIVE CONTROL (loopback DNS + in-proc HTTP stub + closed port; network-free)
@@ -49,6 +49,10 @@ if(BUILD_TESTING)
             btclibs)
         add_test(NAME bch_${t} COMMAND bch_${t})
     endforeach()
+    # Seed lists per network (seed_tier_kat_test section 6): the pin reads
+    # the daemon's two seed callers.
+    target_compile_definitions(bch_seed_tier_kat_test PRIVATE
+        BCH_EMBEDDED_DAEMON_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/coin/embedded_daemon.hpp")
     # Cold-start catch-up KAT (backfill gates / cap / bucket, tip-follow lane,
     # best-chain-only fold, reorg rewind + record fallback) rides the allowlisted
     # bch_abla_block_feed_gap_test; its main() calls run_abla_catchup_kat_checks().
@@ -263,7 +267,7 @@ if(BUILD_TESTING)
         btclibs)
     add_test(NAME bch_embedded_daemon_assembly_test COMMAND bch_embedded_daemon_assembly_test)
 
-    # Cold-start KATs (bch.voidbind 2026-11-29) ride this allowlisted target
+    # Cold-start KATs ride this allowlisted target
     # (no new executable, no build.yml change): the pool-mode header origin at
     # the BCHN anchor, the tip-follow / backfill body policy, and the restart
     # reload of headers + ABLA cursor; main() calls run_cold_start_*_checks().
@@ -397,7 +401,7 @@ if(BUILD_TESTING)
     # (stratum/work_source.cpp). Invoked from main() via
     # run_stratum_worker_rtt_checks(); no new executable, no build.yml change.
     target_sources(bch_embedded_block_broadcast_test PRIVATE stratum_worker_rtt_test.cpp)
-    # Dashboard feeds KAT (bch.voidbind 2026-11-29): pool_hash_rate from the
+    # Dashboard feeds KAT: pool_hash_rate from the
     # share chain, embedded_peers = a completed handshake, /api/coin_peers
     # fallback to the connected peer; main() calls run_dashboard_feeds_checks().
     target_sources(bch_embedded_block_broadcast_test PRIVATE dashboard_feeds_kat_test.cpp)
