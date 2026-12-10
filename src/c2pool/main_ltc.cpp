@@ -102,6 +102,8 @@
 #include <c2pool/storage/sharechain_storage.hpp>
 #include <c2pool/storage/found_block_store.hpp>
 #include <c2pool/storage/found_block_record_map.hpp>
+#include <c2pool/storage/round_split_recorder.hpp>
+#include <impl/ltc/round_segment_wiring.hpp>
 #include <c2pool/payout/payout_manager.hpp>
 
 // --- Platform-specific crash handler ---
@@ -2912,6 +2914,14 @@ int main(int argc, char* argv[]) {
             std::function<bool(std::chrono::milliseconds)> shutdown_join_lane;     // the DOGE full lane's pool
             std::function<bool(std::chrono::milliseconds)> shutdown_join_compute;  // the sharechain compute thread
             std::function<void()> shutdown_flush;        // the full set's height, the sharechain's flush
+            // #1830 round segments of found blocks (display only;
+            // impl/ltc/round_segment_wiring.hpp). Set with the found-block
+            // store below; null when that store does not open.
+            std::shared_ptr<c2pool::storage::RoundSplitRecorder> round_split;
+            // The recorder's one queue: every round record goes through it
+            // (c2pool/storage/round_record_queue.hpp). Made once the
+            // sharechain node is, or is known to be absent.
+            ltc::round_segments::RoundQueuePtr<ltc::Node> round_queue;
             bool shutdown_ran = false;
             auto ordered_shutdown = [&]() {
                 if (shutdown_ran)
@@ -2970,6 +2980,16 @@ int main(int argc, char* argv[]) {
                               << "; exiting without closing the stores";
                     std::_Exit(1);
                 }
+                // #1830: the round records still pending get their segments
+                // now. A report is on the queue's list as soon as report()
+                // returns, so every report made until the compute thread was
+                // joined above is on the list and is drained here, whether or
+                // not the IO context ran after it. This thread is the one
+                // that runs the IO context, so no other drain runs meanwhile.
+                // drain_now() waits 1 s at most for the tracker's lock (20
+                // tries, 50 ms apart).
+                if (round_queue)
+                    round_queue->drain_now();
                 // 3. Flush, then the scope closes the stores.
                 web_server.get_mining_interface()->save_stat_log();
                 if (ltc_full_db)
@@ -2977,6 +2997,14 @@ int main(int argc, char* argv[]) {
                              << " on shutdown (a restart resumes there)";
                 if (shutdown_flush)
                     shutdown_flush();
+                // #1830: the round accumulator (its own mutex, no tracker lock;
+                // the compute thread is joined by here).
+                if (round_split) {
+                    try {
+                        round_split->flush();
+                    } catch (...) {
+                    }
+                }
                 enhanced_node->shutdown();
             };
             // Runs `fn` when the scope unwinds (an exception): declared after
@@ -3780,6 +3808,19 @@ int main(int argc, char* argv[]) {
                     );
                     mi->load_persisted_found_blocks();
                     LOG_INFO << "[Pool] Found block persistence enabled at " << fblk_db_path;
+
+                    // #1830 round segments: the keys rwrk:/rwacc:/rwmrk: of
+                    // the chain "LTC" in this LevelDB. The held window is set
+                    // when the sharechain node exists, and the recorder's
+                    // queue is made there (it reads that node's tracker).
+                    // Display only.
+                    try {
+                        round_split = std::make_shared<c2pool::storage::RoundSplitRecorder>(
+                            fblk_leveldb, ltc::round_segments::kChainLabel);
+                    } catch (...) {
+                        round_split.reset();
+                        LOG_WARNING << "[Pool] round segments disabled: the stored state did not load";
+                    }
 
                     // #159 (G6): seed the network-difficulty series from restored
                     // found-block rows so the long-horizon diff curve is
@@ -5643,7 +5684,23 @@ int main(int argc, char* argv[]) {
                 p2p_node->set_lifetime(p2p_node);
                 assert(p2p_node->lifetime_armed() && "LTC sharechain node dial/accept lifetime failed to arm");
                 shutdown_join_compute = [node = p2p_node](std::chrono::milliseconds d) { return node->stop_compute(d); };
+                // #1830: the removal watcher of the round accumulator, on the
+                // tracker's chain before the first think (the compute thread
+                // starts with it). The held window is the prune depth of
+                // clean_tracker's drop-tails.
+                if (round_split) {
+                    round_split->walker().set_held_window(ltc::round_segments::held_window_of(*p2p_node));
+                    ltc::round_segments::watch_round_removals(p2p_node.get(), round_split);
+                }
             } // P2P node creation
+            // #1830: the recorder's one round-record queue, over the
+            // sharechain node's tracker. Without a sharechain node (solo,
+            // custodial) every reported block gets an empty segment. The
+            // record sites hold it weakly: its timer lives on `ioc`, and the
+            // queue goes with this scope and the IO context's own tasks,
+            // before `ioc` does.
+            if (round_split)
+                round_queue = ltc::round_segments::make_round_queue(ioc, p2p_node.get(), round_split);
             if (p2p_node) {
 #ifdef C2POOL_VERSION
                 p2p_node->set_software_version("c2pool/" C2POOL_VERSION);
@@ -5934,7 +5991,7 @@ int main(int argc, char* argv[]) {
             // stale_info: 0=accepted, 253=orphan (stale prev), 254=doa (daemon rejected)
             bool is_testnet = settings->m_testnet;
             auto* embedded_chain_ptr = embedded_chain.get();
-            web_server.set_on_block_submitted([&p2p_node, &web_server, &ioc, &node_rpc, embedded_ltc, is_testnet, embedded_chain_ptr, dev_donation](const std::string& header_hex, int stale_info) {
+            web_server.set_on_block_submitted([&p2p_node, &web_server, &ioc, &node_rpc, embedded_ltc, is_testnet, embedded_chain_ptr, dev_donation, weak_round_queue = std::weak_ptr<ltc::round_segments::RoundQueue<ltc::Node>>(round_queue)](const std::string& header_hex, int stale_info) {
                 if (header_hex.size() < 160) return;
                 // Parse the 80-byte Bitcoin wire-format block header
                 auto hb = [&](int i) -> uint8_t {
@@ -6042,6 +6099,27 @@ int main(int argc, char* argv[]) {
                     // can never downgrade it.
                     core::MiningInterface::BlockAuthorship::this_node,
                     height_from_block);
+                // #1830: the row's round segment, through the recorder's
+                // queue. report() puts the report on the queue's list and
+                // posts the timer's arming to the IO context: no tracker
+                // lock, no store write and no wait here, and nothing thrown
+                // reaches the submit. The start share is the share the submit
+                // minted (it is the block) and it is the finder; the queue
+                // waits kShareTries drains for it to reach the tracker. A
+                // block without one has a null start (the best share at the
+                // walk) and no finder, whatever address its row shows.
+                try {
+                    c2pool::storage::RoundReport seg_round;
+                    seg_round.block_hash = block_hash.GetHex();
+                    const bool share_kept = !row.share_hash.empty();
+                    seg_round.start = share_kept ? block_hash : uint256();
+                    seg_round.start_is_finder = share_kept;
+                    seg_round.share_tries = ltc::round_segments::kShareTries;
+                    seg_round.absent_walks_from_best = false;
+                    if (const auto queue = weak_round_queue.lock())
+                        queue->report(seg_round);
+                } catch (...) {
+                }
                 // Verify every found block against the best chain, a stale
                 // or refused one too: it is orphaned once the chain is 6 deep
                 // from its height, never left pending.
@@ -7451,7 +7529,7 @@ int main(int argc, char* argv[]) {
             // Wire block-found callback: when a verified share meets the block target,
             // record it to the found_blocks store. Matches p2pool's tracker.verified.added
             // watcher in node.py:289 — detects blocks from ANY pool participant.
-            p2p_node->tracker().m_on_block_found = [&p2p_node, &web_server, &is_testnet](const uint256& share_hash) {
+            p2p_node->tracker().m_on_block_found = [&p2p_node, &web_server, &is_testnet, weak_round_queue = std::weak_ptr<ltc::round_segments::RoundQueue<ltc::Node>>(round_queue)](const uint256& share_hash) {
                 auto mi = web_server.get_mining_interface();
                 auto guard = p2p_node->read_tracker();
                 if (!guard) return;
@@ -7491,6 +7569,24 @@ int main(int argc, char* argv[]) {
                         // BIP34 off the share's coinbase: it corrects a
                         // pre-fix row stored at the share absheight.
                         /*height_from_block=*/row.height != 0);
+                    // #1830: the row's round segment, from this share (the
+                    // finder), through the recorder's queue. This hook runs
+                    // under the tracker's lock: report() puts the report on
+                    // the queue's list (its own leaf mutex) and posts the
+                    // timer's arming. The queue's drain walks under its own read
+                    // guard, oldest start share first (the startup scan fires
+                    // this hook newest first), and writes after releasing it.
+                    try {
+                        c2pool::storage::RoundReport seg_round;
+                        seg_round.block_hash = block_hash.GetHex();
+                        seg_round.start = share_hash;
+                        seg_round.start_is_finder = true;
+                        seg_round.share_tries = 0;
+                        seg_round.absent_walks_from_best = false;
+                        if (const auto queue = weak_round_queue.lock())
+                            queue->report(seg_round);
+                    } catch (...) {
+                    }
                     // coinbase_txid = the gentx hash the share commits to.
                     // tx_count stays null: v34+ shares carry no tx list.
                     try {
@@ -10919,6 +11015,12 @@ int main(int argc, char* argv[]) {
                 think_timer->expires_after(std::chrono::seconds(5));
                 think_timer->async_wait(think_tick);
             }
+
+            // #1830: save the round accumulator every 30 s (the recorder's
+            // own store mutex, no tracker lock).
+            auto round_flush_timer = std::make_shared<boost::asio::steady_timer>(ioc);
+            if (round_split)
+                ltc::round_segments::arm_round_flush(round_flush_timer, round_split);
 
             // Heartbeat timer (every 30s): p2pool-style status lines.
             // Separated from think() to avoid blocking the compute thread
