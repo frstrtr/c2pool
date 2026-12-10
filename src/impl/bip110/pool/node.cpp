@@ -1570,12 +1570,30 @@ void NodeImpl::defer_tracker_busy(const uint256& hash)
         LOG_INFO << "[Pool] download deferred (tracker busy), retried in ~1 s; count=" << busy
                  << " queued=" << m_download_retry_pending.size()
                  << " dropped=" << m_download_retry_dropped;
-    if (m_download_retry_pending.size() >= kDownloadRetryPendingCap
-        && !m_download_retry_pending.contains(hash)) {
-        ++m_download_retry_dropped;
-        return;
+    queue_download_retry(hash);
+}
+
+void NodeImpl::queue_download_retry(const uint256& hash)
+{
+    if (const auto it = m_download_retry_pending.find(hash); it != m_download_retry_pending.end()) {
+        // Already queued: still one entry, now the newest.
+        m_download_retry_age.erase(it->second);
+        it->second = ++m_download_retry_seq;
+        m_download_retry_age.emplace(it->second, hash);
+    } else {
+        // Full: the oldest entry makes room. The new hash is never turned
+        // away; think/clean's next desired list asks for the evicted one.
+        if (m_download_retry_pending.size() >= kDownloadRetryPendingCap
+            && !m_download_retry_age.empty()) {
+            const auto oldest = m_download_retry_age.begin();
+            m_download_retry_pending.erase(oldest->second);
+            m_download_retry_age.erase(oldest);
+            ++m_download_retry_dropped;
+        }
+        const uint64_t seq = ++m_download_retry_seq;
+        m_download_retry_pending.emplace(hash, seq);
+        m_download_retry_age.emplace(seq, hash);
     }
-    m_download_retry_pending.insert(hash);
     arm_download_retry_timer();
 }
 
@@ -1590,19 +1608,16 @@ void NodeImpl::schedule_download_retry(const uint256& target_hash)
     }
     if (*known)
         return;
-    if (m_download_retry_pending.size() >= kDownloadRetryPendingCap
-        && !m_download_retry_pending.contains(target_hash)) {
-        ++m_download_retry_dropped;
-        return;
-    }
-    m_download_retry_pending.insert(target_hash);
-    arm_download_retry_timer();
+    queue_download_retry(target_hash);
 }
 
 void NodeImpl::run_download_retries()
 {
-    std::vector<uint256> pending(m_download_retry_pending.begin(),
-                                 m_download_retry_pending.end());
+    // Oldest first.
+    std::vector<uint256> pending;
+    pending.reserve(m_download_retry_age.size());
+    for (const auto& entry : m_download_retry_age)
+        pending.push_back(entry.second);
     // The in-chain test reads the tracker: one shared try-lock for the whole
     // plan, released before download_shares (which takes its own). Busy: keep
     // the pending set and re-arm.
@@ -1635,6 +1650,7 @@ void NodeImpl::run_download_retries()
     // Drain: every survivor is (re)issued; hashes that arrived meanwhile or hit
     // the permanent-failure ceiling are dropped from the pending set here.
     m_download_retry_pending.clear();
+    m_download_retry_age.clear();
     for (const auto& h : plan.to_request)
         download_shares(nullptr, h);   // picks a fresh random peer
 }

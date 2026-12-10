@@ -24,6 +24,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -497,14 +498,22 @@ public:
     std::optional<bool> chain_contains(const uint256& hash);
 
     /// The tracker lock was busy for `hash`: count it, and queue the hash for
-    /// the 1 s retry timer (at most kDownloadRetryPendingCap queued; past that
-    /// it is dropped and counted, and think/clean's next desired list asks
-    /// for it again). IO thread.
+    /// the 1 s retry timer through queue_download_retry(). IO thread.
     void defer_tracker_busy(const uint256& hash);
 
+    /// Queue `hash` for the 1 s retry timer and arm it; both insert paths
+    /// (defer_tracker_busy, schedule_download_retry) come here. The retry set
+    /// holds at most kDownloadRetryPendingCap hashes in age order. A hash
+    /// already queued stays one entry and becomes the newest. At the cap a
+    /// new hash evicts the OLDEST entry, which is counted as dropped and asked
+    /// for again by think/clean's next desired list: a new hash is never
+    /// turned away, so a set full of stale hashes cannot keep out the tip a
+    /// peer names now. IO thread.
+    void queue_download_retry(const uint256& hash);
+
     /// IO-thread counters (read on the IO thread): downloader steps deferred
-    /// because the tracker lock was busy, and hashes the full retry set
-    /// dropped.
+    /// because the tracker lock was busy, and the oldest hashes the full retry
+    /// set evicted to make room for a new one.
     uint64_t download_busy_deferrals() const { return m_download_busy_deferrals; }
     uint64_t download_retry_dropped() const { return m_download_retry_dropped; }
 
@@ -766,14 +775,22 @@ protected:
     // 1s timer drains a deduped set of hashes that returned an empty/timed-out
     // reply but are still below MAX_EMPTY_RETRIES, re-issuing download_shares
     // against a fresh random peer — the c2pool spelling of node.py's
-    // `sleep(1); continue`. All three are touched only on the IO thread (the
+    // `sleep(1); continue`. All of these are touched only on the IO thread (the
     // download_shares reply callback and the timer handler both run there), so
     // no additional locking is needed. m_download_retry_armed guards against
     // arming the single timer more than once while a wait is already pending.
-    std::set<uint256> m_download_retry_pending;
+    //
+    // The retry set in age order: m_download_retry_pending maps each queued
+    // hash to its sequence number, m_download_retry_age maps the number back
+    // to the hash (begin() is the oldest entry). queue_download_retry() keeps
+    // the two in step; a hash named again takes a new number.
+    std::map<uint256, uint64_t> m_download_retry_pending;   // hash -> seq
+    std::map<uint64_t, uint256> m_download_retry_age;       // seq -> hash, oldest first
+    uint64_t m_download_retry_seq = 0;
     std::unique_ptr<boost::asio::steady_timer> m_download_retry_timer;
     bool m_download_retry_armed = false;
-    // The retry set holds at most this many hashes.
+    // The retry set holds at most this many hashes; at the cap a new hash
+    // evicts the oldest entry (counted in m_download_retry_dropped).
     static constexpr std::size_t kDownloadRetryPendingCap = 256;
     uint64_t m_download_busy_deferrals = 0;   // IO thread
     uint64_t m_download_retry_dropped = 0;    // IO thread

@@ -8,8 +8,10 @@
 // run_download_retries) read the share chain. On the IO thread each read
 // takes m_tracker_mutex shared with try_lock, never a wait; the compute
 // thread reads directly. While the lock is busy the hash goes to the retry
-// set (at most 256 hashes) and the 1 s retry timer re-issues it; each busy
-// deferral is counted.
+// set and the 1 s retry timer re-issues it; each busy deferral is counted.
+// The retry set holds at most 256 hashes in age order: at the bound a new
+// hash evicts the oldest entry (counted as dropped), and a hash named again
+// stays one entry and becomes the newest.
 //
 //   [1] tracker busy: download_shares sends no request, the hash is not left
 //       in flight and waits in the retry set;
@@ -22,8 +24,11 @@
 //   [6] source: each downloader path reads the chain only under the lock;
 //   [7] 200 busy retry cycles: the hash stays queued, each cycle is counted,
 //       and the first free cycle requests it;
-//   [8] tracker busy: the retry set holds at most 256 hashes; the rest are
-//       dropped and counted;
+//   [8] tracker busy: after 512 distinct hashes the retry set holds the
+//       newest 256; the oldest 256 are evicted and counted as dropped. A
+//       queued hash named again just before the overflow is kept and the
+//       overflow evicts the oldest entry, not the smallest hash (hashes
+//       parked in descending order);
 //   [9] a target the chain holds is not requested (decided under the lock);
 //       once it leaves the chain it is;
 //  [10] run_think's IO phase reads no tracker state: it uses the verified
@@ -169,11 +174,24 @@ struct DlNode : public bip110::pool::Node
         done.get_future().wait();
     }
     std::size_t queued_count() const { return m_download_retry_pending.size(); }
+    // The hash map and the age index hold the same entries.
+    bool retry_index_in_step() const
+    {
+        if (m_download_retry_age.size() != m_download_retry_pending.size())
+            return false;
+        for (const auto& entry : m_download_retry_age) {
+            const auto it = m_download_retry_pending.find(entry.second);
+            if (it == m_download_retry_pending.end() || it->second != entry.first)
+                return false;
+        }
+        return true;
+    }
     static constexpr std::size_t kCap = bip110::pool::NodeImpl::kDownloadRetryPendingCap;
     void clear_download_state()
     {
         m_downloading_shares.clear();
         m_download_retry_pending.clear();
+        m_download_retry_age.clear();
         m_download_fail_count.clear();
     }
 };
@@ -331,21 +349,57 @@ int run_bip110_download_stops_lock_checks()
                     node->requests() == sent_before + 1 && node->in_flight(target) && !node->queued(target));
         }
 
-        // [8] The retry set is bounded while the tracker is busy.
+        // [8] The retry set is bounded while the tracker is busy; at the
+        // bound the oldest entry makes room for the new hash. Hashes are
+        // parked in descending order, so the oldest entry is the largest
+        // hash and evicting the smallest hash is told apart from evicting
+        // the oldest.
         {
             node->clear_download_state();
+            const auto park = [](std::size_t i) { return uint256(7'000'000 - i); };
             const uint64_t dropped = node->download_retry_dropped();
             const uint64_t before = node->download_busy_deferrals();
             {
                 Holder busy(node->tracker_mutex());
                 for (std::size_t i = 0; i < 2 * DlNode::kCap; ++i)
-                    node->download_shares(nullptr, uint256(7'000'000 + i));
+                    node->download_shares(nullptr, park(i));
             }
-            dexpect("[8] the retry set holds at most 256 hashes", node->queued_count() == DlNode::kCap);
-            dexpect("[8] the hashes past the bound are dropped and counted",
+            bool oldest_gone = true;
+            bool newest_kept = true;
+            for (std::size_t i = 0; i < DlNode::kCap; ++i) {
+                oldest_gone = oldest_gone && !node->queued(park(i));
+                newest_kept = newest_kept && node->queued(park(DlNode::kCap + i));
+            }
+            dexpect("[8] the retry set holds exactly 256 hashes",
+                    node->queued_count() == DlNode::kCap && node->retry_index_in_step());
+            dexpect("[8] the newest 256 hashes are queued", newest_kept);
+            dexpect("[8] the oldest 256 hashes were evicted to make room", oldest_gone);
+            dexpect("[8] each evicted hash is counted as dropped",
                     node->download_retry_dropped() == dropped + DlNode::kCap);
             dexpect("[8] every busy deferral is counted", node->download_busy_deferrals() == before + 2 * DlNode::kCap);
-            dexpect("[8] the first queued hashes are kept", node->queued(uint256(7'000'000)));
+        }
+
+        // [8] A queued hash named again becomes the newest. The set is filled
+        // through the busy path (defer_tracker_busy); with the tracker free,
+        // schedule_download_retry names the oldest hash again and then one
+        // new hash past the bound.
+        {
+            node->clear_download_state();
+            const auto park = [](std::size_t i) { return uint256(7'900'000 - i); };
+            const uint64_t dropped = node->download_retry_dropped();
+            {
+                Holder busy(node->tracker_mutex());
+                for (std::size_t i = 0; i < DlNode::kCap; ++i)
+                    node->download_shares(nullptr, park(i));
+            }
+            node->schedule_download_retry(park(0));             // named again: one entry, the newest
+            node->schedule_download_retry(park(DlNode::kCap));  // one past the bound
+            dexpect("[8] a hash named again just before the overflow is kept; the overflow evicts "
+                    "the oldest entry, not the smallest hash",
+                    node->queued(park(0)) && !node->queued(park(1))
+                        && node->queued(park(DlNode::kCap - 1)) && node->queued(park(DlNode::kCap))
+                        && node->queued_count() == DlNode::kCap && node->retry_index_in_step()
+                        && node->download_retry_dropped() == dropped + 1);
         }
 
         // [9] A target the chain holds.
