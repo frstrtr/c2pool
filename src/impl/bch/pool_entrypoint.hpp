@@ -72,6 +72,8 @@
 #include "share_types.hpp"      // bch::StaleInfo
 #include "coin/block.hpp"       // bch::coin::SmallBlockHeaderType
 #include "coin/block_confirm.hpp" // #995 BCH arm: found-block confirm/orphan resolver
+#include "explorer_api.hpp"   // bch::explorer: /api/explorer feeds + body store (display only)
+#include "explorer_self_addresses.hpp"   // bch::explorer: the window's my_addresses (display only)
 
 #include <core/pack_types.hpp>    // BaseScript
 #include <core/author_fee.hpp>    // SSOT author-fee default + donation_percent_to_u16
@@ -95,6 +97,7 @@
 #include <btclibs/util/strencodings.h>   // HexStr
 
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>          // explorer body write, off the full_block slot
 #include <boost/asio/steady_timer.hpp>   // H-STATS.944: periodic save_stat_log timer
 
 #include <chrono>
@@ -146,7 +149,15 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                              bool coin_p2p_discover = false,
                              // --abla-backfill-kbps: byte cap of the ABLA body
                              // catch-up between the anchor and the tip (0 = off).
-                             uint32_t abla_backfill_kbps = coin::AblaBackfill::DEFAULT_KBPS)
+                             uint32_t abla_backfill_kbps = coin::AblaBackfill::DEFAULT_KBPS,
+                             // --coin-p2p-exclusive: the coin peer pool dials
+                             // the --peer pin only (default: pin first, then
+                             // the peer manager's peers up to the pool target).
+                             bool coin_p2p_exclusive = false,
+                             // --explorer / --no-explorer: /api/explorer
+                             // (direct local requests only) and its body
+                             // store (default on; the store needs --http).
+                             bool explorer_enabled = true)
 {
     // Author/dev donation u16 (p2pool committed donation field). Built-in default
     // 0.1% -> u16 66 via the SSOT conversion, shared with DASH/LTC/BTC/BIP110.
@@ -168,6 +179,13 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         std::error_code mkdir_ec;
         std::filesystem::create_directories(chain_state_dir, mkdir_ec);   // best effort
     }
+    // /api/explorer body store (served over --http only), declared before the
+    // daemon so it outlives the full_block slot that writes it.
+    std::unique_ptr<explorer::BodyStore> explorer_db;
+    if (explorer_enabled && http_port != 0)
+        explorer_db = explorer::open_store(chain_state_dir);
+    // The full_block slot below; disposed when no dashboard serves the bodies.
+    std::shared_ptr<EventDisposable> explorer_block_sub;
     LOG_INFO << "[BCH-POOL] embedded chain state -> " << chain_state_dir
              << " (ABLA backfill cap " << abla_backfill_kbps << " KiB/s"
              << (abla_backfill_kbps ? "" : ", off") << ")";
@@ -175,7 +193,28 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     daemon.set_abla_backfill_kbps(abla_backfill_kbps);
     if (coin_p2p_discover)
         daemon.enable_coin_p2p_discover();   // arm BEFORE run(): configure_seed_tier() builds the manager
+    // The coin peer pool in every mode: the --peer (a local BCHN, say) is the
+    // pin, dialed first; the peer manager fills the rest. On regtest the pool
+    // dials the pins only unless --coin-p2p-discover is given (a LAN test
+    // network has no public peers).
+    daemon.enable_coin_pool(coin::coin_pool_pins_only(coin_p2p_exclusive, is_regtest, coin_p2p_discover));
     daemon.run();
+    // Keep the bodies of the last explorer::DEPTH best-chain blocks for
+    // /api/explorer getblock. Subscribed after run(): the connector's slot has
+    // linked the header by the time this one runs. The slot runs the header
+    // checks and, for a block it keeps, copies it; the write is posted behind
+    // the work already queued.
+    if (explorer_db)
+        explorer_block_sub = daemon.node().full_block.subscribe(
+            [&ioc, &daemon, db = explorer_db.get()](const coin::BlockType& b) {
+                const auto height = explorer::keep_height(daemon.chain(), b);
+                if (!height)
+                    return;
+                boost::asio::post(ioc,
+                    [&daemon, db, body = std::make_shared<coin::BlockType>(b), h = *height] {
+                        explorer::store_block(*db, *body, h, daemon.chain().height());
+                    });
+            });
 
     // 3: the pool node (sharechain, LevelDB, P2P, Stratum).
     // concrete NodeBridge<NodeImpl,Legacy,Actual> -- NodeImpl alone is abstract
@@ -567,8 +606,9 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     // haircut afterward. Ref: share_check.hpp use_v36_pplns.
     auto derive_author_version = [&node]() -> int64_t {
         int64_t ver = 35;
-        uint256 tip = node.best_share_hash();
+        // The tip is elected under the same lock its version is read under.
         std::shared_lock<std::shared_mutex> lk(node.tracker_mutex());
+        uint256 tip = node.best_share_hash(lk);
         if (!tip.IsNull() && node.tracker().chain.contains(tip)) {
             node.tracker().chain.get_share(tip).invoke(
                 [&](auto* s) {
@@ -592,7 +632,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             // second shared_lock on the same thread == UB under a waiting writer).
             std::shared_lock<std::shared_mutex> lk(node.tracker_mutex());
             int64_t ver = 35;
-            uint256 tip = node.best_share_hash();
+            uint256 tip = node.best_share_hash(lk);   // under lk, not a second lock
             if (!tip.IsNull() && node.tracker().chain.contains(tip)) {
                 node.tracker().chain.get_share(tip).invoke(
                     [&](auto* s) {
@@ -859,6 +899,8 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             LOG_ERROR << "[BCH-POOL] core::WebServer constructed but MiningInterface is"
                       << " NULL -- dashboard disabled, run-loop continues.";
             web_server.reset();
+            if (explorer_block_sub)
+                explorer_block_sub->dispose();   // nothing serves the bodies
         }
         if (mi != nullptr) {
         LOG_INFO << "[BCH-POOL] core::WebServer + MiningInterface constructed (coin=BCH, "
@@ -952,7 +994,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         mi->set_best_share_hash_fn([&node, last_best]() -> uint256 {
             auto guard = node.read_tracker();
             std::lock_guard<std::mutex> l(last_best->m);
-            if (guard) last_best->h = node.best_share_hash();
+            if (guard) last_best->h = node.best_share_hash(guard);
             return last_best->h;
         });
         //   sharechain stats -- the LTC-family key set every stats consumer
@@ -977,7 +1019,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                 auto guard = node.read_tracker();
                 if (guard) {
                     out = bch::dashboard::chain_stats(*guard);
-                    const uint256 best = node.best_share_hash();
+                    const uint256 best = node.best_share_hash(guard);
                     if (!best.IsNull() && guard->chain.contains(best)) {
                         guard->chain.get_share(best).invoke([&](auto* sh) {
                             using ST = std::remove_pointer_t<decltype(sh)>;
@@ -1041,6 +1083,11 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             for (const auto& [id, w] : ws->snapshot_stratum_workers()) { (void)id; total += w.hashrate; }
             return total;
         });
+        // The local-hashrate graph reads the stratum RateMonitor's windowed
+        // per-user rates (as main_dash.cpp does), so it falls to zero when
+        // sessions stay connected but stop submitting. Display only.
+        if (auto* ss = stratum_server.get())
+            mi->set_local_rates_fn([ss]() { return ss->get_local_rates(); });
         // Best Share card: every accepted pseudoshare's achieved difficulty
         // (the stratum session reports it to the work source, which had no
         // sink, so the card stayed empty with rigs hashing). The card's hash
@@ -1104,11 +1151,9 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             auto guard = node.read_tracker();
             if (!guard) return nlohmann::json::object();
 
-            // best_share_hash() reads the tracker's published best head and takes
-            // no lock of its own (set_pplns_fn calls it under a shared_lock too),
-            // so calling it under our guard is safe — no nested shared acquire,
-            // the UB hazard the DASH/btc lanes call out.
-            const uint256 best = node.best_share_hash();
+            // Elected under our guard: best_share_hash() would take the shared
+            // lock again on this thread (a nested shared acquire is UB).
+            const uint256 best = node.best_share_hash(guard);
             if (best.IsNull()) return nlohmann::json::object();
 
             // Live share version for `best` (v35 flat vs v36 decayed allocator +
@@ -1150,6 +1195,11 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             -> nlohmann::json {
             auto cur = current_pplns();
             const auto found = found_share_hashes();
+            // This node's stratum worker addresses, read before the tracker
+            // lock is taken so the two locks are never held together.
+            std::vector<std::string> worker_addresses;
+            for (const auto& [session, worker] : mi->get_stratum_workers())
+                worker_addresses.push_back(worker.username);
             core::sharechain_views::ChainSnapshot snap;
             {
                 auto guard = node.read_tracker();
@@ -1159,15 +1209,13 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                 }
                 snap = bch::dashboard::window_snapshot(*guard);
             }
-            std::string my_address;
-            if (!mi->get_payout_address().empty()) {
-                auto script = core::address_to_script(mi->get_payout_address());
-                if (!script.empty())
-                    my_address = core::sharechain_views::script_address(script, is_testnet);
-            }
+            const std::string payout = mi->get_payout_address();
             nlohmann::json result = core::sharechain_views::window_json(
-                snap, PoolConfig::chain_length(), my_address, mi->get_node_fee_hash160(),
-                found, is_testnet);
+                snap, PoolConfig::chain_length(), explorer::window_address(payout, is_testnet),
+                mi->get_node_fee_hash160(), found, is_testnet);
+            // The addresses the dashboard marks as this node's: the payout
+            // address and every stratum worker's address.
+            explorer::write_self_addresses(result, payout, worker_addresses, is_testnet);
             // The pool-wide split as the treemap's source for every share
             // (pplns_current) and keyed by the tip's short hash (pplns), as BTC.
             if (cur.is_object() && !cur.empty()) {
@@ -1276,6 +1324,17 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             mi->set_block_height_lookup(core::header_chain_height_lookup(&daemon.chain()));
         }
 
+        // /api/explorer for explorer/explorer.py --c2pool (chain "bch"):
+        // direct local requests only, read-only, display only. Off with
+        // --no-explorer.
+        if (explorer_enabled) {
+            explorer::install(*mi, daemon.chain(), daemon.mempool(), explorer_db.get(),
+                              explorer::chain_params(is_testnet, is_regtest));
+            LOG_INFO << "[BCH-POOL] /api/explorer on (direct local requests only); bodies kept for the last "
+                     << explorer::DEPTH << " blocks"
+                     << (explorer_db ? "" : " -- store not open, headers only");
+        }
+
         mi->set_block_verify_fn(
             [mi, &daemon](const std::string& hash_hex) -> int {
                 uint256 h; h.SetHex(hash_hex);
@@ -1365,6 +1424,8 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             stats_timer->async_wait(*save_fn);
             LOG_INFO << "[BCH-POOL] dashboard live on http://" << http_addr << ":"
                      << http_port << " (graph_db persist every 100s).";
+        } else if (explorer_block_sub) {
+            explorer_block_sub->dispose();       // not bound: nothing serves the bodies
         }
         } // if (mi != nullptr)
     } else {

@@ -146,8 +146,8 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # the node's fd plan): a connection beyond it closed at once, a slot freed
     # when its connection ends. Same fold-into-core_test reasoning.
     # web_server_ip_mask_test.cpp: issue #1985 miner/peer IP masking for web
-    # viewers that are not direct local (/stratum_stats, peer views,
-    # /ban_stats). Same fold-into-core_test reasoning as every TU here.
+    # viewers that are not direct local (/stratum_stats, peer views). Same
+    # fold-into-core_test reasoning as every TU here.
     # web_server_mweb_hogex_test.cpp: the LTC MWEB release-gate KAT. A found
     # block reaches submitblock and the P2P relay as ... | HogEx | 01 mweb;
     # mweb without a trailing HogEx, or a HogEx without mweb, never reaches
@@ -372,6 +372,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # a re-arm does nothing; passed() for a pending deadline that is due. Same
     # fold-into-core_test reasoning as every TU here.
     add_executable(core_test
+        http_get_bounded_test.cpp
         accepted_payout_script_test.cpp
         peer_link_rule_test.cpp
         address_encoder_test.cpp
@@ -433,10 +434,12 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         reloaded_block_flag_test.cpp
         sha256_dispatch_test.cpp
         sharechain_height_index_test.cpp
+        sharechain_window_cache_test.cpp
         sigop_cost_test.cpp
         socket_write_queue_test.cpp
         accept_backoff_test.cpp
         accept_emfile_test.cpp
+        block_relays_test.cpp
         tx_finality_test.cpp
         socket_read_empty_prefix_test.cpp
         stratum_port_http_test.cpp

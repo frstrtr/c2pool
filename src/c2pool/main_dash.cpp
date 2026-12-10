@@ -159,7 +159,9 @@
 #include <impl/dash/dashboard_pplns.hpp>       // PPLNS payout read-model (pool-wide + per-share)
 
 #include <core/stratum_server.hpp>             // core::StratumServer — miner-facing accept-loop (run-path caller)
+#include <impl/dash/drain_controller.hpp>      // #866 staged stratum drain (SIGUSR1, opt-in)
 #include <impl/dash/stratum/work_source.hpp>   // dash::stratum::DASHWorkSource — concrete core::stratum::IWorkSource
+#include <impl/dash/template_source_arm.hpp>   // dash::publish_served_arm -- live template_source for the dashboard
 #include <impl/dash/mint_runloop.hpp>          // dash::mint — run-loop share minting (slice 3/3)
 #include <impl/dash/coin/v36_work_policy.hpp>    // dash::coin::resolve_v36_work_policy (DASH v36 network: work source)
 #include <impl/dash/stratum/tip_refresh.hpp>   // dash::stratum::fire_share_tip_refresh — bump + notify_all + dashboard refresh
@@ -472,6 +474,75 @@ static bool parse_alert_relay_int(const char* flag, const char* s, int64_t& out)
     out = static_cast<int64_t>(v);
     return true;
 }
+
+// ── #866 action 2: staged stratum drain (opt-in, SIGUSR1) ──────────────────
+// --drain-on-sigusr1 arms it with the defaults (4 steps x 25 share periods).
+// --drain-steps N and --drain-step-share-periods N arm it with that value.
+// The settings-file keys stratum.drain_* do the same (the CLI wins).
+// Unarmed (the default) leaves SIGUSR1 alone, so the signal keeps its
+// default action and run_node behaves exactly as before. Same file-scope
+// posture as g_mn_bridge_max_blocks: written once during argument and
+// settings parsing, read afterwards. The policy and the parse rules live in
+// impl/dash/drain_controller.hpp (parse_drain_arg / apply_drain_file).
+dash::drain::DrainSettings g_drain;
+
+// One argv entry. Returns 0 = not a drain flag, 1 = consumed (i moved past
+// any value), 2 = bad value (message printed, main exits 2). The three
+// spellings are matched here as strcmp literals, so the catalog tripwire
+// (ci/check_param_catalog.py) sees them in this file; parse_drain_arg
+// (KAT-pinned) applies the values, bounds and arming.
+static int parse_drain_flag(int argc, char** argv, int& i)
+{
+    if (std::strcmp(argv[i], "--drain-on-sigusr1") != 0
+        && std::strcmp(argv[i], "--drain-steps") != 0
+        && std::strcmp(argv[i], "--drain-step-share-periods") != 0)
+        return 0;
+    std::string err;
+    switch (dash::drain::parse_drain_arg(g_drain, argc, argv, i, err)) {
+    case dash::drain::DrainArg::NotDrain: return 0;
+    case dash::drain::DrainArg::Consumed: return 1;
+    case dash::drain::DrainArg::Bad:
+        std::cerr << "error: " << err << "\n";
+        return 2;
+    }
+    return 0;
+}
+
+// What /api/stratum-drain/status reads. The HTTP thread reads it; the run
+// thread publishes the controller once, after the stratum acceptor is up.
+// This object OWNS the controller, so the route's reads stay valid for as long
+// as the route lambda holds it, whatever order run_node unwinds in. status()
+// reads only the controller's atomics, never the StratumServer.
+struct DrainRoute {
+    using Ctl = dash::drain::RampDownController<core::StratumServer>;
+    std::unique_ptr<Ctl> owned;      // run thread only, set once before publish
+    std::atomic<Ctl*>    ctl{nullptr};
+
+    nlohmann::json json() const
+    {
+        nlohmann::json j;
+        j["armed"]              = true;
+        j["steps"]              = g_drain.cfg.steps;
+        j["step_share_periods"] = g_drain.cfg.step_share_periods;
+        const Ctl* c = ctl.load(std::memory_order_acquire);
+        if (!c) {
+            j["state"]  = "unavailable";
+            j["reason"] = "no stratum acceptor, or no SIGUSR1 on this platform";
+            return j;
+        }
+        const dash::drain::DrainStatus s = c->status();
+        j["state"]                  = dash::drain::to_string(s.state);
+        j["step"]                   = s.step;
+        j["initial_sessions"]       = s.initial_sessions;
+        j["target_sessions"]        = s.target_sessions;
+        j["dropped_total"]          = s.dropped_total;
+        j["refused_while_draining"] = s.refused_while_draining;
+        j["off_thread_rejects"]     = s.off_thread_rejects;
+        j["step_errors"]            = s.step_errors;
+        j["begin_errors"]           = s.begin_errors;
+        return j;
+    }
+};
 
 // The body POST /api/tx-inject/submit and /api/tx-inject/validate share:
 // {raw_tx, flags?, expiry_height?, max_fee?}. A bad body answers its 400
@@ -1027,6 +1098,19 @@ void print_banner(const char* argv0)
         << "        also embedded into the message_data of locally minted v36 shares\n"
         << "        when it validates against that chain's authority key (else not\n"
         << "        embedded, logged). The public v16 wire has no message_data field.\n"
+        << "        --drain-on-sigusr1 [--drain-steps N] [--drain-step-share-periods N]\n"
+        << "        (#866, opt-in) arms a staged stratum drain: kill -USR1 <pid>\n"
+        << "        refuses new miner connections, then sheds the live sessions in\n"
+        << "        N equal steps (default 4) of M share periods each (default 25)\n"
+        << "        down to 0. Steps are equal in sessions, not hashrate: the\n"
+        << "        lowest-hashrate sessions go first and a large rig is dropped\n"
+        << "        whole (a node with one rig drops it at step 1). There is no\n"
+        << "        abort: new connections stay refused until restart. The node\n"
+        << "        keeps relaying shares and blocks; SIGTERM still stops it.\n"
+        << "        SIGUSR1 sent before the node is running is ignored; send it\n"
+        << "        after the \"SIGUSR1 trigger live\" log line.\n"
+        << "        Settings file: stratum.drain_on_sigusr1 / drain_steps /\n"
+        << "        drain_step_share_periods. Status: GET /api/stratum-drain/status.\n"
         << "Consensus: X11 PoW + block identity; 2.5 min spacing; 5 DASH post-V20\n"
         << "        base, -1/14 per 210240; masternode payment 3/4 of block value.\n";
 }
@@ -1532,6 +1616,21 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             stratum_server->stop();
         ioc.stop();
     });
+
+    // #866: armed, SIGUSR1 is ignored from here on (no default terminate, and
+    // nothing queued). It becomes the drain trigger on the first run-loop turn
+    // after the scheduler is attached (below), so a SIGUSR1 sent while the
+    // node starts is dropped instead of starting a drain at run-loop start
+    // with no miners connected. Without a stratum acceptor it stays ignored.
+    // Unarmed: SIGUSR1 is left alone. drain_sched and drain_trigger are
+    // declared after ioc and stratum_server, so they are destroyed before
+    // both (drain_trigger first); their handlers run only inside ioc.run(),
+    // so nothing runs once run_node unwinds.
+    std::unique_ptr<dash::drain::RampDownScheduler<core::StratumServer>> drain_sched;
+#if defined(SIGUSR1)
+    dash::drain::DrainSignalTrigger<dash::drain::RampDownScheduler<core::StratumServer>>
+        drain_trigger(ioc, g_drain.armed);
+#endif
 
     dash::interfaces::Node coin_state;
     std::unique_ptr<dash::coin::NodeRPC> rpc;
@@ -2081,6 +2180,11 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         }
     }
 
+    // #866: the drain's dashboard route state. Null unless a --drain-* flag
+    // armed it; the controller itself is attached after the stratum start.
+    const std::shared_ptr<DrainRoute> drain_route =
+        g_drain.armed ? std::make_shared<DrainRoute>() : nullptr;
+
     std::unique_ptr<core::WebServer> web_server;
     auto enhanced_node = std::make_shared<dash::EnhancedDashNode>(testnet);
     if (web_port != 0) {
@@ -2436,9 +2540,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 out["mint_defer"] = dash::mint::mint_defer_json(
                     deferred_minter->snapshot(), *deferred_ledger_tip, *deferred_ledger_behind);
 
-                // Protocol-floor gauge inputs (v16→v36 crossing). The live accept-floor
-                // is the ratchet output (1700 pre-crossing → 3600 once ≥95% v36-weighted);
-                // advertised is our v36-capability advert.
+                // Protocol-floor gauge inputs. The live accept-floor is the runtime
+                // floor: 1700 on the public sharechain (the ratchet runs only on a best
+                // share of share type >= 36), 3601 on the isolated v36 network.
                 const int64_t live_floor = static_cast<int64_t>(node_ptr->runtime_min_protocol_version());
                 out["min_protocol_version"]     = live_floor;
                 out["cold_min_protocol_version"] = static_cast<int64_t>(dash::SharechainConfig::MINIMUM_PROTOCOL_VERSION);
@@ -2446,9 +2550,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // The active profile's advert: 3600 public (== ADVERTISED_PROTOCOL_VERSION),
                 // 3601 on the private/isolated v36 sharechain (what send_version puts on the wire).
                 out["advertised_protocol_version"] = static_cast<int64_t>(dash::SharechainConfig::share_profile().advertised_protocol_version);
-                // DASH shares are wire-format v16 through the whole crossing (only the
-                // desired-version vote moves 16→36; there is no v36 share FORMAT for
-                // DASH), so the node's live share version is 16 until the floor latches.
+                // The live share version follows the floor: 16 on the public sharechain
+                // (share type 16, floor 1700), 36 on the isolated v36 network (share
+                // type 36, floor 3601 >= 3600).
                 out["live_share_version"] = (live_floor >= static_cast<int64_t>(dash::SharechainConfig::NEW_MINIMUM_PROTOCOL_VERSION)) ? 36 : 16;
 
                 auto guard = node_ptr->read_tracker();
@@ -2868,9 +2972,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
 
             // Seed the cached "live share version" the /v36_status fallback reads
             // when the chain is too short (<10 shares) for version_signaling to run.
-            // Core defaults this to 36 (LTC-family); DASH mines wire-format v16 until
-            // the accept-floor ratchets 1700→3600, so seed from the live floor to
-            // avoid a spurious "v36 active" on an empty/young DASH chain. Once the
+            // Core defaults this to 36 (LTC-family); the public DASH sharechain mines
+            // share type 16 (floor 1700) and the isolated v36 network share type 36
+            // (floor 3601), so seed from the live floor to avoid a spurious "v36
+            // active" on an empty/young public DASH chain. Once the
             // chain matures the stats fn's "live_share_version" drives it. Display-only.
             mi->set_cached_share_version(
                 node_ptr->runtime_min_protocol_version()
@@ -3134,10 +3239,14 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // detector state). Installed BEFORE web_server->start() so the web
         // thread never races the std::function write; the lambda only reads
         // the snapshot the IO thread publishes under the service's mutex.
-        if (alert_relay) {
+        // #866: the stratum drain status shares this one override slot (a
+        // second set_rest_override_fn would replace the first). Read-only;
+        // DrainRoute::json() reads atomics only.
+        if (alert_relay || drain_route) {
             mi->set_rest_override_fn(
-                [ar = alert_relay](const std::string& path) -> std::optional<nlohmann::json> {
-                    if (path == "/api/alert-relay/status") return ar->status_json();
+                [ar = alert_relay, dr = drain_route](const std::string& path) -> std::optional<nlohmann::json> {
+                    if (ar && path == "/api/alert-relay/status") return ar->status_json();
+                    if (dr && path == "/api/stratum-drain/status") return dr->json();
                     return std::nullopt;
                 });
         }
@@ -5053,6 +5162,18 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         core::MiningInterface::bits_hex_to_difficulty(nbits_hex));
                 });
 
+            // ── Live served arm: /local_stats, /web/currency_info, /api/node_topology ──
+            // Published once per template re-source, every exit included, from
+            // its final facts. /local_stats derives template_source and the
+            // node_role basis from it; currency_info and the DASH topology hook
+            // below read MiningInterface::embedded_display(), which follows it.
+            // Display only; an atomic store, never gates serving.
+            work_source->set_on_served_arm_fn(
+                [ws](bool embedded_arm_selected, bool no_work) {
+                    dash::publish_served_arm(*ws->get_mining_interface(),
+                                             embedded_arm_selected, no_work);
+                });
+
             // ── Recent-blocks feed: DASH block wins into the history card ──
             // Every dispatched block solution records to /recent_blocks with
             // the height, X11 block hash (== pow_hash for DASH), miner, and the
@@ -5727,6 +5848,48 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // The TLS stratum listener (--stratum-tls), when set.
     core::configure_stratum_tls(stratum_server.get(), core::stratum_tls_setting());
 
+    // ── #866 action 2: staged stratum drain on SIGUSR1 (opt-in) ───────────
+    // kill -USR1 <pid> starts it: refuse new stratum connections, then shed
+    // the live sessions in g_drain.cfg.steps equal steps, one step every
+    // step_share_periods share periods, down to 0. The node keeps running as
+    // a share/block relay, and SIGTERM stops it as before, during a drain or
+    // after one. The signal handler and the step timer both run on ioc, the
+    // one thread drop_sessions() allows. The controller checks that at
+    // runtime (running_in_this_thread) instead of assuming it. src/core stays
+    // policy-free: this block only calls the #1870 hooks and polls
+    // get_refused_draining().
+    //
+    // Lifetime: drain_sched and drain_trigger are declared right after the
+    // SIGINT/SIGTERM set, after ioc and stratum_server, so they are destroyed
+    // before both. Nothing re-runs ioc after ioc.run() returns, so a pending
+    // step is dropped, never run, once stratum_server is reset. The
+    // controller lives in drain_route.
+    if (drain_route) {
+#if defined(SIGUSR1)
+        if (stratum_server) {
+            drain_route->owned = std::make_unique<DrainRoute::Ctl>(
+                *stratum_server, g_drain.cfg,
+                [&ioc]() { return ioc.get_executor().running_in_this_thread(); });
+            const std::chrono::seconds period = dash::drain::step_period(
+                g_drain.cfg, dash::SharechainConfig::share_period());
+            drain_sched = std::make_unique<dash::drain::RampDownScheduler<core::StratumServer>>(
+                ioc, *drain_route->owned, period);
+            drain_route->ctl.store(drain_route->owned.get(), std::memory_order_release);
+            // Live from the first run-loop turn; SIGUSR1 before that is dropped.
+            drain_trigger.attach(drain_sched.get());
+            std::cout << "[run] stratum drain ARMED (#866): once the node runs, kill -USR1 <pid> sheds miners over "
+                      << g_drain.cfg.steps << " step(s) of " << g_drain.cfg.step_share_periods
+                      << " share period(s) (" << period.count() << " s each);"
+                      << " status at /api/stratum-drain/status\n";
+        } else {
+            std::cout << "[run] stratum drain inactive: no stratum acceptor"
+                         " (SIGUSR1 stays ignored)\n";
+        }
+#else
+        std::cout << "[run] stratum drain NOT armed: this platform has no SIGUSR1\n";
+#endif
+    }
+
     // ── Think loop: initial election + 15 s keep-fresh tick ───────────────
     // Share arrivals trigger run_think() themselves (add_verified_shares);
     // the periodic tick covers quiet stretches (retries deferred broadcasts,
@@ -6391,12 +6554,18 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             // BEFORE header_chain / coin_p2p unwind at scope exit, so these raw
             // captures cannot outlive their targets.
             web_server->get_mining_interface()->set_node_topology_fn(
-                [ws = work_source, hc = header_chain.get(),
+                [ws = work_source, mi = web_server->get_mining_interface(),
+                 hc = header_chain.get(),
                  cp = coin_p2p.get(), flc = fold_live_ctl, testnet]() -> nlohmann::json {
                     nlohmann::json c = nlohmann::json::object();
                     c["coin"]     = "DASH";
                     c["primary"]  = true;
-                    c["embedded"] = true;
+                    // The served-arm fact /local_stats template_source and
+                    // /web/currency_info read: true only while the embedded
+                    // arm serves (false before the first re-source, on the
+                    // dashd arm, and with no mineable work). `mi` owns this
+                    // hook, so the capture cannot outlive it.
+                    c["embedded"] = mi->embedded_display();
                     // MEASURED pool state, never guessed. Omitting it would make
                     // the dashboard default to 0 and mislabel every decline as
                     // "faulted". distinct_addrs is published alongside the count
@@ -13068,6 +13237,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // probe's dtor (which joins the worker) while rpc is still alive. ioc.run()
     // has returned, so no further template re-source can enqueue a new job.
     if (work_source) work_source->set_shadow_compare(nullptr);
+    if (work_source) work_source->set_on_served_arm_fn(nullptr);  // captures web_server, reset below
 
     // Stop the dashboard BEFORE p2p_node unwinds: its callbacks hold a raw
     // dash::Node* and the HTTP thread must be joined while that is still valid.
@@ -13521,6 +13691,12 @@ int main(int argc, char** argv)
     std::string embedded_utxo_fold_fees_db;   // --embedded-utxo-fold-fees PATH
     std::string embedded_utxo_fold_expect;    // --embedded-utxo-fold-expect HEX
     for (int i = 1; i < argc; ++i) {
+        // #866: the --drain-* flags are parsed in parse_drain_flag, ahead of
+        // the chains below, so they add no else-if nesting.
+        if (const int drain_rc = parse_drain_flag(argc, argv, i)) {
+            if (drain_rc == 2) return 2;
+            continue;
+        }
         // The flags are matched by three consecutive else-if chains, because a
         // single chain over all of them nests deeper than MSVC allows (C1061,
         // "blocks nested too deeply"). The first two chains end in
@@ -14161,6 +14337,22 @@ int main(int argc, char** argv)
                                                          testnet, named_network, nid_err)) {
                 std::cerr << "error: " << nid_err << "\n";
                 return 1;
+            }
+        }
+        // #866: the stratum drain keys (the CLI wins). Same rules and bounds as
+        // the --drain-* flags; a bad or contradictory value refuses to start.
+        // Checked BEFORE the --dump-resolved-config exit, so the dump lane
+        // fails on a bad value exactly as --run does.
+        {
+            auto file_str = [&rc](const char* k) -> std::optional<std::string> {
+                return rc.file_set(k) ? rc.get_string(k) : std::nullopt;
+            };
+            const std::string why = dash::drain::apply_drain_file(
+                g_drain, file_str("stratum.drain_on_sigusr1"),
+                file_str("stratum.drain_steps"), file_str("stratum.drain_step_share_periods"));
+            if (!why.empty()) {
+                std::cerr << "settings: " << why << "\n";
+                return 78;
             }
         }
         if (want_dump_config) { cs::dump_resolved(rc); return 0; }

@@ -27,6 +27,7 @@
 #include <jsonrpccxx/server.hpp>
 
 #include <core/accept_backoff.hpp>
+#include <core/block_relays.hpp>
 #include <core/log.hpp>
 #include <core/uint256.hpp>
 #include <core/coin_registry.hpp>
@@ -255,8 +256,16 @@ public:
     /// Stop and join the background threads (the PPLNS pre-computation, the
     /// graph-view seed). Their work runs the owner's callbacks: the owner
     /// calls this before those go away (main_ltc's ordered shutdown). Also
-    /// run by the destructor; idempotent.
+    /// run by the destructor; idempotent. Drains the block relays first
+    /// (drain_block_relays).
     void stop_background();
+
+    /// The threads relaying a block taken on an embedded node: none starts
+    /// from here on; waits up to `limit` for the P2P relay of those running,
+    /// then joins them (core/block_relays.hpp). An RPC submit result that
+    /// comes later is not logged. False, logged, when a P2P relay is still
+    /// running at the limit. Idempotent.
+    bool drain_block_relays(std::chrono::milliseconds limit = BlockRelays::kDrainLimit);
 
     // Core mining methods that miners expect
     nlohmann::json getwork(const std::string& request_id = "");
@@ -376,11 +385,6 @@ public:
     // lookups, and the optional forces the caller to handle "no tip".
     std::optional<SharechainTip> get_sharechain_tip();
     nlohmann::json rest_sharechain_delta(const std::string& since_hash);
-    nlohmann::json rest_control_mining_start();
-    nlohmann::json rest_control_mining_stop();
-    nlohmann::json rest_control_mining_restart();
-    nlohmann::json rest_control_mining_ban(const std::string& target);
-    nlohmann::json rest_control_mining_unban(const std::string& target);
 
     // p2pool-compatible legacy REST endpoints (enable original p2pool dashboards)
     nlohmann::json rest_local_stats();
@@ -415,7 +419,6 @@ public:
     /// /luck_stats as of `now` (unix seconds): the open round and the period
     /// windows end there. rest_luck_stats() is this at the wall clock.
     nlohmann::json rest_luck_stats_at(double now);
-    nlohmann::json rest_ban_stats(bool reveal_ips = false);  // /ban_stats — current ban statistics (IP targets masked, #1985)
     nlohmann::json rest_stratum_security();         // /stratum_security — DDoS detection metrics (stub)
     nlohmann::json rest_miner_stats(const std::string& address);  // /miner_stats/<addr> — detailed per-miner stats
     nlohmann::json rest_best_share();               // /best_share — node-wide best share (BitAxe style)
@@ -1167,7 +1170,37 @@ public:
     // whose bip110::coin::Node is NOT a core::coin::ICoinNode) have no m_coin_node
     // yet ARE embedded. Mirrors the m_coin_rpc_available precedent: additive,
     // consulted only when set, byte-identical on every lane that never calls it.
-    void set_embedded_display(bool v) { m_embedded_display_override = v; }
+    // Stored as an atomic tri-state (-1 unset, 0 false, 1 true): a set false is
+    // distinct from unset, and a write takes no lock.
+    void set_embedded_display(bool v)
+    {
+        m_embedded_display_override.store(v ? 1 : 0, std::memory_order_relaxed);
+    }
+
+    // The arm that sourced this node's current template, for coin targets that
+    // attach no ICoinNode (c2pool-dash). The work source publishes it once per
+    // template re-source, the re-sources that serve nothing included, from the
+    // stratum or rpc_pool thread while the HTTP thread reads it: an atomic int8,
+    // no lock. Unset on every lane that never calls set_served_arm, and on
+    // c2pool-dash before its first re-source; the readers then use the embedded
+    // override and the coin node exactly as before. When set it decides
+    // template_source, the node_role basis and the "embedded" flag. A configured
+    // daemon RPC (m_coin_rpc_available) never decides it.
+    enum class ServedArm : int8_t { Unset = -1, None = 0, Embedded = 1, DashdFallback = 2 };
+    void set_served_arm(ServedArm a)
+    {
+        m_served_arm.store(static_cast<int8_t>(a), std::memory_order_relaxed);
+    }
+    ServedArm served_arm() const
+    {
+        return static_cast<ServedArm>(m_served_arm.load(std::memory_order_relaxed));
+    }
+
+    // The "embedded" flag /web/currency_info and /api/node_topology show: with a
+    // published served arm, true only while the embedded arm serves; otherwise
+    // the override when set, else the coin node. c2pool-dash's own topology
+    // hook reads it too, so every surface shows the same fact.
+    bool embedded_display() const;
 
     // Current PPLNS outputs for payout display
     // Coin targets (c2pool-dash) that compute PPLNS outside the
@@ -2385,6 +2418,9 @@ private:
     // Returns the error string from litecoind (empty = accepted).
     std::function<std::string(const std::string&)> m_rpc_submit_fallback;
 
+    // The threads that relay a block taken on an embedded node.
+    BlockRelays m_block_relays;
+
     // Share tracker hook
     std::function<uint256()> m_best_share_hash_fn;
 
@@ -2937,6 +2973,12 @@ public:
     /// Runs on detached threads — non-blocking. Only fetches if not
     /// already configured. Safe to call from any thread.
     void auto_detect_external_info();
+    /// The address /node_info shows: the configured one, else the one the
+    /// probe found, else "0.0.0.0".
+    std::string external_ip() const;
+    /// Tests: the fetch auto_detect_external_info() runs on its thread, in
+    /// place of the ifconfig.me request. Returns "" when it finds none.
+    void set_external_ip_probe(std::function<std::string()> fetch);
 
     // Best share difficulty tracking (for /best_share, /miner_stats)
     // share_hash: optional pow-hash of the record-setting share (display only;
@@ -3016,11 +3058,6 @@ public:
     void update_stat_log();
 private:
 
-    // Lightweight runtime state for MVP mining controls.
-    bool m_mining_enabled{true};
-    std::set<std::string> m_banned_targets;
-    mutable std::mutex m_control_mutex;
-
     // Fallback address resolver for invalid/empty miner addresses (redistribute / DOGE→LTC)
     address_fallback_fn_t m_address_fallback_fn;
 
@@ -3073,6 +3110,15 @@ private:
     uint16_t m_p2p_port{0};
     uint16_t m_worker_port{0};
     std::string m_external_ip;
+    // The public-IP probe (auto_detect_external_info): its detached thread
+    // holds this state, never the MiningInterface.
+    struct ExternalIpProbe {
+        std::mutex m;
+        std::string ip;        // found; shown while m_external_ip is unset
+        bool closed = false;   // stop_background(): nothing written or logged after
+    };
+    std::shared_ptr<ExternalIpProbe> m_ip_probe = std::make_shared<ExternalIpProbe>();
+    std::function<std::string()> m_ip_probe_fetch;
     std::string m_pool_version{"c2pool/0.1.0-alpha"};
 
     // Best share difficulty tracking
@@ -3409,7 +3455,13 @@ private:
     address_activity_fn_t m_address_activity_fn;                              // failback evidence (coin targets)
     std::function<CoinWorkInfo()> m_coin_work_fn;                             // live template summary (coin targets)
     std::atomic<bool> m_coin_rpc_available{false};                           // external daemon RPC present
-    std::optional<bool> m_embedded_display_override;                          // display-only embedded flag (NULL-node lanes)
+    std::atomic<int8_t> m_embedded_display_override{-1};                      // display-only embedded flag (NULL-node lanes): -1 unset, 0 false, 1 true
+    std::atomic<int8_t> m_served_arm{-1};                                     // ServedArm of the current template (c2pool-dash): -1 unset
+    bool embedded_display_or(bool fallback) const
+    {
+        const int8_t v = m_embedded_display_override.load(std::memory_order_relaxed);
+        return v < 0 ? fallback : v != 0;
+    }
     std::chrono::steady_clock::time_point m_stratum_start_time{std::chrono::steady_clock::now()};
 };
 

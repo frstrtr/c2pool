@@ -127,7 +127,7 @@ MainWindow::MainWindow(SettingsStore* settings, QWidget* parent)
     coinBridge_       = new CoinBridge(settings_, this);
     pplnsBridge_      = new PplnsBridge(&api_, this);
 
-    // PageMining hybrid split (§7 step 11) — native controls on top,
+    // PageMining hybrid page (§7 step 11) — native stats on top,
     // embedded PPLNS View bundle on the bottom for the miner list.
     // Uses the same bridge tri as the standalone PPLNS tab so the two
     // surfaces see identical bridge state.
