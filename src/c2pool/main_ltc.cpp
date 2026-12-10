@@ -333,6 +333,7 @@ static void segfault_handler(int sig) {
 // V36-compatible operational features
 #include <impl/ltc/pool_monitor.hpp>
 #include <impl/ltc/whale_departure.hpp>
+#include <impl/ltc/explorer_self_addresses.hpp>
 #include <impl/ltc/redistribute.hpp>
 #include <core/author_fee.hpp>   // kSplitShareDonation (--redistribute split)
 
@@ -2926,6 +2927,10 @@ int main(int argc, char* argv[]) {
                 if (ltc_mweb_ext_poller)
                     ltc_mweb_ext_poller->stop();
                 web_server.stop();
+                // A block taken just before: its relay to the coin peers ends
+                // while they are up (bounded); an RPC submit result after it
+                // is not logged.
+                const bool block_relays_done = web_server.get_mining_interface()->drain_block_relays(POOLS_DEADLINE);
                 // The mining interface's background threads run this scope's
                 // callbacks (the PPLNS walk: a detached thread read a freed
                 // MiningInterface at teardown, r16 live harness).
@@ -2941,6 +2946,10 @@ int main(int argc, char* argv[]) {
                 //    connected); then the compute thread, whose think+clean
                 //    cycle takes seconds.
                 std::vector<std::string> still_running = worker_pools.stop_and_join(POOLS_DEADLINE);
+                // A relay still running calls the coin broadcaster: exit as for
+                // a worker past its deadline.
+                if (!block_relays_done)
+                    still_running.push_back("block relay");
                 // The LTC pool's script worker (the DOGE pool's stops with
                 // shutdown_stop_merged): pending checks dropped, joined.
                 if (embedded_pool)
@@ -6864,6 +6873,15 @@ int main(int argc, char* argv[]) {
             // Wire per-share window data for the defragmenter grid
             web_server.get_mining_interface()->set_sharechain_window_fn([&p2p_node, &web_server]()
                     -> nlohmann::json {
+                // This node's stratum worker addresses, read before the tracker
+                // lock is taken so the two locks are never held together.
+                auto mi = web_server.get_mining_interface();
+                std::vector<std::string> worker_addresses;
+                if (mi) {
+                    for (const auto& [session, worker] : mi->get_stratum_workers())
+                        worker_addresses.push_back(worker.username);
+                }
+
                 auto guard = p2p_node->read_tracker();
                 if (!guard) return nlohmann::json::object();
 
@@ -6884,15 +6902,11 @@ int main(int argc, char* argv[]) {
                 result["chain_length"] = static_cast<int>(chain.size());
                 result["window_size"] = static_cast<int>(ltc::PoolConfig::chain_length());
 
-                // Include local payout address so frontend can mark "mine" shares
-                auto mi = web_server.get_mining_interface();
-                std::string local_addr;
-                if (mi && !mi->get_payout_address().empty()) {
-                    auto script = core::address_to_script(mi->get_payout_address());
-                    if (!script.empty())
-                        local_addr = core::script_to_address(script, true, testnet);
-                }
-                result["my_address"] = local_addr;
+                // The addresses the dashboard marks as this node's: the payout
+                // address and every stratum worker's address.
+                ltc::explorer::write_self_addresses(result,
+                    mi ? mi->get_payout_address() : std::string{},
+                    worker_addresses, testnet);
 
                 // Node fee address for marking pool fee shares
                 std::string fee_addr;
@@ -7883,7 +7897,30 @@ int main(int argc, char* argv[]) {
                             }
                         }
                     }
-                    const uint256 desired_target = ltc::stratum::job_desired_share_target(target_in);
+                    const uint256 rate_desired_target = ltc::stratum::job_desired_share_target(target_in);
+                    // Stale-tip serve clamp (p2pool-merged-v36 work.py get_work
+                    // :3077, _clamp_stale_tip_serve_target :2157): while the
+                    // prev share's timestamp is more than 600 s behind the
+                    // wall clock, the job asks for at most 4x that share's
+                    // target. It only hardens the request: both
+                    // compute_share_target calls (here and in
+                    // ref_hash_chain_position) take this one target, and no
+                    // share check changes.
+                    const auto job_tip = ltc::stratum::serve_tip(guard->chain, frozen_prev_share);
+                    const double serve_now = ltc::stratum::serve_clock_now();
+                    const uint256 desired_target = ltc::stratum::clamp_stale_tip_serve_target(
+                        rate_desired_target, job_tip, serve_now);
+                    if (desired_target != rate_desired_target) {
+                        // Once per prev share.
+                        static std::atomic<uint64_t> stale_tip_logged{0};
+                        const uint64_t prev_key = frozen_prev_share.GetLow64();
+                        if (stale_tip_logged.exchange(prev_key) != prev_key)
+                            LOG_INFO << "[STALE-TIP] prev=" << frozen_prev_share.GetHex().substr(0, 16)
+                                     << " age=" << static_cast<int64_t>(serve_now - static_cast<double>(job_tip->timestamp))
+                                     << "s: job target capped at " << ltc::stratum::STALE_TIP_SERVE_MAX_EASING
+                                     << "x the prev share's: desired_diff=" << chain::target_to_difficulty(rate_desired_target)
+                                     << " served_diff=" << chain::target_to_difficulty(desired_target);
+                    }
                     // With fork shares excluded from verified, best_share (= frozen_prev)
                     // is always the main chain head. CST walks the main chain directly.
                     LOG_TRACE << "[ref_hash_fn] calling compute_share_target...";

@@ -40,7 +40,8 @@ class CoinNode : public core::coin::ICoinNode
     CoinNodeInterface* m_embedded = nullptr;
 
     // External coin-RPC client. May be null in embedded-preferred mode; it is
-    // the sole sink for submit_block_hex(). has_rpc() reports its presence.
+    // the sole sink for submit_block_hex(). has_rpc(): it exists and an
+    // endpoint was configured (--rpc-conf).
     NodeRPC* m_rpc = nullptr;
 
     // Full per-coin WorkData (incl. m_txs) retained coin-side via work.set(wd);
@@ -55,7 +56,7 @@ public:
     bool submit_block_hex(const std::string& block_hex, bool ignore_failure) override;
 
     bool is_embedded() const override { return m_embedded != nullptr; }
-    bool has_rpc()     const override { return m_rpc != nullptr; }
+    bool has_rpc()     const override { return m_rpc != nullptr && m_rpc->configured(); }
 };
 
 } // namespace coin

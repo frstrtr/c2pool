@@ -405,6 +405,7 @@ public:
         m_credit_pool_height = at_height;
     }
     int32_t best_cl_height() const { return m_best_cl_height; }
+    const std::array<uint8_t, 96>& best_cl_signature() const { return m_best_cl_sig; }
     int64_t credit_pool() const { return m_credit_pool; }
     const uint256& credit_pool_current_hash() const { return m_credit_pool_current_hash; }
     int32_t credit_pool_height() const { return m_credit_pool_height; }

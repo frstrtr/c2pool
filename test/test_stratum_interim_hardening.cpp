@@ -1916,6 +1916,33 @@ TEST(StratumInterimHardening, DrainHooksRefuseAndDropExactly)
     EXPECT_TRUE(c4.subscribe()) << "accepting=true must restore the accept path";
 }
 
+// KAT 8b — get_live_session_count() (#866, the DASH drain controller's count):
+// connected sessions only. A session closed by drop_sessions stops counting at
+// once, in the same io-thread turn, whether or not it is still listed.
+TEST(StratumInterimHardening, LiveSessionCountCountsConnectedOnly)
+{
+    ServerHarness h;
+    ASSERT_TRUE(h.start());
+    EXPECT_EQ(h.on_io([&] { return h.server->get_live_session_count(); }), 0u);
+
+    auto c1 = std::make_unique<Client>();
+    auto c2 = std::make_unique<Client>();
+    ASSERT_TRUE(c1->connect(h.port));
+    ASSERT_TRUE(c1->subscribe());
+    ASSERT_TRUE(c2->connect(h.port));
+    ASSERT_TRUE(c2->subscribe());
+    EXPECT_EQ(h.on_io([&] { return h.server->get_live_session_count(); }), 2u);
+
+    const auto after = h.on_io([&] {
+        const size_t closed = h.server->drop_sessions(1);
+        return std::make_pair(closed, h.server->get_live_session_count());
+    });
+    EXPECT_EQ(after.first, 1u);
+    EXPECT_EQ(after.second, 1u) << "a closed session must not count as live";
+    EXPECT_LE(h.on_io([&] { return h.server->get_live_session_count(); }),
+              h.on_io([&] { return h.server->get_session_count(); }));
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // Zombie sessions on LTC (+ merged DOGE). Field: an LTC node held 100/100
 // stratum slots and refused every real miner (refused_total=264674) because

@@ -818,6 +818,10 @@ public:
     void set_accepting(bool accepting) { accepting_.store(accepting); }
     bool is_accepting() const { return accepting_.load(); }
     uint64_t get_refused_draining() const { return refused_draining_.load(); }
+    /// Sessions still connected (the set drop_sessions picks from). Unlike
+    /// get_session_count(), closed sessions waiting for the lazy prune are not
+    /// counted. Read-only.
+    size_t get_live_session_count() const;
     /// Close up to n live sessions: unauthorized ones first, then lowest
     /// hashrate first. Each close runs the normal disconnect path. Returns the
     /// number closed. Call on the io thread.
