@@ -19,10 +19,12 @@
 // is remembered (`rethink_pending`) and the cycle that owns the slot posts one
 // run_think() when it releases.
 //
-// THREADING. Unlike DASH, LTC run_think() is not io-thread-confined: the
-// stratum submit path reaches notify_local_share() from the HTTP JSON-RPC
-// thread too. acquire_think_slot() is therefore written for any thread (see
-// its note); release happens on the io thread (the epilogues).
+// THREADING. LTC run_think() runs on the io thread (apart from the one
+// startup call made before the io loop runs). notify_local_share() is
+// reached from the HTTP JSON-RPC thread too (mining.submit), but its think
+// goes through kick_think(), which posts it to the io thread.
+// acquire_think_slot() is written for any thread (see its note); release
+// happens on the io thread (the epilogues).
 //
 // Consensus-neutral: this decides only WHEN an election re-runs and when
 // miners are told. No share bytes, PPLNS weight or block-submit path.
@@ -57,14 +59,32 @@ inline bool acquire_think_slot(std::atomic<bool>& running,
     return true;
 }
 
-/// Take the slot for the periodic CLEAN cycle. A failure records nothing:
-/// the cycle that holds the slot runs the same election clean's Step 1
-/// would, and the clean timer retries. compare_exchange, not load-then-store,
-/// so a run_think() on another thread cannot take the slot in between.
-inline bool acquire_clean_slot(std::atomic<bool>& running)
+/// Take the slot for the periodic CLEAN cycle. True: the caller owns the
+/// cycle. False: a cycle is in flight and the clean is recorded in
+/// `clean_owed`; the owner runs one clean when it releases
+/// (take_owed_clean).
+///
+/// IO THREAD ONLY, together with take_owed_clean() and the clean it leads
+/// to: the caller wraps this in its own re-entry flag (m_clean_running), and
+/// a clean served from another thread while the loser still holds that flag
+/// would be dropped. compare_exchange, not load-then-store, so a run_think()
+/// on another thread cannot take the slot in between. The loop is
+/// acquire_think_slot()'s; on the io thread the slot cannot be released
+/// between the failed exchange and the load, so it returns at the first
+/// `return false`.
+inline bool acquire_clean_slot(std::atomic<bool>& running,
+                               std::atomic<bool>& clean_owed)
 {
     bool expected = false;
-    return running.compare_exchange_strong(expected, true);
+    while (!running.compare_exchange_strong(expected, true)) {
+        clean_owed.store(true);
+        if (running.load())
+            return false;                       // the owner will see it on release
+        if (!clean_owed.exchange(false))
+            return false;                       // consumed by the owner's release
+        expected = false;
+    }
+    return true;
 }
 
 /// Release the slot at the end of a cycle's IO phase. True: at least one
@@ -77,6 +97,16 @@ inline bool release_think_slot(std::atomic<bool>& running,
 {
     running.store(false);
     return rethink_pending.exchange(false);
+}
+
+/// After release_think_slot(), on the io thread: true when a clean lost the
+/// slot to the cycle that just released it, so the caller must run one clean.
+/// Any number of lost cleans collapse into one. The caller runs it INLINE,
+/// not posted: it takes the free slot ahead of every run_think() queued on
+/// the io thread, and a think that finds it held is served by its release.
+inline bool take_owed_clean(std::atomic<bool>& clean_owed)
+{
+    return clean_owed.exchange(false);
 }
 
 /// Did the CLEAN cycle move the sharechain tip? clean_tracker() runs think()

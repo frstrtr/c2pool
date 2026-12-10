@@ -52,6 +52,10 @@ void Legacy::HANDLER(addrs)
 
 void Legacy::HANDLER(addrme)
 {
+    // One-link records: the link's first addrme is its node's listen address
+    // (a later one may be a relayed loopback peer's).
+    ::pool::link::on_addrme(m_link_records, peer, msg->m_port);
+
     // #1716 (sibling half of #882): the loopback HOST address, not the loopback
     // NETWORK address. The DGB canonical, p2pool-dgb-scrypt p2p.py:267, compares
     // `host == 127.0.0.1`, and so does the Actual generation
@@ -294,7 +298,19 @@ void Legacy::HANDLER(remember_tx)
         auto it = m_known_txs.find(tx_hash);
         if (it != m_known_txs.end())
         {
-            peer->m_remembered_txs.insert_or_assign(tx_hash, it->second);
+            // p2pool handle_remember_tx: charge the packed size; over the cap, disconnect.
+            peer->remember_tx(tx_hash, it->second,
+                              static_cast<std::int64_t>(pack(coin::TX_WITH_WITNESS(it->second)).size()));
+            if (peer->remembered_txs_over_cap())
+            {
+                LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
+                            << " exceeded remembered_txs cap ("
+                            << peer->m_remembered_txs_size << " > "
+                            << dgb::Peer::MAX_REMEMBERED_TXS_SIZE
+                            << " bytes) — disconnecting";
+                close_connection(peer->addr());
+                return;
+            }
         }
         else
         {
@@ -315,7 +331,17 @@ void Legacy::HANDLER(remember_tx)
         }
 
         coin::Transaction full_tx(tx);
-        peer->m_remembered_txs.insert_or_assign(tx_hash, full_tx);
+        peer->remember_tx(tx_hash, full_tx, static_cast<std::int64_t>(packed.size()));
+        if (peer->remembered_txs_over_cap())
+        {
+            LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
+                        << " exceeded remembered_txs cap ("
+                        << peer->m_remembered_txs_size << " > "
+                        << dgb::Peer::MAX_REMEMBERED_TXS_SIZE
+                        << " bytes) — disconnecting";
+            close_connection(peer->addr());
+            return;
+        }
 
         if (!m_known_txs.contains(tx_hash))
         {
@@ -329,7 +355,7 @@ void Legacy::HANDLER(forget_tx)
 {
     for (auto tx_hash : msg->m_tx_hashes)
     {
-        peer->m_remembered_txs.erase(tx_hash);
+        peer->forget_tx(tx_hash);
     }
 }
 

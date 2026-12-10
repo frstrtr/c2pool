@@ -24,14 +24,26 @@
 #include <impl/dgb/config_coin.hpp>   // dgb::CoinParams::subsidy (oracle SSOT)
 #include <impl/dgb/params.hpp>        // dgb::make_coin_params -- the LIVE production binding
 
+#include <impl/dgb/coin/block_broadcast.hpp>  // won_block_lost_count
+#include <c2pool/merged/merged_mining.hpp>      // MergedMiningManager (the merged submit's own path)
+
+#include <core/hash.hpp>                // Hash (the expected header's merkle root)
 #include <core/pow.hpp>                 // core::SubsidyFunc
 
 #include <core/stratum_work_source.hpp>
 
+#include <btclibs/util/strencodings.h>
+#include <core/pack.hpp>
+
 #include <gtest/gtest.h>
+
+#include <boost/asio/io_context.hpp>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <span>
 #include <string>
 #include <vector>
 #include <cstddef>
@@ -225,6 +237,27 @@ TEST(DgbWorkSource, WorkerRegistryRoundTrip)
     ws->unregister_stratum_worker("sess-1");
     ws->unregister_stratum_worker("sess-unknown");
     SUCCEED();
+}
+
+// A submit's RTT sample (the stratum session's, per submit) refreshes the
+// registered worker's, so the dashboard shows the current one, not the one
+// sampled at authorize; a later share-stats update keeps it; an unknown
+// session's sample is dropped, never inserted.
+TEST(DgbWorkSource, WorkerRttRefreshesAfterRegistration)
+{
+    Fixture fx;
+    auto ws = fx.make();
+    core::stratum::WorkerInfo info;
+    info.username = "DGBaddr.worker1";
+    info.rtt_ms = 90.4;
+    ws->register_stratum_worker("sess-1", info);
+    core::stratum::IWorkSource& base = *ws;
+    base.update_stratum_worker_rtt("sess-1", 23.1);
+    EXPECT_DOUBLE_EQ(ws->snapshot_stratum_workers().at("sess-1").rtt_ms, 23.1);
+    ws->update_stratum_worker("sess-1", 1.0e9, 0.0, 16.0, 3, 0, 0);
+    EXPECT_DOUBLE_EQ(ws->snapshot_stratum_workers().at("sess-1").rtt_ms, 23.1) << "the stats update reset it";
+    base.update_stratum_worker_rtt("sess-unknown", 5.0);
+    EXPECT_EQ(ws->snapshot_stratum_workers().count("sess-unknown"), 0u);
 }
 
 TEST(DgbWorkSource, WorkGenStubsReturnSafeDefaults)
@@ -467,6 +500,288 @@ TEST(DgbWorkSource, MiningSubmitLowDifficultyRejectsNeitherDispatch)
     EXPECT_FALSE(result[0].get<bool>());   // reject form [false, [code,msg,null]]
     EXPECT_FALSE(fx.submit_called);
     EXPECT_FALSE(minted);
+}
+
+// -- The merged (DOGE) submit: once per accepted submission ----------------
+// set_merged_submit_fn_for_test stands in for the manager's
+// try_submit_merged_blocks (it runs with no manager). Exactly one call for a
+// share and for a won block whose job carries a frozen ref (after the mint),
+// and for a won block whose job carries none (no mint); none for a rejected
+// submission. A won block is dispatched before it.
+namespace {
+struct MergedWatch {
+    int calls = 0;
+    bool minted = false;
+    bool mint_before_merged = false;
+    bool block_before_merged = false;
+    std::string header_hex;
+    std::string coinbase_hex;
+    std::vector<std::string> branches;
+    uint256 parent_hash;
+
+    void bind(dgb::stratum::DGBWorkSource& ws, const Fixture& fx)
+    {
+        ws.set_mint_share_fn([this](const dgb::stratum::DGBWorkSource::MintShareInputs&) -> uint256 {
+            minted = true;
+            return uint256();
+        });
+        ws.set_merged_submit_fn_for_test(
+            [this, &fx](const std::string& header, const std::string& coinbase,
+                        const std::vector<std::string>& branch, const uint256& hash) {
+                ++calls;
+                mint_before_merged = minted;
+                block_before_merged = fx.submit_called;
+                header_hex = header;
+                coinbase_hex = coinbase;
+                branches = branch;
+                parent_hash = hash;
+            });
+    }
+};
+// The parent hash the merged submit gets is the scrypt PoW hash of the
+// header it gets (its 32 little-endian digest bytes).
+uint256 scrypt_hash_of(const std::string& header_hex)
+{
+    const std::vector<unsigned char> header = ParseHex(header_hex);
+    if (header.size() != 80)
+        return uint256();
+    unsigned char digest[32];
+    dgb::coin::scrypt_pow_hash(header.data(), digest);
+    return uint256(std::vector<unsigned char>(digest, digest + 32));
+}
+}  // namespace
+
+TEST(DgbWorkSource, MergedSubmitRunsOnceForAnAcceptedShare)
+{
+    Fixture fx;
+    MergedWatch mw;
+    auto ws = fx.make();
+    mw.bind(*ws, fx);
+    auto job = make_job(/*share_bits=*/0x2100ffffu, /*block_nbits=*/"03000001");
+    job.merkle_branches = {std::string(64, '1')};
+    auto result = ws->mining_submit("DGBaddr.worker1", "job-mm-share", kEN1, kEN2, kNT, kNON, "rid",
+                                    /*merged_addresses=*/{}, &job);
+    ASSERT_TRUE(result.is_boolean() && result.get<bool>()) << result.dump();
+    EXPECT_FALSE(fx.submit_called);   // a share, not a block
+    EXPECT_EQ(mw.calls, 1);
+    EXPECT_TRUE(mw.mint_before_merged) << "the merged submit ran before the mint";
+    EXPECT_EQ(mw.coinbase_hex, job.coinb1 + kEN1 + kEN2 + job.coinb2);
+    EXPECT_EQ(mw.branches, job.merkle_branches);
+    ASSERT_EQ(mw.header_hex.size(), 160u);
+    EXPECT_EQ(mw.parent_hash, scrypt_hash_of(mw.header_hex));
+}
+
+TEST(DgbWorkSource, MergedSubmitRunsOnceForAWonBlockWithAFrozenRef)
+{
+    Fixture fx;
+    MergedWatch mw;
+    auto ws = fx.make();
+    mw.bind(*ws, fx);
+    auto job = make_job(/*share_bits=*/0x2100ffffu, /*block_nbits=*/"2100ffff");
+    auto result = ws->mining_submit("DGBaddr.worker1", "job-mm-won", kEN1, kEN2, kNT, kNON, "rid",
+                                    /*merged_addresses=*/{}, &job);
+    ASSERT_TRUE(result.is_boolean() && result.get<bool>()) << result.dump();
+    EXPECT_TRUE(fx.submit_called);
+    EXPECT_EQ(mw.calls, 1);
+    EXPECT_TRUE(mw.block_before_merged) << "the merged submit ran before the block was dispatched";
+    EXPECT_TRUE(mw.mint_before_merged) << "the merged submit ran before the mint";
+    EXPECT_EQ(mw.coinbase_hex, job.coinb1 + kEN1 + kEN2 + job.coinb2);
+    EXPECT_EQ(mw.parent_hash, scrypt_hash_of(mw.header_hex));
+}
+
+TEST(DgbWorkSource, MergedSubmitRunsOnceForAWonBlockWithoutAFrozenRef)
+{
+    Fixture fx;
+    MergedWatch mw;
+    auto ws = fx.make();
+    mw.bind(*ws, fx);
+    auto job = make_job(/*share_bits=*/0x2100ffffu, /*block_nbits=*/"2100ffff");
+    job.frozen_ref.ref_hash.SetNull();
+    auto result = ws->mining_submit("DGBaddr.worker1", "job-mm-won-noref", kEN1, kEN2, kNT, kNON, "rid",
+                                    /*merged_addresses=*/{}, &job);
+    ASSERT_TRUE(result.is_boolean() && result.get<bool>()) << result.dump();
+    EXPECT_TRUE(fx.submit_called);
+    EXPECT_FALSE(mw.minted) << "a share was minted from a job not built here";
+    EXPECT_EQ(mw.calls, 1) << "a won block without a frozen ref skipped the merged submit";
+    EXPECT_TRUE(mw.block_before_merged) << "the merged submit ran before the block was dispatched";
+    EXPECT_EQ(mw.coinbase_hex, job.coinb1 + kEN1 + kEN2 + job.coinb2);
+    EXPECT_EQ(mw.parent_hash, scrypt_hash_of(mw.header_hex));
+}
+
+TEST(DgbWorkSource, MergedSubmitNeverRunsForARejectedSubmission)
+{
+    Fixture fx;
+    MergedWatch mw;
+    auto ws = fx.make();
+    mw.bind(*ws, fx);
+    auto job = make_job(/*share_bits=*/0x03000001u, /*block_nbits=*/"03000001");
+    auto result = ws->mining_submit("DGBaddr.worker1", "job-mm-rej", kEN1, kEN2, kNT, kNON, "rid",
+                                    /*merged_addresses=*/{}, &job);
+    ASSERT_TRUE(result.is_array()) << result.dump();
+    EXPECT_FALSE(result[0].get<bool>());
+    EXPECT_EQ(mw.calls, 0);
+    EXPECT_FALSE(mw.minted);
+}
+
+// The merged submit set_merged_mining_manager binds, through a real manager:
+// a share that meets the DOGE target reaches the DOGE daemon as a block whose
+// AuxPoW carries this submission's coinbase, its scrypt hash, the job's merkle
+// branches with the coinbase at index 0, and its header, in that order.
+namespace {
+// A DOGE backend with the easiest targets (the work's target is the maximum;
+// the bits of the block it builds, 0x20ffffff, refuse only a hash whose top 24
+// bits are all set); it keeps the blocks it is handed.
+struct EasyDogeBackend : c2pool::merged::IAuxChainBackend {
+    c2pool::merged::AuxChainConfig cfg;
+    std::string tip = std::string(62, '0') + "e1";
+    std::vector<std::string> blocks;
+    EasyDogeBackend()
+    {
+        cfg.symbol = "DOGE";
+        cfg.chain_id = 98;
+        cfg.multiaddress = true;
+    }
+    c2pool::merged::AuxWork get_work_template() override
+    {
+        c2pool::merged::AuxWork w;
+        w.chain_id = 98;
+        w.height = 5'100'001;
+        w.coinbase_value = 1000000000000ULL;
+        w.block_hash.SetHex(tip);
+        w.target.SetHex(std::string(64, 'f'));
+        w.prev_block_hash = tip;
+        w.block_template = {
+            {"previousblockhash", tip}, {"height", 5'100'001}, {"bits", "20ffffff"},
+            {"curtime", 1793210000}, {"version", 0x620004}, {"coinbasevalue", 1000000000000LL},
+            {"transactions", nlohmann::json::array()},
+        };
+        return w;
+    }
+    c2pool::merged::AuxWork create_aux_block(const std::string&) override { return get_work_template(); }
+    bool connect() override { return true; }
+    bool submit_block(const std::string& block_hex) override
+    {
+        blocks.push_back(block_hex);
+        return true;
+    }
+    bool submit_aux_block(const uint256&, const std::string&) override { return true; }
+    std::string get_block_hex(const std::string&) override { return {}; }
+    std::string get_best_block_hash() override { return tip; }
+    std::vector<NetService> getpeerinfo() override { return {}; }
+    const c2pool::merged::AuxChainConfig& config() const override { return cfg; }
+};
+
+// The 80-byte header mining_submit assembles for `job` (hex): version,
+// prevhash in internal order, the merkle root over the coinbase txid and the
+// job's branches, ntime, the job's header bits, nonce.
+std::string header_hex_of(const core::stratum::JobSnapshot& job, const std::string& en1,
+                          const std::string& en2, const std::string& ntime, const std::string& nonce)
+{
+    const std::vector<unsigned char> cb = ParseHex(job.coinb1 + en1 + en2 + job.coinb2);
+    uint256 root = Hash(std::span<const unsigned char>(cb.data(), cb.size()));
+    for (const auto& b_hex : job.merkle_branches) {
+        uint256 b;
+        const auto bb = ParseHex(b_hex);
+        std::memcpy(b.begin(), bb.data(), 32);
+        root = Hash(std::span<const unsigned char>(root.data(), 32), std::span<const unsigned char>(b.data(), 32));
+    }
+    std::vector<unsigned char> h;
+    auto u32 = [&h](uint32_t v) {
+        for (int i = 0; i < 4; ++i)
+            h.push_back(static_cast<unsigned char>(v >> (8 * i)));
+    };
+    auto be = [](const std::string& x) { return static_cast<uint32_t>(std::stoul(x, nullptr, 16)); };
+    u32(job.version);
+    const auto prev = ParseHex(job.gbt_prevhash);
+    h.insert(h.end(), prev.rbegin(), prev.rend());
+    h.insert(h.end(), root.data(), root.data() + 32);
+    u32(be(ntime));
+    u32(be(job.nbits));
+    u32(be(nonce));
+    return HexStr(Span<const unsigned char>(h.data(), h.size()));
+}
+}  // namespace
+
+TEST(DgbWorkSource, MergedSubmitGivesTheManagerTheSubmissionsHeaderCoinbaseAndBranches)
+{
+    boost::asio::io_context ioc;
+    c2pool::merged::MergedMiningManager mm(ioc);
+    auto backend = std::make_unique<EasyDogeBackend>();
+    auto* doge = backend.get();
+    mm.add_chain(doge->cfg, std::move(backend));
+    mm.set_payout_provider([](uint32_t, uint64_t value) {
+        std::vector<unsigned char> s{0x76, 0xa9, 0x14};
+        s.insert(s.end(), 20, 0x5b);
+        s.push_back(0x88);
+        s.push_back(0xac);
+        return std::vector<std::pair<std::vector<unsigned char>, uint64_t>>{{s, value}};
+    });
+    mm.refresh_aux_work();
+    const std::vector<uint8_t> commitment = mm.get_auxpow_commitment();
+    ASSERT_EQ(commitment.size(), 44u) << "no DOGE block to commit to";
+
+    Fixture fx;
+    auto ws = fx.make();
+    ws->set_merged_mining_manager(&mm);
+    // A share (not a block) whose coinbase commits to the DOGE block.
+    auto job = make_job(/*share_bits=*/0x2100ffffu, /*block_nbits=*/"03000001");
+    job.coinb1 = "01000000" + HexStr(Span<const unsigned char>(commitment.data(), commitment.size()));
+    job.merkle_branches = {std::string(64, '1'), std::string(64, '2')};
+    auto result = ws->mining_submit("DGBaddr.worker1", "job-mm-manager", kEN1, kEN2, kNT, kNON, "rid",
+                                    /*merged_addresses=*/{}, &job);
+    ASSERT_TRUE(result.is_boolean() && result.get<bool>()) << result.dump();
+    EXPECT_FALSE(fx.submit_called);
+    ASSERT_EQ(doge->blocks.size(), 1u) << "the share's DOGE block did not reach the DOGE daemon";
+
+    // After the 80-byte DOGE header, the AuxPoW: the parent coinbase, the
+    // parent's scrypt hash (its bytes as stored), the coinbase's merkle
+    // branch and its index 0, the chain branch of one chain (empty, index 0),
+    // the parent header.
+    const std::string cb = job.coinb1 + kEN1 + kEN2 + job.coinb2;
+    const std::string header = header_hex_of(job, kEN1, kEN2, kNT, kNON);
+    const uint256 pow = scrypt_hash_of(header);
+    const std::string auxpow = cb + HexStr(Span<const unsigned char>(pow.data(), 32)) + "02"
+                               + job.merkle_branches[0] + job.merkle_branches[1] + "00000000"
+                               + "00" + "00000000" + header;
+    const std::string& block = doge->blocks[0];
+    ASSERT_GE(block.size(), 160 + auxpow.size());
+    EXPECT_EQ(block.substr(160, auxpow.size()), auxpow);
+
+    // Without a manager, no merged submit.
+    ws->set_merged_mining_manager(nullptr);
+    auto again = job;
+    auto r2 = ws->mining_submit("DGBaddr.worker1", "job-mm-none", kEN1, kEN2, kNT, "00000001", "rid",
+                                /*merged_addresses=*/{}, &again);
+    ASSERT_TRUE(r2.is_boolean() && r2.get<bool>()) << r2.dump();
+    EXPECT_EQ(doge->blocks.size(), 1u) << "a merged submit ran with the manager unbound";
+}
+
+// A stratum won block no sink took (the submit function answers false, or
+// none is wired) is counted once; one a sink took is not.
+TEST(DgbWorkSource, AWonBlockNoSinkTookIsCounted)
+{
+    auto& lost = dgb::coin::won_block_lost_count();
+    Fixture fx;
+    for (const bool took : {false, true}) {
+        SCOPED_TRACE(took);
+        auto ws = std::make_unique<dgb::stratum::DGBWorkSource>(
+            fx.chain, fx.mempool, /*is_testnet=*/false,
+            [took](const std::vector<unsigned char>&, uint32_t) { return took; }, kSubsidyFunc);
+        auto job = make_job(/*share_bits=*/0x2100ffffu, /*block_nbits=*/"2100ffff");
+        const uint64_t before = lost.load();
+        auto result = ws->mining_submit("DGBaddr.worker1", "job-lost", kEN1, kEN2, kNT, kNON, "rid",
+                                        /*merged_addresses=*/{}, &job);
+        ASSERT_TRUE(result.is_boolean() && result.get<bool>()) << result.dump();
+        EXPECT_EQ(lost.load() - before, took ? 0u : 1u);
+    }
+    auto unwired = std::make_unique<dgb::stratum::DGBWorkSource>(
+        fx.chain, fx.mempool, /*is_testnet=*/false, nullptr, kSubsidyFunc);
+    auto job = make_job(/*share_bits=*/0x2100ffffu, /*block_nbits=*/"2100ffff");
+    const uint64_t before = lost.load();
+    auto result = unwired->mining_submit("DGBaddr.worker1", "job-lost-unwired", kEN1, kEN2, kNT, kNON, "rid",
+                                         /*merged_addresses=*/{}, &job);
+    ASSERT_TRUE(result.is_boolean() && result.get<bool>()) << result.dump();
+    EXPECT_EQ(lost.load() - before, 1u) << "no submit function wired";
 }
 
 TEST(DgbWorkSource, MiningSubmitStubRejectsWithoutCallingBroadcaster)
@@ -977,6 +1292,8 @@ TEST(DgbWorkSource, WorkTemplateServesRealV4BitsAndPrevhash)
         s.n_bits    = r.bits;                  // fed verbatim to the V4 walk
         if (i + 1 == kWindowN)                 // populate the tip's real block id
             s.block_hash = dgb::coin::u256::from_u64(kTipId);
+        else                                   // ancestors: ids the cross-check can find
+            s.block_hash = dgb::coin::u256::from_u64(0xa0000000ULL + i);
         const auto res = fx.chain.validate_and_append(s);
         ASSERT_NE(res, c2pool::dgb::IngestResult::REJECTED)
             << "fixture header " << r.height << " unexpectedly rejected";
@@ -1041,6 +1358,326 @@ TEST(DgbWorkSource, WorkTemplateServesRealV4BitsAndPrevhash)
               std::string(56, '0') + "0badf00d") << "a stale tip: digibyted's template";
     ws->set_gbt_tip_fn(nullptr);
     ws->set_tip_clock(nullptr);
+
+    // The block's transactions come from one source with its header. Two
+    // fee-known mempool transactions; the chain is at its tip (check off).
+    ws->set_tip_recent_sec(0);
+    const auto mk = [](int64_t value, uint32_t index) {
+        dgb::coin::MutableTransaction tx;
+        tx.version = 1;
+        tx.locktime = 0;
+        dgb::coin::TxIn in;
+        in.prevout.hash.SetNull();
+        in.prevout.index = index;
+        in.sequence = 0xffffffff;
+        tx.vin.push_back(in);
+        dgb::coin::TxOut out;
+        out.value = value;
+        tx.vout.push_back(out);
+        return tx;
+    };
+    const auto ta = mk(11, 0), tb = mk(22, 1);
+    ASSERT_TRUE(fx.mempool.add_tx(ta));
+    ASSERT_TRUE(fx.mempool.add_tx(tb));
+    fx.mempool.set_tx_fee(dgb::coin::compute_txid(ta), 700);
+    fx.mempool.set_tx_fee(dgb::coin::compute_txid(tb), 300);
+    const uint64_t subsidy = kSubsidyFunc(24155942);
+    // An embedded header with no digibyted template carries none: the
+    // embedded mempool's transactions are not used.
+    auto bare = ws->get_current_work_template();
+    ASSERT_TRUE(bare.contains("bits"));
+    EXPECT_TRUE(bare["transactions"].empty()) << "the embedded mempool's transactions in a template";
+    EXPECT_EQ(bare["coinbasevalue"].get<uint64_t>(), subsidy);
+    // digibyted's header (the chain behind its tip): digibyted's own body.
+    int64_t late = fx.chain.median_time_past() + 7200;
+    ws->set_tip_clock([&late]() { return late; });
+    ws->set_tip_recent_sec(3600);
+    nlohmann::json gbt_txs = nlohmann::json::array();
+    gbt_txs.push_back({{"data", HexStr(pack(dgb::coin::TX_WITH_WITNESS(tb)).get_span())}, {"fee", 300}, {"sigops", 4}});
+    ws->set_gbt_tip_fn([gbt_txs]() -> std::optional<dgb::stratum::DGBWorkSource::GbtTip> {
+        dgb::stratum::DGBWorkSource::GbtTip t{std::string(56, '0') + "0badf00d", "1a00ffff", 24200000};
+        t.transactions = gbt_txs;
+        t.coinbasevalue = 123456789;
+        return t;
+    });
+    auto gbt_body_tpl = ws->get_current_work_template();
+    ASSERT_EQ(gbt_body_tpl["previousblockhash"].get<std::string>(), std::string(56, '0') + "0badf00d");
+    EXPECT_EQ(gbt_body_tpl["transactions"], gbt_txs) << "not digibyted's body";
+    EXPECT_EQ(gbt_body_tpl["coinbasevalue"].get<uint64_t>(), 123456789u);
+    // digibyted's reply without a body: none, the subsidy at its height.
+    ws->set_gbt_tip_fn([]() -> std::optional<dgb::stratum::DGBWorkSource::GbtTip> {
+        return dgb::stratum::DGBWorkSource::GbtTip{std::string(56, '0') + "0badf00d", "1a00ffff", 24200000};
+    });
+    auto plain = ws->get_current_work_template();
+    EXPECT_TRUE(plain["transactions"].empty());
+    EXPECT_EQ(plain["coinbasevalue"].get<uint64_t>(), kSubsidyFunc(24200000));
+    ws->set_gbt_tip_fn(nullptr);
+    ws->set_tip_clock(nullptr);
+
+    // A bound GBT poller's fresh template that agrees with the embedded
+    // header (prevhash and height): its body;
+    // one for another block: not used.
+    ws->set_tip_recent_sec(0);
+    ws->set_gbt_poller_bound(true);
+    dgb::stratum::DGBWorkSource::GbtTip agree{expected_prev, "1a47e953", 24155942};
+    agree.transactions = gbt_txs;
+    agree.coinbasevalue = 987654321;
+    ws->publish_gbt(agree);
+    auto agreed = ws->get_current_work_template();
+    EXPECT_EQ(agreed["previousblockhash"].get<std::string>(), expected_prev) << "the header is the embedded chain's";
+    EXPECT_EQ(agreed["transactions"], gbt_txs) << "digibyted's agreeing body not used";
+    EXPECT_EQ(agreed["coinbasevalue"].get<uint64_t>(), 987654321u);
+    dgb::stratum::DGBWorkSource::GbtTip other = agree;
+    other.previousblockhash = std::string(56, '0') + "0badf00d";
+    ws->publish_gbt(other);
+    auto differs = ws->get_current_work_template();
+    EXPECT_TRUE(differs["transactions"].empty()) << "a body for another block was used";
+    EXPECT_EQ(differs["coinbasevalue"].get<uint64_t>(), subsidy);
+
+    // digibyted's template for another block (prevhash or height) for
+    // kGbtDisagreeSec on end (before: the header chain's tip, a block reaching
+    // one of them first). digibyted behind (a lower height, or a prevhash
+    // below the chain's tip): never followed. The chain behind (a higher
+    // height) or competing tips (the same height, another prevhash):
+    // digibyted's template, header and body. The same block with other bits:
+    // digibyted's bits at once, counted.
+    using WS = dgb::stratum::DGBWorkSource;
+    int64_t clk = 1000000;
+    ws->set_gbt_clock([&clk]() { return clk; });
+    const auto prev_of = [&ws]() { return ws->get_current_work_template()["previousblockhash"].get<std::string>(); };
+    const auto state = [&ws]() { return ws->gbt_cross_stats().state; };
+    const auto id_hex = [](uint64_t v) {
+        char b[17];
+        std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(v));
+        return std::string(48, '0') + b;
+    };
+    const uint32_t next_h = 24155942;   // the chain's next height (its tip 24155941)
+    // Publish `t` and hold it for `sec` (republished: kept fresh).
+    const auto hold = [&](const WS::GbtTip& t, int64_t sec) {
+        ws->publish_gbt(t);
+        (void)prev_of();
+        clk += sec;
+        ws->publish_gbt(t);
+    };
+    const auto agree_again = [&]() {
+        ws->publish_gbt(agree);
+        EXPECT_EQ(prev_of(), expected_prev);
+        EXPECT_EQ(state(), "agree");
+    };
+    agree_again();   // from an agreeing template on this clock
+    // 1. The chain behind digibyted: a higher height, an unknown prevhash.
+    WS::GbtTip ahead = agree;
+    ahead.previousblockhash = std::string(56, '0') + "0badf00d";
+    ahead.height = next_h + 1;
+    ahead.bits = "1a00ffff";
+    hold(ahead, WS::kGbtDisagreeSec - 1);
+    EXPECT_EQ(prev_of(), expected_prev) << "a new disagreement moved the work at once";
+    EXPECT_EQ(ws->get_current_gbt_prevhash(), expected_prev);
+    clk += 1;
+    ws->publish_gbt(ahead);
+    auto served = ws->get_current_work_template();
+    EXPECT_EQ(served["previousblockhash"].get<std::string>(), ahead.previousblockhash);
+    EXPECT_EQ(served["bits"].get<std::string>(), "1a00ffff");
+    EXPECT_EQ(served["height"].get<uint32_t>(), next_h + 1);
+    EXPECT_EQ(served["transactions"], gbt_txs) << "not digibyted's body with its header";
+    EXPECT_EQ(served["coinbasevalue"].get<uint64_t>(), 987654321u);
+    EXPECT_EQ(ws->get_current_gbt_prevhash(), ahead.previousblockhash) << "the job push follows another prevhash";
+    EXPECT_EQ(state(), "embedded_behind");
+    agree_again();
+    // The wait starts over after they agree.
+    clk += 1;
+    ws->publish_gbt(ahead);
+    EXPECT_EQ(prev_of(), expected_prev) << "the wait did not start over";
+
+    // 2. digibyted behind never wins: its prevhash a header below the tip
+    // (its height below the chain's next), held far past the wait.
+    agree_again();
+    WS::GbtTip behind = agree;
+    behind.previousblockhash = id_hex(0xa0000000ULL + 59);   // height 24155939
+    behind.height = next_h - 2;
+    hold(behind, WS::kGbtDisagreeSec);
+    EXPECT_EQ(prev_of(), expected_prev) << "work followed a digibyted that is behind";
+    EXPECT_EQ(ws->get_current_gbt_prevhash(), expected_prev);
+    EXPECT_EQ(state(), "digibyted_behind");
+    hold(behind, 600);
+    EXPECT_EQ(prev_of(), expected_prev);
+    EXPECT_TRUE(ws->get_current_work_template()["transactions"].empty()) << "a stale body was used";
+    // A prevhash below the tip wins over a height that says ahead.
+    WS::GbtTip below_but_higher = behind;
+    below_but_higher.height = next_h + 5;
+    hold(below_but_higher, 600);
+    EXPECT_EQ(prev_of(), expected_prev);
+    EXPECT_EQ(state(), "digibyted_behind");
+    // A lower height with a prevhash the chain does not have: still behind.
+    agree_again();
+    WS::GbtTip lower_unknown = ahead;
+    lower_unknown.height = next_h - 1;
+    hold(lower_unknown, 600);
+    EXPECT_EQ(prev_of(), expected_prev);
+    EXPECT_EQ(state(), "digibyted_behind");
+
+    // 3. Competing tips: the same height, another prevhash: digibyted's.
+    agree_again();
+    WS::GbtTip rival = ahead;
+    rival.height = next_h;
+    hold(rival, WS::kGbtDisagreeSec);
+    EXPECT_EQ(prev_of(), rival.previousblockhash);
+    EXPECT_EQ(ws->get_current_work_template()["height"].get<uint32_t>(), next_h);
+    EXPECT_EQ(state(), "competing_tips");
+    // The same parent at another height, either direction: the parent fixes
+    // the next height, so digibyted's, at once (no wait), with its body,
+    // counted once per parent and height.
+    agree_again();
+    EXPECT_EQ(ws->gbt_cross_stats().height_mismatches, 0u);
+    WS::GbtTip same_parent_higher = agree;
+    same_parent_higher.height = next_h + 1;
+    ws->publish_gbt(same_parent_higher);
+    auto higher = ws->get_current_work_template();
+    EXPECT_EQ(higher["previousblockhash"].get<std::string>(), expected_prev);
+    EXPECT_EQ(higher["height"].get<uint32_t>(), next_h + 1) << "the header chain's height kept for this parent";
+    EXPECT_EQ(higher["transactions"], gbt_txs) << "not the template's body";
+    EXPECT_EQ(higher["coinbasevalue"].get<uint64_t>(), 987654321u);
+    EXPECT_EQ(state(), "agree") << "the same parent is no other block";
+    (void)ws->get_current_work_template();
+    auto hx = ws->gbt_cross_stats();
+    EXPECT_EQ(hx.height_mismatches, 1u) << "one parent, counted once";
+    EXPECT_EQ(hx.last_height_parent, expected_prev);
+    EXPECT_EQ(hx.last_height_embedded, next_h);
+    EXPECT_EQ(hx.last_height_digibyted, next_h + 1);
+    WS::GbtTip same_parent_lower = agree;
+    same_parent_lower.height = next_h - 1;
+    ws->publish_gbt(same_parent_lower);
+    EXPECT_EQ(ws->get_current_work_template()["height"].get<uint32_t>(), next_h - 1)
+        << "the header chain's height kept when digibyted's is lower";
+    hx = ws->gbt_cross_stats();
+    EXPECT_EQ(hx.height_mismatches, 2u);
+    EXPECT_EQ(hx.last_height_digibyted, next_h - 1);
+    clk += 600;   // held: still digibyted's height, no wait involved
+    ws->publish_gbt(same_parent_lower);
+    EXPECT_EQ(ws->get_current_work_template()["height"].get<uint32_t>(), next_h - 1);
+    EXPECT_EQ(ws->gbt_cross_stats().height_mismatches, 2u);
+    agree_again();
+    EXPECT_EQ(ws->get_current_work_template()["height"].get<uint32_t>(), next_h);
+
+    // 4. No fresh template (the poller stopped): the chain's tip.
+    clk += WS::kGbtBodyFreshSec + 1;
+    EXPECT_EQ(prev_of(), expected_prev);
+    EXPECT_EQ(ws->get_current_gbt_prevhash(), expected_prev);
+    EXPECT_EQ(state(), "no_template");
+
+    // 5. The same block with other bits: digibyted's at once, with its body,
+    // one count per block.
+    EXPECT_EQ(ws->gbt_cross_stats().bits_mismatches, 0u);
+    WS::GbtTip rebits = agree;
+    rebits.bits = "1a0fffff";
+    ws->publish_gbt(rebits);
+    auto same_block = ws->get_current_work_template();
+    EXPECT_EQ(same_block["previousblockhash"].get<std::string>(), expected_prev);
+    EXPECT_EQ(same_block["bits"].get<std::string>(), "1a0fffff") << "the header chain's bits for digibyted's block";
+    EXPECT_EQ(same_block["transactions"], gbt_txs);
+    (void)ws->get_current_work_template();
+    auto x = ws->gbt_cross_stats();
+    EXPECT_EQ(x.bits_mismatches, 1u) << "one block, counted once";
+    EXPECT_EQ(x.last_mismatch_height, next_h);
+    EXPECT_EQ(x.last_embedded_bits, "1a47e953");
+    EXPECT_EQ(x.last_digibyted_bits, "1a0fffff");
+    ws->publish_gbt(agree);
+    EXPECT_EQ(ws->get_current_work_template()["bits"].get<std::string>(), "1a47e953");
+    ws->publish_gbt(rebits);
+    (void)ws->get_current_work_template();
+    EXPECT_EQ(ws->gbt_cross_stats().bits_mismatches, 2u) << "a new mismatch was not counted";
+
+    // 6. One mismatch episode, one error: a template for another parent, or
+    // none, does not end it; only a same-parent comparison that agrees does.
+    const auto episodes = [&ws]() { return ws->gbt_cross_stats().bits_mismatch_episodes; };
+    const uint64_t e0 = episodes();
+    WS::GbtTip other_parent = ahead;
+    ws->publish_gbt(other_parent);
+    (void)ws->get_current_work_template();
+    clk += WS::kGbtBodyFreshSec + 1;   // no fresh template
+    (void)ws->get_current_work_template();
+    ws->publish_gbt(rebits);
+    (void)ws->get_current_work_template();
+    EXPECT_EQ(episodes(), e0) << "the error fired again within one episode";
+    ws->publish_gbt(agree);
+    (void)ws->get_current_work_template();
+    ws->publish_gbt(rebits);
+    (void)ws->get_current_work_template();
+    EXPECT_EQ(episodes(), e0 + 1) << "a new episode after an agreeing comparison";
+    agree_again();
+
+    // 7. The wait runs per digibyted prevhash: after a long behind episode,
+    // digibyted ahead (another prevhash) waits kGbtDisagreeSec again.
+    hold(behind, 600);
+    EXPECT_EQ(prev_of(), expected_prev);
+    EXPECT_EQ(state(), "digibyted_behind");
+    ws->publish_gbt(ahead);
+    EXPECT_EQ(prev_of(), expected_prev) << "followed at once after a behind episode";
+    clk += WS::kGbtDisagreeSec - 1;
+    ws->publish_gbt(ahead);
+    EXPECT_EQ(prev_of(), expected_prev);
+    clk += 1;
+    ws->publish_gbt(ahead);
+    EXPECT_EQ(prev_of(), ahead.previousblockhash);
+    agree_again();
+
+    // 8. The tip's parent with a contradictory higher height: behind (a
+    // prevhash below the tip decides).
+    WS::GbtTip parent_higher = agree;
+    parent_higher.previousblockhash = id_hex(0xa0000000ULL + 60);   // the tip's parent, height 24155940
+    parent_higher.height = next_h + 3;
+    hold(parent_higher, WS::kGbtDisagreeSec);
+    EXPECT_EQ(prev_of(), expected_prev);
+    EXPECT_EQ(state(), "digibyted_behind");
+    agree_again();
+
+    // 9. While the block heights disagree (the same parent at another
+    // height, not yet seen agreeing), height is no evidence: digibyted on an
+    // unknown branch at a higher height is not followed.
+    WS::GbtTip offset = agree;
+    offset.height = next_h + 1;   // digibyted counts one more: the chain's height one low
+    ws->publish_gbt(offset);
+    (void)ws->get_current_work_template();
+    WS::GbtTip stale_branch = ahead;
+    stale_branch.previousblockhash = id_hex(0xdeadULL);
+    stale_branch.height = next_h + 1;
+    hold(stale_branch, 600);
+    EXPECT_EQ(prev_of(), expected_prev) << "another parent followed on height alone while the heights disagree";
+    EXPECT_EQ(state(), "heights_disagree");
+    hold(parent_higher, 600);
+    EXPECT_EQ(prev_of(), expected_prev);
+    EXPECT_EQ(state(), "digibyted_behind") << "a prevhash below the tip still decides";
+    agree_again();
+
+    // 10. A template with no height is no second view (not "agree").
+    WS::GbtTip no_height = ahead;
+    no_height.height = 0;
+    ws->publish_gbt(no_height);
+    EXPECT_EQ(prev_of(), expected_prev);
+    EXPECT_EQ(state(), "no_template");
+    agree_again();
+
+    // 11. A job on a followed template: the producer builds for digibyted's
+    // height (the coinbase's BIP34 push) and bits.
+    std::optional<WS::JobBlock> produced;
+    ws->set_pplns_inputs_fn([&produced](const uint256&, const std::string&, const std::vector<unsigned char>&,
+                                        const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>&,
+                                        const std::vector<unsigned char>&, const WS::JobBlock& block)
+                                -> std::optional<dgb::coin::ConnCoinbasePplnsInputs> {
+        produced = block;
+        return std::nullopt;
+    });
+    hold(ahead, WS::kGbtDisagreeSec);
+    ASSERT_EQ(prev_of(), ahead.previousblockhash);
+    const std::vector<unsigned char> p2pkh{0x76, 0xa9, 0x14, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0x88, 0xac};
+    (void)ws->build_connection_coinbase(uint256(), "cafef00d", p2pkh, {});
+    ASSERT_TRUE(produced.has_value()) << "no job was produced on the followed template";
+    EXPECT_EQ(produced->height, ahead.height) << "the coinbase's BIP34 height is not digibyted's";
+    EXPECT_EQ(produced->bits, 0x1a00ffffu);
+    ws->set_pplns_inputs_fn(nullptr);
+    agree_again();
+    ws->set_gbt_clock(nullptr);
+    ws->set_gbt_poller_bound(false);
 }
 
 // main_dgb arms the tip check on mainnet only.

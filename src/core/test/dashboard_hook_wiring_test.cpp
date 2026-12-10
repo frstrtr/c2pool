@@ -149,6 +149,7 @@ const std::vector<std::string> kNoMiningNodeHooks = {
     "set_current_payouts_fn",    // /current_payouts, /current_merged_payouts
     "set_coin_work_fn",          // /local_stats block value, network difficulty
     "set_stratum_workers_fn",    // /stratum_stats, /local_stats miners, worker graphs
+    "set_local_rates_fn",        // the local-hashrate graph (stat log)
 };
 
 const std::vector<Binary> kBinaries = {

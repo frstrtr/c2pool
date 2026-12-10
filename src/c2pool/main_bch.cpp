@@ -94,11 +94,17 @@ void print_banner(const char* argv0)
         << "       " << argv0 << " --pool [--testnet|--testnet4|--regtest] [--stratum [HOST:]PORT]\n"
         << "              [--peer HOST:PORT | --coin-p2p-discover] [--http [HOST:]PORT]\n"
         << "              [--sharechain-addnode HOST:PORT ...] [--anchor N] [--rpc-conf PATH]\n"
+        << "              [--abla-backfill-kbps N] [--no-explorer]\n"
         << "              [--give-author PCT] [-f|--fee PCT] [--node-owner-address ADDR]\n\n"
         << "Coin-network peer (there is NO default; --pool needs --peer OR --coin-p2p-discover):\n"
         << "  --peer HOST:PORT          explicit BCHN coin-network peer to dial. No\n"
         << "                            default -- a public deploy must set this or\n"
         << "                            --coin-p2p-discover (never a hardcoded LAN IP).\n"
+        << "  --coin-p2p-exclusive      the coin peer pool dials only the --peer pin\n"
+        << "                            (default: the pin, kept connected outside the\n"
+        << "                            target, and up to 20 peers from the peer\n"
+        << "                            manager; a won block goes to all;\n"
+        << "                            --regtest: the pin only unless --coin-p2p-discover)\n"
         << "  --coin-p2p-discover       network-standalone discovery: reach the BCH\n"
         << "                            network via a scored, group-diverse CoinAddrMan\n"
         << "                            peer set bootstrapped from DNS/fixed/HTTP seeds\n"
@@ -152,6 +158,16 @@ void print_banner(const char* argv0)
         << "                            redialed with back-off (python --p2pool-node);\n"
         << "                            REPEATABLE. Given => no public seed list.\n"
         << "  --anchor N                cold-start ABLA floor anchor height\n"
+        << "  --abla-backfill-kbps N    cap (KiB/s) of the one-time block-body catch-up\n"
+        << "                            between the ABLA anchor and the tip, after header\n"
+        << "                            sync; never delays new tip blocks (default 1024,\n"
+        << "                            0 = off: templates keep the 32 MB floor;\n"
+        << "                            at most 1048576)\n"
+        << "  --explorer / --no-explorer  with --http: /api/explorer for\n"
+        << "                            explorer/explorer.py --coin bch --c2pool,\n"
+        << "                            answering direct local requests only, plus the\n"
+        << "                            bodies of the last 288 best-chain blocks\n"
+        << "                            (settings key web.explorer; default: on)\n"
         << "  --rpc-conf PATH           external BCHN-RPC fallback creds (host:port+auth)\n"
         << "  --data-dir PATH           root all per-instance state here (default\n"
         << "                            ~/.c2pool); isolates co-located instances\n"
@@ -708,6 +724,16 @@ static std::vector<std::byte> bch_magic_bytes(bool testnet, bool testnet4, bool 
     return ParseHexBytes(hex);
 }
 
+// --abla-backfill-kbps / embedded.abla_backfill_kbps: clamped to
+// [0, AblaBackfill::MAX_KBPS] (0 = off).
+static uint32_t clamp_backfill_kbps(long long v)
+{
+    if (v < 0) return 0;
+    if (v > static_cast<long long>(bch::coin::AblaBackfill::MAX_KBPS))
+        return bch::coin::AblaBackfill::MAX_KBPS;
+    return static_cast<uint32_t>(v);
+}
+
 int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
              bool testnet4, bool regtest, uint32_t anchor_height,
              const std::string& stratum_addr, uint16_t stratum_port,
@@ -716,7 +742,10 @@ int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
              const std::vector<std::pair<std::string, uint16_t>>& sharechain_addnodes,
              double dev_donation, double node_owner_fee,
              const std::string& node_owner_address,
-             bool coin_p2p_discover)
+             bool coin_p2p_discover,
+             uint32_t abla_backfill_kbps,
+             bool coin_p2p_exclusive,
+             bool explorer_enabled)
 {
     bch::PoolConfig::is_testnet = testnet;
 
@@ -756,19 +785,10 @@ int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
     // share/PPLNS/coinbase untouched; the node JOINS the existing chain via the
     // standard handshake, it cannot fork it.
     bch::seed_sharechain_bootstrap(*config.pool(), sharechain_addnodes, regtest);
-    if (!sharechain_addnodes.empty()) {
-        // Explicit pin: reset any stale public addr book so saved public peers
-        // (scored by first_seen/last_seen) can't outrank the pinned target.
-        // Mirrors main_btc.cpp's ExplicitPeers addrs.json reset. Best-effort;
-        // the addr store lives under <data-dir>/bch/addrs.json -- AddrStore
-        // (addr_store.hpp:59) builds config_path()/<coin_name>/addrs.json with
-        // NO <net> subdir, so a net_label segment pointed the reset at a path
-        // that never exists and the stale public book was never cleared.
-        std::filesystem::path addrs_path = core::filesystem::config_path()
-            / "bch" / "addrs.json";
-        std::error_code rm_ec;
-        std::filesystem::remove(addrs_path, rm_ec);  // best-effort
-    }
+    // The addr book (<data-dir>/bch/addrs.json) is kept with --sharechain-addnode
+    // too: pins are dialed first, on their own timer, ahead of the outbound
+    // target (standup_pool_run add_pinned_peer), so saved addresses never
+    // displace them, and a pin that refuses leaves the gossiped peers to dial.
     {
         const char* mode_name = !sharechain_addnodes.empty()
             ? "explicit --sharechain-addnode"
@@ -820,7 +840,7 @@ int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
                               stratum_addr, stratum_port, testnet || testnet4 || regtest, regtest,
                               http_addr, http_port, sharechain_addnodes.size(),
                               dev_donation, node_owner_fee, node_owner_address,
-                              coin_p2p_discover);
+                              coin_p2p_discover, abla_backfill_kbps, coin_p2p_exclusive, explorer_enabled);
     } catch (const std::exception& e) {
         std::cout << "[pool] FATAL: " << e.what() << "\n";
         return 1;
@@ -847,6 +867,7 @@ int main(int argc, char** argv)
     std::string http_addr = "0.0.0.0";
     uint16_t http_port = 0;           // 0 disables dashboard; --http sets it (H-STATS.944)
     uint32_t anchor_height = 0;       // cold-start ABLA floor anchor
+    uint32_t abla_backfill_kbps = bch::coin::AblaBackfill::DEFAULT_KBPS; // --abla-backfill-kbps
     uint16_t leg_c_p2p_port = 18444;  // BCHN regtest P2P default
     std::string rpc_conf;
     bool testnet = false;
@@ -859,6 +880,8 @@ int main(int argc, char** argv)
     std::string host;
     uint16_t port = 8333;   // default coin P2P port (mainnet); --testnet/4/regtest + --peer override it
     bool coin_p2p_discover = false;   // --coin-p2p-discover: CoinAddrMan-backed network-standalone coin-peer discovery (no explicit --peer needed)
+    bool coin_p2p_exclusive = false;  // --coin-p2p-exclusive: the coin peer pool dials the --peer pin only
+    bool explorer_enabled = true;     // --explorer (default on) / --no-explorer: /api/explorer, direct local requests only
     uint32_t max_seconds = 600;
     std::string settings_path;       // --settings PATH (M0b; empty => default probe)
     bool want_dump_config = false;   // --dump-resolved-config (M0b)
@@ -908,9 +931,14 @@ int main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--with-peer-verify") == 0) want_with_peer_verify = true;
         else if (std::strcmp(argv[i], "--pool") == 0)     want_pool = true;
         else if (std::strcmp(argv[i], "--coin-p2p-discover") == 0) coin_p2p_discover = true;
+        else if (std::strcmp(argv[i], "--coin-p2p-exclusive") == 0) coin_p2p_exclusive = true;
+        else if (std::strcmp(argv[i], "--explorer") == 0)    explorer_enabled = true;
+        else if (std::strcmp(argv[i], "--no-explorer") == 0) explorer_enabled = false;
         else if (std::strcmp(argv[i], "--regtest") == 0)  { regtest = true; testnet = true; port = 18444; }
         else if (std::strcmp(argv[i], "--anchor") == 0 && i + 1 < argc)
             anchor_height = static_cast<uint32_t>(std::stoul(argv[++i]));
+        else if (std::strcmp(argv[i], "--abla-backfill-kbps") == 0 && i + 1 < argc)
+            abla_backfill_kbps = clamp_backfill_kbps(std::stoll(argv[++i]));
         else if (std::strcmp(argv[i], "--stratum") == 0 && i + 1 < argc) {
             std::string sp = argv[++i];
             const auto c = sp.rfind(char(58));  // ASCII colon
@@ -1063,6 +1091,9 @@ int main(int argc, char** argv)
             c2pool::catalog::C_BCH, path);
         // Apply file-sourced (L1) values into the locals the node consumes.
         if (rc.file_set("web.port"))        http_port  = static_cast<uint16_t>(rc.get_u16("web.port").value_or(http_port));
+        // web.explorer: --explorer / --no-explorer.
+        if (rc.file_set("web.explorer"))
+            explorer_enabled = rc.get_tri("web.explorer") != cs::TriBool::False;
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
             core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
                                              core::analytics_id_setting());
@@ -1094,7 +1125,11 @@ int main(int argc, char** argv)
             }
         }
         if (rc.file_set("coin_p2p.discover") && rc.get_string("coin_p2p.discover").value_or("") == "true") coin_p2p_discover = true;
+        if (rc.file_set("coin_p2p.exclusive") && rc.get_string("coin_p2p.exclusive").value_or("") == "true") coin_p2p_exclusive = true;
         if (rc.file_set("embedded.anchor")) anchor_height = static_cast<uint32_t>(rc.get_i64("embedded.anchor").value_or(anchor_height));
+        if (rc.file_set("embedded.abla_backfill_kbps"))
+            abla_backfill_kbps = clamp_backfill_kbps(
+                rc.get_i64("embedded.abla_backfill_kbps").value_or(abla_backfill_kbps));
         if (rc.file_set("money.give_author_pct"))    dev_donation       = rc.get_double("money.give_author_pct").value_or(dev_donation);
         if (rc.file_set("money.node_owner_fee_pct")) node_owner_fee     = rc.get_double("money.node_owner_fee_pct").value_or(node_owner_fee);
         if (rc.file_set("money.node_owner_address")) node_owner_address = rc.get_string("money.node_owner_address").value_or(node_owner_address);
@@ -1121,9 +1156,33 @@ int main(int argc, char** argv)
     // returned (the golden gate + help paths must still exit 0 with no --peer).
     // --pool accepts discovery; the single-peer --ibd / --with-peer-verify
     // harnesses require an explicit --peer (discovery does not apply there).
+    // --coin-p2p-exclusive (the coin peer pool dials the pin only) needs --peer.
     if (want_pool && host.empty() && !coin_p2p_discover) {
         std::cerr << "error: no coin peer configured: pass --peer HOST:PORT or --coin-p2p-discover\n";
         return 1;
+    }
+    if (want_pool && coin_p2p_exclusive && (host.empty() || port == 0)) {
+        std::cerr << "error: --coin-p2p-exclusive needs an explicit --peer HOST:PORT\n";
+        return 1;
+    }
+    if (want_pool && coin_p2p_exclusive && coin_p2p_discover) {
+        std::cerr << "error: --coin-p2p-exclusive (the --peer pin only) and --coin-p2p-discover"
+                     " exclude each other\n";
+        return 1;
+    }
+    // A pin must be a dialable address: 0.0.0.0:0 means no pin; an
+    // unspecified address with a port is refused.
+    if (port != 0 && !host.empty()) {
+        boost::system::error_code aec;
+        std::string h = host;
+        if (h.size() > 2 && h.front() == '[' && h.back() == ']')
+            h = h.substr(1, h.size() - 2);
+        const auto a = boost::asio::ip::make_address(h, aec);
+        if (!aec && a.is_unspecified()) {
+            std::cerr << "error: --peer " << host << ":" << port
+                      << " is not a dialable address (0.0.0.0:0 = no pin)\n";
+            return 1;
+        }
     }
     if ((want_ibd || want_with_peer_verify) && host.empty()) {
         std::cerr << "error: --ibd/--with-peer-verify require an explicit --peer HOST:PORT\n";
@@ -1149,7 +1208,8 @@ int main(int argc, char** argv)
     if (want_pool)
         return run_pool(host, port, testnet, testnet4, regtest, anchor_height, stratum_addr, stratum_port, rpc_conf,
                         http_addr, http_port, sharechain_addnodes,
-                        dev_donation, node_owner_fee, node_owner_address, coin_p2p_discover);
+                        dev_donation, node_owner_fee, node_owner_address, coin_p2p_discover,
+                        abla_backfill_kbps, coin_p2p_exclusive, explorer_enabled);
 
     if (want_with_peer_verify)
         return run_with_peer_verify(host, port, testnet, max_seconds);

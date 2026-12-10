@@ -89,6 +89,10 @@ inline uint256 check_hash_link(const HashLinkT& hash_link,
                                const std::vector<unsigned char>& data,
                                const std::vector<unsigned char>& const_ending = {})
 {
+    // The SHA256 mid-state is 32 bytes (pack.FixedStrType(32)).
+    if (hash_link.m_state.m_data.size() != 32)
+        throw std::runtime_error("check_hash_link: state is not 32 bytes");
+
     const uint64_t extra_length = hash_link.m_length % 64; // 512/8 = 64
 
     // hash_link.extra_data handling:
@@ -502,6 +506,45 @@ inline std::atomic<bool>& v36_shares_accepted_flag()
 }
 inline bool v36_shares_accepted() { return v36_shares_accepted_flag().load(std::memory_order_relaxed); }
 
+// The share versions this node loads: 35 (p2pool-dgb-scrypt@22761e7
+// data.py:641 share_versions = {35}; a lower type is an obsolete share,
+// data.py:57-59), and 36 with the --v36-ratchet opt-in.
+inline bool share_version_accepted(int64_t version)
+{
+    return version == PaddingBugfixShare::version
+        || (version == MergedMiningShare::version && v36_shares_accepted());
+}
+
+// The share version transitions (parent -> share). Allowed:
+//   the same accepted version;
+//   35 -> 36 with a parent at least chain_length deep (then the 60% rule);
+//   36 -> 35 with --v36-ratchet (p2pool-merged-v36 check(): V35 may follow V36).
+// Every other pair is refused (p2pool-dgb-scrypt data.py:508 "can't follow").
+// Returns the refusal, or "" when allowed; *needs_switch_weight is set for
+// 35 -> 36.
+inline std::string version_transition_refusal(int64_t parent_version, int64_t share_version,
+                                              bool enough_history, bool* needs_switch_weight)
+{
+    constexpr int64_t v35 = PaddingBugfixShare::version;
+    constexpr int64_t v36 = MergedMiningShare::version;
+    if (needs_switch_weight)
+        *needs_switch_weight = false;
+    if (!share_version_accepted(share_version))
+        return "share version " + std::to_string(share_version) + " is not accepted";
+    if (share_version == parent_version)
+        return {};
+    if (parent_version == v35 && share_version == v36) {
+        if (!enough_history)
+            return "switch without enough history";
+        if (needs_switch_weight)
+            *needs_switch_weight = true;
+        return {};
+    }
+    if (parent_version == v36 && share_version == v35 && v36_shares_accepted())
+        return {};
+    return "invalid version jump from " + std::to_string(parent_version) + " to " + std::to_string(share_version);
+}
+
 // Thread-local state from share_init_verify — read by attempt_verify() without re-computing scrypt.
 inline thread_local bool g_last_init_is_block = false;
 inline thread_local uint256 g_last_pow_hash;  // scrypt hash of the share header
@@ -539,6 +582,11 @@ uint256 share_init_verify(const ShareT& share, const core::CoinParams& params, b
     // --- Basic validation ---
     if (share.m_coinbase.size() < 2 || share.m_coinbase.size() > 100)
         throw std::invalid_argument("bad coinbase size");
+
+    // A share type below 35 is an obsolete share (p2pool-dgb-scrypt
+    // data.py:57-59): refused.
+    if constexpr (ShareT::version < PaddingBugfixShare::version)
+        throw std::invalid_argument("obsolete share version " + std::to_string(ShareT::version));
 
     // While DGB is held at V35 (no --v36-ratchet), a V36 share is refused:
     // the python V35 network cannot load one.
@@ -1762,48 +1810,32 @@ bool share_check(const ShareT& share,
             int64_t share_ver = share.version;
 
             auto prev_height = tracker.chain.get_height(share.m_prev_hash);
-            if (prev_height >= chain_length)
+            bool needs_switch_weight = false;
+            const std::string refusal = version_transition_refusal(
+                parent_version, share_ver, prev_height >= chain_length, &needs_switch_weight);
+            if (!refusal.empty())
+                throw std::invalid_argument(refusal);
+            if (needs_switch_weight)
             {
-                if (share_ver == parent_version)
-                {
-                    // same version — always valid (correct when created)
-                }
-                else if (share_ver == parent_version + 1)
-                {
-                    // Upgrade by one version: requires >= 60% weighted support in
-                    // window [CHAIN_LENGTH*9/10, CHAIN_LENGTH] behind the parent.
-                    uint32_t window_start = (static_cast<uint32_t>(chain_length) * 9) / 10;
-                    uint32_t window_size  = static_cast<uint32_t>(chain_length) / 10;
-                    auto ancestor = tracker.chain.get_nth_parent_key(share.m_prev_hash, window_start);
-                    auto weights = tracker.get_desired_version_weights(
-                        ancestor, static_cast<int32_t>(window_size));
+                // Upgrade 35 -> 36: requires >= 60% weighted support in
+                // window [CHAIN_LENGTH*9/10, CHAIN_LENGTH] behind the parent.
+                uint32_t window_start = (static_cast<uint32_t>(chain_length) * 9) / 10;
+                uint32_t window_size  = static_cast<uint32_t>(chain_length) / 10;
+                auto ancestor = tracker.chain.get_nth_parent_key(share.m_prev_hash, window_start);
+                auto weights = tracker.get_desired_version_weights(
+                    ancestor, static_cast<int32_t>(window_size));
 
-                    uint288 new_ver_weight;   // weight of shares desiring exactly share_ver
-                    uint288 total_weight;
-                    for (auto& [ver, w] : weights)
-                    {
-                        total_weight = total_weight + w;
-                        if (static_cast<int64_t>(ver) == share_ver)
-                            new_ver_weight = new_ver_weight + w;
-                    }
-                    // Canonical: counts.get(self.VERSION,0) < sum(counts)*60//100
-                    if (version_switch_underweight(new_ver_weight, total_weight))
-                        throw std::invalid_argument("switch without enough hash power upgraded");
-                }
-                else if (parent_version == share_ver + 1)
+                uint288 new_ver_weight;   // weight of shares desiring exactly share_ver
+                uint288 total_weight;
+                for (auto& [ver, w] : weights)
                 {
-                    // Downgrade by one (AutoRatchet deactivation: V35 may follow V36)
+                    total_weight = total_weight + w;
+                    if (static_cast<int64_t>(ver) == share_ver)
+                        new_ver_weight = new_ver_weight + w;
                 }
-                else
-                {
-                    throw std::invalid_argument("invalid version jump from "
-                        + std::to_string(parent_version) + " to " + std::to_string(share_ver));
-                }
-            }
-            else if (share_ver == parent_version + 1)
-            {
-                // Not enough history for an upgrade boundary
-                throw std::invalid_argument("switch without enough history");
+                // Canonical: counts.get(self.VERSION,0) < sum(counts)*60//100
+                if (version_switch_underweight(new_ver_weight, total_weight))
+                    throw std::invalid_argument("switch without enough hash power upgraded");
             }
         }
     }
@@ -2195,7 +2227,10 @@ uint256 create_local_share_v35(
     bool     has_frozen = false,
     const std::vector<uint256>& frozen_merkle_branches = {},
     const uint256& frozen_witness_root = uint256(),
-    uint64_t desired_version = 36)
+    uint64_t desired_version = 36,
+    // The share's own merkle_link (python get_share: over [None] + the
+    // hash256(data) hashes of the job's transactions); empty: merkle_branches.
+    const std::vector<uint256>& share_merkle_branch = {})
 {
     PaddingBugfixShare share;
     share.m_min_header = min_header;
@@ -2307,8 +2342,9 @@ uint256 create_local_share_v35(
     // ref_merkle_link: empty
     share.m_ref_merkle_link.m_branch.clear();
     share.m_ref_merkle_link.m_index = 0;
-    // merkle_link: from Stratum
-    share.m_merkle_link.m_branch = merkle_branches;
+    // merkle_link: python's, over the transactions' data hashes when given
+    // (a witness transaction's is its wtxid), else the stratum branches.
+    share.m_merkle_link.m_branch = share_merkle_branch.empty() ? merkle_branches : share_merkle_branch;
     share.m_merkle_link.m_index  = 0;
 
     // Segwit data
@@ -2499,7 +2535,11 @@ uint256 create_local_share_v35(
             coinbase_bytes_for_hashlink.data(), coinbase_bytes_for_hashlink.size());
         gentx_hash_for_header = Hash(cb_span);
     }
-    uint256 merkle_root = check_merkle_link(gentx_hash_for_header, share.m_merkle_link);
+    // The header's merkle root: over segwit_data.txid_merkle_link when the
+    // share carries one (python Share.__init__), else merkle_link.
+    uint256 merkle_root = check_merkle_link(gentx_hash_for_header,
+                                            share.m_segwit_data.has_value() ? share.m_segwit_data->m_txid_merkle_link
+                                                                            : share.m_merkle_link);
 
     header_stream << merkle_root;
     header_stream << min_header.m_timestamp;
@@ -2592,7 +2632,8 @@ uint256 create_local_share(
     const uint256& frozen_witness_root = uint256(),
     const std::vector<unsigned char>& frozen_merged_coinbase_info = {},
     int64_t share_version = 36,
-    uint64_t desired_version = 36)
+    uint64_t desired_version = 36,
+    const std::vector<uint256>& share_merkle_branch = {})   // V35: create_local_share_v35's
 {
     // V35 path: delegate to version-specific implementation
     if (share_version <= 35)
@@ -2601,7 +2642,8 @@ uint256 create_local_share(
             payout_script, donation, stale_info, segwit_active, witness_commitment_hex,
             actual_coinbase_bytes, witness_root, override_max_bits, override_bits,
             frozen_absheight, frozen_abswork, frozen_far_share_hash, frozen_timestamp,
-            has_frozen, frozen_merkle_branches, frozen_witness_root, desired_version);
+            has_frozen, frozen_merkle_branches, frozen_witness_root, desired_version,
+            share_merkle_branch);
 
     MergedMiningShare share;
     share.m_min_header = min_header;

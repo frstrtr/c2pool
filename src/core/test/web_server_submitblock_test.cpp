@@ -1,13 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include <boost/log/core.hpp>
+#include <boost/log/expressions.hpp>
+#include <boost/log/sinks/sync_frontend.hpp>
+#include <boost/log/sinks/text_ostream_backend.hpp>
+#include <boost/make_shared.hpp>
+#include <boost/shared_ptr.hpp>
 #include <nlohmann/json.hpp>
 
 #include <core/web_server.hpp>
@@ -15,6 +27,11 @@
 #include <core/coin/node_iface.hpp>
 #include <core/coin/work_view.hpp>
 #include <core/coin/submitblock_result.hpp>
+#include <core/target_utils.hpp>
+#include <btclibs/util/strencodings.h>
+#include <crypto/scrypt.h>
+
+#include "embedded_relay_wait.hpp"
 
 // ---------------------------------------------------------------------------
 // KATs for core::MiningInterface::submitblock — the SHARED-CORE HTTP won-block
@@ -113,6 +130,301 @@ struct Fixture {
 
 bool is_error(const nlohmann::json& r) {
     return r.is_object() && r.contains("error");
+}
+
+// ---------------- embedded node: proof of work before any side effect ----
+
+// An embedded coin node: no daemon RPC judges the block.
+struct EmbeddedCoinNode : MockCoinNode {
+    bool is_embedded() const override { return true; }
+    bool has_rpc()     const override { return false; }
+};
+
+// 1/32 of all headers meet this target.
+constexpr const char* kEasyBits = "2007ffff";
+
+struct EmbeddedFixture {
+    std::vector<int>          fires;
+    std::vector<uint8_t>      parent;
+    EmbeddedCoinNode          node;
+    c2pool_test::EmbeddedRelayToken relay;
+    core::MiningInterface     mi{/*testnet=*/true};
+
+    explicit EmbeddedFixture(const char* bits, bool with_template = true) {
+        const std::string prev_hex =
+            "00000000000000000000000000000000000000000000000000000000000000ab";
+        uint256 pe;
+        pe.SetHex(prev_hex);
+        parent.assign(pe.data(), pe.data() + 32);
+        node.work_data = {
+            {"previousblockhash", prev_hex}, {"height", 100}, {"bits", bits},
+            {"coinbasevalue", 5000000000LL}, {"transactions", nlohmann::json::array()},
+            {"rules", nlohmann::json::array()},
+        };
+        mi.set_coin_node(&node);
+        mi.set_on_block_submitted([this](const std::string&, int s) { fires.push_back(s); });
+        // The relay runs on its own detached thread: it holds the counter only.
+        mi.set_on_block_relay(relay.callback());
+        if (with_template) mi.refresh_work();
+    }
+
+    // The relay thread is done before the test ends.
+    ~EmbeddedFixture() {
+        mi.set_on_block_relay(nullptr);
+        EXPECT_TRUE(relay.wait_released());
+    }
+
+    std::shared_ptr<std::atomic<int>>& relay_count = relay.relays;
+    bool relayed() const {
+        for (int i = 0; i < 500 && *relay_count == 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return *relay_count > 0;
+    }
+};
+
+uint256 scrypt_of(const std::string& header_hex) {
+    const auto b = ParseHex(header_hex);
+    char out[32];
+    scrypt_1024_1_1_256(reinterpret_cast<const char*>(b.data()), out);
+    uint256 h;
+    std::memcpy(h.begin(), out, 32);
+    return h;
+}
+
+// A header on `prev32` whose hash lies in (above, upto].
+std::string header_between(const std::vector<uint8_t>& prev32, const uint256& above, const uint256& upto) {
+    for (uint32_t n = 0; n < 100000; ++n) {
+        auto b = ParseHex(make_header_hex(prev32));
+        for (int i = 0; i < 4; ++i) b[76 + i] = static_cast<uint8_t>(n >> (8 * i));
+        const std::string hex = to_hex(b);
+        const uint256 h = scrypt_of(hex);
+        if (!(h <= above) && h <= upto) return hex;
+    }
+    ADD_FAILURE() << "no header found";
+    return {};
+}
+
+uint256 easy_target(unsigned shift = 0) {
+    uint256 t = chain::bits_to_target(0x2007ffff);
+    t <<= shift;
+    return t;
+}
+
+TEST(EmbeddedSubmitBlock, AHeaderBelowTheNetworksWorkHasNoSideEffect) {
+    EmbeddedFixture f("1d00ffff");
+    EXPECT_TRUE(is_error(f.mi.submitblock(make_header_hex(f.parent))));
+    EXPECT_TRUE(f.fires.empty());
+    EXPECT_EQ(*f.relay_count, 0);
+}
+
+TEST(EmbeddedSubmitBlock, AHeaderOnTheTemplatesParentIsTakenAtItsTarget) {
+    EmbeddedFixture f(kEasyBits);
+    EXPECT_FALSE(is_error(f.mi.submitblock(header_between(f.parent, uint256(), easy_target()))));
+    EXPECT_EQ(f.fires, std::vector<int>{0});
+    EXPECT_TRUE(f.relayed());
+}
+
+TEST(EmbeddedSubmitBlock, AHeaderOnTheTemplatesParentAboveItsTargetIsRefused) {
+    EmbeddedFixture f(kEasyBits);
+    EXPECT_TRUE(is_error(f.mi.submitblock(header_between(f.parent, easy_target(), easy_target(2)))));
+    EXPECT_TRUE(f.fires.empty());
+}
+
+TEST(EmbeddedSubmitBlock, ARaceHeaderIsTakenUpToFourTimesTheTarget) {
+    const std::vector<uint8_t> other(32, 0x11);
+    EmbeddedFixture f(kEasyBits);
+    EXPECT_FALSE(is_error(f.mi.submitblock(header_between(other, easy_target(), easy_target(2)))));
+    EXPECT_EQ(f.fires, std::vector<int>{253});
+    EXPECT_TRUE(f.relayed());
+    uint256 max;
+    std::memset(max.begin(), 0xff, 32);
+    // easy_target(2) is four targets; three bits up is eight, clear of it.
+    EXPECT_TRUE(is_error(f.mi.submitblock(header_between(other, easy_target(3), max))));
+    EXPECT_EQ(f.fires.size(), 1u);
+}
+
+TEST(EmbeddedSubmitBlock, AHeaderTheCallerHasVerifiedIsNotHashedAgain) {
+    EmbeddedFixture f("1d00ffff");
+    const std::string h = make_header_hex(f.parent);
+    const uint64_t before = core::MiningInterface::header_scrypt_count();
+    EXPECT_FALSE(is_error(f.mi.submitblock(h, "", h)));
+    EXPECT_EQ(core::MiningInterface::header_scrypt_count(), before);
+    EXPECT_EQ(f.fires, std::vector<int>{0});
+    // Another header than the verified one is checked.
+    EXPECT_TRUE(is_error(f.mi.submitblock(make_header_hex(std::vector<uint8_t>(32, 0x22)), "", h)));
+    EXPECT_EQ(f.fires.size(), 1u);
+}
+
+TEST(EmbeddedSubmitBlock, ARecordThatThrowsDoesNotStopTheRelay) {
+    EmbeddedFixture f("1d00ffff");
+    bool recorded = false, relayed_before = false;
+    f.mi.set_on_block_submitted([&](const std::string&, int) {
+        recorded = true;
+        relayed_before = f.relayed();   // waits for the relay thread
+        throw std::runtime_error("storage");
+    });
+    const std::string h = make_header_hex(f.parent);
+    EXPECT_FALSE(is_error(f.mi.submitblock(h, "", h)));
+    EXPECT_TRUE(recorded);
+    EXPECT_TRUE(relayed_before);
+}
+
+TEST(EmbeddedSubmitBlock, WithoutATemplateNothingIsTaken) {
+    EmbeddedFixture f(kEasyBits, /*with_template=*/false);
+    EXPECT_TRUE(is_error(f.mi.submitblock(header_between(f.parent, uint256(), easy_target()))));
+    EXPECT_TRUE(f.fires.empty());
+}
+
+TEST(EmbeddedSubmitBlock, AHeaderThatIsNotHexIsRefused) {
+    EmbeddedFixture f(kEasyBits);
+    EXPECT_TRUE(is_error(f.mi.submitblock(std::string(160, 'z'))));
+    EXPECT_TRUE(f.fires.empty());
+}
+
+// ------------------------------ shutdown: the block relays ----------------
+// A block taken on an embedded node is relayed on a thread of its own: P2P
+// first, then the RPC submit if configured. At the stop (stop_background, the
+// ordered shutdown's) a relay still running ends first, an RPC answer after
+// the stop is not logged, and a block taken after it is not relayed.
+
+// Every log record written while it lives.
+class RelayLogCapture {
+public:
+    RelayLogCapture()
+    {
+        auto backend = boost::make_shared<boost::log::sinks::text_ostream_backend>();
+        backend->add_stream(os_);
+        backend->auto_flush(true);
+        sink_ = boost::make_shared<Sink>(backend);
+        sink_->set_formatter(boost::log::expressions::stream << boost::log::expressions::smessage);
+        boost::log::core::get()->add_sink(sink_);
+    }
+    ~RelayLogCapture() { boost::log::core::get()->remove_sink(sink_); }
+    size_t count(const std::string& needle)
+    {
+        std::string t;
+        {
+            auto backend = sink_->locked_backend();
+            t = os_->str();
+        }
+        size_t n = 0;
+        for (auto p = t.find(needle); p != std::string::npos; p = t.find(needle, p + 1)) ++n;
+        return n;
+    }
+
+private:
+    using Sink = boost::log::sinks::synchronous_sink<boost::log::sinks::text_ostream_backend>;
+    boost::shared_ptr<std::ostringstream> os_ = boost::make_shared<std::ostringstream>();
+    boost::shared_ptr<Sink> sink_;
+};
+
+template <typename Pred>
+bool within_5s(Pred done)
+{
+    for (int i = 0; i < 500 && !done(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return done();
+}
+
+TEST(EmbeddedSubmitBlock, ARelayRunningAtTheStopEndsBeforeTheStopReturns) {
+    EmbeddedFixture f("1d00ffff");
+    struct Seen {
+        std::atomic<bool> entered{false}, stopped{false}, ended{false}, after_stop{false};
+    };
+    const auto seen = std::make_shared<Seen>();
+    f.mi.set_on_block_relay([seen](const std::string&) {
+        seen->entered = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        if (seen->stopped) seen->after_stop = true;
+        seen->ended = true;
+    });
+    const std::string h = make_header_hex(f.parent);
+    EXPECT_FALSE(is_error(f.mi.submitblock(h, "", h)));
+    ASSERT_TRUE(within_5s([&] { return seen->entered.load(); }));
+
+    f.mi.stop_background();
+    seen->stopped = true;
+    EXPECT_TRUE(seen->ended) << "the relay was still running when the stop returned";
+    EXPECT_TRUE(within_5s([&] { return seen->ended.load(); }));   // the thread ends before the test
+    EXPECT_FALSE(seen->after_stop) << "the relay callback ran after the stop";
+}
+
+TEST(EmbeddedSubmitBlock, AnRpcAnswerAfterTheStopIsNotLogged) {
+    EmbeddedFixture f("1d00ffff");
+    RelayLogCapture logs;
+    struct Rpc {
+        std::mutex m;
+        std::condition_variable cv;
+        bool entered = false, answer = false;
+        std::atomic<bool> answered{false};
+    };
+    const auto rpc = std::make_shared<Rpc>();
+    f.mi.set_rpc_submit_fallback([rpc](const std::string&) -> std::string {
+        std::unique_lock<std::mutex> lk(rpc->m);
+        rpc->entered = true;
+        rpc->cv.notify_all();
+        rpc->cv.wait_for(lk, std::chrono::seconds(10), [&] { return rpc->answer; });
+        rpc->answered = true;
+        return {};   // accepted
+    });
+    const std::string h = make_header_hex(f.parent);
+    EXPECT_FALSE(is_error(f.mi.submitblock(h, "", h)));
+    {
+        std::unique_lock<std::mutex> lk(rpc->m);
+        ASSERT_TRUE(rpc->cv.wait_for(lk, std::chrono::seconds(5), [&] { return rpc->entered; }));
+    }
+    // The daemon answers 100 ms after the stop begins: within its wait.
+    std::thread daemon([rpc] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::lock_guard<std::mutex> lk(rpc->m);
+        rpc->answer = true;
+        rpc->cv.notify_all();
+    });
+    f.mi.stop_background();
+    const size_t at_stop = logs.count("submitblock via RPC");
+    daemon.join();
+    EXPECT_TRUE(within_5s([&] { return rpc->answered.load(); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(at_stop, 1u) << "an answer within the stop's wait is logged before it returns";
+    EXPECT_EQ(logs.count("submitblock via RPC"), at_stop) << "a line was logged after the stop";
+}
+
+TEST(EmbeddedSubmitBlock, ABlockTakenAfterTheStopIsNotRelayed) {
+    EmbeddedFixture f("1d00ffff");
+    f.mi.stop_background();
+    const std::string h = make_header_hex(f.parent);
+    EXPECT_TRUE(is_error(f.mi.submitblock(h, "", h)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(*f.relay_count, 0);
+    EXPECT_TRUE(f.fires.empty());
+}
+
+// The JSON-RPC methods that submit work or change the node answer direct local
+// clients only.
+TEST(SubmitOverJsonRpc, AnswersDirectLocalClientsOnly) {
+    EmbeddedFixture f(kEasyBits);
+    const auto call = [&](const char* method, const nlohmann::json& params, bool local) {
+        struct Scope {
+            explicit Scope(bool v) { core::MiningInterface::t_direct_local_request = v; }
+            ~Scope() { core::MiningInterface::t_direct_local_request = false; }
+        } scope(local);
+        return f.mi.HandleRequest(nlohmann::json{{"jsonrpc", "2.0"}, {"id", 1},
+                                                 {"method", method}, {"params", params}}.dump());
+    };
+    const std::vector<std::pair<const char*, nlohmann::json>> methods = {
+        {"submitblock", nlohmann::json::array({"00"})},
+        {"mining.submit", nlohmann::json::array({"user", "job", "00000000", "00000000", "00000000"})},
+        {"submitwork", nlohmann::json::array({"00", "00", "00"})},
+        {"setmessageblob", nlohmann::json::array({""})},
+        {"getwork", nlohmann::json::array()},
+        {"getblocktemplate", nlohmann::json::array()},
+        {"getblockcandidate", nlohmann::json::array({nlohmann::json::object()})},
+    };
+    for (const auto& [method, params] : methods) {
+        SCOPED_TRACE(method);
+        EXPECT_NE(call(method, params, false).find("direct local clients only"), std::string::npos);
+        EXPECT_EQ(call(method, params, true).find("direct local clients only"), std::string::npos);
+    }
 }
 
 // ------------------------------ B1 / M3: fire accounting ------------------

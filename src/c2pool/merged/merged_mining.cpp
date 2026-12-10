@@ -15,12 +15,15 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <set>
 #include <thread>
 #include <sstream>
 #include <fstream>
 #include <iomanip>
+#include <map>
+#include <mutex>
 #include <chrono>
 
 namespace io = boost::asio;
@@ -1561,6 +1564,7 @@ bool MergedMiningManager::apply_fetch_locked(size_t index, FetchResult& r)
         break;
     case Kind::new_work:
         chain.current_work = std::move(r.work);
+        update_check_difficulty();
         changed = true;
         if (r.via_failover)
             break;
@@ -1784,6 +1788,19 @@ struct MergedMiningManager::SubmitJob
     double                               difficulty{0.0};
     SubmitVerdict                        verdict;
 };
+
+void MergedMiningManager::update_check_difficulty()
+{
+    // The easiest target of any chain: try_submit_merged_blocks checks a
+    // parent hash against every chain's current target.
+    double easiest = 0.0;
+    for (const auto& c : m_chains) {
+        if (c.current_work.target.IsNull()) continue;
+        const double d = chain::target_to_difficulty(c.current_work.target);
+        if (d > 0.0 && (easiest == 0.0 || d < easiest)) easiest = d;
+    }
+    m_check_difficulty.store(easiest * (1.0 - kCheckDifficultyMargin), std::memory_order_release);
+}
 
 void MergedMiningManager::try_submit_merged_blocks(
     const std::string& parent_header_hex,
@@ -2054,7 +2071,13 @@ void MergedMiningManager::try_submit_merged_blocks(
         size_t n_tx = 1;
         if (tmpl.contains("transactions")) n_tx += tmpl["transactions"].size();
         blk << varint_hex(n_tx);
-        blk << *use_coinbase;
+        // A segwit aux chain's coinbase carries the witness commitment
+        // (rebuild_cached_blocks, from the same template): in the block it
+        // is serialized with the witness reserved value.
+        if (!aux_witness_commitment(chain.config.chain_id, tmpl).empty())
+            blk << coinbase_with_witness_reserved(*use_coinbase);
+        else
+            blk << *use_coinbase;
         if (tmpl.contains("transactions")) {
             for (auto& tx : tmpl["transactions"])
                 blk << tx.value("data", std::string(""));
@@ -2495,7 +2518,8 @@ bool MergedMiningManager::rebuild_cached_blocks()
         try {
             uint256 state_root; // zero — avoid deadlock
             std::string coinbase_hex = build_pplns_coinbase_hex(
-                info.block_height, payouts, state_root);
+                info.block_height, payouts, state_root,
+                aux_witness_commitment(snap.chain_id, tmpl));
             if (coinbase_hex.empty()) continue;
 
             auto coinbase_bytes = from_hex(coinbase_hex);
@@ -2823,18 +2847,19 @@ void MergedMiningManager::set_block_relay_fn(BlockRelayFn fn)
 
 // ─── Shared helpers ──────────────────────────────────────────────────────────
 
-// [v36-audit C4] Output ordering here is NODE-LOCAL and NOT consensus-bearing:
-// the assembled DOGE coinbase is submitted only to dogecoind, which accepts any
-// valid ordering. The sharechain commits to merged work via the AuxPoW merkle
-// proof, not by re-deriving these outputs across peers. Donation split + dust
-// tiebreak below are deterministic purely for stable local block assembly.
+// The output order, the donation split and the dust tie-break here are
+// consensus for LTC shares: LTC peers rebuild this coinbase
+// (src/impl/ltc/share_check.hpp verify_merged_coinbase_commitment) and refuse
+// a share whose merged block commits to another, so a change here splits the
+// share chain.
 // The donation output, always last, pays merged_donation_script() (the single
 // P2PKH key, merged_donation.hpp); every payout entry with that script or the
 // combined P2SH the aux coinbase paid before is folded into it.
 /*static*/ std::string MergedMiningManager::build_pplns_coinbase_hex(
     int height,
     const std::vector<std::pair<std::vector<unsigned char>, uint64_t>>& payouts,
-    const uint256& the_state_root)
+    const uint256& the_state_root,
+    const std::vector<unsigned char>& witness_commitment)
 {
     if (payouts.empty()) return {};
 
@@ -2888,10 +2913,15 @@ void MergedMiningManager::set_block_relay_fn(BlockRelayFn fn)
     op_return_script.push_back(static_cast<unsigned char>(op_return_text.size()));
     op_return_script.insert(op_return_script.end(), op_return_text.begin(), op_return_text.end());
 
-    cb << varint_hex(miner_outs.size() + 2);
+    cb << varint_hex(miner_outs.size() + 2 + (witness_commitment.empty() ? 0 : 1));
     for (const auto& [script, amount] : miner_outs) {
         uint8_t vbuf[8]; for (int i = 0; i < 8; ++i) vbuf[i] = (amount >> (8*i)) & 0xFF;
         cb << to_hex(vbuf, 8) << varint_hex(script.size()) << to_hex(script.data(), script.size());
+    }
+    if (!witness_commitment.empty()) {
+        uint8_t z[8] = {};
+        cb << to_hex(z, 8) << varint_hex(witness_commitment.size())
+           << to_hex(witness_commitment.data(), witness_commitment.size());
     }
     { uint8_t z[8] = {}; cb << to_hex(z, 8)
         << varint_hex(op_return_script.size()) << to_hex(op_return_script.data(), op_return_script.size()); }
@@ -2900,6 +2930,101 @@ void MergedMiningManager::set_block_relay_fn(BlockRelayFn fn)
          << to_hex(donation_script.data(), donation_script.size()); }
     cb << "00000000";
     return cb.str();
+}
+
+/*static*/ std::vector<unsigned char> MergedMiningManager::aux_witness_commitment(
+    uint32_t chain_id, const nlohmann::json& tmpl)
+{
+    // Segwit is a consensus rule of the chain (aux_chain_params max_weight)
+    // AND active in this template (the GBT rules name it, "!segwit" or
+    // "segwit"); a Dogecoin-family chain never gets a commitment.
+    if (aux_block_limit(chain_id).max_weight == 0)
+        return {};
+    bool active = false;
+    if (tmpl.contains("rules") && tmpl["rules"].is_array())
+        for (const auto& r : tmpl["rules"])
+            if (r.is_string() && (r.get<std::string>() == "segwit" || r.get<std::string>() == "!segwit"))
+                active = true;
+    if (!active)
+        return {};
+
+    // BlockWitnessMerkleRoot: the coinbase's wtxid is zero.
+    std::vector<uint256> wtxids;
+    wtxids.push_back(uint256());
+    if (tmpl.contains("transactions") && tmpl["transactions"].is_array()) {
+        for (const auto& tx : tmpl["transactions"]) {
+            // The wtxid: the template's "hash", else SHA256d of "data" (the
+            // witness serialization the block carries: for a transaction
+            // without witness that is its txid), else the txid.
+            uint256 h;
+            const std::string w = tx.value("hash", std::string());
+            const std::string d = tx.value("data", std::string());
+            const std::string t = tx.value("txid", std::string());
+            if (!w.empty())
+                h.SetHex(w);
+            else if (!d.empty())
+                h = Hash(from_hex(d));
+            else
+                h.SetHex(t);
+            wtxids.push_back(h);
+        }
+    }
+    uint256 root = compute_tx_merkle_root(wtxids);
+    // GenerateCoinbaseCommitment: CHash256().Write(witnessroot).Write(32 zero bytes).
+    std::vector<unsigned char> pre(root.data(), root.data() + 32);
+    pre.insert(pre.end(), 32, 0x00);
+    const uint256 commit = Hash(pre);
+    std::vector<unsigned char> script{0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed};
+    script.insert(script.end(), commit.data(), commit.data() + 32);
+
+    if (tmpl.contains("default_witness_commitment") && tmpl["default_witness_commitment"].is_string()) {
+        const auto daemon = from_hex(tmpl["default_witness_commitment"].get<std::string>());
+        if (daemon != std::vector<uint8_t>(script.begin(), script.end())) {
+            // Logged at most once a minute per chain: the same template is
+            // judged on every rebuild and every find.
+            static std::mutex s_log_mu;
+            static std::map<uint32_t, int64_t> s_last_log;
+            const int64_t now = static_cast<int64_t>(std::time(nullptr));
+            bool log_now = false;
+            {
+                std::lock_guard<std::mutex> lk(s_log_mu);
+                auto& last = s_last_log[chain_id];
+                if (last == 0 || now - last >= 60) {
+                    last = now;
+                    log_now = true;
+                }
+            }
+            if (log_now)
+                LOG_ERROR << "[MM:chain_" << chain_id << "] witness commitment "
+                          << to_hex(std::vector<uint8_t>(script.begin(), script.end()))
+                          << " != the template's default_witness_commitment "
+                          << tmpl["default_witness_commitment"].get<std::string>()
+                          << ": the template's is used (its transactions are the block's)";
+            return std::vector<unsigned char>(daemon.begin(), daemon.end());
+        }
+    }
+    return script;
+}
+
+/*static*/ std::string MergedMiningManager::coinbase_with_witness_reserved(const std::string& coinbase_hex)
+{
+    // version(4) | marker 00 flag 01 | vin.. vout.. | witness: 1 item, 32 zero
+    // bytes | locktime(4). A coinbase this builder wrote has no witness yet.
+    if (coinbase_hex.size() < 16)
+        return coinbase_hex;
+    // Already witness-serialized (marker 00, flag 01 after the version; a
+    // non-witness coinbase has its vin count 01 there): unchanged.
+    if (coinbase_hex.compare(8, 4, "0001") == 0) {
+        LOG_ERROR << "[MM] coinbase_with_witness_reserved: the coinbase is already witness-serialized"
+                  << ": left unchanged";
+        return coinbase_hex;
+    }
+    std::string out = coinbase_hex.substr(0, 8);
+    out += "0001";
+    out += coinbase_hex.substr(8, coinbase_hex.size() - 16);
+    out += "01" "20" + std::string(64, '0');
+    out += coinbase_hex.substr(coinbase_hex.size() - 8);
+    return out;
 }
 
 /*static*/ uint256 MergedMiningManager::compute_tx_merkle_root(

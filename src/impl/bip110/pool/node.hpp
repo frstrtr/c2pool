@@ -120,8 +120,10 @@ protected:
         // Lock-free best-share tip for the dashboard (set_best_share_hash_fn).
         // Published under the exclusive tracker lock, read off-lock by the web
         // thread — reading a plain uint256 is a benign torn-read at worst (no
-        // pointer deref), unlike best_share_hash()/advertised_best_share() which
-        // walk m_chain off-lock (the kr1z1s prune-vs-read UAF class).
+        // pointer deref). best_share_hash()/advertised_best_share() read the
+        // tracker itself, so they follow its reader discipline: the compute
+        // thread directly, any other thread under a shared try-lock, and the
+        // published best share while the lock is busy.
         uint256 best_share;
     };
     void publish_snapshot() {
@@ -160,11 +162,31 @@ protected:
             }
         } catch (...) { /* display-only; leave 0 on any transient */ }
 
-        std::lock_guard<std::mutex> lock(m_snapshot_mutex);
-        m_snapshot = s;
+        {
+            std::lock_guard<std::mutex> lock(m_snapshot_mutex);
+            m_snapshot = s;
+        }
+        // Still under the exclusive tracker lock, after the best-share
+        // decision: publish it for best_share_hash()'s busy fallback.
+        (void)best_share_hash_and_publish();
     }
+    /// Elect the best share; the caller holds m_tracker_mutex (either mode).
+    /// `is_verified` says whether it is a verified head.
+    uint256 best_share_hash_locked(bool& is_verified);
+    /// Elect and publish (m_published_best); the caller holds the lock.
+    uint256 best_share_hash_and_publish();
     mutable std::mutex m_snapshot_mutex;
     TrackerSnapshot m_snapshot;
+    // The last VERIFIED best share best_share_hash() elected under the tracker
+    // lock (the compute thread at each best-share decision, or a reader under
+    // the shared lock); null when the last answer was not a verified head.
+    // Guarded by m_snapshot_mutex.
+    uint256 m_published_best;
+    // m_peers is the IO thread's and not under the tracker lock; this mirror
+    // lets best_share_hash() on the compute thread ask "any peers?" without
+    // touching the map. Stored after every m_peers insert/erase (node.cpp),
+    // refuse_duplicate's erase (pool/peer_link_rule.hpp) included.
+    std::atomic<size_t> m_peer_count{0};
 
     // ── Lock-free peer-info snapshot (display-only) ──────────────────────
     // m_peers / m_outbound_addrs are IO-thread-owned with NO lock; the
@@ -176,7 +198,8 @@ protected:
     // (publish_peer_info_snapshot, at every peer add/remove + the think
     // IO-phase for uptime freshness) and get_peer_info_json returns this copy
     // lock-free — it NEVER touches the live maps. Guarded by the existing
-    // m_snapshot_mutex (held only for the swap; never nested with the tracker).
+    // m_snapshot_mutex (held only for the swap). It is a leaf: it may be taken
+    // under the tracker lock, and the tracker lock is never taken under it.
     nlohmann::json m_peer_info_snapshot = nlohmann::json::array();
 
     // Identity of the compute thread (m_think_pool's single thread).
@@ -254,6 +277,8 @@ public:
     {
         // Seed addr store with hardcoded bootstrap peers
         m_addrs.load(config->pool()->m_bootstrap_addrs);
+        m_link_records.pin(config->pool()->m_bootstrap_addrs);   // backoff cap 120 s
+        m_link_records.cap_operator_peers([this](const NetService& a) { return is_whitelisted(a); });
         // Randomise our nonce so we detect self-connections
         std::mt19937_64 rng(std::random_device{}());
         m_nonce = rng();
@@ -271,6 +296,10 @@ public:
         std::string net_name = sharechain_net_name(config->m_regtest, config->m_testnet);
         m_storage = std::make_unique<c2pool::storage::SharechainStorage>(net_name);
         load_persisted_shares();
+        // The loaded chain's best share is the busy fallback until the first
+        // think() decides: a job built while that think holds the lock
+        // builds on it, not on zero.
+        (void)best_share_hash_and_publish();
 
         // Wire up verified-hash persistence callback (p2pool known_verified pattern)
         m_tracker.m_on_share_verified = [this](const uint256& hash) {
@@ -295,6 +324,10 @@ public:
     // ICommunicator (override BaseNode to track outbound lifecycle):
     void error(const message_error_type& err, const NetService& service, const std::source_location where = std::source_location::current()) override;
     void close_connection(const NetService& service) override;
+    // INetwork: a dial that ended without a socket (refused, timed out, no
+    // route). The Factory calls this from its connect handler through the
+    // node's lifetime handle.
+    void connect_failed(const NetService& addr) override;
 
     // BaseNode:
     void send_ping(peer_ptr peer) override;
@@ -487,11 +520,24 @@ public:
     /// (so work never builds on a MAX_TARGET head).  NOT for the wire advert —
     /// use advertised_best_share() there.
     uint256 best_share_hash();
+    /// The same under the caller's own read guard (a failed guard gets the
+    /// published best share, never a tracker read).
+    uint256 best_share_hash(const TrackerReadGuard& held);
+    /// The last VERIFIED best share elected under the tracker lock (null when
+    /// none): what best_share_hash() returns while the lock is busy.
+    uint256 published_best_share() const
+    {
+        std::lock_guard<std::mutex> lock(m_snapshot_mutex);
+        return m_published_best;
+    }
 
     /// Head advertised to peers (version handshake + re-advertisement ONLY).
     /// Returns our tallest RAW chain head so a connecting peer always learns we
     /// have a chain and pulls it; unlike best_share_hash() it does not collapse
     /// to ZERO once peers exist.  Root-2 genesis-null-advert fix.
+    /// Takes the tracker's shared lock without waiting (the caller must not
+    /// hold m_tracker_mutex unless it is the compute thread); while the lock
+    /// is busy it returns published_best_share().
     uint256 advertised_best_share();
 
     /// Load persisted shares from LevelDB storage into the tracker.
@@ -767,6 +813,7 @@ protected:
     size_t m_max_peers = 30;
     size_t m_target_outbound_peers = DEFAULT_TARGET_OUTBOUND_PEERS;
     std::unique_ptr<core::Timer> m_connect_timer;
+    time_t m_connect_interval = 30;   // seconds between dial-maintenance ticks
     // Tick-driven, rate-limited seed-candidate refill hung off the 30s dial
     // loop (see coin/seed_bootstrapper.hpp). Constructed lazily in
     // start_outbound_connections(); seeds only ADD candidates via got_addr,
@@ -786,6 +833,13 @@ protected:
     std::unique_ptr<core::Timer> m_readvert_timer; // one-shot ROOT-2 re-advert
     std::set<NetService> m_pending_outbound;   // addresses currently being dialed
     std::set<NetService> m_outbound_addrs;     // successfully connected outbound peers
+    ::pool::link::LinkRecords m_link_records;   // one link per peer node: dial records
+    // Called for each dial try_connect_peers makes (a KAT counts them).
+    virtual void on_dial_attempt(const NetService& /*addr*/) {}
+    uint64_t m_self_connections = 0;           // version handshakes that carried our own nonce
+    // Addresses we dialed that led back to this node (as configured and as
+    // resolved): never dialed again.
+    std::set<NetService> m_self_addrs;
 
     // Peer banning: maps address → ban expiry time
 

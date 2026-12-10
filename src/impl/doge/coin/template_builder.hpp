@@ -57,14 +57,18 @@ inline constexpr const char* kUtxoIncomplete = "utxo-incomplete";
 ///   - a set with a sync state (the full set): only when complete(), i.e.
 ///     built from genesis and its best block is the tip (a sibling at the
 ///     tip's height is not);
-///   - a legacy accrual view (no sync state): yes, as before (the dual-DB
-///     transition prices against it until the full set completes).
+///   - a legacy accrual view (no sync state; the dual-DB transition prices
+///     against it until the full set completes): when its best block is the
+///     tip; a view without a store: yes. A selection takes a tx only when
+///     every input is in the view or an in-pool parent, so on the tip's set
+///     a tx a block on the active chain confirmed is never selected, whether
+///     or not that block's body cleaned the pool (a reorg's branch).
 inline bool utxo_view_prices(const core::coin::UTXOViewCache* view, uint32_t tip_height, const uint256& tip_hash)
 {
     if (!view)
         return false;
     if (!view->sync_state().tracked())
-        return true;
+        return !view->has_store() || view->get_best_block() == tip_hash;
     return view->complete(tip_height, tip_hash);
 }
 
@@ -226,11 +230,25 @@ public:
                              : nullptr;
 
         // ── Transactions from mempool: priced txs only (fee-sorted) ──────
+        // Final in the block being built: its height, its parent's median
+        // time past (dogecoind's mempool, STANDARD_LOCKTIME_VERIFY_FLAGS; a
+        // block's own time is no lower). Coinbase maturity at its height.
         ltc::coin::Mempool::SelectionSeed seed;
         seed.sigop_cost = static_cast<int64_t>(coinbase_sigops) * pool.sigop_rules().scale;
         auto [selected_txs, total_fees] = degraded == nullptr
-            ? pool.get_sorted_txs_with_fees(max_weight, &seed)
+            ? pool.get_sorted_txs_with_fees(max_weight, ltc::coin::LockTimeCutoff{next_h, mtp, {}}, &seed)
             : std::pair<std::vector<ltc::coin::Mempool::SelectedTx>, uint64_t>{};
+
+        // Dogecoin has no segwit (dogecoind ContextualCheckBlock:
+        // unexpected-witness). The pool refuses and bars a tx with witness
+        // data; a selection holding one is not packed at all (coinbase only):
+        // neither a parent nor its fee is left half in the block.
+        if (std::any_of(selected_txs.begin(), selected_txs.end(),
+                        [](const ltc::coin::Mempool::SelectedTx& t) { return t.tx.HasWitness(); })) {
+            LOG_ERROR << "[EMB-DOGE] template selection held a tx with witness data: coinbase only";
+            selected_txs.clear();
+            total_fees = 0;
+        }
 
         // coinbasevalue = block reward + included transaction fees
         uint64_t coinbasevalue = subsidy + total_fees;
@@ -304,6 +322,7 @@ public:
         data["mintime"]           = static_cast<int64_t>(mtp + 1);
         if (degraded)
             data[core::coin::kTemplateDegradedKey] = degraded;
+        pool.note_template(degraded);   // /local_stats doge_mempool: templates, degraded by code
 
         LOG_INFO << "[EMB-DOGE] TemplateBuilder: height=" << next_h
                  << " version=0x" << std::hex << block_version << std::dec
@@ -418,6 +437,17 @@ private:
     std::atomic<uint32_t> m_reserve_bytes{0};
     std::atomic<uint32_t> m_coinbase_sigops{TemplateBuilder::COINBASE_SIGOP_RESERVE};
 };
+
+/// A DOGE pool's admission cutoff (Mempool::set_lock_time_cutoff): the block
+/// after `tip_hash`, at its height + 1 with its median time past (no BIP68
+/// on Dogecoin); and the tip its refused wtxids are kept for
+/// (Mempool::set_tip_hash). Set at start and on every tip change.
+inline void set_lock_time_cutoff(Mempool& pool, const HeaderChain& chain, const uint256& tip_hash)
+{
+    pool.set_tip_hash(tip_hash);
+    if (const auto e = chain.get_header(tip_hash))
+        pool.set_lock_time_cutoff(e->height + 1, TemplateBuilder::median_time_past(chain, *e));
+}
 
 } // namespace coin
 } // namespace doge

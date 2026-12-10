@@ -28,6 +28,7 @@
 // another coin's) pays its hash160 with the chain-agnostic type, as before.
 // For DOGE the two agree on every version.
 
+#include <btclibs/bech32.h>
 #include <c2pool/merged/aux_chain_params.hpp>
 #include <core/address_utils.hpp>
 
@@ -282,7 +283,10 @@ inline LoginResolution resolve_merged_login(std::string primary, const std::stri
                               + " (not the parent's): the parent payout uses its hash160");
             if (primary.find('1') != std::string::npos
                 && std::any_of(u[0]->hrps.begin(), u[0]->hrps.end(),
-                               [&](const std::string& h) { return primary.rfind(h + "1", 0) == 0; }))
+                               [&](const std::string& h) {
+                                   // An all-upper-case address reads as its lower-case form (BIP173).
+                                   return bech32::fold_all_upper(primary).rfind(h + "1", 0) == 0;
+                               }))
                 r.warnings.push_back("primary " + primary + " is a bech32 address of merged chain "
                                      + std::to_string(u[0]->chain_id) + ": the parent payout is its witness "
                                      "program as a parent-coin segwit output; give a parent address first");

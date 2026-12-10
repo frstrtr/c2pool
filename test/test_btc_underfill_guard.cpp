@@ -181,22 +181,27 @@ TEST(BtcUnderfillGuard, BacklogSlackBoundaryIsStrict) {
 TEST(BtcUnderfillGuard, BuildTripsWhenSelectionGoesEmptyOnFeePayingBacklog) {
     auto chain = make_checkpoint_chain();
 
-    // Seed a funded UTXO so the bulk tx enters the pool with a KNOWN fee
-    // (1'000'000 sat — all outputs zero-value) and lands in the feerate index.
+    // Seed two funded UTXOs so the bulk txs enter the pool with a KNOWN fee
+    // (1'000'000 sat each — all outputs zero-value) and land in the feerate
+    // index.
     UTXOViewCache funded(nullptr);
-    uint256 prev = raw256(0x66);
-    funded.add_coin(Outpoint(prev, 0),
-                    Coin(1'000'000, {}, /*height=*/1, /*cb=*/false));
+    const uint256 prevs[2] = {raw256(0x66), raw256(0x67)};
+    for (const auto& prev : prevs)
+        funded.add_coin(Outpoint(prev, 0),
+                        Coin(1'000'000, {}, /*height=*/1, /*cb=*/false));
     Mempool mp;
-    // ~9 wire bytes per zero-value empty-script output → 12'000 outputs
-    // (~108 kB) is comfortably past floor+slack. Assert instead of assuming.
-    auto bulk = make_bulk_spend(prev, 0, /*n_outputs=*/12'000, /*salt=*/1);
-    ASSERT_TRUE(mp.add_tx(bulk, &funded));
+    // ~9 wire bytes per zero-value empty-script output → 2 x 6'000 outputs
+    // (~108 kB) is comfortably past floor+slack, each tx within the
+    // mempool's 101,000-vbyte package limit. Assert instead of assuming.
+    for (uint32_t k = 0; k < 2; ++k) {
+        auto bulk = make_bulk_spend(prevs[k], 0, /*n_outputs=*/6'000, /*salt=*/k + 1);
+        ASSERT_TRUE(mp.add_tx(bulk, &funded));
+    }
     ASSERT_GT(mp.byte_size(), UNDERFILL_MIN_FILL_BYTES + UNDERFILL_BACKLOG_SLACK);
     ASSERT_GT(mp.total_fees(), 0u);
 
     // Now wire an EMPTY UTXO view: get_sorted_txs_with_fees()'s stale-input
-    // guard rejects the tx (input not in UTXO, no parent in pool) → selection
+    // guard rejects the txs (input not in UTXO, no parent in pool) → selection
     // returns NOTHING while byte_size()/total_fees() still report the
     // fee-paying backlog. This reproduces the tip-change/stale-window shape
     // of the template-fill regression.
@@ -327,4 +332,171 @@ TEST(BtcZombieReapOptIn, DefaultStratumConfigLeavesAllKnobsOff) {
     EXPECT_EQ(def.handshake_timeout_sec, 0u);
     EXPECT_EQ(def.session_idle_timeout_sec, 0u);
     EXPECT_EQ(def.max_write_queue_depth, static_cast<size_t>(0));
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// Template block time — Core UpdateTime (nTime > MTP: the time-too-old rule).
+// ════════════════════════════════════════════════════════════════════════
+// Regression: the template stamped raw wall clock as curtime and reported
+// mintime = tip.nTime + 1. When the chain's MedianTimePast runs ahead of
+// local time (testnet3 min-diff storms, a regtest chain seeded in the
+// future) every won block is rejected "time-too-old". The G3b testnet3
+// block found 2026-10-25 died this way with MTP ~98 min ahead. Core stamps
+// nTime = max(MTP + 1, now) and reports mintime = MTP + 1. (Folded into
+// this already-allowlisted BTC template target, like the zombie-reap KAT.)
+
+using btc::coin::BlockHeaderType;
+using btc::coin::MEDIAN_TIME_SPAN;
+using btc::coin::check_pow;
+using btc::coin::clamp_block_time;
+using btc::coin::median_time_past;
+using btc::coin::restamp_curtime;
+using btc::coin::scrypt_hash;
+
+namespace {
+
+/// Regtest chain (rooted at the genesis block with its header, nTime
+/// 1296688602) extended with one mined header per entry of `times`. Regtest
+/// pow_limit makes each header a couple of SHA256d tries; heights stay inside
+/// the first retarget window after the checkpoint, so the difficulty check is
+/// trusted.
+std::unique_ptr<HeaderChain> make_timed_chain(const std::vector<uint32_t>& times) {
+    auto p = BTCChainParams::regtest();
+    auto chain = std::make_unique<HeaderChain>(p);
+    EXPECT_TRUE(chain->init());
+    uint256 prev = p.genesis_hash;
+    for (uint32_t t : times) {
+        BlockHeaderType h;
+        h.m_version = 0x20000000;
+        h.m_previous_block = prev;
+        h.m_merkle_root = raw256(static_cast<uint8_t>(t));
+        h.m_timestamp = t;
+        h.m_bits = 0x207fffff;
+        h.m_nonce = 0;
+        while (!check_pow(scrypt_hash(h), h.m_bits, p.pow_limit)) ++h.m_nonce;
+        EXPECT_TRUE(chain->add_header(h));
+        prev = btc::coin::block_hash(h);
+    }
+    return chain;
+}
+
+uint32_t wall_now() { return static_cast<uint32_t>(std::time(nullptr)); }
+
+} // namespace
+
+TEST(BtcTemplateTime, ClampNeverGoesBelowMtpPlusOne) {
+    EXPECT_EQ(clamp_block_time(1000, 500), 1000u);   // normal: wall clock wins
+    EXPECT_EQ(clamp_block_time(1000, 1000), 1001u);  // now == MTP is still too old
+    EXPECT_EQ(clamp_block_time(1000, 6880), 6881u);  // MTP ahead: MTP + 1
+}
+
+TEST(BtcTemplateTime, RestampHonoursTemplateMintime) {
+    EXPECT_EQ(restamp_curtime(nlohmann::json::object(), 1000), 1000u);
+    EXPECT_EQ(restamp_curtime({{"mintime", 999}}, 1000), 1000u);
+    EXPECT_EQ(restamp_curtime({{"mintime", 6881}}, 1000), 6881u);
+}
+
+TEST(BtcTemplateTime, MedianOfFullWindowMatchesCore) {
+    // 12 headers: the window is the tip + 10 ancestors (11 entries). The
+    // times are chosen so a 10-, 11- or 12-entry window give different
+    // medians: the 11 newest are 1..11 (sorted[5] = 6); a 12-entry window
+    // would add the oldest, 9000 (sorted[6] = 7); a 10-entry one would drop
+    // the 1 (sorted[5] = 7).
+    auto chain = make_timed_chain({9000, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11});
+    auto tip = chain->tip();
+    ASSERT_TRUE(tip.has_value());
+    EXPECT_EQ(MEDIAN_TIME_SPAN, 11u);
+    EXPECT_EQ(median_time_past(*chain, *tip), 6u);
+}
+
+TEST(BtcTemplateTime, MedianOfShortChainUsesAvailableAncestors) {
+    // 3 headers + the genesis root, read with its own nTime (1296688602):
+    // {10, 30, 20, 1296688602} -> sorted[2] = 30. Without the root the
+    // 3-entry window would give 20.
+    auto chain = make_timed_chain({10, 30, 20});
+    auto root = chain->get_header(BTCChainParams::regtest().genesis_hash);
+    ASSERT_TRUE(root.has_value());
+    EXPECT_EQ(root->header.m_timestamp, 1296688602u);
+    auto tip = chain->tip();
+    ASSERT_TRUE(tip.has_value());
+    EXPECT_EQ(median_time_past(*chain, *tip), 30u);
+}
+
+TEST(BtcTemplateTime, TemplateClampsCurtimeWhenMtpIsAheadOfWallClock) {
+    // The G3b shape: every header ~98 min in the future.
+    const uint32_t ahead = wall_now() + 98 * 60;
+    std::vector<uint32_t> times;
+    for (uint32_t i = 0; i < MEDIAN_TIME_SPAN; ++i) times.push_back(ahead + i);
+    auto chain = make_timed_chain(times);
+    Mempool mp;
+    auto wd = TemplateBuilder::build_template(*chain, mp, /*is_testnet=*/false);
+    ASSERT_TRUE(wd.has_value());
+    const uint32_t mtp = ahead + 5;
+    EXPECT_EQ(wd->m_data["mintime"].get<int64_t>(), int64_t{mtp} + 1);
+    EXPECT_GE(wd->m_data["curtime"].get<int64_t>(), int64_t{mtp} + 1)
+        << "curtime must not be wall clock when MTP is ahead (time-too-old)";
+    // The stratum re-stamp keeps the clamp too.
+    EXPECT_GE(restamp_curtime(wd->m_data, wall_now()), mtp + 1);
+}
+
+TEST(BtcTemplateTime, TemplateUsesWallClockOnAHealthyChain) {
+    const uint32_t past = wall_now() - 3600;
+    std::vector<uint32_t> times;
+    for (uint32_t i = 0; i < MEDIAN_TIME_SPAN; ++i) times.push_back(past + 60 * i);
+    auto chain = make_timed_chain(times);
+    Mempool mp;
+    const uint32_t before = wall_now();
+    auto wd = TemplateBuilder::build_template(*chain, mp, /*is_testnet=*/false);
+    const uint32_t after = wall_now();
+    ASSERT_TRUE(wd.has_value());
+    EXPECT_EQ(wd->m_data["mintime"].get<int64_t>(), int64_t{past + 300} + 1);
+    const auto cur = wd->m_data["curtime"].get<int64_t>();
+    EXPECT_GE(cur, int64_t{before});
+    EXPECT_LE(cur, int64_t{after});
+}
+
+// The share's timestamp is wall clock; only the block header's time (the
+// job's ntime) is clamped. Both restamp sites of the work source on the G3b
+// shape (MTP ~98 min ahead): get_current_work_template's curtime is MTP + 1
+// or later, while build_connection_coinbase hands the ref and the frozen job
+// the wall clock (p2pool: desired_timestamp = time.time()). A share stamped
+// with the clamped time would carry m_timestamp > now + 600 and be rejected.
+TEST(BtcTemplateTime, ShareTimestampIsWallClockWhileHeaderTimeIsClamped) {
+    const uint32_t ahead = wall_now() + 98 * 60;
+    std::vector<uint32_t> times;
+    for (uint32_t i = 0; i < MEDIAN_TIME_SPAN; ++i) times.push_back(ahead + i);
+    auto chain = make_timed_chain(times);
+    const uint32_t mtp = ahead + 5;
+    Mempool mp;
+    btc::stratum::BTCWorkSource ws(*chain, mp, /*is_testnet=*/false,
+        [](const std::vector<unsigned char>&, uint32_t) { return true; });
+    uint32_t seen = 0;
+    ws.set_ref_hash_fn([&seen](const uint256&, const std::vector<unsigned char>&,
+                               const std::vector<unsigned char>&, uint64_t, uint32_t, uint32_t timestamp,
+                               bool, const std::vector<uint256>&, const uint256&,
+                               const std::vector<unsigned char>&,
+                               const btc::stratum::BTCWorkSource::MergedScripts&) {
+        seen = timestamp;
+        core::stratum::RefHashResult r;
+        r.ref_hash.SetHex("0101010101010101010101010101010101010101010101010101010101010101");
+        return r;
+    });
+    // Site 1: the job's header time.
+    const auto tmpl = ws.get_current_work_template();
+    ASSERT_TRUE(tmpl.contains("curtime"));
+    EXPECT_GE(tmpl["curtime"].get<int64_t>(), int64_t{mtp} + 1) << "the header time is clamped";
+    // Site 2: the share's time.
+    std::vector<unsigned char> payout{0x76, 0xa9, 0x14};
+    payout.insert(payout.end(), 20, 0x5a);
+    payout.push_back(0x88);
+    payout.push_back(0xac);
+    const uint32_t before = wall_now();
+    const auto cb = ws.build_connection_coinbase(uint256(), "00000001", payout, {});
+    const uint32_t after = wall_now();
+    ASSERT_FALSE(cb.coinb1.empty());
+    EXPECT_GE(seen, before) << "the share is stamped with wall clock";
+    EXPECT_LE(seen, after);
+    EXPECT_LT(seen, mtp) << "not the clamped header time";
+    EXPECT_EQ(cb.snapshot.frozen_ref.timestamp, seen) << "the frozen job carries the same time";
+    EXPECT_LE(cb.snapshot.frozen_ref.timestamp, after + 600) << "within the share's future limit";
 }

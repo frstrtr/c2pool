@@ -587,13 +587,18 @@ bool NodeRPC::submit_block_hex(const std::string& block_hex, bool ignore_failure
 
 nlohmann::json NodeRPC::getblocktemplate(std::vector<std::string> rules)
 {
-	// Body shape (segwit rule + separate Scrypt algo param) is the rpc_request.hpp SSOT.
-	return CallAPIMethod("getblocktemplate", {make_gbt_request(rules)});
+	// Params [template request, "scrypt"]: the rpc_request.hpp SSOT (make_gbt_params).
+	return CallAPIMethod("getblocktemplate", {make_gbt_request(rules), DGB_GBT_ALGO});
 }
 
 nlohmann::json NodeRPC::getnetworkinfo()
 {
 	return CallAPIMethod("getnetworkinfo");
+}
+
+nlohmann::json NodeRPC::getpeerinfo()
+{
+	return CallAPIMethod("getpeerinfo");
 }
 
 nlohmann::json NodeRPC::getblockchaininfo()

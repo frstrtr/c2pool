@@ -58,6 +58,7 @@ class Node : public bch::interfaces::Node
 
     void init_p2p()
     {
+        if (m_p2p) m_p2p->stop();   // a replaced driver never dials again
         m_p2p = std::make_shared<NodeP2P<config_t>>(m_context, this, m_config);
         m_p2p->set_lifetime(m_p2p);
         assert(m_p2p->lifetime_armed() && "coin-P2P dial lifetime failed to arm");
@@ -73,6 +74,14 @@ class Node : public bch::interfaces::Node
     void init_rpc(bool embedded_primary)
     {
         m_rpc = std::make_unique<NodeRPC>(m_context, this, m_config->m_testnet);
+        const bool endpoint_set = m_config->m_rpc.address.port() != 0
+                                  || !m_config->m_rpc.userpass.empty();
+        if (embedded_primary && !endpoint_set) {
+            // No --rpc-conf: the RPC client stays unconnected (has_rpc() false);
+            // the embedded source provides work.
+            LOG_INFO << "[EMB-BCH] init_rpc: no external BCHN-RPC configured.";
+            return;
+        }
         m_rpc->connect(m_config->m_rpc.address, m_config->m_rpc.userpass);
 
         // work (eager prime from external RPC)
@@ -96,6 +105,13 @@ public:
     {
     }
 
+    // A pending connect can keep the driver alive past this node: it must not
+    // dial again or adopt that connection.
+    ~Node()
+    {
+        if (m_p2p) m_p2p->stop();
+    }
+
     // embedded_primary defaults false: an external-RPC-as-work-source config still
     // hard-fails on a dead RPC at bring-up. The embedded daemon passes true.
     void run(bool embedded_primary = false)
@@ -111,6 +127,9 @@ public:
         // Reassigning m_p2p frees the PRIOR NodeP2P; a still-in-flight resolve/
         // connect on it is kept alive by core::Client's captured strong ref
         // (set_lifetime) until its handler runs -- no freed-vtable make_socket.
+        // Stopped first: that pending completion keeps the old driver alive,
+        // and it must not dial again meanwhile.
+        if (m_p2p) m_p2p->stop();
         m_p2p = std::make_shared<NodeP2P<config_t>>(m_context, this, m_config);
         m_p2p->set_lifetime(m_p2p);
         assert(m_p2p->lifetime_armed() && "coin-P2P dial lifetime failed to arm");

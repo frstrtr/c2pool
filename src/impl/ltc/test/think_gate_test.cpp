@@ -5,13 +5,16 @@
 //
 //   - a request that loses the slot is remembered and served once by the
 //     owner's release; any number of lost requests collapse into one;
-//   - the CLEAN slot records nothing when it loses;
+//   - a clean that loses the slot is recorded as owed (not as a re-think)
+//     and taken once by the owner after its release; any number of lost
+//     cleans collapse into one;
 //   - clean_cycle_best_changed compares the tip at entry with the tip at exit;
-//   - LTC run_think() is reached from the io thread AND the HTTP submit
-//     thread, so acquire_think_slot() runs on several threads at once: under
-//     contention the slot is never held twice, and when everything is quiet
-//     the last cycle started after the last request (none lost) and nothing
-//     is left pending.
+//   - acquire_think_slot() is written for any thread. LTC run_think() runs
+//     on the io thread (kick_think() posts the HTTP submit path's think
+//     there); these cases run acquire_think_slot() on several threads at
+//     once: under contention the slot is never held
+//     twice, and when everything is quiet the last cycle started after the
+//     last request (none lost) and nothing is left pending.
 //
 // Folded into the EXISTING allowlisted `share_test` target (the #769 trap).
 // ---------------------------------------------------------------------------
@@ -46,18 +49,28 @@ TEST(LtcThinkGate, LostRequestsAreServedOnceByTheRelease)
     EXPECT_FALSE(release_think_slot(running, pending));
 }
 
-TEST(LtcThinkGate, CleanSlotRecordsNothingWhenItLoses)
+TEST(LtcThinkGate, LostCleansAreOwedOnceToTheRelease)
 {
-    std::atomic<bool> running{false}, pending{false};
+    std::atomic<bool> running{false}, pending{false}, clean_owed{false};
 
     ASSERT_TRUE(acquire_think_slot(running, pending));
-    EXPECT_FALSE(acquire_clean_slot(running));
+    EXPECT_FALSE(acquire_clean_slot(running, clean_owed));
+    EXPECT_FALSE(acquire_clean_slot(running, clean_owed));
+    EXPECT_FALSE(acquire_clean_slot(running, clean_owed));
+    EXPECT_TRUE(clean_owed.load()) << "a clean that lost the slot must be recorded";
     EXPECT_FALSE(pending.load()) << "a skipped clean is not a lost election";
-    EXPECT_FALSE(release_think_slot(running, pending));
+    EXPECT_TRUE(running.load()) << "a lost clean must not disturb the owner's slot";
 
-    ASSERT_TRUE(acquire_clean_slot(running));
+    EXPECT_FALSE(release_think_slot(running, pending));
+    EXPECT_TRUE(take_owed_clean(clean_owed)) << "the owner must run one clean";
+    EXPECT_FALSE(take_owed_clean(clean_owed)) << "three lost cleans are one clean";
+
+    // The owed clean takes the free slot and records nothing.
+    ASSERT_TRUE(acquire_clean_slot(running, clean_owed));
+    EXPECT_FALSE(clean_owed.load());
     EXPECT_FALSE(acquire_think_slot(running, pending)) << "clean holds the think slot";
     EXPECT_TRUE(release_think_slot(running, pending)) << "and serves what it blocked";
+    EXPECT_FALSE(take_owed_clean(clean_owed));
 }
 
 TEST(LtcThinkGate, CleanCycleBestChangedIsEntryAgainstExit)

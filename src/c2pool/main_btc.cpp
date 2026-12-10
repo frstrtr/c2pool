@@ -37,10 +37,12 @@
 #include <core/found_block_lookups.hpp>           // header-bits difficulty by block hash
 #include <impl/btc/coin/template_builder.hpp> // btc::coin::get_block_subsidy — zero-rig block-value projection (dashboard cards)
 #include <impl/btc/coin/tip_reconcile_gate.hpp> // B5b: TipReconcileGate SSOT (10s re-poll cadence + fire predicate) shared with tip_reconcile_test.cpp
+#include <impl/btc/coin/stale_submit_classifier.hpp> // B5: stale-submit sibling-aware verdict SSOT shared with stale_submit_classifier_test.cpp
 #include <impl/btc/coin/mempool.hpp>
 #include <impl/btc/coin/node.hpp>
 #include <impl/btc/coin/coin_peer_manager.hpp> // btc::coin::BtcCoinPeerManager -- BTC-ISOLATED scored/diverse coin-network peer discovery (--coin-p2p-discover)
 #include <impl/btc/coin/coin_peer_pool.hpp>     // btc::coin::CoinPeerPool -- standalone multi-peer coin-network pool (no --bitcoind)
+#include <impl/btc/coin/relay_notes.hpp>        // btc::coin::note_relay_* (relay eligibility)
 #include <impl/btc/coin/coin_peer_pool_p2p.hpp> // btc::coin::NodeP2PPoolPeer -- one pooled connection over NodeP2P
 #include <impl/btc/coin/block_body_check.hpp>   // btc::coin::block_body_matches_header -- pooled block bodies vs their header
 #include <impl/btc/coin/chain_seeds.hpp>        // btc::coin::btc_dns_seeds / btc_fixed_seeds
@@ -56,12 +58,15 @@
 #include <impl/btc/dashboard_found_block.hpp> // btc::dashboard::row_from_won_block — a won block's own row facts
 #include <impl/btc/dashboard_pplns.hpp>  // btc::dashboard::pplns_payouts_current — pool-wide Current Payouts (read-only)
 #include <impl/btc/dashboard_sharechain.hpp> // btc::dashboard window / delta / tip / share detail (read-only)
+#include <impl/btc/explorer_self_addresses.hpp> // btc::explorer::write_self_addresses — the window's "this node" addresses
 #include <impl/btc/stratum/work_source.hpp>
 #include <impl/btc/config_coin.hpp>              // btc::address_acceptance (#961 cross-lane payout publish)
 #include <impl/btc/coin/template_capture.hpp>     // per-share template retain -> won-block reconstruct (slice 7/7)
 #include <impl/btc/coin/template_other_txs.hpp>    // make_template_other_txs_fn bridge (#840)
 #include <impl/btc/coin/reconstruct_won_block.hpp> // make_reconstruct_closure — faithful won-block body (#839)
 #include <impl/btc/coin/won_block_dispatch.hpp>    // make_on_block_found — dual-path won-block dispatch (#744)
+#include <impl/btc/found_block_oracle.hpp>         // found-block relay: network bits for the parent
+#include <impl/btc/coin/won_block_relay_check.hpp> // last check on a rebuilt block before relay
 #include <impl/btc/coin/block_confirm.hpp>       // #995/#1155 found-block confirm/orphan resolver
 #include <impl/btc/found_block_ledger.hpp>       // found_blocks_db persistence + --import-found-blocks
 #include <impl/btc/coin/merged_spec.hpp>          // parse --merged SPEC -> AuxChainConfig (NMC PE host-wire slice 3)
@@ -72,9 +77,14 @@
 #include <impl/nmc/coin/aux_chain_embedded.hpp>   // nmc::coin::AuxChainEmbedded + HeaderChain + Mempool
 #include <impl/nmc/coin/chain_seeds.hpp>          // nmc_dns_seeds / nmc_fixed_seeds (#980)
 #include <impl/nmc/coin/headers_wire.hpp>         // parse_nmc_headers_message (AuxPoW intact)
+#include <impl/nmc/coin/header_sync.hpp>          // nmc::coin::HeaderSync (Core-style getheaders)
 #include <impl/ltc/config_coin.hpp>               // ltc::config::P2PData/RPCData — BroadcasterConfig adapter dep (coin_broadcaster.hpp; main_ltc pulls it via config.hpp)
 #include <c2pool/merged/coin_broadcaster.hpp>     // CoinBroadcaster (NMC coin-P2P header-feed)
 #include <c2pool/merged/merged_donation.hpp>      // merged_donation_script (aux coinbase donation)
+#include <c2pool/merged/aux_p2sh_split.hpp>       // the aux P2SH split + node owner aux script
+#include <c2pool/merged/aux_found_verdict.hpp>    // ltc::coin::found_block::aux_verdict (found NMC blocks)
+#include <impl/btc/coin/nmc_payouts.hpp>          // btc::nmc_merged_payouts (the NMC payout provider)
+#include <impl/btc/coin/explorer_api.hpp>         // read-only /api/explorer feeds + raw-block retention
 
 #include <core/author_fee.hpp>                   // SSOT author-fee default + donation_percent_to_u16
 #include <core/coin/utxo.hpp>
@@ -189,6 +199,11 @@ static void print_usage()
         "                  consent bar; only after a visitor accepts are GA4 page views\n"
         "                  sent, with addresses and query strings stripped. You are\n"
         "                  responsible for your own privacy notice.\n"
+        "  --explorer / --no-explorer  with --http: the read-only /api/explorer\n"
+        "                  that explorer/explorer.py --coin btc --c2pool reads,\n"
+        "                  answering direct local requests only, plus the block\n"
+        "                  bodies within 288 heights of the header tip, kept for\n"
+        "                  its getblock (default: on).\n"
         "  --sharechain-port P  bind the sharechain (pool P2P) listener on\n"
         "                  port P instead of the default 9333, so a SECOND\n"
         "                  isolated c2pool-btc instance can run on one host\n"
@@ -290,6 +305,7 @@ int main(int argc, char* argv[])
     std::string settings_path;             // --settings PATH (M0b; empty => default probe)
     bool        want_dump_config  = false; // --dump-resolved-config (M0b)
     bool        want_ack_money    = false; // --ack-money-settings (M0b)
+    bool        explorer_enabled  = true;  // --explorer / --no-explorer: /api/explorer + block-body retention
 
     // --import-found-blocks FILE[,FILE...]: taken out of argv here, before
     // the parse loop below (which skips the values taken). Every value is
@@ -442,6 +458,14 @@ int main(int argc, char* argv[])
                 http_addr = ep.substr(0, colon);
                 http_port = static_cast<uint16_t>(std::stoi(ep.substr(colon + 1)));
             }
+        }
+        else if (arg == "--explorer")
+        {
+            explorer_enabled = true;
+        }
+        else if (arg == "--no-explorer")
+        {
+            explorer_enabled = false;
         }
         else if (arg == "--sharechain-port" && i + 1 < argc)
         {
@@ -597,6 +621,8 @@ int main(int argc, char* argv[])
             else { h = v.substr(0, c); p = static_cast<uint16_t>(std::stoi(v.substr(c + 1))); }
         };
         if (rc.file_set("web.port"))          http_port = static_cast<uint16_t>(rc.get_u16("web.port").value_or(http_port));
+        if (rc.file_set("web.explorer"))      // --explorer / --no-explorer
+            explorer_enabled = rc.get_tri("web.explorer") != cs::TriBool::False;
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
             core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
                                              core::analytics_id_setting());
@@ -684,8 +710,9 @@ int main(int argc, char* argv[])
         // coin-P2P port when the optional 7th SPEC field is absent (SSOT:
         // src/impl/nmc/coin/chain_seeds.hpp — namecoind mainnet 8334 /
         // testnet3 18334; mirrors main_ltc's get_coin_p2p_port auto-detect).
+        // Regtest: namecoin-core CRegTestParams nDefaultPort 18444.
         if (cfg.symbol == "NMC" && cfg.p2p_port == 0)
-            cfg.p2p_port = testnet ? 18334 : 8334;
+            cfg.p2p_port = regtest ? 18444 : testnet ? 18334 : 8334;
         LOG_INFO << "[NMC-MM] aux chain configured: " << cfg.symbol
                  << " chain_id=" << cfg.chain_id
                  << " rpc=" << cfg.rpc_host << ":" << cfg.rpc_port
@@ -734,10 +761,9 @@ int main(int argc, char* argv[])
                  << " height=" << header_chain.height();
     }
 
-    // BTC reuses LTC_LIMITS — both chains share max_money≤2.1e15<8.4e15 (so
-    // LTC's bound never falsely rejects a BTC value) and 100-block coinbase
-    // maturity. pegout_maturity=6 is moot for BTC (no MWEB → no pegouts).
-    // KEEP_DEPTH=288 matches Bitcoin Core MIN_BLOCKS_TO_KEEP exactly.
+    // The BTC mempool's money bounds and coinbase maturity are
+    // btc::coin::BTC_LIMITS (Core MAX_MONEY 21M BTC, COINBASE_MATURITY 100,
+    // no pegout). KEEP_DEPTH=288 matches Bitcoin Core MIN_BLOCKS_TO_KEEP exactly.
     core::coin::UTXOViewDB utxo_db(utxo_db_path);
     if (!utxo_db.open())
     {
@@ -793,20 +819,29 @@ int main(int argc, char* argv[])
                 // aux-only: no UTXO maturity gate; embedded HeaderChain +
                 // Mempool + P2P header-feed is the authoritative route.
                 if (!nmc_chain) {
-                    auto np = testnet
-                        ? nmc::coin::NMCChainParams::testnet()
-                        : nmc::coin::NMCChainParams::mainnet();
+                    // --regtest is its own NMC network (CRegTestParams), never
+                    // mainnet's params, genesis or seeds.
+                    auto np = regtest ? nmc::coin::NMCChainParams::regtest()
+                            : testnet ? nmc::coin::NMCChainParams::testnet()
+                                      : nmc::coin::NMCChainParams::mainnet();
                     nmc_params_ptr = std::make_unique<nmc::coin::NMCChainParams>(np);
-                    std::string nmc_net_dir = testnet ? "namecoin_testnet" : "namecoin";
+                    std::string nmc_net_dir = regtest ? "namecoin_regtest"
+                                            : testnet ? "namecoin_testnet" : "namecoin";
                     std::string nmc_db = (core::filesystem::config_path()
                         / nmc_net_dir / "embedded_headers").string();
                     nmc_chain = std::make_unique<nmc::coin::HeaderChain>(*nmc_params_ptr, nmc_db);
                     if (!nmc_chain->init())
                         LOG_WARNING << "[EMB-NMC] HeaderChain init failed - P2P sync will rebuild";
-                    if (!testnet && nmc_chain->size() == 0) {
-                        auto g = nmc::coin::NMCChainParams::mainnet_genesis_header();
+                    // The chain's root is the network's genesis header, on
+                    // every network.
+                    if (nmc_chain->size() == 0) {
+                        auto g = regtest ? nmc::coin::NMCChainParams::regtest_genesis_header()
+                               : testnet ? nmc::coin::NMCChainParams::testnet_genesis_header()
+                                         : nmc::coin::NMCChainParams::mainnet_genesis_header();
                         if (nmc_chain->add_header(g))
-                            LOG_INFO << "[EMB-NMC] seeded mainnet genesis header";
+                            LOG_INFO << "[EMB-NMC] seeded "
+                                     << (regtest ? "regtest" : testnet ? "testnet" : "mainnet")
+                                     << " genesis header";
                     }
                 }
                 if (!nmc_pool) nmc_pool = std::make_unique<nmc::coin::Mempool>();
@@ -851,16 +886,18 @@ int main(int argc, char* argv[])
             // ── NMC coin-P2P broadcaster + AuxPoW header-feed (#980 L1/L2) ──
             if (cfg.symbol == "NMC" && cfg.p2p_port > 0 && nmc_chain) {
                 // SSOT: NMCChainParams::p2p_magic (header_chain.hpp; KAT
-                // auxpow_wire_test.cpp) — mainnet f9beb4fe / testnet3 fabfb5fe.
-                auto prefix = testnet ? ParseHexBytes("fabfb5fe")
-                                      : ParseHexBytes("f9beb4fe");
+                // auxpow_wire_test.cpp) — mainnet f9beb4fe / testnet3 fabfb5fe / regtest fabfb5da.
+                std::vector<std::byte> prefix;
+                for (unsigned char b : nmc_params_ptr->p2p_magic)
+                    prefix.push_back(static_cast<std::byte>(b));
                 c2pool::merged::PeerManagerConfig pm_cfg;
                 pm_cfg.is_merged = true;
                 pm_cfg.max_connection_attempts = 5;
                 pm_cfg.refresh_interval_sec = 300;
                 pm_cfg.max_peers = 20;
                 pm_cfg.min_peers = 4;
-                pm_cfg.valid_ports = {8334, 18334};
+                pm_cfg.valid_ports = regtest ? std::set<uint16_t>{cfg.p2p_port}
+                                             : std::set<uint16_t>{8334, 18334};
                 // Validate the P2P address via PeerEndpoint. In embedded mode
                 // with a placeholder RPC host, a dead endpoint is scored out by
                 // the peer manager; DNS/fixed seeds carry discovery.
@@ -877,10 +914,13 @@ int main(int argc, char* argv[])
 
                 // #980: NMC DNS seeds are dead — live dialing works via
                 // nmc_fixed_seeds (handshake-verified). No HTTP seeds.
-                broadcaster->peer_manager().set_dns_seeds(
-                    nmc::coin::nmc_dns_seeds(testnet));
-                broadcaster->peer_manager().set_fixed_seeds(
-                    nmc::coin::nmc_fixed_seeds(testnet));
+                // Regtest dials only the configured local daemon.
+                if (!regtest) {
+                    broadcaster->peer_manager().set_dns_seeds(
+                        nmc::coin::nmc_dns_seeds(testnet));
+                    broadcaster->peer_manager().set_fixed_seeds(
+                        nmc::coin::nmc_fixed_seeds(testnet));
+                }
 
                 // getpeerinfo bootstrap from the aux chain backend (RPC arm).
                 auto* rpc_ptr = mm_manager->get_chain_rpc(cfg.chain_id);
@@ -909,60 +949,69 @@ int main(int argc, char* argv[])
                         LOG_INFO << "NMC peer reports height " << h;
                     });
 
+                // Who is asked for headers, and when (Core-style, as the LTC
+                // lane's DOGE arm): one peer per tick while catching up and
+                // only with no ask unanswered, every peer once synced; a full
+                // batch with new headers asks its sender for more; a chain
+                // that stops growing sets the peers asked aside (stall rule).
+                using NmcHeaderSync = nmc::coin::HeaderSync<c2pool::merged::CoinBroadcaster>;
+                auto nmc_sync = std::make_shared<NmcHeaderSync>(bcaster_ptr);
+
                 // The AuxPoW-carrying join point: parse the raw 'headers'
-                // payload to (header, optional<AuxPow>) and admit via
-                // add_auxpow_header (proof-verified) / add_header (own-PoW).
+                // payload to (header, optional<AuxPow>) and admit the message
+                // (AuxPoW headers proof-verified, plain ones on their own PoW).
                 // Serialized on a 1-thread pool (mirror DOGE/LTC-side NMC).
+                // The batch's ask is answered once the batch is taken, back on
+                // the io_context, so the tick asks no second peer meanwhile.
                 broadcaster->set_raw_headers_sink(
-                    [nc, nmc_hdr_pool, bcaster_ptr, &ioc](
-                        const std::string& /*peer*/,
+                    [nc, nmc_hdr_pool, nmc_sync, &ioc](
+                        const std::string& peer,
                         const uint8_t* d, size_t n) {
                         auto payload = std::make_shared<std::vector<uint8_t>>(d, d + n);
                         boost::asio::post(*nmc_hdr_pool,
-                            [payload, nc, bcaster_ptr, &ioc]() {
-                                auto parsed = nmc::coin::parse_nmc_headers_message(
-                                    payload->data(), payload->size());
+                            [payload, peer, nc, nmc_sync, &ioc]() {
                                 int acc = 0;
-                                uint256 last_hash;
-                                for (auto& wh : parsed) {
-                                    bool ok = wh.auxpow
-                                        ? nc->add_auxpow_header(wh.header, *wh.auxpow)
-                                        : nc->add_header(wh.header);
-                                    if (ok) ++acc;
-                                    last_hash = nmc::coin::block_hash(wh.header);
+                                size_t total = 0;
+                                try {
+                                    auto parsed = nmc::coin::parse_nmc_headers_message(
+                                        payload->data(), payload->size());
+                                    total = parsed.size();
+                                    acc = nc->add_headers(parsed);
+                                } catch (const std::exception& e) {
+                                    LOG_WARNING << "[EMB-NMC] headers from " << peer << ": " << e.what();
                                 }
                                 if (acc > 0)
                                     LOG_INFO << "[EMB-NMC] admitted " << acc << "/"
-                                             << parsed.size() << " headers, height="
-                                             << nc->height();
-                                bool full_batch = (parsed.size() >= 2000);
-                                if (acc > 0 || full_batch) {
-                                    boost::asio::post(ioc,
-                                        [acc, last_hash, nc, bcaster_ptr]() {
-                                          try {
-                                            if (acc > 0 && !last_hash.IsNull())
-                                                bcaster_ptr->request_headers({last_hash}, uint256::ZERO);
-                                            else
-                                                bcaster_ptr->request_headers(nc->get_locator(), uint256::ZERO);
-                                          } catch (const std::exception& e) {
-                                            LOG_WARNING << "[EMB-NMC] post-process: " << e.what();
-                                          }
-                                        });
-                                }
+                                             << total << " headers from " << peer
+                                             << ", height=" << nc->height();
+                                boost::asio::post(ioc, [acc, total, peer, nc, nmc_sync]() {
+                                    try {
+                                        nmc_sync->taken(peer, acc, total, [nc] { return nc->get_locator(); },
+                                                        nc->height(), NmcHeaderSync::Clock::now());
+                                    } catch (const std::exception& e) {
+                                        LOG_WARNING << "[EMB-NMC] post-process: " << e.what();
+                                    }
+                                });
                             });
                     });
 
-                // Periodic getheaders sync timer (5s unsynced / 60s synced)
+                // Periodic getheaders tick (5s unsynced / 60s synced).
                 auto nmc_sync_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
                 auto nmc_sync_timer = std::make_shared<boost::asio::steady_timer>(ioc);
                 *nmc_sync_fn = [nmc_sync_fn, nmc_sync_timer,
-                                nc, bcaster_ptr](boost::system::error_code ec) {
+                                nc, nmc_sync](boost::system::error_code ec) {
                     if (ec) return;
-                    int interval = nc->is_synced() ? 60 : 5;
-                    nmc_sync_timer->expires_after(std::chrono::seconds(interval));
+                    const bool synced = nc->is_synced();
+                    nmc_sync_timer->expires_after(std::chrono::seconds(synced ? 60 : 5));
                     nmc_sync_timer->async_wait(*nmc_sync_fn);
                     try {
-                        bcaster_ptr->request_headers(nc->get_locator(), uint256::ZERO);
+                        const std::string asked = nmc_sync->tick(
+                            [nc] { return nc->get_locator(); }, synced, nc->height(),
+                            NmcHeaderSync::Clock::now());
+                        if (!synced && !asked.empty())
+                            LOG_INFO << "[EMB-NMC] getheaders -> " << asked
+                                     << " (catching up, height=" << nc->height()
+                                     << " peer_height=" << nc->peer_tip_height() << ")";
                     } catch (const std::exception& e) {
                         LOG_WARNING << "[EMB-NMC] Header sync error: " << e.what();
                     }
@@ -1230,10 +1279,13 @@ int main(int argc, char* argv[])
             // batch); otherwise we're caught up and bitcoind will push new
             // tips via inv/sendheaders.
             if (headers.size() >= 2000) {
-                *hdr_caught_up = false;
-                unknown_resync->note_getheaders_sent(std::chrono::steady_clock::now());
-                coin_node.send_getheaders(
-                    BTC_PROTOCOL_VERSION, {last_hash}, uint256::ZERO);
+                // Only from a batch the chain took to its last header.
+                if (header_chain.has_header(last_hash)) {
+                    *hdr_caught_up = false;
+                    unknown_resync->note_getheaders_sent(std::chrono::steady_clock::now());
+                    coin_node.send_getheaders(
+                        BTC_PROTOCOL_VERSION, {last_hash}, uint256::ZERO);
+                }
             } else {
                 *hdr_caught_up = true;
                 LOG_INFO << "[BTC] Header sync caught up (last batch=" << headers.size()
@@ -1333,6 +1385,19 @@ int main(int argc, char* argv[])
             utxo_connect_block(block);
         });
 
+    // The mempool, declared ahead of the coin network arms: the coin peer pool
+    // notes who relayed each transaction into it.
+    btc::coin::Mempool mempool{btc::coin::BTC_LIMITS};
+    // Relay eligibility: a relayed tx joins a template once the configured
+    // local daemon (--bitcoind) sent it, or peers in at least 2 distinct
+    // network groups announced or delivered it (every non-routable peer one
+    // group). Eligibility is keyed on the stored copy's wtxid.
+    mempool.enable_relay_quorum(true);
+    const std::optional<std::string> relay_daemon_key =
+        bitcoind_host.empty() ? std::nullopt
+                              : std::optional<std::string>(NetService(bitcoind_host, bitcoind_port).to_string());
+    mempool.set_relay_protected(relay_daemon_key);
+
     // ── External-bitcoind P2P arm ────────────────────────────────────────────
     // Dials the operator-supplied bitcoind and drives header sync + block relay
     // through it. GUARDED on a non-empty --bitcoind: when running purely via
@@ -1431,8 +1496,9 @@ int main(int argc, char* argv[])
                 return std::make_unique<btc::coin::NodeP2PPoolPeer<btc::Config>>(
                     &ioc, &config, addr, std::move(hooks));
             };
+            // Deep enough for the pool's one-slot-per-network-group choice.
             ph.candidates = [&coin_peer_mgr](const std::set<std::string>& exclude) {
-                return coin_peer_mgr->get_peers_to_connect(exclude);
+                return coin_peer_mgr->get_peers_to_connect(exclude, btc::coin::kCoinPoolCandidateDepth);
             };
             // Peer-manager reporting: a completed handshake as connected; a
             // dropped slot as disconnected if it ever handshaked, else as a
@@ -1468,6 +1534,16 @@ int main(int argc, char* argv[])
             };
             ph.on_block_announced = [&coin_node](const uint256& h) { coin_node.new_block.happened(h); };
             ph.on_tx = [&coin_node](const btc::coin::Transaction& tx) { coin_node.new_tx.happened(tx); };
+            // Relay eligibility: each wtxid announcement (a wtxidrelay peer's;
+            // a txid announcement is never noted) and each delivered copy
+            // under its wtxid, by the peer's quorum key (non-routable peers:
+            // one key).
+            ph.on_tx_announced = [&mempool, relay_daemon_key](const uint256& id, const std::string& key) {
+                btc::coin::note_relay_announcement(mempool, id, key, relay_daemon_key);
+            };
+            ph.on_tx_from = [&mempool, relay_daemon_key](const std::string& key, const btc::coin::Transaction& tx) {
+                btc::coin::note_relay_delivery(mempool, key, btc::coin::MutableTransaction(tx), relay_daemon_key);
+            };
             // A pooled block body goes on only if it was asked for, its header
             // is in the chain and it matches that header (merkle root, one
             // coinbase, no 64-byte tx, BIP 141 witness commitment). The UTXO
@@ -1578,36 +1654,63 @@ int main(int argc, char* argv[])
                 BTC_PROTOCOL_VERSION, locator, uint256::ZERO);
         });
 
-    // B5: stale-submit warning timer. Every 30s, scan pending_submits for
-    // entries older than 60s and log [BTC-SUBMIT] STALE — typically means
-    // bitcoind rejected the block (consensus failure / dup hash / wrong
-    // chain) since an accepted submission should appear in HeaderChain
-    // within seconds. The recursive scheduler uses weak_ptr to itself to
-    // avoid a self-referencing shared_ptr cycle.
+    // B5: stale-submit warning timer. Every 30s, classify pending_submits
+    // older than kStaleSubmitAfter (60s) against HeaderChain's best chain at
+    // the submit's height (btc::coin::classify_pending_submit SSOT):
+    //   Confirmed     -> our block is there (late roundtrip), info log
+    //   SiblingFilled -> a different block (typically one of our own same-height
+    //                    siblings) holds the height; Core silently ignores a
+    //                    same-work second-seen sibling, so this is a lost race,
+    //                    not a reject: info log, no warning
+    //   Stale         -> HeaderChain has nothing at that height: warn as before
+    // The recursive scheduler uses weak_ptr to itself to avoid a
+    // self-referencing shared_ptr cycle.
     auto warn_timer    = std::make_shared<boost::asio::steady_timer>(ioc);
     auto schedule_warn = std::make_shared<std::function<void()>>();
     std::weak_ptr<std::function<void()>> weak_warn = schedule_warn;
-    *schedule_warn = [warn_timer, pending_mu, pending_submits, weak_warn]() {
+    *schedule_warn = [warn_timer, pending_mu, pending_submits, weak_warn, &header_chain]() {
         warn_timer->expires_after(std::chrono::seconds(30));
-        warn_timer->async_wait([warn_timer, pending_mu, pending_submits, weak_warn]
+        warn_timer->async_wait([warn_timer, pending_mu, pending_submits, weak_warn, &header_chain]
                                (const boost::system::error_code& ec) {
             if (ec) return;
             {
+                using btc::coin::PendingSubmitVerdict;
                 std::lock_guard<std::mutex> lk(*pending_mu);
                 auto now = std::chrono::steady_clock::now();
                 for (auto it = pending_submits->begin(); it != pending_submits->end(); ) {
-                    auto age_s = std::chrono::duration_cast<std::chrono::seconds>(
-                        now - it->second.submitted_at).count();
-                    if (age_s >= 60) {
+                    auto age = std::chrono::duration_cast<std::chrono::seconds>(
+                        now - it->second.submitted_at);
+                    std::optional<uint256> best_at_height;
+                    if (age >= btc::coin::kStaleSubmitAfter) {
+                        if (auto e = header_chain.get_header_by_height(it->second.height))
+                            best_at_height = e->block_hash;
+                    }
+                    switch (btc::coin::classify_pending_submit(age, it->first, best_at_height)) {
+                    case PendingSubmitVerdict::Pending:
+                        ++it;
+                        continue;
+                    case PendingSubmitVerdict::Confirmed:
+                        LOG_INFO << "[BTC-SUBMIT] roundtrip CONFIRMED (late): block "
+                                 << it->first.GetHex().substr(0, 16)
+                                 << " height=" << it->second.height
+                                 << " pending " << age.count() << "s";
+                        break;
+                    case PendingSubmitVerdict::SiblingFilled:
+                        LOG_INFO << "[BTC-SUBMIT] SIBLING: block "
+                                 << it->first.GetHex().substr(0, 16)
+                                 << " height=" << it->second.height
+                                 << " lost to " << best_at_height->GetHex().substr(0, 16)
+                                 << " at the same height (not a reject)";
+                        break;
+                    case PendingSubmitVerdict::Stale:
                         LOG_WARNING << "[BTC-SUBMIT] STALE: block "
                                     << it->first.GetHex().substr(0, 16)
                                     << " height=" << it->second.height
-                                    << " pending " << age_s
-                                    << "s — bitcoind likely rejected";
-                        it = pending_submits->erase(it);
-                    } else {
-                        ++it;
+                                    << " pending " << age.count()
+                                    << "s, height not on HeaderChain — bitcoind likely rejected";
+                        break;
                     }
+                    it = pending_submits->erase(it);
                 }
             }
             if (auto self = weak_warn.lock()) (*self)();
@@ -1859,8 +1962,11 @@ int main(int argc, char* argv[])
     // Wiring bitcoind P2P inv_tx → mempool.add_tx is a follow-up phase
     // (current LTC integration uses RPC getrawmempool which we deliberately
     // don't have in embedded mode).
-    btc::coin::Mempool mempool;
     mempool.set_utxo(&utxo_cache);
+    // The view is set before the work source is built, and required: a
+    // template selection that ever finds none is coinbase-only (logged once),
+    // never txs whose inputs and sigops it cannot check.
+    mempool.set_require_utxo(true);
 
     // ── Mempool wiring (Phase 10c) ────────────────────────────────────────
     //
@@ -1876,11 +1982,15 @@ int main(int argc, char* argv[])
     // UTXOs into view, so fees of previously-unknown txs become resolvable.
     // The full_block hook below drives this revalidation each tip change.
     coin_node.new_tx.subscribe(
-        [&mempool, &utxo_cache](const btc::coin::Transaction& tx) {
+        [&mempool, &utxo_cache, relay_daemon_key](const btc::coin::Transaction& tx) {
             // The Transaction → MutableTransaction round-trip is required
             // because Mempool::add_tx takes the mutable variant (matches the
             // pattern used by btc::coin::TemplateBuilder).
             btc::coin::MutableTransaction mtx(tx);
+            // With --bitcoind its connection is the only source of new_tx (the
+            // coin peer pool is built only without it, and notes its own
+            // peers): the configured local daemon, the protected peer.
+            btc::coin::note_daemon_tx(mempool, mtx, relay_daemon_key);
             (void)mempool.add_tx(mtx, &utxo_cache);
         });
 
@@ -2000,6 +2110,11 @@ int main(int argc, char* argv[])
     if (node_owner_fee > 0.0 && !node_owner_address.empty()) {
         auto owner_script = core::address_to_script(node_owner_address);
         if (!owner_script.empty()) {
+            if (btc::v35_share_address_for_script(
+                    owner_script, btc::v35_address_net(btc::PoolConfig::is_testnet)).empty())
+                LOG_WARNING << "[run] --node-owner-address '" << node_owner_address
+                            << "' has no V35 share form: while this node mints V35 shares "
+                               "the fee's jobs are held (use a base58 or a bech32 P2WPKH address)";
             work_source->set_node_owner_fee(node_owner_fee, std::move(owner_script));
             LOG_INFO << "[run] node-owner fee ARMED: " << node_owner_fee
                      << "% -> " << node_owner_address;
@@ -2103,6 +2218,52 @@ int main(int argc, char* argv[])
             }
         });
 
+    // V35 author outputs: the payouts generate_share_transaction rebuilds for
+    // the share (btc::compute_v35_payouts), the finder keyed by the address
+    // string create_local_share_v35 writes; nullopt when the authored share
+    // is V36 (the PPLNS map above runs).
+    work_source->set_v35_outputs_fn(
+        [p2p_node_raw, auto_ratchet, ws = work_source.get()](
+                       const uint256& prev_share_hash,
+                       const uint256& block_target,
+                       uint64_t subsidy,
+                       const std::vector<unsigned char>& payout_script)
+        -> std::optional<btc::stratum::BTCWorkSource::V35JobOutputs>
+        {
+            if (!p2p_node_raw) return std::nullopt;
+            auto guard = p2p_node_raw->read_tracker();
+            if (!guard) {
+                // The version last minted decides: a V35 job waits for the
+                // sharechain (the job is held), a V36 one takes the map path.
+                if (auto_ratchet->mint_version_peek() < 36)
+                    throw std::runtime_error("the sharechain is busy");
+                return std::nullopt;
+            }
+            auto [share_version, desired_ver] =
+                auto_ratchet->get_share_version(*guard, prev_share_hash);
+            if (share_version >= 36) return std::nullopt;
+            btc::stratum::BTCWorkSource::V35JobOutputs out;
+            out.donation_script = btc::PoolConfig::get_donation_script(share_version);
+            ws->set_donation_script(out.donation_script);
+            const std::string addr = btc::v35_share_address_for_script(
+                payout_script, btc::v35_address_net(btc::PoolConfig::is_testnet));
+            if (addr.empty())
+                throw std::invalid_argument("the payout address has no V35 share form");
+            auto v35 = btc::compute_v35_payouts(*guard, prev_share_hash, block_target, subsidy,
+                                                btc::v35_weight_key(addr),
+                                                /*padding_bugfix=*/share_version >= 35);
+            out.payouts = std::move(v35.payouts);
+            out.donation_amount = v35.donation_amount;
+            return out;
+        });
+
+    // The version this node mints: below 36, a login a V35 share cannot
+    // carry is refused at mining.authorize (the hook above would hold its
+    // every job).
+    work_source->set_author_version_fn([auto_ratchet]() -> int64_t {
+        return auto_ratchet->mint_version_peek();
+    });
+
     work_source->set_ref_hash_fn(
         [p2p_node_raw, auto_ratchet, donation_u16, &merged_configs,
          ws_bits = work_source.get()](const uint256& prev_share_hash,
@@ -2112,7 +2273,8 @@ int main(int argc, char* argv[])
                        bool segwit_active,
                        const std::vector<uint256>& txid_merkle_branches,
                        const uint256& witness_root,
-                       const std::vector<unsigned char>& mci_blob)
+                       const std::vector<unsigned char>& mci_blob,
+                       const btc::stratum::BTCWorkSource::MergedScripts& merged_scripts)
         -> core::stratum::RefHashResult
         {
             // Phase 12 contract: produce both the ref_hash AND the full
@@ -2147,9 +2309,7 @@ int main(int argc, char* argv[])
             p.timestamp           = timestamp;
             // p.bits / p.max_bits set below from compute_share_target
 
-            // Pubkey extract — MUST mirror create_local_share_v35
-            // (share_check.hpp:2230-2242) so the address string the mint
-            // freezes into the share equals the one this ref_hash commits to.
+            // Pubkey extract (the V36 share's pubkey_hash / pubkey_type):
             // P2PKH  (25B): 76 a9 14 <20> 88 ac -> type 0
             // P2SH   (23B): a9 14 <20> 87        -> type 2
             // P2WPKH (22B): 00 14 <20>           -> type 1
@@ -2169,10 +2329,12 @@ int main(int argc, char* argv[])
                 std::memcpy(p.pubkey_hash.begin(), payout_script.data(), 20);
             }
             // V35 shares serialize the ADDRESS string (VarStr), not the
-            // pubkey_hash — populate it with the SAME derivation the mint
-            // uses (share_check.hpp:2242). Leaving it empty made the
-            // template ref_hash diverge from attempt_verify's recompute.
-            p.address = btc::pubkey_hash_to_address(p.pubkey_hash, p.pubkey_type);
+            // pubkey_hash: the string create_local_share_v35 writes
+            // (v35_share_address_for_script), so the template ref_hash equals
+            // attempt_verify's recompute. A payout without a V35 address form
+            // gets no V35 job (BTCWorkSource holds it).
+            p.address = btc::v35_share_address_for_script(
+                payout_script, btc::v35_address_net(btc::PoolConfig::is_testnet));
 
             // Segwit (v33+): the frozen ref serializes segwit_data (txid
             // merkle branches + wtxid merkle root) for segwit-active share
@@ -2341,11 +2503,11 @@ int main(int argc, char* argv[])
                         p.merged_coinbase_info.clear();
                     }
                 }
-                // Same deterministic effective payout script the mint commits
-                // (create_local_share :2000-2001), so ref.merged_addresses ==
-                // share.m_merged_addresses byte-for-byte.
+                // The job's named NMC address over the same effective payout
+                // script the mint commits (create_share_fn below), so
+                // ref.merged_addresses == share.m_merged_addresses byte-for-byte.
                 p.merged_addresses =
-                    btc::merged_addr_entries(merged_configs, payout_script);
+                    btc::merged_addr_entries(merged_configs, payout_script, merged_scripts);
                 result.merged_payout_hash          = p.merged_payout_hash;
                 result.frozen_merged_coinbase_info = mci_blob;
             }
@@ -2376,54 +2538,58 @@ int main(int argc, char* argv[])
     // standup). null absent --merged => this whole block is skipped => the BTC
     // coinbase is byte-identical to today.
     if (mm_manager) {
-        mm_manager->set_payout_provider(
-            [p2p_node_raw](uint32_t chain_id, uint64_t coinbase_value)
-            -> std::vector<std::pair<std::vector<unsigned char>, uint64_t>>
+        // Operator rules for the NMC coinbase split (2026-11-27/-29), node-local:
+        //   - while the version policy mints V35 shares (no merged_coinbase_info),
+        //     a share voting < 36 earns NMC weight at its own BTC payout key
+        //     (set_pre_v36_parent_key_payouts, enabled with --merged only);
+        //     from V36 on the split is the canonical one; named NMC addresses
+        //     count from V36 shares on, which can carry them;
+        //   - a P2SH BTC key with no NMC address of its own is paid half to the
+        //     node owner's NMC script, half to the donation, never as the same
+        //     P2SH (c2pool/merged/aux_p2sh_split.hpp). The owner's NMC script is
+        //     the --node-owner-address key as an NMC P2PKH when it is a BTC
+        //     P2PKH/P2WPKH, else none (that half goes to the donation).
+        if (p2p_node_raw)
+            p2p_node_raw->tracker().set_pre_v36_parent_key_payouts(true);
+        auto nmc_p2sh_split = std::make_shared<c2pool::merged::AuxP2shSplit>();
         {
-            if (!p2p_node_raw) return {};
-            auto best = p2p_node_raw->best_share_hash();
-            if (best.IsNull()) return {};
-            auto guard = p2p_node_raw->read_tracker();
-            if (!guard) return {};
-            auto& tracker = *guard;
-            if (!tracker.chain.contains(best)) return {};
-            // Aux block_target = parent block target (p2pool: from the best
-            // share's min_header bits), NOT the share target.
-            uint256 block_target;
-            tracker.chain.get(best).share.invoke([&](auto* s) {
-                block_target = chain::bits_to_target(s->m_min_header.m_bits);
-            });
-            // The aux coinbase's donation and PPLNS remainder: the single
-            // P2PKH key whatever the parent share version
-            // (merged_donation.hpp); the BTC coinbase keeps its own
-            // version-dependent donation.
-            const auto& donation_script = c2pool::merged::merged_donation_script();
-            std::map<std::vector<unsigned char>, uint64_t> payouts_map;
-            try {
-                payouts_map = tracker.get_merged_expected_payouts(
-                    best, block_target, coinbase_value, chain_id,
-                    donation_script, {}, {});
-            } catch (const std::exception& e) {
-                LOG_WARNING << "[BTC-MM] get_merged_expected_payouts threw: "
-                            << e.what();
-                return {};
-            }
-            std::vector<std::pair<std::vector<unsigned char>, uint64_t>> result;
-            result.reserve(payouts_map.size());
-            for (auto& [script, amount] : payouts_map)
-                if (amount >= 1) result.emplace_back(script, amount);
-            std::sort(result.begin(), result.end());
-            return result;
-        });
-        // Fresh aux tip / commitment -> repush stratum jobs so miners never mine
-        // a stale aux commitment (a stale commitment => any NMC block found is
-        // orphaned). refresh_aux_work posts this on the io_context.
-        mm_manager->set_on_work_changed(
-            [ws = work_source.get()]() { ws->bump_work_generation(); });
-        // Provider is live now; force the first rebuild so the commitment is
-        // populated on the next job build (refresh_aux_work otherwise rebuilds
-        // only on aux-tip change; build_connection_coinbase also honours this).
-        mm_manager->mark_pplns_dirty();
+            std::string owner_src;
+            nmc_p2sh_split->owner_script = c2pool::merged::aux_owner_script(
+                "NMC", node_owner_address, /*owner_aux_address=*/"",
+                btc::address_acceptance(testnet, regtest), testnet, regtest, owner_src);
+            std::vector<unsigned char> owner_parent;
+            if (!node_owner_address.empty()
+                && core::classify_address_for_coin(node_owner_address, btc::address_acceptance(testnet, regtest),
+                                                   owner_parent) == core::AddressCoinMatch::Own
+                && c2pool::merged::is_p2sh_script(owner_parent))
+                nmc_p2sh_split->owner_parent_script = std::move(owner_parent);
+            LOG_INFO << "[BTC-MM] NMC owner script for the P2SH split: "
+                     << (nmc_p2sh_split->owner_script.empty()
+                             ? std::string("none, the donation")
+                             : HexStr(std::span<const unsigned char>(nmc_p2sh_split->owner_script.data(),
+                                                                     nmc_p2sh_split->owner_script.size())))
+                     << " (" << owner_src << ")";
+        }
+        // The provider (impl/btc/coin/nmc_payouts.hpp, KAT-driven): the NMC
+        // split at the best share, the operator's V35 rules while the version
+        // policy mints V35 (AutoRatchet::mint_version_peek), else canonical;
+        // the aux donation and PPLNS remainder go to the single P2PKH key
+        // (merged_donation_script), the BTC coinbase keeping its own
+        // version-dependent donation. A fresh aux tip or commitment re-pushes
+        // stratum jobs (a stale commitment would orphan any NMC block found).
+        btc::wire_nmc_merged_payouts(
+            mm_manager.get(), p2p_node_raw,
+            [auto_ratchet]() { return auto_ratchet->mint_version_peek(); },
+            std::shared_ptr<const c2pool::merged::AuxP2shSplit>(nmc_p2sh_split), work_source.get());
+        // A change of the minted version (the V35 -> V36 flip) re-splits NMC
+        // at the next merged-mining poll; a best-share change does too
+        // (btc::with_nmc_resplit on the node's hook, below).
+        auto_ratchet->set_on_mint_version_changed(
+            [mm = mm_manager.get()]() { mm->mark_pplns_dirty(); });
+        // A best-share change re-splits NMC with or without the dashboard
+        // (--http): the node's hook is bound here, and the HTTP block below
+        // replaces it with the same re-split chained to the dashboard refresh.
+        p2p_node_raw->set_on_best_share_changed(btc::with_nmc_resplit({}, mm_manager.get()));
         LOG_INFO << "[BTC-MM] payout provider + work-change hook wired ("
                  << mm_manager->chain_count() << " aux chain(s))";
     }
@@ -2455,7 +2621,8 @@ int main(int argc, char* argv[])
         [p2p_node_raw, auto_ratchet, &template_capture, &merged_configs, donation_u16](const std::vector<unsigned char>& full_coinbase,
                        const std::vector<uint8_t>&        header_80b,
                        const core::stratum::JobSnapshot&  job,
-                       const std::vector<unsigned char>& payout_script)
+                       const std::vector<unsigned char>& payout_script,
+                       const btc::stratum::BTCWorkSource::MergedScripts& merged_scripts)
         -> uint256
         {
             if (!p2p_node_raw || header_80b.size() != 80) {
@@ -2572,7 +2739,7 @@ int main(int argc, char* argv[])
             // (verify_merged_coinbase_commitment passes). Empty absent --merged
             // => v35 byte-for-byte.
             std::vector<btc::MergedAddressEntry> merged_addrs =
-                btc::merged_addr_entries(merged_configs, payout_script);
+                btc::merged_addr_entries(merged_configs, payout_script, merged_scripts);
             try {
                 share_hash = btc::create_local_share(
                     p2p_node_raw->tracker(),
@@ -2672,7 +2839,8 @@ int main(int argc, char* argv[])
     // the connect-authoritative dual path — closing the silent won-block DROP.
     //
     // THREADING: m_on_block_found fires on the COMPUTE thread (think()'s single
-    // m_think_pool thread) while it holds m_tracker_mutex EXCLUSIVELY, so the
+    // m_think_pool thread), or on the io thread for an own share, while that
+    // thread holds m_tracker_mutex EXCLUSIVELY, so the
     // field/gentx providers read tracker().chain DIRECTLY and must NOT take
     // read_tracker() (self-deadlock). The two network sinks (NodeP2P relay,
     // NodeRPC submitblock) are single-thread-confined to the io_context, so each
@@ -2728,7 +2896,17 @@ int main(int argc, char* argv[])
             /*template_other_txs_fn=*/
             btc::coin::make_template_other_txs_fn(template_capture.provider()));
 
-        p2p_node_raw->tracker().m_on_block_found = btc::coin::make_on_block_found(
+        // Found-block relay: the tracker fires its found-block hook only for a
+        // share whose header bits are the bits this header chain computes for
+        // its parent (ShareTracker::fire_block_found_checked). The rebuilt
+        // block is checked once more before either arm: its header must hash
+        // to the share, carry those bits and meet their target
+        // (make_won_block_relay_check).
+        btc::bind_found_block_oracle(p2p_node_raw->tracker(), header_chain);
+        reconstruct = btc::coin::with_relay_check(
+            std::move(reconstruct), btc::make_won_block_relay_check(p2p_node_raw->tracker()));
+
+        p2p_node_raw->tracker().set_on_block_found(btc::coin::make_on_block_found(
             /*reconstruct=*/std::move(reconstruct),
             /*relay_p2p=*/[&ioc, coin = &coin_node, pool = &coin_pool](
                               const std::vector<unsigned char>& block_bytes)
@@ -2757,7 +2935,7 @@ int main(int argc, char* argv[])
                 // Forward to the dashboard/verdict producer once it is bound
                 // (below, under --http). No-op while unbound. Telemetry only.
                 if (*found_block_report) (*found_block_report)(sh, bytes, hex);
-            });
+            }));
     }
     LOG_INFO << "[BTC] won-block dispatch WIRED: m_on_block_found -> faithful"
              << " reconstruct (share fields + SSOT gentx + captured template txs)"
@@ -2870,17 +3048,103 @@ int main(int argc, char* argv[])
             []() { return c2pool::config_endpoint::resolved_config_json(); },
             []() { return c2pool::config_endpoint::catalog_schema_json(); });
         mi->set_io_context(&ioc);
-        web_server->set_stratum_port(stratum_port);
+        // set_stratum_port(0), not stratum_port: this node binds its OWN
+        // core::StratumServer on stratum_port (above, fed by BTCWorkSource).
+        // A nonzero port here makes WebServer::start() build a second
+        // StratumServer on the same port (start_stratum_server), served by
+        // the MiningInterface instead of BTCWorkSource: its bind fails where
+        // a listening port cannot be shared, and listens beside the first
+        // where SO_REUSEADDR lets it (Windows), taking miners at random. As
+        // bip110/dash/dgb/bch do. The call stays: the WebServer ctor defaults
+        // its stratum port to http_port+10. The worker port /node_info shows
+        // is set_worker_port below.
+        web_server->set_stratum_port(0);
         // Advertise this node's REAL runtime ports on /node_info (was reporting
         // the LTC-template defaults 9327/9326): stratum bind -> worker_port,
         // sharechain listen (--sharechain-port aware, 9333 default) -> p2p_port.
         mi->set_worker_port(stratum_port);
+        // /local_stats: jobs refused because their block would pass the
+        // weight or sigop limit (chained after any coin metrics already set).
+        {
+            auto prev_metrics = mi->coin_metrics_fn();
+            std::weak_ptr<btc::stratum::BTCWorkSource> weak_ws = work_source;
+            mi->set_coin_metrics_fn([prev_metrics, weak_ws]() {
+                nlohmann::json out = prev_metrics ? prev_metrics() : nlohmann::json::object();
+                if (!out.is_object())
+                    out = nlohmann::json::object();
+                if (auto ws = weak_ws.lock()) {
+                    out["jobs_refused_oversize"] = ws->jobs_refused_oversize();
+                    out["jobs_refused_unmeasured"] = ws->jobs_refused_unmeasured();
+                    out["submits_refused_extranonce"] = ws->submits_refused_extranonce();
+                }
+                return out;
+            });
+        }
         mi->set_p2p_port(effective_p2p_port);
 
         // PA/PB: surface the merged-mining manager on the dashboard /merged
         // endpoints (mirror main_ltc :6251). null absent --merged.
         if (mm_manager)
             web_server->set_merged_mining_manager(mm_manager.get());
+
+        // Found NMC blocks: recorded and verified as main_ltc does its merged
+        // finds. The stratum submit wraps the aux submit in a MergedSubmitScope
+        // (the record's miner, share and BTC parent); the manager reports each
+        // block it submitted (record_merged_found_block); the record is then
+        // confirmed or orphaned against the embedded NMC header chain
+        // (aux_verdict), and its luck runs against the NMC difficulty.
+        if (mm_manager) {
+            mm_manager->set_on_merged_block_found(
+                [mi](const std::string& symbol, int height, const std::string& block_hash,
+                     bool accepted, uint64_t coinbase_value) {
+                    mi->record_merged_found_block(symbol, height, block_hash, accepted, coinbase_value);
+                });
+            work_source->set_merged_submit_scope_fn(
+                [mi](const btc::stratum::BTCWorkSource::MergedSubmitInfo& info,
+                     const std::function<void()>& submit) {
+                    core::MiningInterface::MergedSubmitContext ctx;
+                    ctx.parent_hash      = info.parent_hash;
+                    ctx.parent_prev_hash = info.parent_prev_hash;
+                    ctx.miner            = info.miner;
+                    ctx.miner_script     = info.miner_script;
+                    ctx.share_hash       = info.share_hash;
+                    core::MiningInterface::MergedSubmitScope scope(std::move(ctx));
+                    submit();
+                });
+            if (nmc_chain) {
+                const auto* hc = nmc_chain.get();
+                mi->add_chain_block_difficulty_lookup("NMC",
+                    [hc](const std::string& hash_hex) -> double {
+                        uint256 h;
+                        h.SetHex(hash_hex);
+                        auto e = hc->get_header(h);
+                        if (!e) return 0.0;
+                        return chain::target_to_difficulty(chain::bits_to_target(e->header.m_bits));
+                    });
+                ltc::coin::found_block::ChainView view;
+                view.height_of = [hc](const uint256& hh) -> std::optional<uint32_t> {
+                    auto e = hc->get_header(hh);
+                    if (!e) return std::nullopt;
+                    return e->height;
+                };
+                view.hash_at = [hc](uint32_t hh) -> std::optional<uint256> {
+                    auto e = hc->get_header_by_height(hh);
+                    if (!e) return std::nullopt;
+                    return e->block_hash;
+                };
+                view.tip_height = [hc]() { return hc->height(); };
+                view.has_tip = [hc]() { return hc->tip().has_value(); };
+                mi->add_chain_verify_fn("NMC", [view, mi](const std::string& hash_hex) -> int {
+                    uint256 h;
+                    h.SetHex(hash_hex);
+                    std::optional<uint32_t> found_height;
+                    for (const auto& b : mi->get_found_blocks())
+                        if (b.hash == hash_hex && b.height > 0)
+                            found_height = static_cast<uint32_t>(b.height);
+                    return ltc::coin::found_block::aux_verdict(view, h, found_height);
+                });
+            }
+        }
 
         // Cross-coin dashboard parity: serve the shared refined web-static
         // dashboard over --http (btc.voidbind, same UI as LTC/DASH). This lane
@@ -3056,13 +3320,8 @@ int main(int argc, char* argv[])
              halving = chain_params.subsidy_halving_interval, testnet, last_payouts]()
             -> nlohmann::json {
                 if (!p2p_node_raw) return nlohmann::json::object();
-                // best_share_hash() takes its OWN try-shared-lock; read it BEFORE
-                // read_tracker() so we never re-enter the same shared_mutex from a
-                // thread already holding it (the nested-acquire hazard the DASH
-                // lane calls out at main_dash.cpp).
-                const uint256 best = p2p_node_raw->best_share_hash();
                 const uint32_t tip = header_chain.height();
-                if (best.IsNull() || tip == 0) return nlohmann::json::object();
+                if (tip == 0) return nlohmann::json::object();
                 // Difficulty epoch bits: GBT block bits when a stratum session has
                 // built work; on a zero-rig relay that never built any, fall back
                 // to the header follower's own tip bits.
@@ -3074,6 +3333,10 @@ int main(int argc, char* argv[])
                     std::lock_guard<std::mutex> l(last_payouts->m);
                     return last_payouts->j;
                 }
+                // The guard above holds the tracker lock: elect under it
+                // (best_share_hash() would take the shared lock again).
+                const uint256 best = p2p_node_raw->best_share_hash(guard);
+                if (best.IsNull()) return nlohmann::json::object();
                 auto [ver, dv] = auto_ratchet->get_share_version(*guard, best);
                 (void)dv;
                 auto out = btc::dashboard::pplns_payouts_current(
@@ -3097,8 +3360,9 @@ int main(int argc, char* argv[])
         // Locking: each feeder copies what it needs under ONE read_tracker()
         // guard (a try-lock; busy -> the last document served, or the
         // not-found error for a share lookup) and builds the JSON after the
-        // guard is released. current_pplns() and get_found_blocks() take their
-        // own locks, so they run before the guard, never inside it.
+        // guard is released. current_pplns(), get_found_blocks() and the
+        // stratum worker list take their own locks, so they run before the
+        // guard, never inside it.
         struct LastDoc { std::mutex m; nlohmann::json j = nlohmann::json::object(); };
         auto found_share_hashes = [mi]() {
             std::vector<std::string> out;
@@ -3111,10 +3375,17 @@ int main(int argc, char* argv[])
         };
         auto last_window = std::make_shared<LastDoc>();
         mi->set_sharechain_window_fn(
-            [p2p_node_raw, mi, current_pplns, found_share_hashes, last_window, testnet]()
+            [p2p_node_raw, mi, ws = work_source.get(), current_pplns, found_share_hashes,
+             last_window, testnet]()
             -> nlohmann::json {
             auto cur = current_pplns();
             const auto found = found_share_hashes();
+            // This node's stratum workers: the address each one logged in with.
+            std::vector<std::string> worker_addresses;
+            if (ws) {
+                for (const auto& [session, worker] : ws->snapshot_stratum_workers())
+                    worker_addresses.push_back(worker.username);
+            }
             core::sharechain_views::ChainSnapshot snap;
             {
                 auto guard = p2p_node_raw->read_tracker();
@@ -3125,15 +3396,15 @@ int main(int argc, char* argv[])
                 snap = btc::dashboard::window_snapshot(*guard);
             }
 
-            std::string my_address;
-            if (mi && !mi->get_payout_address().empty()) {
-                auto script = core::address_to_script(mi->get_payout_address());
-                if (!script.empty())
-                    my_address = core::sharechain_views::script_address(script, testnet);
-            }
+            // The addresses the dashboard marks as this node's: my_address is
+            // the payout address; my_addresses is the payout address and every
+            // stratum worker's address, each written as the rows write "m".
+            const std::string payout = mi ? mi->get_payout_address() : std::string{};
             const std::string fee_hash160 = mi ? mi->get_node_fee_hash160() : std::string{};
             nlohmann::json result = core::sharechain_views::window_json(
-                snap, btc::PoolConfig::chain_length(), my_address, fee_hash160, found, testnet);
+                snap, btc::PoolConfig::chain_length(),
+                btc::explorer::window_address(payout, testnet), fee_hash160, found, testnet);
+            btc::explorer::write_self_addresses(result, payout, worker_addresses, testnet);
 
             // Attach the pool-wide PPLNS split so the "Current Payouts" card and
             // the per-share treemap have a present, honest source (parity with
@@ -3161,9 +3432,13 @@ int main(int argc, char* argv[])
         // /sharechain/delta.
         mi->mark_last_cache_tip_driven();
         // The tip-driven caches (this window, the sharechain stats) refresh on
-        // a best-share change. The node calls this on its IO thread with no
-        // tracker lock held; p2p_node is torn down before web_server.
-        p2p_node_raw->set_on_best_share_changed([mi]() { mi->refresh_tip_sensitive_caches(); });
+        // a best-share change, and with --merged NMC the NMC split is marked
+        // dirty so the next merged-mining poll rebuilds the NMC block at the
+        // new best share (btc::with_nmc_resplit). The node calls this on its
+        // IO thread with no tracker lock held; p2p_node is torn down before
+        // web_server, and the hook is unbound before mm_manager is.
+        p2p_node_raw->set_on_best_share_changed(btc::with_nmc_resplit(
+            [mi]() { mi->refresh_tip_sensitive_caches(); }, mm_manager.get()));
 
         auto last_tip = std::make_shared<std::optional<core::SharechainTip>>();
         auto last_tip_mutex = std::make_shared<std::mutex>();
@@ -3370,6 +3645,31 @@ int main(int argc, char* argv[])
         // Bridge the stratum worker registry (bitAXE sessions register on the
         // BTCWorkSource, which was never wired to the WebServer → /local_stats
         // showed "No miners connected" while rigs were live).
+        // With --http: the read-only /api/explorer for explorer.py --coin btc
+        // --c2pool, answering direct local requests only; --no-explorer leaves
+        // it answering 404.
+        if (explorer_enabled) {
+            btc::coin::install_explorer_api(*mi, header_chain, utxo_db, mempool,
+                btc::coin::explorer_chain_params(testnet, testnet4, regtest));
+            // The bodies getblock serves: every received block within
+            // EXPLORER_DEPTH of the header tip (one off the best chain or a
+            // repeat too). Subscribed here, after the work bump, and only
+            // while the API is served.
+            auto retention = std::make_shared<btc::coin::ExplorerRetention>(utxo_db);
+            coin_node.full_block.subscribe(
+                [retention, &header_chain](const btc::coin::BlockType& block)
+                {
+                    retention->on_block(
+                        [&header_chain](const uint256& id) -> std::optional<uint32_t> {
+                            auto e = header_chain.get_header(id);
+                            if (!e) return std::nullopt;
+                            return e->height;
+                        },
+                        header_chain.height(), block);
+                });
+            LOG_INFO << "[BTC-POOL] Explorer API on (direct local requests only): /api/explorer, "
+                     << btc::coin::EXPLORER_DEPTH << " block bodies kept";
+        }
         mi->set_stratum_workers_fn([ws = work_source.get()]() {
             return ws ? ws->snapshot_stratum_workers()
                       : std::map<std::string, core::stratum::WorkerInfo>{};
@@ -3380,6 +3680,11 @@ int main(int argc, char* argv[])
             for (auto& [id, w] : ws->snapshot_stratum_workers()) total += w.hashrate;
             return total;
         });
+        // The local-hashrate graph reads the stratum RateMonitor's windowed
+        // per-user rates (as main_dash.cpp does), so it falls to zero when
+        // sessions stay connected but stop submitting. Display only.
+        if (auto* ss = stratum_server_for_shutdown.get())
+            mi->set_local_rates_fn([ss]() { return ss->get_local_rates(); });
         // Best Share card: every accepted pseudoshare's achieved difficulty
         // (the stratum session reports it to the work source, which had no
         // sink, so the card stayed empty with rigs hashing). The card's hash
@@ -3484,9 +3789,9 @@ int main(int argc, char* argv[])
         // PRODUCER. The reconstructed parent block bytes carry the 80-byte header
         // first; the block IDENTITY hash is SHA256d(header) -- the same key the
         // embedded HeaderChain and bitcoind getblockheader answer on.
-        // This runs for every verified share of any member that meets the
-        // block target, one learned long after its block was found included:
-        // the row takes the block's own nTime, nBits, BIP34 height and
+        // This runs for a verified share of any member whose block the tracker
+        // relays (ShareTracker::fire_block_found_checked), one learned some
+        // blocks after its block was found included: the row takes the block's own nTime, nBits, BIP34 height and
         // coinbase value (btc::dashboard::row_from_won_block), not the clock,
         // the tip or the template at record time. What the block does not
         // say falls back: a coinbase without a BIP34 push takes the header
@@ -3783,6 +4088,9 @@ int main(int argc, char* argv[])
     LOG_INFO << "[BTC] Shutting down...";
     // #995/#1155: unbind the found-block reporter before mi/web_server die.
     if (found_block_report) *found_block_report = nullptr;
+    if (mm_manager) mm_manager->set_on_merged_block_found(nullptr);
+    // The ratchet's mint-version hook marks mm_manager dirty.
+    if (auto_ratchet) auto_ratchet->set_on_mint_version_changed(nullptr);
     if (pool_late_connect) *pool_late_connect = nullptr;
     // The dashboard's best-share refresh holds `mi` too.
     if (p2p_node) p2p_node->set_on_best_share_changed(nullptr);

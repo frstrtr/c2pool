@@ -81,6 +81,10 @@ void Legacy::HANDLER(addrs)
 
 void Legacy::HANDLER(addrme)
 {
+    // One-link records: the link's first addrme is its node's listen address
+    // (a later one may be a relayed loopback peer's).
+    ::pool::link::on_addrme(m_link_records, peer, msg->m_port);
+
     // #1716 (sibling half of #882): the loopback HOST address, not the loopback
     // NETWORK address. The BCH canonical, p2poolBCH p2p.py:267 (@6603b79),
     // compares `host == 127.0.0.1`, and so does the Actual generation
@@ -188,12 +192,18 @@ void Legacy::HANDLER(shares)
                 if constexpr (requires { obj->m_tx_info; })
                 for (auto tx_hash : obj->m_tx_info.m_new_transaction_hashes)
                 {
-                    auto it = m_known_txs.find(tx_hash);
-                    if (it != m_known_txs.end())
+                    // The compute thread's cap eviction erases concurrently.
+                    bool known = false;
                     {
-                        txs.emplace_back(it->second);
+                        std::lock_guard<std::mutex> known_lk(m_known_txs_mutex);
+                        auto it = m_known_txs.find(tx_hash);
+                        if (it != m_known_txs.end())
+                        {
+                            txs.emplace_back(it->second);
+                            known = true;
+                        }
                     }
-                    else
+                    if (!known)
                     {
                         LOG_WARNING << "Peer referenced unknown transaction " << tx_hash.ToString();
                     }
@@ -320,10 +330,32 @@ void Legacy::HANDLER(remember_tx)
             continue;
         }
 
-        auto it = m_known_txs.find(tx_hash);
-        if (it != m_known_txs.end())
+        // The compute thread's cap eviction erases concurrently: charge the
+        // peer under the lock, act on the cap after it.
+        bool known = false;
         {
-            peer->m_remembered_txs.insert_or_assign(tx_hash, it->second);
+            std::lock_guard<std::mutex> known_lk(m_known_txs_mutex);
+            auto it = m_known_txs.find(tx_hash);
+            if (it != m_known_txs.end())
+            {
+                // p2pool parity: charge the packed size and drop the peer over cap.
+                peer->remember_tx(tx_hash, it->second,
+                                  static_cast<std::int64_t>(pack(it->second).size()));
+                known = true;
+            }
+        }
+        if (known)
+        {
+            if (peer->remembered_txs_over_cap())
+            {
+                LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
+                            << " exceeded remembered_txs cap ("
+                            << peer->m_remembered_txs_size << " > "
+                            << bch::Peer::MAX_REMEMBERED_TXS_SIZE
+                            << " bytes) — disconnecting";
+                close_connection(peer->addr());
+                return;
+            }
         }
         else
         {
@@ -345,8 +377,20 @@ void Legacy::HANDLER(remember_tx)
         }
 
         coin::Transaction full_tx(tx);
-        peer->m_remembered_txs.insert_or_assign(tx_hash, full_tx);
+        peer->remember_tx(tx_hash, full_tx, static_cast<std::int64_t>(packed.size()));
+        if (peer->remembered_txs_over_cap())
+        {
+            LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
+                        << " exceeded remembered_txs cap ("
+                        << peer->m_remembered_txs_size << " > "
+                        << bch::Peer::MAX_REMEMBERED_TXS_SIZE
+                        << " bytes) — disconnecting";
+            close_connection(peer->addr());
+            return;
+        }
 
+        // reconstruct_won_block reads m_known_txs on the compute thread.
+        std::lock_guard<std::mutex> known_lk(m_known_txs_mutex);
         if (!m_known_txs.contains(tx_hash))
         {
             m_known_txs.emplace(tx_hash, std::move(full_tx));
@@ -359,7 +403,7 @@ void Legacy::HANDLER(forget_tx)
 {
     for (auto tx_hash : msg->m_tx_hashes)
     {
-        peer->m_remembered_txs.erase(tx_hash);
+        peer->forget_tx(tx_hash);
     }
 }
 

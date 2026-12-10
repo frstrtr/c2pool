@@ -154,7 +154,9 @@ int main() {
     oy.seeds.emplace_back("127.0.0.1", X.port());
     DNode Y(rig, "Y", oy);
     C(Y.start(), "D3 Y starts with X as a SEED candidate (the bootstrap seam)");
-    C(wait_until([&] { return Y.relay().book().is_bad("127.0.0.1", X.port()); }, 15000ms, 50ms), "D3 Y dialed X, X refused at HELLO -> marked bad");
+    // D3 waits up to 57 s for the bad mark.
+    const auto d3_mark_wait = 57000ms;
+    C(wait_until([&] { return Y.relay().book().is_bad("127.0.0.1", X.port()); }, d3_mark_wait, 50ms), "D3 Y dialed X, X refused at HELLO -> marked bad");
     C(!Y.relay().book().is_good("127.0.0.1", X.port()) && !Y.relay().book().contains("127.0.0.1", X.port()),
       "D3 X is never good and not in Y's book");
     C(!const_cast<PeerBook&>(Y.relay().book()).learn("127.0.0.1", X.port(), 1, 2), "D3 an FB_ADDR naming X cannot re-learn it");

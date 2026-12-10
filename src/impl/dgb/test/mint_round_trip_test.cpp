@@ -24,11 +24,15 @@
 // (kat_params); everything else is the production path.
 // ---------------------------------------------------------------------------
 
+#include <impl/dgb/coin/job_tx_set.hpp>
 #include <impl/dgb/conn_job_producer.hpp>
 #include <impl/dgb/coin/aux_doge_payout_provider.hpp>
 #include "doge_backend_fixture.hpp"
+#include "oracle_txset.hpp"
 #include <impl/dgb/run_loop_mint.hpp>
 #include <impl/dgb/coin/reconstruct_closure.hpp>
+#include <impl/dgb/coin/template_capture.hpp>
+#include <impl/dgb/coin/template_other_txs.hpp>
 #include <impl/dgb/share.hpp>
 #include <impl/dgb/share_check.hpp>
 #include <impl/dgb/share_tracker.hpp>
@@ -57,6 +61,7 @@
 #include <shared_mutex>
 #include <span>
 #include <string>
+#include <cstring>
 #include <type_traits>
 #include <vector>
 
@@ -138,6 +143,8 @@ struct RtRig {
     dgb::stratum::DGBWorkSource::JobBlock last_block;   // what the producer was handed
     std::string tip_bits = "1b0404cb";                   // the template's block bits
     Bytes won_block;                                     // the last won block sent
+    nlohmann::json gbt_transactions = nlohmann::json::array();   // digibyted's body
+    std::optional<uint64_t> gbt_coinbasevalue;
     Bytes last_payout;                                   // what the producer was handed
     std::vector<std::pair<uint32_t, Bytes>> last_merged;
     uint256 minted;
@@ -153,7 +160,10 @@ struct RtRig {
         hc.set_base_height(kRtBlockHeight);
         ws = std::make_unique<dgb::stratum::DGBWorkSource>(hc, mempool, false, submit, kRtSubsidy);
         ws->set_gbt_tip_fn([this]() -> std::optional<dgb::stratum::DGBWorkSource::GbtTip> {
-            return dgb::stratum::DGBWorkSource::GbtTip{std::string(56, '0') + "0badf00d", tip_bits, kRtBlockHeight};
+            dgb::stratum::DGBWorkSource::GbtTip t{std::string(56, '0') + "0badf00d", tip_bits, kRtBlockHeight};
+            t.transactions = gbt_transactions;
+            t.coinbasevalue = gbt_coinbasevalue;
+            return t;
         });
         ws->set_pplns_inputs_fn([this](const uint256& prev, const std::string&, const Bytes& payout,
                                        const std::vector<std::pair<uint32_t, Bytes>>& merged, const Bytes& aux, const dgb::stratum::DGBWorkSource::JobBlock& block)
@@ -163,9 +173,11 @@ struct RtRig {
             req.payout_script = payout;
             req.merged_addrs = merged;
             req.next_block_height = block.height;   // main_dgb's producer
+            req.segwit_data = dgb::coin::segwit_data_of(block.txs());
             req.block_bits = block.bits;
             req.block_value = block.value;
             req.local_hash_rate = block.local_hash_rate;
+            req.share_difficulty = block.share_difficulty;
             last_block = block;
             req.now = now ? now : chain.tip_ts + 15;
             req.donation = 66;
@@ -211,6 +223,9 @@ struct RtRig {
         j.subsidy = cbr.snapshot.subsidy;
         j.segwit_active = cbr.snapshot.segwit_active;   // as core copies it to the job
         j.frozen_ref = cbr.snapshot.frozen_ref;
+        j.merkle_branches = cbr.snapshot.merkle_branches;   // the job's transactions
+        j.tx_data = cbr.snapshot.tx_data;
+        j.witness_root = cbr.snapshot.witness_root;
         return j;
     }
 };
@@ -223,6 +238,12 @@ Bytes miner_header(const core::stratum::JobSnapshot& j, const std::string& en1, 
     if (coinbase_out)
         *coinbase_out = cb;
     uint256 txid = Hash(std::span<const unsigned char>(cb.data(), cb.size()));
+    for (const auto& b_hex : j.merkle_branches) {   // the job's branches, as the miner ascends them
+        uint256 b;
+        const auto bb = ParseHex(b_hex);
+        std::memcpy(b.begin(), bb.data(), 32);
+        txid = Hash(txid, b);
+    }
     Bytes h;
     auto u32 = [&h](uint32_t v) { for (int i = 0; i < 4; ++i) h.push_back(static_cast<unsigned char>(v >> (8 * i))); };
     auto be = [](const std::string& s) { return static_cast<uint32_t>(std::stoul(s, nullptr, 16)); };
@@ -545,9 +566,11 @@ TEST(DgbMintRoundTrip, CommitmentAppendedAfterTheRefIsNotCredited)
         req.payout_script = payout;
         req.merged_addrs = merged;
         req.next_block_height = block.height;   // the job template's block
+        req.segwit_data = dgb::coin::segwit_data_of(block.txs());   // main_dgb's producer
         req.block_bits = block.bits;
         req.block_value = block.value;
         req.local_hash_rate = block.local_hash_rate;
+        req.share_difficulty = block.share_difficulty;
         req.now = rig.chain.tip_ts + 15;
         req.donation = 66;
         auto in = dgb::build_conn_job_inputs(rig.chain.tracker, rig.params, req, []() {
@@ -1017,4 +1040,300 @@ TEST(DgbMintRoundTrip, ASubmitAfterTheBestMovedMintsTheJobsCoinbase)
             EXPECT_EQ(s->m_prev_hash, prev) << "the share moved to the new best";
         });
     }
+}
+
+// A job with transactions (digibyted's body: GBT transactions[] and
+// coinbasevalue) mints a share the ref check accepts, exactly as with none:
+// the job's branches give the header the miner hashed, the share's
+// segwit_data is the transactions' (txid link, wtxid root under the P2Pool
+// commitment), its merkle_link is python's over their data hashes, its
+// subsidy is coinbasevalue, and its generation transaction is the coinbase
+// the miner hashed. V35.
+TEST(DgbMintRoundTrip, AJobWithTransactionsMintsAShareTheRefCheckAccepts)
+{
+    for (bool with_txs : {false, true}) {
+        SCOPED_TRACE(with_txs ? "with transactions" : "coinbase-only");
+        RtRig rig;
+        rig.mint_version = 35;
+        std::vector<dgb::coin::JobTx> set;
+        uint64_t fees = 0;
+        if (with_txs) {
+            for (std::size_t i = 0; i < dgb_test::kOracleTxs.size(); ++i) {
+                const uint64_t fee = 1000 * (i + 1);
+                set.push_back(dgb::coin::make_job_tx(ParseHex(dgb_test::kOracleTxs[i].data), fee));
+                rig.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[i].data},
+                                                {"txid", dgb_test::kOracleTxs[i].txid},
+                                                {"hash", dgb_test::kOracleTxs[i].data_hash},
+                                                {"fee", fee}, {"sigops", 4}});
+                fees += fee;
+            }
+            rig.gbt_coinbasevalue = kRtSubsidy(kRtBlockHeight) + fees;
+        }
+        const Bytes payout = stratum_payout(miner_login());
+        auto cbr = rig.ws->build_connection_coinbase(rig.chain.tip, "cafef00d", payout, {});
+        ASSERT_FALSE(cbr.coinb1.empty());
+        EXPECT_EQ(rig.last_block.tx_count, set.size());
+        EXPECT_EQ(cbr.snapshot.subsidy, kRtSubsidy(kRtBlockHeight) + fees) << "the coinbase claims coinbasevalue";
+        EXPECT_EQ(cbr.snapshot.merkle_branches.size(), dgb::coin::stratum_branch_of(set).size());
+        auto j = rig.job(cbr, 0x2100ffffu, &payout);
+        const auto m = submit_and_read(rig, j, miner_login(), {}, 35);
+        ASSERT_TRUE(m.ok) << "the ref check declined the share (or its header is not the miner's)";
+        EXPECT_TRUE(m.gentx_ok) << "the share's generation transaction is not the coinbase the miner hashed";
+        rig.chain.tracker.chain.get(rig.minted).share.invoke([&](auto* sh) {
+            if constexpr (requires { sh->m_segwit_data; }) {
+                ASSERT_TRUE(sh->m_segwit_data.has_value());
+                const auto want = dgb::coin::segwit_data_of(set);
+                EXPECT_EQ(sh->m_segwit_data->m_txid_merkle_link.m_branch, want.m_txid_merkle_link.m_branch);
+                EXPECT_EQ(sh->m_segwit_data->m_wtxid_merkle_root, want.m_wtxid_merkle_root);
+            }
+            EXPECT_EQ(sh->m_merkle_link.m_branch, dgb::coin::share_merkle_branch_of(set))
+                << "the share's merkle_link is not python's (over the data hashes)";
+            EXPECT_EQ(sh->m_subsidy, kRtSubsidy(kRtBlockHeight) + fees);
+        });
+        if (with_txs) {
+            ASSERT_NE(dgb::coin::share_merkle_branch_of(set), dgb::coin::stratum_branch_of(set));
+            ASSERT_TRUE(j.tx_data && j.tx_data->size() == set.size());
+        }
+    }
+}
+
+// A won block with transactions carries them on both arms: the stratum arm
+// sends the job's body (tx_data) under the miner's header, and the
+// sharechain arm rebuilds the share's block from the body the mint recorded
+// (TemplateCapture, keyed by the share hash, as main_dgb's mint does) with
+// the share's header hash. Without that record the rebuild is another block
+// and is not relayed. V35, the oracle's 3 legacy + 2 witness transactions.
+TEST(DgbMintRoundTrip, AWonBlockWithTransactionsCarriesThemOnBothArms)
+{
+    RtRig rig;
+    rig.mint_version = 35;
+    uint64_t fees = 0;
+    for (std::size_t i = 0; i < dgb_test::kOracleTxs.size(); ++i) {
+        const uint64_t fee = 500 * (i + 1);
+        rig.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[i].data}, {"fee", fee}, {"sigops", 4}});
+        fees += fee;
+    }
+    rig.gbt_coinbasevalue = kRtSubsidy(kRtBlockHeight) + fees;
+    auto cbr = rig.ws->build_connection_coinbase(rig.chain.tip, "cafef00d", stratum_payout(miner_login()), {});
+    ASSERT_FALSE(cbr.held);
+    auto j = rig.job(cbr, 0x2100ffffu);
+    j.block_nbits = "2100ffff";   // every hash is a block
+    (void)rig.ws->mining_submit(miner_login(), "job", "cafef00d", "0000002f", "6a1b2c3d", "00c0ffee", "rid", {}, &j);
+    ASSERT_FALSE(rig.minted.IsNull()) << "the won share was not minted";
+    const uint256 share = rig.minted;
+
+    // Stratum arm: the miner's header over the job's body.
+    const Bytes& b = rig.won_block;
+    ASSERT_GT(b.size(), 81u) << "no won block was sent";
+    EXPECT_EQ(Hash(std::span<const unsigned char>(b.data(), 80)), share) << "the sent block is another block";
+    EXPECT_EQ(b[80], 0x06) << "coinbase + 5 transactions";
+    for (const auto& t : dgb_test::kOracleTxs) {
+        const Bytes tx = ParseHex(t.data);
+        EXPECT_NE(std::search(b.begin(), b.end(), tx.begin(), tx.end()), b.end()) << "a transaction is missing";
+    }
+
+    // Sharechain arm: the body recorded at mint.
+    dgb::coin::TemplateCapture capture;
+    nlohmann::json recorded = nlohmann::json::array();
+    for (const auto& hex : *j.tx_data)
+        recorded.push_back({{"data", hex}});
+    capture.capture(share, recorded);
+    auto fields = [&rig](const uint256& h) {
+        dgb::coin::WonShareInputs si{};
+        rig.chain.tracker.chain.get_share(h).invoke([&](auto* s) { si = dgb::coin::won_share_inputs(*s); });
+        return si;
+    };
+    auto gentx = [&rig](const uint256& h) {
+        dgb::coin::GentxCoinbase gc;
+        rig.chain.tracker.chain.get_share(h).invoke([&](auto* s) {
+            (void)dgb::generate_share_transaction(*s, rig.chain.tracker, rig.params, false, false, &gc);
+        });
+        return gc.bytes;
+    };
+    auto closure = dgb::coin::make_reconstruct_closure_from_template(
+        fields, gentx, dgb::coin::make_template_other_txs_fn(capture.provider()));
+    const auto rebuilt = closure(share);
+    ASSERT_TRUE(rebuilt.has_value()) << "the share's block was not rebuilt with its recorded body";
+    EXPECT_EQ(Hash(std::span<const unsigned char>(rebuilt->first.data(), 80)), share);
+    EXPECT_EQ(rebuilt->first[80], 0x06);
+    EXPECT_EQ(rebuilt->first, b) << "the two arms send different blocks";
+
+    // No record: the rebuild is coinbase-only, another header: not relayed.
+    dgb::coin::TemplateCapture empty;
+    auto miss = dgb::coin::make_reconstruct_closure_from_template(
+        fields, gentx, dgb::coin::make_template_other_txs_fn(empty.provider()));
+    EXPECT_FALSE(miss(share).has_value()) << "a block without its transactions was relayed";
+}
+
+// A V36 share's coinbase has no BIP141 witness commitment, so a V36 job takes
+// no witness transaction: the template's prefix before the first one (the
+// parents of what it takes come before it), the subsidy for that prefix
+// (coinbasevalue less the fees left out), and its won block carries no
+// witness data under the share's header hash.
+TEST(DgbMintRoundTrip, AV36JobTakesNoWitnessTransactions)
+{
+    RtRig rig;
+    rig.mint_version = 36;
+    uint64_t fees = 0;
+    for (std::size_t i = 0; i < dgb_test::kOracleTxs.size(); ++i) {   // index 1 and 3 have witnesses
+        const uint64_t fee = 1000 * (i + 1);
+        rig.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[i].data}, {"fee", fee}, {"sigops", 4}});
+        fees += fee;
+    }
+    rig.gbt_coinbasevalue = kRtSubsidy(kRtBlockHeight) + fees;
+    auto cbr = rig.ws->build_connection_coinbase(rig.chain.tip, "cafef00d", stratum_payout(miner_login()), {});
+    ASSERT_FALSE(cbr.held);
+    EXPECT_FALSE(cbr.snapshot.segwit_active) << "a V36 coinbase is not a segwit coinbase";
+    EXPECT_EQ(rig.last_block.tx_count, 1u) << "a witness transaction in a V36 job";
+    ASSERT_TRUE(cbr.snapshot.tx_data && cbr.snapshot.tx_data->size() == 1u);
+    EXPECT_EQ((*cbr.snapshot.tx_data)[0], dgb_test::kOracleTxs[0].data);
+    EXPECT_EQ(cbr.snapshot.subsidy, kRtSubsidy(kRtBlockHeight) + 1000) << "fees of transactions left out claimed";
+    auto j = rig.job(cbr, 0x2100ffffu);
+    j.block_nbits = "2100ffff";   // every hash is a block
+    (void)rig.ws->mining_submit(miner_login(), "job", "cafef00d", "00000031", "6a1b2c3d", "00c0ffee", "rid", {}, &j);
+    ASSERT_FALSE(rig.minted.IsNull()) << "the V36 share was not minted";
+    const Bytes& b = rig.won_block;
+    ASSERT_GT(b.size(), 86u) << "no won block was sent";
+    EXPECT_EQ(Hash(std::span<const unsigned char>(b.data(), 80)), rig.minted) << "the sent block is another block";
+    EXPECT_EQ(b[80], 0x02) << "coinbase + 1 transaction";
+    EXPECT_EQ(b[81 + 4], 0x01) << "the coinbase is in witness form: a block with no witness transaction";
+    for (std::size_t i : {1u, 3u}) {
+        const Bytes tx = ParseHex(dgb_test::kOracleTxs[i].data);
+        EXPECT_EQ(std::search(b.begin(), b.end(), tx.begin(), tx.end()), b.end()) << "witness transaction " << i;
+    }
+    // Only witness transactions first: coinbase-only, coinbasevalue less all fees.
+    RtRig rig2;
+    rig2.mint_version = 36;
+    rig2.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[1].data}, {"fee", 5000}, {"sigops", 4}});
+    rig2.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[0].data}, {"fee", 7000}, {"sigops", 4}});
+    rig2.gbt_coinbasevalue = kRtSubsidy(kRtBlockHeight) + 12000;
+    auto cbr2 = rig2.ws->build_connection_coinbase(rig2.chain.tip, "cafef00d", stratum_payout(miner_login()), {});
+    ASSERT_FALSE(cbr2.held);
+    EXPECT_EQ(rig2.last_block.tx_count, 0u);
+    EXPECT_FALSE(cbr2.snapshot.tx_data && !cbr2.snapshot.tx_data->empty());
+    EXPECT_EQ(cbr2.snapshot.subsidy, kRtSubsidy(kRtBlockHeight));
+}
+
+// A job's body fits DigiByte's block limits beside its own coinbase
+// (MAX_BLOCK_SIGOPS_COST 80,000 here, from GBT's per-transaction sigops; the
+// coinbase's P2PKH payouts count 4 each): a prefix of the template, the
+// coinbase built again for it, claiming the subsidy for that prefix. The
+// fees come as signed JSON integers (nlohmann's int64), and count.
+TEST(DgbMintRoundTrip, AJobBodyFitsTheBlockLimitsBesideItsCoinbase)
+{
+    for (int64_t each : {39'999, 30'000}) {
+        SCOPED_TRACE(each);
+        RtRig rig;
+        rig.mint_version = 35;
+        uint64_t fees = 0;
+        for (std::size_t i = 0; i < 3; ++i) {
+            const int64_t fee = 1000 * static_cast<int64_t>(i + 1);
+            rig.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[i].data}, {"fee", fee}, {"sigops", each}});
+            fees += static_cast<uint64_t>(fee);
+        }
+        rig.gbt_coinbasevalue = kRtSubsidy(kRtBlockHeight) + fees;
+        auto cbr = rig.ws->build_connection_coinbase(rig.chain.tip, "cafef00d", stratum_payout(miner_login()), {});
+        ASSERT_FALSE(cbr.held);
+        // 2 x 39,999 plus the coinbase's own > 80,000; 2 x 30,000 fits, 3 does not.
+        const std::size_t want = each == 39'999 ? 1u : 2u;
+        EXPECT_EQ(rig.last_block.tx_count, want);
+        uint64_t kept = 0;
+        for (std::size_t i = 0; i < want; ++i)
+            kept += 1000 * (i + 1);
+        EXPECT_EQ(cbr.snapshot.subsidy, kRtSubsidy(kRtBlockHeight) + kept)
+            << "the claim is not coinbasevalue less the fees left out";
+        EXPECT_EQ(rig.last_block.value, cbr.snapshot.subsidy) << "the coinbase was not built for the body";
+        // The share minted from it is the coinbase the miner hashed.
+        auto j = rig.job(cbr, 0x2100ffffu);
+        (void)rig.ws->mining_submit(miner_login(), "job", "cafef00d", "00000032", "6a1b2c3d", "00c0ffee", "rid", {}, &j);
+        ASSERT_FALSE(rig.minted.IsNull());
+        rig.chain.tracker.chain.get(rig.minted).share.invoke([&](auto* sh) { EXPECT_EQ(sh->m_subsidy, cbr.snapshot.subsidy); });
+    }
+    // A template entry without its sigop cost counts the whole block's: the
+    // body stops before it.
+    RtRig rig;
+    rig.mint_version = 35;
+    rig.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[0].data}, {"fee", 1000}, {"sigops", 4}});
+    rig.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[1].data}, {"fee", 2000}});
+    rig.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[2].data}, {"fee", 3000}, {"sigops", 4}});
+    rig.gbt_coinbasevalue = kRtSubsidy(kRtBlockHeight) + 6000;
+    auto cbr = rig.ws->build_connection_coinbase(rig.chain.tip, "cafef00d", stratum_payout(miner_login()), {});
+    ASSERT_FALSE(cbr.held);
+    EXPECT_EQ(rig.last_block.tx_count, 1u) << "a transaction of unknown sigop cost in the body";
+    EXPECT_EQ(cbr.snapshot.subsidy, kRtSubsidy(kRtBlockHeight) + 1000);
+}
+
+// Jobs on one template share its parsed body: one transaction hex vector
+// for every job, not one per connection.
+TEST(DgbMintRoundTrip, JobsOnOneTemplateShareItsBody)
+{
+    RtRig rig;
+    rig.mint_version = 35;
+    for (std::size_t i = 0; i < dgb_test::kOracleTxs.size(); ++i)
+        rig.gbt_transactions.push_back({{"data", dgb_test::kOracleTxs[i].data}, {"fee", 100}, {"sigops", 4}});
+    rig.gbt_coinbasevalue = kRtSubsidy(kRtBlockHeight) + 500;
+    auto a = rig.ws->build_connection_coinbase(rig.chain.tip, "cafef00d", stratum_payout(miner_login()), {});
+    auto b = rig.ws->build_connection_coinbase(rig.chain.tip, "beefcafe", stratum_payout(miner_login()), {});
+    ASSERT_TRUE(a.snapshot.tx_data && b.snapshot.tx_data);
+    EXPECT_EQ(a.snapshot.tx_data.get(), b.snapshot.tx_data.get()) << "each job parsed the template again";
+    EXPECT_EQ(a.snapshot.tx_data->size(), dgb_test::kOracleTxs.size());
+}
+
+// A login "/N" (python get_user_details' desired_share_target =
+// difficulty_to_target(N)) is the job's desired share target in place of the
+// per-login 1.67% cap (get_work runs the cap only when no "/N" is given), and
+// compute_share_target clips it into [pool/30, pool] like any desired target.
+// An N python's difficulty_to_target raises on sets none: the cap applies;
+// "/0" and "/inf" get the cap too (a node-local difference, see
+// job_desired_share_target).
+TEST(DgbMintRoundTrip, ALoginShareDifficultyReplacesTheCapInsideTheBand)
+{
+    RtRig rig;
+    rig.tip_bits = "1a00ffff";
+    core::stratum::PayoutKey key{};
+    key.fill(0xa1);
+    const double rate = 4670.0;   // the cap alone: ~pool/4
+    rig.ws->set_local_rate_fn([key, rate](const core::stratum::PayoutKey& k) { return k == key ? rate : 0.0; });
+    auto job_bits = [&](std::optional<double> n) {
+        auto r = rig.ws->build_connection_coinbase_for(key, rig.chain.tip, "cafef00d", stratum_payout(miner_login()),
+                                                       {}, std::nullopt, n);
+        EXPECT_FALSE(r.held);
+        EXPECT_EQ(rig.last_block.share_difficulty, n) << "the login's /N did not reach the producer";
+        return std::pair<uint32_t, uint32_t>{r.snapshot.frozen_ref.bits, r.snapshot.frozen_ref.max_bits};
+    };
+    const auto capped = job_bits(std::nullopt);
+    const uint32_t ts = rig.last_inputs->frozen_timestamp;
+    const auto pool = rig.chain.tracker.compute_share_target(rig.chain.tip, ts, dgb::job_desired_share_target(0.0, 15), 36);
+    const double pool_diff = chain::target_to_difficulty(chain::bits_to_target(pool.bits));
+    ASSERT_NE(capped.first, pool.bits) << "the rate cap is not in force";
+
+    // Inside the band: the "/N" target as it is, not the cap.
+    const double n = pool_diff * 10;
+    const auto with_n = job_bits(n);
+    const auto want = rig.chain.tracker.compute_share_target(rig.chain.tip, rig.last_inputs->frozen_timestamp,
+                                                             *chain::difficulty_to_target(n), 36);
+    EXPECT_EQ(with_n.first, want.bits);
+    EXPECT_NE(with_n.first, capped.first) << "the cap still sized the job";
+    EXPECT_EQ(with_n.second, capped.second) << "max_bits is the pool's either way";
+
+    // Easier than the pool: the pool target, though the login has a rate.
+    EXPECT_EQ(job_bits(pool_diff / 1000).first, pool.bits);
+    // Harder than pool/30: pool/30.
+    const auto floor30 = rig.chain.tracker.compute_share_target(rig.chain.tip, rig.last_inputs->frozen_timestamp,
+                                                                uint256(), 36);
+    EXPECT_EQ(job_bits(1e30).first, floor30.bits);
+    // No target from N: the cap. -5 and 1e-300 as python (it raises); 0 is
+    // a deliberate node-local difference (python takes 2**256-1, the pool
+    // target after the clip; the shared core parser refuses "/0" and
+    // "/inf" before the job is built).
+    for (double bad : {0.0, -5.0, 1e-300})
+        EXPECT_EQ(job_bits(bad).first, capped.first) << bad;
+
+    // A share minted from a "/N" job carries its bits and is credited.
+    auto cbr = rig.ws->build_connection_coinbase_for(key, rig.chain.tip, "cafef00d", stratum_payout(miner_login()),
+                                                     {}, std::nullopt, n);
+    auto j = rig.job(cbr, 0x2100ffffu);
+    (void)rig.ws->mining_submit(miner_login(), "job", "cafef00d", "00000030", "6a1b2c3d", "00c0ffee", "rid", {}, &j);
+    ASSERT_FALSE(rig.minted.IsNull()) << "the /N share was not minted";
+    rig.chain.tracker.chain.get_share(rig.minted).invoke([&](auto* s) { EXPECT_EQ(s->m_bits, want.bits); });
 }

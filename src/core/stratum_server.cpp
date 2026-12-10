@@ -6,6 +6,7 @@
 #include "address_utils.hpp"    // address utilities
 #include "stratum_username.hpp"  // pure login-field parsers
 #include "merged_chain_addr.hpp"  // merged chains' address versions (SSOT: aux_chain_params)
+#include "known_key_payout.hpp"   // payouts whose private key is public (login policy)
 
 #include <core/hash.hpp>
 #include <core/target_utils.hpp>
@@ -488,6 +489,16 @@ void StratumServer::handle_tls_accept(boost::system::error_code ec, tcp::socket 
 {
     if (ec == net::error::operation_aborted)
         return;   // stop() closed the listener
+    if (ec) {
+        retry_accept_after_failure(ec, "Stratum TLS accept error", tls_accept_backoff_, tls_accept_retry_timer_,
+                                   [this] {
+                                       if (running_ && tls_ && tls_->acceptor.is_open())
+                                           accept_tls_connections();
+                                   });
+        return;
+    }
+    if (const uint64_t n = tls_accept_backoff_.on_accepted())
+        LOG_INFO << "Stratum TLS accepting again after " << n << " failed accept(s)";
     std::shared_ptr<StratumTlsContext> ctx;
     std::shared_ptr<StratumTlsHandshakeGate::Slot> slot;
     bool refused = false;
@@ -826,6 +837,8 @@ void StratumServer::stop()
         stop_tls_listener();           // the TLS acceptor and its SIGHUP wait, if open
         idle_reap_timer_.cancel();     // stop the zombie-session reaper
         refusal_log_timer_.cancel();   // a pending refusal summary is dropped at shutdown
+        if (accept_retry_timer_) accept_retry_timer_->cancel();       // a pending accept retry
+        if (tls_accept_retry_timer_) tls_accept_retry_timer_->cancel();
         running_ = false;
 
         // Snapshot + clear the live-sessions set under the mutex, then close
@@ -867,12 +880,50 @@ void StratumServer::accept_connections()
 
 void StratumServer::handle_accept(boost::system::error_code ec, tcp::socket socket)
 {
+    if (ec && ec != net::error::operation_aborted) {
+        retry_accept_after_failure(ec, "Stratum accept error", accept_backoff_, accept_retry_timer_,
+                                   [this] {
+                                       if (running_)
+                                           accept_connections();
+                                   });
+        return;
+    }
+    if (!ec) {
+        if (const uint64_t n = accept_backoff_.on_accepted())
+            LOG_INFO << "Stratum accepting again after " << n << " failed accept(s)";
+    }
     admit(ec, std::move(socket), nullptr);
 
     // Continue accepting new connections
     if (running_) {
         accept_connections();
     }
+}
+
+void StratumServer::retry_accept_after_failure(const boost::system::error_code& ec, const char* what,
+                                               core::AcceptBackoff& backoff,
+                                               std::unique_ptr<net::steady_timer>& timer,
+                                               std::function<void()> rearm)
+{
+    // Out of descriptors (EMFILE) an immediate retry fails again at once: the
+    // loop spun and flooded the log. Wait 100 ms doubling to 1 s; report at
+    // most once a minute.
+    // The retry is armed before the report: a log sink that throws must not
+    // leave the listener deaf.
+    const auto f = backoff.on_failed(core::AcceptBackoff::clock::now());
+    if (running_) {
+        if (!timer)
+            timer = std::make_unique<net::steady_timer>(ioc_);
+        timer->expires_after(f.delay);
+        timer->async_wait([rearm = std::move(rearm)](boost::system::error_code wait_ec) {
+            if (!wait_ec)
+                rearm();
+        });
+    }
+    if (f.report)
+        LOG_ERROR << what << ": " << ec.message()
+                  << (f.unreported ? " (" + std::to_string(f.unreported) + " more since the last report)" : std::string())
+                  << "; next accept in " << f.delay.count() << " ms";
 }
 
 bool StratumServer::would_admit(const boost::asio::ip::address& peer) const
@@ -1115,6 +1166,15 @@ size_t StratumServer::get_session_count() const
     return sessions_.size();
 }
 
+size_t StratumServer::get_live_session_count() const
+{
+    std::lock_guard<std::mutex> lock(sessions_mutex_);
+    size_t n = 0;
+    for (const auto& s : sessions_)
+        if (s->is_connected()) ++n;
+    return n;
+}
+
 size_t StratumServer::drop_sessions(size_t n)
 {
     if (n == 0) return 0;
@@ -1347,12 +1407,21 @@ StratumSession::StratumSession(tcp::socket socket, std::shared_ptr<IWorkSource> 
     }
 
     // Apply stratum tuning from MiningInterface config (populated from CLI/YAML)
-    const auto& cfg = mining_interface_->get_stratum_config();
-    hashrate_tracker_.set_difficulty_bounds(cfg.min_difficulty, cfg.max_difficulty);
-    hashrate_tracker_.set_target_time_per_mining_share(cfg.target_time);
-    hashrate_tracker_.set_hashrate_vardiff(cfg.use_hashrate_vardiff);
+    configure_session_vardiff(hashrate_tracker_, mining_interface_->get_stratum_config());
+}
+
+void configure_session_vardiff(c2pool::hashrate::HashrateTracker& tracker,
+                               const core::stratum::StratumConfig& cfg)
+{
+    tracker.set_difficulty_bounds(cfg.min_difficulty, cfg.max_difficulty);
+    tracker.set_target_time_per_mining_share(cfg.target_time);
+    tracker.set_hashrate_vardiff(cfg.use_hashrate_vardiff);
     if (cfg.vardiff_enabled)
-        hashrate_tracker_.enable_vardiff();
+        tracker.enable_vardiff();
+    // After the hashrate vardiff is set: its grid applies to the start. A
+    // hint (mining.suggest_difficulty, "d=N", "+N", the work-source seed)
+    // replaces the start when it arrives.
+    tracker.set_start_difficulty(cfg.start_difficulty);
 }
 
 void StratumSession::start()
@@ -1529,6 +1598,7 @@ void StratumSession::read_message()
                 // Session disconnected — cancel timers to break prevent zombie callbacks,
                 // then unregister from worker tracking.
                 self->cancel_timers();
+                self->flush_suppressed_log("the session ended");
                 if (self->authorized_ && self->mining_interface_) {
                     self->mining_interface_->unregister_stratum_worker(self->session_id_);
                 }
@@ -1583,7 +1653,8 @@ void StratumSession::process_message(std::size_t bytes_read)
         send_response(response);
 
         // After subscribe response is sent, follow up with difficulty + work.
-        // p2pool: pseudoshare difficulty starts low and VARDIFF ramps it up.
+        // p2pool: pseudoshare difficulty starts low and VARDIFF ramps it up:
+        // at StratumConfig::start_difficulty (0: the vardiff floor).
         // Do NOT floor at pool share_bits — that defeats VARDIFF.
         // A mining.suggest_difficulty received before subscribe is already
         // in the tracker (handle_suggest_difficulty), so the difficulty
@@ -1798,6 +1869,7 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
             // Merged chains are configured but not attached yet: a login
             // resolved now would miss them (no merged addresses in its shares).
             authorized_ = false;
+            arm_handshake_timer_if_disarmed();
             nlohmann::json response;
             response["id"] = request_id;
             response["result"] = false;
@@ -1805,9 +1877,6 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
                 {24, "Unauthorized: the node is starting (merged mining not ready yet); retry shortly", nullptr});
             return response;
         }
-        // Handshake completed -> disarm the authorize deadline (zombie-session fix).
-        handshake_timer_.cancel();
-
         // ─── Steps 1-2: the login's parameters and worker name ───
         // p2pool get_user_details (stratum_username.hpp): the text before the
         // first '+' or '/' is the address (and worker), each "+X" / "/X"
@@ -1908,6 +1977,30 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
         if (!merged_addresses_.empty())
             LOG_INFO << "[Stratum] Merged addresses from login: " << merged_addresses_.size() << " chain(s)";
 
+        // ─── A payout whose private key is public (core/known_key_payout.hpp) ─
+        // Refused on every lane, with or without a published acceptance set
+        // and whatever redistribute_unusable_logins says: the miner is told why
+        // instead of mining to a key anyone can sweep.
+        {
+            std::string known_key;
+            if (core::is_known_key_payout_address(username_)) {
+                known_key = username_;
+            } else {
+                for (const auto& [id, addr] : merged_addresses_)
+                    if (core::is_known_key_payout_address(addr)) { known_key = addr; break; }
+            }
+            if (!known_key.empty()) {
+                const std::string why = core::known_key_payout_refusal(known_key);
+                LOG_WARNING << "[Stratum] REJECTED mining.authorize: " << why;
+                authorized_ = false;
+                nlohmann::json response;
+                response["id"] = request_id;
+                response["result"] = false;
+                response["error"] = nlohmann::json::array({24, "Unauthorized: " + why, nullptr});
+                return response;
+            }
+        }
+
         // ─── #961 B1: a foreign-coin payout at the door ──────────────────────
         // If this coin published its OWN acceptance set (StratumConfig.payout_*
         // — the LTC/DOGE merged-mining server does), a username that is neither
@@ -1955,6 +2048,7 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
                             << " address and not a configured merged chain — refusing "
                                "to authorize (issue #961: would burn the reward)";
                 authorized_ = false;
+                arm_handshake_timer_if_disarmed();
                 nlohmann::json response;
                 response["id"] = request_id;
                 response["result"] = false;
@@ -1982,6 +2076,7 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
                 LOG_WARNING << "[Stratum] REJECTED mining.authorize: "
                             << (username_.empty() ? std::string("(empty login)") : username_) << ": " << why;
                 authorized_ = false;
+                arm_handshake_timer_if_disarmed();
                 nlohmann::json response;
                 response["id"] = request_id;
                 response["result"] = false;
@@ -1991,6 +2086,10 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
         }
 
         LOG_INFO << "[Stratum] Mining authorization successful for: " << username_;
+        // The login is accepted: the authorize deadline is disarmed. A refused
+        // authorize (above) leaves it armed.
+        handshake_deadline_.disarm();
+        handshake_timer_.cancel();
         // The set_merged_addresses sent before the first authorize of this
         // connection are this login's own, for the chains it names no
         // address for itself (its own address wins): committed with the
@@ -2084,7 +2183,8 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
         // Seeded start difficulty (IWorkSource::start_difficulty): a login
         // that names no difficulty (no "+N", no password "d=N", no
         // mining.suggest_difficulty) starts where the work source suggests,
-        // on the first authorize only. 0 (the default): unchanged.
+        // on the first authorize only, in place of
+        // StratumConfig::start_difficulty. 0 (the default): unchanged.
         if (mining_interface_ && !start_difficulty_applied_) {
             start_difficulty_applied_ = true;
             if (!fixed_diff && !password_diff_applied_ && !(suggested_difficulty_ > 0.0)) {
@@ -2125,6 +2225,9 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
         // login gave (case 4, update_case4_parent) or are redistributed.
         // force_clean so the miner drops the stale job.
         if (mining_interface_ && (!username_.empty() || !merged_addresses_.empty() || had_identity)) {
+            // A hold begun before the login (a job with no payout yet) is not
+            // the login's job: the hold limit of the job sent now starts afresh.
+            hold_retries_ = 0;
             send_notify_work(true);
         }
         
@@ -2435,6 +2538,20 @@ nlohmann::json StratumSession::handle_set_merged_addresses(const nlohmann::json&
         response["result"] = false;
         response["error"] = nlohmann::json::array({20, "Expected object param {chain_id: address}", nullptr});
         return response;
+    }
+
+    // A payout whose private key is public (core/known_key_payout.hpp): the
+    // whole request is refused and nothing in it is stored.
+    for (auto& [key, val] : params[0].items()) {
+        if (val.is_string() && core::is_known_key_payout_address(val.get<std::string>())) {
+            const std::string why = core::known_key_payout_refusal(val.get<std::string>());
+            LOG_WARNING << "[Stratum] REJECTED mining.set_merged_addresses: " << why;
+            nlohmann::json response;
+            response["id"] = request_id;
+            response["result"] = false;
+            response["error"] = nlohmann::json::array({24, "Unauthorized: " + why, nullptr});
+            return response;
+        }
     }
 
     for (auto& [key, val] : params[0].items()) {
@@ -2760,10 +2877,11 @@ nlohmann::json StratumSession::handle_submit(const nlohmann::json& params, const
     snapshot.frozen_ref.share_version = job.share_version;
     snapshot.frozen_ref.desired_version = job.desired_version;
     snapshot.gate_pow = gate_pow;
-    // NOTE: stale_info is NOT propagated here. It must match what ref_hash_fn
-    // used at job creation time (always 0 for now). Changing it at submit
-    // time would break ref_hash consistency. Future: compute stale_info
-    // at ref_hash_fn time and freeze it, matching p2pool's get_work() pattern.
+    // stale_info: the byte ref_hash_fn chose and the ref_hash committed to at
+    // job creation (p2pool get_work), never a value computed at submit time
+    // (that would break ref_hash consistency). The share carries it.
+    snapshot.frozen_ref.stale_info = job.frozen_stale_info;
+    snapshot.stale_info = job.frozen_stale_info;
 
     // ── Pseudoshare acceptance gate (VARDIFF level) ──
     // p2pool accepts ALL submissions meeting effective_target (VARDIFF).
@@ -2905,6 +3023,17 @@ nlohmann::json StratumSession::handle_submit(const nlohmann::json& params, const
                 &snapshot);
             LOG_INFO << "[Stratum] Pseudoshare IS A BLOCK from " << username_
                      << " (diff=" << share_difficulty << " >= block=" << block_difficulty << ")";
+        } else if (const double merged_difficulty = mining_interface_->merged_check_difficulty();
+                   merged_difficulty > 0.0 && share_difficulty >= merged_difficulty) {
+            // At or above an aux target but not a pool share (the share bits
+            // may not be known yet, or the pool target is the harder one):
+            // the merged check alone, no share. mining_submit, above, runs it
+            // for pool shares and blocks.
+            mining_interface_->check_merged_submission(username_, extranonce1_, extranonce2, ntime, nonce,
+                                                       &snapshot);
+            LOG_INFO << "[Stratum] Pseudoshare meets a merged target from " << username_
+                     << " (diff=" << share_difficulty << " >= merged=" << merged_difficulty
+                     << ", pool=" << pool_difficulty << ")";
         }
     }
 
@@ -2960,7 +3089,7 @@ void StratumSession::send_response(const nlohmann::json& response)
 
 void StratumSession::do_write()
 {
-    if (write_queue_.empty() || !socket_.is_open()) {
+    if (write_queue_.empty() || !is_connected()) {
         writing_ = false;
         return;
     }
@@ -2972,7 +3101,9 @@ void StratumSession::do_write()
                 LOG_ERROR << "[Stratum] Error sending response: " << ec.message();
                 write_queue_.clear();
                 writing_ = false;
-                try { socket_.close(); } catch (...) {}
+                // Through the single-owner close, so a later stop() or
+                // reaper pass does not close this socket again.
+                cancel_timers();
                 return;
             }
             write_queue_.pop_front();
@@ -3220,11 +3351,6 @@ void StratumSession::send_notify_work(bool force_clean, const uint256* frozen_be
     ntime_ss << std::hex << std::setw(8) << std::setfill('0') << curtime;
     std::string ntime = ntime_ss.str();
 
-    // Merkle branches — will be overridden with snapshot data after coinbase build
-    merkle_branches_vec = mining_interface_->get_stratum_merkle_branches();
-    for (const auto& h : merkle_branches_vec)
-        merkle_branches.push_back(h);
-
     // Per-connection coinbase: build with ref_hash from this session's extranonce1
     // This ensures the OP_RETURN commitment matches this miner's specific coinbase.
     // Freeze share chain tip ONCE — used for both ref_hash computation
@@ -3325,6 +3451,19 @@ void StratumSession::send_notify_work(bool force_clean, const uint256* frozen_be
                 merged_addrs.push_back({chain_id, std::move(script)});
         }
 
+        // No payout (an accepted empty login) on a lane whose work source
+        // pays it (StratumConfig::case4_from_login_given): case 4's parent
+        // from the addresses this login named itself, as update_case4_parent;
+        // none named: the payout is left to the work source.
+        if (!payout_unusable_ && authorized_ && payout_script.empty()
+            && mining_interface_->get_stratum_config().case4_from_login_given) {
+            auto c4 = core::merged_addr::case4_parent(login_given_, merged_table(), [this](uint32_t id) {
+                return mining_interface_ && mining_interface_->has_merged_chain(id);
+            });
+            if (!c4.script.empty())
+                payout_script = std::move(c4.script);
+        }
+
         // A payout decided here is the job's for good: a share submitted
         // for this job after a re-authorize (the job sent after subscribe,
         // built with no login) carries this payout and donation, not the
@@ -3351,8 +3490,9 @@ void StratumSession::send_notify_work(bool force_clean, const uint256* frozen_be
             ++hold_retries_;
             hold_retry_clean_ = hold_retry_clean_ || force_clean;
             if (now - hold_since_ >= limit) {
-                LOG_WARNING << "[Stratum] job held for " << limit.count() << " s (the sharechain stayed"
-                            << " busy): no more retries, the miner keeps its last job until the next notify";
+                LOG_WARNING << "[Stratum] job held for " << limit.count() << " s ("
+                            << core::stratum::held_log_reason(cbr)
+                            << "): no more retries, the miner keeps its last job until the next notify";
                 hold_retries_ = 0;
                 // hold_retry_clean_ is kept: a clean notify held meanwhile is
                 // still owed to the next job sent (folded where a hold ends).
@@ -3445,21 +3585,40 @@ void StratumSession::send_notify_work(bool force_clean, const uint256* frozen_be
         const bool zero_prev = gbt_prevhash.empty()
             || gbt_prevhash.find_first_not_of('0') == std::string::npos;
         if (snapshot_missing || zero_prev) {
-            const std::string& sym =
-                mining_interface_->get_stratum_config().coin_symbol;
-            LOG_WARNING << "[" << (sym.empty() ? "Stratum" : sym)
-                        << "] job suppressed ("
-                        << (snapshot_missing ? "no atomic header+coinbase snapshot"
-                                             : "empty/zero prevhash")
-                        << ") — not serving unmineable/mixed work; retrying in 1s";
+            // One line a minute at most per session; the suppressions in
+            // between are counted into the next line.
+            const auto now_suppressed = std::chrono::steady_clock::now();
+            if (!last_suppressed_log_
+                || now_suppressed - *last_suppressed_log_ >= SUPPRESSED_LOG_INTERVAL) {
+                const std::string& sym =
+                    mining_interface_->get_stratum_config().coin_symbol;
+                const std::string more = suppressed_since_log_
+                    ? " (" + std::to_string(suppressed_since_log_) + " more since the last line)"
+                    : std::string{};
+                LOG_WARNING << "[" << (sym.empty() ? "Stratum" : sym)
+                            << "] job suppressed ("
+                            << (snapshot_missing ? "no atomic header+coinbase snapshot"
+                                                 : "empty/zero prevhash")
+                            << ") — not serving unmineable/mixed work; retrying in 1s" << more;
+                last_suppressed_log_ = now_suppressed;
+                suppressed_since_log_ = 0;
+            } else {
+                ++suppressed_since_log_;
+            }
             retry_notify_when_work_ready(force_clean);
             return;
         }
     }
 
     // ── ATOMIC SNAPSHOT: merkle branches ──
-    // Override merkle branches with snapshot captured atomically with coinbase.
-    // This ensures the merkle tree matches the witness commitment in coinb1.
+    // The job's merkle branches are the snapshot's whenever the work source
+    // gave the job its header (has_header) or its transactions (tx_data, set
+    // even when the template has none but the coinbase): the snapshot's list
+    // as it is, an empty one included (a coinbase-only template). The job's
+    // coinbase and tx_data are that snapshot's too, so its merkle root is over
+    // its own transactions. A snapshot that gives neither: its branches when
+    // it has some, else the work source's (get_stratum_merkle_branches, read
+    // only then).
     // NOTE: For work sources without has_header, the header fields (prevhash,
     // version, bits, ntime) are NOT overridden — they come from the current
     // daemon state and are independent of the coinbase/tx_data consistency.
@@ -3467,12 +3626,14 @@ void StratumSession::send_notify_work(bool force_clean, const uint256* frozen_be
     // on p2pool nodes (absheight, bits mismatch); the has_header override
     // above is safe because its fields come from the SAME snapshot as the
     // coinbase itself.
-    if (!cbr.snapshot.merkle_branches.empty()) {
+    const bool snapshot_gives_branches =
+        cbr.snapshot.has_header || cbr.snapshot.tx_data != nullptr;
+    if (snapshot_gives_branches || !cbr.snapshot.merkle_branches.empty())
         merkle_branches_vec = std::move(cbr.snapshot.merkle_branches);
-        merkle_branches = nlohmann::json::array();
-        for (const auto& h : merkle_branches_vec)
-            merkle_branches.push_back(h);
-    }
+    else
+        merkle_branches_vec = mining_interface_->get_stratum_merkle_branches();
+    for (const auto& h : merkle_branches_vec)
+        merkle_branches.push_back(h);
 
     // clean_jobs = true when prevhash changed OR forced (e.g. after authorize,
     // or a clean notify owed from a wait / a hold)
@@ -3614,6 +3775,7 @@ void StratumSession::send_notify_work(bool force_clean, const uint256* frozen_be
         je.frozen_witness_root = cbr.snapshot.frozen_ref.frozen_witness_root;
         je.frozen_ref_hash = cbr.snapshot.frozen_ref.ref_hash;
         je.frozen_last_txout_nonce = cbr.snapshot.frozen_ref.last_txout_nonce;
+        je.frozen_stale_info = cbr.snapshot.frozen_ref.stale_info;
         je.share_version = cbr.snapshot.frozen_ref.share_version;
         je.desired_version = cbr.snapshot.frozen_ref.desired_version;
         je.has_frozen = true;
@@ -3649,7 +3811,25 @@ void StratumSession::send_notify_work(bool force_clean, const uint256* frozen_be
     // idle clock and the keepalive never piggybacks right after one.
     last_notify_at_ = std::chrono::steady_clock::now();
 
+    flush_suppressed_log("a job is sent");
     send_response(notification);
+}
+
+void StratumSession::flush_suppressed_log(const char* what)
+{
+    // The suppressions counted since the last "job suppressed" line, told
+    // when a job is sent or the session ends: one summary line, at most one
+    // per SUPPRESSED_LOG_INTERVAL (the count is kept for the next line).
+    if (suppressed_since_log_ == 0)
+        return;
+    const auto now = std::chrono::steady_clock::now();
+    if (last_suppressed_summary_ && now - *last_suppressed_summary_ < SUPPRESSED_LOG_INTERVAL)
+        return;
+    const std::string& sym = mining_interface_->get_stratum_config().coin_symbol;
+    LOG_WARNING << "[" << (sym.empty() ? "Stratum" : sym) << "] " << suppressed_since_log_
+                << " more job(s) suppressed since the last line; " << what;
+    last_suppressed_summary_ = now;
+    suppressed_since_log_ = 0;
 }
 
 void StratumSession::start_periodic_work_push()
@@ -3731,6 +3911,11 @@ size_t StratumSession::distinct_job_payloads() const
 
 void StratumSession::cancel_timers()
 {
+    // Single-owner close (see close_claimed_): only the first caller cancels
+    // and closes; a later caller (stop() after EOF, a drain after a write
+    // error) must not touch the socket again.
+    if (close_claimed_.exchange(true, std::memory_order_acq_rel))
+        return;
     // Cancel pending timer — callback fires with ec=operation_aborted → returns.
     // Timer is a member, so it outlives all its callbacks (no use-after-free).
     work_push_timer_.cancel();
@@ -3740,6 +3925,8 @@ void StratumSession::cancel_timers()
     // callbacks that fire with ec=success after cancel().
     boost::system::error_code ec;
     socket_.close(ec);
+    if (server_)
+        server_->record_session_socket_close();
 }
 
 // ── Zombie-session fixes (transport/liveness only; consensus-neutral) ────────
@@ -3814,19 +4001,33 @@ void StratumSession::arm_handshake_timer()
 {
     // Drop a session that never completes mining.authorize within the deadline
     // (a live rig authorizes in << 1 s; a half-open probe never does). Disarmed
-    // in handle_authorize(). No-op unless configured. Member timer + weak self
-    // keepalive so a fired-after-close callback is a safe no-op.
+    // by a successful authorize only (handle_authorize). No-op unless
+    // configured. Member timer + weak self keepalive so a fired-after-close
+    // callback is a safe no-op.
     const auto& cfg = mining_interface_->get_stratum_config();
     if (cfg.handshake_timeout_sec == 0) return;
-    handshake_timer_.expires_after(std::chrono::seconds(cfg.handshake_timeout_sec));
+    const auto at = std::chrono::steady_clock::now() + std::chrono::seconds(cfg.handshake_timeout_sec);
+    const uint64_t generation = handshake_deadline_.arm(at);
+    handshake_timer_.expires_at(at);
     std::weak_ptr<StratumSession> weak = shared_from_this();
-    handshake_timer_.async_wait([weak](const boost::system::error_code& ec) {
+    handshake_timer_.async_wait([weak, generation](const boost::system::error_code& ec) {
         if (ec) return;  // cancelled (authorized, or shutdown)
         auto self = weak.lock();
         if (!self) return;
+        // A wait armed before a disarm or a re-arm does nothing.
+        if (!self->handshake_deadline_.expire(generation)) return;
         if (!self->authorized_ && self->is_connected())
             self->drop_stale("handshake (authorize) deadline");
     });
+}
+
+void StratumSession::arm_handshake_timer_if_disarmed()
+{
+    // A refused authorize leaves the session unauthorized, under the authorize
+    // deadline: the one armed at the accept while it runs, else (a successful
+    // authorize disarmed it) one armed now.
+    if (!handshake_deadline_.armed())
+        arm_handshake_timer();
 }
 
 bool StratumSession::idle_reapable(uint32_t timeout, bool keepalive_on) const
@@ -3850,12 +4051,11 @@ bool StratumSession::idle_reapable(uint32_t timeout, bool keepalive_on) const
 
 const char* StratumSession::reclaim_reason(const core::stratum::StratumConfig& cfg) const
 {
-    // The authorize deadline, measured from the accept: the same instant the
-    // handshake timer (arm_handshake_timer) fires at, so this only matters
-    // for a session whose timer has not run yet or was disarmed by an
-    // authorize that then failed (a refused payout address).
+    // The authorize deadline: the time point the handshake timer
+    // (arm_handshake_timer) fires at, armed at the accept and again by a
+    // refused re-authorize, reached and not yet acted on by its timer.
     if (!authorized_ && cfg.handshake_timeout_sec > 0
-        && seconds_since_connect() >= static_cast<double>(cfg.handshake_timeout_sec))
+        && handshake_deadline_.passed(std::chrono::steady_clock::now()))
         return "handshake (authorize) deadline";
     if (idle_reapable(cfg.session_idle_timeout_sec, cfg.tcp_keepalive_enabled))
         return "idle timeout (no inbound share/line)";
