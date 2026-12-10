@@ -116,6 +116,7 @@ public:
         std::string block_hash;
         core::luck::RoundSegment segment;
         bool walked{false};   ///< false: start share not held, or finder recorded already
+        bool queued{false};   ///< prepare() queued it for the next write
     };
 
     /// At most this many segments of failed writes are kept (the oldest goes).
@@ -168,21 +169,25 @@ public:
         p.block_hash = block_hash;
         p.walked = seg.has_value();
         p.segment = seg ? std::move(*seg) : core::luck::RoundSegment::make(std::string(), {}, 0.0);
+        p.queued = true;
         if (m_unwritten.size() >= kMaxUnwritten) m_unwritten.erase(m_unwritten.begin());
         m_unwritten.push_back(p);
         return p;
     }
 
-    /// Store the prepared segments (prepare() queued `p`), and with them the
-    /// walker's current accumulator and mark unless that version of them is
-    /// stored already. A segment stored for the block already stays unless
-    /// this one's total is larger. Call it without the tracker's lock.
-    /// false: the write failed; it is kept and written again by the next
-    /// commit() or flush().
+    /// Store the queued segments (prepare() queued `p`; a `p` it did not make
+    /// is queued here), and with them the walker's current accumulator and
+    /// mark unless that version of them is stored already. A segment stored
+    /// for the block already stays unless this one's total is larger. Call
+    /// it without the tracker's lock. false: the write failed; it is kept
+    /// and written again by the next commit() or flush().
     bool commit(const Pending& p)
     {
-        (void)p;
         std::lock_guard<std::mutex> lk(m_store_mutex);
+        if (!p.queued) {
+            if (m_unwritten.size() >= kMaxUnwritten) m_unwritten.erase(m_unwritten.begin());
+            m_unwritten.push_back(p);
+        }
         return write_unwritten();
     }
 
