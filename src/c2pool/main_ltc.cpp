@@ -333,6 +333,7 @@ static void segfault_handler(int sig) {
 // V36-compatible operational features
 #include <impl/ltc/pool_monitor.hpp>
 #include <impl/ltc/whale_departure.hpp>
+#include <impl/ltc/explorer_self_addresses.hpp>
 #include <impl/ltc/redistribute.hpp>
 #include <core/author_fee.hpp>   // kSplitShareDonation (--redistribute split)
 
@@ -6872,6 +6873,15 @@ int main(int argc, char* argv[]) {
             // Wire per-share window data for the defragmenter grid
             web_server.get_mining_interface()->set_sharechain_window_fn([&p2p_node, &web_server]()
                     -> nlohmann::json {
+                // This node's stratum worker addresses, read before the tracker
+                // lock is taken so the two locks are never held together.
+                auto mi = web_server.get_mining_interface();
+                std::vector<std::string> worker_addresses;
+                if (mi) {
+                    for (const auto& [session, worker] : mi->get_stratum_workers())
+                        worker_addresses.push_back(worker.username);
+                }
+
                 auto guard = p2p_node->read_tracker();
                 if (!guard) return nlohmann::json::object();
 
@@ -6892,15 +6902,11 @@ int main(int argc, char* argv[]) {
                 result["chain_length"] = static_cast<int>(chain.size());
                 result["window_size"] = static_cast<int>(ltc::PoolConfig::chain_length());
 
-                // Include local payout address so frontend can mark "mine" shares
-                auto mi = web_server.get_mining_interface();
-                std::string local_addr;
-                if (mi && !mi->get_payout_address().empty()) {
-                    auto script = core::address_to_script(mi->get_payout_address());
-                    if (!script.empty())
-                        local_addr = core::script_to_address(script, true, testnet);
-                }
-                result["my_address"] = local_addr;
+                // The addresses the dashboard marks as this node's: the payout
+                // address and every stratum worker's address.
+                ltc::explorer::write_self_addresses(result,
+                    mi ? mi->get_payout_address() : std::string{},
+                    worker_addresses, testnet);
 
                 // Node fee address for marking pool fee shares
                 std::string fee_addr;
