@@ -427,7 +427,7 @@ TEST(BtcIoTrackerReads, TheHandlersAndTheIoPhaseReadThroughTheLock)
     EXPECT_NE(src.find("if (reply_should_ask_parent(oldest_parent))"), std::string::npos);
 
     // download_shares: the stops and the held check inside the try-lock.
-    const auto d = src.find("void NodeImpl::download_shares(");
+    const auto d = src.find("bool NodeImpl::download_shares(");
     ASSERT_NE(d, std::string::npos);
     const auto lock_at = src.find("std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);", d);
     const auto held_at = src.find("if (m_chain != nullptr && m_chain->contains(target_hash)) {", d);
