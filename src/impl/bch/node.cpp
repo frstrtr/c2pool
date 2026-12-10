@@ -2038,6 +2038,12 @@ void NodeImpl::run_think()
       bool best_changed = false;
       bool needs_continue = false;
       int64_t think_ms = 0;
+      // The verified chain as this cycle leaves it, counted under the lock.
+      // The IO phase reads these, never the live tracker: the tracker can
+      // change under the exclusive lock (another compute cycle, a mint)
+      // while the IO phase runs. Unset when the compute phase threw.
+      struct VerifiedCounts { std::size_t size = 0, tails = 0, heads = 0; };
+      std::optional<VerifiedCounts> verified_counts;
 
       try {
         auto lock_t0 = std::chrono::steady_clock::now();
@@ -2126,6 +2132,14 @@ void NodeImpl::run_think()
         // Flush verified hashes to LevelDB while lock is held
         flush_verified_to_leveldb();
 
+        VerifiedCounts counts;
+        counts.size = m_tracker.verified.size();
+        if (result.best.IsNull()) {   // only the IO phase's warning needs these
+            counts.tails = m_tracker.verified.get_tails().size();
+            counts.heads = m_tracker.verified.get_heads().size();
+        }
+        verified_counts = counts;
+
         // Work refresh runs on the IO thread AFTER the lock is released.
         // It takes 1-5s (PPLNS + MM coinbase) — must NOT hold exclusive lock
         // or it blocks all shared_lock readers (handle_get_share, send_shares)
@@ -2148,7 +2162,8 @@ void NodeImpl::run_think()
       // These operations need the IO thread (send to peers, stratum notify).
       // The mutex is NOT held — IO thread can acquire it for drain_pending.
       boost::asio::post(*m_context, [this, result = std::move(result),
-                                      best_changed, needs_continue]() {
+                                      best_changed, needs_continue,
+                                      verified_counts]() {
         try {
             // Ban peers that provided invalid/unverifiable shares
             auto now = std::chrono::steady_clock::now();
@@ -2192,8 +2207,9 @@ void NodeImpl::run_think()
 
             // Work refresh on IO thread — NO lock held. Takes 1-5s but doesn't
             // block shared_lock readers (handle_get_share, send_shares).
-            // The tracker is not being modified during this window (think finished,
-            // pending adds not yet drained), so reading it is safe.
+            // The tracker can change in this window (the exclusive lock is
+            // free): this phase reads the verified chain only through
+            // verified_counts, taken under the lock.
             if (best_changed) {
                 LOG_INFO << "[ASYNC-THINK] IO-phase: best=" << m_best_share_hash.GetHex()
                          << " work refresh starting";
@@ -2207,9 +2223,12 @@ void NodeImpl::run_think()
                 // download_shares -- re-announce so it pulls our shares now.
                 readvertise_best_share();
             } else if (result.best.IsNull()) {
-                LOG_WARNING << "[ASYNC-THINK] IO-phase: result.best is NULL — verified_tails="
-                            << m_tracker.verified.get_tails().size()
-                            << " verified_heads=" << m_tracker.verified.get_heads().size();
+                if (verified_counts)
+                    LOG_WARNING << "[ASYNC-THINK] IO-phase: result.best is NULL — verified_tails="
+                                << verified_counts->tails
+                                << " verified_heads=" << verified_counts->heads;
+                else
+                    LOG_WARNING << "[ASYNC-THINK] IO-phase: result.best is NULL (compute phase failed)";
             }
 
             // ROOT-2: fire ONE think-independent delayed re-advert when the
@@ -2218,7 +2237,7 @@ void NodeImpl::run_think()
             // event.  The one-shot timer runs on the IO thread, so it still
             // fires even if a later think() cycle wedges (composes with the
             // #97 think-watchdog).  Pure reads; broadcast stays try_to_lock.
-            if (m_verified_was_empty && m_tracker.verified.size() > 0) {
+            if (m_verified_was_empty && verified_counts && verified_counts->size > 0) {
                 m_verified_was_empty = false;
                 if (!m_readvert_timer)
                     m_readvert_timer = std::make_unique<core::Timer>(m_context, false);
