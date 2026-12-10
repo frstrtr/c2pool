@@ -334,8 +334,6 @@ TEST(IpMask, PeerViewsMaskIncomingOnly)
     EXPECT_NE(local.find("198.51.100.77:50000"), std::string::npos);
 }
 
-// ── JSON-RPC getpeerinfo: no viewer context, always masked ──────────────────
-
 // #2601: /peer_txpool_sizes has an entry only for a peer whose producer
 // reports a numeric txpool_size (its remembered_txs_size in bytes). A peer
 // without it has no key, so the dashboard shows "–", never a made-up 0. A
@@ -368,6 +366,8 @@ TEST(IpMask, PeerTxpoolSizesOnlyForPeersThatReportIt)
     EXPECT_EQ(masked.value(core::mask_ip_endpoint("198.51.100.9"), -1), 3);
     EXPECT_EQ(masked.value("192.0.2.4:9326", -1), 5);
 }
+
+// ── JSON-RPC getpeerinfo: no viewer context, always masked ──────────────────
 
 TEST(IpMask, RpcGetPeerInfoAlwaysMasksIncoming)
 {
