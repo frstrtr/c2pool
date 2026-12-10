@@ -418,7 +418,10 @@ if(BUILD_TESTING)
     # elected by clean Step 1 fires the slot once and is re-advertised; a
     # run_think() skipped while a cycle holds the slot is served by one re-post;
     # a share minted between lock release and the epilogue is elected; a
-    # throwing handler releases both flags. Same target; main() calls
+    # throwing handler releases both flags. The think watchdog is log-only (a
+    # wedged cycle keeps its slot), a clean that loses the slot to a think runs
+    # once from that think's epilogue, and a dispatch that throws gives the
+    # slot back (port of LTC #2659). Same target; main() calls
     # run_think_best_change_notify_checks().
     target_sources(bch_embedded_block_broadcast_test PRIVATE think_best_change_notify_test.cpp)
 

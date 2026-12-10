@@ -454,17 +454,27 @@ void LostRequestsAreServedOnceByTheRelease()
     CHECK(!bch::think::release_think_slot(running, pending), "its release owes nothing");
 }
 
-void CleanSlotRecordsNothingWhenItLoses()
+void LostCleansAreOwedOnceToTheRelease()
 {
-    std::atomic<bool> running{false}, pending{false};
+    std::atomic<bool> running{false}, pending{false}, clean_owed{false};
     REQUIRE(bch::think::acquire_think_slot(running, pending), "a think owns the slot");
-    CHECK(!bch::think::acquire_clean_slot(running), "clean loses");
+    CHECK(!bch::think::acquire_clean_slot(running, clean_owed), "clean loses");
+    CHECK(!bch::think::acquire_clean_slot(running, clean_owed), "clean loses again");
+    CHECK(!bch::think::acquire_clean_slot(running, clean_owed), "and again");
+    CHECK(clean_owed.load(), "a clean that lost the slot must be recorded");
     CHECK(!pending.load(), "a skipped clean is not a lost election");
-    CHECK(!bch::think::release_think_slot(running, pending), "nothing owed");
+    CHECK(running.load(), "a lost clean must not disturb the owner's slot");
 
-    REQUIRE(bch::think::acquire_clean_slot(running), "clean owns the slot");
+    CHECK(!bch::think::release_think_slot(running, pending), "no think owed");
+    CHECK(bch::think::take_owed_clean(clean_owed), "the owner must run one clean");
+    CHECK(!bch::think::take_owed_clean(clean_owed), "three lost cleans are one clean");
+
+    // The owed clean takes the free slot and records nothing.
+    REQUIRE(bch::think::acquire_clean_slot(running, clean_owed), "clean owns the slot");
+    CHECK(!clean_owed.load(), "a clean that owns the slot records nothing");
     CHECK(!bch::think::acquire_think_slot(running, pending), "clean holds the think slot");
     CHECK(bch::think::release_think_slot(running, pending), "and serves what it blocked");
+    CHECK(!bch::think::take_owed_clean(clean_owed), "no clean owed");
 }
 
 void CleanCycleBestChangedIsEntryAgainstExit()
@@ -629,11 +639,21 @@ void RunThinkServesSkippedRequests()
     const auto once = body.find("if (slot_released)", post);
     CHECK(once != npos, "the slot is released once per cycle");
     const auto owed = body.find("const bool rethink_owed = release_slot();", post);
-    const auto serve = body.find("if (needs_continue || rethink_owed) {", post);
-    CHECK(owed != npos && serve != npos && owed < serve, "the normal path re-posts one run_think when owed");
+    const auto serve = body.find("rethink = needs_continue || rethink_owed;", post);
+    CHECK(owed != npos && serve != npos && owed < serve, "the normal path owes one run_think when owed");
     const auto catch1 = body.find("catch (const std::exception& e)", serve == npos ? post : serve);
     CHECK(catch1 != npos && count_of(body.substr(catch1), "if (release_slot())") == 2,
-          "both throw paths release the slot and re-post one run_think when owed");
+          "both throw paths release the slot and owe one run_think when owed");
+    // The owed cycles are served after the try, on every path (LTC #2659):
+    // the owed clean first, inline, then the owed think.
+    const auto served = body.find("serve_owed_cycles(rethink);", catch1 == npos ? post : catch1);
+    CHECK(served != npos, "the epilogue serves the owed cycles after the try");
+    // The dispatch guard gives the slot back until the post succeeded.
+    const auto guard = body.find("CycleDispatchGuard dispatch{*this, /*clean=*/false};");
+    const auto pool_post = body.find("boost::asio::post(m_think_pool,");
+    CHECK(guard != npos && pool_post != npos && guard < pool_post, "the slot is guarded until the post");
+    CHECK(body.find("dispatch.posted = true;", pool_post == npos ? 0 : pool_post) != npos,
+          "the guard is released after the post");
 }
 
 // [8] clean_tracker: entry/exit best change, readvertise, re-think.
@@ -647,8 +667,13 @@ void CleanNotifiesEveryBestChangeAndServesSkippedRequests()
     REQUIRE(fn_end != npos, "clean_tracker() ends");
     const std::string body = code.substr(fn, fn_end - fn);
 
-    CHECK(body.find("if (!bch::think::acquire_clean_slot(m_think_running)) {") != npos,
-          "clean takes the slot with one compare-exchange");
+    CHECK(body.find("if (!bch::think::acquire_clean_slot(m_think_running, m_clean_owed)) {") != npos,
+          "clean takes the slot with one compare-exchange, and a lost clean is owed");
+    const auto cguard = body.find("CycleDispatchGuard dispatch{*this, /*clean=*/true};");
+    const auto cpost = body.find("boost::asio::post(m_think_pool,");
+    CHECK(cguard != npos && cpost != npos && cguard < cpost, "the clean's flags are guarded until the post");
+    CHECK(body.find("dispatch.posted = true;", cpost == npos ? 0 : cpost) != npos,
+          "the guard is released after the post");
     CHECK(body.find("m_think_running.store(true)") == npos && body.find("m_think_running.load()") == npos,
           "no check-then-store");
 
@@ -755,7 +780,7 @@ int run_best_share_new_work_checks()
     run_case("CreateShareRingsNoStratumNotify", CreateShareRingsNoStratumNotify);
     run_case("StratumNotifyGuardIsDestroyedJustBeforeTheServer", StratumNotifyGuardIsDestroyedJustBeforeTheServer);
     run_case("LostRequestsAreServedOnceByTheRelease", LostRequestsAreServedOnceByTheRelease);
-    run_case("CleanSlotRecordsNothingWhenItLoses", CleanSlotRecordsNothingWhenItLoses);
+    run_case("LostCleansAreOwedOnceToTheRelease", LostCleansAreOwedOnceToTheRelease);
     run_case("CleanCycleBestChangedIsEntryAgainstExit", CleanCycleBestChangedIsEntryAgainstExit);
     run_case("CleanCycleMustNotifyCountsAStep1BestThatStep4Replaced",
              CleanCycleMustNotifyCountsAStep1BestThatStep4Replaced);
