@@ -100,6 +100,10 @@ protected:
     //   IO thread writes: unique_lock(try_to_lock)       — non-blocking, queue if busy
     boost::asio::thread_pool m_think_pool{1};
     std::atomic<bool> m_think_running{false};
+    // A run_think() skipped because a cycle held m_think_running: the cycle's
+    // epilogue posts one run_think() for it (think_gate.hpp).
+    std::atomic<bool> m_rethink_pending{false};
+    std::atomic<uint64_t> m_think_kicks_posted{0};   // kick_think() posts (see the accessor)
     // run_think() compute phases finished (the lock released, the IO phase
     // posted but not necessarily run).
     std::atomic<uint64_t> m_think_computed{0};
@@ -166,7 +170,16 @@ protected:
     /// before its long prune under the same lock): best_share_hash()'s busy
     /// fallback moves to the new decision, so a reader during the prune does
     /// not get the previous best share.
-    void publish_best_decision() { (void)best_share_hash_and_publish(); }
+    void publish_best_decision()
+    {
+        (void)best_share_hash_and_publish();
+        on_locked_best_decision();
+    }
+    /// Right after each published best-share decision, with the exclusive
+    /// tracker lock held: run_think's election, clean_tracker's Step 1 and
+    /// Step 4, a mint's inline verify. No-op; a test subclass holds a cycle
+    /// here to land a mint between the decision and the cycle's epilogue.
+    virtual void on_locked_best_decision() {}
     /// The constructor, right after load_persisted_shares(): publish the
     /// loaded chain's elected best share (its best verified head) before any
     /// reader runs. While the first think holds the tracker lock, a job built
@@ -662,11 +675,20 @@ public:
     /// Should be called periodically (e.g. after processing_shares or on a timer).
     void run_think();
 
-    /// Fast-path: update best share after creating a local share.
-    /// Bypasses run_think() scoring — just sets the new tip and triggers
-    /// work refresh so miners immediately build on the new share.
+    /// After creating a local share: verifies the minted share inline (tracker
+    /// try-lock) and kicks a think() cycle on the io thread (kick_think), which
+    /// elects it and refreshes the miners' work.
     /// p2pool equivalent: set_best_share() → work_event.happened().
     void notify_local_share(const uint256& share_hash);
+
+    /// Start a think() cycle from any thread. run_think() runs on the io
+    /// thread: inline when already there, posted otherwise (a submit path on
+    /// another thread). Without an io_context (unit-test construction) it runs
+    /// inline. run_think() reads io-owned state (m_peers, m_pending_adds) and
+    /// re-arms the io-thread watchdog timer.
+    void kick_think();
+    /// How many kick_think() calls were posted to the io thread rather than run inline.
+    uint64_t think_kicks_posted_count() const { return m_think_kicks_posted.load(); }
 
     /// Periodic maintenance: eat stale heads, drop tails, then run_think().
     /// Matches p2pool's clean_tracker() (node.py:355-402).

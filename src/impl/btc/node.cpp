@@ -2,6 +2,7 @@
 #include "node.hpp"
 #include "known_txs_retention.hpp"      // F3 retain_template_txs + select_backable_shares
 #include "share_tx_refs.hpp"          // btc::new_tx_hashes -- uniform gate probe (#880)
+#include "think_gate.hpp"             // btc::think -- the think-slot protocol
 #include "coin/template_other_txs.hpp"  // deserialize_template_other_txs (GBT data[] -> MutableTransaction)
 
 #include <core/reloaded_block_flag.hpp>   // core::restore_block_flag (a reloaded share keeps its block flag)
@@ -1319,6 +1320,26 @@ void NodeImpl::notify_local_share(const uint256& share_hash)
     }
 
     // Trigger async think() — will pick up the local share through scoring.
+    // The think goes through kick_think() (the caller may be the stratum
+    // submit path's thread).
+    kick_think();
+}
+
+void NodeImpl::kick_think()
+{
+    if (m_context != nullptr && !m_context->get_executor().running_in_this_thread()) {
+        m_think_kicks_posted.fetch_add(1, std::memory_order_relaxed);
+        boost::asio::post(*m_context, [this]() {
+            try {
+                run_think();
+            } catch (const std::exception& e) {
+                LOG_ERROR << "[kick_think] posted run_think threw: " << e.what();
+            } catch (...) {
+                LOG_ERROR << "[kick_think] posted run_think threw unknown";
+            }
+        });
+        return;
+    }
     run_think();
 }
 
@@ -2259,10 +2280,16 @@ void NodeImpl::run_think()
 {
     // Skip if a think() is already running on the compute thread.
     // The atomic flag serializes: only one think() in flight at a time.
-    if (m_think_running.exchange(true)) {
+    // A skipped request is remembered (m_rethink_pending) and the cycle that
+    // holds the slot posts one run_think() from its epilogue: the slot is
+    // still held after the compute thread released the tracker lock, so a
+    // share minted or received in that window (notify_local_share,
+    // processing_shares) was in the chain but never elected.
+    if (!btc::think::acquire_think_slot(m_think_running, m_rethink_pending)) {
         static int skip_log = 0;
         if (skip_log++ % 20 == 0)
-            LOG_INFO << "[ASYNC-THINK] skipped — compute thread busy (skip_count=" << skip_log << ")";
+            LOG_INFO << "[ASYNC-THINK] skipped — compute thread busy, re-think queued (skip_count="
+                     << skip_log << ")";
         return;
     }
     LOG_INFO << "[ASYNC-THINK] dispatching to compute thread"
@@ -2428,6 +2455,20 @@ void NodeImpl::run_think()
       boost::asio::post(*m_context, [this, result = std::move(result),
                                       best_changed, needs_continue,
                                       verified_counts]() {
+        // Release the think slot once, on whichever path gets there first: a
+        // second release could clear the slot of a cycle started since.
+        bool slot_released = false;
+        auto release_slot = [this, &slot_released]() -> bool {
+            if (slot_released)
+                return false;
+            slot_released = true;
+            return btc::think::release_think_slot(m_think_running, m_rethink_pending);
+        };
+        // Whether this cycle owes a think (a skipped run_think(), or a
+        // verification continuation). Decided inside the try, served after
+        // it: nothing the serving throws can reach the catches below, whose
+        // release_slot() reports nothing for a slot already released.
+        bool rethink = false;
         try {
             // Ban peers that provided invalid/unverifiable shares
             auto now = std::chrono::steady_clock::now();
@@ -2518,23 +2559,29 @@ void NodeImpl::run_think()
 
             // Clear flag AFTER drain — prevents new think() from starting
             // while deferred shares are still being added to the tracker.
-            m_think_running.store(false);
-            LOG_INFO << "[ASYNC-THINK] cycle complete — IO thread free";
-
+            // The release reports whether a run_think() was skipped while
+            // this cycle held the slot (a share minted or drained above):
+            // serve it, once, or its election waits for some later trigger.
             // If verification budget was exhausted, schedule continuation.
             // The IO thread processes network I/O between verification batches.
-            if (needs_continue) {
-                boost::asio::post(*m_context, [this]() { run_think(); });
-            }
+            // One post serves both.
+            const bool rethink_owed = release_slot();
+            rethink = needs_continue || rethink_owed;
+            LOG_INFO << "[ASYNC-THINK] cycle complete — IO thread free"
+                     << (rethink_owed ? " (re-think queued)" : "");
         } catch (const std::exception& e) {
             LOG_ERROR << "run_think() IO phase failed: " << e.what();
             disarm_think_watchdog();
-            m_think_running.store(false);
+            if (release_slot())
+                rethink = true;
         } catch (...) {
             LOG_ERROR << "run_think() IO phase failed: unknown error";
             disarm_think_watchdog();
-            m_think_running.store(false);
+            if (release_slot())
+                rethink = true;
         }
+        if (rethink)
+            boost::asio::post(*m_context, [this]() { run_think(); });
       });
     });
 }
@@ -2729,23 +2776,34 @@ void NodeImpl::clean_tracker()
         return;
 
     // Skip if think() is already in flight — the 5s timer will retry.
-    if (m_think_running.load()) {
-        m_clean_running.store(false);
-        return;
+    // Taking the slot is one compare-exchange (it blocks think() re-entry
+    // during clean); no run_think() can take it between a check and a store.
+    {
+        bool expected = false;
+        if (!m_think_running.compare_exchange_strong(expected, true)) {
+            m_clean_running.store(false);
+            return;
+        }
     }
 
     // Post the entire clean_tracker body to the compute thread.
     // This guarantees chain modifications happen under exclusive lock,
     // never concurrent with think() or IO-thread reads.
-    m_think_running.store(true);  // block think() re-entry during clean
 
     boost::asio::post(m_think_pool, [this]() {
       m_compute_thread_id.store(std::this_thread::get_id(), std::memory_order_relaxed);
 
       bool clean_best_changed = false;
       bool bootstrap = false;
+      // The tip when this cycle took the lock, and after the last step that
+      // set it. Step 1 and Step 4 both run think() and set the best share;
+      // the change the miners must hear about is entry -> exit, wherever in
+      // the cycle it happened (a Step-1 move used to be compared away).
+      uint256 best_at_entry;
+      uint256 best_at_exit;
       try {
         std::unique_lock lock(m_tracker_mutex);  // exclusive
+        best_at_entry = best_at_exit = m_best_share_hash;
 
         // Step 1: Run think() inline (already holds the lock)
         {
@@ -2779,6 +2837,7 @@ void NodeImpl::clean_tracker()
 
             if (!result.best.IsNull()) {
                 m_best_share_hash = result.best;
+                best_at_exit = m_best_share_hash;
             }
             // The decision, before the prune below holds the lock for long:
             // best_share_hash()'s busy fallback moves to it now.
@@ -2984,8 +3043,8 @@ void NodeImpl::clean_tracker()
                                       m_supersede_hint);
         m_last_top5_heads = std::move(result.top5_heads);
         if (!result.best.IsNull()) {
-            clean_best_changed = (m_best_share_hash != result.best);
             m_best_share_hash = result.best;
+            best_at_exit = m_best_share_hash;
         }
         publish_snapshot();
         flush_verified_to_leveldb();
@@ -3049,18 +3108,37 @@ void NodeImpl::clean_tracker()
       } catch (...) {
         LOG_ERROR << "[CLEAN] failed on compute thread: unknown error";
       }
+      // Entry against exit: a best share Step 1 moved and Step 4 kept is a
+      // change (it was compared Step 4 against Step 1 and never notified),
+      // and one a later step threw past still is. Notified once, below.
+      clean_best_changed = btc::think::clean_cycle_best_changed(best_at_entry, best_at_exit);
       // Lock released — post work refresh + drain to IO thread.
       // Work refresh (1-5s) runs WITHOUT any lock so shared_lock readers
       // (handle_get_share, send_shares) are never blocked.
       boost::asio::post(*m_context, [this, clean_best_changed]() {
-        if (clean_best_changed && m_on_best_share_changed) {
-            LOG_INFO << "[CLEAN] IO-phase: work refresh (best changed)";
-            m_on_best_share_changed();
-            readvertise_best_share();   // root-2: re-announce new head to peers
+        // The flags are released after the try, on every path: nothing else
+        // releases a posted cycle's flags.
+        try {
+            if (clean_best_changed && m_on_best_share_changed) {
+                LOG_INFO << "[CLEAN] IO-phase: work refresh (best changed)";
+                m_on_best_share_changed();
+            }
+            // Peers learn the new best share the way they do after a think
+            // (run_think's IO phase): re-push the head walk.
+            if (clean_best_changed)
+                readvertise_best_share();
+            drain_pending_adds();
+        } catch (const std::exception& e) {
+            LOG_ERROR << "[CLEAN] IO phase failed: " << e.what();
+        } catch (...) {
+            LOG_ERROR << "[CLEAN] IO phase failed: unknown error";
         }
-        drain_pending_adds();
-        m_think_running.store(false);
+        // The clean cycle holds the think slot too: a run_think() skipped
+        // during it (a mint, a peer batch) is served now.
+        const bool rethink_owed = btc::think::release_think_slot(m_think_running, m_rethink_pending);
         m_clean_running.store(false);
+        if (rethink_owed)
+            boost::asio::post(*m_context, [this]() { run_think(); });
       });
     }); // end of m_think_pool lambda
 }
