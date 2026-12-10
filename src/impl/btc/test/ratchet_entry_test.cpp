@@ -87,7 +87,12 @@ struct RNode : public btc::NodeImpl
         s->m_min_header.m_bits = kBits;
         s->m_donation = 655;
         s->m_desired_version = vote;
-        s->m_timestamp = 1700000000u + static_cast<uint32_t>(hash.GetLow64() & 0xffffff);
+        // Two origins vote (#920): odd ids came from a peer after this
+        // process started, even ids were minted here (all of them with
+        // minted_here_only).
+        s->m_timestamp = static_cast<uint32_t>(std::time(nullptr) + 3600) + static_cast<uint32_t>(hash.GetLow64() & 0xffff);
+        if (!minted_here_only && (hash.GetLow64() & 1))
+            s->peer_addr = NetService{"10.0.0.1", 9333};
         s->m_pubkey_hash.SetNull();
         s->m_pubkey_type = 0;
         m_tracker.chain.add(s);
@@ -103,6 +108,9 @@ struct RNode : public btc::NodeImpl
         }
         return prev;
     }
+
+    /// Every share added is one minted here (no peer origin).
+    bool minted_here_only = false;
 
     /// The best share becomes `h` (think() elected it).
     void best(const uint256& h) { m_best_share_hash = h; }
@@ -157,7 +165,8 @@ std::shared_ptr<btc::AutoRatchet> activated(const std::string& path, int32_t con
 {
     {
         std::ofstream f(path);
-        f << "{\"state\":\"activated\",\"activated_height\":1,\"confirm_count\":" << confirm_count << "}";
+        f << "{\"state\":\"activated\",\"activated_height\":1,\"min_distinct_origins\":2,\"confirm_count\":"
+          << confirm_count << "}";
     }
     auto r = std::make_shared<btc::AutoRatchet>(path);
     std::remove(path.c_str());
@@ -595,7 +604,8 @@ TEST(BtcRatchetEntry, ARestartKeepsTheSavedCountAndCountsNothingOnItsFirstCall)
     const std::string path = temp_path("restart");
     {
         std::ofstream f(path);
-        f << "{\"state\":\"activated\",\"activated_height\":1,\"confirm_count\":" << confirmation_window() - 2 << "}";
+        f << "{\"state\":\"activated\",\"activated_height\":1,\"min_distinct_origins\":2,\"confirm_count\":"
+          << confirmation_window() - 2 << "}";
     }
     RNode node;
     uint256 tip = node.grow(uint256(), 1, 10);
@@ -674,6 +684,42 @@ TEST(BtcRatchetEntry, SubmitUsesTheJobsFrozenPair)
     EXPECT_EQ(entry->read(), Pair(36, 36));
     EXPECT_EQ(job_pair, Pair(35, 36)) << "the job's pair";
     std::remove(path.c_str());
+}
+
+// #920 through the entry: a full window voting V36, every share minted
+// here, stays VOTING under ticks and job steps; once a peer's YES-votes
+// (stamped after the start) enter the window, the next step activates.
+TEST(BtcRatchetEntry, AWindowMintedHereAloneStaysVotingUntilASecondOrigin)
+{
+    QuietLog quiet;
+    const uint64_t cl = btc::PoolConfig::chain_length();
+    RNode node;
+    node.minted_here_only = true;
+    uint256 tip = node.grow(uint256(), 1, cl + 5);
+    node.best(tip);
+    auto ratchet = std::make_shared<btc::AutoRatchet>();   // no state file: VOTING
+    auto entry = std::make_shared<Entry>(node, ratchet);
+    uint64_t next = cl + 6;
+    for (int k = 0; k < 4; ++k) {
+        EXPECT_TRUE(entry->tick());
+        {
+            auto g = node.read_tracker();
+            ASSERT_TRUE(static_cast<bool>(g));
+            EXPECT_EQ(job_step(*entry, g, tip), Pair(35, 36)) << "a job step, round " << k;
+        }
+        EXPECT_EQ(ratchet->state(), btc::RatchetState::VOTING) << "round " << k;
+        tip = node.grow(tip, next, 1);                     // one more share minted here
+        ++next;
+        node.best(tip);
+    }
+    EXPECT_EQ(entry->read(), Pair(35, 36));
+
+    node.minted_here_only = false;                         // odd ids now come from a peer
+    tip = node.grow(tip, next, 4);
+    node.best(tip);
+    EXPECT_TRUE(entry->tick());
+    EXPECT_EQ(ratchet->state(), btc::RatchetState::ACTIVATED);
+    EXPECT_EQ(entry->read(), Pair(36, 36));
 }
 
 // ── A busy tracker, a failed guard, the readers ─────────────────────────────
