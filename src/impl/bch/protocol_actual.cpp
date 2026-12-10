@@ -177,12 +177,18 @@ void Actual::HANDLER(shares)
             if constexpr (requires { obj->m_tx_info; })
             for (auto tx_hash : obj->m_tx_info.m_new_transaction_hashes)
             {
-                auto it = m_known_txs.find(tx_hash);
-                if (it != m_known_txs.end())
+                // The compute thread's cap eviction erases concurrently.
+                bool known = false;
                 {
-                    txs.emplace_back(it->second);
+                    std::lock_guard<std::mutex> known_lk(m_known_txs_mutex);
+                    auto it = m_known_txs.find(tx_hash);
+                    if (it != m_known_txs.end())
+                    {
+                        txs.emplace_back(it->second);
+                        known = true;
+                    }
                 }
-                else
+                if (!known)
                 {
                     LOG_WARNING << "Peer referenced unknown transaction " << tx_hash.ToString();
                 }
@@ -300,12 +306,22 @@ void Actual::HANDLER(remember_tx)
             continue;
         }
 
-        auto it = m_known_txs.find(tx_hash);
-        if (it != m_known_txs.end())
+        // The compute thread's cap eviction erases concurrently: charge the
+        // peer under the lock, act on the cap after it.
+        bool known = false;
         {
-            // p2pool parity: charge the packed size and drop the peer over cap.
-            peer->remember_tx(tx_hash, it->second,
-                              static_cast<std::int64_t>(pack(it->second).size()));
+            std::lock_guard<std::mutex> known_lk(m_known_txs_mutex);
+            auto it = m_known_txs.find(tx_hash);
+            if (it != m_known_txs.end())
+            {
+                // p2pool parity: charge the packed size and drop the peer over cap.
+                peer->remember_tx(tx_hash, it->second,
+                                  static_cast<std::int64_t>(pack(it->second).size()));
+                known = true;
+            }
+        }
+        if (known)
+        {
             if (peer->remembered_txs_over_cap())
             {
                 LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
@@ -349,6 +365,8 @@ void Actual::HANDLER(remember_tx)
             return;
         }
 
+        // reconstruct_won_block reads m_known_txs on the compute thread.
+        std::lock_guard<std::mutex> known_lk(m_known_txs_mutex);
         if (!m_known_txs.contains(tx_hash))
         {
             m_known_txs.emplace(tx_hash, std::move(full_tx));

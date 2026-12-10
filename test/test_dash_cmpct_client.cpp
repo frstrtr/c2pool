@@ -1192,6 +1192,57 @@ TEST(DashCmpctClient, UndecodableBlockIsAnAnswerNotAStall)
     EXPECT_EQ(rig.delivered.size(), 1u) << "never ingested";
 }
 
+// A message as core::Socket hands it over: core::Packet::to_message() keeps
+// the header's 12-byte command with its NUL padding ("block\0\0\0\0\0\0\0").
+std::unique_ptr<RawMessage> wire_message(const std::string& cmd,
+                                         const std::vector<unsigned char>& payload)
+{
+    core::Packet p(4);
+    p.command = cmd;
+    p.command.resize(12);
+    p.message_length = static_cast<uint32_t>(payload.size());
+    const auto* b = reinterpret_cast<const std::byte*>(payload.data());
+    p.payload.assign(b, b + payload.size());
+    return p.to_message();
+}
+
+TEST(DashCmpctClient, UndecodableBlockOffTheWireIsAnAnswerNotAStall)
+{
+    // Same as UndecodableBlockIsAnAnswerNotAStall, but every answer comes as
+    // the socket delivers it: the command still NUL padded to 12 bytes.
+    CmpctRig rig;
+    for (int n = 1; n <= 4; ++n) rig.handshake(n);
+    rig.warm(1);
+    const BlockType b1 = mk_block(hash_of(rig.b0), 1, 3);
+    const uint256 h1 = hash_of(b1);
+    size_t seen = rig.sent.size();
+    rig.announce(2, b1);
+    auto answer_truncated = [&] {
+        while (seen < rig.sent.size()) {
+            const Sent s = rig.sent[seen++];
+            if (s.cmd != "getdata") continue;
+            for (const auto& [type, ih] : getdata_invs(s)) {
+                if (ih != h1 || (type != kMsgBlock && type != kMsgCmpctBlock)) continue;
+                const int n = peer_no(s.key);
+                if (!n) continue;
+                auto raw = p2p::message_block::make_raw(b1);
+                auto bytes = bytes_of(raw->m_data);
+                bytes.resize(bytes.size() - 3);
+                auto m = wire_message("block", bytes);
+                ASSERT_EQ(m->m_command.size(), 12u) << "padded, as off the wire";
+                rig.deliver(n, std::move(m));
+            }
+        }
+    };
+    answer_truncated();
+    for (int s = 0; s < 120; ++s) { rig.run_seconds(1); answer_truncated(); }
+    EXPECT_GE(rig.client.bodies_undecodable(), 4u) << "a padded `block` is a `block`";
+    EXPECT_TRUE(rig.client.self_bind_fault_for_test(h1));
+    EXPECT_EQ(rig.client.body_stall_evictions(), 0u) << "honest peers are not stallers";
+    EXPECT_EQ(rig.client.handshaked_peer_keys().size(), 4u);
+    EXPECT_EQ(rig.delivered.size(), 1u) << "never ingested";
+}
+
 TEST(DashCmpctClient, UnaskedNonBindingBodyIsOnlyDropped)
 {
     NoTipFanout no_fanout;   // peers 1 and 3 must stay unasked
