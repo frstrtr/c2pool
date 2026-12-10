@@ -2563,8 +2563,12 @@ void NodeImpl::clean_tracker()
     // Enforce it here on the live periodic clean pass, under the exclusive tracker
     // lock, mirroring btc/ltc/dgb. Tx-forward cache only â no consensus/mint/
     // payout state is read or written.
-    if (m_known_txs.size() > m_max_known_txs)
-        core::evict_known_txs_to_cap(m_known_txs, m_known_txs_order, m_max_known_txs);
+    {
+        // The IO thread's remember_tx inserts concurrently.
+        std::lock_guard<std::mutex> known_lk(m_known_txs_mutex);
+        if (m_known_txs.size() > m_max_known_txs)
+            core::evict_known_txs_to_cap(m_known_txs, m_known_txs_order, m_max_known_txs);
+    }
 
     // Step 4: re-score after pruning (inline, already holding lock)
     {

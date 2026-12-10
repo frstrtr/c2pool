@@ -3304,10 +3304,9 @@ int main(int argc, char* argv[])
                     std::lock_guard<std::mutex> l(last_payouts->m);
                     return last_payouts->j;
                 }
-                // btc::NodeImpl::best_share_hash() takes no lock of its own: it
-                // reads the tracker's verified chain, so it is read under the
-                // guard.
-                const uint256 best = p2p_node_raw->best_share_hash();
+                // The guard above holds the tracker lock: elect under it
+                // (best_share_hash() would take the shared lock again).
+                const uint256 best = p2p_node_raw->best_share_hash(guard);
                 if (best.IsNull()) return nlohmann::json::object();
                 auto [ver, dv] = auto_ratchet->get_share_version(*guard, best);
                 (void)dv;
