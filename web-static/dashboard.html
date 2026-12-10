@@ -4135,7 +4135,8 @@
             d3.select('#v36_status_label').text(labels[state] || (state ? state.toUpperCase() : '-'));
             d3.select('#v36_signal_pct').text(isNative ? '—' : (typeof pct === 'number' ? pct + '%' : '-'));
             // current -> target: current is the live latch version; the ratchet endpoint
-            // is V36 for every coin's cross (LTC/DOGE V35->V36, DASH V16->V36). For a
+            // is V36 for every coin's cross (LTC/DOGE V35->V36; DASH has no cross: V16
+            // on the public sharechain, V36 on the v36 network). For a
             // native coin there is no "from" version -- collapse the row to a plain
             // no-crossing statement.
             if (isNative) {
@@ -4665,7 +4666,7 @@
 
                     // Protocol-floor gauge line: accept-floor (ratchet output), advert,
                     // and the version this node stamps on new shares. Only rendered when
-                    // the node reports the floor (DASH v16\u2192v36 crossing surfaces these).
+                    // the node reports the floor (the DASH node reports these).
                     (function() {
                         var vsCard = d3.select('#version-signaling');
                         vsCard.select('.protocol-floor-line').remove();
