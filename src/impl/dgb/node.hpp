@@ -429,11 +429,31 @@ public:
     /// The best share a peer names in its version message: downloaded when
     /// the chain does not have it, otherwise think() runs again. The chain is
     /// read only under the tracker guard, released before either call. While
-    /// the tracker is busy the check runs again on the IO thread every
-    /// VERSION_BEST_RETRY_STEP, at most VERSION_BEST_MAX_RETRIES times;
-    /// `retry` is the number of re-runs before this one. Ends when the peer
-    /// has gone.
-    void check_version_best_share(std::weak_ptr<peer_t> peer, const uint256& best, int retry = 0);
+    /// the tracker is busy the check is parked (defer_tracker_busy) and run
+    /// again in the next IO phase of think() or clean_tracker(). IO thread.
+    void check_version_best_share(std::weak_ptr<peer_t> peer, const uint256& best);
+
+    /// Asks for `hash` (download_shares); when its stops build finds the
+    /// tracker busy, parks it for the next IO phase instead. IO thread; call
+    /// it with no tracker guard held.
+    void request_or_park(std::weak_ptr<peer_t> peer, const uint256& hash);
+
+    /// Parks `hash`, named by `peer`, after the tracker lock was busy, and
+    /// counts it (m_download_busy_deferrals). One entry per hash: a peer
+    /// naming a parked hash again replaces the entry's peer and makes it the
+    /// newest. At kDownloadRetryPendingCap entries the oldest is dropped and
+    /// counted (m_download_retry_dropped). IO thread.
+    void defer_tracker_busy(const uint256& hash, std::weak_ptr<peer_t> peer);
+
+    /// The IO phase of think() and clean_tracker(): runs the parked checks
+    /// again. An entry whose peer has gone is dropped and counted
+    /// (m_download_retry_peer_gone). With no peers the queue is kept. One
+    /// shared try-lock reads the chain for all entries and is released before
+    /// any request; busy: counted, every entry kept. Free: a hash the chain
+    /// holds is done; any other is asked for again (request_or_park), so a
+    /// busy stops build parks it again. A parked check is lost only when its
+    /// peer leaves or the cap drops it, and both are counted. IO thread.
+    void run_download_retries();
 
     /// Return the hash of our tallest chain head, or uint256::ZERO if empty.
     uint256 best_share_hash();
@@ -716,15 +736,23 @@ protected:
     // when the stops were built (download_shares).
     std::atomic<uint64_t> m_download_target_held{0};
 
-    // A version message's best share is checked again while the tracker is
-    // busy (check_version_best_share): every VERSION_BEST_RETRY_STEP, at most
-    // VERSION_BEST_MAX_RETRIES times after the first try.
-    static constexpr int VERSION_BEST_MAX_RETRIES = 20;
-    static constexpr std::chrono::milliseconds VERSION_BEST_RETRY_STEP{50};
-    // Tries that found the tracker busy (each re-run counts), and checks
-    // given up at the bound.
-    std::atomic<uint64_t> m_version_best_lock_busy{0};
-    std::atomic<uint64_t> m_version_best_retry_gave_up{0};
+    // Version-message best shares whose check found the tracker lock busy,
+    // keyed by hash, each with the peer that named it; run again in the next
+    // IO phase of think() / clean_tracker() (run_download_retries). At most
+    // kDownloadRetryPendingCap entries; IO thread only.
+    struct ParkedCheck {
+        std::weak_ptr<peer_t> peer;
+        uint64_t seq = 0;   // park order: the lowest is the oldest
+    };
+    std::map<uint256, ParkedCheck> m_download_retry_pending;
+    uint64_t m_download_retry_seq = 0;
+    static constexpr std::size_t kDownloadRetryPendingCap = 256;
+    // Parks (each one counts, a peer naming a parked hash again included) and
+    // drains that found the tracker busy.
+    std::atomic<uint64_t> m_download_busy_deferrals{0};
+    // Entries the cap dropped (the oldest), and entries whose peer had gone.
+    std::atomic<uint64_t> m_download_retry_dropped{0};
+    std::atomic<uint64_t> m_download_retry_peer_gone{0};
 
     // The head advertised_best_share() last read under the tracker lock; what
     // it advertises while the tracker is busy.

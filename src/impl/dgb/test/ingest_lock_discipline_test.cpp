@@ -20,9 +20,14 @@
 //       stops there, with no download attempted;
 //   (5) handle_version reads the chain for the peer's best share only under
 //       the guard: free, an unknown share is asked for at once and a known
-//       one is not; held, nothing is read or asked for, and the check runs
-//       again on the IO thread until the tracker frees (the request then
-//       goes out), at most VERSION_BEST_MAX_RETRIES times;
+//       one is not; held, nothing is read or asked for and the check is
+//       parked, keyed by hash (two peers naming one share park one entry).
+//       The IO phase of think() and of clean_tracker() runs the parked
+//       checks again: a share the chain holds by then is not asked for, a
+//       request whose stops build finds the tracker busy is parked again,
+//       and a busy drain keeps every entry. The queue drops its oldest entry
+//       at kDownloadRetryPendingCap, and the drain drops an entry whose peer
+//       has gone; both are counted;
 //   (6) the same under a thread that keeps changing the chain under the
 //       exclusive lock: no handshake reads it unguarded (a ThreadSanitizer
 //       build reports the race otherwise) and none is dropped;
@@ -30,7 +35,8 @@
 //   (8) run_think()'s IO phase reads the verified chain only through the
 //       counts its compute phase took under the lock: a share minted after
 //       the unlock is seen by the next cycle, a mint while the IO phase runs
-//       races nothing, and the IO phase names no tracker member.
+//       races nothing, and neither IO phase (think(), clean_tracker()) names
+//       the tracker or the chain.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
@@ -124,13 +130,16 @@ struct TestNode : public dgb::NodeImpl
     using dgb::NodeImpl::m_stops_lock_busy;
     using dgb::NodeImpl::m_share_getter;
     using dgb::NodeImpl::m_context;
-    using dgb::NodeImpl::m_version_best_lock_busy;
-    using dgb::NodeImpl::m_version_best_retry_gave_up;
-    using dgb::NodeImpl::VERSION_BEST_MAX_RETRIES;
-    using dgb::NodeImpl::VERSION_BEST_RETRY_STEP;
+    using dgb::NodeImpl::m_download_retry_pending;
+    using dgb::NodeImpl::kDownloadRetryPendingCap;
+    using dgb::NodeImpl::m_download_busy_deferrals;
+    using dgb::NodeImpl::m_download_retry_dropped;
+    using dgb::NodeImpl::m_download_retry_peer_gone;
     using dgb::NodeImpl::m_download_target_held;
     using dgb::NodeImpl::m_think_pool;
     using dgb::NodeImpl::m_think_running;
+    using dgb::NodeImpl::m_clean_running;
+    using dgb::NodeImpl::clean_tracker;
     using dgb::NodeImpl::m_verified_was_empty;
     using dgb::NodeImpl::m_readvert_timer;
 };
@@ -249,7 +258,7 @@ void handshake(TestNode& node, SocketPeer& sp, const uint256& best, uint64_t non
     ASSERT_TRUE(verdict.has_value()) << "the handshake was refused";
 }
 
-// Runs `ioc` (the node's IO thread: the retry timers) until `done()` or `limit`.
+// Runs `ioc` (the node's IO thread) until `done()` or `limit`.
 template <typename Done>
 bool run_until(boost::asio::io_context& ioc, Done done, std::chrono::milliseconds limit)
 {
@@ -273,6 +282,32 @@ void drain_compute(TestNode& node)
     auto ran = done.get_future();
     boost::asio::post(node.m_think_pool, [&done] { done.set_value(); });
     ran.wait();
+}
+
+// One think() cycle with `ioc` as the node's IO thread: the compute phase on
+// the compute thread, then its IO phase here. False if it did not end.
+bool think_cycle(TestNode& node, boost::asio::io_context& ioc)
+{
+    node.m_context = &ioc;
+    node.m_think_running.store(false);
+    node.run_think();
+    drain_compute(node);
+    const bool ended = run_until(ioc, [&] { return !node.m_think_running.load(); }, std::chrono::seconds(10));
+    node.m_think_running.store(true);   // the fixture's state: no further cycle
+    return ended;
+}
+
+// One clean_tracker() cycle, as think_cycle.
+bool clean_cycle(TestNode& node, boost::asio::io_context& ioc)
+{
+    node.m_context = &ioc;
+    node.m_think_running.store(false);
+    node.m_clean_running.store(false);
+    node.clean_tracker();
+    drain_compute(node);
+    const bool ended = run_until(ioc, [&] { return !node.m_clean_running.load(); }, std::chrono::seconds(10));
+    node.m_think_running.store(true);
+    return ended;
 }
 
 // A verified share on `prev`, as a mint adds it (the caller holds the lock).
@@ -364,6 +399,33 @@ size_t count_of(const std::string& s, const std::string& what)
     for (size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + 1))
         ++n;
     return n;
+}
+
+// The body of the lambda posted by `post` inside the function `head`, or "".
+std::string io_phase_of(const std::string& code, const std::string& head, const std::string& post)
+{
+    const std::string fn = body_of(code, head);
+    const size_t at = fn.find(post);
+    if (at == std::string::npos) return {};
+    const size_t open = fn.find('{', at);
+    const size_t close = open == std::string::npos ? open : match_brace(fn, open);
+    if (close == std::string::npos) return {};
+    return fn.substr(open, close - open + 1);
+}
+
+// Where `s` names the tracker or the chain (m_tracker, m_chain, a tracker()
+// call that is not part of a longer name), or npos.
+size_t names_tracker(const std::string& s)
+{
+    size_t first = std::min(s.find("m_tracker"), s.find("m_chain"));
+    for (size_t at = s.find("tracker()"); at != std::string::npos; at = s.find("tracker()", at + 1)) {
+        const char before = at == 0 ? ' ' : s[at - 1];
+        if (!std::isalnum(static_cast<unsigned char>(before)) && before != '_') {
+            first = std::min(first, at);
+            break;
+        }
+    }
+    return first;
 }
 
 } // namespace
@@ -525,14 +587,12 @@ TEST(DgbIngestLockDiscipline, TheReplyWalkReadsTheChainOnlyUnderTheGuard)
 }
 
 // (5) The handshake's best share, tracker free: an unknown share is asked for
-// at once (no retry is scheduled); a known one is not asked for.
+// at once and nothing is parked; a known one is not asked for.
 TEST(DgbIngestLockDiscipline, AHandshakeBestShareIsCheckedAtOnceWhenTheTrackerIsFree)
 {
     QuietLog quiet;
     SocketPeer unknown_sp, known_sp;   // outlive the node
-    boost::asio::io_context ioc;       // the node's IO thread; outlives it
     TestNode node;
-    node.m_context = &ioc;
     node.m_tracker.add(var(mk(H(1), uint256(), 1)));
     node.m_tracker.add(var(mk(H(2), H(1), 2)));
 
@@ -545,94 +605,227 @@ TEST(DgbIngestLockDiscipline, AHandshakeBestShareIsCheckedAtOnceWhenTheTrackerIs
     EXPECT_EQ(node.sent_hashes.size(), 1u) << "a known best share was asked for";
     EXPECT_EQ(node.m_downloading_shares.count(H(2)), 0u);
 
-    EXPECT_EQ(node.m_version_best_lock_busy.load(), 0u);
+    EXPECT_TRUE(node.m_download_retry_pending.empty()) << "a check was parked with the tracker free";
+    EXPECT_EQ(node.m_download_busy_deferrals.load(), 0u);
     EXPECT_EQ(node.m_stops_lock_busy.load(), 0u);
-    EXPECT_EQ(ioc.run_for(std::chrono::milliseconds(200)), 0u) << "a retry was scheduled with the tracker free";
-    EXPECT_EQ(node.sent_hashes.size(), 1u);
     node.m_peers.clear();
 }
 
-// (5) Tracker held by another thread: handle_version reads nothing off it (no
-// download is attempted, so no stops build is abandoned either) and asks for
-// nothing; the check runs again on the IO thread, and once the tracker frees
-// the request goes out.
-TEST(DgbIngestLockDiscipline, AHandshakeBestShareIsFetchedOnceAHeldTrackerFrees)
+// (5) Tracker held by another thread at the handshake: nothing is read (no
+// download is tried, so no stops build is abandoned either) or asked for; the
+// check is parked and counted. The next think() IO phase asks for the share
+// and empties the queue.
+TEST(DgbIngestLockDiscipline, ABusyHandshakeIsParkedAndAskedForInTheNextThinkIOPhase)
 {
     QuietLog quiet;
     SocketPeer sp;                     // outlives the node
     boost::asio::io_context ioc;       // the node's IO thread; outlives it
     TestNode node;
-    node.m_context = &ioc;
-    node.m_tracker.add(var(mk(H(1), uint256(), 1)));
-    node.m_tracker.add(var(mk(H(2), H(1), 2)));
 
     const uint256 best = H(0x5101);
     {
         Holder hold(node);
         handshake(node, sp, best, 0x1101);
-        EXPECT_EQ(node.m_stops_lock_busy.load(), 0u)
-            << "the chain was read off a held tracker: the share was taken as unknown and a download tried";
-        EXPECT_EQ(node.m_version_best_lock_busy.load(), 1u) << "the busy tracker was not counted";
-        EXPECT_TRUE(node.sent_hashes.empty()) << "a request went out with the tracker held";
-
-        // Still held for a few retry steps: each one counted, nothing read or sent.
-        const auto step = TestNode::VERSION_BEST_RETRY_STEP;
-        run_until(ioc, [&] { return node.m_version_best_lock_busy.load() >= 3; }, 40 * step);
-        EXPECT_GE(node.m_version_best_lock_busy.load(), 3u) << "the check did not run again while held";
-        EXPECT_EQ(node.m_stops_lock_busy.load(), 0u);
-        EXPECT_TRUE(node.sent_hashes.empty());
         hold.release();
     }
-    ASSERT_TRUE(run_until(ioc, [&] { return !node.sent_hashes.empty(); }, std::chrono::seconds(5)))
-        << "the handshake's best share was dropped: never asked for after the tracker freed";
-    ASSERT_EQ(node.sent_hashes.size(), 1u);
+    EXPECT_EQ(node.m_stops_lock_busy.load(), 0u)
+        << "the chain was read off a held tracker: the share was taken as unknown and a download tried";
+    EXPECT_EQ(node.m_download_busy_deferrals.load(), 1u) << "the busy tracker was not counted";
+    EXPECT_TRUE(node.sent_hashes.empty()) << "a request went out with the tracker held";
+    ASSERT_EQ(node.m_download_retry_pending.count(best), 1u) << "the check was dropped, not parked";
+
+    ASSERT_TRUE(think_cycle(node, ioc));
+    ASSERT_EQ(node.sent_hashes.size(), 1u) << "think()'s IO phase did not ask for the parked share";
     EXPECT_EQ(node.sent_hashes[0], std::vector<uint256>{best});
-    EXPECT_EQ(node.m_version_best_retry_gave_up.load(), 0u);
-    EXPECT_EQ(node.m_stops_lock_busy.load(), 0u);
+    EXPECT_TRUE(node.m_download_retry_pending.empty());
+    EXPECT_EQ(node.m_download_retry_dropped.load(), 0u);
+    EXPECT_EQ(node.m_download_retry_peer_gone.load(), 0u);
     node.m_peers.clear();
 }
 
-// (5) A tracker held for longer than the retries last: the check gives up after
-// VERSION_BEST_MAX_RETRIES re-runs, VERSION_BEST_RETRY_STEP apart, counted
-// once in m_version_best_retry_gave_up; nothing is asked for and nothing is
-// left scheduled.
-TEST(DgbIngestLockDiscipline, TheHandshakeRetryGivesUpAtItsBound)
+// (5) The same through clean_tracker(): its IO phase, every clean tick, asks
+// for a parked share even when no think() cycle runs.
+TEST(DgbIngestLockDiscipline, ABusyHandshakeIsAskedForInTheNextCleanIOPhase)
 {
     QuietLog quiet;
     SocketPeer sp;                     // outlives the node
     boost::asio::io_context ioc;       // the node's IO thread; outlives it
     TestNode node;
-    node.m_context = &ioc;
 
-    const auto max_retries = static_cast<uint64_t>(TestNode::VERSION_BEST_MAX_RETRIES);
-    const auto step = TestNode::VERSION_BEST_RETRY_STEP;
-    std::chrono::steady_clock::duration took{};
+    const uint256 best = H(0x5201);
     {
         Holder hold(node);
-        const auto t0 = std::chrono::steady_clock::now();
-        handshake(node, sp, H(0x5201), 0x1201);
-        run_until(ioc, [&] { return node.m_version_best_retry_gave_up.load() > 0; },
-                  std::chrono::seconds(10) + static_cast<long>(max_retries) * step * 4);
-        took = std::chrono::steady_clock::now() - t0;
-        // A few steps more, still held: no further try.
-        run_until(ioc, [] { return false; }, 4 * step);
+        handshake(node, sp, best, 0x1201);
         hold.release();
     }
-    EXPECT_EQ(node.m_version_best_retry_gave_up.load(), 1u) << "the retries never gave up";
-    EXPECT_EQ(node.m_version_best_lock_busy.load(), max_retries + 1)
-        << "the first try and each re-run, all busy";
-    EXPECT_GE(took, static_cast<long>(max_retries) * step) << "the re-runs were not a step apart";
+    ASSERT_EQ(node.m_download_retry_pending.count(best), 1u) << "the check was dropped, not parked";
     EXPECT_TRUE(node.sent_hashes.empty());
-    EXPECT_EQ(ioc.run_for(std::chrono::milliseconds(200)), 0u) << "a retry is still scheduled after giving up";
-    EXPECT_TRUE(node.sent_hashes.empty()) << "a given-up check still asked for the share";
+
+    ASSERT_TRUE(clean_cycle(node, ioc));
+    ASSERT_EQ(node.sent_hashes.size(), 1u) << "clean_tracker()'s IO phase did not ask for the parked share";
+    EXPECT_EQ(node.sent_hashes[0], std::vector<uint256>{best});
+    EXPECT_TRUE(node.m_download_retry_pending.empty());
     node.m_peers.clear();
 }
 
-// (6) Handshakes while another thread keeps adding to the chain under the
-// exclusive lock, as think() and clean_tracker() change it. No handshake
-// reads the chain unguarded (a ThreadSanitizer build of this target reports
-// the race on the unguarded read), and none is dropped: once the writer stops,
-// every best share has been asked for or its check counted as given up.
+// (5) Two peers name the same best share while the tracker is held: one entry
+// (both parks counted) and one request at the drain.
+TEST(DgbIngestLockDiscipline, TwoPeersNamingOneBestShareParkOneEntry)
+{
+    QuietLog quiet;
+    SocketPeer a, b;                   // outlive the node
+    boost::asio::io_context ioc;       // the node's IO thread; outlives it
+    TestNode node;
+
+    const uint256 best = H(0x5301);
+    {
+        Holder hold(node);
+        handshake(node, a, best, 0x1301);
+        handshake(node, b, best, 0x1302);
+        hold.release();
+    }
+    EXPECT_EQ(node.m_download_busy_deferrals.load(), 2u);
+    ASSERT_EQ(node.m_download_retry_pending.size(), 1u) << "one share parked twice";
+
+    ASSERT_TRUE(think_cycle(node, ioc));
+    ASSERT_EQ(node.sent_hashes.size(), 1u);
+    EXPECT_EQ(node.sent_hashes[0], std::vector<uint256>{best});
+    EXPECT_TRUE(node.m_download_retry_pending.empty());
+    node.m_peers.clear();
+}
+
+// (5) The queue is bounded: with the tracker held, kDownloadRetryPendingCap + 3
+// checks keep the newest kDownloadRetryPendingCap; the three oldest are dropped
+// and counted, and only the kept ones are asked for at the drain.
+TEST(DgbIngestLockDiscipline, TheParkedQueueDropsItsOldestAtTheCap)
+{
+    QuietLog quiet;
+    SocketPeer sp;                     // outlives the node
+    boost::asio::io_context ioc;       // the node's IO thread; outlives it
+    TestNode node;
+    node.m_peers[1] = sp.peer;
+
+    const size_t cap = TestNode::kDownloadRetryPendingCap;
+    ASSERT_EQ(cap, 256u);
+    const auto nth = [](size_t i) { return H(0x90000 + i); };
+    {
+        Holder hold(node);
+        for (size_t i = 0; i < cap + 3; ++i)
+            node.check_version_best_share(sp.peer, nth(i));
+        hold.release();
+    }
+    EXPECT_EQ(node.m_download_busy_deferrals.load(), cap + 3);
+    EXPECT_EQ(node.m_download_retry_dropped.load(), 3u) << "the drops at the cap were not counted";
+    ASSERT_EQ(node.m_download_retry_pending.size(), cap) << "the queue grew past its cap";
+    for (size_t i = 0; i < 3; ++i)
+        EXPECT_EQ(node.m_download_retry_pending.count(nth(i)), 0u) << "entry " << i << " (one of the oldest) kept";
+    for (size_t i = 3; i < cap + 3; ++i)
+        EXPECT_EQ(node.m_download_retry_pending.count(nth(i)), 1u) << "entry " << i << " dropped, not the oldest";
+
+    ASSERT_TRUE(think_cycle(node, ioc));
+    EXPECT_EQ(node.sent_hashes.size(), cap);
+    for (const auto& sent : node.sent_hashes)
+        for (size_t i = 0; i < 3; ++i)
+            EXPECT_NE(sent, std::vector<uint256>{nth(i)}) << "a dropped entry was asked for";
+    EXPECT_TRUE(node.m_download_retry_pending.empty());
+    node.m_peers.clear();
+}
+
+// (5) A parked check whose peer has gone by the drain is dropped there and
+// counted, not asked for; another peer's parked check still is.
+TEST(DgbIngestLockDiscipline, AParkedCheckWhosePeerLeftIsDroppedAtTheDrain)
+{
+    QuietLog quiet;
+    SocketPeer stays;                  // outlives the node
+    auto leaves = std::make_unique<SocketPeer>();
+    boost::asio::io_context ioc;       // the node's IO thread; outlives it
+    TestNode node;
+    node.m_peers[1] = stays.peer;
+
+    const std::weak_ptr<dgb::NodeImpl::peer_t> gone = leaves->peer;
+    {
+        Holder hold(node);
+        node.check_version_best_share(leaves->peer, H(0x5401));
+        node.check_version_best_share(stays.peer, H(0x5402));
+        hold.release();
+    }
+    ASSERT_EQ(node.m_download_retry_pending.size(), 2u);
+    leaves.reset();
+    ASSERT_TRUE(gone.expired()) << "the leaving peer is still held elsewhere";
+
+    ASSERT_TRUE(think_cycle(node, ioc));
+    ASSERT_EQ(node.sent_hashes.size(), 1u) << "a check whose peer had gone was asked for";
+    EXPECT_EQ(node.sent_hashes[0], std::vector<uint256>{H(0x5402)});
+    EXPECT_EQ(node.m_download_retry_peer_gone.load(), 1u) << "the dropped check was not counted";
+    EXPECT_TRUE(node.m_download_retry_pending.empty());
+    node.m_peers.clear();
+}
+
+// (5) The tracker is free when the check reads it and held when the stops are
+// built (another thread took it between the two): download_shares returns
+// false, request_or_park parks the share, and the next IO phase asks for it.
+TEST(DgbIngestLockDiscipline, AStopsBuildFoundBusyParksTheShareForTheDrain)
+{
+    QuietLog quiet;
+    SocketPeer sp;                     // outlives the node
+    boost::asio::io_context ioc;       // the node's IO thread; outlives it
+    TestNode node;
+    node.m_peers[1] = sp.peer;
+
+    const uint256 best = H(0x5501);
+    {
+        Holder hold(node);
+        node.request_or_park(sp.peer, best);
+        hold.release();
+    }
+    EXPECT_EQ(node.m_stops_lock_busy.load(), 1u) << "the stops build was not tried";
+    EXPECT_TRUE(node.sent_hashes.empty());
+    ASSERT_EQ(node.m_download_retry_pending.count(best), 1u)
+        << "the request abandoned on a busy tracker was dropped, not parked";
+    EXPECT_EQ(node.m_download_busy_deferrals.load(), 1u);
+
+    ASSERT_TRUE(think_cycle(node, ioc));
+    ASSERT_EQ(node.sent_hashes.size(), 1u);
+    EXPECT_EQ(node.sent_hashes[0], std::vector<uint256>{best});
+    EXPECT_TRUE(node.m_download_retry_pending.empty());
+    node.m_peers.clear();
+}
+
+// (5) A drain that finds the tracker busy keeps every entry and counts the
+// cycle; a free drain does not ask for a share the chain has come to hold.
+TEST(DgbIngestLockDiscipline, ABusyDrainKeepsTheQueueAndAHeldShareIsNotAskedFor)
+{
+    QuietLog quiet;
+    SocketPeer sp;   // outlives the node
+    TestNode node;
+    node.m_peers[1] = sp.peer;
+
+    {
+        Holder hold(node);
+        node.check_version_best_share(sp.peer, H(0x5601));
+        node.check_version_best_share(sp.peer, H(0x5602));
+        node.run_download_retries();
+        hold.release();
+    }
+    EXPECT_EQ(node.m_download_retry_pending.size(), 2u) << "a busy drain dropped parked checks";
+    EXPECT_EQ(node.m_download_busy_deferrals.load(), 3u) << "two parks and one busy drain";
+    EXPECT_TRUE(node.sent_hashes.empty()) << "a busy drain asked for a share";
+
+    node.m_tracker.add(var(mk(H(0x5601), uint256(), 1)));
+    node.run_download_retries();
+    ASSERT_EQ(node.sent_hashes.size(), 1u);
+    EXPECT_EQ(node.sent_hashes[0], std::vector<uint256>{H(0x5602)}) << "a share the chain holds was asked for";
+    EXPECT_EQ(node.m_download_target_held.load(), 0u) << "the held share reached download_shares";
+    EXPECT_TRUE(node.m_download_retry_pending.empty());
+    node.m_peers.clear();
+}
+
+// (6) Handshakes, each followed by a drain, while another thread keeps adding
+// to the chain under the exclusive lock, as think() and clean_tracker() change
+// it. Neither reads the chain unguarded (a ThreadSanitizer build of this
+// target reports the race on an unguarded read), and no check is dropped:
+// each best share is asked for at once or parked, and a drain once the writer
+// stops asks for every parked one.
 TEST(DgbIngestLockDiscipline, HandshakesReadNoChainAWriterIsChanging)
 {
     QuietLog quiet;
@@ -640,9 +833,7 @@ TEST(DgbIngestLockDiscipline, HandshakesReadNoChainAWriterIsChanging)
     std::vector<std::unique_ptr<SocketPeer>> peers;   // outlive the node
     for (int i = 0; i < N; ++i)
         peers.push_back(std::make_unique<SocketPeer>());
-    boost::asio::io_context ioc;                      // the node's IO thread; outlives it
     TestNode node;
-    node.m_context = &ioc;
     node.m_tracker.add(var(mk(H(1), uint256(), 1)));
 
     std::atomic<bool> stop{false};
@@ -661,27 +852,30 @@ TEST(DgbIngestLockDiscipline, HandshakesReadNoChainAWriterIsChanging)
     });
     while (added.load() < 64)
         std::this_thread::yield();
-    for (int i = 0; i < N; ++i)
+    for (int i = 0; i < N; ++i) {
         handshake(node, *peers[i], H(0x60000 + i), 0x2000 + i);
+        node.run_download_retries();
+    }
     stop.store(true);
     writer.join();
 
-    const auto settled = [&] {
-        return node.sent_hashes.size() + node.m_version_best_retry_gave_up.load() == static_cast<size_t>(N);
-    };
-    EXPECT_TRUE(run_until(ioc, settled, std::chrono::seconds(10)))
-        << node.sent_hashes.size() << " asked for, " << node.m_version_best_retry_gave_up.load()
-        << " given up, of " << N << " handshakes";
+    EXPECT_EQ(node.sent_hashes.size() + node.m_download_retry_pending.size(), static_cast<size_t>(N))
+        << node.sent_hashes.size() << " asked for, " << node.m_download_retry_pending.size()
+        << " parked, of " << N << " handshakes";
+    node.run_download_retries();
+    EXPECT_EQ(node.sent_hashes.size(), static_cast<size_t>(N)) << "a parked check was not asked for";
+    EXPECT_TRUE(node.m_download_retry_pending.empty());
     for (size_t i = 0; i < node.sent_hashes.size(); ++i)
         EXPECT_EQ(node.sent_hashes[i].size(), 1u);
     node.m_peers.clear();
 }
 
-// (5) Source: handle_version reads no chain itself; the handshake check reads
-// it only inside the scope of a read_tracker() guard, after the guard is
-// tested, and calls download_shares and run_think only after that scope ends
-// (download_shares takes the same lock itself), using download_shares'
-// result. Comments, string literals and whitespace are ignored.
+// (5) Source: handle_version reads no chain itself. The handshake check and
+// the drain read it only inside the scope of a read_tracker() guard, after the
+// guard is tested, and act only after that scope ends (download_shares takes
+// the same lock itself). Neither calls download_shares directly: they go
+// through request_or_park, which parks on its false. A busy check parks.
+// Comments, string literals and whitespace are ignored.
 TEST(DgbIngestLockDiscipline, TheHandshakeCheckReadsTheChainOnlyInsideTheGuard)
 {
     const std::string code = code_only(slurp(DGB_NODE_SRC));
@@ -689,52 +883,75 @@ TEST(DgbIngestLockDiscipline, TheHandshakeCheckReadsTheChainOnlyInsideTheGuard)
 
     const std::string hv = body_of(code, "NodeImpl::handle_version(");
     ASSERT_FALSE(hv.empty()) << "handle_version not found";
-    EXPECT_EQ(count_of(hv, "m_chain->"), 0u) << "handle_version reads the chain itself";
+    EXPECT_EQ(count_of(hv, "m_chain"), 0u) << "handle_version reads the chain itself";
     EXPECT_EQ(count_of(hv, "check_version_best_share("), 1u) << "handle_version does not hand the best share on";
 
-    const std::string fn = body_of(code, "voidNodeImpl::check_version_best_share(");
-    ASSERT_FALSE(fn.empty()) << "check_version_best_share not found";
-    ASSERT_EQ(count_of(fn, "m_chain->"), 1u) << "one chain read expected";
+    struct Fn { const char* head; std::vector<const char*> after; };
+    for (const Fn& f : {Fn{"voidNodeImpl::check_version_best_share(", {"defer_tracker_busy(", "request_or_park(", "run_think("}},
+                        Fn{"voidNodeImpl::run_download_retries(", {"request_or_park("}}}) {
+        SCOPED_TRACE(f.head);
+        const std::string fn = body_of(code, f.head);
+        ASSERT_FALSE(fn.empty()) << "not found";
+        ASSERT_EQ(count_of(fn, "m_chain"), 1u) << "one chain read expected";
+        EXPECT_EQ(count_of(fn, "download_shares("), 0u) << "download_shares called directly: its false is not parked";
 
-    const size_t take = fn.find("=read_tracker();");
-    ASSERT_NE(take, std::string::npos) << "no read_tracker() guard";
-    // The guard's name and the block it lives in.
-    const size_t name_end = take;
-    size_t name_begin = name_end;
-    while (name_begin > 0 && (std::isalnum(static_cast<unsigned char>(fn[name_begin - 1])) || fn[name_begin - 1] == '_'))
-        --name_begin;
-    std::string guard = fn.substr(name_begin, name_end - name_begin);
-    if (guard.rfind("auto", 0) == 0)
-        guard = guard.substr(4);
-    ASSERT_FALSE(guard.empty());
-    size_t open = std::string::npos;
-    for (size_t i = take, depth = 0; i-- > 0;) {
-        if (fn[i] == '}') ++depth;
-        else if (fn[i] == '{') {
-            if (depth == 0) { open = i; break; }
-            --depth;
+        const size_t take = fn.find("=read_tracker();");
+        ASSERT_NE(take, std::string::npos) << "no read_tracker() guard";
+        // The guard's name and the block it lives in.
+        size_t name_begin = take;
+        while (name_begin > 0 && (std::isalnum(static_cast<unsigned char>(fn[name_begin - 1])) || fn[name_begin - 1] == '_'))
+            --name_begin;
+        std::string guard = fn.substr(name_begin, take - name_begin);
+        if (guard.rfind("auto", 0) == 0)
+            guard = guard.substr(4);
+        ASSERT_FALSE(guard.empty());
+        size_t open = std::string::npos;
+        for (size_t i = take, depth = 0; i-- > 0;) {
+            if (fn[i] == '}') ++depth;
+            else if (fn[i] == '{') {
+                if (depth == 0) { open = i; break; }
+                --depth;
+            }
+        }
+        ASSERT_NE(open, std::string::npos);
+        const size_t close = match_brace(fn, open);
+        ASSERT_NE(close, std::string::npos);
+        ASSERT_NE(open, 0u) << "the guard lives for the whole function";
+
+        const size_t read = fn.find("m_chain");
+        EXPECT_TRUE(read > take && read < close) << "the chain is read outside the guard's scope";
+        const size_t tested = std::min(fn.find("if(" + guard + ")", take), fn.find("if(!" + guard + ")", take));
+        EXPECT_TRUE(tested < read) << "the chain is read before the guard (" << guard << ") is tested";
+        for (const char* call : f.after) {
+            const size_t at = fn.find(call);
+            EXPECT_NE(at, std::string::npos) << call << " not called";
+            EXPECT_GT(at, close) << call << " is called with the guard still held";
         }
     }
-    ASSERT_NE(open, std::string::npos);
-    const size_t close = match_brace(fn, open);
-    ASSERT_NE(close, std::string::npos);
-    ASSERT_NE(open, 0u) << "the guard lives for the whole function";
 
-    const size_t read = fn.find("m_chain->");
-    EXPECT_TRUE(read > take && read < close) << "the chain is read outside the guard's scope";
-    const size_t tested = std::min(fn.find("if(" + guard + ")", take), fn.find("if(!" + guard + ")", take));
-    EXPECT_TRUE(tested < read) << "the chain is read before the guard (" << guard << ") is tested";
-    for (const char* call : {"download_shares(", "run_think("}) {
-        const size_t at = fn.find(call);
-        EXPECT_NE(at, std::string::npos) << call << " not called";
-        EXPECT_GT(at, close) << call << " is called with the guard still held";
-    }
-    // download_shares returns false when its own stops build found the
-    // tracker busy; the check must act on that, not drop it.
-    const size_t dl = fn.find("download_shares(");
-    ASSERT_NE(dl, std::string::npos);
-    EXPECT_EQ(std::string(";{}").find(fn[dl - 1]), std::string::npos)
-        << "download_shares' result is not used: a request abandoned on a busy tracker is dropped";
+    // request_or_park acts on download_shares' false: it parks the share.
+    const std::string rp = body_of(code, "voidNodeImpl::request_or_park(");
+    ASSERT_FALSE(rp.empty()) << "request_or_park not found";
+    const size_t dl = rp.find("if(!download_shares(");
+    ASSERT_NE(dl, std::string::npos) << "download_shares' result is not tested";
+    EXPECT_NE(rp.find("defer_tracker_busy(", dl), std::string::npos)
+        << "a request abandoned on a busy tracker is not parked";
+}
+
+// (5) Source: the IO phases of both run_think() and clean_tracker() run the
+// parked checks again. Comments, string literals and whitespace are ignored.
+TEST(DgbIngestLockDiscipline, TheParkedChecksAreDrainedInBothIOPhases)
+{
+    const std::string code = code_only(slurp(DGB_NODE_SRC));
+    ASSERT_FALSE(code.empty()) << "cannot read " << DGB_NODE_SRC;
+    const std::string think = io_phase_of(code, "voidNodeImpl::run_think(",
+                                          "boost::asio::post(*m_context,[this,result=std::move(result)");
+    const std::string clean = io_phase_of(code, "voidNodeImpl::clean_tracker(",
+                                          "boost::asio::post(*m_context,[this,clean_best_changed]");
+    ASSERT_FALSE(think.empty()) << "run_think()'s IO phase not found";
+    ASSERT_FALSE(clean.empty()) << "clean_tracker()'s IO phase not found";
+    EXPECT_EQ(count_of(think, "run_download_retries();"), 1u) << "think()'s IO phase does not drain";
+    EXPECT_EQ(count_of(clean, "run_download_retries();"), 1u) << "clean_tracker()'s IO phase does not drain";
 }
 
 // (7) A share the chain already holds is never requested, and the hash is not
@@ -828,9 +1045,10 @@ TEST(DgbIngestLockDiscipline, AMintWhileTheThinkEpilogueRunsRacesNothing)
     EXPECT_EQ(node.m_readvert_timer, nullptr);
 }
 
-// (8) Source: the IO phase run_think() posts to the io_context names no tracker
-// member; what it knows of the verified chain arrives in verified_counts.
-// Comments, string literals and whitespace are ignored.
+// (8) Source: the IO phase run_think() posts to the io_context names neither
+// the tracker nor the chain (m_tracker, m_chain, tracker()); what it knows of
+// the verified chain arrives in verified_counts. clean_tracker()'s IO phase
+// names neither either. Comments, string literals and whitespace are ignored.
 TEST(DgbIngestLockDiscipline, TheThinkEpilogueReadsNoTrackerMember)
 {
     const std::string code = code_only(slurp(DGB_NODE_SRC));
@@ -847,8 +1065,17 @@ TEST(DgbIngestLockDiscipline, TheThinkEpilogueReadsNoTrackerMember)
     const std::string io_phase = think.substr(open, close - open + 1);
     EXPECT_NE(captures.find("verified_counts"), std::string::npos) << "the counts are not handed to the IO phase";
     EXPECT_NE(io_phase.find("verified_counts"), std::string::npos) << "the IO phase does not use the counts";
-    EXPECT_EQ(io_phase.find("m_tracker"), std::string::npos)
-        << "the IO phase reads the tracker: " << io_phase.substr(io_phase.find("m_tracker"), 80);
+    const size_t named = names_tracker(io_phase);
+    EXPECT_EQ(named, std::string::npos)
+        << "the IO phase reads the tracker: " << (named == std::string::npos ? "" : io_phase.substr(named, 80));
     const size_t taken = think.find("verified_counts=");
     EXPECT_TRUE(taken != std::string::npos && taken < post) << "the counts are not taken before the IO phase";
+
+    const std::string clean = io_phase_of(code, "voidNodeImpl::clean_tracker(",
+                                          "boost::asio::post(*m_context,[this,clean_best_changed]");
+    ASSERT_FALSE(clean.empty()) << "clean_tracker()'s IO phase not found";
+    const size_t clean_named = names_tracker(clean);
+    EXPECT_EQ(clean_named, std::string::npos)
+        << "clean_tracker()'s IO phase reads the tracker: "
+        << (clean_named == std::string::npos ? "" : clean.substr(clean_named, 80));
 }
