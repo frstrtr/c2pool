@@ -89,6 +89,7 @@ int run_remembered_txs_cap_checks();   // remembered_txs_cap_test.cpp
 int run_one_link_per_peer_checks();    // one_link_per_peer_test.cpp
 int run_explorer_api_checks();         // explorer_api_kat_test.cpp
 int run_stale_report_checks();         // stale_report_kat_test.cpp (#2250)
+int run_known_txs_reconstruct_race_checks();   // known_txs_reconstruct_race_test.cpp
 
 int main() {
     boost::asio::io_context ioc;
@@ -209,6 +210,7 @@ int main() {
 
     // Per-peer remembered-tx cap: both handlers and the send side.
     failures += run_remembered_txs_cap_checks();
+    failures += run_known_txs_reconstruct_race_checks();
 
     // One link per peer node: keep rule, dial records, unanswered-end hold.
     failures += run_one_link_per_peer_checks();

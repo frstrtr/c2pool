@@ -72,6 +72,7 @@
 #include <impl/dgb/stratum_work_gate.hpp>        // no work without sharechain peers / digibyted contact
 #include <impl/dgb/sharechain_stats.hpp>         // dashboard sharechain stats (guarded)
 #include <impl/dgb/dashboard_sharechain.hpp>     // delta / share page / current payouts (core::sharechain_views)
+#include <impl/dgb/explorer_self_addresses.hpp>  // window my_address / my_addresses, a share's miner label
 #include <impl/dgb/coin/work_ref_hash.hpp>      // make_work_ref_hash_params (ref preimage SSOT)
 #include <impl/dgb/coin/coinbase_scriptsig.hpp>   // build_coinbase_scriptsig (BIP34 height + /c2pool-dgb/ tag, #902)
 #include <impl/dgb/run_loop_mint.hpp>              // parse_min_header_80 + mint_local_share_at_frozen_version (#884/#294)
@@ -2675,10 +2676,19 @@ int run_node(const core::CoinParams& params, bool testnet,
         //      proven ltc wiring (main_ltc.cpp set_sharechain_window_fn) so the
         //      shared web-static explorer renders a real DGB share window instead
         //      of an empty stub. Coin-specific bits: dgb::PoolConfig, the
-        //      dgb::get_share_script + dgb::dgb_script_to_address helpers, and the
+        //      dgb::get_share_script + dgb::explorer::miner_label helpers, and the
         //      value p2p_node handle (ltc uses a pointer). No src/core edit; no
         //      DOGE merged-mining leg (DGB is a standalone scrypt lane).
-        mi->set_sharechain_window_fn([&p2p_node, mi]() -> nlohmann::json {
+        mi->set_sharechain_window_fn([&p2p_node, mi, own = dgb::address_acceptance(testnet, regtest)]()
+                                         -> nlohmann::json {
+            // This node's stratum worker addresses, read before the tracker
+            // lock is taken so the two locks are never held together.
+            std::vector<std::string> worker_addresses;
+            if (mi) {
+                for (const auto& [session, worker] : mi->get_stratum_workers())
+                    worker_addresses.push_back(worker.username);
+            }
+
             auto guard = p2p_node.read_tracker();
             if (!guard) return nlohmann::json::object();
 
@@ -2701,14 +2711,11 @@ int run_node(const core::CoinParams& params, bool testnet,
             result["chain_length"] = static_cast<int>(chain.size());
             result["window_size"] = static_cast<int>(dgb::PoolConfig::chain_length());
 
-            // Local payout address so the frontend can mark "mine" shares.
-            std::string local_addr;
-            if (mi && !mi->get_payout_address().empty()) {
-                auto script = core::address_to_script(mi->get_payout_address());
-                if (!script.empty())
-                    local_addr = dgb::dgb_script_to_address(script);
-            }
-            result["my_address"] = local_addr;
+            // The addresses the dashboard marks as this node's: the payout
+            // address and every stratum worker's, each read as the stratum
+            // reads a login and written as a share's miner below.
+            dgb::explorer::write_self_addresses(result, mi ? mi->get_payout_address() : std::string{},
+                                                worker_addresses, own);
 
             // Node fee address for marking pool-fee shares.
             std::string fee_addr;
@@ -2748,8 +2755,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                                 s["dv"] = obj->m_desired_version;
 
                                 auto script = dgb::get_share_script(obj);
-                                std::string addr = dgb::dgb_script_to_address(script);
-                                s["m"] = addr.empty() ? HexStr(script) : addr;
+                                s["m"] = dgb::explorer::miner_label(script);
 
                                 // Longest printable ASCII run from the coinbase.
                                 if (!obj->m_coinbase.m_data.empty()) {

@@ -161,6 +161,7 @@
 #include <core/stratum_server.hpp>             // core::StratumServer — miner-facing accept-loop (run-path caller)
 #include <impl/dash/drain_controller.hpp>      // #866 staged stratum drain (SIGUSR1, opt-in)
 #include <impl/dash/stratum/work_source.hpp>   // dash::stratum::DASHWorkSource — concrete core::stratum::IWorkSource
+#include <impl/dash/template_source_arm.hpp>   // dash::publish_served_arm -- live template_source for the dashboard
 #include <impl/dash/mint_runloop.hpp>          // dash::mint — run-loop share minting (slice 3/3)
 #include <impl/dash/coin/v36_work_policy.hpp>    // dash::coin::resolve_v36_work_policy (DASH v36 network: work source)
 #include <impl/dash/stratum/tip_refresh.hpp>   // dash::stratum::fire_share_tip_refresh — bump + notify_all + dashboard refresh
@@ -5160,6 +5161,18 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         core::MiningInterface::bits_hex_to_difficulty(nbits_hex));
                 });
 
+            // ── Live served arm: /local_stats, /web/currency_info, /api/node_topology ──
+            // Published once per template re-source, every exit included, from
+            // its final facts. /local_stats derives template_source and the
+            // node_role basis from it; currency_info and the DASH topology hook
+            // below read MiningInterface::embedded_display(), which follows it.
+            // Display only; an atomic store, never gates serving.
+            work_source->set_on_served_arm_fn(
+                [ws](bool embedded_arm_selected, bool no_work) {
+                    dash::publish_served_arm(*ws->get_mining_interface(),
+                                             embedded_arm_selected, no_work);
+                });
+
             // ── Recent-blocks feed: DASH block wins into the history card ──
             // Every dispatched block solution records to /recent_blocks with
             // the height, X11 block hash (== pow_hash for DASH), miner, and the
@@ -6540,12 +6553,18 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             // BEFORE header_chain / coin_p2p unwind at scope exit, so these raw
             // captures cannot outlive their targets.
             web_server->get_mining_interface()->set_node_topology_fn(
-                [ws = work_source, hc = header_chain.get(),
+                [ws = work_source, mi = web_server->get_mining_interface(),
+                 hc = header_chain.get(),
                  cp = coin_p2p.get(), flc = fold_live_ctl, testnet]() -> nlohmann::json {
                     nlohmann::json c = nlohmann::json::object();
                     c["coin"]     = "DASH";
                     c["primary"]  = true;
-                    c["embedded"] = true;
+                    // The served-arm fact /local_stats template_source and
+                    // /web/currency_info read: true only while the embedded
+                    // arm serves (false before the first re-source, on the
+                    // dashd arm, and with no mineable work). `mi` owns this
+                    // hook, so the capture cannot outlive it.
+                    c["embedded"] = mi->embedded_display();
                     // MEASURED pool state, never guessed. Omitting it would make
                     // the dashboard default to 0 and mislabel every decline as
                     // "faulted". distinct_addrs is published alongside the count
@@ -13217,6 +13236,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // probe's dtor (which joins the worker) while rpc is still alive. ioc.run()
     // has returned, so no further template re-source can enqueue a new job.
     if (work_source) work_source->set_shadow_compare(nullptr);
+    if (work_source) work_source->set_on_served_arm_fn(nullptr);  // captures web_server, reset below
 
     // Stop the dashboard BEFORE p2p_node unwinds: its callbacks hold a raw
     // dash::Node* and the HTTP thread must be joined while that is still valid.
