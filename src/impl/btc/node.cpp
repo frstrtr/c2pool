@@ -418,8 +418,8 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
             LOG_INFO << "Best share hash for " << msg->m_addr_from.m_endpoint.to_string()
                      << " = " << msg->m_best_share.ToString();
 
-            if (!m_chain->contains(msg->m_best_share)) {
-                // Start downloading shares we don't have
+            if (!peer_best_share_held(msg->m_best_share)) {
+                // Start downloading shares we don't have (or cannot read now)
                 download_shares(peer, msg->m_best_share);
             } else {
                 // p2pool: handle_share_hashes → handle_shares → set_best_share()
@@ -1531,6 +1531,40 @@ void NodeImpl::readvertise_best_share()
              << " head share(s) to " << m_peers.size() << " peer(s) (ROOT-2)";
 }
 
+std::optional<bool> NodeImpl::io_chain_contains(const uint256& hash)
+{
+    // IO-thread read of the share chain: think() and clean_tracker() change it
+    // on the compute thread under the exclusive tracker lock. try_to_lock, as
+    // the stops build in download_shares: the IO thread never waits for the
+    // compute thread. The compute thread holds the lock and reads directly (a
+    // std::shared_mutex must not be shared-locked by a thread that owns it).
+    if (is_compute_thread())
+        return m_chain != nullptr && m_chain->contains(hash);
+    std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        const uint64_t busy = ++m_io_chain_busy;
+        if (busy % 100 == 1)
+            LOG_INFO << "[Pool] share-chain read deferred (tracker busy) for "
+                     << hash.ToString().substr(0, 16) << "; count=" << busy;
+        return std::nullopt;
+    }
+    return m_chain != nullptr && m_chain->contains(hash);
+}
+
+bool NodeImpl::peer_best_share_held(const uint256& best)
+{
+    return io_chain_contains(best).value_or(false);
+}
+
+bool NodeImpl::reply_should_ask_parent(const uint256& oldest_parent)
+{
+    if (oldest_parent.IsNull())
+        return false;
+    const auto held = io_chain_contains(oldest_parent);
+    // Busy: no parent this cycle; think() derives `desired` again and asks.
+    return held.has_value() && !*held;
+}
+
 void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_hash)
 {
     // download_shares(): C++ implementation of the p2pool share-download loop.
@@ -1585,24 +1619,35 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
     // parents=random(500), the chain grows along one lineage until it
     // crosses 2*CHAIN_LENGTH+10, at which point clean_tracker drop-tails
     // collapses the whole branch and verified resets to 0.
+    //
+    // The stops build reads the tracker: get_heads() hands back a reference to
+    // the live heads container, which clean_tracker() and think() change on the
+    // compute thread under the exclusive lock. try_to_lock, never a blocking
+    // lock: the IO thread does not wait for the compute thread. When think()
+    // holds the lock the request is abandoned rather than sent without stops
+    // (an unbounded reply walks one lineage past 2*CHAIN_LENGTH+10 and
+    // drop-tails collapses it); the next think() cycle derives `desired` again
+    // and retries. Same helper and rule as ltc and dash (build_stops: the
+    // heads, their 10th parents, at most 100).
     std::vector<uint256> stops;
     {
-        std::set<uint256> stop_set;
-        for (auto& [head_hash, tail_hash] : m_tracker.chain.get_heads()) {
-            stop_set.insert(head_hash);
-            auto h = m_tracker.chain.get_acc_height(head_hash);
-            auto nth = std::min(std::max(0, h - 1), 10);
-            if (nth > 0) {
-                auto parent = m_tracker.chain.get_nth_parent_via_skip(head_hash, nth);
-                if (!parent.IsNull())
-                    stop_set.insert(parent);
-            }
+        std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            m_downloading_shares.erase(target_hash);
+            const uint64_t busy = ++m_stops_lock_busy;
+            if (busy % 100 == 1)
+                LOG_INFO << "[Pool] stops build deferred (tracker busy) — "
+                         << "download abandoned, retried next think(); count="
+                         << busy;
+            return;
         }
-        int count = 0;
-        for (auto& s : stop_set) {
-            if (count++ >= 100) break;
-            stops.push_back(s);
+        // A share already held is not requested (the version handler asks
+        // for a peer's best share when its own read found the tracker busy).
+        if (m_chain != nullptr && m_chain->contains(target_hash)) {
+            m_downloading_shares.erase(target_hash);
+            return;
         }
+        stops = pool::download::build_stops(m_tracker.chain);
     }
 
     auto req_id = core::random::random_uint256();
@@ -1660,7 +1705,7 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
             uint256 oldest_parent;
             reply.m_items.back().invoke([&](auto* obj) { oldest_parent = obj->m_prev_hash; });
 
-            if (!oldest_parent.IsNull() && !m_chain->contains(oldest_parent))
+            if (reply_should_ask_parent(oldest_parent))
             {
                 auto locked = weak_peer.lock();
                 if (locked)
@@ -2254,6 +2299,13 @@ void NodeImpl::run_think()
       bool needs_continue = false;
       int64_t think_ms = 0;
 
+      // The verified chain as this cycle leaves it, counted under the lock.
+      // The IO phase reads these, never the live tracker: a stratum mint
+      // changes the tracker under the exclusive lock from another thread
+      // while the IO phase runs. Unset when the compute phase threw.
+      struct VerifiedCounts { std::size_t size = 0, tails = 0, heads = 0; };
+      std::optional<VerifiedCounts> verified_counts;
+
       try {
         auto lock_t0 = std::chrono::steady_clock::now();
         std::unique_lock lock(m_tracker_mutex);  // exclusive — IO defers
@@ -2343,6 +2395,14 @@ void NodeImpl::run_think()
         // Flush verified hashes to LevelDB while lock is held
         flush_verified_to_leveldb();
 
+        VerifiedCounts counts;
+        counts.size = m_tracker.verified.size();
+        if (result.best.IsNull()) {   // only the IO phase's warning needs these
+            counts.tails = m_tracker.verified.get_tails().size();
+            counts.heads = m_tracker.verified.get_heads().size();
+        }
+        verified_counts = counts;
+
         // Work refresh runs on the IO thread AFTER the lock is released.
         // It takes 1-5s (PPLNS + MM coinbase) — must NOT hold exclusive lock
         // or it blocks all shared_lock readers (handle_get_share, send_shares)
@@ -2355,6 +2415,7 @@ void NodeImpl::run_think()
       }
       // ── Lock released here ────────────────────────────────────────────
 
+      m_think_computed.fetch_add(1, std::memory_order_release);
       LOG_INFO << "[ASYNC-THINK] compute done in " << think_ms << "ms"
                << " best_changed=" << best_changed
                << " needs_continue=" << needs_continue
@@ -2365,7 +2426,8 @@ void NodeImpl::run_think()
       // These operations need the IO thread (send to peers, stratum notify).
       // The mutex is NOT held — IO thread can acquire it for drain_pending.
       boost::asio::post(*m_context, [this, result = std::move(result),
-                                      best_changed, needs_continue]() {
+                                      best_changed, needs_continue,
+                                      verified_counts]() {
         try {
             // Ban peers that provided invalid/unverifiable shares
             auto now = std::chrono::steady_clock::now();
@@ -2405,10 +2467,11 @@ void NodeImpl::run_think()
 
             // Work refresh on IO thread — NO lock held. Takes 1-5s but doesn't
             // block shared_lock readers (handle_get_share, send_shares).
-            // The tracker is not being modified during this window (think finished,
-            // pending adds not yet drained), so reading it is safe.
+            // The tracker can change in this window (a stratum mint takes the
+            // exclusive lock on another thread): this phase reads the verified
+            // chain only through verified_counts, taken under the lock.
             if (best_changed) {
-                LOG_INFO << "[ASYNC-THINK] IO-phase: best=" << m_best_share_hash.GetHex()
+                LOG_INFO << "[ASYNC-THINK] IO-phase: best=" << result.best.GetHex()
                          << " work refresh starting";
                 auto wr_t0 = std::chrono::steady_clock::now();
                 if (m_on_best_share_changed) m_on_best_share_changed();
@@ -2420,9 +2483,12 @@ void NodeImpl::run_think()
                 // download_shares -- re-announce so it pulls our shares now.
                 readvertise_best_share();
             } else if (result.best.IsNull()) {
-                LOG_WARNING << "[ASYNC-THINK] IO-phase: result.best is NULL — verified_tails="
-                            << m_tracker.verified.get_tails().size()
-                            << " verified_heads=" << m_tracker.verified.get_heads().size();
+                if (verified_counts)
+                    LOG_WARNING << "[ASYNC-THINK] IO-phase: result.best is NULL — verified_tails="
+                                << verified_counts->tails
+                                << " verified_heads=" << verified_counts->heads;
+                else
+                    LOG_WARNING << "[ASYNC-THINK] IO-phase: result.best is NULL (compute phase failed)";
             }
 
             // ROOT-2: fire ONE think-independent delayed re-advert when the
@@ -2431,7 +2497,7 @@ void NodeImpl::run_think()
             // event.  The one-shot timer runs on the IO thread, so it still
             // fires even if a later think() cycle wedges (composes with the
             // #97 think-watchdog).  Pure reads; broadcast stays try_to_lock.
-            if (m_verified_was_empty && m_tracker.verified.size() > 0) {
+            if (m_verified_was_empty && verified_counts && verified_counts->size > 0) {
                 m_verified_was_empty = false;
                 if (!m_readvert_timer)
                     m_readvert_timer = std::make_unique<core::Timer>(m_context, false);
