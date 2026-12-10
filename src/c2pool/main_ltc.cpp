@@ -72,6 +72,7 @@
 #include <impl/ltc/share_messages.hpp>
 #include <impl/ltc/coin/block.hpp>
 #include <impl/ltc/node.hpp>
+#include <impl/ltc/best_share_refresh.hpp>
 #include <sharechain/pool_rate_head_select.hpp> // sharechain::select_pool_rate_head + average_stale_prop (#1482)
 #include <impl/ltc/messages.hpp>
 // NOTE: must follow node.hpp/messages.hpp. coin_node.hpp pulls in
@@ -5797,12 +5798,14 @@ int main(int argc, char* argv[]) {
                 // New blocks use trigger_work_refresh() (immediate, above).
                 // Also refresh tip-driven HTTP caches (sharechain_stats, …) so
                 // dashboard consumers see fresh data without forcing a 1 Hz
-                // background clone of the whole stats tree.
-                p2p_node->set_on_best_share_changed([&web_server]() {
-                    web_server.trigger_work_refresh_debounced();
-                    if (auto* mi = web_server.get_mining_interface())
-                        mi->refresh_tip_sensitive_caches();
-                });
+                // background clone of the whole stats tree. The work in the
+                // call, the feeds as their own handler on the main loop, for
+                // the latest change only (impl/ltc/best_share_refresh.hpp).
+                p2p_node->set_on_best_share_changed(
+                    [&web_server,
+                     feeds_pass = std::make_shared<core::LatestEventPass>(ioc)]() {
+                        ltc::best_share_refresh(web_server, *feeds_pass);
+                    });
 
                 // Wire local hashrate callback (from stratum server)
                 p2p_node->set_local_hashrate_fn([&web_server]() -> double {

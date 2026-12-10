@@ -228,6 +228,14 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # is counted in /local_stats template_refresh; every session's job of a
     # generation shares one tx-hex vector (measured). Same fold-into-core_test
     # reasoning as every TU here.
+    # tip_caches_after_refresh_test.cpp: the tip caches of a work refresh
+    # (PPLNS snapshot, window drop, SSE delta + push) run after it as their own
+    # handler on the main loop, one pass for the latest event; readers see the
+    # previous complete state until then, and a window body built before the
+    # tip's PPLNS snapshot is dropped after it. A pass on a busy sharechain
+    # (the feeds' try-lock miss) asks no feed, keeps the caches and runs again
+    # (core/latest_event_pass.hpp). Same fold-into-core_test reasoning as
+    # every TU here.
     # web_server_job_held_test.cpp: a stratum job is not built on a busy
     # sharechain (no PPLNS at the job's prev share, no ref_hash):
     # build_connection_coinbase returns CoinbaseResult::held and the session
@@ -460,6 +468,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         stratum_tls_test.cpp
         submit_scrypt_once_test.cpp
         template_refresh_on_tx_test.cpp
+        tip_caches_after_refresh_test.cpp
         template_txs_check_test.cpp
         tx_advertiser_test.cpp
         tx_announce_quorum_test.cpp
