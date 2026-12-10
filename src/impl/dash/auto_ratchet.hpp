@@ -43,9 +43,9 @@ namespace dash {
 // Distinct-origin precondition (#920; DASH port of the LTC guard, #930 + #1362).
 // A 95% supermajority is necessary but NOT sufficient to lift the floor: the YES-
 // votes in the ratchet window must trace to at least MIN_DISTINCT_ORIGINS distinct
-// origins. An "origin" is the self node (every YES-vote this node minted, or
-// restored from its own database, collapses to ONE origin) plus each distinct peer
-// IP address among the received YES-votes.
+// origins. An "origin" is the self node (every YES-vote this node minted in this
+// run collapses to ONE origin) plus each distinct peer IP address among the
+// received YES-votes. A YES-vote restored from the share store adds no origin.
 //
 // Without it, any node alone on its sharechain -- a fresh chain, a testnet, a
 // partitioned segment, a node whose peers all dropped -- is trivially 100% of its
@@ -72,28 +72,41 @@ struct VoteOrigin {
     NetService peer_addr;
 };
 
-// Self origin == port 0, i.e. "not received from a peer". Every share that did not
-// arrive over a peer connection carries a port-0 peer_addr: a locally minted share
-// has the default NetService{} (localhost:0) or 0.0.0.0:0, and a share restored
-// from LevelDB at startup is loaded with NetService{"database", 0} (node.cpp). A
-// share received from a peer carries that connection's remote endpoint, whose port
-// is never 0. node.cpp note_misbehaviour and dashboard_views.hpp use the same
-// port-0 test for "not from a peer".
+// The reception marker of a share restored from the share store at startup
+// (node.cpp load_persisted_shares). The store keeps no origin: it holds the shares
+// this node minted AND the shares it received, so a restored share may have been
+// authored by this node or by any peer.
+inline NetService restored_share_origin() { return NetService{"database", 0}; }
+
+inline bool is_restored_origin(const NetService& peer_addr)
+{
+    return peer_addr == restored_share_origin();
+}
+
+// Self origin == a port-0 marker other than the restored one: a locally minted
+// share has the default NetService{} (localhost:0) or 0.0.0.0:0. A share received
+// from a peer carries that connection's remote endpoint, whose port is never 0.
+// node.cpp note_misbehaviour and dashboard_views.hpp test port 0 alone for "not
+// from a peer", which a restored share also is.
 //
-// Restored shares therefore count as self: after a restart, a node alone on its
-// chain still sees ONE origin across the restored and the newly minted part of the
-// window, so the restart cannot lift the floor (the floor is not persisted; every
-// start begins at the profile floor, 1700 on the public chain).
+// A restored share is neither self nor a peer: its vote still counts in the
+// weights, but it adds no origin. Counted as self, one peer became two origins
+// after a restart: the restored copies of its shares (self) plus its new shares.
+// Counted as a peer, a lone node became two origins: its restored shares plus its
+// new mints. With no origin a restart adds none in either case. When the restored
+// part of the window was this node's own, self comes back with its next fresh
+// mint, so the rule can only DELAY a lift (the floor is not persisted; every start
+// begins at the profile floor, 1700 on the public chain).
 inline bool is_self_origin(const NetService& peer_addr)
 {
-    return peer_addr.port() == 0;
+    return peer_addr.port() == 0 && !is_restored_origin(peer_addr);
 }
 
 // Distinct origins among the shares voting exactly yes_version, the version whose
 // work the 95% gate tallies (ratchet_min_protocol_version keys on it the same way).
-// Self counts once. Every other origin is keyed by its IP address alone, so one
-// peer seen on several ports (a reconnect from a new ephemeral port) is one
-// origin. Pure.
+// Self counts once; a restored share adds none. Every other origin is keyed by
+// its IP address alone, so one peer seen on several ports (a reconnect from a new
+// ephemeral port) is one origin. Pure.
 inline int count_distinct_yes_origins(const std::vector<VoteOrigin>& window,
                                       int64_t yes_version)
 {
@@ -101,6 +114,8 @@ inline int count_distinct_yes_origins(const std::vector<VoteOrigin>& window,
     std::set<std::string> nonself_ips;
     for (const auto& v : window) {
         if (v.desired_version != yes_version)
+            continue;
+        if (is_restored_origin(v.peer_addr))
             continue;
         if (is_self_origin(v.peer_addr))
             self_yes = true;
