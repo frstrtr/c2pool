@@ -421,6 +421,15 @@ if(BUILD_TESTING)
     # throwing handler releases both flags. Same target; main() calls
     # run_think_best_change_notify_checks().
     target_sources(bch_embedded_block_broadcast_test PRIVATE think_best_change_notify_test.cpp)
+    # m_known_txs across threads (known_txs_reconstruct_race_test.cpp): the real
+    # remember_tx handlers race reconstruct_won_block (build with
+    # -fsanitize=thread for the race report) + source pins that every write and
+    # the compute-thread lookup take m_known_txs_mutex. Same target; main()
+    # calls run_known_txs_reconstruct_race_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE known_txs_reconstruct_race_test.cpp)
+    target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
+        BCH_PROTOCOL_ACTUAL_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/protocol_actual.cpp"
+        BCH_PROTOCOL_LEGACY_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/protocol_legacy.cpp")
 
     # #1437 topology KAT (child-without-parent + intra-template double-spend)
     # rides this EXISTING allowlisted target (bch tree is plain main()/CHECK,

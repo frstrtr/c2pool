@@ -6,6 +6,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         auto_ratchet_sim_test.cpp
         aux_pre36_parent_key_test.cpp
         aux_witness_commitment_test.cpp
+        best_share_hash_lock_test.cpp
         bip34_height_push_test.cpp
         block_assembly_test.cpp
         block_body_check_test.cpp
@@ -109,6 +110,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     target_compile_definitions(btc_share_test PRIVATE
         EXPLORER_PY_SRC="${CMAKE_SOURCE_DIR}/explorer/explorer.py"
         HTTP_SESSION_SRC="${CMAKE_SOURCE_DIR}/src/core/http_session.cpp")
+    # best_share_hash_lock_test.cpp: NodeImpl::best_share_hash() reads the
+    # tracker under the reader discipline (direct on the compute thread, a
+    # shared try-lock elsewhere, the published verified best while busy, the
+    # caller's guard when it holds one), driven on a REAL btc::NodeImpl
+    # against a compute thread moving the best share (the LTC lane's #2150).
     # btc_stratum: won_block_mints_share_test.cpp (#887) constructs a live
     # BTCWorkSource and drives mining_submit. FOLDED into this EXISTING
     # allowlisted target rather than a new add_executable -- a new one would

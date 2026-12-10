@@ -92,6 +92,20 @@ protected:
     // tracked follow-up (pre-existing: prune_shares was already unreachable).
     // Tx-forwarding only; no consensus/mint state. See core/known_txs_eviction.hpp.
     std::deque<uint256> m_known_txs_order;
+    // Guards m_known_txs and m_known_txs_order across threads. The remember_tx
+    // handlers insert on the IO thread; reconstruct_won_block reads on the
+    // compute thread (think() -> attempt_verify -> m_on_block_found); the cap
+    // eviction runs on the compute thread (clean_tracker). Taken by:
+    //   - every write: the remember_tx inserts and the cap eviction;
+    //   - reconstruct_won_block's lookup, which copies the bodies before it
+    //     lets go;
+    //   - the IO-thread lookups that hold no tracker lock: HANDLER(shares) and
+    //     remember_tx's hash-only path (they race the eviction otherwise).
+    // send_shares and advertise_known_txs read under the shared tracker lock,
+    // which already orders them against the eviction (exclusive tracker lock)
+    // and the inserts run on their own thread. Lock order: m_tracker_mutex
+    // first, this second; never take the tracker lock while holding this.
+    std::mutex m_known_txs_mutex;
 
     // -- Won-block broadcaster sink (broadcaster-gate A+B in-operation fire) --
     // The pool node stays coin-daemon-agnostic: the binary entrypoint wires this
@@ -297,6 +311,8 @@ public:
         // Resolve each ref -> tx hash -> full tx body.
         std::vector<const coin::Transaction*> other_txs;
         other_txs.reserve(refs.size());
+        std::vector<uint256> other_tx_hashes;
+        other_tx_hashes.reserve(refs.size());
         for (const auto& r : refs) {
             uint256 th;
             bool got = false;
@@ -312,15 +328,34 @@ public:
                             << ") out of range -> nullopt";
                 return std::nullopt;
             }
-            auto it = m_known_txs.find(th);
-            if (it == m_known_txs.end()) {
-                LOG_INFO << "[BCH-POOL] reconstruct: other tx "
-                         << th.GetHex().substr(0, 16)
-                         << " not yet known -> as_block None (nullopt)";
-                return std::nullopt;
-            }
-            other_txs.push_back(&it->second);
+            other_tx_hashes.push_back(th);
         }
+        // This runs on the compute thread, while the IO thread's remember_tx
+        // inserts into m_known_txs: look the bodies up under m_known_txs_mutex
+        // and copy them, so nothing here points into the map once it is
+        // released.
+        std::vector<coin::Transaction> other_tx_bodies;
+        other_tx_bodies.reserve(other_tx_hashes.size());
+        const uint256* missing = nullptr;
+        {
+            std::lock_guard<std::mutex> known_lk(m_known_txs_mutex);
+            for (const auto& th : other_tx_hashes) {
+                auto it = m_known_txs.find(th);
+                if (it == m_known_txs.end()) {
+                    missing = &th;
+                    break;
+                }
+                other_tx_bodies.push_back(it->second);
+            }
+        }
+        if (missing) {
+            LOG_INFO << "[BCH-POOL] reconstruct: other tx "
+                     << missing->GetHex().substr(0, 16)
+                     << " not yet known -> as_block None (nullopt)";
+            return std::nullopt;
+        }
+        for (const auto& tx : other_tx_bodies)
+            other_txs.push_back(&tx);
 
         // --- coinbase (gentx) body + 80-byte header ---
         // Reuse the EXACT serialized coinbase buffer the txid was hashed from
