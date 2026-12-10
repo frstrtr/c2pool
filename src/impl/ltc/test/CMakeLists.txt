@@ -632,6 +632,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         doge_utxo_full_wiring_test.cpp
         doge_utxo_lane_test.cpp
         emergency_decay_overflow_test.cpp
+        explorer_self_addresses_test.cpp
         f11_donation_invariance_test.cpp
         fill_budget_kat_test.cpp
         fill_budget_runtime_kat_test.cpp
@@ -655,6 +656,11 @@ if (BUILD_TESTING AND GTest_FOUND)
         # with try_to_lock (busy: download runs, no parent this cycle); a churn
         # case for ThreadSanitizer. Reads node.cpp through C2POOL_IMPL_DIR.
         io_chain_reads_lock_test.cpp
+        # io_phase_verified_counts_test.cpp: run_think()'s IO phase reads the
+        # verified chain only through counts taken under the tracker lock; a
+        # mint while the epilogue runs (a case for ThreadSanitizer). Reads
+        # node.cpp through C2POOL_IMPL_DIR.
+        io_phase_verified_counts_test.cpp
         legacy_addrme_self_probe_test.cpp
         listen_port_guard_test.cpp
         local_share_block_hook_test.cpp

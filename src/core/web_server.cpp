@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include <core/http_get_bounded.hpp>
 #include <c2pool/merged/aux_commitment_rule.hpp>
 #include <core/host_port.hpp>
 #include <core/author_fee.hpp>  // kSplitShareDonation (--redistribute split)
@@ -9383,30 +9384,19 @@ nlohmann::json MiningInterface::rest_stale_rates()
 // The public IP from ifconfig.me ("" when none): blocking, on the probe's thread.
 static std::string fetch_public_ip()
 {
-    boost::asio::io_context tmp_ioc;
-    boost::asio::ip::tcp::resolver resolver(tmp_ioc);
-
-    // Try ifconfig.me (returns plain text IP)
-    auto endpoints = resolver.resolve("ifconfig.me", "80");
-    boost::asio::ip::tcp::socket sock(tmp_ioc);
-    boost::asio::connect(sock, endpoints);
-
-    std::string req =
+    // Bounded: a response over 16 KiB or not complete by core::kHttpGetDeadline
+    // is dropped; A records only. A failure throws, so the probe logs it.
+    const std::string req =
         "GET /ip HTTP/1.0\r\n"
         "Host: ifconfig.me\r\n"
         "User-Agent: curl/8.0\r\n"
         "Accept: text/plain\r\n"
         "Connection: close\r\n\r\n";
-    boost::asio::write(sock, boost::asio::buffer(req));
-
-    std::string response;
-    boost::system::error_code ec;
-    char buf[1024];
-    while (true) {
-        size_t n = sock.read_some(boost::asio::buffer(buf), ec);
-        if (n > 0) response.append(buf, n);
-        if (ec) break;
-    }
+    const auto fetched = core::http_get_bounded("ifconfig.me", 80, req, 16 * 1024,
+                                                core::kHttpGetDeadline, /*ipv4_only=*/true);
+    if (!fetched.ok)
+        throw std::runtime_error(fetched.error);
+    const std::string& response = fetched.response;
 
     auto body_pos = response.find("\r\n\r\n");
     if (body_pos == std::string::npos)

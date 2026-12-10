@@ -342,6 +342,12 @@ if(BUILD_TESTING)
     # handle_version, which this target already compiles (node.cpp). Invoked
     # from main() via run_self_connection_ban_checks(); no new executable.
     target_sources(bch_embedded_block_broadcast_test PRIVATE self_connection_ban_test.cpp)
+    # run_think's IO phase reads the verified chain only through counts taken
+    # under the tracker lock (io_phase_verified_counts_test.cpp, port of the
+    # LTC rule): real NodeImpl cycles on the test's io_context, plus a source
+    # pin on node.cpp (BCH_NODE_SRC). main() calls
+    # run_io_phase_verified_counts_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE io_phase_verified_counts_test.cpp)
     # #925 part (b) addrme listen-port guard KAT (listen_port_guard_test.cpp)
     # rides the same EXISTING allowlisted target. It builds a real bch::Node and
     # drives the real NodeImpl::handle_version after a failed core::Server

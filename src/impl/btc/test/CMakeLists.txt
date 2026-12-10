@@ -84,6 +84,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         version_follow_test.cpp
         job_guards_test.cpp
         job_snapshot_header_test.cpp
+        job_merkle_check_test.cpp
         template_finality_test.cpp
         web_stratum_once_test.cpp
         won_share_dualpath_test.cpp
