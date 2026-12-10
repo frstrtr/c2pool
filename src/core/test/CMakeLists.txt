@@ -371,6 +371,11 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # the session's authorize deadline: a timer wait armed before a disarm or
     # a re-arm does nothing; passed() for a pending deadline that is due. Same
     # fold-into-core_test reasoning as every TU here.
+    # thread_stack_floor_test.cpp: core::ensure_thread_stack_floor
+    # (core/thread_stack_floor.hpp): a 2 MiB process default for thread
+    # stacks is raised to 8 MiB and a std::thread started afterwards gets
+    # it; a larger or equal default is kept and nothing is logged. Same
+    # fold-into-core_test reasoning as every TU here.
     add_executable(core_test
         accepted_payout_script_test.cpp
         peer_link_rule_test.cpp
@@ -380,6 +385,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         stratum_job_branches_test.cpp
         stratum_suppressed_job_test.cpp
         stratum_handshake_deadline_test.cpp
+        thread_stack_floor_test.cpp
         stratum_empty_login_refusal_test.cpp
         stratum_duplicate_submit_test.cpp
         stratum_start_difficulty_test.cpp

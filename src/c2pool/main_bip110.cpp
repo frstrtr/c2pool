@@ -94,6 +94,7 @@
 #include <utility>
 #include <vector>
 #include <core/sha256_init.hpp>
+#include <core/thread_stack_floor.hpp>  // core::ensure_thread_stack_floor (8 MiB thread stacks)
 
 #ifndef C2POOL_VERSION
 #define C2POOL_VERSION "dev"
@@ -3135,6 +3136,10 @@ int run_embedded(bool coin_p2p_discover,
 
 int main(int argc, char** argv)
 {
+    // Thread stacks of at least 8 MiB, before any thread starts:
+    // core/thread_stack_floor.hpp (an unlimited RLIMIT_STACK soft limit
+    // otherwise gives every thread 2 MiB).
+    core::ensure_thread_stack_floor();
     // SHA-256 implementation (SSE4 / AVX2 / SHA-NI when the CPU has them),
     // self-tested, before any thread starts: core/sha256_init.hpp.
     core::init_sha256();
