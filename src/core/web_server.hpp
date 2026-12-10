@@ -204,6 +204,35 @@ private:
 bool is_direct_local_request(const boost::asio::ip::address& peer,
                              const http::fields& headers);
 
+/// Coin peer rows (/broadcaster_status "peers" and "connected_peers",
+/// /merged_broadcaster_status "peers") for a viewer that is not direct local.
+/// Every row is masked, outgoing and pinned (--coin-p2p-connect) peers
+/// included: a coin peer list names the hosts this node talks to. The rule
+/// holds at every depth: objects and arrays inside the rows are walked, and a
+/// value that is not an array is walked from its top.
+///   - The string value of an address key (addr, address, addrlocal,
+///     addrbind, host, ip, endpoint, peer, remote) becomes its
+///     core::mask_coin_peer_endpoint() token, a host name too.
+///   - Any other string that names a peer becomes its token as well, as a
+///     row, an array element or under any key: an IP endpoint, a host name
+///     with a port ("seed.example.org:9999", an onion endpoint), an I2P
+///     host with port 0 ("<b32>.b32.i2p:0"), or an onion or I2P host with
+///     no port ("<b32>.onion", "<b32>.b32.i2p"). A host name token ignores
+///     case.
+///   - Under an address key a value that is not a string (a number, an
+///     object such as PeerEndpoint's {"host","port"}, an array) is null.
+///   - An object key that names a peer (the same rule) becomes its token.
+///   - "" and the literal "private" (a row with no routable address) are kept,
+///     and so are numbers, booleans, null and other strings under other keys.
+/// A token is the token of the host alone (core::mask_coin_peer_endpoint()):
+/// the port is dropped, an IP host is hashed in its canonical text and an
+/// IPv4-mapped IPv6 address as its IPv4 address, so one host has one token in
+/// every written form. NetService::to_string() writes an IPv6 peer with no
+/// brackets; "2001:db8::5:9999" and "2001:db8::22:22556" are read as
+/// "v6:port" and give the tokens of "[2001:db8::5]:9999" and
+/// "[2001:db8::22]:22556".
+void mask_coin_peer_rows(nlohmann::json& rows);
+
 /// Best-tip snapshot of the sharechain.
 ///
 /// Producer is internal (share tracker). Consumers are both internal
@@ -446,8 +475,12 @@ public:
     nlohmann::json rest_recent_merged_blocks();      // /recent_merged_blocks — recent merged blocks
     nlohmann::json rest_all_merged_blocks();         // /all_merged_blocks — all merged blocks
     nlohmann::json rest_discovered_merged_blocks();  // /discovered_merged_blocks — merged block proofs
-    nlohmann::json rest_broadcaster_status();        // /broadcaster_status — parent chain broadcaster
-    nlohmann::json rest_merged_broadcaster_status(); // /merged_broadcaster_status — merged broadcaster
+    // /broadcaster_status — parent chain broadcaster, and
+    // /merged_broadcaster_status — merged broadcaster. reveal_ips: raw coin
+    // peer addresses only for a direct local viewer; otherwise every peer row
+    // goes through core::mask_coin_peer_rows(). The default is the masked view.
+    nlohmann::json rest_broadcaster_status(bool reveal_ips = false);
+    nlohmann::json rest_merged_broadcaster_status(bool reveal_ips = false);
     nlohmann::json rest_network_difficulty();         // /network_difficulty — historical network diff
     /// /network_difficulty?period=hour|day|week|month|year (#1142 item 11,
     /// p2pool-dash web.py get_network_difficulty_samples parity). An empty
@@ -2743,6 +2776,10 @@ private:
     // response (additive fields only; running/last_broadcast untouched).
     // No-op when the provider is unwired or throws.
     void augment_with_coin_sync_status(nlohmann::json& result);
+    // The /broadcaster_status and /merged_broadcaster_status bodies before
+    // the viewer's masking (rest_broadcaster_status / _merged_ apply it).
+    nlohmann::json broadcaster_status_body();
+    nlohmann::json merged_broadcaster_status_body();
     block_verify_fn_t m_block_verify_fn;  // default (parent chain)
     std::map<std::string, block_verify_fn_t> m_chain_verify_fns; // per-chain
     // One verification pass for the row with this hash. The row is looked up
