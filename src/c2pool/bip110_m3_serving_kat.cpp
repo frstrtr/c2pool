@@ -491,9 +491,11 @@ auto on_io(boost::asio::io_context& ioc, F f) -> decltype(f())
 }
 
 // (18r) the round-segment seams main_bip110 installs (#1830):
-// report_block_share / record_round_segment / watch_round_removals /
+// report_block_share / make_round_queue / watch_round_removals /
 // arm_round_flush, on the real node and its minted share, with their own IO
-// context (run on a thread of its own once the test starts it).
+// context (run on a thread of its own once the test starts it). The record
+// goes through the lane's ordered queue on the node's timing: 2 s after the
+// latest report, a busy tracker tried again every 1 s.
 void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
                          const std::vector<unsigned char>& mined_header,
                          const std::filesystem::path& tmp)
@@ -529,19 +531,29 @@ void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
              && id2 != uint256::ZERO.GetHex());
     std::vector<unsigned char> payout = {0x00, 0x14};   // the login's P2WPKH: the share's script
     payout.insert(payout.end(), 20, 0x5a);
-    std::vector<unsigned char> other_payout = {0x00, 0x14};   // a payout the share does not carry
-    other_payout.insert(other_payout.end(), 20, 0x77);
     core::stratum::JobSnapshot job;   // prev_share_hash null: the genesis job
 
     boost::asio::io_context rio;
     auto rwork = boost::asio::make_work_guard(rio);
+    // The lane's one queue, made as main_bip110 makes it.
+    const auto queue = bip110::stratum::make_round_queue(rio, node_raw, rec);
+    {
+        using T = c2pool::storage::RoundQueueTiming;
+        expect("[18r] the node's queue: 2 s settle, 10 s at most, a busy tracker tried again 30 times, 1 s apart",
+               queue && queue->timing().settle == std::chrono::seconds(2)
+                 && queue->timing().settle_max == std::chrono::seconds(10)
+                 && queue->timing().retry == std::chrono::seconds(1) && queue->timing().busy_tries == 30
+                 && T::kSettle == std::chrono::seconds(2) && T::kSettleMax == std::chrono::seconds(10)
+                 && T::kRetry == std::chrono::seconds(1) && T::kBusyTries == 30);
+    }
+    if (!queue) return;
 
-    // (d) The report returns with nothing stored: the IO context has not run.
-    // The payout handed over is NOT the share's: the finder must still be the
-    // share's own script.
-    bip110::stratum::report_block_share(rio, node_raw, rec, h1, job, minted, other_payout);
-    expect("[18r-d] the report alone stores nothing and moves no mark",
-           !store.load_segment("BIP110", id1).has_value() && !rec->walker().mark().set);
+    // (d) The report returns with nothing queued or stored: the IO context
+    // has not run.
+    bip110::stratum::report_block_share(rio, queue, h1, job, minted);
+    expect("[18r-d] the report alone queues nothing, stores nothing and moves no mark",
+           queue->pending() == 0 && !store.load_segment("BIP110", id1).has_value()
+             && !rec->walker().mark().set);
 
     // (c) With the tracker's exclusive lock held here, the report still
     // returns at once, and the posted task records nothing.
@@ -549,15 +561,21 @@ void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
     {
         std::unique_lock<std::shared_mutex> hold(node_raw->tracker_mutex());
         const auto t0 = std::chrono::steady_clock::now();
-        bip110::stratum::report_block_share(rio, node_raw, rec, h2, job, minted, payout);
+        bip110::stratum::report_block_share(rio, queue, h2, job, minted);
         const auto took = std::chrono::steady_clock::now() - t0;
         expect("[18r-c] the report returns at once while the tracker is locked exclusively",
                took < std::chrono::milliseconds(200));
         rio_thread = std::thread([&] { rio.run(); });
-        std::this_thread::sleep_for(std::chrono::milliseconds(400));
-        expect("[18r-c] the posted tasks record nothing while the tracker is busy",
-               !store.load_segment("BIP110", id1).has_value()
-                 && !store.load_segment("BIP110", id2).has_value() && !rec->walker().mark().set);
+        // The queue's drain runs 2 s after the reports and meets the busy tracker.
+        bool drain_met_busy = false;
+        for (int i = 0; i < 60 && !drain_met_busy; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            drain_met_busy = queue->stats().busy_retries >= 1;
+        }
+        expect("[18r-c] the queue's drain records nothing while the tracker is busy",
+               drain_met_busy && !store.load_segment("BIP110", id1).has_value()
+                 && !store.load_segment("BIP110", id2).has_value() && !rec->walker().mark().set
+                 && queue->stats().busy_exhausted == 0);
         // The record tasks never block the IO context on the busy tracker: a
         // task posted after them runs at once.
         auto sentinel = std::make_shared<std::promise<void>>();
@@ -565,23 +583,33 @@ void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
         boost::asio::post(rio, [sentinel] { sentinel->set_value(); });
         expect("[18r-c] the IO context stays free while the records wait for the tracker",
                sentinel_ran.wait_for(std::chrono::milliseconds(150)) == std::future_status::ready);
-        // A busy record with one retry left tries once more after
-        // kRoundRecordRetry and gives up: its context runs out of work.
+        // A queue with one busy try left tries once more after the 1 s retry
+        // and gives up: its block gets an empty segment (written with the
+        // tracker still busy) and its context runs out of work.
         boost::asio::io_context tio;
         const std::string id3(64, 'c');
-        boost::asio::post(tio, [&] {
-            bip110::stratum::record_round_segment(tio, node_raw, rec, minted, true, id3, payout, /*tries=*/1);
-        });
+        c2pool::storage::RoundQueueTiming one_try;
+        one_try.settle = std::chrono::milliseconds(50);
+        one_try.settle_max = std::chrono::milliseconds(50);
+        one_try.busy_tries = 1;
+        const auto tqueue = bip110::stratum::make_round_queue(tio, node_raw, rec, one_try);
+        c2pool::storage::RoundReport third;
+        third.block_hash = id3;
+        third.start = minted;
+        third.start_is_finder = true;
         const auto t1 = std::chrono::steady_clock::now();
+        if (tqueue) tqueue->report(third);
         std::thread tio_thread([&] { tio.run_for(std::chrono::seconds(4)); });
         tio_thread.join();
         const auto spent = std::chrono::steady_clock::now() - t1;
-        expect("[18r-c] the retries are bounded: one retry left ends after one wait, nothing stored",
-               tio.stopped() && spent >= bip110::stratum::kRoundRecordRetry
-                 && spent < std::chrono::seconds(3) && !store.load_segment("BIP110", id3).has_value());
-        expect("[18r-c] a busy record is retried 30 times, 1 s apart",
-               bip110::stratum::kRoundRecordTries == 30
-                 && bip110::stratum::kRoundRecordRetry == std::chrono::seconds(1));
+        const auto seg3 = store.load_segment("BIP110", id3);
+        expect("[18r-c] the retries are bounded: one busy try left ends after one 1 s wait",
+               tqueue && tio.stopped() && spent >= c2pool::storage::RoundQueueTiming::kRetry
+                 && spent < std::chrono::seconds(3) && tqueue->stats().busy_retries == 1
+                 && tqueue->stats().busy_exhausted == 1);
+        expect("[18r-c] and its block gets an empty segment, with no walk and no mark",
+               seg3 && seg3->total == 0.0 && seg3->work.empty() && seg3->finder_script.empty()
+                 && !rec->walker().mark().set);
     }
     // The lock is released: the retry (a timer task) records the segment.
     std::optional<core::luck::RoundSegment> seg;
@@ -590,8 +618,8 @@ void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
         seg = store.load_segment("BIP110", id1);
     }
     expect("[18r-c] after the lock is released the retry stores the segment", seg.has_value());
-    expect("[18r] its finder is the minted share's own script, not the payout handed to the report",
-           seg && seg->finder_script == HexStr(payout) && seg->finder_script != HexStr(other_payout)
+    expect("[18r] its finder is the minted share's own script",
+           seg && seg->finder_script == HexStr(payout)
              && seg->work.count(HexStr(payout)) == 1 && seg->total > 0.0);
     expect("[18r] the mark is the minted share",
            rec->walker().mark().set && rec->walker().mark().share == minted.GetHex());
@@ -615,10 +643,10 @@ void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
         in_write->set_value();
         may_go_f.wait_for(std::chrono::seconds(2));
     };
-    bip110::stratum::report_block_share(rio, node_raw, rec, h1, job, minted, payout);
-    bip110::stratum::report_block_share(rio, node_raw, rec, h1, job, uint256::ZERO, {});
+    bip110::stratum::report_block_share(rio, queue, h1, job, minted);
+    bip110::stratum::report_block_share(rio, queue, h1, job, uint256::ZERO);
     bool lock_free_in_write = false;
-    if (in_write_f.wait_for(std::chrono::seconds(5)) == std::future_status::ready) {
+    if (in_write_f.wait_for(std::chrono::seconds(8)) == std::future_status::ready) {
         std::unique_lock<std::shared_mutex> probe(node_raw->tracker_mutex(), std::try_to_lock);
         lock_free_in_write = probe.owns_lock();
     }
@@ -628,8 +656,9 @@ void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
     auto after = std::make_shared<std::promise<void>>();
     auto after_ran = after->get_future();
     boost::asio::post(rio, [after] { after->set_value(); });
-    expect("[18r] the repeated reports have run",
-           after_ran.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    expect("[18r] the repeated reports have run: one drain, nothing pending",
+           after_ran.wait_for(std::chrono::seconds(5)) == std::future_status::ready
+             && queue->pending() == 0);
     const auto again = store.load_segment("BIP110", id1);
     expect("[18r] a block reported again keeps its stored segment",
            again && seg && again->total == seg->total && again->finder_script == seg->finder_script

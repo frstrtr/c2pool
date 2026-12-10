@@ -8,7 +8,7 @@
 //                          (Bip110WorkSource::set_ref_hash_fn);
 //   report_block_share   — a won block's round segment (#1830, display only;
 //                          Bip110WorkSource::set_block_share_fn), with
-//                          record_round_segment, watch_round_removals and
+//                          make_round_queue, watch_round_removals and
 //                          arm_round_flush.
 // The bodies are main_bip110.cpp's former lambdas, moved verbatim; the one
 // capture (node_raw) is now the first parameter. A KAT drives this code, the
@@ -25,6 +25,7 @@
 #include <core/target_utils.hpp>
 #include <core/uint256.hpp>
 #include <btclibs/util/strencodings.h>      // ParseHex
+#include <c2pool/storage/round_record_queue.hpp>     // #1830 the ordered record queue
 #include <c2pool/storage/round_split_recorder.hpp>   // #1830 round segments
 
 #include <boost/asio/io_context.hpp>
@@ -367,17 +368,15 @@ inline core::stratum::RefHashResult job_ref_hash(bip110::pool::Node* node_raw,
 // (c2pool/storage/round_split_recorder.hpp), stored under the block's identity
 // hash, the key of its found-block row.
 //
-// Threads: report_block_share runs on the won-block arm and only posts.
-// record_round_segment and the flush run as IO-context tasks. The removal
-// watcher runs inside chain.remove(), under the tracker's exclusive lock, and
-// touches memory only. No LevelDB write happens under the tracker's lock.
+// Threads: report_block_share runs on the won-block arm and only posts. The
+// record runs on the IO context through the lane's one RoundRecordQueue
+// (c2pool/storage/round_record_queue.hpp): its drain walks under the tracker's
+// read guard (a try-lock) and writes after the guard is released. The flush
+// runs as an IO-context task. The removal watcher runs inside chain.remove(),
+// under the tracker's exclusive lock, and touches memory only. No LevelDB
+// write happens under the tracker's lock.
 
 using RoundRecorderPtr = std::shared_ptr<c2pool::storage::RoundSplitRecorder>;
-
-/// A busy tracker is tried again after this long.
-inline constexpr std::chrono::milliseconds kRoundRecordRetry{1000};
-/// How many times report_block_share's record is tried again.
-inline constexpr int kRoundRecordTries = 30;
 
 /// A share's payout script, as the PPLNS walk reads it.
 struct RoundShareScript {
@@ -387,88 +386,29 @@ struct RoundShareScript {
     }
 };
 
-/// An IO-context task: store the round segment of the found block `id_hex`.
-/// `start` is the share minted on the block when `minted`, else the share the
-/// block's job was built on (no finder; a null `start` gives an empty
-/// segment). `payout` is the payout the minted
-/// share's job committed (checked against the share's script, logged only).
-///
-/// The walk runs under the tracker's read lock (a try-lock); the store write
-/// runs after the lock is released. A busy tracker arms a timer and returns:
-/// the task runs again after kRoundRecordRetry, `tries` more times at most.
-inline void record_round_segment(boost::asio::io_context& ioc, bip110::pool::Node* node,
-                                 RoundRecorderPtr recorder, uint256 start, bool minted,
-                                 std::string id_hex, std::vector<unsigned char> payout, int tries);
-
-namespace detail {
-inline void record_round_segment_once(boost::asio::io_context& ioc, bip110::pool::Node* node,
-                                      RoundRecorderPtr recorder, uint256 start, bool minted,
-                                      std::string id_hex, std::vector<unsigned char> payout, int tries)
-{
-    if (!node || !recorder) return;
-    // Every found block gets a segment, an empty one included: a row without
-    // one leaves the next round unattributed.
-    std::optional<c2pool::storage::RoundSplitRecorder::Pending> pending;
-    bool busy = false;
+/// The node's best share, read with the tracker's read guard held by the
+/// caller (best_share_hash() takes no tracker lock itself).
+struct RoundBestShare {
+    uint256 operator()(bip110::pool::Node& node, auto& /*guard*/) const
     {
-        auto guard = node->read_tracker();
-        if (!guard)
-            busy = true;
-        else
-            pending = recorder->prepare(guard->chain, start, minted, id_hex, RoundShareScript{});
+        return node.best_share_hash();
     }
-    if (busy) {
-        if (tries <= 0) {
-            LOG_WARNING << "[BIP110-ROUND] tracker busy, no segment stored for block "
-                        << id_hex.substr(0, 16);
-            return;
-        }
-        auto timer = std::make_shared<boost::asio::steady_timer>(ioc);
-        timer->expires_after(kRoundRecordRetry);
-        timer->async_wait([timer, &ioc, node, recorder = std::move(recorder), start, minted,
-                           id_hex = std::move(id_hex), payout = std::move(payout), tries](
-                              const boost::system::error_code& ec) mutable {
-            if (!ec)
-                record_round_segment(ioc, node, std::move(recorder), start, minted,
-                                     std::move(id_hex), std::move(payout), tries - 1);
-        });
-        return;
-    }
-    if (!pending) return;
-    const auto& seg = pending->segment;
-    if (!pending->walked)
-        LOG_INFO << "[BIP110-ROUND] empty segment for block " << id_hex.substr(0, 16)
-                 << " (start share " << start.GetHex().substr(0, 16)
-                 << " not held, or recorded already)";
-    else if (minted && seg.finder_script != HexStr(payout))
-        LOG_WARNING << "[BIP110-ROUND] the finding share's script differs from its job's "
-                       "payout (block " << id_hex.substr(0, 16) << ")";
-    if (!recorder->commit(*pending)) {
-        LOG_WARNING << "[BIP110-ROUND] segment write failed for block " << id_hex.substr(0, 16)
-                    << "; the next save writes it";
-        return;
-    }
-    LOG_INFO << "[BIP110-ROUND] segment stored for block " << id_hex.substr(0, 16)
-             << ": scripts=" << seg.work.size() << " work=" << seg.total
-             << " needed=" << seg.needed << " finder="
-             << (seg.finder_script.empty() ? std::string("unknown") : seg.finder_script);
-}
-} // namespace detail
+};
 
-/// The posted record task: walk, then store, one found block's segment.
-/// Display only, so nothing it throws leaves the IO context's handler.
-inline void record_round_segment(boost::asio::io_context& ioc, bip110::pool::Node* node,
-                                 RoundRecorderPtr recorder, uint256 start, bool minted,
-                                 std::string id_hex, std::vector<unsigned char> payout, int tries)
+/// The lane's round-record queue: one per recorder.
+using RoundQueue = c2pool::storage::RoundRecordQueue<bip110::pool::Node, RoundBestShare, RoundShareScript>;
+using RoundQueuePtr = std::shared_ptr<RoundQueue>;
+
+/// The queue of `recorder` over `node`'s tracker, its tasks on `ioc`. The
+/// node runs it on the default timing (2 s settle, 10 s at most, 1 s retry,
+/// 30 busy tries). null without a node or a recorder.
+inline RoundQueuePtr make_round_queue(boost::asio::io_context& ioc, bip110::pool::Node* node,
+                                      RoundRecorderPtr recorder,
+                                      c2pool::storage::RoundQueueTiming timing = {})
 {
-    try {
-        detail::record_round_segment_once(ioc, node, std::move(recorder), start, minted,
-                                          std::move(id_hex), std::move(payout), tries);
-    } catch (const std::exception& e) {
-        LOG_WARNING << "[BIP110-ROUND] segment record failed: " << e.what();
-    } catch (...) {
-        LOG_WARNING << "[BIP110-ROUND] segment record failed";
-    }
+    if (!node || !recorder) return nullptr;
+    return RoundQueue::create(ioc, node, std::move(recorder), RoundBestShare{}, RoundShareScript{},
+                              "BIP110-ROUND", timing);
 }
 
 /// The most shares the tracker holds below its head (node.cpp prune rule).
@@ -487,19 +427,20 @@ inline std::string round_split_db_dir(const bip110::pool::Config& cfg)
 /// The body of Bip110WorkSource::set_block_share_fn. Runs on the won-block
 /// arm: it copies its arguments and posts one task to `ioc`, nothing else --
 /// no tracker lock, no store write, no wait. The task reads the block's
-/// identity off the header and calls record_round_segment.
-inline void report_block_share(boost::asio::io_context& ioc, bip110::pool::Node* node,
-                               RoundRecorderPtr recorder,
+/// identity off the header and hands `queue` the block's report:
+///   {id, minted ? the share minted on the block : the share its job was
+///    built on, minted, 0 share tries, no walk from the best share}.
+/// A block without a minted share has no finder; a null start share is the
+/// best share at the walk.
+inline void report_block_share(boost::asio::io_context& ioc, RoundQueuePtr queue,
                                const std::vector<unsigned char>& header_164b,
                                const core::stratum::JobSnapshot& job,
-                               const uint256& share_hash,
-                               const std::vector<unsigned char>& payout_script)
+                               const uint256& share_hash)
 {
-    if (!node || !recorder) return;
+    if (!queue) return;
     const bool minted = !share_hash.IsNull();
     const uint256 start = minted ? share_hash : job.prev_share_hash;
-    boost::asio::post(ioc, [&ioc, node, recorder = std::move(recorder), header = header_164b,
-                            start, minted, payout = payout_script]() mutable {
+    boost::asio::post(ioc, [queue = std::move(queue), header = header_164b, start, minted]() mutable {
         bip110::coin::BlockHeaderType hdr;
         try {
             PackStream ps(header);
@@ -509,8 +450,13 @@ inline void report_block_share(boost::asio::io_context& ioc, bip110::pool::Node*
         }
         const uint256 id = bip110::coin::block_hash(hdr);
         if (id == uint256::ZERO) return;
-        record_round_segment(ioc, node, std::move(recorder), start, minted, id.GetHex(),
-                             std::move(payout), kRoundRecordTries);
+        c2pool::storage::RoundReport report;
+        report.block_hash = id.GetHex();
+        report.start = start;
+        report.start_is_finder = minted;
+        report.share_tries = 0;
+        report.absent_walks_from_best = false;
+        queue->report(report);
     });
 }
 

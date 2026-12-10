@@ -552,9 +552,11 @@ int run_embedded(bool coin_p2p_discover,
     // self-dial + coin-P2P + ioc.stop() mid-resolve). All .get() sites unchanged.
     // #1830 round segments (display only): set with the sharechain when their
     // LevelDB opens. The recorder shares the store, so the store lives as long
-    // as any task that holds the recorder.
+    // as any task that holds the recorder. Every round record of the recorder
+    // goes through its one queue (c2pool/storage/round_record_queue.hpp).
     std::shared_ptr<core::LevelDBStore>                    round_split_db;
     std::shared_ptr<c2pool::storage::RoundSplitRecorder>   round_split;
+    bip110::stratum::RoundQueuePtr                         round_queue;
     std::shared_ptr<bip110::pool::Node>   sharechain_node;
     if (sharechain_enabled) {
         sharechain_cfg  = std::make_unique<bip110::pool::Config>();          // (1) lifetime >= node
@@ -630,13 +632,17 @@ int run_embedded(bool coin_p2p_discover,
                 round_split = std::make_shared<c2pool::storage::RoundSplitRecorder>(
                     round_split_db, "BIP110", bip110::stratum::round_held_window());
                 bip110::stratum::watch_round_removals(node_raw, round_split);
+                round_queue = bip110::stratum::make_round_queue(ioc, node_raw, round_split);
+                // The work source holds the queue weakly: the queue's timer
+                // lives on `ioc`, and the queue goes with this scope and the
+                // IO context's own tasks, before `ioc` does.
                 work_source->set_block_share_fn(
-                    [&ioc, node_raw, round_split](
+                    [&ioc, weak_queue = std::weak_ptr<bip110::stratum::RoundQueue>(round_queue)](
                         const std::vector<unsigned char>& header_164b, uint32_t /*height*/,
                         const core::stratum::JobSnapshot& job, const uint256& share_hash,
-                        const std::vector<unsigned char>& payout_script) {
-                        bip110::stratum::report_block_share(ioc, node_raw, round_split, header_164b,
-                                                            job, share_hash, payout_script);
+                        const std::vector<unsigned char>& /*payout_script*/) {
+                        bip110::stratum::report_block_share(ioc, weak_queue.lock(), header_164b, job,
+                                                            share_hash);
                     });
                 LOG_INFO << "[EMB-BIP110] round segments -> " << rs_path;
             }
@@ -2874,10 +2880,17 @@ int run_embedded(bool coin_p2p_discover,
     // so a clean SIGTERM lost every verified share minted since the last flush.
     // Flag-OFF: sharechain_node is null, so this is a no-op (M2 unchanged). The
     // capture keeps a shared_ptr copy so the node outlives the flush call.
-    signals.async_wait([&ioc, sharechain_node, round_split](const boost::system::error_code&, int) {
+    signals.async_wait([&ioc, sharechain_node, round_split, round_queue](const boost::system::error_code&, int) {
         LOG_INFO << "[EMB-BIP110] shutdown signal — stopping";
         if (sharechain_node)
             sharechain_node->shutdown();
+        // #1830: the round records still pending get their segments now. This
+        // handler runs on the IO context's one thread, so no won block
+        // reports and no other drain runs meanwhile, and shutdown() above has
+        // returned the tracker's lock. drain_now() tries that lock once and
+        // never waits for it.
+        if (round_queue)
+            round_queue->drain_now();
         // #1830: the round accumulator (its own mutex, no tracker lock).
         if (round_split) {
             try { round_split->flush(); } catch (...) {}
