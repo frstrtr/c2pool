@@ -593,6 +593,10 @@ if (BUILD_TESTING AND GTest_FOUND)
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     add_executable(share_test
         auto_ratchet_blocked_by_test.cpp
+        # auto_ratchet_shared_lock_test.cpp: get_share_version from several
+        # threads under a shared tracker lock, as the IO and PPLNS pre-compute
+        # threads call it (a case for ThreadSanitizer).
+        auto_ratchet_shared_lock_test.cpp
         auto_ratchet_sim_test.cpp
         auto_ratchet_tail_guard_test.cpp
         auxpow_tree_slot_test.cpp
