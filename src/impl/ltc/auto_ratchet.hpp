@@ -29,6 +29,7 @@
 #include <core/log.hpp>
 
 #include <nlohmann/json.hpp>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <fstream>
@@ -190,14 +191,33 @@ public:
         return RatchetBlocker::NONE;
     }
 
+    using Pair = std::pair<int64_t, int64_t>;   // (share_version, desired_version)
+
+    /// One evaluation at a share of the chain (a step): its pair, and whether
+    /// it differs from the pair before this step (last_pair()).
+    struct StepResult {
+        Pair pair;
+        bool changed = false;
+    };
+
     /// Determine which share version to produce based on network state.
     /// Returns (share_version, desired_version_to_vote).
     ///
     /// current_version: the version we're currently producing (e.g. 36)
     /// target_version: the version we want to upgrade to (e.g. 37)
+    ///
+    /// The node steps only through ltc::ratchet_step (ratchet_entry.hpp), at
+    /// its best share read under the tracker guard passed here.
     std::pair<int64_t, int64_t> get_share_version(
         ShareTracker& tracker,
         const uint256& best_share_hash)
+    {
+        return step(tracker, best_share_hash).pair;
+    }
+
+    /// get_share_version, and whether the pair changed. A call with no chain
+    /// (null or unknown hash) is not a step: it records nothing.
+    StepResult step(ShareTracker& tracker, const uint256& best_share_hash)
     {
         const int64_t current_version = target_version_ - 1; // e.g. 36
         const uint32_t chain_length = PoolConfig::chain_length();
@@ -212,8 +232,8 @@ public:
         if (height < 1)
         {
             if (state() == RatchetState::CONFIRMED)
-                return {target_version_, target_version_};
-            return {current_version, target_version_};
+                return {{target_version_, target_version_}, false};
+            return {{current_version, target_version_}, false};
         }
 
         // Count votes and actual new-format shares in window.
@@ -269,8 +289,8 @@ public:
         if (total == 0)
         {
             if (state() == RatchetState::CONFIRMED)
-                return {target_version_, target_version_};
-            return {current_version, target_version_};
+                return {{target_version_, target_version_}, false};
+            return {{current_version, target_version_}, false};
         }
 
         int vote_pct = (target_votes * 100) / total;
@@ -296,16 +316,35 @@ public:
         // state_mutex_, which is taken last and released before any log line
         // is written (nothing is called out while it is held but save()).
         PendingLog pending;
-        std::pair<int64_t, int64_t> result;
+        StepResult result;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
-            result = transition_locked(pending, height, total, vote_pct, share_pct, full_window,
-                                       distinct_origins, tail, chain_length, confirmation_window,
-                                       current_version);
+            const Pair before = last_pair_locked();
+            result.pair = transition_locked(pending, height, total, vote_pct, share_pct, full_window,
+                                            distinct_origins, tail, chain_length, confirmation_window,
+                                            current_version);
+            result.changed = (result.pair != before);
+            last_pair_ = result.pair;
+            stepped_ = true;
+            step_pending_.store(false, std::memory_order_relaxed);
         }
         pending.emit();
         return result;
     }
+
+    /// The pair of the last step, for readers (dashboards, the PPLNS
+    /// pre-computation); never for a job. Before the first step: the pair a
+    /// step gives in the loaded state with a chain present, VOTING ->
+    /// (target-1, target), ACTIVATED and CONFIRMED -> (target, target).
+    Pair last_pair() const
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return last_pair_locked();
+    }
+
+    /// A sample was not taken (the tracker was busy): owed until the next step.
+    void set_step_pending() { step_pending_.store(true, std::memory_order_relaxed); }
+    bool step_pending() const { return step_pending_.load(std::memory_order_relaxed); }
 
 private:
     // The tail guard's measurement (condition (3)) and its observability.
@@ -616,6 +655,21 @@ private:
     int evals_since_block_log_ = 0;
     int activated_log_count_ = 0;   // the ACTIVATED progress line, every 20th evaluation
     uint64_t save_count_ = 0;       // state file writes
+    Pair last_pair_{0, 0};          // the pair of the last step (stepped_)
+    bool stepped_ = false;
+
+    // A skipped sample (not guarded by state_mutex_).
+    std::atomic<bool> step_pending_{false};
+
+    // With state_mutex_ held.
+    Pair last_pair_locked() const
+    {
+        if (stepped_)
+            return last_pair_;
+        if (state_ == RatchetState::VOTING)
+            return {target_version_ - 1, target_version_};
+        return {target_version_, target_version_};
+    }
 
     /// OBSERVABILITY ONLY. Queues at most one line naming exactly ONE blocking
     /// condition, always carrying the measured value AND its threshold.

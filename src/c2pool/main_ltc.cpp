@@ -68,6 +68,7 @@
 #include <impl/ltc/dashboard_found_block.hpp>  // one /recent_blocks row shape: finder + peers
 #include <impl/ltc/found_block_pool_check.hpp> // --import-found-blocks: coinbase pays the donation
 #include <impl/ltc/auto_ratchet.hpp>
+#include <impl/ltc/ratchet_entry.hpp>
 #include <impl/ltc/solo_payouts.hpp>
 #include <impl/ltc/share_messages.hpp>
 #include <impl/ltc/coin/block.hpp>
@@ -5706,6 +5707,21 @@ int main(int argc, char* argv[]) {
             auto auto_ratchet = std::make_shared<ltc::AutoRatchet>(ratchet_path, /*target_version=*/36);
             LOG_INFO << "[AutoRatchet] Initialized: state=" << ltc::ratchet_state_str(auto_ratchet->state())
                      << " target=V36 file=" << ratchet_path;
+            // The ratchet steps only through ltc::ratchet_step (ratchet_entry.hpp),
+            // at the node's best read under the tracker guard it steps with. A step
+            // that changes the ratchet's own pair (before the 3601 flag day)
+            // refreshes the work, so sessions get jobs of the new pair also when
+            // the change came from a sample with no refresh of its own.
+            auto on_ratchet_pair_changed = [&ioc, &web_server]() {
+                boost::asio::post(ioc, [&web_server]() {
+                    web_server.trigger_work_refresh(core::RefreshCause::share);
+                });
+            };
+            // One sample of the best's depth.
+            auto ratchet_tick = [&p2p_node, auto_ratchet, on_ratchet_pair_changed]() {
+                if (p2p_node)
+                    ltc::ratchet_step(*p2p_node, *auto_ratchet, on_ratchet_pair_changed);
+            };
 
             if (p2p_node) {
                 // Wire block_rel_height for chain scoring.
@@ -5778,11 +5794,12 @@ int main(int argc, char* argv[]) {
                 auto last_bestblock = std::make_shared<uint256>();
 
                 p2p_node->set_on_bestblock([&web_server, &p2p_node,
-                                            last_bestblock](const uint256& block_hash) {
+                                            last_bestblock, ratchet_tick](const uint256& block_hash) {
                     if (block_hash == *last_bestblock)
                         return;  // same block from another peer — already refreshed
                     *last_bestblock = block_hash;
 
+                    ratchet_tick();   // a sample on a new block
                     web_server.trigger_work_refresh();
                     // p2pool: bitcoind_work.changed → set_best_share() → think()
                     p2p_node->run_think();
@@ -5797,11 +5814,33 @@ int main(int argc, char* argv[]) {
                 // Also refresh tip-driven HTTP caches (sharechain_stats, …) so
                 // dashboard consumers see fresh data without forcing a 1 Hz
                 // background clone of the whole stats tree.
-                p2p_node->set_on_best_share_changed([&web_server]() {
+                p2p_node->set_on_best_share_changed([&web_server, ratchet_tick]() {
+                    ratchet_tick();   // a sample on every best change
                     web_server.trigger_work_refresh_debounced();
                     if (auto* mi = web_server.get_mining_interface())
                         mi->refresh_tip_sensitive_caches();
                 });
+
+                // A sample after a prune that left the best unchanged: its depth
+                // fell with no best change to report it.
+                p2p_node->set_on_tails_dropped([ratchet_tick]() { ratchet_tick(); });
+
+                // A sample owed by a tick that found the tracker busy, at the
+                // latest 30 s on (the next sample point or job build takes it
+                // first).
+                {
+                    auto owed_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
+                    auto owed_timer = std::make_shared<boost::asio::steady_timer>(ioc);
+                    *owed_fn = [owed_fn, owed_timer, auto_ratchet, ratchet_tick](boost::system::error_code ec) {
+                        if (ec) return;  // cancelled (ioc stopped)
+                        owed_timer->expires_after(std::chrono::seconds(30));
+                        owed_timer->async_wait(*owed_fn);
+                        if (auto_ratchet->step_pending())
+                            ratchet_tick();
+                    };
+                    owed_timer->expires_after(std::chrono::seconds(30));
+                    owed_timer->async_wait(*owed_fn);
+                }
 
                 // Wire local hashrate callback (from stratum server)
                 p2p_node->set_local_hashrate_fn([&web_server]() -> double {
@@ -7693,13 +7732,58 @@ int main(int argc, char* argv[]) {
                 return result;
             });
 
-            // Wire the PPLNS computation hook so refresh_work() builds
-            // proportional coinbase outputs from the share tracker.
-            // Version-aware: uses v35 flat PPLNS when AutoRatchet says share_version<36,
-            // v36 decayed PPLNS otherwise.  Also updates donation script to match.
-            web_server.set_pplns_fn([&p2p_node, &auto_ratchet, &web_server](
+            // The PPLNS split at a share for a share version: v35 flat PPLNS
+            // below 36, v36 decayed PPLNS otherwise, with that version's
+            // donation script. Read under the caller's guard.
+            auto pplns_for_version = [](ltc::ShareTracker& tracker, const uint256& best_hash,
+                                        const uint256& block_target, uint64_t subsidy,
+                                        int64_t share_version, const std::vector<unsigned char>& donation)
+                    -> std::map<std::vector<unsigned char>, double> {
+                if (share_version < 36)
+                    return tracker.get_v35_expected_payouts(best_hash, block_target, subsidy, donation);
+                return tracker.get_expected_payouts(best_hash, block_target, subsidy, donation);
+            };
+
+            // pplns_fn: a READER, for the PPLNS pre-computation over the window
+            // (the dashboards). It never steps the ratchet and writes neither
+            // the donation script nor the cached share version: the version is
+            // the ratchet's last pair with the 3601 flag day at the share's own
+            // timestamp. Jobs and refresh_work use the pair hooks below.
+            web_server.set_pplns_fn([&p2p_node, &auto_ratchet, pplns_for_version](
                     const uint256& best_hash, const uint256& block_target,
                     uint64_t subsidy, const std::vector<unsigned char>& /*donation_script*/)
+                    -> std::map<std::vector<unsigned char>, double> {
+                // An empty sharechain: no split here.
+                if (best_hash.IsNull()) return {};
+                auto guard = p2p_node->read_tracker();
+                if (!guard) return {};
+                const int64_t share_version = ltc::reader_share_version(*auto_ratchet, *guard, best_hash);
+                return pplns_for_version(*guard, best_hash, block_target, subsidy, share_version,
+                                         ltc::PoolConfig::get_donation_script(share_version));
+            });
+
+            // The pair hooks (core::MiningInterface::set_pair_hooks): one pair
+            // per job. job_pair_fn steps the ratchet once at the node's best
+            // and applies the 3601 flag day at the job's timestamp; the job's
+            // PPLNS split, V35 finder fee and ref_hash use that pair.
+            auto job_pair_fn = [&p2p_node, auto_ratchet, on_ratchet_pair_changed](
+                    const uint256& prev_share_hash, uint32_t job_timestamp)
+                    -> std::optional<core::MiningInterface::JobSharePair> {
+                // prev_share_hash is read for its timestamp only (the parent's
+                // of the 3601 rule); the step is at the node's best.
+                const auto p = ltc::ratchet_job_pair(*p2p_node, *auto_ratchet, on_ratchet_pair_changed,
+                                                     prev_share_hash, job_timestamp);
+                if (!p)
+                    return std::nullopt;
+                core::MiningInterface::JobSharePair out;
+                out.share_version = p->share_version;
+                out.desired_version = p->desired_version;
+                out.donation_script = p->donation_script;
+                return out;
+            };
+            auto pplns_job_fn = [&p2p_node, &auto_ratchet, pplns_for_version](
+                    const core::MiningInterface::JobSharePair& pair, const uint256& best_hash,
+                    const uint256& block_target, uint64_t subsidy)
                     -> std::map<std::vector<unsigned char>, double> {
                 // An empty sharechain: no split here; refresh_work and the
                 // stratum jobs apply p2pool's genesis rule (the whole subsidy
@@ -7707,46 +7791,17 @@ int main(int argc, char* argv[]) {
                 if (best_hash.IsNull()) return {};
                 auto guard = p2p_node->read_tracker();
                 if (!guard) return {};
-
-                auto [share_version, desired_ver] = auto_ratchet->get_share_version(
-                    *guard, best_hash);
-                // Past the 3601 flag day the jobs build 3601 shares (V36
-                // PPLNS), whatever the ratchet says: the job timestamp is at
-                // least now and the tip's + 1 (ref_hash_fn decides it exactly).
-                {
-                    std::optional<uint32_t> tip_ts;
-                    if (!best_hash.IsNull() && guard->chain.contains(best_hash))
-                        guard->chain.get(best_hash).share.invoke([&](auto* tip) { tip_ts = tip->m_timestamp; });
-                    share_version = ltc::job_share_version(share_version, static_cast<uint32_t>(std::time(nullptr)),
-                                                           tip_ts);
-                }
-                // Update donation script + cached version so refresh_work() and
-                // build_connection_coinbase() use the correct one.
-                auto correct_donation = ltc::PoolConfig::get_donation_script(share_version);
-                auto* mi = web_server.get_mining_interface();
-                mi->set_donation_script(correct_donation);
-                mi->set_cached_share_version(share_version);
-
                 {
                     static int pplns_hook_log = 0;
-                    if (pplns_hook_log++ % 20 == 0) {
-                        bool v36_act = (auto_ratchet->state() == ltc::RatchetState::ACTIVATED ||
-                                        auto_ratchet->state() == ltc::RatchetState::CONFIRMED);
-                        LOG_INFO << "[PPLNS-HOOK] share_version=" << share_version
-                                 << " v36_active=" << v36_act
+                    if (pplns_hook_log++ % 20 == 0)
+                        LOG_INFO << "[PPLNS-HOOK] share_version=" << pair.share_version
                                  << " best_hash=" << best_hash.GetHex().substr(0, 16)
-                                 << " using=" << (share_version < 36 ? "v35" : "v36")
+                                 << " using=" << (pair.share_version < 36 ? "v35" : "v36")
                                  << " ratchet=" << ltc::ratchet_state_str(auto_ratchet->state());
-                    }
                 }
-
-                if (share_version < 36) {
-                    return guard->get_v35_expected_payouts(
-                        best_hash, block_target, subsidy, correct_donation);
-                }
-                return guard->get_expected_payouts(
-                    best_hash, block_target, subsidy, correct_donation);
-            });
+                return pplns_for_version(*guard, best_hash, block_target, subsidy, pair.share_version,
+                                         pair.donation_script);
+            };
 
             // Wire the ref_hash computation hook for per-connection coinbase generation.
             // This computes the p2pool ref_hash from share fields + tracker state.
@@ -7780,8 +7835,10 @@ int main(int argc, char* argv[]) {
                 settle_timer->expires_after(std::chrono::seconds(60));
                 settle_timer->async_wait(*settle_fn);
             }
-            web_server.get_mining_interface()->set_ref_hash_fn(
+            // ref_hash_job_fn: the ref_hash of a job with the job's pair.
+            auto ref_hash_job_fn =
                 [&p2p_node, &whale_detector, mi_for_share_bits, dev_donation, &web_server, &auto_ratchet, stale_ledger](
+                    const core::MiningInterface::JobSharePair& pair,
                     const uint256& frozen_prev_share,
                     const std::vector<unsigned char>& coinbase_scriptSig,
                     const std::vector<unsigned char>& payout_script,
@@ -7800,25 +7857,10 @@ int main(int argc, char* argv[]) {
 
                     LOG_TRACE << "[ref_hash_fn] ENTER prev=" << frozen_prev_share.GetHex().substr(0,16);
 
-                    // AutoRatchet: determine share version from network state
-                    auto [share_version, desired_ver] = auto_ratchet->get_share_version(
-                        *guard, frozen_prev_share);
-                    // The 3601 flag day: the version follows from this share's
-                    // timestamp (ntime clipped to the parent's + 1, as below),
-                    // not from the ratchet. 3601 shares vote as the ratchet
-                    // does (desired_version 36).
-                    {
-                        std::optional<uint32_t> parent_ts;
-                        if (!frozen_prev_share.IsNull() && guard->chain.contains(frozen_prev_share))
-                            guard->chain.get(frozen_prev_share).share.invoke([&](auto* prev) {
-                                parent_ts = prev->m_timestamp;
-                            });
-                        const int64_t v = ltc::job_share_version(share_version, timestamp, parent_ts);
-                        if (v != share_version) {
-                            share_version = v;
-                            desired_ver = std::max<int64_t>(desired_ver, 36);
-                        }
-                    }
+                    // The job's pair (job_pair_fn): the version, the vote and
+                    // the 3601 flag day were decided once for the whole job.
+                    const int64_t share_version = pair.share_version;
+                    const int64_t desired_ver = pair.desired_version;
                     {
                         static int rv_log = 0;
                         if (rv_log++ < 5 || rv_log % 100 == 0)
@@ -8063,7 +8105,17 @@ int main(int argc, char* argv[]) {
                     // mm_commitment is now computed atomically in build_connection_coinbase
                     // (before ref_hash_fn is called), so no need to freeze it here.
                     return result;
-                });
+                };
+            // The three together, here only (the sharechain run mode); solo
+            // and custodial set none. A partial set holds every job: refuse
+            // to start with one.
+            web_server.get_mining_interface()->set_pair_hooks(job_pair_fn, pplns_job_fn, ref_hash_job_fn);
+            if (web_server.get_mining_interface()->pair_hook_count() != 3) {
+                LOG_ERROR << "[Pool] " << web_server.get_mining_interface()->pair_hook_count()
+                          << " of the 3 pair hooks set: not starting";
+                ordered_shutdown();
+                return 1;
+            }
 
             // Wire the share creation hook so mining_submit() creates a real
             // V36 share in the tracker and broadcasts it to peers.
@@ -10698,7 +10750,8 @@ int main(int argc, char* argv[]) {
 
                     // When merged mining aux work changes (new DOGE block),
                     // push fresh stratum work so miners get the new commitment.
-                    mm_manager->set_on_work_changed([&web_server]() {
+                    mm_manager->set_on_work_changed([&web_server, ratchet_tick]() {
+                        ratchet_tick();   // a sample on a merged work change
                         web_server.trigger_work_refresh_debounced();
                     });
 

@@ -1343,6 +1343,10 @@ public:
     /// Triggers immediate work update for all stratum miners.
     void set_on_best_share_changed(std::function<void()> fn) { m_on_best_share_changed = std::move(fn); }
 
+    /// Called in clean's IO phase when the pass dropped tails and the best did
+    /// not change: the best's depth fell with no best change to report it.
+    void set_on_tails_dropped(std::function<void()> fn) { m_on_tails_dropped = std::move(fn); }
+
     /// Callback to get local hashrate from stratum server (H/s)
     void set_local_hashrate_fn(std::function<double()> fn) { m_local_hashrate_fn = std::move(fn); }
 
@@ -1398,6 +1402,7 @@ protected:
     uint64_t m_forgiveness_passes = 0;
     std::function<void(const uint256&)> m_on_bestblock;
     std::function<void()> m_on_best_share_changed;
+    std::function<void()> m_on_tails_dropped;
     std::function<double()> m_local_hashrate_fn;
     std::function<LocalRateStats()> m_local_rate_stats_fn;
     std::function<std::vector<std::pair<std::string, uint64_t>>()> m_current_pplns_fn;

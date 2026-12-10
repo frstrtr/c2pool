@@ -3990,7 +3990,8 @@ void NodeImpl::clean_tracker()
       // Lock released — post work refresh + drain to IO thread.
       // Work refresh (1-5s) runs WITHOUT any lock so shared_lock readers
       // (handle_get_share, send_shares) are never blocked.
-      boost::asio::post(*m_context, [this, clean_best_changed]() {
+      const bool tails_dropped = pass_timing.removed > 0;
+      boost::asio::post(*m_context, [this, clean_best_changed, tails_dropped]() {
         // The flags are released after the try, on every path: nothing else
         // releases a posted cycle's flags.
         try {
@@ -4001,6 +4002,8 @@ void NodeImpl::clean_tracker()
             if (clean_best_changed && m_on_best_share_changed) {
                 LOG_INFO << "[CLEAN] IO-phase: work refresh (best changed)";
                 m_on_best_share_changed();
+            } else if (tails_dropped && m_on_tails_dropped) {
+                m_on_tails_dropped();
             }
             // Peers learn the new best share the way they do after a think
             // (run_think's IO phase): re-push the head walk.
