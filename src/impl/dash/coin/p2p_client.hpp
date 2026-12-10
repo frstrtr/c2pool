@@ -934,8 +934,18 @@ public:
     // long, the misbehaving() backoff, so the refill does not dial it again at
     // once.
     static constexpr int64_t NO_BLOCK_SERVICE_BACKOFF_SEC = MISBEHAVE_BACKOFF_SEC;
+    // A full pool's worth of peers (max_peers()) in a row disconnected at the
+    // version for not offering the expected services, with no peer
+    // handshaked, logs one WARN, and at most one per this interval
+    // (note_no_block_service_drop).
+    static constexpr int64_t NO_BLOCK_SERVICE_WARN_INTERVAL_SEC = 10 * 60;
 private:
     uint64_t m_no_block_service_disconnects{0};
+    // Such drops since a handshake last completed, counted while no peer is
+    // handshaked; a completed handshake resets it.
+    uint64_t m_unserved_no_block_service_drops{0};
+    uint64_t m_no_block_service_warnings{0};
+    int64_t  m_last_no_block_service_warn{0};
     // Dash Core g_initial_block_download_completed (protocol.cpp:12): false
     // until set_initial_block_download_completed() says the node has left its
     // initial block download.
@@ -2198,6 +2208,9 @@ public:
     /// Peers disconnected at their version for not offering the desirable
     /// services.
     uint64_t no_block_service_disconnects() const { return m_no_block_service_disconnects; }
+    /// WARN lines logged because no reachable peer serves blocks
+    /// (note_no_block_service_drop).
+    uint64_t no_block_service_warnings() const { return m_no_block_service_warnings; }
     /// Dash Core SetServiceFlagsIBDCache (protocol.cpp:259-261). Fed the way
     /// PeerManagerImpl::UpdatedBlockTip feeds it (net_processing.cpp:2281,
     /// !fInitialDownload on every tip update): main_dash passes
@@ -3714,28 +3727,30 @@ public:
                             << service.to_string() << " — dropped";
             return;
         }
+        // The command as both gates below compare and log it. A command off
+        // the wire is the header's 12 bytes, NUL padded (core::Packet::
+        // to_message() keeps the padding; MessageHandler::parse() strips it
+        // later), so it is taken without the padding: "version\0\0\0\0\0" is
+        // "version".
+        const std::string wire_cmd = rmsg ? std::string(core::obs::trim_command(rmsg->m_command))
+                                          : std::string("<null>");
         // dashcore fDisconnect: a peer flagged by Misbehaving() is not
         // processed any further; the pool tick removes it.
         if (!peer->disconnect_reason.empty())
         {
-            LOG_DEBUG_COIND << "[" << m_chain_label << "] dropping '"
-                            << (rmsg ? rmsg->m_command : std::string("<null>"))
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] dropping '" << wire_cmd
                             << "' from " << peer->key << " (flagged for disconnect)";
             return;
         }
         // Like Dash Core (net_processing.cpp:4186-4190), until the peer's
         // version is accepted every other message is logged and ignored: a
         // verack does not advance the handshake, and the message does not
-        // extend the pre-handshake deadline. A command off the wire is the
-        // header's 12 bytes, NUL padded (core::Packet::to_message() keeps the
-        // padding; MessageHandler::parse() strips it later), so it is compared
-        // and logged without the padding: "version\0\0\0\0\0" is "version".
-        if (rmsg && core::obs::trim_command(rmsg->m_command) != "version" && !peer->handshake.version_received())
+        // extend the pre-handshake deadline.
+        if (rmsg && wire_cmd != "version" && !peer->handshake.version_received())
         {
             LOG_DEBUG_COIND << "[" << m_chain_label
                             << "] non-version message before version handshake. Message \""
-                            << std::string(core::obs::trim_command(rmsg->m_command))
-                            << "\" from peer=" << peer->key;
+                            << wire_cmd << "\" from peer=" << peer->key;
             return;
         }
         m_active = peer;
@@ -4941,6 +4956,35 @@ private:
         m_cmpct_rx.on_disconnect(p->key);
     }
 
+    /// One peer was disconnected at its version for not offering the expected
+    /// services. While no peer is handshaked, count it; once max_peers() such
+    /// drops come in a row, every peer this node reaches lacks block service
+    /// and nothing can move the header tip (nor, in the initial block
+    /// download, the flag that lets NODE_NETWORK_LIMITED peers in). Dash Core
+    /// is stuck the same way. Say so in one WARN, at most one per
+    /// NO_BLOCK_SERVICE_WARN_INTERVAL_SEC, with the remedy.
+    void note_no_block_service_drop()
+    {
+        if (handshaked_peer_count() != 0) return;
+        ++m_unserved_no_block_service_drops;
+        if (m_unserved_no_block_service_drops < m_max_peers) return;
+        const int64_t now = now_sec();
+        if (m_no_block_service_warnings != 0
+            && now - m_last_no_block_service_warn < NO_BLOCK_SERVICE_WARN_INTERVAL_SEC)
+            return;
+        m_last_no_block_service_warn = now;
+        ++m_no_block_service_warnings;
+        LOG_WARNING << "[" << m_chain_label << "] no coin peer serves blocks: "
+                    << m_unserved_no_block_service_drops
+                    << " peers in a row were disconnected at their version for not offering "
+                    << (initial_block_download_completed()
+                            ? "NODE_NETWORK or NODE_NETWORK_LIMITED"
+                            : "NODE_NETWORK (required during the initial block download)")
+                    << ", and no peer is handshaked, so the header tip cannot move."
+                       " Add a coin peer that offers NODE_NETWORK, or pin one with"
+                       " --coin-p2p-connect.";
+    }
+
     bool holds_key(const std::string& key) const
     {
         for (const auto& p : m_pool) if (p->key == key) return true;
@@ -6139,6 +6183,7 @@ private:
             ++m_no_block_service_disconnects;
             if (m_on_dial_failed)
                 m_on_dial_failed(p->addr);
+            note_no_block_service_drop();
             return;
         }
         // MONOTONE across the pool: the height callback drives a sync-progress
@@ -6201,6 +6246,7 @@ private:
         // completed the handshake (net_processing.cpp:1853-1858).
         if (m_on_peer_connected)
             m_on_peer_connected(p->addr);
+        m_unserved_no_block_service_drops = 0;   // a peer is handshaked
 
         // The handshake deadline has been met — retire it. From here liveness
         // is the ping/pong policy, NOT a bare "peer went quiet" stopwatch.

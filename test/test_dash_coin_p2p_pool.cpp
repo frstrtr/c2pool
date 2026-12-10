@@ -3929,6 +3929,61 @@ TEST(DashCoinP2PServiceFlags, peers_without_block_service_are_scored_as_failed_d
     std::filesystem::remove_all(dir);
 }
 
+// ── no reachable peer serves blocks: one WARN ───────────────────────────
+//
+// While no peer is handshaked, max_peers() peers in a row disconnected at the
+// version for missing services log one WARN that names the condition and the
+// remedy (a NODE_NETWORK or a pinned peer), and no more than one per
+// NO_BLOCK_SERVICE_WARN_INTERVAL_SEC (600 s). A completed handshake resets the
+// count, and a drop while a peer is handshaked is not counted. Dash Core has
+// the same dead end and no such line.
+TEST(DashCoinP2PServiceFlags, no_peer_serving_blocks_is_warned_once_per_interval)
+{
+    ServiceRig rig;   // a pool target of 8
+    ASSERT_EQ(rig.client.max_peers(), 8u);
+    rig.client.set_initial_block_download_completed(false);
+    EXPECT_EQ(CoinClient<dash::Config>::NO_BLOCK_SERVICE_WARN_INTERVAL_SEC, 600);
+    int n = 0;
+    const auto drop = [&rig, &n]() {
+        rig.handshake_at(PoolRig::peer_addr(++n), SVC_LIMITED_ONLY);
+        rig.client.tick_for_test();   // the pool tick removes it
+    };
+
+    for (int i = 0; i < 7; ++i) drop();
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 7u);
+    EXPECT_EQ(rig.client.no_block_service_warnings(), 0u) << "fewer than a pool's worth";
+    drop();
+    EXPECT_EQ(rig.client.no_block_service_warnings(), 1u) << "the eighth in a row";
+    for (int i = 0; i < 8; ++i) drop();
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 16u);
+    EXPECT_EQ(rig.client.no_block_service_warnings(), 1u) << "one WARN, not one per peer";
+    rig.fake_now += 599;
+    drop();
+    EXPECT_EQ(rig.client.no_block_service_warnings(), 1u);
+    rig.fake_now += 1;
+    drop();
+    EXPECT_EQ(rig.client.no_block_service_warnings(), 2u) << "the next one 600 s later";
+
+    // A peer that serves blocks completes its handshake: the count resets,
+    // and drops while it is held are not counted.
+    const NetService network = PoolRig::peer_addr(200);
+    rig.handshake_at(network, SVC_NETWORK);
+    ASSERT_TRUE(rig.handshaked(network));
+    for (int i = 0; i < 8; ++i) drop();
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 26u);
+    EXPECT_EQ(rig.client.no_block_service_warnings(), 2u);
+
+    // It is lost; the drops after it start a new count: neither the 18 drops
+    // before its handshake nor the 8 while it was held are counted.
+    rig.client.error(std::string("KAT: lost"), network);
+    ASSERT_EQ(rig.client.handshaked_peer_count(), 0u);
+    rig.fake_now += 600;
+    for (int i = 0; i < 7; ++i) drop();
+    EXPECT_EQ(rig.client.no_block_service_warnings(), 2u) << "the count restarted at the handshake";
+    drop();
+    EXPECT_EQ(rig.client.no_block_service_warnings(), 3u);
+}
+
 // ── (b) a redundant version: net_processing.cpp:3944-3948 ────────────────
 //
 // A version after the accepted one is logged and ignored: no misbehaviour,

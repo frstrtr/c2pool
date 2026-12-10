@@ -923,12 +923,15 @@ public:
 
     /// Dash Core Chainstate::IsInitialBlockDownload (validation.cpp:1981-2003)
     /// on the header tip. True while there is no tip, while the tip does not
-    /// run through the fast-start anchor (DASH sets no minimum chain work;
-    /// the anchor rule stands in for it, as in is_synced()), or while the tip
-    /// time is more than IBD_MAX_TIP_AGE_SEC before this chain's clock
-    /// (set_clock). The first false is latched and returned from then on, as
-    /// Core latches m_cached_finished_ibd. Core's LoadingBlocks() case has no
-    /// counterpart here.
+    /// run through the fast-start anchor, or while the tip time is more than
+    /// IBD_MAX_TIP_AGE_SEC before this chain's clock (set_clock). The anchor
+    /// rule stands in for Core's minimum chain work term (validation.cpp:
+    /// 1995-1997): Dash sets nMinimumChainWork (v24.0.2 chainparams.cpp:231
+    /// mainnet, :443 testnet), but this header chain is rooted at the
+    /// fast-start anchor and holds no total work below it to compare.
+    /// is_synced() uses the same anchor rule. The first false is latched and
+    /// returned from then on, as Core latches m_cached_finished_ibd. Core's
+    /// LoadingBlocks() case has no counterpart here.
     bool is_initial_block_download() const {
         if (m_cached_finished_ibd.load(std::memory_order_relaxed)) return false;
         std::lock_guard<std::mutex> lock(m_mutex);
