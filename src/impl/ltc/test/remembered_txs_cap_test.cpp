@@ -262,7 +262,7 @@ std::int64_t reported_txpool_size(NodeT& node)
     if (!snap.is_array() || snap.size() != 1 || !snap[0].contains("txpool_size")
         || !snap[0]["txpool_size"].is_number_integer())
         return -1;
-    return snap[0]["txpool_size"].get<std::int64_t>();
+    return snap[0]["txpool_size"].template get<std::int64_t>();
 }
 
 // A default-constructed node's AddrStore is file-backed: private data dir.
