@@ -1787,6 +1787,12 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         ops.view_best = [&] { return nv.best; };
         ops.has_template = [&] { return jobs.has_template(); };
         ops.current = [&] { return jobs.current(); };
+        ops.late_seed = [&](const pb::PathbTemplate& held) {
+            return pb::template_late_seed(
+                    jobs, held, rxio.seed_of,
+                    [&](std::uint64_t hh) { return nn->index().seed_hash_for_height(hh); }, seed_counts, tstatus,
+                    tstatus_why);
+        };
         ops.drain = [&](bool closed) {
 #if defined(V37_XMR_O2_WITH_RANDOMX)
             if (!cpu_miner) return;

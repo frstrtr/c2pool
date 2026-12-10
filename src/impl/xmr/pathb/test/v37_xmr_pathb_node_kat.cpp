@@ -18911,6 +18911,7 @@ struct PassRig {
     pb::TemplateSeedCounts seed_counts;
     pb::TemplateLineState line_state;
     std::vector<std::string> lines;                              // the template lines, as the serve loop prints them
+    std::function<void()> on_notify;                             // at each notify, after its count
 
     PassRig(Harness& hh, std::size_t node)
         : h(hh), a(node),
@@ -19006,7 +19007,15 @@ struct PassRig {
             return js.set_template(t, net);
         };
         o.reissue = [this](const std::shared_ptr<const pb::CarriedSet>& s) { return js.reissue(s); };
-        o.notify = [this] { ++notifies; };
+        o.notify = [this] {
+            ++notifies;
+            if (on_notify) on_notify();
+        };
+        o.late_seed = [this](const pb::PathbTemplate& held) {
+            return pb::template_late_seed(
+                    js, held, [this](const pb::Hash32& p) { return seed_read(p); },
+                    [this](std::uint64_t hh) { return main_read(hh); }, seed_counts, status, reason);
+        };
         o.apply_gate = [this] {
             return ::c2pool::v37n::xmr::apply_lane_gate(gate, lane.suspended(), [this] {
                 if (gate_fresh) return *gate_fresh;
@@ -20311,6 +20320,180 @@ void seedlines() {
     check(d1 && *d1 == "template: none -- defer (a Monero input, a weight input or a bucket is missing): pool cold" && !d2 &&
                   d3 && *d3 == "template: none -- defer (a Monero input, a weight input or a bucket is missing)",
           "seedlines: master's template line for a Defer, byte-same, once per change");
+}
+
+// seedlate: a template set with no seed is given its parent's seed on a later pass whose tick subject is the held
+// template (a check, or an attempt that ends NoTemplate), when seed_of answers, under its own id (no new id); a seed
+// given on a pass whose tick ends Nothing or Void sends one notify, a re-issue its own; the branch-seed count and the
+// status reason move with the give.
+// The miner's job of the current template: its id and seed (none: no job).
+std::optional<std::pair<std::uint32_t, pb::Hash32>> rig_job(PassRig& rig) {
+    ::v37::xmr::stratum::TemplateJob tj;
+    if (!rig.js.get_job(kRigMine, tj) || tj.blob.empty()) return std::nullopt;
+    return std::make_pair(tj.template_id, tj.seed_hash);
+}
+
+void seedlate() {
+    const KatNet net;
+    // (e), (a), (j), (h): one rig
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        std::uint32_t tid_old = 0, tid_none = 0;
+        if (!seed_none_set(rig, tid_old, tid_none)) {
+            check(false, "seedlate: setup (the miner's job on a template with a seed, then a template whose parent has "
+                         "no seed set)");
+            return;
+        }
+        rig.no_seed.clear();  // seed_of answers from here on: the by-height id (kat_seed)
+        // (e) a pass that is neither an attempt nor a check: no seed_of call
+        const std::uint64_t ce = rig.seed_calls;
+        const pb::ServePassOut pe = rig.pass(in_none(true));
+        check(pe.due == pb::ServeDue::None && !pe.late_seed && rig.seed_calls == ce && !rig.js.has_template_seed() &&
+                      !rig_job(rig),
+              "seedlate (e): a pass that is neither an attempt nor a check: no seed_of call, no seed given");
+        // (a) one check: the seed given under the template's own id
+        const std::uint64_t n0 = rig.notifies, k1 = rig.seed_counts.no_seed, k3 = rig.seed_counts.branch_seed;
+        const std::size_t l0 = rig.lines.size();
+        const pb::ServePassOut pa = rig.pass(in_check());
+        const auto ja = rig_job(rig);
+        check(pa.due == pb::ServeDue::Check && pa.subject == pb::TickSubject::Kept &&
+                      pa.action == pb::TickAction::Nothing && pa.late_seed && ja && ja->first == tid_none &&
+                      ja->second == kat_seed() && rig.js.template_id() == tid_none && rig.notifies == n0 + 1 &&
+                      rig.seed_counts.no_seed == k1 && rig.seed_counts.branch_seed == k3 &&
+                      rig.js.issued(tid_old, kRigMine).has_value(),
+              std::string("seedlate (a): one check (") + action_name(pa.action) +
+                      "): get_job answers, the job's seed is the by-height id, the template id unchanged, notifies + " +
+                      std::to_string(rig.notifies - n0) + " (1), the counts unchanged, the older job still issued");
+        // (j) after the give the status reason no longer reads the no-seed text (and no line marks the end)
+        check(rig.status == pb::TemplateStatus::Ok && rig.reason.empty() && rig.lines.size() == l0,
+              "seedlate (j): after the give the status reason no longer reads the no-seed text: '" + rig.reason + "'");
+        // (h) a held template WITH a seed: no seed_of call; give_seed on it answers false and the seed stays
+        const std::uint64_t ch = rig.seed_calls;
+        const pb::ServePassOut ph = rig.pass(in_check());
+        const bool gave = rig.js.give_seed(br2_block(kSeedEdge));
+        const auto jh = rig_job(rig);
+        check(!ph.late_seed && rig.seed_calls == ch && !gave && jh && jh->second == kat_seed(),
+              "seedlate (h): a held template with a seed: no seed_of call; give_seed answers false; the seed stays");
+    }
+    // (b) seed_of answers another id: the job's seed is seed_of's, the branch-seed count + 1
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        std::uint32_t tid_old = 0, tid_none = 0;
+        const bool setup = seed_none_set(rig, tid_old, tid_none);
+        rig.no_seed.clear();
+        rig.branch = br2_block(kSeedEdge);
+        const std::uint64_t k3 = rig.seed_counts.branch_seed;
+        const pb::ServePassOut pb_ = rig.pass(in_check());
+        const auto jb = rig_job(rig);
+        check(setup && pb_.late_seed && jb && jb->first == tid_none && jb->second == br2_block(kSeedEdge) &&
+                      rig.seed_counts.branch_seed == k3 + 1 && rig.reason == pb::kTemplateBranchSeedReason &&
+                      !rig.lines.empty() &&
+                      rig.lines.back() == std::string("template: built -- ") + pb::kTemplateBranchSeedReason,
+              "seedlate (b): seed_of answers another id: the job's seed is seed_of's; the branch-seed count + 1; its "
+              "reason and line");
+    }
+    // (c) seed_of keeps answering none over three checks
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        std::uint32_t tid_old = 0, tid_none = 0;
+        const bool setup = seed_none_set(rig, tid_old, tid_none);
+        const std::uint64_t n0 = rig.notifies;
+        bool each = setup;
+        for (int k = 0; k < 3; ++k) {
+            const std::uint64_t c0 = rig.seed_calls;
+            const pb::ServePassOut pc = rig.pass(in_check());
+            each = each && !pc.late_seed && !rig_job(rig) && rig.seed_calls == c0 + 1 &&
+                   rig.js.template_id() == tid_none;
+        }
+        check(each && rig.notifies == n0 && !rig.js.has_template_seed(),
+              "seedlate (c): seed_of answers none over three checks: no job each time, one seed_of call per pass, "
+              "notifies unchanged, no id taken");
+    }
+    // (d) an attempt sets a new template before the answer: the step acts on the held one only
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        std::uint32_t tid_old = 0, tid_none = 0;
+        const bool setup = seed_none_set(rig, tid_old, tid_none);
+        const std::uint64_t c0 = rig.seed_calls;
+        const pb::ServePassOut pd = rig.pass(in_attempt(true));
+        const bool fresh = pd.subject == pb::TickSubject::Fresh && pd.action == pb::TickAction::SetTemplate &&
+                           !pd.late_seed && rig.seed_calls == c0 + 1 && pd.tid != tid_none;
+        rig.no_seed.clear();
+        const pb::ServePassOut pk = rig.pass(in_check());
+        const auto jd = rig_job(rig);
+        check(setup && fresh && pk.late_seed && jd && jd->first == pd.tid && jd->second == kat_seed() &&
+                      !rig.js.issued(tid_none, kRigMine).has_value(),
+              "seedlate (d): an attempt that sets a new template runs no step (the template's own seed read only); "
+              "the next check gives the seed to the template then held");
+    }
+    // (f) a check whose tick ends Reissue in the pass that gives the seed
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        std::uint32_t tid_old = 0, tid_none = 0;
+        const bool setup = seed_none_set(rig, tid_old, tid_none);
+        const GotReceipt r = receipt_to(s.h, s.b, s.a, 3, 700, 900);
+        s.h.q.clear();
+        rig.no_seed.clear();
+        std::vector<std::optional<std::pair<std::uint32_t, pb::Hash32>>> at_notify;
+        rig.on_notify = [&] { at_notify.push_back(rig_job(rig)); };
+        const std::uint64_t n0 = rig.notifies;
+        const pb::ServePassOut pf = rig.pass(in_check());
+        rig.on_notify = nullptr;
+        const auto jf = rig_job(rig);
+        check(setup && r.action == pb::NodeAction::Pending && pf.action == pb::TickAction::Reissue && pf.late_seed &&
+                      pf.tid != 0 && pf.tid != tid_none && rig.notifies == n0 + 1 && at_notify.size() == 1 &&
+                      at_notify[0] && at_notify[0]->first == pf.tid && at_notify[0]->second == kat_seed() && jf &&
+                      jf->first == pf.tid && jf->second == kat_seed(),
+              std::string("seedlate (f): a check whose tick ends ") + action_name(pf.action) +
+                      " in the pass that gives the seed: the re-issued id's job carries it; notifies + " +
+                      std::to_string(rig.notifies - n0) + " (1); at the notify get_job answers with the seed");
+    }
+    // (g) a check whose tick ends Void in the pass that gives the seed (b's carrier admitted after the drain)
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        Harness& h = s.h;
+        std::uint32_t tid_old = 0, tid_none = 0;
+        const bool setup = seed_none_set(rig, tid_old, tid_none);
+        h.pump();
+        h.cut = {{s.b, s.a}};
+        h.mine(s.b, 2, 4200);
+        h.cut.clear();
+        h.q.clear();
+        const std::vector<std::uint8_t> fc =
+                *pb::encode_fc_carrier(0, *h[s.b].bodies().get(h[s.b].tree().best().id), pb::kRuledLaneParams.r_max);
+        rig.no_seed.clear();
+        rig.on_drain = [&] { (void)rig.n().on_carrier(s.b, fc); };
+        const std::uint64_t n0 = rig.notifies;
+        const pb::ServePassOut pg = rig.pass(in_check());
+        rig.on_drain = nullptr;
+        const auto jg = rig_job(rig);
+        check(setup && pg.action == pb::TickAction::Void && pg.late_seed && jg && jg->first == tid_none &&
+                      jg->second == kat_seed() && rig.notifies == n0 + 1,
+              std::string("seedlate (g): a check whose tick ends ") + action_name(pg.action) +
+                      " in the pass that gives the seed: get_job answers with the given seed; notifies + " +
+                      std::to_string(rig.notifies - n0) + " (1)");
+    }
+    // (i) an attempt that ends NoTemplate with the no-seed template held and seed_of answering: the seed is given
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        std::uint32_t tid_old = 0, tid_none = 0;
+        const bool setup = seed_none_set(rig, tid_old, tid_none);
+        rig.no_seed.clear();
+        rig.script = pb::TemplateStatus::NoTemplate;
+        const pb::ServePassOut pi = rig.pass(in_attempt(true));
+        const auto ji = rig_job(rig);
+        check(setup && pi.due == pb::ServeDue::Attempt && pi.tmpl == pb::PassTemplate::NoTemplate &&
+                      pi.subject == pb::TickSubject::Kept && pi.late_seed && ji && ji->first == tid_none &&
+                      ji->second == kat_seed(),
+              "seedlate (i): an attempt that ends NoTemplate with the no-seed template held: the seed is given");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -23502,6 +23685,7 @@ int main(int argc, char** argv) {
                                 {"seedjobnone", seedjobnone, 0},
                                 {"seedjobmain", seedjobmain, 0},
                                 {"seedlines", seedlines, 0},
+                                {"seedlate", seedlate, 0},
                                 {"viins", viins, 1},
                                 {"viishort", viishort, 1},
                                 {"viibig", viibig, 1},

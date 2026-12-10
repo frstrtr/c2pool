@@ -18,6 +18,9 @@
 //   template_seeds_line      the status block's line of the two counts
 //   template_change_line     the template line: once per change of the status
 //                            or its reason
+//   template_late_seed       for a template already held with no seed: its
+//                            parent's seed, when seed_of answers, given to it
+//                            (the branch-seed count and the reason with it)
 //
 // Header-only.
 // ---------------------------------------------------------------------------
@@ -104,6 +107,25 @@ struct TemplateSeedCounts {
 inline std::optional<std::string> template_seeds_line(const TemplateSeedCounts& c) {
     if (c.no_seed == 0 && c.branch_seed == 0) return std::nullopt;
     return "  template seeds: no-seed=" + std::to_string(c.no_seed) + " branch-seed=" + std::to_string(c.branch_seed);
+}
+
+// A template already held with no seed (no job is built from it): the else-branch's rule for it. An answer of
+// seed_of is given to the held template under its own id; no answer changes nothing; the by-height value is compared
+// for the branch-seed count and never given. At a give the branch-seed count steps when the seed is not the by-height
+// value, and the no-seed reason (status Ok) is cleared, or becomes the branch-seed reason. True: a seed given.
+template <class SeedOf, class MainSeedAt>
+bool template_late_seed(PathbJobSource& jobs, const PathbTemplate& held, SeedOf&& seed_of, MainSeedAt&& main_seed_at,
+                        TemplateSeedCounts& counts, TemplateStatus status, std::string& reason) {
+    if (!jobs.has_template() || jobs.has_template_seed()) return false;
+    const std::optional<Hash32> s = seed_of(held.p_r);
+    if (!s) return false;
+    const std::optional<Hash32> m = main_seed_at(held.h);
+    if (!jobs.give_seed(*s)) return false;
+    const bool branch = !m || *m != *s;
+    if (branch) ++counts.branch_seed;
+    if (status == TemplateStatus::Ok && reason == kTemplateNoSeedReason)
+        reason = branch ? kTemplateBranchSeedReason : "";
+    return true;
 }
 
 // The status and reason the template line last changed to.

@@ -22,6 +22,8 @@
 //                 no blob (a peek)
 //                 no job and no peek while the template's network values
 //                 hold no seed (its Monero parent's seed not held)
+//   give_seed     the seed of a held template that has none, found later:
+//                 written under the template's own id (no new id)
 //   rebuild_blob  the issued job's hashing blob
 //   network_job   an issued job for a Monero block (the exact gate, the
 //                 publish arms' candidate, the found line)
@@ -151,6 +153,14 @@ public:
     bool has_template_seed() const {
         std::lock_guard<std::mutex> lk(mu_);
         return tpl_.has_value() && net_.seed.has_value();
+    }
+    // The seed of the held template when it has none (its parent's seed found after the set): written under the
+    // template's own id; no new id is taken. False: no template held, or it holds a seed already.
+    bool give_seed(const Hash32& seed) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!tpl_ || net_.seed) return false;
+        net_.seed = seed;
+        return true;
     }
     std::uint32_t template_id() const {
         std::lock_guard<std::mutex> lk(mu_);
