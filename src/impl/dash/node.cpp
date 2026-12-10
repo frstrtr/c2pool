@@ -1599,6 +1599,10 @@ void NodeImpl::clean_tracker()
             }
             run_deferred_mint_drain();   // same order and slot rule as run_think's epilogue
             drain_pending_adds();
+            // #1948: peer-learned known txs past their byte budget that no
+            // peer or template holds any more leave here too, not only on
+            // the next remember_tx. IO thread, like every m_known_txs writer.
+            shrink_peer_known_txs();
         } catch (const std::exception& e) {
             LOG_ERROR << "[CLEAN] IO phase failed: " << e.what();
         } catch (...) {
@@ -2055,25 +2059,13 @@ NodeImpl::LocalAddResult NodeImpl::add_local_share_ex(ShareType share, bool bloc
     return {hash, LocalAddStatus::added};
 }
 
-bool NodeImpl::tx_held_by_peer_or_template(const uint256& hash) const
-{
-    for (const auto& set : m_recent_template_tx_sets)
-        if (set.count(hash))
-            return true;
-    for (const auto& [addr, p] : m_connections)
-        if (p && p->m_remembered_txs.count(hash))
-            return true;
-    return false;
-}
-
 void NodeImpl::learn_peer_tx(const uint256& hash, const coin::Transaction& tx, std::size_t charge)
 {
     if (m_known_txs.contains(hash))
         return;
     m_known_txs.emplace(hash, tx);
     m_peer_known_txs.note(hash, charge);
-    m_peer_known_txs.evict_to_cap(m_known_txs, MAX_PEER_KNOWN_TXS_BYTES,
-                                  [this](const uint256& h) { return tx_held_by_peer_or_template(h); });
+    shrink_peer_known_txs();
 }
 
 // #950: standing remembered-set seed (canonical p2p.py:267-269). Declared in

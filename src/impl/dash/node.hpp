@@ -127,7 +127,28 @@ protected:
     // Store a tx a peer sent in a remember_tx body, charged `charge` bytes.
     void learn_peer_tx(const uint256& hash, const coin::Transaction& tx, std::size_t charge);
     // True while a connected peer remembers `hash` or a retained template lists it.
-    bool tx_held_by_peer_or_template(const uint256& hash) const;
+    bool tx_held_by_peer_or_template(const uint256& hash) const
+    {
+        for (const auto& set : m_recent_template_tx_sets)
+            if (set.count(hash))
+                return true;
+        for (const auto& [addr, p] : m_connections)
+            if (p && p->m_remembered_txs.count(hash))
+                return true;
+        return false;
+    }
+    // Bring m_peer_known_txs back within MAX_PEER_KNOWN_TXS_BYTES: drop the
+    // oldest peer-learned entries that no connected peer remembers and no
+    // retained template lists (#1948). IO thread only. Runs on every
+    // learn_peer_tx, in the clean cycle's IO phase, and after every peer
+    // removal (error / close_connection), so entries a departed peer held
+    // leave without waiting for the next remember_tx. INLINE: the error() and
+    // close_connection() overrides call it and must stay link-free.
+    void shrink_peer_known_txs()
+    {
+        m_peer_known_txs.evict_to_cap(m_known_txs, MAX_PEER_KNOWN_TXS_BYTES,
+                                      [this](const uint256& h) { return tx_held_by_peer_or_template(h); });
+    }
 
     // Embedded coin-state (S8 embedded_gbt live-wire capstone). The node-held
     // bundle build_embedded_workdata() consumes (MN list + mempool + tip
@@ -910,6 +931,7 @@ public:
         m_outbound_addrs.erase(service);
         publish_peer_info_snapshot();   // IO thread: refresh the display snapshot
         base_t::error(err, service, where);
+        shrink_peer_known_txs();        // #1948: what only this peer held may go now
     }
 
     void close_connection(const NetService& service) override
@@ -920,6 +942,7 @@ public:
         m_outbound_addrs.erase(service);
         base_t::close_connection(service);
         publish_peer_info_snapshot();   // IO thread: refresh after the close
+        shrink_peer_known_txs();        // #1948: what only this peer held may go now
     }
 
     // ── Socket-less dial failure (#1835) ────────────────────────────────
