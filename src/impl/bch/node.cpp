@@ -751,13 +751,11 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
 std::vector<bch::ShareType> NodeImpl::handle_get_share(std::vector<uint256> hashes, uint64_t parents, std::vector<uint256> stops, NetService peer_addr)
 {
     // try_to_lock per the architectural rule (node.hpp:67) — IO thread MUST
-    // never block on m_tracker_mutex.  A blocking shared_lock here was the
-    // root cause of the periodic event-loop freeze + SIGABRT cycle on
-    // contabo (2026-04-12, -16, -19, -21, -25): when the compute thread
-    // held the exclusive lock for a long think+clean cycle on a wedged
-    // chain (~30+s), an incoming SHAREREQ on the IO thread would block
-    // here, the watchdog would fire after 30s of io_context unresponsive,
-    // and systemd would restart.
+    // never block on m_tracker_mutex. With a blocking shared_lock here, a
+    // compute thread holding the exclusive lock for a long think+clean cycle
+    // on a wedged chain (~30+s) blocks an incoming SHAREREQ on the IO thread,
+    // the io_context stops answering, the watchdog fires after 30s, and
+    // systemd restarts the node.
     //
     // Empty reply does NOT cause peer disconnect — p2pool's downloader
     // (node.py:120) picks a random peer per request and retries; an empty
