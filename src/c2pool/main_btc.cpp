@@ -2143,6 +2143,9 @@ int main(int argc, char* argv[])
             });
         });
     p2p_node_raw->set_on_share_chain_sample([ratchet_entry]() { ratchet_entry->tick(); });
+    // A job whose ratchet answer changed between its first and last step is
+    // held (impl/btc/ratchet_entry.hpp).
+    work_source->set_share_version_epoch_fn([ratchet_entry]() { return ratchet_entry->pair_changes(); });
 
     // Wire best-share lookup: BTCWorkSource asks via this fn to determine
     // prev_share_hash for new jobs. Returns the sharechain tip the local

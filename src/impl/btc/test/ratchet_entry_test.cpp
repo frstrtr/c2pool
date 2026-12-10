@@ -27,14 +27,21 @@
 #include <impl/btc/node.hpp>
 #include <impl/btc/ratchet_entry.hpp>
 #include <impl/btc/share.hpp>
+#include <impl/btc/coin/header_chain.hpp>
+#include <impl/btc/coin/mempool.hpp>
+#include <impl/btc/stratum/work_source.hpp>
+#include <core/stratum_types.hpp>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
+#include <map>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -810,8 +817,10 @@ TEST(BtcRatchetEntry, TheDashboardReadsStepNothing)
 
 // The compute thread adds N shares under the exclusive lock; two job threads
 // step under the shared lock, the IO thread ticks (and retries), a reader
-// reads. The best only rises, so the count is the depth gained: exactly N,
-// however the calls interleave.
+// reads the pair and its change count. The best only rises, so the count is
+// the depth gained: exactly N, however the calls interleave. (The callers
+// pause between calls, as job builds do: back-to-back shared locks on three
+// threads would keep the writer out.)
 TEST(BtcRatchetEntry, TwoJobThreadsAndTheTickCountEachHeightOnce)
 {
     QuietLog quiet;
@@ -836,20 +845,29 @@ TEST(BtcRatchetEntry, TwoJobThreadsAndTheTickCountEachHeightOnce)
             }
             done.store(true);
         });
+        const auto pause = [] { std::this_thread::sleep_for(std::chrono::microseconds(50)); };
         auto jobs = [&](uint64_t salt) {
             while (!done.load()) {
-                auto g = r.node->read_tracker();
-                if (g) job_step(*r.entry, g, H(1 + salt));
+                {
+                    auto g = r.node->read_tracker();
+                    if (g) job_step(*r.entry, g, H(1 + salt));
+                }
+                pause();
             }
         };
         std::thread job1(jobs, 0), job2(jobs, 3);
         std::thread reader([&] {
-            while (!done.load()) (void)r.entry->read();
+            while (!done.load()) {
+                (void)r.entry->read();
+                (void)r.entry->pair_changes();
+                pause();
+            }
         });
         std::thread io([&] {
             while (!done.load()) {
                 r.entry->tick();
                 r.deferred.run_all();
+                pause();
             }
         });
         compute.join();
@@ -862,6 +880,112 @@ TEST(BtcRatchetEntry, TwoJobThreadsAndTheTickCountEachHeightOnce)
         EXPECT_EQ(r.ratchet->state(), extra == 0 ? btc::RatchetState::CONFIRMED : btc::RatchetState::ACTIVATED)
             << "count owed " << kShares + extra << " after " << kShares << " shares";
     }
+}
+
+// ── A job whose steps straddle a transition ────────────────────────────────
+
+namespace {
+
+std::vector<uint256> mine(btc::coin::HeaderChain& chain, uint32_t n)
+{
+    std::vector<uint256> hashes;
+    const auto now = static_cast<uint32_t>(std::time(nullptr));
+    uint256 prev = chain.tip()->block_hash;
+    for (uint32_t i = 0; i < n; ++i) {
+        btc::coin::BlockHeaderType h;
+        h.m_version = 0x20000000;
+        h.m_previous_block = prev;
+        h.m_merkle_root.SetHex("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b");
+        h.m_timestamp = now - 60 - (n - 1 - i) * 600;
+        h.m_bits = 0x207fffff;   // regtest powLimit
+        h.m_nonce = 0;
+        const uint256 limit = btc::coin::target_from_bits(h.m_bits);
+        while (!(btc::coin::block_hash(h) <= limit))
+            ++h.m_nonce;
+        EXPECT_TRUE(chain.add_header(h)) << "header " << i + 1;
+        prev = btc::coin::block_hash(h);
+        hashes.push_back(prev);
+    }
+    return hashes;
+}
+
+std::vector<unsigned char> p2pkh(unsigned char fill)
+{
+    std::vector<unsigned char> s{0x76, 0xa9, 0x14};
+    s.insert(s.end(), 20, fill);
+    s.push_back(0x88);
+    s.push_back(0xac);
+    return s;
+}
+
+} // namespace
+
+// The job's PPLNS map step answers V35 (VOTING); a share arrives and the best
+// changes before its share-fields step, which makes the VOTING -> ACTIVATED
+// transition and answers V36. The entry's change count moved during the build,
+// so the work source holds the job. The next build, at one best, is issued
+// with the V36 pair.
+TEST(BtcRatchetEntry, ABestChangeWithATransitionBetweenTwoSitesHoldsTheJob)
+{
+    QuietLog quiet;
+    const uint64_t cl = btc::PoolConfig::chain_length();
+    RNode node;
+    const uint256 tip = node.grow(uint256(), 1, cl - 1);   // one share short of a full window voting 36
+    node.best(tip);
+    const std::string path = temp_path("held");
+    auto ratchet = std::make_shared<btc::AutoRatchet>(path);
+    ASSERT_EQ(ratchet->state(), btc::RatchetState::VOTING);
+    auto entry = std::make_shared<Entry>(node, ratchet);
+
+    btc::coin::HeaderChain chain(btc::coin::BTCChainParams::regtest());
+    ASSERT_TRUE(chain.init());
+    mine(chain, 20);
+    btc::coin::Mempool pool;
+    btc::stratum::BTCWorkSource ws(chain, pool, /*is_testnet=*/false,
+                                   [](const std::vector<unsigned char>&, uint32_t) { return true; });
+    ws.set_donation_script(p2pkh(0xd0));
+
+    std::vector<Pair> pplns_pairs, ref_pairs;
+    bool share_arrives = true;
+    ws.set_pplns_fn([&](const uint256&, const uint256&, uint64_t subsidy, const std::vector<unsigned char>&) {
+        auto g = node.read_tracker();
+        pplns_pairs.push_back(entry->step(g));             // main_btc's PPLNS site
+        return std::map<std::vector<unsigned char>, double>{{p2pkh(0x01), static_cast<double>(subsidy)}};
+    });
+    ws.set_ref_hash_fn([&](const uint256&, const std::vector<unsigned char>&, const std::vector<unsigned char>&,
+                           uint64_t, uint32_t, uint32_t, bool, const std::vector<uint256>&, const uint256&,
+                           const std::vector<unsigned char>&, const btc::stratum::BTCWorkSource::MergedScripts&) {
+        if (share_arrives) {                               // between the two sites
+            node.add(H(cl), tip);
+            node.best(H(cl));
+            share_arrives = false;
+        }
+        auto g = node.read_tracker();
+        const Pair p = entry->step(g);                     // main_btc's share-fields site
+        ref_pairs.push_back(p);
+        core::stratum::RefHashResult r;
+        r.ref_hash.SetHex("11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff");
+        r.share_version = p.first;
+        r.desired_version = static_cast<uint64_t>(p.second);
+        return r;
+    });
+    ws.set_share_version_epoch_fn([&] { return entry->pair_changes(); });
+    ASSERT_FALSE(ws.get_current_work_template().empty());
+
+    const auto held = ws.build_connection_coinbase(uint256(), "00000000", p2pkh(0x02), {});
+    ASSERT_EQ(pplns_pairs.size(), 1u);
+    ASSERT_EQ(ref_pairs.size(), 1u);
+    EXPECT_EQ(pplns_pairs[0], Pair(35, 36));
+    EXPECT_EQ(ref_pairs[0], Pair(36, 36));
+    EXPECT_EQ(ratchet->state(), btc::RatchetState::ACTIVATED);
+    EXPECT_TRUE(held.held) << "a job built across the transition was issued";
+    EXPECT_EQ(held.held_reason, "the share version changed while the job was built");
+
+    const auto next = ws.build_connection_coinbase(uint256(), "00000000", p2pkh(0x02), {});
+    EXPECT_FALSE(next.held) << next.held_reason;
+    EXPECT_EQ(next.snapshot.frozen_ref.share_version, 36);
+    EXPECT_EQ(pplns_pairs.back(), Pair(36, 36));
+    std::remove(path.c_str());
 }
 
 // ── Source pins ─────────────────────────────────────────────────────────────
@@ -915,6 +1039,8 @@ TEST(BtcRatchetEntry, MainWiresTheJobSitesTheReadersAndTheTick)
     EXPECT_EQ(count_of(main, "ratchet_entry->read()"), 3u) << "web PPLNS, dashboard payouts, stats";
     EXPECT_EQ(count_of(main, "set_on_share_chain_sample([ratchet_entry]() { ratchet_entry->tick(); });"), 1u);
     EXPECT_EQ(count_of(main, "set_on_share_chain_sample(nullptr)"), 1u);
+    EXPECT_EQ(count_of(main, "work_source->set_share_version_epoch_fn([ratchet_entry]() { return ratchet_entry->pair_changes(); });"), 1u)
+        << "a job whose ratchet answer moved during its build is held";
 }
 
 // The submit mints with the pair frozen on the job at build time: the

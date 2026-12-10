@@ -409,6 +409,14 @@ public:
     /// mode, but coinbase still valid for BTC).
     void set_ref_hash_fn(RefHashFn fn);
 
+    /// The share-version ratchet's change count (main_btc: the entry's
+    /// pair_changes()). A job build reads it before its first share-version
+    /// step (V35 outputs or PPLNS map) and after its last (the share fields);
+    /// if it moved, the job is held: its coinbase and its frozen share
+    /// version could name two versions. May be left unset (no check).
+    using ShareVersionEpochFn = std::function<uint64_t()>;
+    void set_share_version_epoch_fn(ShareVersionEpochFn fn);
+
     /// Wire the share-create callback (sharechain WRITE path). Called once
     /// at startup. May be left unset — mining_submit then logs accepted
     /// shares but doesn't add them to the tracker, leaving c2pool-btc as
@@ -536,6 +544,7 @@ private:
     V35OutputsFn                v35_outputs_fn_;
     std::function<int64_t()>    author_version_fn_;
     RefHashFn                   ref_hash_fn_;
+    ShareVersionEpochFn         share_version_epoch_fn_;
     CreateShareFn               create_share_fn_;
     MergedSubmitScopeFn         merged_submit_scope_fn_;   // found NMC block record (main_btc)
     std::vector<unsigned char>  donation_script_;

@@ -20,9 +20,28 @@
 //     pending and retried (defer) until a step takes it;
 //   - the dashboard: read(), which steps nothing.
 //
-// Lock order: the tracker lock, then the ratchet's own lock, then this
-// entry's last-pair lock (a leaf). Nothing the ratchet runs under its lock
-// (the mint-version callback) takes the tracker.
+// A job build steps up to three times (V35 outputs or PPLNS map, then the
+// share fields). If the best changes between two of them and the later step
+// is the one that makes a transition, the job's coinbase and its frozen pair
+// would name two versions. The entry counts the changes of its answer
+// (pair_changes()); the work source reads the count before the job's first
+// step and after its last and holds the job if it moved.
+//
+// Against the ratchet as master stepped it (the job builds and the submit at
+// the job's previous share):
+//   In ACTIVATED the count never exceeds the credit given at activation plus
+//   the depth the best gained since then. This is the oracle's ceiling; master
+//   could exceed it.
+//   The activation, deactivation and confirmation rules are unchanged. They
+//   are evaluated only at the node's current best, also on a node that builds
+//   no jobs. A job mints the pair it was built with. On a CONFIRMED node the
+//   count does not run; only these two points apply.
+//   A node can reach CONFIRMED earlier or later than the same node on master;
+//   it cannot reach it before the oracle's rule allows.
+//
+// Lock order: the tracker lock, then this entry's step lock, then the
+// ratchet's own lock, then this entry's last-pair lock (a leaf). Nothing the
+// ratchet runs under its lock (the mint-version callback) takes the tracker.
 
 #include "auto_ratchet.hpp"
 
@@ -63,12 +82,19 @@ public:
         if (!guard)
             return read();
         const uint256 best = node_.best_share_hash(guard);
-        const Pair p = ratchet_->get_share_version(*guard, best);
-        pending_.store(false, std::memory_order_relaxed);   // this step took any sample owed
+        Pair p;
         {
+            // One step at a time, so the last pair and the change count
+            // follow the ratchet's own order of answers.
+            std::lock_guard<std::mutex> sk(step_mu_);
+            p = ratchet_->get_share_version(*guard, best);
             std::lock_guard<std::mutex> lk(last_mu_);
-            last_ = p;
+            if (p != last_) {
+                last_ = p;
+                ++changes_;
+            }
         }
+        pending_.store(false, std::memory_order_relaxed);   // this step took any sample owed
         return p;
     }
 
@@ -95,6 +121,14 @@ public:
     {
         std::lock_guard<std::mutex> lk(last_mu_);
         return last_;
+    }
+
+    /// How many times a step's answer differed from the one before it. A job
+    /// build that sees it move between its first and its last step is held.
+    uint64_t pair_changes() const
+    {
+        std::lock_guard<std::mutex> lk(last_mu_);
+        return changes_;
     }
 
     /// A sample is owed: a tick met a busy tracker and no step took it yet.
@@ -131,8 +165,10 @@ private:
     std::shared_ptr<AutoRatchet> ratchet_;
     Defer defer_;
     std::atomic<bool> pending_{false};
+    std::mutex step_mu_;
     mutable std::mutex last_mu_;
     Pair last_;
+    uint64_t changes_ = 0;
 };
 
 } // namespace btc
