@@ -7,7 +7,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # F1 retention + F2/F3 broadcast-gate KATs are actually compiled and run;
     # a fresh target would need a build.yml entry and would otherwise report
     # the silently-passing NOT_BUILT sentinel.
-    # sharechain_bootstrap_test: contabo revival KAT for seed_sharechain_bootstrap
+    # sharechain_bootstrap_test: revival KAT for seed_sharechain_bootstrap
     # (resolver+builder) -- empty-before regression witness + explicit-pin/
     # public-default/regtest-isolated modes + reward-safe identity constants.
     # Pure over config_pool.hpp; folded here (not a fresh target) to ride the

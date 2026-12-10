@@ -339,7 +339,7 @@ int run_node(const core::CoinParams& params, bool testnet,
              // --sharechain-addnode HOST:PORT (repeatable): explicit sharechain
              // (pool P2P) peer(s) to pin. When non-empty, seeds ONLY these into
              // m_bootstrap_addrs (public defaults suppressed); empty falls back to
-             // DEFAULT_BOOTSTRAP_HOSTS. Contabo DGB revival lever. Mirrors BCH.
+             // DEFAULT_BOOTSTRAP_HOSTS. DGB revival lever. Mirrors BCH.
              const std::vector<std::pair<std::string, uint16_t>>& sharechain_addnodes = {},
              // Parent coin-daemon P2P dial port ported from the LTC seam
              // (main_ltc.cpp coind_p2p_port / --coind-p2p-port). -1 (unset) keeps the
@@ -416,7 +416,7 @@ int run_node(const core::CoinParams& params, bool testnet,
     // the YAML path never sets it here). OFF by default; the only flip is the
     // explicit --dev-relax-algo-softforks marker. Mainnet stays fail-closed.
     config.coin()->m_dev_relax_algo_softforks = dev_relax_algo_softforks;
-    // Sharechain bootstrap addr-store seed (contabo DGB revival FIX).
+    // Sharechain bootstrap addr-store seed (DGB revival FIX).
     // run_node hand-builds Config WITHOUT PoolConfig::load() (the sole YAML
     // populator of m_bootstrap_addrs), and on master DEFAULT_BOOTSTRAP_HOSTS was
     // ALSO empty AND there was no --sharechain-addnode flag -> a public DGB node
@@ -3340,7 +3340,7 @@ int main(int argc, char** argv)
     bool serve_mempool_txs_off = false;     // --embedded-serve-mempool-txs=false: explicit opt-out
     // --sharechain-addnode HOST:PORT (repeatable): explicit sharechain (pool
     // P2P) peer(s) to pin. Seeds m_bootstrap_addrs before the Node ctor reads it
-    // (contabo DGB revival FIX). e.g. --sharechain-addnode 92.53.224.27:5024
+    // (DGB revival FIX). e.g. --sharechain-addnode 92.53.224.27:5024
     // pins the live kr1z1s DGB sharechain. Mirrors main_bch.cpp.
     std::vector<std::pair<std::string, uint16_t>> sharechain_addnodes;
     // ── DGB-as-DOGE-parent embedded merged-mining arm (--merged DOGE) [SLICE 2] ──
