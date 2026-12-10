@@ -25,9 +25,12 @@
 //       plan;
 //   [7] the plan leaves out the txs the peer announced or remembered at our
 //       node, charges the rest with witness plus 100 bytes, and charges a tx
-//       we do not hold nothing.
+//       we do not hold nothing;
+//   [8] the dashboard's peer snapshot reports what the peer has remembered,
+//       in bytes, as txpool_size (#2601; p2pool web.py peer_txpool_sizes =
+//       peer.remembered_txs_size).
 //
-// [1]-[3] run against both handlers (ltc::Legacy, ltc::Actual), each with a
+// [1]-[3] and [8] run against both handlers (ltc::Legacy, ltc::Actual), each with a
 // real loopback socket peer and a private data dir. Rides share_test.
 // ---------------------------------------------------------------------------
 
@@ -136,6 +139,13 @@ public:
     }
     bool knows(const uint256& hash) const { return this->m_known_txs.contains(hash); }
 
+    // Hold `peer` as a handshaken peer, keyed by its nonce as the IO thread
+    // keys m_peers; the peer-info snapshot lists m_peers.
+    void adopt(std::uint64_t nonce, const ltc::NodeImpl::peer_ptr& peer)
+    {
+        this->m_peers[nonce] = peer;
+    }
+
     std::vector<NetService> closed;
 };
 
@@ -240,6 +250,19 @@ std::vector<Tx> standing_set(uint32_t first, std::int64_t total)
     const std::int64_t rest = total - charge_of(txs);
     txs.push_back(make_tx_charged(first + 1000, rest));
     return txs;
+}
+
+// What the dashboard reads for the one peer `node` holds (#2601): -1 when the
+// peer-info snapshot does not list it with an integer txpool_size.
+template <typename NodeT>
+std::int64_t reported_txpool_size(NodeT& node)
+{
+    node.publish_peer_info_snapshot();
+    const auto snap = node.get_peer_info_json();
+    if (!snap.is_array() || snap.size() != 1 || !snap[0].contains("txpool_size")
+        || !snap[0]["txpool_size"].is_number_integer())
+        return -1;
+    return snap[0]["txpool_size"].get<std::int64_t>();
 }
 
 // A default-constructed node's AddrStore is file-backed: private data dir.
@@ -357,6 +380,29 @@ TYPED_TEST(LtcRememberedTxCapHandlers, ShareTxsOnTopOfAStandingSetThatReachTheCa
     // A share's tx charged 300 bytes reaches the cap.
     node.handle(remember_bodies({make_tx_charged(301, 300)}), p.peer);
     EXPECT_EQ(node.closed.size(), 1u);
+}
+
+// [8]
+TYPED_TEST(LtcRememberedTxCapHandlers, TheSnapshotReportsTheRememberedBytes)
+{
+    SocketPeer p;   // outlives the node, which holds the peer in m_peers
+    CapProbe<TypeParam> node;
+    node.adopt(1, p.peer);
+    const auto txs = make_txs(700, 3);
+
+    EXPECT_EQ(reported_txpool_size(node), 0) << "a peer that remembered nothing reports 0";
+
+    node.handle(remember_bodies(txs), p.peer);
+    ASSERT_TRUE(node.closed.empty()) << "harness: 3 txs stay under the cap";
+    const std::int64_t all = charge_of(txs);
+    ASSERT_EQ(p.peer->m_remembered_txs_size, all) << "harness: the handler charges packed + 100 each";
+    EXPECT_EQ(reported_txpool_size(node), all) << "txpool_size is the bytes remembered";
+
+    auto forget_first = std::make_unique<ltc::message_forget_tx>();
+    forget_first->m_tx_hashes.push_back(txs[0].hash);
+    node.handle(std::move(forget_first), p.peer);
+    EXPECT_EQ(reported_txpool_size(node), txs[1].charge + txs[2].charge)
+        << "forget_tx lowers it by what it gave back";
 }
 
 // ---- send side ----------------------------------------------------------
