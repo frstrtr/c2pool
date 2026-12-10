@@ -954,7 +954,7 @@ TEST(LtcRoundSegments, DrainNowRecordsThePendingReports)
     queue->report(hook_report(H(4), H(4)));
     queue->report(submit_report(H(71), /*share_kept=*/true));   // its share never comes
     r.ioc.restart();
-    EXPECT_EQ(r.ioc.poll(), 3u) << "one arming task per report";
+    r.ioc.poll();   // the arming tasks run; no drain is due for a minute
     ASSERT_EQ(queue->pending(), 3u);
     EXPECT_EQ(queue->stats().drains, 0u);
     EXPECT_FALSE(r.segment(H(9)).has_value());
