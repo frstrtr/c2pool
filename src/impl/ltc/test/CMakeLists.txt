@@ -701,6 +701,10 @@ if (BUILD_TESTING AND GTest_FOUND)
         script_verify_api_test.cpp
         self_connection_ban_test.cpp
         one_link_per_peer_test.cpp
+        # loopback_self_dial_test.cpp: a real node dials its own 127.0.0.1
+        # listen address, once, 20 times, two at once; nothing is left and the
+        # node links to another node after (a case for AddressSanitizer).
+        loopback_self_dial_test.cpp
         serve_marked_shares_test.cpp
         bootstrap_hosts_test.cpp
         share_address_all_upper_test.cpp
