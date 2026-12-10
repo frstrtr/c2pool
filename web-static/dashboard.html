@@ -6153,10 +6153,15 @@
         // mask drops the port), so an address that appears on more than one
         // row shows "–" too: the map holds one number for all of them.
         // The number is the bytes this node remembers for the peer (p2pool
-        // remembered_txs_size), shown in decimal units: B, kB, MB.
+        // remembered_txs_size), shown in decimal units: B, kB, MB. A unit is
+        // used only when the rounded value it shows is below 1000: 999.5 B
+        // shows "1.0 kB" and 999950 B shows "1.00 MB", never "1000 B" or
+        // "1000.0 kB".
         function format_txpool_bytes(n) {
-            if (n < 1000) return Math.round(n) + ' B';
-            if (n < 1000000) return (n / 1000).toFixed(1) + ' kB';
+            var b = Math.round(n);
+            if (b < 1000) return b + ' B';
+            var kb = (n / 1000).toFixed(1);
+            if (Number(kb) < 1000) return kb + ' kB';
             return (n / 1000000).toFixed(2) + ' MB';
         }
         function peerTxpoolText(sizes, address, addressCounts) {
@@ -6175,7 +6180,10 @@
             // Both requests go out at once. The rows never wait on
             // /peer_txpool_sizes: they render with "–" and the TxPool cells
             // are filled when (and if) the sizes arrive. Only the latest
-            // call fills: an older call's sizes never land in newer rows.
+            // call renders and fills: an older call's /peer_list never
+            // replaces newer rows, and its sizes never land in them.
+            // addressCounts counts every row of /peer_list, not only the
+            // shown page, before any cell is filled.
             var gen = ++peersLoadGen;
             var txpoolSizes = null, peersShown = false, addressCounts = {};
             function fillTxpool() {
@@ -6188,6 +6196,7 @@
                 if (peersShown) fillTxpool();
             });
             d3.json('../peer_list', function(peers) {
+                if (gen !== peersLoadGen) return;
                 d3.select('#peers_loading').style('display', 'none');
                 d3.select('#peers_tbody').selectAll('tr').remove();
                 
@@ -6202,6 +6211,10 @@
                     return;
                 }
 
+                peers.forEach(function(p) {
+                    if (p && typeof p.address === 'string')
+                        addressCounts[p.address] = (addressCounts[p.address] || 0) + 1;
+                });
                 var tr = d3.select('#peers_tbody').selectAll('tr')
                     .data(pagePeers('p2pool', 'p2pool_peers_show_more', peers, loadPeers))
                     .enter().append('tr');
@@ -6219,10 +6232,6 @@
                     });
                 tr.append('td').text(function(p) { return format_duration(p.uptime || 0); });
                 tr.append('td').attr('class', 'peer-txpool').text('\u2013');
-                peers.forEach(function(p) {
-                    if (p && typeof p.address === 'string')
-                        addressCounts[p.address] = (addressCounts[p.address] || 0) + 1;
-                });
                 peersShown = true;
                 fillTxpool();
                 

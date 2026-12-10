@@ -2327,9 +2327,11 @@ TEST(LtcMwebTopologyState, DashboardRendersGatedMwebState) {
 // #2601: the P2Pool Nodes table's TxPool column comes from /peer_txpool_sizes,
 // joined on the address string /peer_list gives the row (masked the same way
 // for a non-local viewer). A peer with no entry, or no number, shows "–",
-// never 0; so does an address that appears on more than one row (a mask drops
-// the port, and the map holds one number for all of them). The two requests
-// go out at once; the rows never wait on the sizes.
+// never 0; so does an address that appears on more than one row of the whole
+// /peer_list (a mask drops the port, and the map holds one number for all of
+// them). The two requests go out at once; the rows never wait on the sizes.
+// Only the latest loadPeers() call renders rows and fills cells. Bytes show in
+// the first of B / kB / MB whose rounded value is below 1000.
 TEST(DashboardPeersTxpool, ColumnJoinsPeerTxpoolSizesByAddressAndShowsDashWhenMissing) {
     std::ifstream f(DASHBOARD_HTML_PATH);
     ASSERT_TRUE(f.is_open());
@@ -2343,17 +2345,16 @@ TEST(DashboardPeersTxpool, ColumnJoinsPeerTxpoolSizesByAddressAndShowsDashWhenMi
         return out;
     };
 
-    // The header: TxPool follows Uptime in the peers table.
-    const auto thead = html.find("<th>Address</th>");
-    ASSERT_NE(thead, std::string::npos);
-    const auto tbody = html.find("<tbody id=\"peers_tbody\">", thead);
+    // The header of the P2Pool Nodes table (the one whose body is
+    // #peers_tbody): Address, Version, Direction, Uptime, TxPool.
+    const auto tbody = html.find("<tbody id=\"peers_tbody\">");
     ASSERT_NE(tbody, std::string::npos);
-    const std::string head = html.substr(thead, tbody - thead);
-    const auto uptime = head.find("<th>Uptime</th>");
-    const auto txpool = head.find("<th>TxPool</th>");
-    ASSERT_NE(uptime, std::string::npos);
-    ASSERT_NE(txpool, std::string::npos) << "the peers table has no TxPool column";
-    EXPECT_GT(txpool, uptime);
+    const auto thead = html.rfind("<thead>", tbody);
+    ASSERT_NE(thead, std::string::npos);
+    EXPECT_EQ(squeeze(html.substr(thead, tbody - thead)),
+              "<thead><tr><th>Address</th><th>Version</th><th>Direction</th>"
+              "<th>Uptime</th><th>TxPool</th></tr></thead>")
+        << "the P2Pool Nodes header is Address, Version, Direction, Uptime, TxPool";
 
     // The helper: own-key lookup, one row per address, numbers only, "–"
     // otherwise.
@@ -2372,6 +2373,14 @@ TEST(DashboardPeersTxpool, ColumnJoinsPeerTxpoolSizesByAddressAndShowsDashWhenMi
     EXPECT_NE(helper.find("if(!sizes||typeofsizes!=='object'||typeofaddress!=='string')return'\\u2013';"),
               std::string::npos) << "no map must show the en dash";
     EXPECT_EQ(helper.find("||0"), std::string::npos) << "a missing entry must not read as 0";
+    EXPECT_EQ(helper,
+              "functionpeerTxpoolText(sizes,address,addressCounts){"
+              "if(!sizes||typeofsizes!=='object'||typeofaddress!=='string')return'\\u2013';"
+              "if(!Object.prototype.hasOwnProperty.call(sizes,address))return'\\u2013';"
+              "if(addressCounts&&addressCounts[address]>1)return'\\u2013';"
+              "varn=sizes[address];"
+              "return(typeofn==='number'&&isFinite(n)&&n>=0)?format_txpool_bytes(n):'\\u2013';}")
+        << "peerTxpoolText() is exactly the rules above";
 
     // loadPeers: both requests at once; rows render with "–" and the cells
     // are filled from the row's own address when the sizes arrive.
@@ -2383,25 +2392,61 @@ TEST(DashboardPeersTxpool, ColumnJoinsPeerTxpoolSizesByAddressAndShowsDashWhenMi
     EXPECT_NE(load.find("d3.json('../peer_txpool_sizes',function(sizes){txpoolSizes=sizes;"
                         "if(peersShown)fillTxpool();});d3.json('../peer_list',function(peers){"),
               std::string::npos) << "the sizes request must not hold up /peer_list";
-    EXPECT_NE(load.find("peerTxpoolText(txpoolSizes,p.address,addressCounts)"), std::string::npos);
-    EXPECT_NE(load.find("tr.append('td').attr('class','peer-txpool').text('\\u2013');"),
-              std::string::npos) << "a row's TxPool cell starts as the en dash";
-    EXPECT_NE(load.find("addressCounts[p.address]=(addressCounts[p.address]||0)+1;"),
-              std::string::npos);
-    EXPECT_NE(load.find("peersShown=true;fillTxpool();"), std::string::npos);
+    EXPECT_NE(load.find("d3.select('#peers_tbody').selectAll('td.peer-txpool')"
+                        ".text(function(p){returnpeerTxpoolText(txpoolSizes,p.address,addressCounts);});}"),
+              std::string::npos)
+        << "fillTxpool() writes only the td.peer-txpool cells, from the row's own address";
+    // Exactly one cell per row carries the class: the one the fill selects.
+    std::size_t classes = 0;
+    for (auto at = load.find("peer-txpool"); at != std::string::npos;
+         at = load.find("peer-txpool", at + 1))
+        ++classes;
+    EXPECT_EQ(classes, 2u) << "peer-txpool names the fill selector and the TxPool cell only";
     EXPECT_NE(load.find(".attr('colspan','5')"), std::string::npos)
         << "the 'No peers connected' row must span the five columns";
+    // The /peer_list callback, in order: the generation check first; then
+    // addressCounts over every row of /peer_list, right before the rows
+    // render; then the TxPool cell ("–") and the fill.
+    const auto first = load.find("d3.json('../peer_list',function(peers){if(gen!==peersLoadGen)return;"
+                                 "d3.select('#peers_loading').style('display','none');");
+    EXPECT_NE(first, std::string::npos)
+        << "the generation check is the /peer_list callback's first statement";
+    const auto counted = load.find(
+        "peers.forEach(function(p){if(p&&typeofp.address==='string')"
+        "addressCounts[p.address]=(addressCounts[p.address]||0)+1;});"
+        "vartr=d3.select('#peers_tbody').selectAll('tr')"
+        ".data(pagePeers('p2pool','p2pool_peers_show_more',peers,loadPeers))");
+    EXPECT_NE(counted, std::string::npos)
+        << "addressCounts counts every /peer_list row, right before the rows render";
+    const auto filled = load.find("tr.append('td').attr('class','peer-txpool').text('\\u2013');"
+                                  "peersShown=true;fillTxpool();");
+    EXPECT_NE(filled, std::string::npos)
+        << "each row's last cell is td.peer-txpool showing the en dash, filled once the rows render";
+    EXPECT_LT(first, counted) << "the generation check comes before the counting";
+    EXPECT_LT(counted, filled) << "the counting comes before the fill";
     // Only the latest loadPeers() call fills the TxPool cells.
     EXPECT_NE(html.find("var peersLoadGen = 0;\n        function loadPeers()"), std::string::npos);
     EXPECT_NE(load.find("vargen=++peersLoadGen;"), std::string::npos);
     EXPECT_NE(load.find("functionfillTxpool(){if(gen!==peersLoadGen)return;"), std::string::npos)
         << "an older call's sizes must not land in newer rows";
 
-    // The unit formatter: decimal B / kB / MB.
+    // The unit formatter: decimal B / kB / MB, the first unit whose rounded
+    // value is below 1000.
     const auto fs = html.find("function format_txpool_bytes(n)");
     ASSERT_NE(fs, std::string::npos);
+    ASSERT_LT(fs, hs) << "format_txpool_bytes() sits right before peerTxpoolText()";
     const std::string fmt = squeeze(html.substr(fs, hs - fs));
-    EXPECT_NE(fmt.find("if(n<1000)returnMath.round(n)+'B';"), std::string::npos);
-    EXPECT_NE(fmt.find("if(n<1000000)return(n/1000).toFixed(1)+'kB';"), std::string::npos);
-    EXPECT_NE(fmt.find("return(n/1000000).toFixed(2)+'MB';"), std::string::npos);
+    EXPECT_NE(fmt.find("varb=Math.round(n);if(b<1000)returnb+'B';"), std::string::npos)
+        << "B while the rounded byte count is below 1000";
+    EXPECT_NE(fmt.find("varkb=(n/1000).toFixed(1);if(Number(kb)<1000)returnkb+'kB';"),
+              std::string::npos)
+        << "kB while the shown value is below 1000.0: 999950 B shows 1.00 MB";
+    EXPECT_NE(fmt.find("return(n/1000000).toFixed(2)+'MB';"), std::string::npos)
+        << "MB with two decimals";
+    EXPECT_EQ(fmt,
+              "functionformat_txpool_bytes(n){"
+              "varb=Math.round(n);if(b<1000)returnb+'B';"
+              "varkb=(n/1000).toFixed(1);if(Number(kb)<1000)returnkb+'kB';"
+              "return(n/1000000).toFixed(2)+'MB';}")
+        << "format_txpool_bytes() is exactly the three bands";
 }
