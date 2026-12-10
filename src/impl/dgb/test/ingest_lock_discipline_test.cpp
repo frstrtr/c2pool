@@ -17,12 +17,21 @@
 //       the head it last read under the lock;
 //   (4) the reply walk (a downloaded batch's oldest parent) reads the chain
 //       only under the guard: free, it asks for the unknown parent; held, it
-//       stops there, with no download attempted.
+//       stops there, with no download attempted;
+//   (5) handle_version reads the chain for the peer's best share only under
+//       the guard: free, an unknown share is asked for at once and a known
+//       one is not; held, nothing is read or asked for, and the check runs
+//       again on the IO thread until the tracker frees (the request then
+//       goes out), at most VERSION_BEST_MAX_RETRIES times;
+//   (6) the same under a thread that keeps changing the chain under the
+//       exclusive lock: no handshake reads it unguarded (a ThreadSanitizer
+//       build reports the race otherwise) and none is dropped.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
 
 #include <impl/dgb/node.hpp>
+#include <impl/dgb/messages.hpp>
 #include <impl/dgb/share.hpp>
 #include <core/netaddress.hpp>
 #include <core/socket.hpp>
@@ -32,13 +41,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <sstream>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -75,6 +88,7 @@ struct TestNode : public dgb::NodeImpl
     TestNode() : dgb::NodeImpl()
     {
         m_chain = &m_tracker.chain;
+        m_nonce = 0x5e1f'5e1f'5e1f'5e1full;   // the rig-free ctor sets none
         m_think_running.store(true);
         // Phase 2 of a downloaded batch is posted here and never runs.
         m_context = &idle_context();
@@ -102,6 +116,11 @@ struct TestNode : public dgb::NodeImpl
     using dgb::NodeImpl::m_pending_share_reqs;
     using dgb::NodeImpl::m_stops_lock_busy;
     using dgb::NodeImpl::m_share_getter;
+    using dgb::NodeImpl::m_context;
+    using dgb::NodeImpl::m_version_best_lock_busy;
+    using dgb::NodeImpl::m_version_best_retry_gave_up;
+    using dgb::NodeImpl::VERSION_BEST_MAX_RETRIES;
+    using dgb::NodeImpl::VERSION_BEST_RETRY_STEP;
 };
 
 dgb::PaddingBugfixShare* mk(const uint256& hash, const uint256& prev, uint32_t height)
@@ -201,6 +220,104 @@ struct SocketPeer
     }
 };
 
+// A version message from a peer whose best share is `best`.
+std::unique_ptr<RawMessage> version_naming(const uint256& best, uint64_t nonce)
+{
+    return dgb::message_version::make_raw(
+        dgb::PoolConfig::ADVERTISED_PROTOCOL_VERSION, 1,
+        addr_t{1, NetService{"0.0.0.0", 0}},
+        addr_t{1, NetService{"0.0.0.0", dgb::PoolConfig::P2P_PORT}},
+        nonce, std::string("/c2pool:test/"), 1, best);
+}
+
+// The handshake of `sp`'s peer, naming `best`.
+void handshake(TestNode& node, SocketPeer& sp, const uint256& best, uint64_t nonce)
+{
+    const auto verdict = node.handle_version(version_naming(best, nonce), sp.peer);
+    ASSERT_TRUE(verdict.has_value()) << "the handshake was refused";
+}
+
+// Runs `ioc` (the node's IO thread: the retry timers) until `done()` or `limit`.
+template <typename Done>
+bool run_until(boost::asio::io_context& ioc, Done done, std::chrono::milliseconds limit)
+{
+    const auto end = std::chrono::steady_clock::now() + limit;
+    while (!done() && std::chrono::steady_clock::now() < end) {
+        ioc.run_for(std::chrono::milliseconds(5));
+        if (ioc.stopped()) {
+            ioc.restart();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    return done();
+}
+
+std::string slurp(const char* path)
+{
+    std::ifstream f(path);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+// `src` without comments, string literals or whitespace.
+std::string code_only(const std::string& src)
+{
+    std::string out;
+    for (size_t i = 0; i < src.size(); ++i) {
+        if (src.compare(i, 2, "//") == 0) {
+            i = src.find('\n', i);
+            if (i == std::string::npos) break;
+        } else if (src.compare(i, 2, "/*") == 0) {
+            i = src.find("*/", i + 2);
+            if (i == std::string::npos) break;
+            ++i;
+        } else if (src[i] == '"') {
+            for (++i; i < src.size() && src[i] != '"'; ++i)
+                if (src[i] == '\\') ++i;
+            out += "\"\"";
+        } else if (src[i] == '\'' && (i == 0 || !std::isalnum(static_cast<unsigned char>(src[i - 1])))) {
+            // a character literal, not a digit separator
+            for (++i; i < src.size() && src[i] != '\''; ++i)
+                if (src[i] == '\\') ++i;
+            out += "''";
+        } else if (!std::isspace(static_cast<unsigned char>(src[i]))) {
+            out += src[i];
+        }
+    }
+    return out;
+}
+
+// From `code` at `open` (a '{'), the index of its matching '}', or npos.
+size_t match_brace(const std::string& code, size_t open)
+{
+    int depth = 0;
+    for (size_t i = open; i < code.size(); ++i) {
+        if (code[i] == '{') ++depth;
+        else if (code[i] == '}' && --depth == 0) return i;
+    }
+    return std::string::npos;
+}
+
+// The body of the function whose definition starts with `head`, or "".
+std::string body_of(const std::string& code, const std::string& head)
+{
+    const size_t at = code.find(head);
+    if (at == std::string::npos) return {};
+    const size_t open = code.find('{', at);
+    const size_t close = open == std::string::npos ? open : match_brace(code, open);
+    if (close == std::string::npos) return {};
+    return code.substr(open, close - open + 1);
+}
+
+size_t count_of(const std::string& s, const std::string& what)
+{
+    size_t n = 0;
+    for (size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + 1))
+        ++n;
+    return n;
+}
+
 } // namespace
 
 // (1) A batch is added whole under the lock phase 2 took: a thread that takes
@@ -254,7 +371,8 @@ TEST(DgbIngestLockDiscipline, ABatchIsAddedWholeUnderTheTrackerLock)
 
 // (2) With the tracker free, download_shares builds its stops and sends the
 // request; while another thread holds the tracker it builds no stops off it:
-// the request is abandoned and counted, and none is sent.
+// the request is abandoned and counted, none is sent, and it returns false
+// (the handshake check retries on that).
 TEST(DgbIngestLockDiscipline, ADownloadIsSentWhenFreeAndAbandonedWhileTheTrackerIsHeld)
 {
     QuietLog quiet;
@@ -266,7 +384,7 @@ TEST(DgbIngestLockDiscipline, ADownloadIsSentWhenFreeAndAbandonedWhileTheTracker
 
     // Free: the stops are built (the head H(2) among them) and the request is sent.
     const uint256 free_want = H(0xabc);
-    node.download_shares(sp.peer, free_want);
+    EXPECT_TRUE(node.download_shares(sp.peer, free_want));
     ASSERT_EQ(node.sent_hashes.size(), 1u) << "no request with the tracker free";
     EXPECT_EQ(node.sent_hashes[0], std::vector<uint256>{free_want});
     EXPECT_NE(std::find(node.sent_stops[0].begin(), node.sent_stops[0].end(), H(2)), node.sent_stops[0].end())
@@ -279,7 +397,7 @@ TEST(DgbIngestLockDiscipline, ADownloadIsSentWhenFreeAndAbandonedWhileTheTracker
     const uint256 want = H(0xabd);
     {
         Holder hold(node);
-        node.download_shares(sp.peer, want);
+        EXPECT_FALSE(node.download_shares(sp.peer, want)) << "an abandoned request reported as handled";
         hold.release();
     }
     EXPECT_EQ(node.sent_hashes.size(), 1u) << "a request was sent with stops read off a held tracker";
@@ -357,3 +475,217 @@ TEST(DgbIngestLockDiscipline, TheReplyWalkReadsTheChainOnlyUnderTheGuard)
         << "the walk read the chain off a held tracker and tried to download";
     node.m_peers.clear();
 }
+
+// (5) The handshake's best share, tracker free: an unknown share is asked for
+// at once (no retry is scheduled); a known one is not asked for.
+TEST(DgbIngestLockDiscipline, AHandshakeBestShareIsCheckedAtOnceWhenTheTrackerIsFree)
+{
+    QuietLog quiet;
+    SocketPeer unknown_sp, known_sp;   // outlive the node
+    boost::asio::io_context ioc;       // the node's IO thread; outlives it
+    TestNode node;
+    node.m_context = &ioc;
+    node.m_tracker.add(var(mk(H(1), uint256(), 1)));
+    node.m_tracker.add(var(mk(H(2), H(1), 2)));
+
+    const uint256 unknown = H(0x5001);
+    handshake(node, unknown_sp, unknown, 0x1001);
+    ASSERT_EQ(node.sent_hashes.size(), 1u) << "the unknown best share was not asked for";
+    EXPECT_EQ(node.sent_hashes[0], std::vector<uint256>{unknown});
+
+    handshake(node, known_sp, H(2), 0x1002);
+    EXPECT_EQ(node.sent_hashes.size(), 1u) << "a known best share was asked for";
+    EXPECT_EQ(node.m_downloading_shares.count(H(2)), 0u);
+
+    EXPECT_EQ(node.m_version_best_lock_busy.load(), 0u);
+    EXPECT_EQ(node.m_stops_lock_busy.load(), 0u);
+    EXPECT_EQ(ioc.run_for(std::chrono::milliseconds(200)), 0u) << "a retry was scheduled with the tracker free";
+    EXPECT_EQ(node.sent_hashes.size(), 1u);
+    node.m_peers.clear();
+}
+
+// (5) Tracker held by another thread: handle_version reads nothing off it (no
+// download is attempted, so no stops build is abandoned either) and asks for
+// nothing; the check runs again on the IO thread, and once the tracker frees
+// the request goes out.
+TEST(DgbIngestLockDiscipline, AHandshakeBestShareIsFetchedOnceAHeldTrackerFrees)
+{
+    QuietLog quiet;
+    SocketPeer sp;                     // outlives the node
+    boost::asio::io_context ioc;       // the node's IO thread; outlives it
+    TestNode node;
+    node.m_context = &ioc;
+    node.m_tracker.add(var(mk(H(1), uint256(), 1)));
+    node.m_tracker.add(var(mk(H(2), H(1), 2)));
+
+    const uint256 best = H(0x5101);
+    {
+        Holder hold(node);
+        handshake(node, sp, best, 0x1101);
+        EXPECT_EQ(node.m_stops_lock_busy.load(), 0u)
+            << "the chain was read off a held tracker: the share was taken as unknown and a download tried";
+        EXPECT_EQ(node.m_version_best_lock_busy.load(), 1u) << "the busy tracker was not counted";
+        EXPECT_TRUE(node.sent_hashes.empty()) << "a request went out with the tracker held";
+
+        // Still held for a few retry steps: each one counted, nothing read or sent.
+        const auto step = TestNode::VERSION_BEST_RETRY_STEP;
+        run_until(ioc, [&] { return node.m_version_best_lock_busy.load() >= 3; }, 40 * step);
+        EXPECT_GE(node.m_version_best_lock_busy.load(), 3u) << "the check did not run again while held";
+        EXPECT_EQ(node.m_stops_lock_busy.load(), 0u);
+        EXPECT_TRUE(node.sent_hashes.empty());
+        hold.release();
+    }
+    ASSERT_TRUE(run_until(ioc, [&] { return !node.sent_hashes.empty(); }, std::chrono::seconds(5)))
+        << "the handshake's best share was dropped: never asked for after the tracker freed";
+    ASSERT_EQ(node.sent_hashes.size(), 1u);
+    EXPECT_EQ(node.sent_hashes[0], std::vector<uint256>{best});
+    EXPECT_EQ(node.m_version_best_retry_gave_up.load(), 0u);
+    EXPECT_EQ(node.m_stops_lock_busy.load(), 0u);
+    node.m_peers.clear();
+}
+
+// (5) A tracker held for longer than the retries last: the check gives up after
+// VERSION_BEST_MAX_RETRIES re-runs, VERSION_BEST_RETRY_STEP apart, counted
+// once in m_version_best_retry_gave_up; nothing is asked for and nothing is
+// left scheduled.
+TEST(DgbIngestLockDiscipline, TheHandshakeRetryGivesUpAtItsBound)
+{
+    QuietLog quiet;
+    SocketPeer sp;                     // outlives the node
+    boost::asio::io_context ioc;       // the node's IO thread; outlives it
+    TestNode node;
+    node.m_context = &ioc;
+
+    const auto max_retries = static_cast<uint64_t>(TestNode::VERSION_BEST_MAX_RETRIES);
+    const auto step = TestNode::VERSION_BEST_RETRY_STEP;
+    std::chrono::steady_clock::duration took{};
+    {
+        Holder hold(node);
+        const auto t0 = std::chrono::steady_clock::now();
+        handshake(node, sp, H(0x5201), 0x1201);
+        run_until(ioc, [&] { return node.m_version_best_retry_gave_up.load() > 0; },
+                  std::chrono::seconds(10) + static_cast<long>(max_retries) * step * 4);
+        took = std::chrono::steady_clock::now() - t0;
+        // A few steps more, still held: no further try.
+        run_until(ioc, [] { return false; }, 4 * step);
+        hold.release();
+    }
+    EXPECT_EQ(node.m_version_best_retry_gave_up.load(), 1u) << "the retries never gave up";
+    EXPECT_EQ(node.m_version_best_lock_busy.load(), max_retries + 1)
+        << "the first try and each re-run, all busy";
+    EXPECT_GE(took, static_cast<long>(max_retries) * step) << "the re-runs were not a step apart";
+    EXPECT_TRUE(node.sent_hashes.empty());
+    EXPECT_EQ(ioc.run_for(std::chrono::milliseconds(200)), 0u) << "a retry is still scheduled after giving up";
+    EXPECT_TRUE(node.sent_hashes.empty()) << "a given-up check still asked for the share";
+    node.m_peers.clear();
+}
+
+// (6) Handshakes while another thread keeps adding to the chain under the
+// exclusive lock, as think() and clean_tracker() change it. No handshake
+// reads the chain unguarded (a ThreadSanitizer build of this target reports
+// the race on the unguarded read), and none is dropped: once the writer stops,
+// every best share has been asked for or its check counted as given up.
+TEST(DgbIngestLockDiscipline, HandshakesReadNoChainAWriterIsChanging)
+{
+    QuietLog quiet;
+    constexpr int N = 32;
+    std::vector<std::unique_ptr<SocketPeer>> peers;   // outlive the node
+    for (int i = 0; i < N; ++i)
+        peers.push_back(std::make_unique<SocketPeer>());
+    boost::asio::io_context ioc;                      // the node's IO thread; outlives it
+    TestNode node;
+    node.m_context = &ioc;
+    node.m_tracker.add(var(mk(H(1), uint256(), 1)));
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> added{0};
+    std::thread writer([&] {
+        uint64_t next = 2;
+        while (!stop.load()) {
+            {
+                std::unique_lock<std::shared_mutex> l(node.m_tracker_mutex);
+                for (int k = 0; k < 16 && next < 20000; ++k, ++next)
+                    node.m_tracker.add(var(mk(H(next), H(next - 1), static_cast<uint32_t>(next))));
+            }
+            added.store(next);
+            std::this_thread::yield();
+        }
+    });
+    while (added.load() < 64)
+        std::this_thread::yield();
+    for (int i = 0; i < N; ++i)
+        handshake(node, *peers[i], H(0x60000 + i), 0x2000 + i);
+    stop.store(true);
+    writer.join();
+
+    const auto settled = [&] {
+        return node.sent_hashes.size() + node.m_version_best_retry_gave_up.load() == static_cast<size_t>(N);
+    };
+    EXPECT_TRUE(run_until(ioc, settled, std::chrono::seconds(10)))
+        << node.sent_hashes.size() << " asked for, " << node.m_version_best_retry_gave_up.load()
+        << " given up, of " << N << " handshakes";
+    for (size_t i = 0; i < node.sent_hashes.size(); ++i)
+        EXPECT_EQ(node.sent_hashes[i].size(), 1u);
+    node.m_peers.clear();
+}
+
+// (5) Source: handle_version reads no chain itself; the handshake check reads
+// it only inside the scope of a read_tracker() guard, after the guard is
+// tested, and calls download_shares and run_think only after that scope ends
+// (download_shares takes the same lock itself), using download_shares'
+// result. Comments, string literals and whitespace are ignored.
+TEST(DgbIngestLockDiscipline, TheHandshakeCheckReadsTheChainOnlyInsideTheGuard)
+{
+    const std::string code = code_only(slurp(DGB_NODE_SRC));
+    ASSERT_FALSE(code.empty()) << "cannot read " << DGB_NODE_SRC;
+
+    const std::string hv = body_of(code, "NodeImpl::handle_version(");
+    ASSERT_FALSE(hv.empty()) << "handle_version not found";
+    EXPECT_EQ(count_of(hv, "m_chain->"), 0u) << "handle_version reads the chain itself";
+    EXPECT_EQ(count_of(hv, "check_version_best_share("), 1u) << "handle_version does not hand the best share on";
+
+    const std::string fn = body_of(code, "voidNodeImpl::check_version_best_share(");
+    ASSERT_FALSE(fn.empty()) << "check_version_best_share not found";
+    ASSERT_EQ(count_of(fn, "m_chain->"), 1u) << "one chain read expected";
+
+    const size_t take = fn.find("=read_tracker();");
+    ASSERT_NE(take, std::string::npos) << "no read_tracker() guard";
+    // The guard's name and the block it lives in.
+    const size_t name_end = take;
+    size_t name_begin = name_end;
+    while (name_begin > 0 && (std::isalnum(static_cast<unsigned char>(fn[name_begin - 1])) || fn[name_begin - 1] == '_'))
+        --name_begin;
+    std::string guard = fn.substr(name_begin, name_end - name_begin);
+    if (guard.rfind("auto", 0) == 0)
+        guard = guard.substr(4);
+    ASSERT_FALSE(guard.empty());
+    size_t open = std::string::npos;
+    for (size_t i = take, depth = 0; i-- > 0;) {
+        if (fn[i] == '}') ++depth;
+        else if (fn[i] == '{') {
+            if (depth == 0) { open = i; break; }
+            --depth;
+        }
+    }
+    ASSERT_NE(open, std::string::npos);
+    const size_t close = match_brace(fn, open);
+    ASSERT_NE(close, std::string::npos);
+    ASSERT_NE(open, 0u) << "the guard lives for the whole function";
+
+    const size_t read = fn.find("m_chain->");
+    EXPECT_TRUE(read > take && read < close) << "the chain is read outside the guard's scope";
+    const size_t tested = std::min(fn.find("if(" + guard + ")", take), fn.find("if(!" + guard + ")", take));
+    EXPECT_TRUE(tested < read) << "the chain is read before the guard (" << guard << ") is tested";
+    for (const char* call : {"download_shares(", "run_think("}) {
+        const size_t at = fn.find(call);
+        EXPECT_NE(at, std::string::npos) << call << " not called";
+        EXPECT_GT(at, close) << call << " is called with the guard still held";
+    }
+    // download_shares returns false when its own stops build found the
+    // tracker busy; the check must act on that, not drop it.
+    const size_t dl = fn.find("download_shares(");
+    ASSERT_NE(dl, std::string::npos);
+    EXPECT_EQ(std::string(";{}").find(fn[dl - 1]), std::string::npos)
+        << "download_shares' result is not used: a request abandoned on a busy tracker is dropped";
+}
+

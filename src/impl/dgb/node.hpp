@@ -421,7 +421,18 @@ public:
 
     /// Start downloading shares from a peer, beginning at `target_hash`.
     /// Recursively fetches parents until the chain is connected or CHAIN_LENGTH reached.
-    void download_shares(peer_ptr peer, const uint256& target_hash);
+    /// Returns false only when the request was abandoned because the tracker
+    /// was busy (no stops could be built); true otherwise.
+    bool download_shares(peer_ptr peer, const uint256& target_hash);
+
+    /// The best share a peer names in its version message: downloaded when
+    /// the chain does not have it, otherwise think() runs again. The chain is
+    /// read only under the tracker guard, released before either call. While
+    /// the tracker is busy the check runs again on the IO thread every
+    /// VERSION_BEST_RETRY_STEP, at most VERSION_BEST_MAX_RETRIES times;
+    /// `retry` is the number of re-runs before this one. Ends when the peer
+    /// has gone.
+    void check_version_best_share(std::weak_ptr<peer_t> peer, const uint256& best, int retry = 0);
 
     /// Return the hash of our tallest chain head, or uint256::ZERO if empty.
     uint256 best_share_hash();
@@ -700,6 +711,16 @@ protected:
     // Download requests abandoned because the tracker was busy when their
     // stops were built (download_shares).
     std::atomic<uint64_t> m_stops_lock_busy{0};
+
+    // A version message's best share is checked again while the tracker is
+    // busy (check_version_best_share): every VERSION_BEST_RETRY_STEP, at most
+    // VERSION_BEST_MAX_RETRIES times after the first try.
+    static constexpr int VERSION_BEST_MAX_RETRIES = 20;
+    static constexpr std::chrono::milliseconds VERSION_BEST_RETRY_STEP{50};
+    // Tries that found the tracker busy (each re-run counts), and checks
+    // given up at the bound.
+    std::atomic<uint64_t> m_version_best_lock_busy{0};
+    std::atomic<uint64_t> m_version_best_retry_gave_up{0};
 
     // The head advertised_best_share() last read under the tracker lock; what
     // it advertises while the tracker is busy.

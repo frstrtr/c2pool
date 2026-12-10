@@ -426,16 +426,9 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
             LOG_INFO << "Best share hash for " << msg->m_addr_from.m_endpoint.to_string()
                      << " = " << msg->m_best_share.ToString();
 
-            if (!m_chain->contains(msg->m_best_share)) {
-                // Start downloading shares we don't have
-                download_shares(peer, msg->m_best_share);
-            } else {
-                // p2pool: handle_share_hashes → handle_shares → set_best_share()
-                // Even when the share is known, re-run think() to re-evaluate
-                // best chain with the peer's perspective. Critical after restart:
-                // shares loaded from LevelDB may have stale best_share selection.
-                run_think();
-            }
+            // Download it if unknown, else re-run think(). The chain is read
+            // under the tracker guard; a busy tracker retries the check.
+            check_version_best_share(peer, msg->m_best_share);
         }
 
         // Advertise ourselves to the peer. Canonical frstrtr/p2pool-dgb-scrypt
@@ -1292,7 +1285,65 @@ void NodeImpl::readvertise_best_share()
              << " head share(s) to " << m_peers.size() << " peer(s) (ROOT-2)";
 }
 
-void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_hash)
+void NodeImpl::check_version_best_share(std::weak_ptr<peer_t> weak_peer, const uint256& best, int retry)
+{
+    // IO thread. think() and clean_tracker() change the chain on the compute
+    // thread under the exclusive tracker lock, so contains() runs only under
+    // the guard. The guard is released before download_shares(), which takes
+    // the same lock itself (a second shared lock on one thread is undefined),
+    // and before run_think().
+    auto peer = weak_peer.lock();
+    if (!peer)
+        return;   // the peer has gone
+
+    bool busy = true;
+    bool known = false;
+    {
+        auto guard = read_tracker();
+        if (guard) {
+            busy = false;
+            known = m_chain->contains(best);
+        }
+    }
+
+    if (!busy) {
+        if (known) {
+            // p2pool: handle_share_hashes → handle_shares → set_best_share()
+            // Even when the share is known, re-run think() to re-evaluate
+            // best chain with the peer's perspective. Critical after restart:
+            // shares loaded from LevelDB may have stale best_share selection.
+            run_think();
+            return;
+        }
+        // Start downloading shares we don't have. False: its stops build
+        // found the tracker busy and the request was abandoned.
+        if (download_shares(peer, best))
+            return;
+    }
+
+    // Busy: check again shortly. Dropping it would stall a quiet pair of
+    // nodes: no later share from the peer would start this download.
+    const uint64_t busy_count = ++m_version_best_lock_busy;
+    if (retry >= VERSION_BEST_MAX_RETRIES || !m_context) {
+        const uint64_t gave_up = ++m_version_best_retry_gave_up;
+        LOG_WARNING << "[Pool] best share " << best.ToString().substr(0, 16)
+                    << " from " << peer->addr().to_string()
+                    << " not fetched: tracker busy on " << (retry + 1) << " tries "
+                    << VERSION_BEST_RETRY_STEP.count() << " ms apart, given up"
+                    << " (gave_up=" << gave_up << " busy=" << busy_count << ")";
+        return;
+    }
+    // On the IO thread again. The node outlives its io_context's handlers
+    // (main_dgb.cpp: the node is destroyed after ioc.run() returns).
+    auto timer = std::make_shared<boost::asio::steady_timer>(*m_context, VERSION_BEST_RETRY_STEP);
+    timer->async_wait([this, timer, weak_peer = std::move(weak_peer), best, retry](
+                          const boost::system::error_code& ec) {
+        if (!ec)
+            check_version_best_share(weak_peer, best, retry + 1);
+    });
+}
+
+bool NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_hash)
 {
     // download_shares(): C++ implementation of the p2pool share-download loop.
     //
@@ -1304,7 +1355,7 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
 
     // Already downloading this hash — avoid duplicate requests
     if (m_downloading_shares.count(target_hash))
-        return;
+        return true;
 
     // Stop requesting hashes that have returned empty too many times —
     // the share is pruned from the network. p2pool uses reactive desired_var
@@ -1315,7 +1366,7 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
             LOG_INFO << "[Pool] Skipping permanently failed hash "
                      << target_hash.ToString().substr(0,16)
                      << " (failed " << m_download_fail_count[target_hash] << " times)";
-        return;
+        return true;
     }
 
     m_downloading_shares.insert(target_hash);
@@ -1323,7 +1374,7 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
     // p2pool: if len(self.peers) == 0: sleep(1); continue
     if (m_peers.empty()) {
         m_downloading_shares.erase(target_hash);
-        return;
+        return true;
     }
 
     // p2pool: peer = random.choice(self.peers.values())
@@ -1366,7 +1417,8 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
     // handle_version (the peer's best share) and from the reply walk (a
     // batch's oldest parent). A parent abandoned on the reply walk is asked for
     // again when think() next puts it in the desired set; a handshake best
-    // share is learned again only from the peer's next relay.
+    // share is checked again by check_version_best_share, which sees the false
+    // returned here.
     std::vector<uint256> stops;
     {
         auto guard = read_tracker();
@@ -1376,7 +1428,7 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
             if (busy % 100 == 1)
                 LOG_INFO << "[Pool] stops build deferred (tracker busy): download abandoned, "
                          << "retried next think(); count=" << busy;
-            return;
+            return false;
         }
         std::vector<uint256> heads;
         for (auto& [head_hash, tail_hash] : m_tracker.chain.get_heads())
@@ -1459,6 +1511,7 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
             }
         }
     );
+    return true;
 }
 
 void NodeImpl::load_persisted_shares()
