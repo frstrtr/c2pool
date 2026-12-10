@@ -3,6 +3,7 @@
 
 #include "skip_list.hpp"
 #include "tracker_view.hpp"
+#include <atomic>
 #include <unordered_map>
 #include <unordered_set>
 #include <set>
@@ -123,6 +124,7 @@ public:
         m_tails.clear();
         m_skip_list.clear();
         m_view.clear();
+        bump_generation();
     }
 
 public:
@@ -207,6 +209,12 @@ private:
     // has_depth (set_legacy_get_chain_bound_for_test).
     bool m_legacy_get_chain_bound{false};
 
+    // Structural generation (generation()). Every member that changes
+    // m_shares, m_reverse, m_heads or m_tails calls bump_generation() (pinned
+    // by chain_generation_test.cpp).
+    std::atomic<uint64_t> m_generation{0};
+    void bump_generation() { m_generation.fetch_add(1, std::memory_order_release); }
+
     void calculate_head_tail(hash_t head, hash_t tail, index_t* /*index*/)
     {
         // C++ implementation of the p2pool sharechain add() logic.
@@ -256,6 +264,7 @@ private:
         // Step 4 (p2pool lines 274-275): Update heads map.
         for (auto& h : heads_set)
             m_heads[h] = resolved_tail;
+        bump_generation();
 
         // Diagnostic: log first 200 additions to verify case distribution.
         static int add_log_count = 0;
@@ -285,6 +294,7 @@ public:
         // The null key is needed for tail pruning: clean_tracker Step 3 calls
         // reverse.find(tail) where tail may be the genesis share's null prev_hash.
         m_reverse[share->m_prev_hash].insert(share->m_hash);
+        bump_generation();
 
         // p2pool DistanceSkipList: no explicit build needed at add time.
         // Skip pointers are built lazily during get_nth_parent queries.
@@ -505,6 +515,13 @@ public:
             m_parent_skip_list = &parent->m_skip_list;
     }
 
+    /// A counter that changes whenever the chain's structure changes: a share
+    /// added (add), removed (remove, trim) or all dropped (clear_unowned).
+    /// Equal values read under one lock discipline mean the same shares with
+    /// the same links. Read with acquire; changed with release, under the
+    /// owner's exclusive lock.
+    uint64_t generation() const { return m_generation.load(std::memory_order_acquire); }
+
     
     class Iterator
     {
@@ -724,6 +741,7 @@ public:
                 m_shares.erase(it);
             }
         }
+        bump_generation();
 
         if (evicted_hashes)
             evicted_hashes->insert(evicted_hashes->end(), to_remove.begin(), to_remove.end());
@@ -905,6 +923,7 @@ public:
             it->second.share.destroy();
         delete idx;
         m_shares.erase(it);
+        bump_generation();
 
         // ── DIAG: remove wall time. Anything over 50 ms inside a single
         // remove() on a healthy chain is suspect and worth capturing.

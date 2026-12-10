@@ -4,8 +4,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # forests (random_forest.hpp). In this allowlisted target (the #769 trap).
     # merged_payout_hash_memo_test.cpp: the compute_merged_payout_hash memo
     # (merged_payout_hash_memo.hpp): key fields, LRU replacement, threads.
+    # chain_generation_test.cpp: ShareChain::generation() changes on every
+    # structure change (each mutator, random forests) and only then; a source
+    # pin on the members that write the share maps.
     add_executable(sharechain_test share_test.cpp share_variants_clone_ownership_test.cpp
-        get_chain_bound_test.cpp merged_payout_hash_memo_test.cpp)
+        get_chain_bound_test.cpp merged_payout_hash_memo_test.cpp chain_generation_test.cpp)
     target_link_libraries(sharechain_test PRIVATE
         GTest::gtest_main GTest::gtest
         core ltc
