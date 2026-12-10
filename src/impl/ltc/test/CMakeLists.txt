@@ -627,6 +627,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         doge_utxo_full_wiring_test.cpp
         doge_utxo_lane_test.cpp
         emergency_decay_overflow_test.cpp
+        explorer_self_addresses_test.cpp
         f11_donation_invariance_test.cpp
         fill_budget_kat_test.cpp
         fill_budget_runtime_kat_test.cpp
