@@ -3140,7 +3140,7 @@ int main(int argc, char* argv[])
         }
 
         // Cross-coin dashboard parity: serve the shared refined web-static
-        // dashboard over --http (btc.voidbind, same UI as LTC/DASH). This lane
+        // dashboard over --http (the same UI as LTC/DASH). This lane
         // passes a NULL IMiningNode, so refresh_work() never fills
         // m_cached_template and the readiness gate (http_session.cpp) would
         // redirect every .html to loading.html forever; mark the dashboard
