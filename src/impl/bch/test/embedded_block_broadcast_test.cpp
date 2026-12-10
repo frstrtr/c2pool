@@ -92,6 +92,7 @@ int run_one_link_per_peer_checks();    // one_link_per_peer_test.cpp
 int run_coin_peer_pool_checks();        // coin_peer_pool_kat_test.cpp
 int run_coin_pool_driver_checks();      // coin_pool_driver_kat_test.cpp
 int run_explorer_api_checks();         // explorer_api_kat_test.cpp
+int run_stale_report_checks();         // stale_report_kat_test.cpp (#2250)
 int run_best_share_hash_lock_checks(); // best_share_hash_lock_test.cpp
 int run_known_txs_reconstruct_race_checks();   // known_txs_reconstruct_race_test.cpp
 
@@ -231,6 +232,8 @@ int main() {
     // /api/explorer: explorer.py method parity, off = 404, getblock round trip.
     failures += run_explorer_api_checks();
 
+    // #2250: own orphan/DOA report in the stale_info byte of minted shares.
+    failures += run_stale_report_checks();
     // best_share_hash(): the tracker's reader discipline (LTC #2150 port).
     failures += run_best_share_hash_lock_checks();
 
