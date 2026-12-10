@@ -2540,9 +2540,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 out["mint_defer"] = dash::mint::mint_defer_json(
                     deferred_minter->snapshot(), *deferred_ledger_tip, *deferred_ledger_behind);
 
-                // Protocol-floor gauge inputs (v16→v36 crossing). The live accept-floor
-                // is the ratchet output (1700 pre-crossing → 3600 once ≥95% v36-weighted);
-                // advertised is our v36-capability advert.
+                // Protocol-floor gauge inputs. The live accept-floor is the runtime
+                // floor: 1700 on the public sharechain (the ratchet runs only on a best
+                // share of share type >= 36), 3601 on the isolated v36 network.
                 const int64_t live_floor = static_cast<int64_t>(node_ptr->runtime_min_protocol_version());
                 out["min_protocol_version"]     = live_floor;
                 out["cold_min_protocol_version"] = static_cast<int64_t>(dash::SharechainConfig::MINIMUM_PROTOCOL_VERSION);
@@ -2550,9 +2550,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // The active profile's advert: 3600 public (== ADVERTISED_PROTOCOL_VERSION),
                 // 3601 on the private/isolated v36 sharechain (what send_version puts on the wire).
                 out["advertised_protocol_version"] = static_cast<int64_t>(dash::SharechainConfig::share_profile().advertised_protocol_version);
-                // DASH shares are wire-format v16 through the whole crossing (only the
-                // desired-version vote moves 16→36; there is no v36 share FORMAT for
-                // DASH), so the node's live share version is 16 until the floor latches.
+                // The live share version follows the floor: 16 on the public sharechain
+                // (share type 16, floor 1700), 36 on the isolated v36 network (share
+                // type 36, floor 3601 >= 3600).
                 out["live_share_version"] = (live_floor >= static_cast<int64_t>(dash::SharechainConfig::NEW_MINIMUM_PROTOCOL_VERSION)) ? 36 : 16;
 
                 auto guard = node_ptr->read_tracker();
@@ -2972,9 +2972,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
 
             // Seed the cached "live share version" the /v36_status fallback reads
             // when the chain is too short (<10 shares) for version_signaling to run.
-            // Core defaults this to 36 (LTC-family); DASH mines wire-format v16 until
-            // the accept-floor ratchets 1700→3600, so seed from the live floor to
-            // avoid a spurious "v36 active" on an empty/young DASH chain. Once the
+            // Core defaults this to 36 (LTC-family); the public DASH sharechain mines
+            // share type 16 (floor 1700) and the isolated v36 network share type 36
+            // (floor 3601), so seed from the live floor to avoid a spurious "v36
+            // active" on an empty/young public DASH chain. Once the
             // chain matures the stats fn's "live_share_version" drives it. Display-only.
             mi->set_cached_share_version(
                 node_ptr->runtime_min_protocol_version()
