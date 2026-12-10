@@ -2528,6 +2528,19 @@ int run_node(const core::CoinParams& params, bool testnet,
             r["dgb"] = dgb_arr;
             return r;
         });
+        //     The pool's connected peers and the --coin-daemon pin, which
+        //     /api/coin_peers leaves out for a viewer that is not direct local.
+        mi->set_coin_peers_in_use_fn([&coin_p2p, pin = coin_daemon]() {
+            nlohmann::json connected = nlohmann::json::array();
+            if (coin_p2p)
+                for (const auto& row : coin_p2p->rows())
+                    connected.push_back(row.addr);
+            nlohmann::json pinned = nlohmann::json::array();
+            if (!pin.empty())
+                pinned.push_back(pin);
+            return nlohmann::json{{"dgb", {{"connected", std::move(connected)},
+                                           {"pinned", std::move(pinned)}}}};
+        });
 
         // (2) embedded DGB daemon synced height + peer count — /api/spv_progress.
         mi->set_spv_progress_fn([&embedded_coin, &coin_p2p]() {

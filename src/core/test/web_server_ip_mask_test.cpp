@@ -1284,43 +1284,57 @@ TEST(IpMask, MergedBroadcasterStatusMaskedForProxiedViewer)
 // ── /api/coin_peers and /merged_stats ───────────────────────────────────────
 //
 // /api/coin_peers is {"<coin>": ["ip:port", ...]}: the lane's tried coin
-// peers, and on BCH the one connected peer when there is no peer manager.
-// A viewer that is not direct local gets a token per address, the coin keys
-// and list sizes unchanged; a direct local viewer gets the feed as it is.
+// peers, and on BCH the one connected peer when there is no peer manager. It
+// is also the HTTP peer-seed feed remote c2pool nodes fetch. A direct local
+// viewer gets the feed as it is. Any other viewer gets, per coin, the raw
+// "ip:port" entries with a publicly routable IP that are neither connected
+// (inbound or outbound) nor pinned for that coin
+// (core::coin_peer_seeds_for_remote_viewer()).
 // /merged_stats networks.<SYM>.rpc_host (the merged daemon's configured host
 // name or IP) is present only for a direct local viewer.
+//
+// The public test addresses are 11.22.33.x, 44.55.66.77, 45.56.67.78 and
+// 2a01:4f8::10: routable for ::classify_address(), which counts the
+// documentation ranges (203.0.113/24, 2001:db8::/32) as not routable.
 
 namespace {
 
-// The LTC + DOGE feed shape (main_ltc.cpp): bracketed and unbracketed IPv6,
-// a host name and an empty entry among the addresses.
-nlohmann::json ltc_doge_coin_peers()
+// One entry of each kind, under "ltc".
+nlohmann::json mixed_coin_peers()
+{
+    return nlohmann::json{{"ltc", nlohmann::json::array({
+        "44.55.66.77:9333",        // public, connected (inbound, from port 50123)
+        "11.22.33.44:9333",        // public, not in use
+        "45.56.67.78:9333",        // public, pinned (a connect target)
+        "192.168.1.20:9333",       // private LAN
+        "100.64.1.2:9333",         // CGNAT
+        kOnionHost + ":9333",      // onion
+        "127.0.0.1:9333",          // loopback
+        "seed.example.org:9333",   // host name
+    })}};
+}
+
+// The lane's in-use sets for mixed_coin_peers().
+nlohmann::json mixed_in_use()
 {
     return nlohmann::json{
-        {"ltc", nlohmann::json::array({"203.0.113.41:9333", "[2001:db8::43]:9333",
-                                       "seed.example.org:9333", ""})},
-        {"doge", nlohmann::json::array({"203.0.113.42:22556", "2001:db8::44:22556"})},
-    };
+        {"ltc", {{"connected", nlohmann::json::array({"44.55.66.77:50123"})},
+                 {"pinned", nlohmann::json::array({"45.56.67.78:9333"})}}}};
 }
-
-// The BCH feed shape with no peer manager (impl/bch/pool_entrypoint.hpp):
-// the connected peer alone under "bch".
-nlohmann::json bch_connected_peer_feed()
-{
-    return nlohmann::json{{"bch", nlohmann::json::array({"203.0.113.61:8333"})}};
-}
-
-const std::vector<std::string> kFeedRaw{"203.0.113.", "2001:db8", "seed.example.org"};
 
 // One GET of /api/coin_peers on a server of its own: the route answers one
 // request per viewer address in 10 seconds, and every test viewer is
-// 127.0.0.1.
-std::string fetch_coin_peers(const nlohmann::json& feed, const Headers& headers)
+// 127.0.0.1. `in_use` null: no in-use hook wired.
+std::string fetch_coin_peers(const nlohmann::json& feed, const nlohmann::json& in_use,
+                             const Headers& headers)
 {
     net::io_context ioc;
     core::WebServer ws(ioc, "127.0.0.1", 0, false);
     ws.set_stratum_port(0);
-    ws.get_mining_interface()->set_coin_peers_fn([feed] { return feed; });
+    auto* mi = ws.get_mining_interface();
+    mi->set_coin_peers_fn([feed] { return feed; });
+    if (!in_use.is_null())
+        mi->set_coin_peers_in_use_fn([in_use] { return in_use; });
     ws.start();
     return fetch(ws.bound_port(), "/api/coin_peers", headers);
 }
@@ -1377,76 +1391,157 @@ void expect_merged_stats_rule(const std::string& host)
 
 }  // namespace
 
-// /api/coin_peers over real HTTP: a proxied viewer gets a token for every
-// address of every coin list; the keys and list sizes are those of the feed.
-TEST(IpMask, CoinPeersMaskedForProxiedViewer)
+// Over HTTP: a proxied viewer (a remote c2pool node fetching seeds) gets
+// exactly the public peer this node does not use; the connected, pinned,
+// LAN, CGNAT, onion, loopback and host name entries are left out. A direct
+// local viewer gets every entry.
+TEST(IpMask, CoinPeerSeedsServeOnlyUnusedPublicPeers)
 {
-    const std::string body = fetch_coin_peers(ltc_doge_coin_peers(), kProxied);
-    expect_no_raw(body, kFeedRaw);
+    const std::string body = fetch_coin_peers(mixed_coin_peers(), mixed_in_use(), kProxied);
+    EXPECT_EQ(nlohmann::json::parse(body),
+              (nlohmann::json{{"ltc", nlohmann::json::array({"11.22.33.44:9333"})}}))
+        << body;
+    for (const char* left_out : {"44.55.66.77", "45.56.67.78", "192.168.", "100.64.", ".onion",
+                                 "127.0.0.1", "seed.example.org"})
+        EXPECT_EQ(body.find(left_out), std::string::npos) << left_out << " in " << body;
 
-    const auto j = nlohmann::json::parse(body);
-    EXPECT_EQ(keys(j), (std::set<std::string>{"doge", "ltc"})) << body;
-    ASSERT_EQ(j["ltc"].size(), 4u) << body;
-    ASSERT_EQ(j["doge"].size(), 2u) << body;
-    EXPECT_EQ(j["ltc"][0], core::mask_ip_endpoint("203.0.113.41"));
-    EXPECT_EQ(j["ltc"][1], core::mask_ip_endpoint("2001:db8::43"));
-    EXPECT_TRUE(is_token(j["ltc"][2].get<std::string>())) << body;   // the host name
-    EXPECT_EQ(j["ltc"][3], "");
-    EXPECT_EQ(j["doge"][0], core::mask_ip_endpoint("203.0.113.42"));
-    EXPECT_EQ(j["doge"][1], core::mask_ip_endpoint("2001:db8::44"));
-    for (const char* coin : {"ltc", "doge"})
-        for (const auto& e : j[coin])
-            EXPECT_TRUE(e.get<std::string>().empty() || is_token(e.get<std::string>())) << e.dump();
+    const std::string local = fetch_coin_peers(mixed_coin_peers(), mixed_in_use(), {});
+    EXPECT_EQ(nlohmann::json::parse(local), mixed_coin_peers()) << local;
 }
 
-TEST(IpMask, CoinPeersRawForDirectLocalViewer)
+// Nothing passes: every coin key stays, with an empty array, the shape the
+// seed client reads. With no in-use hook wired the peers in use are not
+// known and every list is empty.
+TEST(IpMask, CoinPeerSeedsAllFilteredKeepTheShape)
 {
-    const std::string body = fetch_coin_peers(ltc_doge_coin_peers(), {});
-    EXPECT_NE(body.find("203.0.113.41:9333"), std::string::npos) << body;
-    EXPECT_EQ(nlohmann::json::parse(body), ltc_doge_coin_peers()) << body;
+    const nlohmann::json feed{
+        {"ltc", nlohmann::json::array({"192.168.1.20:9333", "127.0.0.1:9333",
+                                       "seed.example.org:9333"})},
+        {"doge", nlohmann::json::array({"44.55.66.77:22556"})},
+    };
+    const nlohmann::json in_use{
+        {"doge", {{"connected", nlohmann::json::array({"44.55.66.77:22556"})}}}};
+    const nlohmann::json empty{{"ltc", nlohmann::json::array()},
+                               {"doge", nlohmann::json::array()}};
+    const std::string body = fetch_coin_peers(feed, in_use, kProxied);
+    EXPECT_EQ(nlohmann::json::parse(body), empty) << body;
+    EXPECT_EQ(core::coin_peer_seeds_for_remote_viewer(feed, in_use), empty);
+
+    EXPECT_EQ(nlohmann::json::parse(fetch_coin_peers(mixed_coin_peers(), nullptr, kProxied)),
+              (nlohmann::json{{"ltc", nlohmann::json::array()}}));
+
+    // A coin value that is not an array: an empty array. A feed that is not
+    // an object: {}.
+    EXPECT_EQ(core::coin_peer_seeds_for_remote_viewer(
+                  nlohmann::json{{"ltc", "11.22.33.44:9333"}}, nlohmann::json::object()),
+              (nlohmann::json{{"ltc", nlohmann::json::array()}}));
+    EXPECT_EQ(core::coin_peer_seeds_for_remote_viewer(
+                  nlohmann::json::array({"11.22.33.44:9333"}), nlohmann::json::object()),
+              nlohmann::json::object());
 }
 
-// The BCH feed with no peer manager: the connected peer follows the same
-// rule at the route.
-TEST(IpMask, CoinPeersBchConnectedPeerMaskedForProxiedViewer)
+// BCH with no peer manager lists daemon.connected_peer() in its feed, and
+// the lane reports it as connected (impl/bch/pool_entrypoint.hpp): a proxied
+// viewer never gets it, alone or among other peers. A direct local viewer
+// does.
+TEST(IpMask, CoinPeerSeedsNeverServeTheBchConnectedPeer)
 {
-    const std::string body = fetch_coin_peers(bch_connected_peer_feed(), kProxied);
-    expect_no_raw(body, kFeedRaw);
-    const auto j = nlohmann::json::parse(body);
-    ASSERT_EQ(j["bch"].size(), 1u) << body;
-    EXPECT_EQ(j["bch"][0], core::mask_ip_endpoint("203.0.113.61"));
+    const nlohmann::json in_use{
+        {"bch", {{"connected", nlohmann::json::array({"11.22.33.61:8333"})},
+                 {"pinned", nlohmann::json::array()}}}};
+    const nlohmann::json alone{{"bch", nlohmann::json::array({"11.22.33.61:8333"})}};
+    EXPECT_EQ(nlohmann::json::parse(fetch_coin_peers(alone, in_use, kProxied)),
+              (nlohmann::json{{"bch", nlohmann::json::array()}}));
+    EXPECT_EQ(nlohmann::json::parse(fetch_coin_peers(alone, in_use, {})), alone);
 
-    const std::string local_body = fetch_coin_peers(bch_connected_peer_feed(), {});
-    EXPECT_NE(local_body.find("203.0.113.61:8333"), std::string::npos) << local_body;
-    EXPECT_EQ(nlohmann::json::parse(local_body), bch_connected_peer_feed()) << local_body;
+    const nlohmann::json among{
+        {"bch", nlohmann::json::array({"11.22.33.62:8333", "11.22.33.61:8333"})}};
+    const std::string body = fetch_coin_peers(among, in_use, kProxied);
+    EXPECT_EQ(body.find("11.22.33.61"), std::string::npos) << body;
+    EXPECT_EQ(nlohmann::json::parse(body),
+              (nlohmann::json{{"bch", nlohmann::json::array({"11.22.33.62:8333"})}}));
 }
 
-// The default argument is the masked view; entries that are not strings
-// follow the coin peer row rule; the "one request in 10 seconds" answer and
-// the empty object of a node with no feed are the same for every viewer.
-TEST(IpMask, CoinPeersDefaultIsMaskedAndOtherShapesFollowTheRowRule)
+// The seed rule entry by entry: an entry is kept only as "ip:port" with a
+// publicly routable IP (::classify_address()). The in-use sets match by IP,
+// on any port and in any written form, for their own coin only.
+TEST(IpMask, CoinPeerSeedRuleTable)
+{
+    struct Row
+    {
+        std::string entry;
+        bool kept;
+    };
+    const std::vector<Row> table{
+        {"11.22.33.44:9333", true},
+        {"[2a01:4f8::10]:9333", true},
+        {"2a01:4f8::10:9333", true},         // NetService::to_string() of IPv6
+        {"::ffff:11.22.33.45:9333", true},   // IPv4-mapped
+        {"11.22.33.44", false},              // no port
+        {"11.22.33.44:0", false},
+        {"10.1.2.3:9333", false},
+        {"172.16.5.4:9333", false},
+        {"172.31.255.1:9333", false},
+        {"192.168.1.20:9333", false},
+        {"[fc00::1]:9333", false},
+        {"[fd12::1]:9333", false},
+        {"169.254.1.1:9333", false},
+        {"[fe80::1]:9333", false},
+        {"100.64.1.2:9333", false},
+        {"100.127.255.254:9333", false},
+        {"127.0.0.1:9333", false},
+        {"[::1]:9333", false},
+        {"::ffff:127.0.0.1:9333", false},
+        {"0.0.0.0:9333", false},
+        {"[::]:9333", false},
+        {"224.0.0.1:9333", false},
+        {"[ff02::1]:9333", false},
+        {"240.0.0.1:9333", false},
+        {"255.255.255.255:9333", false},
+        {"203.0.113.7:9333", false},         // documentation
+        {"[2001:db8::5]:9333", false},       // documentation
+        {"198.18.0.1:9333", false},          // benchmark
+        {kOnionHost + ":9333", false},
+        {kI2pHost + ":0", false},
+        {"seed.example.org:9333", false},
+        {"", false},
+        {"h:abcd1234", false},
+    };
+    for (const auto& r : table) {
+        const nlohmann::json out = core::coin_peer_seeds_for_remote_viewer(
+            nlohmann::json{{"ltc", nlohmann::json::array({r.entry})}}, nlohmann::json::object());
+        const nlohmann::json want =
+            r.kept ? nlohmann::json::array({r.entry}) : nlohmann::json::array();
+        EXPECT_EQ(out, (nlohmann::json{{"ltc", want}})) << r.entry;
+    }
+
+    const nlohmann::json feed{
+        {"ltc", nlohmann::json::array({"11.22.33.44:9333", "2a01:4f8::10:9333",
+                                       "11.22.33.46:9333"})},
+        {"doge", nlohmann::json::array({"11.22.33.44:22556"})},
+    };
+    const nlohmann::json in_use{
+        {"ltc", {{"connected", nlohmann::json::array({"11.22.33.44:61000",
+                                                      "[2a01:4f8:0:0::10]:9333"})},
+                 {"pinned", nlohmann::json::array({"seed.example.org:9333", 7})}}}};
+    EXPECT_EQ(core::coin_peer_seeds_for_remote_viewer(feed, in_use),
+              (nlohmann::json{{"ltc", nlohmann::json::array({"11.22.33.46:9333"})},
+                              {"doge", nlohmann::json::array({"11.22.33.44:22556"})}}));
+}
+
+// rest_coin_peers(): the default argument is the filtered view; the "one
+// request in 10 seconds" answer and the empty object of a node with no feed
+// are the same for every viewer.
+TEST(IpMask, CoinPeerSeedsDefaultIsFilteredAndRateLimitIsKept)
 {
     MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
                        c2pool::address::Blockchain::LITECOIN);
-    mi.set_coin_peers_fn([] {
-        return nlohmann::json{
-            {"bch", nlohmann::json::array({"203.0.113.61:8333",
-                                           {{"addr", "203.0.113.62:8333"}, {"height", 900000}}})},
-            {"note", "203.0.113.63:8333"},
-        };
-    });
+    mi.set_coin_peers_fn([] { return mixed_coin_peers(); });
+    mi.set_coin_peers_in_use_fn([] { return mixed_in_use(); });
     const auto def = mi.rest_coin_peers("198.51.100.1");
-    expect_no_raw(def.dump(), {"203.0.113."});
-    EXPECT_EQ(def["bch"][0], core::mask_ip_endpoint("203.0.113.61"));
-    EXPECT_EQ(def["bch"][1]["addr"], core::mask_ip_endpoint("203.0.113.62"));
-    EXPECT_EQ(def["bch"][1]["height"], 900000);
-    EXPECT_EQ(def["note"], core::mask_ip_endpoint("203.0.113.63"));
-
+    EXPECT_EQ(def, (nlohmann::json{{"ltc", nlohmann::json::array({"11.22.33.44:9333"})}}));
     EXPECT_EQ(mi.rest_coin_peers("198.51.100.2", /*reveal_ips=*/false), def);
-    const auto raw = mi.rest_coin_peers("198.51.100.3", /*reveal_ips=*/true);
-    EXPECT_EQ(raw["bch"][0], "203.0.113.61:8333");
-    EXPECT_EQ(raw["bch"][1]["addr"], "203.0.113.62:8333");
-    EXPECT_EQ(raw["note"], "203.0.113.63:8333");
+    EXPECT_EQ(mi.rest_coin_peers("198.51.100.3", /*reveal_ips=*/true), mixed_coin_peers());
 
     // A second request of one viewer address within 10 seconds.
     const auto again = mi.rest_coin_peers("198.51.100.3", /*reveal_ips=*/true);

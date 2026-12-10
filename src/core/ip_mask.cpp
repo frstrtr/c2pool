@@ -185,4 +185,19 @@ std::string mask_coin_peer_endpoint(std::string_view endpoint)
                               ip ? *ip : parse_host_port(endpoint).host);
 }
 
+std::optional<CoinPeerIp> coin_peer_endpoint_ip(std::string_view endpoint)
+{
+    if (const auto before_port = unbracketed_ipv6_before_port(endpoint)) {
+        const auto ip = canonical_ip(*before_port);
+        if (!ip)
+            return std::nullopt;
+        return CoinPeerIp{*ip, parse_port_str(endpoint.substr(before_port->size() + 1))};
+    }
+    const HostPort hp = parse_host_port(endpoint);
+    const auto ip = canonical_ip(hp.host);
+    if (!ip)
+        return std::nullopt;
+    return CoinPeerIp{*ip, hp.port};
+}
+
 }  // namespace core

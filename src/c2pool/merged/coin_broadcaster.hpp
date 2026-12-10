@@ -478,6 +478,26 @@ public:
         return std::nullopt;
     }
 
+    /// The coin peers this broadcaster uses (/api/coin_peers in-use sets):
+    /// "connected", every slot now (the broadcaster makes outbound
+    /// connections only); "pinned", the local daemon and the connect-only
+    /// peers, connected or not.
+    nlohmann::json peers_in_use() const
+    {
+        nlohmann::json connected = nlohmann::json::array();
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (const auto& [key, peer] : m_peers)
+                connected.push_back(key);
+        }
+        nlohmann::json pinned = nlohmann::json::array();
+        if (m_local_daemon)
+            pinned.push_back(m_local_daemon->to_string());
+        for (const auto& addr : m_peer_manager.config().connect_only)
+            pinned.push_back(addr.to_string());
+        return nlohmann::json{{"connected", std::move(connected)}, {"pinned", std::move(pinned)}};
+    }
+
     int connected_count() const
     {
         std::lock_guard<std::mutex> lock(m_mutex);

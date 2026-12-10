@@ -1187,8 +1187,10 @@ void HttpSession::process_request()
                 }
 
                 // ── Coin peer sharing (public, rate-limited) ──────────────
-                // Raw peer addresses only for a direct local viewer; any other
-                // viewer gets a core::mask_ip_endpoint() token per address.
+                // The full feed only for a direct local viewer; any other
+                // viewer (remote seed fetchers too) gets the publicly routable
+                // "ip:port" entries this node does not use now
+                // (core::coin_peer_seeds_for_remote_viewer).
                 else if (target == "/api/coin_peers") {
                     auto remote_ip = socket_.remote_endpoint().address().to_string();
                     auto result = mining_interface_->rest_coin_peers(remote_ip, is_direct_local());

@@ -13,6 +13,7 @@
 #include "address_utils.hpp"
 #include "coin_registry.hpp"
 #include "ip_mask.hpp"
+#include "netaddress.hpp"   // ::is_routable (/api/coin_peers seed rule)
 #include "socket.hpp"
 
 // Real coin daemon access (optional - only active when set_coin_node() is called)
@@ -8431,31 +8432,21 @@ nlohmann::json MiningInterface::rest_coin_peers(const std::string& remote_ip, bo
     if (reveal_ips)
         return feed;   // direct local viewer: the lane's feed as it is
 
-    // Any other viewer: {"<coin>": ["ip:port", ...]} keeps its keys and list
-    // sizes. Every string of the feed is a peer address and becomes its token
-    // ("" is kept); a value that is not a string follows the coin peer row rule.
-    const auto mask_entry = [](nlohmann::json& entry) {
-        if (!entry.is_string()) {
-            core::mask_coin_peer_rows(entry);
-            return;
-        }
-        const std::string address = entry.get<std::string>();
-        if (!address.empty())
-            entry = core::mask_ip_endpoint(address);
-    };
-    if (!feed.is_object()) {
-        mask_entry(feed);
-        return feed;
+    // Any other viewer, a remote c2pool node fetching seeds included: the
+    // publicly routable "ip:port" entries this node does not use now. With no
+    // in-use hook the peers in use are not known: every list is empty.
+    nlohmann::json in_use;   // null: the peers in use are not known
+    if (m_coin_peers_in_use_fn) {
+        try { in_use = m_coin_peers_in_use_fn(); } catch (...) { in_use = nullptr; }
     }
-    for (auto& list : feed) {
-        if (!list.is_array()) {
-            mask_entry(list);
-            continue;
-        }
-        for (auto& entry : list)
-            mask_entry(entry);
+    if (!in_use.is_object()) {
+        nlohmann::json none = nlohmann::json::object();
+        if (feed.is_object())
+            for (auto it = feed.begin(); it != feed.end(); ++it)
+                none[it.key()] = nlohmann::json::array();
+        return none;
     }
-    return feed;
+    return core::coin_peer_seeds_for_remote_viewer(feed, in_use);
 }
 
 namespace {
@@ -12199,6 +12190,63 @@ void mask_coin_peer_rows(nlohmann::json& rows)
         else
             mask_coin_peer_value(row, false);
     }
+}
+
+namespace {
+
+// The IP hosts of in_use[coin][set] (canonical text); entries that are not
+// IP endpoints (a host name pin) match no feed entry.
+std::set<std::string> coin_peer_in_use_ips(const nlohmann::json& in_use, const std::string& coin,
+                                           const char* set)
+{
+    std::set<std::string> ips;
+    const auto c = in_use.find(coin);
+    if (c == in_use.end() || !c->is_object())
+        return ips;
+    const auto list = c->find(set);
+    if (list == c->end() || !list->is_array())
+        return ips;
+    for (const auto& e : *list)
+        if (e.is_string())
+            if (const auto ip = core::coin_peer_endpoint_ip(e.get<std::string>()))
+                ips.insert(ip->ip);
+    return ips;
+}
+
+}  // namespace
+
+nlohmann::json coin_peer_seeds_for_remote_viewer(const nlohmann::json& feed,
+                                                 const nlohmann::json& in_use)
+{
+    nlohmann::json out = nlohmann::json::object();
+    if (!feed.is_object())
+        return out;
+    for (auto it = feed.begin(); it != feed.end(); ++it) {
+        const auto connected = coin_peer_in_use_ips(in_use, it.key(), "connected");
+        const auto pinned = coin_peer_in_use_ips(in_use, it.key(), "pinned");
+        nlohmann::json seeds = nlohmann::json::array();
+        if (!it.value().is_array()) {
+            out[it.key()] = std::move(seeds);
+            continue;
+        }
+        for (const auto& e : it.value()) {
+            if (!e.is_string())
+                continue;
+            const std::string entry = e.get<std::string>();
+            const auto ip = core::coin_peer_endpoint_ip(entry);
+            if (!ip || !ip->port)
+                continue;   // not "ip:port"
+            if (!::is_routable(ip->ip))
+                continue;   // not publicly routable
+            if (connected.count(ip->ip) != 0)
+                continue;   // connected now, inbound or outbound
+            if (pinned.count(ip->ip) != 0)
+                continue;   // a pinned or connect target
+            seeds.push_back(entry);
+        }
+        out[it.key()] = std::move(seeds);
+    }
+    return out;
 }
 
 // ── Embedded coin header-sync merge (dashboard telemetry only) ──────────────

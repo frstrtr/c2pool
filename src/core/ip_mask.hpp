@@ -3,6 +3,8 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -59,5 +61,19 @@ bool is_ip_endpoint(std::string_view s);
 /// address with no port whose last group is decimal after a "::" earlier in
 /// the address ("2001:db8::5:9999" meant as an address) is read as "v6:port".
 std::string mask_coin_peer_endpoint(std::string_view endpoint);
+
+/// The IP host of a coin peer endpoint, read as mask_coin_peer_endpoint()
+/// reads it ("ip", "ip:port", "[v6]:port", unbracketed "v6:port" first), in
+/// canonical text (an IPv4-mapped address as its IPv4 address), and its port
+/// (nullopt when there is none or it is not in 1..65535).
+struct CoinPeerIp
+{
+    std::string             ip;
+    std::optional<uint16_t> port;
+};
+/// nullopt when the host is not an IP literal: a host name, an onion or I2P
+/// endpoint, "", a token. Address classes: ::classify_address()
+/// (core/netaddress.hpp).
+std::optional<CoinPeerIp> coin_peer_endpoint_ip(std::string_view endpoint);
 
 }  // namespace core
