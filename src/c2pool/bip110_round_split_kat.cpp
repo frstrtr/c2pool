@@ -1031,8 +1031,9 @@ void queue_rules()
         rs_expect("[23k] a queue made without a timing runs on those values",
                   q->timing().settle == T::kSettle && q->timing().settle_max == T::kSettleMax
                     && q->timing().retry == T::kRetry && q->timing().busy_tries == T::kBusyTries);
+        const qst::RoundReport probe{};   // built outside noexcept(): only the calls are checked
         rs_expect("[23h] report() and drain_now() are noexcept",
-                  noexcept(q->report(qst::RoundReport{})) && noexcept(q->drain_now()));
+                  noexcept(q->report(probe)) && noexcept(q->drain_now()));
     }
 
     {   // a: report appends and posts the arm
