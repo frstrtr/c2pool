@@ -242,7 +242,7 @@ struct Reference {
 
 /// One run of a scenario: a node, a ratchet preloaded ACTIVATED, the entry,
 /// and the reference fed the same samples.
-struct Run {
+struct Sim {
     std::unique_ptr<RNode> node = std::make_unique<RNode>();
     std::string path;
     std::shared_ptr<btc::AutoRatchet> ratchet;
@@ -252,12 +252,12 @@ struct Run {
     std::vector<btc::RatchetState> states;   // after each sample
     std::vector<int64_t> ref_counts;         // after each sample
 
-    explicit Run(int32_t preload)
+    explicit Sim(int32_t preload)
         : path(temp_path("run")), ratchet(activated(path, preload))
     {
         entry = std::make_shared<Entry>(*node, ratchet, deferred.fn());
     }
-    ~Run() { std::remove(path.c_str()); }
+    ~Sim() { std::remove(path.c_str()); }
 
     void mark()
     {
@@ -282,7 +282,7 @@ struct Run {
     }
 };
 
-using Scenario = std::function<void(Run&)>;
+using Scenario = std::function<void(Sim&)>;
 
 /// For every count still owed (1 .. the reference's final count + 1), the
 /// ratchet reaches CONFIRMED at the sample where the reference's count reaches
@@ -292,12 +292,12 @@ void expect_follows_the_reference(const Scenario& s)
 {
     int64_t final_count = 0;
     {
-        Run dry(1);
+        Sim dry(1);
         s(dry);
         final_count = dry.ref_counts.empty() ? 0 : dry.ref_counts.back();
     }
     for (int64_t owed = 1; owed <= final_count + 1; ++owed) {
-        Run r(confirmation_window() - static_cast<int32_t>(owed));
+        Sim r(confirmation_window() - static_cast<int32_t>(owed));
         s(r);
         int at = -1, ref_at = -1;
         for (size_t i = 0; i < r.states.size(); ++i)
@@ -375,7 +375,7 @@ std::string impl_btc_dir()
 TEST(BtcRatchetEntry, TipOnlySequenceMatchesTheOracle)
 {
     QuietLog quiet;
-    expect_follows_the_reference([](Run& r) {
+    expect_follows_the_reference([](Sim& r) {
         uint256 tip = r.node->grow(uint256(), 1, 10);
         r.node->best(tip);
         r.tick();
@@ -402,7 +402,7 @@ TEST(BtcRatchetEntry, TipOnlySequenceMatchesTheOracle)
 TEST(BtcRatchetEntry, AStaleJobPrevCountsOnce)
 {
     QuietLog quiet;
-    expect_follows_the_reference([](Run& r) {
+    expect_follows_the_reference([](Sim& r) {
         const uint256 tip = r.node->grow(uint256(), 1, 12);
         r.node->best(tip);
         r.tick();
@@ -412,7 +412,7 @@ TEST(BtcRatchetEntry, AStaleJobPrevCountsOnce)
         r.tick();
         r.job(H(8));
     });
-    Run r(confirmation_window() - 2);
+    Sim r(confirmation_window() - 2);
     const uint256 tip = r.node->grow(uint256(), 1, 12);
     r.node->best(tip);
     r.tick();
@@ -431,7 +431,7 @@ TEST(BtcRatchetEntry, APrunedPlateauStillAdvances)
     QuietLog quiet;
     const uint64_t cl = btc::PoolConfig::chain_length();
     const int cycles = 4;
-    Run r(confirmation_window() - cycles);
+    Sim r(confirmation_window() - cycles);
     uint256 tip = r.node->grow(uint256(), 1, 2 * cl + 11);
     r.node->best(tip);
     r.tick();
@@ -460,7 +460,7 @@ TEST(BtcRatchetEntry, AStaleCallStepsNothing)
 {
     QuietLog quiet;
     const uint64_t cl = btc::PoolConfig::chain_length();
-    Run r(1);
+    Sim r(1);
     const uint256 old_top = r.node->grow(uint256(), 1, cl, /*vote=*/35);   // a full window voting 35
     const uint256 tip = r.node->grow(old_top, cl + 1, cl, /*vote=*/36);   // the best's window votes 36
     r.node->best(tip);
@@ -476,7 +476,7 @@ TEST(BtcRatchetEntry, AStaleCallStepsNothing)
 TEST(BtcRatchetEntry, ABestOnAnotherBranchFollowsTheOracle)
 {
     QuietLog quiet;
-    expect_follows_the_reference([](Run& r) {
+    expect_follows_the_reference([](Sim& r) {
         const uint256 base = r.node->grow(uint256(), 1, 10);
         const uint256 a = r.node->grow(base, 100, 3);    // depth 13
         const uint256 b = r.node->grow(base, 200, 5);    // depth 15
@@ -499,7 +499,7 @@ TEST(BtcRatchetEntry, ABestOnAnotherBranchFollowsTheOracle)
 TEST(BtcRatchetEntry, ANonMiningNodeStepsOnBestChange)
 {
     QuietLog quiet;
-    expect_follows_the_reference([](Run& r) {
+    expect_follows_the_reference([](Sim& r) {
         uint256 tip = r.node->grow(uint256(), 1, 10);
         r.node->best(tip);
         r.tick();
@@ -517,7 +517,7 @@ TEST(BtcRatchetEntry, ANonMiningNodeStepsOnBestChange)
 TEST(BtcRatchetEntry, AStaleJobOnAnAbandonedForkStepsNothing)
 {
     QuietLog quiet;
-    expect_follows_the_reference([](Run& r) {
+    expect_follows_the_reference([](Sim& r) {
         const uint256 base = r.node->grow(uint256(), 1, 10);
         const uint256 x = r.node->grow(base, 100, 3);    // depth 13
         const uint256 y = r.node->grow(base, 200, 4);    // depth 14
@@ -540,7 +540,7 @@ TEST(BtcRatchetEntry, ANonMiningNodeOnThePrunePlateauStillConfirms)
     QuietLog quiet;
     const uint64_t cl = btc::PoolConfig::chain_length();
     const int cycles = 5;
-    Run r(confirmation_window() - cycles);
+    Sim r(confirmation_window() - cycles);
     uint256 tip = r.node->grow(uint256(), 1, 2 * cl + 10);
     r.node->best(tip);
     r.tick();
@@ -563,7 +563,7 @@ TEST(BtcRatchetEntry, ANonMiningNodeOnThePrunePlateauStillConfirms)
 TEST(BtcRatchetEntry, ASiblingAtTheSameHeightAddsNothing)
 {
     QuietLog quiet;
-    expect_follows_the_reference([](Run& r) {
+    expect_follows_the_reference([](Sim& r) {
         const uint256 base = r.node->grow(uint256(), 1, 10);
         const uint256 x = r.node->grow(base, 100, 2);
         const uint256 y = r.node->grow(base, 200, 2);
@@ -622,7 +622,7 @@ TEST(BtcRatchetEntry, ARestartKeepsTheSavedCountAndCountsNothingOnItsFirstCall)
 TEST(BtcRatchetEntry, TheBestRevertsToItsParentThenAChild)
 {
     QuietLog quiet;
-    expect_follows_the_reference([](Run& r) {
+    expect_follows_the_reference([](Sim& r) {
         const uint256 parent = r.node->grow(uint256(), 1, 10);
         r.node->add(H(11), parent);
         r.node->best(H(11));
@@ -676,7 +676,7 @@ TEST(BtcRatchetEntry, SubmitUsesTheJobsFrozenPair)
 TEST(BtcRatchetEntry, ASkippedTickIsTakenOnTheNextOpportunity)
 {
     QuietLog quiet;
-    Run r(confirmation_window() - 1);
+    Sim r(confirmation_window() - 1);
     uint256 tip = r.node->grow(uint256(), 1, 10);
     r.node->best(tip);
     r.tick();
@@ -701,7 +701,7 @@ TEST(BtcRatchetEntry, ASkippedTickIsTakenOnTheNextOpportunity)
 TEST(BtcRatchetEntry, ABusyRetryArmsAgainUntilTheTrackerIsFree)
 {
     QuietLog quiet;
-    Run r(confirmation_window() - 1);
+    Sim r(confirmation_window() - 1);
     uint256 tip = r.node->grow(uint256(), 1, 10);
     r.node->best(tip);
     r.tick();
@@ -727,7 +727,7 @@ TEST(BtcRatchetEntry, ABusyRetryArmsAgainUntilTheTrackerIsFree)
 TEST(BtcRatchetEntry, ASkippedPostPruneSampleIsNotLost)
 {
     QuietLog quiet;
-    Run r(confirmation_window() - 1);
+    Sim r(confirmation_window() - 1);
     uint256 tip = r.node->grow(uint256(), 1, 12);
     r.node->best(tip);
     r.tick();                                            // depth 12
@@ -746,7 +746,7 @@ TEST(BtcRatchetEntry, ASkippedPostPruneSampleIsNotLost)
 TEST(BtcRatchetEntry, AJobStepTakesTheOwedSample)
 {
     QuietLog quiet;
-    Run r(confirmation_window() - 1);
+    Sim r(confirmation_window() - 1);
     uint256 tip = r.node->grow(uint256(), 1, 10);
     r.node->best(tip);
     r.tick();
@@ -769,7 +769,7 @@ TEST(BtcRatchetEntry, AJobStepTakesTheOwedSample)
 TEST(BtcRatchetEntry, AFailedGuardStepsNothing)
 {
     QuietLog quiet;
-    Run r(confirmation_window() - 1);
+    Sim r(confirmation_window() - 1);
     uint256 tip = r.node->grow(uint256(), 1, 10);
     r.node->best(tip);
     r.tick();
@@ -792,7 +792,7 @@ TEST(BtcRatchetEntry, AFailedGuardStepsNothing)
 TEST(BtcRatchetEntry, TheDashboardReadsStepNothing)
 {
     QuietLog quiet;
-    Run r(confirmation_window() - 1);
+    Sim r(confirmation_window() - 1);
     EXPECT_EQ(r.entry->read(), Pair(36, 36)) << "ACTIVATED mints the target";
     uint256 tip = r.node->grow(uint256(), 1, 10);
     r.node->best(tip);
@@ -817,7 +817,7 @@ TEST(BtcRatchetEntry, TwoJobThreadsAndTheTickCountEachHeightOnce)
     QuietLog quiet;
     constexpr uint64_t kShares = 200;
     for (const int32_t extra : {0, 1}) {
-        Run r(confirmation_window() - static_cast<int32_t>(kShares) - extra);
+        Sim r(confirmation_window() - static_cast<int32_t>(kShares) - extra);
         uint256 tip = r.node->grow(uint256(), 1, 10);
         r.node->best(tip);
         r.tick();
