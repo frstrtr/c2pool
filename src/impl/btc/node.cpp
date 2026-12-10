@@ -549,7 +549,7 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
     // acquired we must NOT release until all m_tracker.chain mutations are done:
     // the prior code released here and ran the body lock-free, letting the
     // compute-thread clean_tracker() exclusive prune (drop_tails) free chain nodes
-    // mid-mutation -> SIGSEGV (kr1z1s LTC/DGB). Released just before run_think().
+    // mid-mutation -> SIGSEGV (seen on LTC/DGB). Released just before run_think().
     std::unique_lock lock(m_tracker_mutex, std::try_to_lock);
     if (!lock.owns_lock()) {
         // ── Backpressure (V36 livelock defense-in-depth) ──────────────
@@ -842,7 +842,7 @@ std::vector<btc::ShareType> NodeImpl::handle_get_share(std::vector<uint256> hash
         // large fraction of the time on a big chain under the fold self-check),
         // EVERY ancestor request got an empty "success", and a requesting
         // python p2pool peer that had us as its only/primary peer re-requested
-        // the same parent forever and never converged (kr1z1s desync, 2026-09).
+        // the same parent forever and never converged (an operator report).
         // Serve the request from the immutable LevelDB history instead — no
         // tracker lock needed. The peer gets real shares and fills its gap.
         static int defer_log = 0;
@@ -1302,7 +1302,7 @@ void NodeImpl::notify_local_share(const uint256& share_hash)
     // Both the chain.contains() read AND attempt_verify() run UNDER the tracker
     // lock (mirrors LTC f445db8e). A bare m_tracker.chain.contains() here (the
     // prior code) raced the compute-thread clean_tracker() exclusive prune freeing
-    // chain nodes -> SIGSEGV (kr1z1s LTC/DGB). try_to_lock keeps the IO thread
+    // chain nodes -> SIGSEGV (seen on LTC/DGB). try_to_lock keeps the IO thread
     // non-blocking; if think()/clean holds the lock we skip the inline verify —
     // the share is already in-chain and run_think() below will score it next cycle.
     {
