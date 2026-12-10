@@ -31,6 +31,7 @@
 #include <impl/dgb/share_tracker.hpp>
 #include <impl/dgb/coin/block.hpp>
 
+#include <core/netaddress.hpp>
 #include <core/pack.hpp>
 #include <core/uint256.hpp>
 
@@ -93,7 +94,9 @@ constexpr int kCl = 400;
 
 // Reference: p2pool-merged-v36 3c96a793 data.py AutoRatchet on (depth of the
 // best at the call) samples, for a chain whose every share is V36 and votes
-// 36 (vote and share 100%, the tail guard passes):
+// 36 (vote and share 100%, the tail guard passes) and whose YES-votes come
+// from two origins (Sim::add), so the #920 origin gate passes at the same
+// sample:
 //   VOTING, full window (depth >= CL): ACTIVATED, count = max(0, depth - CL),
 //     last_seen = depth; CONFIRMED at once when count >= 2*CL; saved.
 //   ACTIVATED: if last_seen is set and depth > last_seen: count += depth -
@@ -179,6 +182,13 @@ std::string state_path(const char* tag)
 struct Sim {
     TestnetScope net;
     QuietLog quiet;
+    // Two origins (#920, auto_ratchet_origin.hpp): every other share came
+    // from `peer`, stamped after this run's start (live_since); the rest were
+    // minted here. A window of two or more shares holds both.
+    const NetService peer{"203.0.113.7", 5024};
+    const uint32_t live = static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count() + 3600);
     std::string path;
     dgb::ShareTracker tracker;
     dgb_test::RatchetTestNode node{tracker};
@@ -214,6 +224,10 @@ struct Sim {
             s->m_max_bits = 0x1e0fffff;
             s->m_timestamp = 1790000000u + 15u * static_cast<uint32_t>(next_id);
             s->m_absheight = static_cast<uint32_t>(next_id);
+            if (next_id % 2) {
+                s->peer_addr = peer;
+                s->m_timestamp = live + 15u * static_cast<uint32_t>(next_id);
+            }
         };
         if (v36) {
             auto* s = new dgb::MergedMiningShare(h, prev);
