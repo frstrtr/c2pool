@@ -295,3 +295,31 @@ TEST(DgbMainWiring, AMisbehavingCoinPeerIsDropped)
     EXPECT_EQ(s.find("header_opts.connection_generation"), std::string::npos)
         << "one score for every pooled peer";
 }
+
+// The sharechain window marks the stratum workers' shares as this node's: the
+// worker list is read before the tracker lock (the two locks never nest), each
+// login is read with the running network's acceptance, and a share's miner is
+// written by the same label the addresses are.
+TEST(DgbMainWiring, TheWindowMarksTheStratumWorkersAsThisNodes)
+{
+    const std::string s = main_src();
+    ASSERT_FALSE(s.empty()) << DGB_MAIN_SRC;
+    const auto fn = s.find("mi->set_sharechain_window_fn([&p2p_node, mi, own = dgb::address_acceptance(testnet, regtest)]()");
+    ASSERT_NE(fn, std::string::npos);
+    const auto end = s.find("            return result;\n        });", fn);
+    ASSERT_NE(end, std::string::npos);
+    const std::string body = s.substr(fn, end - fn);
+
+    const auto workers = body.find("for (const auto& [session, worker] : mi->get_stratum_workers())");
+    const auto guard = body.find("auto guard = p2p_node.read_tracker();");
+    ASSERT_NE(workers, std::string::npos) << "the window does not read the stratum workers";
+    ASSERT_NE(guard, std::string::npos);
+    EXPECT_LT(workers, guard) << "the worker list is read under the tracker lock";
+    EXPECT_NE(body.find("worker_addresses.push_back(worker.username);"), std::string::npos);
+    EXPECT_NE(body.find("dgb::explorer::write_self_addresses(result, mi ? mi->get_payout_address() : std::string{},\n"
+                        "                                                worker_addresses, own);"),
+              std::string::npos)
+        << "the window does not write the workers' addresses";
+    EXPECT_EQ(body.find("result[\"my_address\"]"), std::string::npos) << "my_address written past the helper";
+    EXPECT_NE(body.find("s[\"m\"] = dgb::explorer::miner_label(script);"), std::string::npos);
+}
