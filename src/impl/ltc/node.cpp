@@ -2318,9 +2318,12 @@ void NodeImpl::download_shares(peer_ptr advertiser, const uint256& target_hash,
             return;
         }
         // A share already held is not requested (the version handler asks
-        // for a peer's best share when its own read found the tracker busy).
+        // for a peer's best share when its own read found the tracker busy),
+        // and is settled as the share-reply callback settles a held share.
         if (m_chain != nullptr && m_chain->contains(target_hash)) {
             m_downloading_shares.erase(target_hash);
+            m_fetch_rotation.clear_hash(target_hash);
+            m_desired_pacer.record_success(target_hash);
             return;
         }
         stops = pool::download::build_stops(m_tracker.chain);
@@ -3326,8 +3329,10 @@ void NodeImpl::run_think()
             // Work refresh on IO thread — NO lock held. Takes 1-5s but doesn't
             // block shared_lock readers (handle_get_share, send_shares).
             // The tracker can change in this window (a stratum mint takes the
-            // exclusive lock on another thread): this phase reads the verified
-            // chain only through verified_counts, taken under the lock.
+            // exclusive lock on another thread): this phase reads no tracker
+            // member itself (the verified chain arrives in verified_counts,
+            // taken under the lock); the functions it calls read the chain
+            // under their own try-locks.
             if (best_changed) {
                 LOG_INFO << "[ASYNC-THINK] IO-phase: best=" << m_best_share_hash.GetHex()
                          << " work refresh starting";

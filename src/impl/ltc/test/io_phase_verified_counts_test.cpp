@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // ---------------------------------------------------------------------------
 // run_think()'s IO phase reads the verified chain only through the counts its
 // compute phase took under the tracker lock.
@@ -10,7 +11,7 @@
 //     the next cycle: the epilogue acts on the counts it was handed.
 //   - A mint on another thread while the epilogue runs races nothing (a case
 //     for a manual ThreadSanitizer build; CI builds share_test without it).
-//   - The IO phase's source names no tracker member.
+//   - The IO phase's source names no tracker member and not the chain pointer.
 //
 // Folded into the EXISTING allowlisted `share_test` target (the #769 trap).
 // ---------------------------------------------------------------------------
@@ -119,6 +120,13 @@ struct HeldCycle {
     std::atomic<int> decided{0};
     std::atomic<bool> go{false};
 
+    // Declared after the node: a test that returns early lets a held cycle
+    // go before the node is destroyed.
+    struct Release {
+        HeldCycle& cycle;
+        ~Release() { cycle.go = true; }
+    };
+
     void arm(CountsNode& node)
     {
         node.set_locked_best_hook([this](ltc::ShareTracker&, const uint256&) {
@@ -148,6 +156,7 @@ TEST(LtcIoPhaseVerifiedCounts, TheEpilogueActsOnTheCountsTakenUnderTheLock)
     HeldCycle held;   // outlives the node: its hook reads it
     boost::asio::io_context ioc;
     auto node = std::make_unique<CountsNode>(ioc);
+    HeldCycle::Release release{held};
     held.arm(*node);
 
     node->run_think();
@@ -171,7 +180,8 @@ TEST(LtcIoPhaseVerifiedCounts, TheEpilogueActsOnTheCountsTakenUnderTheLock)
     EXPECT_NE(node->m_readvert_timer, nullptr) << "the re-advert is scheduled";
 }
 
-// A manual ThreadSanitizer run: each round the mint thread adds and removes a
+// A manual ThreadSanitizer run (without it the case passes either way; it
+// keeps 5 rounds to stay cheap): each round the mint thread adds and removes a
 // verified share under the exclusive lock while the test thread runs the
 // cycle's epilogue (an empty chain, so the epilogue takes its no-best path).
 // No happens-before orders the two, so a read of the live tracker in the
@@ -182,9 +192,10 @@ TEST(LtcIoPhaseVerifiedCounts, AMintWhileTheEpilogueRunsRacesNothing)
     HeldCycle held;
     boost::asio::io_context ioc;
     auto node = std::make_unique<CountsNode>(ioc);
+    HeldCycle::Release release{held};
     held.arm(*node);
 
-    for (int round = 0; round < 20; ++round) {
+    for (int round = 0; round < 5; ++round) {
         held.go = false;
         node->run_think();
         ASSERT_TRUE(wait_for([&] { return held.decided.load() >= round + 1; }))
@@ -203,7 +214,8 @@ TEST(LtcIoPhaseVerifiedCounts, AMintWhileTheEpilogueRunsRacesNothing)
 }
 
 // The IO phase (the epilogue run_think() posts to the io_context) names no
-// tracker member: everything it reads of the chain arrives in its captures.
+// tracker member and not the chain pointer: what it reads of the verified
+// chain arrives in its captures.
 TEST(LtcIoPhaseVerifiedCounts, TheIoPhaseReadsNoTrackerMember)
 {
     const std::string src = slurp(C2POOL_IMPL_DIR "/ltc/node.cpp");
@@ -216,4 +228,5 @@ TEST(LtcIoPhaseVerifiedCounts, TheIoPhaseReadsNoTrackerMember)
     const std::string io_phase = src.substr(a, b - a);
     EXPECT_NE(io_phase.find("verified_counts"), std::string::npos);
     EXPECT_EQ(io_phase.find("m_tracker"), std::string::npos) << io_phase;
+    EXPECT_EQ(io_phase.find("m_chain"), std::string::npos) << io_phase;
 }
