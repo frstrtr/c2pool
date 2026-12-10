@@ -36,6 +36,7 @@
 
 #include <string>
 #include <map>
+#include <optional>
 #include <set>
 #include <vector>
 #include <mutex>
@@ -846,6 +847,16 @@ public:
         }
         s.unique_groups = static_cast<int>(groups.size());
         return s;
+    }
+
+    /// The selection score of a known peer (DashPeerInfo::compute_score(), the
+    /// value get_peers_to_connect() ranks by), or nullopt for an unknown key.
+    std::optional<int> peer_score(const std::string& key) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_peers.find(key);
+        if (it == m_peers.end()) return std::nullopt;
+        return it->second.compute_score();
     }
 
     const std::string& symbol() const { return m_symbol; }

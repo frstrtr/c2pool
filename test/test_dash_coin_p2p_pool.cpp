@@ -3892,6 +3892,17 @@ TEST(DashCoinP2PServiceFlags, peers_without_block_service_are_scored_as_failed_d
         EXPECT_EQ(st.anchor_count, 0) << "a peer dropped at its version is no anchor";
         EXPECT_EQ(st.tried, 0) << "nor a tried peer";
         EXPECT_EQ(pm.addrman().tried_count(), 0u) << "nor good() in the address table";
+        // The order of equal scores decides nothing here: every dropped peer
+        // now scores below every serving peer, which was never dialed.
+        for (const auto& d : no_service) {
+            const auto sd = pm.peer_score(d.to_string());
+            ASSERT_TRUE(sd.has_value()) << d.to_string();
+            for (const auto& s : serving) {
+                const auto ss = pm.peer_score(s.to_string());
+                ASSERT_TRUE(ss.has_value()) << s.to_string();
+                EXPECT_LT(*sd, *ss) << d.to_string() << " scores below " << s.to_string();
+            }
+        }
         rig.client.set_on_peer_connected(nullptr);
         rig.client.set_on_peer_disconnected(nullptr);
         rig.client.set_on_dial_failed(nullptr);
