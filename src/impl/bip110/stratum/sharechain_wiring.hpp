@@ -543,7 +543,11 @@ inline void arm_round_flush(std::shared_ptr<boost::asio::steady_timer> timer,
                 LOG_WARNING << "[BIP110-ROUND] accumulator write failed";
         } catch (...) {
         }
-        arm_round_flush(std::move(timer), std::move(recorder), every);
+        try {
+            arm_round_flush(std::move(timer), std::move(recorder), every);
+        } catch (...) {
+            LOG_WARNING << "[BIP110-ROUND] accumulator save timer not re-armed";
+        }
     });
 }
 
