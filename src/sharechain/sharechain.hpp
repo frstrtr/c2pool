@@ -755,8 +755,8 @@ public:
     bool remove(const hash_t& hash, bool owns_data = true)
     {
         // ── DIAG: bucket-chain capture at entry ──
-        // Purpose: on a future clean_tracker freeze (contabo 2026-04-21 hit a
-        // 40s spin inside unordered_map::_M_find_before_node at bucket 2332),
+        // Purpose: on a future clean_tracker freeze (one was a 40 s spin
+        // inside unordered_map::_M_find_before_node at bucket 2332),
         // we need to see the hashtable's shape at each remove attempt. If a
         // bucket starts with a very long chain, it is suspect for either a
         // cycle or pathological clustering. Cheap (O(1)) and only fires inside
