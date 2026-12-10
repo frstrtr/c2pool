@@ -628,6 +628,7 @@ struct FakeNode {
     btc::ShareTracker* tracker{nullptr};
     uint256 best;
     uint256 best_share_hash() const { return best; }
+    uint256 best_share_hash(btc::ShareTracker* /*held*/) const { return best; }
     btc::ShareTracker* read_tracker() const { return tracker; }
 };
 struct FakeWorkSource {
