@@ -64,6 +64,7 @@ struct SinkThrew : std::exception {
 // TU but run from this already-allowlisted executable, so it is compiled and
 // executed in CI without a new --target the token cannot add to build.yml.
 int run_share_broadcast_gate_checks();
+int run_download_stops_lock_checks();   // download_stops_lock_test.cpp
 
 // #1716 Legacy addrme self-probe KATs (legacy_addrme_self_probe_test.cpp). Same
 // fold-in: its own TU, run from this already-allowlisted executable.
@@ -192,6 +193,8 @@ int main() {
 
     // Share-broadcast completeness gate + mark-after-send (separate TU).
     failures += run_share_broadcast_gate_checks();
+    // Share-download tracker reads: shared try-lock (LTC stops-build rule).
+    failures += run_download_stops_lock_checks();
 
     // #1716: Legacy/Actual addrme self-probe over a real loopback socket.
     failures += run_legacy_addrme_self_probe_checks();

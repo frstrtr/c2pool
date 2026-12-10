@@ -33,6 +33,7 @@
 
 #include <pool/node.hpp>
 #include <pool/sharechain_node.hpp>
+#include <pool/share_download.hpp>   // build_stops (shared downloader helper)
 #include <pool/protocol.hpp>
 #include <core/message.hpp>
 #include <core/tx_advertiser.hpp>
@@ -775,6 +776,29 @@ public:
     /// Recursively fetches parents until the chain is connected or CHAIN_LENGTH reached.
     void download_shares(peer_ptr peer, const uint256& target_hash);
 
+    /// IO thread: is `hash` in the raw share chain? Read under a shared
+    /// try-lock of m_tracker_mutex; nullopt while it is busy (think() or
+    /// clean_tracker hold it exclusively). Never blocks.
+    std::optional<bool> chain_contains_try(const uint256& hash);
+
+    /// The tracker lock was busy for `hash`: count it, and queue the hash
+    /// for the next IO phase of think() or clean_tracker() (at most
+    /// kDownloadRetryPendingCap queued; past that it is dropped and counted,
+    /// and the next think's desired list asks for it again). IO thread.
+    void defer_tracker_busy(const uint256& hash);
+
+    /// IO phase of think() and clean_tracker(): ask again for the queued
+    /// hashes not in the chain. One shared try-lock for the in-chain test,
+    /// released before download_shares (which takes its own). Busy or no
+    /// peers: counted (busy) and the queue kept. IO thread.
+    void run_download_retries();
+
+    /// IO-thread counters: downloader steps deferred because the tracker lock
+    /// was busy, and hashes the full retry queue dropped.
+    uint64_t download_busy_deferrals() const { return m_download_busy_deferrals; }
+    uint64_t download_retry_dropped() const { return m_download_retry_dropped; }
+    std::size_t download_retry_pending() const { return m_download_retry_pending.size(); }
+
     /// Return the best VERIFIED share head for work/template selection, or
     /// uint256::ZERO when no verified chain exists yet and peers are connected
     /// (so work never builds on a MAX_TARGET head).  NOT for the wire advert —
@@ -1029,6 +1053,13 @@ protected:
     std::set<uint256> m_shared_share_hashes;  // de-dup set for broadcast_share
     std::set<uint256> m_rejected_share_hashes; // shares rejected by peers — never re-broadcast
     std::set<uint256> m_downloading_shares;   // hashes currently being fetched
+    // Hashes whose download step found the tracker lock busy, asked again in
+    // the next IO phase of think() / clean_tracker(). At most
+    // kDownloadRetryPendingCap; IO thread only.
+    std::set<uint256> m_download_retry_pending;
+    static constexpr std::size_t kDownloadRetryPendingCap = 256;
+    uint64_t m_download_busy_deferrals = 0;   // IO thread
+    uint64_t m_download_retry_dropped = 0;    // IO thread
 
     // Track share hashes that peers couldn't provide (empty reply).
     // After MAX_EMPTY_RETRIES failures, stop requesting — the share is

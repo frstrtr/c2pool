@@ -355,6 +355,12 @@ if(BUILD_TESTING)
     target_sources(bch_embedded_block_broadcast_test PRIVATE one_link_per_peer_test.cpp)
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_NODE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../node.cpp")
+    # Share-download tracker reads under a shared try-lock
+    # (download_stops_lock_test.cpp, port of the LTC stops-build rule): real
+    # NodeImpl against a thread holding the tracker lock, plus source pins on
+    # node.cpp (BCH_NODE_SRC, defined just above). main() calls
+    # run_download_stops_lock_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE download_stops_lock_test.cpp)
     # v35 CashAddr gentx fix KATs ride the same EXISTING allowlisted target (no
     # new executable, no build.yml change):
     #   v35_address_kat_test.cpp  address -> script vectors from the python rule,
