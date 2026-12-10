@@ -386,12 +386,14 @@ struct RoundShareScript {
     }
 };
 
-/// The node's best share, read with the tracker's read guard held by the
-/// caller (best_share_hash() takes no tracker lock itself).
+/// The start of a report without one. A BIP110 report always names its
+/// start share (the minted share, or the share its job was built on); a job
+/// built on no share (the genesis job) has no round to walk, so its block
+/// gets an empty segment. Nothing is read from the node under the guard.
 struct RoundBestShare {
-    uint256 operator()(bip110::pool::Node& node, auto& /*guard*/) const
+    uint256 operator()(bip110::pool::Node& /*node*/, auto& /*guard*/) const
     {
-        return node.best_share_hash();
+        return uint256();
     }
 };
 
