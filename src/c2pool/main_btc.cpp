@@ -51,6 +51,7 @@
 #include <impl/btc/config.hpp>
 #include <impl/btc/config_pool.hpp>
 #include <impl/btc/coin/rpc_conf.hpp>   // bitcoin.conf creds for the submitblock RPC backup (ARM B, #82/#744)
+#include <impl/btc/host_port_args.hpp>   // --bitcoind/--p2pool/--sharechain-addnode, [HOST:]PORT args and settings split (#965)
 #include <impl/btc/node.hpp>
 #include <impl/btc/auto_ratchet.hpp>     // AutoRatchet V35->V36 forward-version-voting
 #include <impl/btc/share_check.hpp>      // RefHashParams + compute_ref_hash_for_work
@@ -389,27 +390,19 @@ int main(int argc, char* argv[])
         }
         else if (arg == "--bitcoind" && i + 1 < argc)
         {
-            std::string ep = argv[++i];
-            auto colon = ep.find(':');
-            if (colon == std::string::npos)
+            if (!btc::split_required_host_port(argv[++i], bitcoind_host, bitcoind_port))
             {
                 std::cerr << "--bitcoind requires HOST:PORT\n";
                 return 1;
             }
-            bitcoind_host = ep.substr(0, colon);
-            bitcoind_port = static_cast<uint16_t>(std::stoi(ep.substr(colon + 1)));
         }
         else if (arg == "--p2pool" && i + 1 < argc)
         {
-            std::string ep = argv[++i];
-            auto colon = ep.find(':');
-            if (colon == std::string::npos)
+            if (!btc::split_required_host_port(argv[++i], p2pool_host, p2pool_port))
             {
                 std::cerr << "--p2pool requires HOST:PORT\n";
                 return 1;
             }
-            p2pool_host = ep.substr(0, colon);
-            p2pool_port = static_cast<uint16_t>(std::stoi(ep.substr(colon + 1)));
             // Fold --p2pool into the unified explicit-peer list. A single
             // --p2pool preserves its historical exclusive-target semantics
             // (bootstrap = this one peer, addrs.json reset, target_outbound=1).
@@ -418,31 +411,28 @@ int main(int argc, char* argv[])
         else if (arg == "--sharechain-addnode" && i + 1 < argc)
         {
             // --sharechain-addnode HOST:PORT — repeatable. Seed/pin explicit
-            // federation sharechain peer(s). Same HOST:PORT validation as
-            // --p2pool; multiple flags accumulate.
+            // federation sharechain peer(s). Same HOST:PORT / [V6]:PORT
+            // validation as --p2pool; multiple flags accumulate.
             std::string ep = argv[++i];
-            auto colon = ep.rfind(':');
-            if (colon == std::string::npos)
+            std::string ep_host;
+            uint16_t ep_port = 0;
+            if (!btc::split_required_host_port(ep, ep_host, ep_port))
             {
                 std::cerr << "--sharechain-addnode requires HOST:PORT\n";
                 return 1;
             }
-            sharechain_addnodes.emplace_back(
-                ep.substr(0, colon),
-                static_cast<uint16_t>(std::stoi(ep.substr(colon + 1))));
+            sharechain_addnodes.emplace_back(ep_host, ep_port);
         }
         else if (arg == "--stratum" && i + 1 < argc)
         {
             // --stratum [HOST:]PORT — bind a stratum TCP listener for miners.
             // HOST defaults to 0.0.0.0 (all interfaces). When omitted entirely,
             // stratum is disabled.
-            std::string ep = argv[++i];
-            auto colon = ep.find(':');
-            if (colon == std::string::npos) {
-                stratum_port = static_cast<uint16_t>(std::stoi(ep));
-            } else {
-                stratum_addr = ep.substr(0, colon);
-                stratum_port = static_cast<uint16_t>(std::stoi(ep.substr(colon + 1)));
+            const std::string ep = argv[++i];
+            if (!btc::split_bind_arg(ep, stratum_addr, stratum_port))
+            {
+                std::cerr << "--stratum malformed (want [HOST:]PORT): " << ep << "\n";
+                return 2;
             }
         }
         else if (arg == "--http" && i + 1 < argc)
@@ -450,13 +440,11 @@ int main(int argc, char* argv[])
             // --http [HOST:]PORT — bind the H-STATS.944 operator dashboard.
             // HOST defaults to 0.0.0.0. When omitted entirely, the dashboard
             // is disabled (mirrors --stratum).
-            std::string ep = argv[++i];
-            auto colon = ep.find(':');
-            if (colon == std::string::npos) {
-                http_port = static_cast<uint16_t>(std::stoi(ep));
-            } else {
-                http_addr = ep.substr(0, colon);
-                http_port = static_cast<uint16_t>(std::stoi(ep.substr(colon + 1)));
+            const std::string ep = argv[++i];
+            if (!btc::split_bind_arg(ep, http_addr, http_port))
+            {
+                std::cerr << "--http malformed (want [HOST:]PORT): " << ep << "\n";
+                return 2;
             }
         }
         else if (arg == "--explorer")
@@ -615,10 +603,13 @@ int main(int argc, char* argv[])
             std::make_shared<const cs::ResolvedConfig>(rc),
             c2pool::catalog::C_BTC, path);
         // Apply file-sourced (L1) values into the locals the node consumes.
-        auto split_hostport = [](const std::string& v, std::string& h, uint16_t& p) {
-            auto c = v.rfind(':');
-            if (c == std::string::npos) { p = static_cast<uint16_t>(std::stoi(v)); }
-            else { h = v.substr(0, c); p = static_cast<uint16_t>(std::stoi(v.substr(c + 1))); }
+        // [HOST:]PORT settings: a malformed value stops here with exit code 2.
+        const auto bind_setting = [&rc](const char* key, std::string& h, uint16_t& p) {
+            const std::string v = rc.get_string(key).value_or("");
+            if (btc::split_bind_arg(v, h, p))
+                return true;
+            std::cerr << key << " malformed (want [HOST:]PORT): " << v << "\n";
+            return false;
         };
         if (rc.file_set("web.port"))          http_port = static_cast<uint16_t>(rc.get_u16("web.port").value_or(http_port));
         if (rc.file_set("web.explorer"))      // --explorer / --no-explorer
@@ -637,9 +628,9 @@ int main(int argc, char* argv[])
                                                    core::stratum_http_limits_setting().per_ip);
         // --stratum-tls, -cert, -key and the four TLS limits (stratum.tls_*).
         core::apply_stratum_tls_file_settings(rc, core::stratum_tls_setting());
-        if (rc.file_set("stratum.bind"))      split_hostport(rc.get_string("stratum.bind").value_or(""), stratum_addr, stratum_port);
-        if (rc.file_set("sharechain.listen")) { std::string hh; split_hostport(rc.get_string("sharechain.listen").value_or(""), hh, sharechain_port); }
-        if (rc.file_set("daemon_rpc.endpoint")) split_hostport(rc.get_string("daemon_rpc.endpoint").value_or(""), bitcoind_host, bitcoind_port);
+        if (rc.file_set("stratum.bind") && !bind_setting("stratum.bind", stratum_addr, stratum_port)) return 2;
+        if (rc.file_set("sharechain.listen")) { std::string hh; if (!bind_setting("sharechain.listen", hh, sharechain_port)) return 2; }
+        if (rc.file_set("daemon_rpc.endpoint") && !bind_setting("daemon_rpc.endpoint", bitcoind_host, bitcoind_port)) return 2;
         if (rc.file_set("daemon_rpc.submit_endpoint")) rpc_endpoint = rc.get_string("daemon_rpc.submit_endpoint").value_or(rpc_endpoint);
         if (rc.file_set("daemon_rpc.auth_file"))       rpc_conf_path = rc.get_string("daemon_rpc.auth_file").value_or(rpc_conf_path);
         if (rc.file_set("coin_p2p.discover") && rc.get_string("coin_p2p.discover").value_or("") == "true") coin_p2p_discover = true;
@@ -653,6 +644,10 @@ int main(int argc, char* argv[])
     // --stratum-tls / --stratum-tls-cert / --stratum-tls-key (command line or
     // settings file): a complete set this build supports, whose certificate
     // and key load; else refused here, before anything starts.
+    if (auto bad = core::stratum_tls_bind_error(core::stratum_tls_setting())) {
+        std::cerr << *bad << "\n";   // #965: exit code 2
+        return 2;
+    }
     if (auto why = core::check_stratum_tls_settings(core::stratum_tls_setting())) {
         std::cerr << "c2pool-btc: " << *why << "\n";
         return 1;

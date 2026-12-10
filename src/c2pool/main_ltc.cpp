@@ -45,6 +45,7 @@
 #include <core/settings_cli.hpp>          // M0b control-plane wiring
 #include <core/config_endpoint.hpp>       // M1 control-plane READ-ONLY endpoints
 #include <impl/ltc/catalog_defaults.hpp>  // M0b L0 compiled defaults
+#include <impl/ltc/host_port_args.hpp>  // -n / seed_nodes HOST:PORT split (#965)
 #include <impl/ltc/stratum_defaults.hpp>  // LTC StratumConfig before CLI/YAML (zombie protections)
 #include <core/log.hpp>
 #include <core/uint256.hpp>
@@ -2049,9 +2050,15 @@ int main(int argc, char* argv[]) {
             cli_explicit.insert("analytics_id");
             continue;
         }
-        // Seed node: -n HOST:PORT (p2pool compat)
+        // Seed node: -n HOST:PORT or [V6]:PORT (p2pool compat)
         if (arg == "-n" && i + 1 < argc) {
-            seed_nodes.push_back(argv[++i]);
+            const std::string seed = argv[++i];
+            if (!ltc::parse_seed_node(seed)) {
+                std::cerr << "-n malformed (want HOST:PORT; write an IPv6 address as [v6]:port): "
+                          << seed << std::endl;
+                return 2;
+            }
+            seed_nodes.push_back(seed);
             continue;
         }
         // Flags accepted but ignored (p2pool compat)
@@ -2252,8 +2259,15 @@ int main(int argc, char* argv[]) {
                         list->push_back(item.as<std::string>());
             }
             if (cfg["seed_nodes"] && cfg["seed_nodes"].IsSequence()) {
-                for (const auto& item : cfg["seed_nodes"])
-                    seed_nodes.push_back(item.as<std::string>());
+                for (const auto& item : cfg["seed_nodes"]) {
+                    const std::string seed = item.as<std::string>();
+                    if (!ltc::parse_seed_node(seed)) {   // HOST:PORT or [V6]:PORT (#965)
+                        std::cerr << "seed_nodes malformed (want HOST:PORT; write an IPv6 address as"
+                                     " [v6]:port): " << seed << std::endl;
+                        return 2;
+                    }
+                    seed_nodes.push_back(seed);
+                }
             }
 
             // Redistribute mode
@@ -2499,6 +2513,11 @@ int main(int argc, char* argv[]) {
     // --stratum-tls / --stratum-tls-cert / --stratum-tls-key (command line,
     // YAML, settings file): a complete set this build supports, whose
     // certificate and key load; else refused here, before anything starts.
+    if (auto bad = core::stratum_tls_bind_error(core::stratum_tls_setting())) {
+        LOG_ERROR << *bad;
+        std::cerr << *bad << std::endl;   // #965: exit code 2
+        return 2;
+    }
     if (auto why = core::check_stratum_tls_settings(core::stratum_tls_setting())) {
         LOG_ERROR << *why;
         std::cerr << "c2pool: " << *why << std::endl;
@@ -5636,7 +5655,10 @@ int main(int argc, char* argv[]) {
                 if (settings->m_testnet)
                     ltc_p2p_config->pool()->m_bootstrap_addrs.clear();
                 for (const auto& seed : seed_nodes) {
-                    ltc_p2p_config->pool()->m_bootstrap_addrs.emplace_back(seed);
+                    const auto hp = ltc::parse_seed_node(seed);   // checked when read (#965)
+                    if (!hp)
+                        continue;
+                    ltc_p2p_config->pool()->m_bootstrap_addrs.emplace_back(hp->first, hp->second);
                     LOG_INFO << "Added seed node: " << seed;
                 }
                 p2p_node = std::make_shared<ltc::Node>(&ioc, ltc_p2p_config.get());

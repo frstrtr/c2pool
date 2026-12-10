@@ -38,6 +38,7 @@
 
 #include <impl/bch/coin/abla.hpp>
 #include <impl/bch/config.hpp>
+#include <impl/bch/host_port_args.hpp>  // --stratum/--http/--peer/--sharechain-addnode split (#965)
 #include <impl/bch/coin/embedded_daemon.hpp>
 #include <impl/bch/coin/regtest_block.hpp>
 #include <impl/bch/coin/rpc.hpp>
@@ -940,23 +941,17 @@ int main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--abla-backfill-kbps") == 0 && i + 1 < argc)
             abla_backfill_kbps = clamp_backfill_kbps(std::stoll(argv[++i]));
         else if (std::strcmp(argv[i], "--stratum") == 0 && i + 1 < argc) {
-            std::string sp = argv[++i];
-            const auto c = sp.rfind(char(58));  // ASCII colon
-            if (c != std::string::npos) {
-                stratum_addr = sp.substr(0, c);
-                stratum_port = static_cast<uint16_t>(std::stoul(sp.substr(c + 1)));
-            } else {
-                stratum_port = static_cast<uint16_t>(std::stoul(sp));
+            const std::string sp = argv[++i];   // [HOST:]PORT
+            if (!bch::split_bind_arg(sp, stratum_addr, stratum_port)) {
+                std::cerr << "--stratum malformed (want [HOST:]PORT): " << sp << "\n";
+                return 2;
             }
         }
         else if (std::strcmp(argv[i], "--http") == 0 && i + 1 < argc) {   // H-STATS.944 dashboard bind
-            std::string hp = argv[++i];
-            const auto c = hp.rfind(char(58));  // ASCII colon
-            if (c != std::string::npos) {
-                http_addr = hp.substr(0, c);
-                http_port = static_cast<uint16_t>(std::stoul(hp.substr(c + 1)));
-            } else {
-                http_port = static_cast<uint16_t>(std::stoul(hp));
+            const std::string hp = argv[++i];   // [HOST:]PORT
+            if (!bch::split_bind_arg(hp, http_addr, http_port)) {
+                std::cerr << "--http malformed (want [HOST:]PORT): " << hp << "\n";
+                return 2;
             }
         }
         else if (std::strcmp(argv[i], "--analytics-id") == 0 && i + 1 < argc) {
@@ -1018,31 +1013,28 @@ int main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--near-tip") == 0) near_tip = true;
         else if (std::strcmp(argv[i], "--auto-kick") == 0) auto_kick = true;
         else if (std::strcmp(argv[i], "--peer") == 0 && i + 1 < argc) {
-            std::string hp = argv[++i];
-            const auto c = hp.rfind(char(58));  // ASCII colon
-            if (c != std::string::npos) {
-                host = hp.substr(0, c);
-                port = static_cast<uint16_t>(std::stoi(hp.substr(c + 1)));
-            } else {
-                host = hp;
+            const std::string pv = argv[++i];   // HOST[:PORT], [V6] or [V6]:PORT
+            if (!bch::split_peer_arg(pv, host, port)) {
+                std::cerr << "--peer malformed (want HOST[:PORT]; write an IPv6 address as [v6] or [v6]:port): "
+                          << pv << "\n";
+                return 2;
             }
         }
         else if (std::strcmp(argv[i], "--max-seconds") == 0 && i + 1 < argc)
             max_seconds = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (std::strcmp(argv[i], "--sharechain-addnode") == 0 && i + 1 < argc) {
             // --sharechain-addnode HOST:PORT -- repeatable; pin explicit
-            // sharechain peer(s). HOST:PORT validated via rfind(':') (IPv6-safe
-            // enough for the numeric-IP/hostname seeds we pin). Reject a bare
-            // HOST with no port (matches main_btc.cpp:304-319).
+            // sharechain peer(s). HOST:PORT or [V6]:PORT, split by
+            // bch::split_required_host_port (host_port_args.hpp). Reject a
+            // value with no port (matches main_btc.cpp).
             std::string ep = argv[++i];
-            const auto c = ep.rfind(':');
-            if (c == std::string::npos) {
+            std::string ep_host;
+            uint16_t ep_port = 0;
+            if (!bch::split_required_host_port(ep, ep_host, ep_port)) {
                 std::cerr << "--sharechain-addnode requires HOST:PORT\n";
                 return 1;
             }
-            sharechain_addnodes.emplace_back(
-                ep.substr(0, c),
-                static_cast<uint16_t>(std::stoi(ep.substr(c + 1))));
+            sharechain_addnodes.emplace_back(ep_host, ep_port);
         }
         else if ((std::strcmp(argv[i], "--give-author") == 0
                   || std::strcmp(argv[i], "--dev-donation") == 0) && i + 1 < argc)
@@ -1114,14 +1106,10 @@ int main(int argc, char** argv)
         // network default. Mirrors the DGB coin_p2p.discover overlay.
         if (rc.file_set("coin_p2p.connect")) {
             std::string v = rc.get_string("coin_p2p.connect").value_or("");
-            if (!v.empty()) {
-                const auto c = v.rfind(':');
-                if (c != std::string::npos) {
-                    host = v.substr(0, c);
-                    port = static_cast<uint16_t>(std::stoi(v.substr(c + 1)));
-                } else {
-                    host = v;
-                }
+            if (!v.empty() && !bch::split_peer_arg(v, host, port)) {
+                std::cerr << "coin_p2p.connect malformed (want HOST[:PORT]; write an IPv6 address as [v6] or"
+                             " [v6]:port): " << v << "\n";
+                return 2;
             }
         }
         if (rc.file_set("coin_p2p.discover") && rc.get_string("coin_p2p.discover").value_or("") == "true") coin_p2p_discover = true;
@@ -1142,6 +1130,10 @@ int main(int argc, char** argv)
     // --stratum-tls / --stratum-tls-cert / --stratum-tls-key (command line or
     // settings file): a complete set this build supports, whose certificate
     // and key load; else refused here, before anything starts.
+    if (auto bad = core::stratum_tls_bind_error(core::stratum_tls_setting())) {
+        std::cerr << *bad << "\n";   // #965: exit code 2
+        return 2;
+    }
     if (auto why = core::check_stratum_tls_settings(core::stratum_tls_setting())) {
         std::cerr << "c2pool-bch: " << *why << "\n";
         return 1;

@@ -58,6 +58,10 @@ if(BUILD_TESTING)
     # bch_cashaddr_kat_test, after its main() registers the CashAddr encoder;
     # main() calls run_window_self_addresses_checks().
     target_sources(bch_cashaddr_kat_test PRIVATE window_self_addresses_kat_test.cpp)
+    # #965: the --stratum/--http/--peer/--sharechain-addnode and coin_p2p.connect
+    # HOST:PORT splits (host_port_args.hpp) ride the allowlisted
+    # bch_sharechain_bootstrap_test; its main() calls run_host_port_args_checks().
+    target_sources(bch_sharechain_bootstrap_test PRIVATE host_port_args_kat_test.cpp)
     target_compile_definitions(bch_cashaddr_kat_test PRIVATE
         BCH_POOL_ENTRYPOINT_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/pool_entrypoint.hpp")
     # Header rules on the mainnet anchored root (real 955701 header accepted,

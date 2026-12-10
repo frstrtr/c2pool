@@ -416,6 +416,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         graph_history_test.cpp
         hashrate_vardiff_test.cpp
         header_work_floor_test.cpp
+        host_port_split_test.cpp
         host_port_test.cpp
         inject_ledger_obs_test.cpp
         inject_status_test.cpp

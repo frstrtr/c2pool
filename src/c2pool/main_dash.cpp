@@ -64,6 +64,7 @@
 #include <impl/dash/coin/rpc.hpp>          // dash::coin::NodeRPC — external-dashd submitblock arm (slice 3)
 #include <impl/dash/coin/work_source.hpp>   // dash::coin::select_dash_work -- embedded-gbt live-wire + dashd fallback (S8 capstone)
 #include <impl/dash/coin/rpc_conf.hpp>     // dash.conf creds resolution (rpcpassword off argv)
+#include <impl/dash/host_port_args.hpp>    // HOST:PORT / [HOST:]PORT argument split (#965)
 #include <impl/dash/coin/node_interface.hpp>
 #include <impl/dash/coin/p2p_client.hpp>   // dash::coin::p2p::CoinClient — OPT-IN coin-network dial (E1, --coin-p2p-connect)
 #include <impl/dash/coin/compact_mempool_provider.hpp> // dash::coin::CompactMempoolBinding — #968a cmpctblock short ids vs the embedded mempool
@@ -245,36 +246,10 @@ struct PeeringConfig {
                                            // (no addr-gossip dialing); no inbound listener unless --listen
 };
 
-// Parse "HOST:PORT" (PORT mandatory; IPv4/hostname single-colon form).
-bool parse_hostport(const std::string& str, NetService& out)
-{
-    const auto colon = str.rfind(':');
-    if (colon == std::string::npos || colon == 0 || colon + 1 >= str.size())
-        return false;
-    const std::string host = str.substr(0, colon);
-    const std::string pstr = str.substr(colon + 1);
-    if (pstr.find_first_not_of("0123456789") != std::string::npos) return false;
-    const long p = std::strtol(pstr.c_str(), nullptr, 10);
-    if (p <= 0 || p > 65535) return false;
-    out = NetService(host, static_cast<uint16_t>(p));
-    return true;
-}
-
-// Parse "[HOST:]PORT". Bare PORT keeps the caller-supplied default host.
-bool parse_listen(const std::string& str, std::string& host, uint16_t& port)
-{
-    const auto colon = str.rfind(':');
-    std::string pstr = (colon == std::string::npos) ? str : str.substr(colon + 1);
-    if (colon != std::string::npos) {
-        if (colon == 0) return false;
-        host = str.substr(0, colon);
-    }
-    if (pstr.empty() || pstr.find_first_not_of("0123456789") != std::string::npos) return false;
-    const long p = std::strtol(pstr.c_str(), nullptr, 10);
-    if (p <= 0 || p > 65535) return false;
-    port = static_cast<uint16_t>(p);
-    return true;
-}
+// "HOST:PORT" / "[V6]:PORT" (PORT mandatory) and "[HOST:]PORT" (bare PORT keeps
+// the caller-supplied default host): src/impl/dash/host_port_args.hpp (#965).
+using dash::parse_hostport;
+using dash::parse_listen;
 
 // ── E2d (#738): the release-pinned masternode-set trust anchor ────────────
 // Compiled INTO the binary (not loaded from disk) so a daemonless cold start
@@ -14505,7 +14480,13 @@ int main(int argc, char** argv)
         }
         // --stratum-tls, -cert, -key and the four TLS limits (stratum.tls_*).
         core::apply_stratum_tls_file_settings(rc, core::stratum_tls_setting());
-        if (rc.file_set("stratum.bind"))    parse_listen(rc.get_string("stratum.bind").value_or(""), stratum_host, stratum_port);
+        if (rc.file_set("stratum.bind")) {   // [HOST:]PORT, like --stratum: a malformed value stops here
+            const std::string v = rc.get_string("stratum.bind").value_or("");
+            if (!parse_listen(v, stratum_host, stratum_port)) {
+                std::cout << "[run] stratum.bind malformed (want [HOST:]PORT): " << v << "\n";
+                return 2;
+            }
+        }
         if (rc.file_set("web.external_ip")) external_ip = rc.get_string("web.external_ip").value_or(external_ip);
         if (rc.file_set("web.dashboard_dir")) dashboard_dir = rc.get_string("web.dashboard_dir").value_or(dashboard_dir);
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
@@ -14563,6 +14544,10 @@ int main(int argc, char** argv)
     // --stratum-tls / --stratum-tls-cert / --stratum-tls-key (command line or
     // settings file): a complete set this build supports, whose certificate
     // and key load; else refused here, before anything starts.
+    if (auto bad = core::stratum_tls_bind_error(core::stratum_tls_setting())) {
+        std::cout << "[run] " << *bad << "\n";   // #965
+        return 2;
+    }
     if (auto why = core::check_stratum_tls_settings(core::stratum_tls_setting())) {
         std::cout << "c2pool-dash: " << *why << "\n";
         return 2;

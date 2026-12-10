@@ -118,14 +118,35 @@ TEST(StratumTlsFlags, BindParse)
     EXPECT_EQ(host, "2001:db8::1");
     EXPECT_EQ(port, 65535);
 
+    // #965: an unbracketed value with two or more colons is one IPv6 host with
+    // no port; a malformed bracket is refused.
     for (const char* bad : {"", "0", "65536", "99999999", "abc", "3334x", ":3334", "host:", "[::1]",
-                            "[::1]3334", "[]:3334", "1.2.3.4:-1", "1.2.3.4: 80"}) {
+                            "[::1]3334", "[]:3334", "1.2.3.4:-1", "1.2.3.4: 80",
+                            "::1", "2001:db8::1", "2001:db8::1:3334", "[::1]:80:90", "[::1]:3334abc",
+                            "[", "[::1", "host:3334:x"}) {
         host = "unchanged";
         port = 7;
         EXPECT_FALSE(core::parse_stratum_tls_bind(bad, host, port)) << bad;
         EXPECT_EQ(host, "unchanged") << bad;
         EXPECT_EQ(port, 7) << bad;
     }
+}
+
+// #965: the message the lane mains print (exit code 2) for a refused value.
+TEST(StratumTlsFlags, BindErrorMessage)
+{
+    core::StratumTlsSettings s;
+    EXPECT_FALSE(core::stratum_tls_bind_error(s).has_value());      // not set
+    s.bind = "[::]:3334";
+    EXPECT_FALSE(core::stratum_tls_bind_error(s).has_value());
+    s.bind = "3334";
+    EXPECT_FALSE(core::stratum_tls_bind_error(s).has_value());
+    s.bind = "2001:db8::1:3334";
+    EXPECT_EQ(core::stratum_tls_bind_error(s),
+              std::optional<std::string>("--stratum-tls malformed (want [HOST:]PORT): 2001:db8::1:3334"));
+    s.bind = "host:";
+    EXPECT_EQ(core::stratum_tls_bind_error(s),
+              std::optional<std::string>("--stratum-tls malformed (want [HOST:]PORT): host:"));
 }
 
 TEST(StratumTlsFlags, NothingSetIsFine)

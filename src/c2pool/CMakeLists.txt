@@ -584,6 +584,7 @@ add_test(NAME bip110_m3_serving_kat COMMAND bip110_m3_serving_kat)
 # single submit, and never silently drops when both arms fail.
 add_executable(bip110_broadcaster_kat
     bip110_broadcaster_kat.cpp
+    bip110_host_port_args_kat.cpp   # #965 --peer/--http/--sharechain-addnode split pins
 )
 target_compile_definitions(bip110_broadcaster_kat PRIVATE __C2POOL_COIN_BIP110__=1)
 target_link_libraries(bip110_broadcaster_kat

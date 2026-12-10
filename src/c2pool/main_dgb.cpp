@@ -89,6 +89,7 @@
 #include <impl/dgb/coin/gbt_poller.hpp> // GbtPoller: digibyted GBT on its own thread
 #include <impl/dgb/coin/rpc.hpp>        // NodeRPC — external-daemon submitblock arm (#82)
 #include <impl/dgb/coin/rpc_conf.hpp>   // digibyte.conf creds resolution (rpcpassword off argv)
+#include <impl/dgb/host_port_args.hpp>   // --stratum/--http/--sharechain-addnode/--coin-daemon split (#965)
 #include <impl/dgb/network_plan.hpp>          // dgb::plan_network — what --run reaches out to (--offline)
 #include <impl/dgb/coin/coin_peer_manager.hpp> // dgb::coin::DgbCoinPeerManager — DGB-ISOLATED scored/diverse peer discovery (--coin-p2p-discover; network-standalone gate)
 #include <impl/dgb/coin/coin_peer_pool_p2p.hpp> // dgb::coin::CoinPool — up to 20 coin peers, the --coin-daemon pin kept
@@ -1575,15 +1576,16 @@ int run_node(const core::CoinParams& params, bool testnet,
         w.on_peer_gone = [header_state](const std::string& key) { header_state->forget(key); };
         std::string pin_text = "no pin";
         if (!coin_daemon.empty()) {
-            const auto colon = coin_daemon.rfind(':');
-            const std::string host = coin_daemon.substr(0, colon);
             // LTC seam (main_ltc.cpp coind_p2p_port): an explicit --coind-p2p-port (>0)
             // is the authoritative P2P dial port, so --coin-daemon may carry the RPC :PORT
             // (the VM115 14022-vs-18444 mismatch) while we still dial the real P2P port.
-            const uint16_t port = coind_p2p_port > 0
-                ? static_cast<uint16_t>(coind_p2p_port)
-                : static_cast<uint16_t>(std::stoi(coin_daemon.substr(colon + 1)));
-            const NetService target(host, port);
+            const auto daemon_target = dgb::coin_daemon_target(coin_daemon, coind_p2p_port);
+            if (!daemon_target) {   // main() refuses this value before run_node
+                std::cerr << "--coin-daemon malformed (want HOST:PORT, or HOST with --coind-p2p-port;"
+                             " write an IPv6 address as [v6] or [v6]:port): " << coin_daemon << "\n";
+                return 2;
+            }
+            const NetService target(daemon_target->first, daemon_target->second);
             config.coin()->m_p2p.address = target;
             if (PeerEndpoint::from(target)) {
                 w.pins.push_back(target);
@@ -3298,6 +3300,7 @@ int main(int argc, char** argv)
     uint16_t    http_port = 0;              // 0 disables dashboard; --http sets it (H-STATS.944)
     uint16_t    sharechain_port = 0;        // 0 = default P2P_PORT (5024); --sharechain-port overrides (opt-in isolation)
     std::string coin_daemon;                // --coin-daemon HOST:PORT (embedded P2P producer target)
+    const char* coin_daemon_flag = "--coin-daemon";   // or the setting coin_p2p.producer_target (error text)
     int         coind_p2p_port = -1;        // --coind-p2p-port PORT (LTC seam); -1=use --coin-daemon :PORT, >0 overrides P2P dial port
     std::vector<std::byte> coin_magic;      // --coin-magic HEX (network pchMessageStart)
     uint256 coin_genesis;                   // --coin-genesis HASH (initial getheaders locator base)
@@ -3390,24 +3393,18 @@ int main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--stratum") == 0 && i + 1 < argc) {
             // --stratum [HOST:]PORT — bind a stratum TCP listener for miners.
             const std::string ep = argv[++i];
-            const auto colon = ep.find(':');
-            if (colon == std::string::npos) {
-                stratum_port = static_cast<uint16_t>(std::stoi(ep));
-            } else {
-                stratum_addr = ep.substr(0, colon);
-                stratum_port = static_cast<uint16_t>(std::stoi(ep.substr(colon + 1)));
+            if (!dgb::split_bind_arg(ep, stratum_addr, stratum_port)) {
+                std::cerr << "--stratum malformed (want [HOST:]PORT): " << ep << "\n";
+                return 2;
             }
         }
         else if (std::strcmp(argv[i], "--http") == 0 && i + 1 < argc) {
             // --http [HOST:]PORT — bind the operator dashboard + graph_db stats
             // persistence (H-STATS.944). Omit to disable (mirrors --stratum).
             const std::string ep = argv[++i];
-            const auto colon = ep.find(':');
-            if (colon == std::string::npos) {
-                http_port = static_cast<uint16_t>(std::stoi(ep));
-            } else {
-                http_addr = ep.substr(0, colon);
-                http_port = static_cast<uint16_t>(std::stoi(ep.substr(colon + 1)));
+            if (!dgb::split_bind_arg(ep, http_addr, http_port)) {
+                std::cerr << "--http malformed (want [HOST:]PORT): " << ep << "\n";
+                return 2;
             }
         }
         else if (std::strcmp(argv[i], "--analytics-id") == 0 && i + 1 < argc) {
@@ -3474,21 +3471,20 @@ int main(int argc, char** argv)
         }
         else if (std::strcmp(argv[i], "--sharechain-addnode") == 0 && i + 1 < argc) {
             // --sharechain-addnode HOST:PORT -- repeatable; pin explicit
-            // sharechain (pool P2P) peer(s). HOST:PORT split via rfind(':')
-            // (IPv6-safe enough for the numeric-IP/hostname seeds we pin).
-            // Reject a bare HOST with no port (matches main_bch.cpp). Seeds
+            // sharechain (pool P2P) peer(s). HOST:PORT or [V6]:PORT, split by
+            // dgb::split_required_host_port (host_port_args.hpp). Reject a
+            // value with no port (matches main_bch.cpp). Seeds
             // m_bootstrap_addrs (public defaults suppressed) so a public DGB
             // node joins the kr1z1s DGB sharechain -- e.g.
             // --sharechain-addnode 92.53.224.27:5024.
             std::string ep = argv[++i];
-            const auto c = ep.rfind(':');
-            if (c == std::string::npos) {
+            std::string ep_host;
+            uint16_t ep_port = 0;
+            if (!dgb::split_required_host_port(ep, ep_host, ep_port)) {
                 std::cerr << "--sharechain-addnode requires HOST:PORT\n";
                 return 1;
             }
-            sharechain_addnodes.emplace_back(
-                ep.substr(0, c),
-                static_cast<uint16_t>(std::stoi(ep.substr(c + 1))));
+            sharechain_addnodes.emplace_back(ep_host, ep_port);
         }
         else if (std::strcmp(argv[i], "--merged") == 0 && i + 1 < argc) {
             merged_chain_specs.emplace_back(argv[++i]);  // SYMBOL:CHAIN_ID[:HOST:PORT:USER:PASS[:P2P_PORT]]
@@ -3609,7 +3605,10 @@ int main(int argc, char** argv)
             auto colon = v.rfind(':'); std::string p = (colon == std::string::npos) ? v : v.substr(colon + 1);
             if (!p.empty()) sharechain_port = static_cast<uint16_t>(std::stoi(p));
         }
-        if (rc.file_set("coin_p2p.producer_target")) coin_daemon   = rc.get_string("coin_p2p.producer_target").value_or(coin_daemon);
+        if (rc.file_set("coin_p2p.producer_target")) {
+            coin_daemon = rc.get_string("coin_p2p.producer_target").value_or(coin_daemon);
+            coin_daemon_flag = "coin_p2p.producer_target";
+        }
         if (rc.file_set("daemon_rpc.submit_endpoint")) rpc_endpoint = rc.get_string("daemon_rpc.submit_endpoint").value_or(rpc_endpoint);
         if (rc.file_set("daemon_rpc.auth_file"))     rpc_conf_path = rc.get_string("daemon_rpc.auth_file").value_or(rpc_conf_path);
         if (rc.file_set("coin_p2p.discover") && rc.get_string("coin_p2p.discover").value_or("") == "true") coin_p2p_discover = true;
@@ -3655,6 +3654,10 @@ int main(int argc, char** argv)
     // --stratum-tls / --stratum-tls-cert / --stratum-tls-key (command line or
     // settings file): a complete set this build supports, whose certificate
     // and key load; else refused here, before anything starts.
+    if (auto bad = core::stratum_tls_bind_error(core::stratum_tls_setting())) {
+        std::cerr << *bad << "\n";   // #965: exit code 2
+        return 2;
+    }
     if (auto why = core::check_stratum_tls_settings(core::stratum_tls_setting())) {
         std::cerr << "c2pool-dgb: " << *why << "\n";
         return 1;
@@ -3677,6 +3680,14 @@ int main(int argc, char** argv)
         std::cerr << "c2pool-dgb: --regtest with --coin-daemon or --coin-p2p-discover needs "
                      "--coin-genesis (the coin peer pool places block 1 on it)\n";
         return 1;
+    }
+
+    // --coin-daemon HOST:PORT (or HOST with --coind-p2p-port): checked before
+    // anything starts.
+    if (want_run && !coin_daemon.empty() && !dgb::coin_daemon_target(coin_daemon, coind_p2p_port)) {
+        std::cerr << coin_daemon_flag << " malformed (want HOST:PORT, or HOST with --coind-p2p-port;"
+                     " write an IPv6 address as [v6] or [v6]:port): " << coin_daemon << "\n";
+        return 2;
     }
 
     // --run: stand up the run-loop (io_context + sharechain peer + stratum).

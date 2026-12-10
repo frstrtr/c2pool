@@ -49,6 +49,8 @@
 #include <string_view>
 #include <utility>
 
+#include <core/host_port.hpp>
+
 #include <boost/asio/any_completion_handler.hpp>
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/ip/address.hpp>
@@ -376,27 +378,17 @@ bool stratum_tls_supported();
 /// The OpenSSL version this build is linked against ("" without TLS).
 std::string stratum_tls_library_version();
 
-/// A --stratum-tls value: "PORT", "HOST:PORT" or "[IPv6]:PORT", PORT 1-65535.
-/// host is left empty for "PORT" (the plain stratum listener's host). false
-/// for anything else (host and port are left unchanged).
+/// A --stratum-tls value: "PORT", "HOST:PORT" or "[IPv6]:PORT", PORT 1-65535,
+/// split by core::split_listen_spec (#965). host is left empty for "PORT" (the
+/// plain stratum listener's host). false for anything else: an empty HOST, a
+/// malformed bracket, and an unbracketed value with two or more colons (one
+/// IPv6 host with no port). host and port are left unchanged on false.
 inline bool parse_stratum_tls_bind(std::string_view v, std::string& host, uint16_t& port)
 {
-    std::string h;
-    std::string_view p = v;
-    if (!v.empty() && v.front() == '[') {
-        const auto close = v.find(']');
-        if (close == std::string_view::npos || close + 1 >= v.size() || v[close + 1] != ':')
-            return false;
-        h = std::string(v.substr(1, close - 1));
-        if (h.empty())
-            return false;
-        p = v.substr(close + 2);
-    } else if (const auto colon = v.rfind(':'); colon != std::string_view::npos) {
-        if (colon == 0)
-            return false;
-        h = std::string(v.substr(0, colon));
-        p = v.substr(colon + 1);
-    }
+    const auto s = split_listen_spec(v);
+    if (s.malformed || (s.host && s.host->empty()))
+        return false;
+    const std::string_view p = s.port;
     if (p.empty() || p.size() > 5 || p.find_first_not_of("0123456789") != std::string_view::npos)
         return false;
     unsigned long n = 0;
@@ -404,9 +396,21 @@ inline bool parse_stratum_tls_bind(std::string_view v, std::string& host, uint16
         n = n * 10 + static_cast<unsigned long>(c - '0');
     if (n == 0 || n > 65535)
         return false;
-    host = std::move(h);
+    host = s.host.value_or(std::string());
     port = static_cast<uint16_t>(n);
     return true;
+}
+
+/// "--stratum-tls malformed (want [HOST:]PORT): <value>" when a --stratum-tls
+/// (or stratum.tls_bind) value is set and parse_stratum_tls_bind refuses it;
+/// the lane mains print it and exit with code 2. nullopt otherwise.
+inline std::optional<std::string> stratum_tls_bind_error(const StratumTlsSettings& s)
+{
+    std::string host;
+    uint16_t port = 0;
+    if (s.bind.empty() || parse_stratum_tls_bind(s.bind, host, port))
+        return std::nullopt;
+    return "--stratum-tls malformed (want [HOST:]PORT): " + s.bind;
 }
 
 /// Checks the flags once they are all parsed (command line and settings
