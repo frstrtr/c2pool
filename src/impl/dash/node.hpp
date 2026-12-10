@@ -1912,7 +1912,10 @@ public:
     /// guard: the same election, read through that guard, with no lock taken
     /// here (best_share_hash() locks the tracker itself, and a thread must not
     /// lock a std::shared_mutex it already holds). A guard that is not held
-    /// gives the last published election. Body in node.cpp.
+    /// gives the last published election. Callers pass this node's own
+    /// read_tracker() guard and never call it on the compute thread (that
+    /// thread holds the exclusive lock, so its read_tracker() is never held).
+    /// Body in node.cpp.
     uint256 best_share_hash(const TrackerReadGuard& held);
 
     /// Acquire shared (reader) lock on the tracker mutex — BLOCKING. Only for
