@@ -10417,6 +10417,15 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     [cp](bool stalled) {
                         cp->note_stateful_stall(stalled);
                     });
+                // RESUME FOLD gate: the handshaked coin-P2P peer count. A
+                // restored cursor that stands on the header tip asks for the
+                // masternode list at that height once this is non-zero
+                // (checked on every pump and every 3 s service tick), so the
+                // restored set is falsified by a DIP-4-authenticated fold
+                // instead of waiting for the next block. Same io thread as
+                // every other read of the pool.
+                mn_ckpt_lane->set_ready_peers_fn(
+                    [cp]() -> size_t { return cp->handshaked_peer_count(); });
                 // DEMUX (reward-critical): the reply comes back on the SAME
                 // mnlistdiff message the tip sync uses. Routed here it is
                 // consumed as historical and the LIVE tip SML is never
