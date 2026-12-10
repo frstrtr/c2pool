@@ -160,16 +160,9 @@ public:
 
     void got_addr(NetService addr, uint64_t services, uint64_t timestamp)
     {
-    	if (m_addrs.check(addr))
-    	{
-    		auto old = m_addrs.get(addr);
-    		m_addrs.update(addr, {services, old.m_first_seen, std::max(old.m_last_seen, timestamp)});
-    	}
-    	else
-    	{
-    		if (m_addrs.len() < 10000)
-    			m_addrs.add(addr, {services, timestamp, timestamp});
-    	}
+        // One locked step (a known address keeps first_seen and takes the
+        // later last_seen; a new one only while the book is under 10000).
+        m_addrs.touch(addr, services, timestamp, 10000);
     }
 
 	std::vector<core::AddrStorePair> get_good_peers(size_t max_count)

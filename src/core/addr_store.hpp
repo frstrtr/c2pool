@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <mutex>
 #include <fstream>
 
 #include <core/log.hpp>
@@ -14,9 +15,9 @@ namespace core
 
 struct AddrValue
 {
-    uint64_t m_service;
-    uint64_t m_first_seen;
-    uint64_t m_last_seen;
+    uint64_t m_service{0};
+    uint64_t m_first_seen{0};
+    uint64_t m_last_seen{0};
 
     AddrValue() {}
     AddrValue(uint64_t service, uint64_t first_seen, uint64_t last_seen) : m_service(service), m_first_seen(first_seen), m_last_seen(last_seen) { }
@@ -44,10 +45,17 @@ struct AddrStorePair
 
 };
 
+// Thread-safe within one instance: every member that reads or writes the book
+// takes m_mutex, and save() writes addrs.json (through its .tmp sibling) under
+// it, so concurrent add/update/remove/touch/save calls on one AddrStore are
+// serialised and its saves never rename each other's partly written temp file.
+// Two instances on the same file share that file and its .tmp name; they are
+// not serialised against each other.
 class AddrStore
 {
     static constexpr const char* default_filename = "addrs.json";
 
+    mutable std::mutex m_mutex;
     std::map<NetService, AddrValue> m_data;
     std::filesystem::path m_path;
 
@@ -101,18 +109,38 @@ private:
 
 public:
 
-    void save() const;
-    bool check(const NetService& addr) const { return m_data.contains(addr); }
-    AddrValue get(const NetService& addr) const { return check(addr) ? m_data.at(addr) : AddrValue{}; }
+    void save() const
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        save_locked();
+    }
+    bool check(const NetService& addr) const
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        return m_data.contains(addr);
+    }
+    AddrValue get(const NetService& addr) const
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        auto it = m_data.find(addr);
+        return it != m_data.end() ? it->second : AddrValue{};
+    }
 
     void add(const NetService& addr, AddrValue value);
     void remove(const NetService& addr);
     void update(const NetService& addr, AddrValue new_value);
+    // One locked step for an address seen at `timestamp` with `services`: a
+    // known address keeps its first_seen, takes `services` and the later
+    // last_seen; an unknown one is added (first_seen = last_seen = timestamp)
+    // only while the book holds fewer than `cap` entries. Returns true when the
+    // book changed (and was saved).
+    bool touch(const NetService& addr, uint64_t services, uint64_t timestamp, size_t cap);
     // for bootstrap
     void load(const std::vector<NetService>& addrs);
 
     std::vector<AddrStorePair> get_all() const
     {
+        std::lock_guard<std::mutex> lk(m_mutex);
         std::vector<AddrStorePair> all;
         for (auto kv : m_data)
         {
@@ -121,7 +149,15 @@ public:
         return all;
     }
 
-    size_t len() const { return m_data.size(); }
+    size_t len() const
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        return m_data.size();
+    }
+
+private:
+    // Writes addrs.json; the caller holds m_mutex.
+    void save_locked() const;
 };
 
 } // namespace core

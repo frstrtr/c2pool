@@ -351,6 +351,15 @@ public:
     {
         return submits_refused_extranonce_.load(std::memory_order_relaxed);
     }
+    /// Jobs refused because their merkle branches do not fold to the root over
+    /// their own transactions (job_merkle_check.hpp) (/local_stats).
+    uint64_t jobs_refused_merkle() const { return jobs_refused_merkle_.load(std::memory_order_relaxed); }
+    /// Won blocks whose transactions' merkle root is not their header's
+    /// (check_won_block_body, after the dispatch; logged only).
+    uint64_t won_blocks_merkle_mismatch() const
+    {
+        return won_blocks_merkle_mismatch_.load(std::memory_order_relaxed);
+    }
 
     /// Set the current share-target bits (compact-target encoding).
     /// `max_bits` is the easiest the share target can be. Both atomically
@@ -557,6 +566,10 @@ private:
     // shared_ptr instead of re-serializing the mempool. See tx_data_memo.hpp.
     mutable uint256                                     tx_data_fp_;
     mutable std::shared_ptr<std::vector<std::string>>   tx_data_memo_;
+    // The template the job merkle check last ran on and its verdict (guarded
+    // by template_mutex_): one check per template, not one per job.
+    mutable std::weak_ptr<const btc::coin::rpc::WorkData> merkle_checked_wd_;
+    mutable bool                                         merkle_checked_ok_{false};
 
     // Full work-template cache (heap opt). TemplateBuilder::build_template
     // (mempool walk + merkle + tx serialization) is the dominant per-notify
@@ -590,12 +603,15 @@ private:
     mutable std::atomic<uint64_t> jobs_refused_unmeasured_{0};
     mutable std::atomic<uint64_t> last_job_block_weight_{0};
     mutable std::atomic<uint64_t> submits_refused_extranonce_{0};
+    mutable std::atomic<uint64_t> jobs_refused_merkle_{0};
+    mutable std::atomic<uint64_t> won_blocks_merkle_mismatch_{0};
     // Rate limits on the refusal logs (steady-clock seconds of the last line;
     // kNeverLogged: none yet).
     static constexpr int64_t kNeverLogged = INT64_MIN;
     mutable std::atomic<int64_t> oversize_log_at_{kNeverLogged};
     mutable std::atomic<int64_t> rebuild_log_at_{kNeverLogged};
     mutable std::atomic<int64_t> extranonce_log_at_{kNeverLogged};
+    mutable std::atomic<int64_t> merkle_log_at_{kNeverLogged};
     // The block a job makes (build_connection_coinbase_once): whether it fits
     // and, when it does not, what it measured.
     struct JobFit {
