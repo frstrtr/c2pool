@@ -83,6 +83,8 @@ if (BUILD_TESTING AND GTest_FOUND)
         coinbase_budget_test.cpp
         v35_address_test.cpp
         version_follow_test.cpp
+        version_check_drain_test.cpp   # a busy version-message check is parked, drained by the IO phases
+        version_check_park_test.cpp
         job_guards_test.cpp
         job_snapshot_header_test.cpp
         job_merkle_check_test.cpp
