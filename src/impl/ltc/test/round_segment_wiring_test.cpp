@@ -99,8 +99,8 @@ struct QuietLog {
     ~QuietLog() { boost::log::core::get()->set_logging_enabled(was); }
 };
 
-/// A real node. read_tracker() and best_share_hash() are counted on their way
-/// to the node's own.
+/// A real node. read_tracker(), best_share_hash(), tracker() and
+/// tracker_mutex() are counted on their way to the node's own.
 struct SegNode : public ltc::NodeImpl
 {
     SegNode() : ltc::NodeImpl() { m_chain = &m_tracker.chain; }
@@ -113,6 +113,18 @@ struct SegNode : public ltc::NodeImpl
     std::atomic<int> guards{0};              ///< read_tracker() calls
     std::atomic<int> self_locking_best{0};   ///< best_share_hash() calls (it locks itself)
     std::atomic<bool> throw_on_read{false};  ///< read_tracker() throws (not a std::exception)
+    std::atomic<int> tracker_refs{0};        ///< tracker() and tracker_mutex() calls
+
+    auto& tracker()
+    {
+        tracker_refs.fetch_add(1);
+        return ltc::NodeImpl::tracker();
+    }
+    std::shared_mutex& tracker_mutex()
+    {
+        tracker_refs.fetch_add(1);
+        return ltc::NodeImpl::tracker_mutex();
+    }
 
     auto read_tracker()
     {
@@ -415,7 +427,9 @@ TEST(LtcRoundSegments, ReportOnlyPostsAndTakesNoTrackerLock)
     ASSERT_TRUE(r.tmp.opened);
     trunk(r.node, 5);
 
+    const int refs = r.node.tracker_refs.load();
     rs::report_found_block(r.ioc, &r.node, r.rec, round_of(H(5), H(5)));
+    EXPECT_EQ(r.node.tracker_refs.load(), refs) << "the report reached the tracker or its lock";
     EXPECT_EQ(r.node.guards.load(), 0) << "the report took the tracker's read guard";
     EXPECT_EQ(r.node.self_locking_best.load(), 0) << "the report asked for the best share";
     EXPECT_FALSE(r.segment(H(5)).has_value()) << "the report stored the segment itself";
@@ -545,6 +559,34 @@ TEST(LtcRoundSegments, NothingThrownLeavesTheReportOrTheTask)
     rs::report_found_block(r.ioc, &r.node, r.rec, round_of(H(5), H(5)));
     r.drain();
     EXPECT_TRUE(r.segment(H(5)).has_value());
+}
+
+// (b) on the retry path: a record its timer runs again lets nothing out of the
+// IO context either.
+TEST(LtcRoundSegments, NothingThrownLeavesARetriedTask)
+{
+    Rig r;
+    ASSERT_TRUE(r.tmp.opened);
+    trunk(r.node, 5);
+    IoThread io(r.ioc);
+
+    auto blk = round_of(H(5), H(5));
+    blk.retry = 20ms;
+    int tried = 0;
+    {
+        std::unique_lock<std::shared_mutex> hold(r.node.tracker_mutex());
+        rs::report_found_block(r.ioc, &r.node, r.rec, blk);
+        ASSERT_TRUE(wait_until([&] { return r.node.guards.load() >= 1; }, 2000ms));
+        r.node.throw_on_read.store(true);
+        tried = r.node.guards.load();
+    }
+    EXPECT_TRUE(wait_until([&] { return r.node.guards.load() > tried; }, 2000ms))
+        << "the timer ran the record again";
+    std::atomic<bool> marker{false};
+    boost::asio::post(r.ioc, [&marker] { marker.store(true); });
+    EXPECT_TRUE(wait_until([&] { return marker.load(); }, 2000ms))
+        << "the IO context stopped after the retried record threw";
+    EXPECT_FALSE(r.segment(H(5)).has_value());
 }
 
 // A local submit names the share it minted. A share the tracker does not hold
@@ -804,6 +846,75 @@ TEST(LtcRoundSegments, MainLtcTrackerHookReportsTheShare)
         << "only the two LTC record sites report a round segment (merged rows do not)";
     EXPECT_EQ(count_of(src, "record_round_segment("), 0u)
         << "main_ltc.cpp records a segment only through the posted report";
+}
+
+// The startup scan meets the newest block first. Its reports are gathered and
+// go out lowest share height first, each block once; outside a scan nothing
+// is gathered.
+TEST(LtcRoundSegments, ScanReportsGoOutOldestFirst)
+{
+    rs::ScanReports scan;
+    EXPECT_FALSE(scan.gather(9, round_of(H(9), H(9)))) << "gathered with no scan running";
+    scan.begin();
+    EXPECT_TRUE(scan.gather(9, round_of(H(9), H(9))));
+    EXPECT_TRUE(scan.gather(4, round_of(H(4), H(4))));
+    EXPECT_TRUE(scan.gather(9, round_of(H(9), H(9))));   // the same block from a second head
+    EXPECT_TRUE(scan.gather(7, round_of(H(7), H(7))));
+    const auto out = scan.end();
+    ASSERT_EQ(out.size(), 3u);
+    EXPECT_EQ(out[0].block_hash, H(4));
+    EXPECT_EQ(out[1].block_hash, H(7));
+    EXPECT_EQ(out[2].block_hash, H(9));
+    EXPECT_FALSE(scan.gather(5, round_of(H(5), H(5)))) << "gathered after the scan ended";
+    EXPECT_TRUE(scan.end().empty());
+}
+
+// Two blocks the scan meets newest first: each gets its own round, from its
+// share down to the block below it.
+TEST(LtcRoundSegments, ScannedBlocksEachGetTheirOwnRound)
+{
+    Rig r;
+    ASSERT_TRUE(r.tmp.opened);
+    trunk(r.node, 9);
+
+    rs::ScanReports scan;
+    scan.begin();
+    EXPECT_TRUE(scan.gather(9, round_of(H(9), H(9))));
+    EXPECT_TRUE(scan.gather(4, round_of(H(4), H(4))));
+    rs::report_scanned(r.ioc, &r.node, r.rec, scan);
+    r.drain();
+
+    const auto older = r.segment(H(4));
+    const auto newer = r.segment(H(9));
+    ASSERT_TRUE(older.has_value());
+    ASSERT_TRUE(newer.has_value());
+    EXPECT_EQ(older->finder_script, script_hex(kKeyB)) << "share 4 pays B";
+    EXPECT_DOUBLE_EQ(older->total, 4 * share_work()) << "shares 1..4";
+    EXPECT_EQ(newer->finder_script, script_hex(kKeyA)) << "share 9 pays A";
+    EXPECT_DOUBLE_EQ(newer->total, 5 * share_work()) << "shares 5..9";
+    EXPECT_EQ(r.rec->walker().mark().share, H(9).GetHex());
+}
+
+// main_ltc.cpp: the tracker hook gathers its report while the startup scan
+// runs, and the scan site posts the gathered reports once it is done (also
+// when the scan throws).
+TEST(LtcRoundSegments, MainLtcStartupScanReportsOldestFirst)
+{
+    const auto src = main_ltc();
+    const auto hook = section(src, "tracker().m_on_block_found=", "m_on_share_difficulty");
+    ASSERT_FALSE(hook.empty());
+    EXPECT_NE(hook.find(std::string("if(!round_scan->gather(s->m_absheight,seg_round))") + kReport),
+              std::string::npos)
+        << "the hook reports at once during the startup scan";
+
+    const std::string reported =
+        "ltc::round_segments::report_scanned(ioc,p2p_node.get(),round_split,*round_scan);";
+    const auto begin = src.find("round_scan->begin();try{for(constauto&[head_hash,_]:heads)"
+                                "p2p_node->scan_chain_for_blocks(guard,head_hash,scan_depth);}");
+    ASSERT_NE(begin, std::string::npos) << "the startup scan does not gather the hook's reports";
+    const auto rest = src.substr(begin);
+    EXPECT_EQ(rest.find(std::string("}catch(...){") + reported + "throw;}" + reported), rest.find("}catch(...){"))
+        << "the gathered reports are not posted after the scan";
 }
 
 // main_ltc.cpp: the recorder lives in the found-block LevelDB under "LTC";

@@ -53,11 +53,14 @@
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -245,6 +248,66 @@ void report_found_block(boost::asio::io_context& ioc, NodeT* node,
         ioc, node, std::move(recorder), blk);
 }
 
+/// The reports a startup block scan gathers. The scan walks each head from
+/// the tip down, so it meets the newest block first; a walk moves the mark,
+/// and a block walked after a newer one would get an empty segment. The
+/// gathered reports go out lowest share height first, each block once.
+class ScanReports {
+public:
+    /// Gather the hook's reports from here on.
+    void begin()
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_gathering = true;
+        m_items.clear();
+    }
+    /// true: `blk` is gathered (a scan runs); false: report it now.
+    bool gather(uint64_t absheight, const FoundBlockRound& blk)
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        if (!m_gathering) return false;
+        m_items.emplace_back(absheight, blk);
+        return true;
+    }
+    /// Stop gathering: the gathered reports, lowest share height first, each
+    /// block once.
+    std::vector<FoundBlockRound> end()
+    {
+        std::vector<std::pair<uint64_t, FoundBlockRound>> items;
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            m_gathering = false;
+            items.swap(m_items);
+        }
+        std::stable_sort(items.begin(), items.end(),
+                         [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::vector<FoundBlockRound> out;
+        std::set<std::string> seen;
+        for (auto& item : items)
+            if (seen.insert(item.second.block_hash.GetHex()).second)
+                out.push_back(std::move(item.second));
+        return out;
+    }
+
+private:
+    std::mutex m_mutex;
+    bool m_gathering{false};
+    std::vector<std::pair<uint64_t, FoundBlockRound>> m_items;
+};
+
+/// Report what `scan` gathered, oldest first, and stop gathering. Posts
+/// only; nothing thrown reaches the caller.
+template <class NodeT, class RecorderT>
+void report_scanned(boost::asio::io_context& ioc, NodeT* node, std::shared_ptr<RecorderT> recorder,
+                    ScanReports& scan)
+{
+    try {
+        for (const auto& blk : scan.end())
+            report_found_block(ioc, node, recorder, blk);
+    } catch (...) {
+    }
+}
+
 /// Feed the recorder's accumulator from the chain's removed signal. Call it
 /// on the IO thread, after the node is constructed and before its first
 /// think: the chain's watcher map is not locked, and the compute thread
@@ -274,7 +337,11 @@ inline void arm_round_flush(std::shared_ptr<boost::asio::steady_timer> timer, Re
                 LOG_WARNING << "[LTC-ROUND] accumulator write failed";
         } catch (...) {
         }
-        arm_round_flush(std::move(timer), std::move(recorder), every);
+        try {
+            arm_round_flush(std::move(timer), std::move(recorder), every);
+        } catch (...) {
+            LOG_WARNING << "[LTC-ROUND] accumulator save timer not re-armed";
+        }
     });
 }
 

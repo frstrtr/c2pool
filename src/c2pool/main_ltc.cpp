@@ -2917,6 +2917,9 @@ int main(int argc, char* argv[]) {
             // impl/ltc/round_segment_wiring.hpp). Set with the found-block
             // store below; null when that store does not open.
             std::shared_ptr<c2pool::storage::RoundSplitRecorder> round_split;
+            // The tracker hook's reports while the startup block scan runs:
+            // posted oldest first once the scan is done.
+            auto round_scan = std::make_shared<ltc::round_segments::ScanReports>();
             bool shutdown_ran = false;
             auto ordered_shutdown = [&]() {
                 if (shutdown_ran)
@@ -7492,7 +7495,7 @@ int main(int argc, char* argv[]) {
             // Wire block-found callback: when a verified share meets the block target,
             // record it to the found_blocks store. Matches p2pool's tracker.verified.added
             // watcher in node.py:289 — detects blocks from ANY pool participant.
-            p2p_node->tracker().m_on_block_found = [&p2p_node, &web_server, &is_testnet, &ioc, round_split](const uint256& share_hash) {
+            p2p_node->tracker().m_on_block_found = [&p2p_node, &web_server, &is_testnet, &ioc, round_split, round_scan](const uint256& share_hash) {
                 auto mi = web_server.get_mining_interface();
                 auto guard = p2p_node->read_tracker();
                 if (!guard) return;
@@ -7540,7 +7543,10 @@ int main(int argc, char* argv[]) {
                         ltc::round_segments::FoundBlockRound seg_round;
                         seg_round.block_hash = block_hash;
                         seg_round.finder_share = share_hash;
-                        ltc::round_segments::report_found_block(ioc, p2p_node.get(), round_split, seg_round);
+                        // During the startup scan: gathered, and posted
+                        // oldest first when the scan is done.
+                        if (!round_scan->gather(s->m_absheight, seg_round))
+                            ltc::round_segments::report_found_block(ioc, p2p_node.get(), round_split, seg_round);
                     } catch (...) {
                     }
                     // coinbase_txid = the gentx hash the share commits to.
@@ -11828,8 +11834,17 @@ int main(int argc, char* argv[]) {
                                  << ", existing=" << existing.size() << ")";
                         // Through the node: the hooks read under this guard
                         // (no second shared lock on this thread).
-                        for (const auto& [head_hash, _] : heads)
-                            p2p_node->scan_chain_for_blocks(guard, head_hash, scan_depth);
+                        // #1830: the hook's round reports are gathered
+                        // during the scan and posted oldest first after it.
+                        round_scan->begin();
+                        try {
+                            for (const auto& [head_hash, _] : heads)
+                                p2p_node->scan_chain_for_blocks(guard, head_hash, scan_depth);
+                        } catch (...) {
+                            ltc::round_segments::report_scanned(ioc, p2p_node.get(), round_split, *round_scan);
+                            throw;
+                        }
+                        ltc::round_segments::report_scanned(ioc, p2p_node.get(), round_split, *round_scan);
                     }
                     } // guard
                 }
