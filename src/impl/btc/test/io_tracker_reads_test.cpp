@@ -15,11 +15,11 @@
 // live heads container), and in run_think's IO phase (verified size, tails,
 // heads). Now:
 //
-// | Tracker | peer_best_share_held | reply_should_ask_parent |
+// | Tracker | version check (check_version_best_share) | reply_should_ask_parent |
 // |---|---|---|
-// | free, share held | true (think runs) | false |
-// | free, share missing | false (download runs) | true |
-// | busy | false (download runs) | false (no parent this cycle) |
+// | free, share held | think runs | false |
+// | free, share missing | download runs | true |
+// | busy | parked for the next IO phase (version_check_*_test.cpp) | false (no parent this cycle) |
 //
 //   - each busy read is counted (m_io_chain_busy); the compute thread, which
 //     holds the lock, reads directly;
@@ -138,7 +138,6 @@ struct ReadsNode : public btc::NodeImpl
     void handle(std::unique_ptr<RawMessage>, const NetService&) override {}
 
     using btc::NodeImpl::io_chain_contains;
-    using btc::NodeImpl::peer_best_share_held;
     using btc::NodeImpl::reply_should_ask_parent;
     using btc::NodeImpl::m_tracker;
     using btc::NodeImpl::m_io_chain_busy;
@@ -266,8 +265,6 @@ TEST(BtcIoTrackerReads, AFreeTrackerAnswersMembership)
 
     EXPECT_EQ(node.io_chain_contains(H(1)), std::optional<bool>(true));
     EXPECT_EQ(node.io_chain_contains(H(2)), std::optional<bool>(false));
-    EXPECT_TRUE(node.peer_best_share_held(H(1)));
-    EXPECT_FALSE(node.peer_best_share_held(H(2)));
     EXPECT_FALSE(node.reply_should_ask_parent(H(1))) << "held: no parent to ask";
     EXPECT_TRUE(node.reply_should_ask_parent(H(2))) << "missing: ask";
     EXPECT_FALSE(node.reply_should_ask_parent(uint256())) << "the chain's root has no parent";
@@ -284,10 +281,9 @@ TEST(BtcIoTrackerReads, ABusyTrackerIsNotReadAndNothingWaits)
 
     const auto t0 = std::chrono::steady_clock::now();
     EXPECT_EQ(node.io_chain_contains(H(1)), std::nullopt);
-    EXPECT_FALSE(node.peer_best_share_held(H(1))) << "busy: the download path runs";
     EXPECT_FALSE(node.reply_should_ask_parent(H(2))) << "busy: no parent this cycle";
     EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(3)) << "a read waited for the lock";
-    EXPECT_EQ(node.m_io_chain_busy.load(), 3u);
+    EXPECT_EQ(node.m_io_chain_busy.load(), 2u);
     busy.release();
     EXPECT_EQ(node.io_chain_contains(H(1)), std::optional<bool>(true));
 }
@@ -427,7 +423,7 @@ TEST(BtcIoTrackerReads, TheHandlersAndTheIoPhaseReadThroughTheLock)
 {
     const std::string src = read_src(BTC_NODE_SRC);
     ASSERT_FALSE(src.empty());
-    EXPECT_NE(src.find("if (!peer_best_share_held(msg->m_best_share))"), std::string::npos);
+    EXPECT_NE(src.find("check_version_best_share(peer, msg->m_best_share);"), std::string::npos);
     EXPECT_NE(src.find("if (reply_should_ask_parent(oldest_parent))"), std::string::npos);
 
     // download_shares: the stops and the held check inside the try-lock.

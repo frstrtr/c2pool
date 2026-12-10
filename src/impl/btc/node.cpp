@@ -418,16 +418,9 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
             LOG_INFO << "Best share hash for " << msg->m_addr_from.m_endpoint.to_string()
                      << " = " << msg->m_best_share.ToString();
 
-            if (!peer_best_share_held(msg->m_best_share)) {
-                // Start downloading shares we don't have (or cannot read now)
-                download_shares(peer, msg->m_best_share);
-            } else {
-                // p2pool: handle_share_hashes → handle_shares → set_best_share()
-                // Even when the share is known, re-run think() to re-evaluate
-                // best chain with the peer's perspective. Critical after restart:
-                // shares loaded from LevelDB may have stale best_share selection.
-                run_think();
-            }
+            // Download it if unknown, else re-run think(). The chain is read
+            // under the tracker try-lock; a busy tracker parks the check.
+            check_version_best_share(peer, msg->m_best_share);
         }
 
         // Advertise ourselves to the peer, as p2pool p2p.py sendAdvertisement:
@@ -1551,9 +1544,132 @@ std::optional<bool> NodeImpl::io_chain_contains(const uint256& hash)
     return m_chain != nullptr && m_chain->contains(hash);
 }
 
-bool NodeImpl::peer_best_share_held(const uint256& best)
+void NodeImpl::check_version_best_share(std::weak_ptr<peer_t> weak_peer, const uint256& best)
 {
-    return io_chain_contains(best).value_or(false);
+    // IO thread. think() and clean_tracker() change the chain on the compute
+    // thread under the exclusive tracker lock, so contains() runs only under
+    // the try-lock io_chain_contains() takes, and that lock is released when
+    // it returns: before download_shares(), which takes the same lock itself
+    // (a second shared lock on one thread is undefined), and before
+    // run_think().
+    if (weak_peer.expired())
+        return;   // the peer has gone
+
+    const std::optional<bool> held = io_chain_contains(best);
+    if (!held) {
+        // Parked, not dropped: on a quiet pair of nodes no later share from
+        // the peer would start this download.
+        defer_tracker_busy(best, std::move(weak_peer));
+        return;
+    }
+    if (*held) {
+        // p2pool: handle_share_hashes → handle_shares → set_best_share()
+        // Even when the share is known, re-run think() to re-evaluate
+        // best chain with the peer's perspective. Critical after restart:
+        // shares loaded from LevelDB may have stale best_share selection.
+        run_think();
+        return;
+    }
+    // Start downloading shares we don't have.
+    request_or_park(std::move(weak_peer), best);
+}
+
+void NodeImpl::request_or_park(std::weak_ptr<peer_t> weak_peer, const uint256& hash, uint64_t seq)
+{
+    auto peer = weak_peer.lock();
+    if (!peer) {
+        ++m_download_retry_peer_gone;
+        return;
+    }
+    // False: the stops build found the tracker busy and sent nothing.
+    if (!download_shares(peer, hash))
+        defer_tracker_busy(hash, std::move(weak_peer), seq);
+}
+
+void NodeImpl::defer_tracker_busy(const uint256& hash, std::weak_ptr<peer_t> peer, uint64_t seq)
+{
+    const uint64_t busy = ++m_download_busy_deferrals;
+    auto it = m_download_retry_pending.find(hash);
+    if (it == m_download_retry_pending.end()) {
+        const bool full = m_download_retry_pending.size() >= kDownloadRetryPendingCap;
+        if (full) {
+            // At the cap, room comes first from entries whose peer has gone
+            // (counted as such)...
+            for (auto e = m_download_retry_pending.begin(); e != m_download_retry_pending.end(); ) {
+                if (e->second.peer.expired()) {
+                    e = m_download_retry_pending.erase(e);
+                    ++m_download_retry_peer_gone;
+                } else {
+                    ++e;
+                }
+            }
+        }
+        if (full && m_download_retry_pending.size() >= kDownloadRetryPendingCap) {
+            // ...and only then from the oldest live entry.
+            auto oldest = m_download_retry_pending.begin();
+            for (auto e = std::next(oldest); e != m_download_retry_pending.end(); ++e)
+                if (e->second.seq < oldest->second.seq)
+                    oldest = e;
+            m_download_retry_pending.erase(oldest);
+            const uint64_t dropped = ++m_download_retry_dropped;
+            if (dropped % 100 == 1)
+                LOG_WARNING << "[Pool] parked download dropped at the cap of "
+                            << kDownloadRetryPendingCap << " (oldest first): dropped=" << dropped;
+        }
+        it = m_download_retry_pending.emplace(hash, ParkedCheck{}).first;
+        it->second.peer = std::move(peer);
+    } else if (it->second.peer.expired()) {
+        // The peer the entry waited on has gone: the new namer takes over.
+        // A live one is kept, so a later namer leaving does not end it.
+        it->second.peer = std::move(peer);
+    }
+    // A new naming makes the entry the newest; a re-park from the drain
+    // (seq given) keeps the age it had.
+    it->second.seq = seq ? seq : ++m_download_retry_seq;
+    if (busy % 100 == 1)
+        LOG_INFO << "[Pool] download step deferred (tracker busy): deferrals=" << busy
+                 << " queued=" << m_download_retry_pending.size()
+                 << " dropped=" << m_download_retry_dropped.load()
+                 << " peer_gone=" << m_download_retry_peer_gone.load();
+}
+
+void NodeImpl::run_download_retries()
+{
+    // IO thread, from the IO phase of think() and clean_tracker(). The compute
+    // slot is still taken there, so no think() or clean_tracker() compute
+    // phase holds the tracker lock; a busy lock (a stratum mint) is still
+    // handled.
+    for (auto it = m_download_retry_pending.begin(); it != m_download_retry_pending.end(); ) {
+        if (it->second.peer.expired()) {
+            it = m_download_retry_pending.erase(it);
+            ++m_download_retry_peer_gone;
+        } else {
+            ++it;
+        }
+    }
+    if (m_download_retry_pending.empty() || m_peers.empty())
+        return;   // no peers: keep the queue (p2pool: no peers, sleep and retry)
+
+    struct Retry {
+        uint256 hash;
+        std::weak_ptr<peer_t> peer;
+        uint64_t seq;
+    };
+    std::vector<Retry> todo;
+    {
+        auto guard = read_tracker();
+        if (!guard) {
+            ++m_download_busy_deferrals;
+            return;   // every entry kept for the next IO phase
+        }
+        for (const auto& [hash, parked] : m_download_retry_pending)
+            if (!m_chain->contains(hash))
+                todo.push_back({hash, parked.peer, parked.seq});
+    }
+    m_download_retry_pending.clear();
+    // A re-park (the stops build found the tracker busy) keeps its age.
+    for (auto& r : todo)
+        request_or_park(std::move(r.peer), r.hash, r.seq);
 }
 
 bool NodeImpl::reply_should_ask_parent(const uint256& oldest_parent)
@@ -1565,7 +1681,7 @@ bool NodeImpl::reply_should_ask_parent(const uint256& oldest_parent)
     return held.has_value() && !*held;
 }
 
-void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_hash)
+bool NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_hash)
 {
     // download_shares(): C++ implementation of the p2pool share-download loop.
     //
@@ -1577,7 +1693,7 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
 
     // Already downloading this hash — avoid duplicate requests
     if (m_downloading_shares.count(target_hash))
-        return;
+        return true;
 
     // Stop requesting hashes that have returned empty too many times —
     // the share is pruned from the network. p2pool uses reactive desired_var
@@ -1588,7 +1704,7 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
             LOG_INFO << "[Pool] Skipping permanently failed hash "
                      << target_hash.ToString().substr(0,16)
                      << " (failed " << m_download_fail_count[target_hash] << " times)";
-        return;
+        return true;
     }
 
     m_downloading_shares.insert(target_hash);
@@ -1596,7 +1712,7 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
     // p2pool: if len(self.peers) == 0: sleep(1); continue
     if (m_peers.empty()) {
         m_downloading_shares.erase(target_hash);
-        return;
+        return true;
     }
 
     // p2pool: peer = random.choice(self.peers.values())
@@ -1626,9 +1742,12 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
     // lock: the IO thread does not wait for the compute thread. When think()
     // holds the lock the request is abandoned rather than sent without stops
     // (an unbounded reply walks one lineage past 2*CHAIN_LENGTH+10 and
-    // drop-tails collapses it); the next think() cycle derives `desired` again
-    // and retries. Same helper and rule as ltc and dash (build_stops: the
-    // heads, their 10th parents, at most 100).
+    // drop-tails collapses it), and false is returned. A parent from the
+    // reply walk or think()'s desired set is asked for again when the next
+    // think() cycle derives `desired`; a version-message best share is parked
+    // by request_or_park, which sees the false, and asked for again in the
+    // next IO phase of think() or clean_tracker(). Same helper and rule as
+    // ltc and dash (build_stops: the heads, their 10th parents, at most 100).
     std::vector<uint256> stops;
     {
         std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);
@@ -1636,16 +1755,18 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
             m_downloading_shares.erase(target_hash);
             const uint64_t busy = ++m_stops_lock_busy;
             if (busy % 100 == 1)
-                LOG_INFO << "[Pool] stops build deferred (tracker busy) — "
-                         << "download abandoned, retried next think(); count="
-                         << busy;
-            return;
+                LOG_INFO << "[Pool] stops build deferred (tracker busy): request not sent "
+                         << "(a version-message best share is parked, a parent returns in "
+                         << "think()'s desired set); count=" << busy;
+            return false;
         }
-        // A share already held is not requested (the version handler asks
-        // for a peer's best share when its own read found the tracker busy).
+        // A share the chain already holds is not requested: the caller read
+        // the chain before this lock was taken, and the share may be held by
+        // now.
         if (m_chain != nullptr && m_chain->contains(target_hash)) {
             m_downloading_shares.erase(target_hash);
-            return;
+            ++m_download_target_held;
+            return true;
         }
         stops = pool::download::build_stops(m_tracker.chain);
     }
@@ -1713,6 +1834,7 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
             }
         }
     );
+    return true;
 }
 
 void NodeImpl::load_persisted_shares()
@@ -2464,6 +2586,8 @@ void NodeImpl::run_think()
                     download_shares(peer_it->second, hash);
                 }
             }
+            // Parked version-message checks: run again now.
+            run_download_retries();
 
             // Work refresh on IO thread — NO lock held. Takes 1-5s but doesn't
             // block shared_lock readers (handle_get_share, send_shares).
@@ -3059,6 +3183,9 @@ void NodeImpl::clean_tracker()
             readvertise_best_share();   // root-2: re-announce new head to peers
         }
         drain_pending_adds();
+        // Parked version-message checks: run again now (every clean tick,
+        // so the wait is bounded even when no share arrives).
+        run_download_retries();
         m_think_running.store(false);
         m_clean_running.store(false);
       });
