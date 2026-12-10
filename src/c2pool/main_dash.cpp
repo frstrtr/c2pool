@@ -7162,10 +7162,13 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // threshold itself re-derives from the weighted SML count on
                 // every accepted mnlistdiff (maintainer reseed — dashcore
                 // nAbsVoteReq = max(minQuorum, weighted/10)). Cross-checkable
-                // against dashd getgovernanceinfo.fundingthreshold.
+                // against dashd getgovernanceinfo.fundingthreshold. The
+                // network also selects the superblock start/cycle the
+                // trigger height admission checks against.
                 maintainer->set_gov_params(
                     testnet, testnet ? dash::coin::DASH_GOV_MIN_QUORUM_TESTNET
-                                     : dash::coin::DASH_GOV_MIN_QUORUM_MAINNET);
+                                     : dash::coin::DASH_GOV_MIN_QUORUM_MAINNET,
+                    g_regtest);
                 // Superblock ctx for the R6 coinbase cross-check + executed-
                 // cycle pruning on the block-connect leg.
                 maintainer->set_superblock_ctx(
@@ -12750,7 +12753,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                 : 0)
                         // Governance stream volume (R5 quiescence inputs) and
                         // the C2/C3 held-aside state: objects/votes received,
-                        // triggers rejected for a bad masternode signature,
+                        // triggers rejected for a bad masternode signature or
+                        // not admitted for their event height,
                         // records blocking a verdict (unparsed / pending /
                         // store-full / orphan-YES parents), signatures not yet
                         // checkable, orphan votes buffered.
@@ -12760,6 +12764,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         << (maintainer ? maintainer->gov_sync_status().vote_count() : 0)
                         << " gov_trig_rejected="
                         << (maintainer ? maintainer->gov_triggers_rejected() : 0)
+                        << " gov_trig_height_refused="
+                        << (maintainer ? maintainer->gov_triggers_height_refused() : 0)
                         << " gov_outstanding="
                         << (maintainer ? maintainer->gov_store().outstanding_count() : 0)
                         << " gov_pending="

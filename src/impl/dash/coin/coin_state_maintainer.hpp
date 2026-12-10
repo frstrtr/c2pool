@@ -185,10 +185,15 @@ public:
     /// `min_quorum` is chainparams nGovernanceMinQuorum for the funding
     /// threshold (DASH_GOV_MIN_QUORUM_MAINNET / _TESTNET). Until this is set,
     /// min_quorum stays 0 => governance_funding_threshold() yields 0 => the
-    /// tally can never trigger (fail closed).
-    void set_gov_params(bool testnet, int min_quorum) {
+    /// tally can never trigger (fail closed). `testnet` / `regtest` also select
+    /// the network's superblock start block and cycle for trigger height
+    /// admission (dash_superblock_start_block / dash_superblock_cycle; DASH
+    /// rides the testnet identity for --regtest, so regtest is passed apart).
+    void set_gov_params(bool testnet, int min_quorum, bool regtest = false) {
         m_gov_testnet = testnet;
         m_gov_min_quorum = min_quorum;
+        m_gov_sb_start_block = dash_superblock_start_block(testnet, regtest);
+        m_gov_sb_cycle = dash_superblock_cycle(testnet, regtest);
         reseed_funding_threshold();
     }
 
@@ -543,6 +548,8 @@ public:
     /// Observability (EMBED-STATUS / tests).
     uint64_t gov_triggers_seen() const      { return m_gov_triggers_seen; }
     uint64_t gov_triggers_rejected() const  { return m_gov_triggers_rejected; }
+    /// Triggers not admitted for their event height (admit_trigger_height).
+    uint64_t gov_triggers_height_refused() const { return m_gov_triggers_height_refused; }
     uint64_t gov_votes_memo_hits() const    { return m_gov_votes_memo_hits; }
     uint64_t gov_orphans_dropped() const    { return m_orphan_dropped; }
     uint64_t gov_c5_unverified() const      { return m_c5_unverified; }
@@ -3107,6 +3114,7 @@ private:
         }
         std::string plain(o.vch_data.begin(), o.vch_data.end());
         auto trig = parse_superblock_trigger(plain, o.object_hash, m_gov_testnet);
+        if (trig && !admit_trigger_height(o, trig->event_block_height)) return;
         if (chk == GovSigCheck::CannotVerify) {
             const int32_t eh = trig ? trig->event_block_height : 0;
             if (trig && is_history_height(eh)) {           // cannot matter any more
@@ -3125,6 +3133,41 @@ private:
         }
         drop_pending_object(o.object_hash);
         admit_verified_trigger(o, trig);
+    }
+
+    /// Trigger height admission (Dash Core v24.0.6 governance/superblock.cpp):
+    /// dashd never stores a trigger whose event height is not a valid
+    /// superblock height (IsValidBlockHeight, :122-127, checked by the
+    /// CSuperblock constructor at :96-98) or lies more than two cycles ahead
+    /// of its tip (IsExpired, :370-373, applied by AddTrigger at :479 with the
+    /// tip height). Such a trigger is dropped whatever its signature status:
+    /// never stored, held or recorded. An invalid height is final (remembered
+    /// as processed); an ahead-of-tip one is checked again when it is
+    /// delivered again after the tip has moved. The tip is the last serve tip
+    /// height, kept while the serve tip is demoted or invalidated; only before
+    /// the first serve tip is the ahead-of-tip rule not evaluated. Counted in
+    /// gov_triggers_height_refused(). Returns false when dropped.
+    bool admit_trigger_height(const GovObjectContext& o, int32_t h) {
+        const bool valid = is_valid_superblock_height(h, m_gov_sb_start_block, m_gov_sb_cycle);
+        // m_prev_height is 0 only before the first serve tip.
+        const bool ahead = m_prev_height != 0 && superblock_trigger_too_far_ahead(h, m_prev_height, m_gov_sb_cycle);
+        if (valid && !ahead) return true;
+        ++m_gov_triggers_height_refused;
+        if (!valid) note_object_seen(o.object_hash);
+        // As for an invalid signature: a masternode YES already buffered for
+        // this object keeps the unfunded verdict unprovable.
+        if (has_orphan_yes(o.object_hash))
+            m_gov_store.note_outstanding(o.object_hash, GovOutstandingKind::OrphanYesVote, 0);
+        else
+            m_gov_store.clear_outstanding(o.object_hash);   // a held record is dropped too
+        drop_pending_object(o.object_hash);                 // never held
+        LOG_INFO << "[GOVSYNC] trigger " << o.object_hash.GetHex().substr(0, 16)
+                 << " for h=" << h << " NOT ADMITTED: "
+                 << (valid ? "more than two superblock cycles ahead of the last tip h=" +
+                                 std::to_string(m_prev_height)
+                           : std::string("not a superblock height"))
+                 << " (dashd parity) — not stored";
+        return false;
     }
 
     void admit_verified_trigger(const GovObjectContext& o,
@@ -3985,6 +4028,8 @@ private:
     // C3 trigger-object signature seam (unset = CannotVerify = never stored).
     std::function<GovSigCheck(const GovObjectContext&)> m_object_check;
     bool m_gov_testnet{false};       // chain-strict trigger address decode
+    int  m_gov_sb_start_block{DASH_SUPERBLOCK_START_MAINNET};  // trigger height admission
+    int  m_gov_sb_cycle{DASH_SUPERBLOCK_CYCLE_MAINNET};        // trigger height admission
     int  m_gov_min_quorum{0};        // chainparams nGovernanceMinQuorum (0 = unset => fail closed)
     bool m_gov_desync_latched{false};// R6/C5: proven-wrong governance view => never serve
     std::string m_gov_desync_reason; // why the latch fired
@@ -4020,6 +4065,7 @@ private:
     std::deque<uint256> m_proposal_order;
     uint64_t m_gov_triggers_seen{0};
     uint64_t m_gov_triggers_rejected{0};
+    uint64_t m_gov_triggers_height_refused{0};
     std::function<void()> m_on_state_dirty;  // SML/bestCL/reorg -> re-issue work
     std::function<void()> m_on_mn_reseed;    // payee desync -> authoritative protx re-seed
     ReseedReason m_last_reseed_reason{ReseedReason::None};   // F2: why the last ask fired

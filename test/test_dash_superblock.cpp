@@ -2469,3 +2469,167 @@ TEST(DashSuperblockTriState, HeldRecordWithOrphanYesBecomesOrphanYesParentMEDC) 
     m.on_govobject(trig_obj(99, trig_plain(static_cast<int32_t>(SBH))));
     EXPECT_EQ(m.gov_store().outstanding_kind(hash_of(99)), GovOutstandingKind::OrphanYesVote);
 }
+
+// ── Trigger height admission (Dash Core v24.0.6) ────────────────────────────
+// dashd stores a trigger only when its event height is a valid superblock
+// height (CSuperblock::IsValidBlockHeight, governance/superblock.cpp:122-127,
+// checked by the constructor at :96-98) and is at most two cycles ahead of the
+// tip (CSuperblock::IsExpired, :370-373, applied by AddTrigger at :479 with the
+// tip height). Mainnet: start 614,820, cycle 16,616; testnet: 4,200 / 24;
+// regtest values are taken from dash_superblock_start_block/_cycle.
+namespace {
+
+constexpr int32_t kMainSb    = 2'592'096;   // 156 x 16,616: a mainnet superblock
+constexpr int32_t kMainCycle = DASH_SUPERBLOCK_CYCLE_MAINNET;
+
+// A maintainer with the network's governance params, every trigger signature
+// verifying, and (tip >= 0) a serve tip at height `tip`. Regtest rides the
+// testnet identity (testnet true, regtest true), as main_dash passes it.
+struct AdmitRig {
+    NodeCoinState st;
+    CoinStateMaintainer m{st};
+    bool testnet;
+
+    explicit AdmitRig(bool tn, int64_t tip = -1, bool regtest = false) : testnet(tn) {
+        m.set_gov_params(testnet, testnet ? DASH_GOV_MIN_QUORUM_TESTNET
+                                          : DASH_GOV_MIN_QUORUM_MAINNET, regtest);
+        m.set_object_verifier([](const CoinStateMaintainer::GovObjectContext&) {
+            return CoinStateMaintainer::GovSigCheck::Valid;
+        });
+        m.on_mn_list_update(single_mn(p2pkh_script(0x30)));
+        if (tip >= 0) set_tip(static_cast<uint32_t>(tip));
+    }
+    void set_tip(uint32_t h) {
+        m.on_new_tip(h, raw256(0xAB), 0x1e0ffff0u, 1'700'000'000u,
+                     testnet ? 140 : 76, testnet ? 19 : 16, 1'700'000'100u, 0x20000000u);
+    }
+    // Deliver a verified trigger for `h` as object `id`; true when it was stored.
+    bool offer(uint64_t id, int32_t h) {
+        const std::string addr = testnet ? "yeRZBWYfeNE4yVUHV4ZLs83Ppn9aMRH57A" : kDashP2PkhMain;
+        m.on_govobject(trig_obj(id, trigger_json(h, addr, "5.0", kPropHash)));
+        return m.gov_store().has_trigger(hash_of(id));
+    }
+};
+
+} // namespace
+
+// A verified mainnet trigger at 2,592,097 (one past a superblock height) is
+// not stored and leaves no record; the superblock height itself is; a cycle
+// multiple below the start block is not.
+TEST(DashSuperblockTriState, TriggerAtNonSuperblockHeightNotAdmitted) {
+    AdmitRig r(/*testnet=*/false, /*tip=*/kMainSb - 2'096);   // tip 2,590,000
+    EXPECT_FALSE(r.offer(1101, kMainSb + 1)) << "a verified trigger at 2,592,097 was stored";
+    EXPECT_EQ(r.m.gov_store().outstanding_count(), 0u) << "a trigger not admitted must not block";
+    EXPECT_FALSE(r.m.gov_store().is_erased(hash_of(1101)));
+    EXPECT_EQ(r.m.gov_triggers_height_refused(), 1u);
+    EXPECT_TRUE(r.offer(1102, kMainSb)) << "the superblock height itself is admitted";
+    EXPECT_EQ(r.m.gov_triggers_height_refused(), 1u);
+    // No tip: only IsValidBlockHeight applies.
+    AdmitRig n(/*testnet=*/false);
+    EXPECT_FALSE(n.offer(1103, 37 * kMainCycle)) << "614,792: a cycle multiple below 614,820";
+    EXPECT_TRUE(n.offer(1104, 38 * kMainCycle)) << "631,408: the first mainnet superblock";
+}
+
+// h == tip + 2 cycles is admitted (IsExpired's comparison is strict); one
+// block less of tip rejects it. The rule is checked against the tip at
+// delivery, so the same object delivered again once the tip has moved is
+// admitted.
+TEST(DashSuperblockTriState, TriggerMoreThanTwoCyclesAheadNotAdmitted) {
+    AdmitRig at(/*testnet=*/false, kMainSb - 2 * kMainCycle);
+    EXPECT_TRUE(at.offer(1111, kMainSb)) << "tip + 2 cycles exactly must be admitted";
+    AdmitRig past(/*testnet=*/false, kMainSb - 2 * kMainCycle - 1);
+    EXPECT_FALSE(past.offer(1112, kMainSb)) << "tip + 2 cycles + 1 must not be admitted";
+    EXPECT_EQ(past.m.gov_store().outstanding_count(), 0u);
+    AdmitRig tip(/*testnet=*/false, kMainSb);
+    EXPECT_TRUE(tip.offer(1113, kMainSb + 2 * kMainCycle));
+    EXPECT_FALSE(tip.offer(1114, kMainSb + 3 * kMainCycle));
+    past.set_tip(kMainSb - 2 * kMainCycle);
+    EXPECT_TRUE(past.offer(1112, kMainSb)) << "an ahead-of-tip rejection must not be final";
+}
+
+// Testnet uses its own start block and cycle (4,200 / 24).
+TEST(DashSuperblockTriState, TriggerHeightAdmissionUsesTestnetParams) {
+    AdmitRig r(/*testnet=*/true, /*tip=*/TSH - 48);
+    EXPECT_TRUE(r.offer(1121, TSH)) << "tip + 2 testnet cycles is admitted";
+    EXPECT_FALSE(r.offer(1122, TSH + 24)) << "tip + 3 testnet cycles is too far ahead";
+    EXPECT_FALSE(r.offer(1123, TSH - 12)) << "not a multiple of the testnet cycle";
+    AdmitRig past(/*testnet=*/true, TSH - 49);
+    EXPECT_FALSE(past.offer(1124, TSH));
+    AdmitRig n(/*testnet=*/true);
+    EXPECT_FALSE(n.offer(1125, 4'176)) << "a cycle multiple below the testnet start block";
+    EXPECT_TRUE(n.offer(1126, 4'200)) << "the testnet start block is a superblock height";
+}
+
+// Regtest uses its own start block and cycle (set_gov_params' regtest flag).
+TEST(DashSuperblockTriState, TriggerHeightAdmissionUsesRegtestParams) {
+    const int start = dash_superblock_start_block(/*testnet=*/true, /*regtest=*/true);
+    const int cycle = dash_superblock_cycle(/*testnet=*/true, /*regtest=*/true);
+    AdmitRig r(/*testnet=*/true, /*tip=*/start, /*regtest=*/true);
+    EXPECT_TRUE(r.offer(1151, start + cycle)) << "a regtest superblock height was not admitted";
+    EXPECT_TRUE(r.offer(1152, start + 2 * cycle)) << "tip + 2 regtest cycles is admitted";
+    EXPECT_FALSE(r.offer(1153, start + 3 * cycle)) << "tip + 3 regtest cycles is too far ahead";
+    EXPECT_FALSE(r.offer(1154, start + cycle + 1)) << "not a multiple of the regtest cycle";
+    EXPECT_FALSE(r.offer(1155, start - cycle)) << "a cycle multiple below the regtest start block";
+    EXPECT_EQ(r.m.gov_triggers_height_refused(), 3u);
+}
+
+// The ahead-of-tip rule keeps the last serve tip height after the serve tip
+// is invalidated; it is skipped only before the first serve tip.
+TEST(DashSuperblockTriState, TriggerAheadOfLastTipNotAdmittedAfterInvalidate) {
+    AdmitRig r(/*testnet=*/false, kMainSb - 2 * kMainCycle);
+    r.m.on_invalidate();
+    ASSERT_FALSE(r.m.have_tip());
+    EXPECT_FALSE(r.offer(1161, kMainSb + kMainCycle))
+        << "a trigger three cycles ahead of the last tip was stored";
+    EXPECT_EQ(r.m.gov_triggers_height_refused(), 1u);
+    EXPECT_TRUE(r.offer(1162, kMainSb)) << "two cycles ahead of the last tip is admitted";
+}
+
+// What a trigger that is not admitted leaves behind.
+TEST(DashSuperblockTriState, NotAdmittedTriggerRecords) {
+    using Sig = CoinStateMaintainer::GovSigCheck;
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    int64_t now = 1'700'000'000;
+    m.on_mn_list_update(single_mn(p2pkh_script(0x30)));
+    arm_tristate(m, now);
+    Sig answer = Sig::CannotVerify;
+    m.set_object_verifier([&answer](const CoinStateMaintainer::GovObjectContext&) {
+        return answer;
+    });
+    // Held before the first serve tip (the ahead-of-tip rule needs one) ...
+    m.on_govobject(trig_obj(1131, trig_plain(static_cast<int32_t>(SBH) + 240)));
+    ASSERT_EQ(m.gov_pending_objects(), 1u);
+    ASSERT_EQ(m.gov_store().outstanding_count(), 1u);
+    // ... and dropped, held copy and record, when delivered again once the tip
+    // puts it more than two cycles ahead.
+    m.on_new_tip(SBH - 10, raw256(0xAB), 0x1e0ffff0u, 1'700'000'000u,
+                 140, 19, 1'700'000'100u, 0x20000000u);
+    m.on_govobject(trig_obj(1131, trig_plain(static_cast<int32_t>(SBH) + 240)));
+    EXPECT_EQ(m.gov_pending_objects(), 0u);
+    EXPECT_EQ(m.gov_store().outstanding_count(), 0u);
+    // A not-yet-verifiable trigger at a non-superblock height is never held.
+    m.on_govobject(trig_obj(1132, trig_plain(static_cast<int32_t>(SBH) + 1)));
+    EXPECT_EQ(m.gov_pending_objects(), 0u);
+    EXPECT_EQ(m.gov_store().outstanding_count(), 0u);
+    // A masternode YES already buffered for the object keeps the unfunded
+    // verdict unprovable, as for an invalid signature.
+    m.set_vote_verifier([](const CoinStateMaintainer::GovVoteContext&) { return true; });
+    auto v = fund_vote(hash_of(1133), VOTE_OUTCOME_YES);
+    v.vote_id = hash_of(11331);
+    m.on_govvote(v, "mn-1");
+    answer = Sig::Valid;
+    m.on_govobject(trig_obj(1133, trig_plain(static_cast<int32_t>(SBH) + 1)));
+    EXPECT_FALSE(m.gov_store().has_trigger(hash_of(1133)));
+    EXPECT_EQ(m.gov_store().outstanding_kind(hash_of(1133)), GovOutstandingKind::OrphanYesVote);
+    EXPECT_EQ(m.superblock_resolution(SBH).reason, "trigger-orphan-votes");
+    // An invalid height is final: delivered again it is a processed object,
+    // not news (no R5 re-arm).
+    now += 100;
+    ASSERT_TRUE(m.gov_sync_complete());
+    const uint64_t seen_before = m.gov_triggers_seen();
+    m.on_govobject(trig_obj(1132, trig_plain(static_cast<int32_t>(SBH) + 1)));
+    EXPECT_EQ(m.gov_triggers_seen(), seen_before) << "an invalid height was processed again";
+    EXPECT_TRUE(m.gov_sync_complete()) << "a processed object re-armed R5";
+    EXPECT_EQ(m.gov_triggers_height_refused(), 3u);
+}
