@@ -20,6 +20,8 @@
 //                 job's hashing blob (nonce 0) and its block blob; an
 //                 extra_nonce with no session gets the template's values and
 //                 no blob (a peek)
+//                 no job and no peek while the template's network values
+//                 hold no seed (its Monero parent's seed not held)
 //   rebuild_blob  the issued job's hashing blob
 //   network_job   an issued job for a Monero block (the exact gate, the
 //                 publish arms' candidate, the found line)
@@ -65,7 +67,7 @@ struct JobNetwork {
     bool known = false;                  // false: no network block is attempted
     std::uint64_t difficulty_lo = 0;
     std::uint64_t difficulty_hi = 0;
-    Hash32 seed{};
+    std::optional<Hash32> seed;          // none: the parent's seed is not held (get_job: no job)
     std::optional<Hash32> next_seed;
 };
 
@@ -145,6 +147,11 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return tpl_.has_value();
     }
+    // A template is held and its network values hold a seed (with none, get_job answers no job).
+    bool has_template_seed() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return tpl_.has_value() && net_.seed.has_value();
+    }
     std::uint32_t template_id() const {
         std::lock_guard<std::mutex> lk(mu_);
         return tpl_ ? tid_ : 0;
@@ -184,7 +191,7 @@ public:
             } else if (auto node = sessions_.extract(extra_nonce)) {
                 s = std::move(node.mapped());
             }
-            if (!tpl_) return false;
+            if (!tpl_ || !net_.seed) return false;  // no template, or its parent's seed not held: no job
             t = *tpl_;
             net = net_;
             tid = tid_;
@@ -312,7 +319,7 @@ private:
         out.height = j.h;
         out.lane_target = stratum_target_of(j.d);
         out.mainchain_target = network_target(j.net);
-        out.seed_hash = j.net.seed;
+        out.seed_hash = *j.net.seed;  // an issued job holds a seed (get_job issues none without one)
         out.next_seed_hash = j.net.next_seed;
         out.monero_major_version = j.hf;
     }
@@ -323,7 +330,7 @@ private:
         out.height = t.h;
         out.lane_target = stratum_target_of(t.d);
         out.mainchain_target = network_target(net);
-        out.seed_hash = net.seed;
+        out.seed_hash = *net.seed;  // a peek is answered only with a seed held
         out.next_seed_hash = net.next_seed;
         out.monero_major_version = t.hf;
     }
@@ -416,7 +423,8 @@ public:
         if (cur_ == 0 || cur_ == job_tid_) return std::nullopt;
         ::v37::xmr::stratum::TemplateJob tj;
         if (!jobs.get_job(en_, tj)) {
-            why_ = "no job (make_job failed)";
+            why_ = jobs.has_template_seed() ? "no job (make_job failed)"
+                                            : "no job (no RandomX seed for the template's Monero parent)";
             return std::nullopt;
         }
         if (tj.blob.empty()) {

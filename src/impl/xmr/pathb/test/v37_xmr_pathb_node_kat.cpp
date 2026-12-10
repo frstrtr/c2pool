@@ -436,6 +436,7 @@
 #include "c2pool/v37/xmr/pathb/pathb_own_share.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_job_source.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_serve_pass.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_template_network.hpp"
 #include "c2pool/v37/xmr/xmr_lane_resume_fresh.hpp"
 #include "c2pool/v37/xmr/xmr_lane_suspend_state.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_relay_links.hpp"
@@ -4224,6 +4225,13 @@ void relayp15rx() {
           "relayp15rx: the re-run admits the second and counts it once; no strike, no ban");
 }
 
+// A job network whose seed is the harness's seed_of answer (kat_seed): a template set with it gives jobs.
+pb::JobNetwork kat_job_network() {
+    pb::JobNetwork n;
+    n.seed = kat_seed();
+    return n;
+}
+
 // ---------------------------------------------------------------------------
 // ownbound: the kept own shares are bounded by the issued jobs' lifetime. (1) Three shares kept (RandomX failing); the
 // second's job goes stale; RandomX still fails on the first: the stale second leaves at once (not only from the front).
@@ -4251,7 +4259,7 @@ void ownbound() {
     }
     pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& ss) { return h[a].make_job(t, ss); });
     const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
-    const std::uint32_t tid = js.set_template(t, pb::JobNetwork{});
+    const std::uint32_t tid = js.set_template(t, kat_job_network());
     js.bind(7, h.session(1, 7));
     ::v37::xmr::stratum::TemplateJob out;
     const bool got = t.status == pb::TemplateStatus::Ok && js.get_job(7, out);
@@ -4275,7 +4283,7 @@ void deferfound() {
     }
     pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& ss) { return h[a].make_job(t, ss); });
     const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
-    pb::JobNetwork net_vals;
+    pb::JobNetwork net_vals = kat_job_network();
     net_vals.known = true;
     net_vals.difficulty_lo = 1000;
     const std::uint32_t tid = js.set_template(t, net_vals);
@@ -4369,7 +4377,7 @@ void blockblob() {
         pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& ss) { return h[a].make_job(t, ss); });
         const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
         if (t.status != pb::TemplateStatus::Ok) return g;
-        const std::uint32_t tid = js.set_template(t, pb::JobNetwork{});
+        const std::uint32_t tid = js.set_template(t, kat_job_network());
         js.bind(en, h.session(payee, en));
         ::v37::xmr::stratum::TemplateJob out;
         if (!js.get_job(en, out)) return g;
@@ -11501,7 +11509,7 @@ void statusroots() {
     const pb::Hash32 view_id = h[a].tree().best().id;
     const std::uint64_t view_pos = h[a].tree().best().pos;
     const pb::PathbTemplate t0 = h[a].make_template(h.now);
-    (void)js.set_template(t0, pb::JobNetwork{});
+    (void)js.set_template(t0, kat_job_network());
     const std::string same = roots_now();
     // B's carrier on T reaches A within the pass
     h.tick_monero();
@@ -11509,7 +11517,7 @@ void statusroots() {
     const pb::Hash32 succ = h[a].tree().best().id;
     const pb::CarrierNode* sn = h[a].tree().find(succ);
     const pb::PathbTemplate t1 = h[a].make_template(h.now);
-    (void)js.set_template(t1, pb::JobNetwork{});
+    (void)js.set_template(t1, kat_job_network());
     const std::optional<pb::PathbTemplate> cur = js.current();
     const std::string moved = roots_now();
     const pb::PathbTemplate tb = h[b].make_template(h.now);
@@ -18584,7 +18592,7 @@ void jobslot() {
         std::uint32_t en = 0x01000000u;
         std::size_t followed = 0;
         for (std::uint64_t k = 0; k < 66; ++k) {
-            const std::uint32_t tid = js.set_template(slot_template(k), pb::JobNetwork{});
+            const std::uint32_t tid = js.set_template(slot_template(k), kat_job_network());
             for (int i = 0; i < 1000; ++i) {
                 js.bind(en, s);
                 ::v37::xmr::stratum::TemplateJob o;
@@ -18608,7 +18616,7 @@ void jobslot() {
             none = none && !js.get_job(e, o);
         }
         const std::size_t after_clear = js.sessions_held();
-        (void)js.set_template(slot_template(1), pb::JobNetwork{});
+        (void)js.set_template(slot_template(1), kat_job_network());
         fail = true;
         for (std::uint32_t e = 2000; e < 3000; ++e) {
             js.bind(e, s);
@@ -18622,11 +18630,11 @@ void jobslot() {
     }
     {  // an issued extra_nonce: its job again on the same template, a peek on the next
         pb::PathbJobSource js(slot_make(&fail));
-        const std::uint32_t t1 = js.set_template(slot_template(1), pb::JobNetwork{});
+        const std::uint32_t t1 = js.set_template(slot_template(1), kat_job_network());
         js.bind(9, s);
         ::v37::xmr::stratum::TemplateJob a, b, c;
         const bool ga = js.get_job(9, a), gb = js.get_job(9, b);
-        const std::uint32_t t2 = js.set_template(slot_template(2), pb::JobNetwork{});
+        const std::uint32_t t2 = js.set_template(slot_template(2), kat_job_network());
         const bool gc = js.get_job(9, c);
         check(ga && gb && gc && !a.blob.empty() && b.blob == a.blob && a.template_id == t1 && c.blob.empty()
                       && c.template_id == t2 && js.issued(t1, 9).has_value() && !js.issued(t2, 9).has_value(),
@@ -18641,7 +18649,7 @@ void jobslot() {
         std::size_t followed = 0, lines = 0, orphan_lines = 0;
         const std::size_t n = 30000;
         for (std::size_t k = 0; k < n; ++k) {
-            const std::uint32_t tid = js.set_template(slot_template(k), pb::JobNetwork{});
+            const std::uint32_t tid = js.set_template(slot_template(k), kat_job_network());
             for (int i = 0; i < 3; ++i) {
                 js.bind(en, s);
                 ::v37::xmr::stratum::TemplateJob o;
@@ -18682,14 +18690,14 @@ void minerwithdraw() {
     js.bind_own(M, s);
     pb::MinerSlot slot(M);
     const bool none_before = !slot.withdraw_due(js);
-    const std::uint32_t t1 = js.set_template(slot_template(1), pb::JobNetwork{});
+    const std::uint32_t t1 = js.set_template(slot_template(1), kat_job_network());
     const std::optional<::v37::xmr::stratum::TemplateJob> j1 = slot.next(js);
     if (j1) slot.pushed(j1->template_id);
     const bool none_current = !slot.withdraw_due(js);
     js.clear();
     const bool once = slot.withdraw_due(js);
     const bool not_twice = !slot.withdraw_due(js) && !slot.next(js) && !slot.settle();
-    const std::uint32_t t2 = js.set_template(slot_template(2), pb::JobNetwork{});
+    const std::uint32_t t2 = js.set_template(slot_template(2), kat_job_network());
     const std::optional<::v37::xmr::stratum::TemplateJob> j2 = slot.next(js);
     if (j2) slot.pushed(j2->template_id);
     check(none_before && j1 && j1->template_id == t1 && none_current && once && not_twice && slot.withdrawn() == 1,
@@ -18724,10 +18732,10 @@ void minerflush() {
     const std::uint32_t M = 0x00fffd00u;
     js.bind_own(M, s);
     const pb::PathbTemplate held = slot_template(11), gone = slot_template(12);
-    const std::uint32_t t_held = js.set_template(held, pb::JobNetwork{});
+    const std::uint32_t t_held = js.set_template(held, kat_job_network());
     ::v37::xmr::stratum::TemplateJob j1, j2;
     const bool g1 = js.get_job(M, j1);
-    const std::uint32_t t_gone = js.set_template(gone, pb::JobNetwork{});
+    const std::uint32_t t_gone = js.set_template(gone, kat_job_network());
     const bool g2 = js.get_job(M, j2);
     js.clear();   // the template withdrawn (a DEFER)
     std::vector<std::string> log;
@@ -18854,6 +18862,21 @@ struct RigHit {
     bool share = true;
 };
 constexpr std::uint32_t kRigMine = 0x00ff0000u;
+// The rig's word for a template status in its template lines (the serve loop has its own words).
+const char* status_word(pb::TemplateStatus s) {
+    switch (s) {
+        case pb::TemplateStatus::Ok: return "ok";
+        case pb::TemplateStatus::NoPathbPeer: return "no-pathb-peer";
+        case pb::TemplateStatus::CatchingUp: return "catching-up";
+        case pb::TemplateStatus::Poisoned: return "poisoned";
+        case pb::TemplateStatus::RestsOnClaims: return "rests-on-claims";
+        case pb::TemplateStatus::Hold: return "hold";
+        case pb::TemplateStatus::ForkFuse: return "fork-fuse";
+        case pb::TemplateStatus::Defer: return "defer";
+        case pb::TemplateStatus::NoTemplate: return "no-template";
+    }
+    return "?";
+}
 struct PassRig {
     Harness& h;
     std::size_t a;
@@ -18876,6 +18899,18 @@ struct PassRig {
     std::uint32_t tid_at_drain = 0;
     std::vector<pb::NodeEventResult> results;
     std::chrono::steady_clock::time_point drained_at{}, passed_at{};
+    // The template step's seed reads, through the template-network functions the serve loop calls: seed_of answers
+    // the harness's seed (kat_seed; branch: another id in its place) and none for a parent in no_seed; the index's
+    // by-height value is the harness's seed (main_seed: another id in its place).
+    std::set<pb::Hash32> no_seed;
+    std::optional<pb::Hash32> branch, main_seed;
+    std::uint64_t seed_calls = 0;                                // seed_of calls
+    pb::TemplateStatus status = pb::TemplateStatus::NoTemplate;  // the last template step's status and reason
+    std::string reason;
+    pb::TemplateNetwork tnet;                                    // the last template step's decision
+    pb::TemplateSeedCounts seed_counts;
+    pb::TemplateLineState line_state;
+    std::vector<std::string> lines;                              // the template lines, as the serve loop prints them
 
     PassRig(Harness& hh, std::size_t node)
         : h(hh), a(node),
@@ -18908,6 +18943,12 @@ struct PassRig {
                     runner.submit(pb::OwnShare{x.template_id, kRigMine, j->job, x.nonce, pb::Hash32{}}))
             results.push_back(*r);
     }
+    std::optional<pb::Hash32> seed_read(const pb::Hash32& p_r) {
+        ++seed_calls;
+        if (no_seed.count(p_r) != 0) return std::nullopt;
+        return branch ? *branch : kat_seed();
+    }
+    std::optional<pb::Hash32> main_read(std::uint64_t) const { return main_seed ? *main_seed : kat_seed(); }
     pb::ServePassOps ops() {
         pb::ServePassOps o;
         o.reset_clock = [](pb::ServeDue) {};
@@ -18921,7 +18962,16 @@ struct PassRig {
                 t = h[a].make_template(h.now);
             }
             fork_fuse = t.status == pb::TemplateStatus::ForkFuse;
-            net = pb::JobNetwork{};
+            status = t.status;
+            reason.clear();
+            tnet = pb::TemplateNetwork{};
+            if (t.status == pb::TemplateStatus::Ok) {
+                tnet = pb::template_network(
+                        t, nullptr, [this](const pb::Hash32& p) { return seed_read(p); },
+                        [this](std::uint64_t hh) { return main_read(hh); });
+                reason = pb::template_network_reason(tnet);
+            }
+            net = tnet.net;
             return t;
         };
         o.clear = [this] {
@@ -18951,7 +19001,10 @@ struct PassRig {
             ++ticks;
             return h[a].carried_step(tip, hh);
         };
-        o.set_template = [this](const pb::PathbTemplate& t, const pb::JobNetwork& net) { return js.set_template(t, net); };
+        o.set_template = [this](const pb::PathbTemplate& t, const pb::JobNetwork& net) {
+            seed_counts.on_set(tnet);
+            return js.set_template(t, net);
+        };
         o.reissue = [this](const std::shared_ptr<const pb::CarriedSet>& s) { return js.reissue(s); };
         o.notify = [this] { ++notifies; };
         o.apply_gate = [this] {
@@ -18969,6 +19022,8 @@ struct PassRig {
         pb::ServePassOps o = ops();
         const pb::ServePassOut out = pb::serve_pass(o, st, in);
         passed_at = std::chrono::steady_clock::now();
+        if (const std::optional<std::string> l = pb::template_change_line(line_state, status, reason, status_word(status)))
+            lines.push_back(*l);
         return out;
     }
     // Step 5: the hits found after the drain (the lane gate open).
@@ -19031,7 +19086,7 @@ void listwithdraw() {
     pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& s) { return n.make_job(t, s); });
     const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
     const std::uint64_t seq1 = n.carried_seq();
-    const std::uint32_t tid1 = js.set_template(t1, pb::JobNetwork{});
+    const std::uint32_t tid1 = js.set_template(t1, kat_job_network());
     js.bind(501, h.session(2, 501));
     ::v37::xmr::stratum::TemplateJob o1;
     const bool g1 = js.get_job(501, o1);
@@ -20077,6 +20132,185 @@ void demotedseal() {
               std::to_string(d2.dead - d0.dead) + " (1), live + " + std::to_string(d2.live - d0.live) + " (0), watched " +
               std::to_string(n.demoted_watch_size()));
     }
+}
+
+// ---------------------------------------------------------------------------
+// The seed of a template's jobs on the serve-pass rig, through the template-network functions the serve loop calls
+// (pathb_template_network.hpp). The rig's seed_of answers the harness's seed (kat_seed), none for a parent in its
+// no_seed set, or another id in place of kat_seed (branch); its by-height value is the harness's seed.
+//   seedjobnone  a template whose Monero parent has no seed: set, and get_job answers no job (the miner's slot, a
+//                bound session, a peek); the no-seed count + 1 and its line once (C1); an older job answers issued()
+//                while the ring keeps its id, none kKeptTemplates ids after it (C3)
+//   seedjobmain  the writer's decision for a main parent: the else-branch gives the main chain's id at the seed
+//                height, with no branch-seed fact; the source branch gives the source's values with known = true
+//   seedlines    the no-seed count once per set; the template line once per change of reason; master's line for a
+//                Defer; a template with no seed built and dropped at the tick: its line once, no count
+
+// A node a with a state (four carriers mined on it) and its peer b (keptreissue's setup).
+struct SeedRigNet {
+    Harness h;
+    std::size_t a = 0, b = 0;
+    explicit SeedRigNet(const KatNet& net) : h(net) {
+        a = h.add(table0(net), true);
+        b = h.add(table0(net), true);
+        for (int i = 0; i < 4; ++i) {
+            h.tick_monero();
+            h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+        }
+    }
+};
+
+// The miner's job (tid_old) on a template with a seed; then, by an attempt, a template whose Monero parent has no
+// seed (tid_none) set over it. False: a step of the setup failed.
+bool seed_none_set(PassRig& rig, std::uint32_t& tid_old, std::uint32_t& tid_none) {
+    const pb::ServePassOut p1 = rig.pass(in_attempt(false));
+    tid_old = rig.mine_job();
+    const std::optional<pb::PathbTemplate> t1 = rig.js.current();
+    if (p1.action != pb::TickAction::SetTemplate || tid_old != p1.tid || !t1) return false;
+    rig.no_seed.insert(t1->p_r);
+    const pb::ServePassOut p2 = rig.pass(in_attempt(true));
+    tid_none = p2.tid;
+    const std::optional<pb::PathbTemplate> t2 = rig.js.current();
+    return p2.action == pb::TickAction::SetTemplate && t2 && t2->p_r == t1->p_r &&
+           rig.js.issued(tid_old, kRigMine).has_value();
+}
+
+void seedjobnone() {
+    const KatNet net;
+    SeedRigNet s(net);
+    PassRig rig(s.h, s.a);
+    std::uint32_t tid_old = 0, tid_none = 0;
+    if (!seed_none_set(rig, tid_old, tid_none)) {
+        check(false, "seedjobnone: setup (the miner's job on a template with a seed, then a template whose parent has "
+                     "no seed set)");
+        return;
+    }
+    // (C1) the template is set; get_job answers no job on each of its paths, and fills nothing
+    ::v37::xmr::stratum::TemplateJob own, bound, peek;
+    const bool g_own = rig.js.get_job(kRigMine, own);
+    rig.js.bind(7, s.h.session(1, 7));
+    const bool g_bound = rig.js.get_job(7, bound);
+    const bool g_peek = rig.js.get_job(7, peek);
+    const bool filled = own.template_id != 0 || !own.blob.empty() || bound.template_id != 0 || !bound.blob.empty() ||
+                        peek.template_id != 0 || !peek.blob.empty();
+    check(rig.js.has_template() && rig.js.template_id() == tid_none && !rig.js.has_template_seed() && !g_own &&
+                  !g_bound && !g_peek && !filled,
+          "seedjobnone (C1): the template is set and get_job answers no job (the miner's slot, a bound session, a "
+          "peek); no stratum job is filled, none with an all-zero seed");
+    const std::string l1 = std::string("template: built -- ") + pb::kTemplateNoSeedReason;
+    const pb::ServePassOut pc = rig.pass(in_check());
+    check(pc.due == pb::ServeDue::Check && rig.seed_counts.no_seed == 1 &&
+                  rig.seed_counts.branch_seed == 0 && rig.lines.size() == 1 && rig.lines.front() == l1,
+          "seedjobnone (C1): the no-seed count + 1 at the set; its line once over the set's pass and a check (" +
+                  std::to_string(rig.lines.size()) + " lines)");
+    // (C3) the older job answers issued() while the ring keeps its id; kKeptTemplates ids after it, none
+    bool lives = true;
+    for (std::size_t after = 1; after < pb::PathbJobSource::kKeptTemplates; ++after) {
+        lives = lives && rig.js.issued(tid_old, kRigMine).has_value();
+        lives = lives && rig.pass(in_attempt(true)).action == pb::TickAction::SetTemplate;
+    }
+    check(lives && !rig.js.issued(tid_old, kRigMine).has_value() && !rig.js.has_template_seed(),
+          "seedjobnone (C3): the older job answers issued() for kKeptTemplates - 1 ids after its own and none at the "
+          "kKeptTemplates-th (master's ring)");
+}
+
+void seedjobmain() {
+    const KatNet net;
+    KatSeedRows r;
+    r.rows = &net.rows;
+    KatRxEngine eng;
+    pb::NodeRxWiring wr;
+    wr.engine = &eng;
+    wr.rows = r.hold();
+    wr.manual = true;
+    const pb::NodeRxIo io = pb::make_node_rx_io(std::move(wr));
+    std::uint64_t calls = 0;
+    const auto seed_of = [&](const pb::Hash32& p) {
+        ++calls;
+        return io.seed_of(p);
+    };
+    const auto main_seed_at = [&r](std::uint64_t hh) { return r.seed_id_for(hh); };
+    pb::PathbTemplate t;
+    t.status = pb::TemplateStatus::Ok;
+    t.p_r = mon_block(kMonTop);
+    t.h = kMonTop + 1;
+    const pb::Hash32 main_seed = mon_block(::xmr::coin::rx_seedheight(t.h));
+    // the else-branch: no source snapshot; a source whose parent is not the template's
+    const pb::TemplateNetwork e = pb::template_network(t, nullptr, seed_of, main_seed_at);
+    ::c2pool::xmr::node::MinerData other;
+    other.prev_id = br2_block(kBr2Top);
+    other.height = t.h;
+    other.seed_hash = br2_block(kSeedEdge);
+    other.difficulty.lo = kMonDiff;
+    const pb::TemplateNetwork e2 = pb::template_network(t, &other, seed_of, main_seed_at);
+    pb::TemplateSeedCounts counts;
+    counts.on_set(e);
+    counts.on_set(e2);
+    check(e.net.seed && *e.net.seed == main_seed && !e.net.known && !e.no_seed && !e.branch_seed &&
+                  pb::template_network_reason(e).empty() && e2.net.seed && *e2.net.seed == main_seed &&
+                  !e2.net.known && !e2.no_seed && !e2.branch_seed && calls == 2 && counts.branch_seed == 0 &&
+                  counts.no_seed == 0,
+          "seedjobmain: a main parent on the else-branch: the seed is the main chain's id at the seed height; the "
+          "branch-seed count stays 0; no reason");
+    // the source branch: the source's parent is the template's
+    ::c2pool::xmr::node::MinerData src = other;
+    src.prev_id = t.p_r;
+    src.next_seed_hash = mon_block(kSeedEdge);
+    const pb::TemplateNetwork sb = pb::template_network(t, &src, seed_of, main_seed_at);
+    check(sb.net.known && sb.net.seed && *sb.net.seed == src.seed_hash && sb.net.next_seed == src.next_seed_hash &&
+                  sb.net.difficulty_lo == kMonDiff && !sb.no_seed && !sb.branch_seed && calls == 2,
+          "seedjobmain: the source branch: the source's seed, next seed and difficulty, known = true; seed_of not read");
+}
+
+void seedlines() {
+    const KatNet net;
+    SeedRigNet s(net);
+    PassRig rig(s.h, s.a);
+    const std::string l_none = std::string("template: built -- ") + pb::kTemplateNoSeedReason;
+    const std::string l_branch = std::string("template: built -- ") + pb::kTemplateBranchSeedReason;
+    const pb::ServePassOut p1 = rig.pass(in_attempt(false));
+    const std::uint32_t tid1 = rig.mine_job();
+    const std::optional<pb::PathbTemplate> t1 = rig.js.current();
+    if (!(p1.action == pb::TickAction::SetTemplate && tid1 == p1.tid && t1 && rig.lines.empty())) {
+        check(false, "seedlines: setup (a template with a seed set, the miner's job on it, no line)");
+        return;
+    }
+    // a template with no seed built and dropped at the tick (a drained Placed hit moves the best tip first)
+    rig.no_seed.insert(t1->p_r);
+    rig.queue.push_back(RigHit{tid1, 4001});
+    const pb::ServePassOut p2 = rig.pass(in_attempt(true));
+    check(p2.action == pb::TickAction::VoidDrop && rig.js.template_id() == tid1 && rig.seed_counts.no_seed == 0 &&
+                  rig.lines.size() == 1 && rig.lines.back() == l_none,
+          std::string("seedlines: a template with no seed built and dropped at the tick (") + action_name(p2.action) +
+                  "): its line once, the no-seed count unchanged");
+    // two templates with no seed set on two passes, one reason: the count + 1 at each set, no line more
+    const pb::ServePassOut p3 = rig.pass(in_none(true));  // the redo: an attempt
+    const pb::ServePassOut p4 = rig.pass(in_attempt(true));
+    check(p3.action == pb::TickAction::SetTemplate && p4.action == pb::TickAction::SetTemplate &&
+                  rig.seed_counts.no_seed == 2 && rig.lines.size() == 1,
+          "seedlines: two templates set with no seed: the no-seed count + 1 at each set; one reason over two passes: "
+          "one line (" + std::to_string(rig.lines.size()) + ")");
+    // a change of reason gives one line: a Defer, then a template on a branch's seed
+    rig.script = pb::TemplateStatus::Defer;
+    const pb::ServePassOut p5 = rig.pass(in_attempt(true));
+    const bool defer_line =
+            rig.lines.size() == 2 && rig.lines.back() == std::string("template: none -- ") + status_word(pb::TemplateStatus::Defer);
+    rig.no_seed.clear();
+    rig.branch = br2_block(kSeedEdge);
+    const pb::ServePassOut p6 = rig.pass(in_attempt(false));
+    check(p5.tmpl == pb::PassTemplate::Cleared && defer_line && p6.action == pb::TickAction::SetTemplate &&
+                  rig.seed_counts.branch_seed == 1 && rig.lines.size() == 3 && rig.lines.back() == l_branch,
+          "seedlines: a change of reason gives one line each (a Defer; a template on a branch's seed)");
+    // master's template line for a Defer, byte-same ("template: none -- <status>[: <reason>]", with the serve loop's
+    // word for a Defer and its reason for a cold pool), once per change
+    const char* defer_word = "defer (a Monero input, a weight input or a bucket is missing)";
+    pb::TemplateLineState last;
+    const std::optional<std::string> d1 = pb::template_change_line(last, pb::TemplateStatus::Defer, "pool cold", defer_word);
+    const std::optional<std::string> d2 = pb::template_change_line(last, pb::TemplateStatus::Defer, "pool cold", defer_word);
+    const std::optional<std::string> d3 = pb::template_change_line(last, pb::TemplateStatus::Defer, "", defer_word);
+    check(d1 && *d1 == "template: none -- defer (a Monero input, a weight input or a bucket is missing): pool cold" && !d2 &&
+                  d3 && *d3 == "template: none -- defer (a Monero input, a weight input or a bucket is missing)",
+          "seedlines: master's template line for a Defer, byte-same, once per change");
 }
 
 // ---------------------------------------------------------------------------
@@ -23265,6 +23499,9 @@ int main(int argc, char** argv) {
                                 {"askcost", askcost, 5},
                                 {"parkretry", parkretry, 0},
                                 {"seedmemo", seedmemo, 0},
+                                {"seedjobnone", seedjobnone, 0},
+                                {"seedjobmain", seedjobmain, 0},
+                                {"seedlines", seedlines, 0},
                                 {"viins", viins, 1},
                                 {"viishort", viishort, 1},
                                 {"viibig", viibig, 1},

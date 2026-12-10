@@ -403,7 +403,9 @@ int main() {
         auto set1 = std::make_shared<pb::CarriedSet>();
         set1->seq = 1;
         t9.carried = set1;
-        const std::uint32_t tid1 = js9.set_template(t9, pb::JobNetwork{});
+        pb::JobNetwork net9;
+        net9.seed = t9.p_r;  // a job needs a seed; this test reads none (an id its own lines hold)
+        const std::uint32_t tid1 = js9.set_template(t9, net9);
         StubVerifier v9; NullSink s9;
         c2pool::v37n::xmr::o2::StratumListenerOptions o9;
         o9.bind_host = "127.0.0.1"; o9.bind_port = 0;

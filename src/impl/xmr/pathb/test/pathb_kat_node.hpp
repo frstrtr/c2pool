@@ -45,6 +45,9 @@ inline pb::PathbTemplate listed(pb::PathbNode& n, pb::PathbTemplate t) {
     return t;
 }
 
+// The seed the harness's seed_of answers for every parent (Harness::io); a KAT's job network takes it.
+inline pb::Hash32 kat_seed() { return seq32(0x99); }
+
 struct Harness {
     const KatNet& net;
     std::uint64_t mon_tip = kPoolH + 1;   // the follower's main-chain tip height
@@ -118,7 +121,7 @@ struct Harness {
         pb::PathbNodeIo o;
         o.monero = mon;
         o.resolve_pr = [this, mon](const pb::Hash32& p_r) { return resolve(*mon, p_r); };
-        o.seed_of = [](const pb::Hash32&) -> std::optional<pb::Hash32> { return seq32(0x99); };
+        o.seed_of = [](const pb::Hash32&) -> std::optional<pb::Hash32> { return kat_seed(); };
         o.verify = [this](const pb::HashingBlob& b, std::uint64_t d, const pb::Hash32& seed) {
             ++rx_calls;
             now += verify_cost_s;
