@@ -50,24 +50,31 @@
 #include <gtest/gtest.h>
 
 #include <impl/dash/coin/p2p_client.hpp>
+#include <impl/dash/coin/coin_peer_manager.hpp>   // scored dial plan (no-service drop KAT)
 #include <impl/dash/coin/govsync_status.hpp>   // R5 coverage wiring proof
 #include <impl/dash/config.hpp>
 
 #include <core/netaddress.hpp>
+#include <core/socket.hpp>
 #include <core/uint256.hpp>
 #include <btclibs/util/strencodings.h>   // ParseHexBytes (wire-magic bytes)
 
 #include <boost/asio.hpp>
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifndef DASH_MAIN_SRC
@@ -3668,12 +3675,13 @@ TEST(DashCoinP2PServiceFlags, main_dash_sets_the_ibd_flag_only_on_a_header_tip_c
 // A restarted process starts with the flag false (protocol.cpp:12), and only
 // a header tip change sets it (the two pins above). So after a restart, until
 // the first header tip change, an outbound non-protected peer that offers
-// only NODE_NETWORK_LIMITED is disconnected and held off the dial plan for
-// NO_BLOCK_SERVICE_BACKOFF_SEC, even when the stored tip is fresh and
-// HeaderChain::is_initial_block_download() would already answer false
+// only NODE_NETWORK_LIMITED is disconnected, even when the stored tip is fresh
+// and HeaderChain::is_initial_block_download() would already answer false
 // (DashHeaderChainIbd.WarmRestartOnAFreshStoredTipIsOutOfIbdAtTheFirstQuery).
 // Dash Core behaves the same way (net_processing.cpp:2281; validation.cpp:3826
-// and 3833-3836).
+// and 3833-3836). Its hold on the dial plan ends when the flag is set: Dash
+// Core skips such an address only while the flag is false (net.cpp:3255). A
+// peer with neither flag stays held for the whole 1800 s.
 TEST(DashCoinP2PServiceFlags, warm_restart_requires_node_network_until_the_first_tip_change)
 {
     ServiceRig rig;
@@ -3687,20 +3695,42 @@ TEST(DashCoinP2PServiceFlags, warm_restart_requires_node_network_until_the_first
     // Before the first header tip change.
     const NetService limited = PoolRig::peer_addr(1);
     const NetService network = PoolRig::peer_addr(2);
+    const NetService none    = PoolRig::peer_addr(4);
     rig.handshake_at(limited, SVC_LIMITED_ONLY, /*height=*/5000);
     EXPECT_TRUE(rig.flagged(limited)) << "NODE_NETWORK_LIMITED only, before the first tip change";
     EXPECT_EQ(rig.count(limited, "verack"), 0u);
     EXPECT_FALSE(rig.handshaked(limited));
     EXPECT_EQ(rig.client.no_block_service_disconnects(), 1u);
     const int64_t at = rig.fake_now;
+    rig.handshake_at(none, kSvcBloomOnly);
+    EXPECT_TRUE(rig.flagged(none)) << "neither NODE_NETWORK nor NODE_NETWORK_LIMITED";
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 2u);
     rig.handshake_at(network, SVC_NETWORK, /*height=*/5000);
     EXPECT_FALSE(rig.flagged(network));
     EXPECT_TRUE(rig.handshaked(network));
     EXPECT_TRUE(rig.is_primary(network));
 
+    // Both are held off the dial plan while the flag is false.
+    rig.run_seconds(1);
+    EXPECT_EQ(rig.client.peer_session(limited.to_string()), nullptr);
+    EXPECT_EQ(rig.client.peer_session(none.to_string()), nullptr);
+    rig.fake_now = at + 600;
+    EXPECT_TRUE(rig.client.rotation_cooled_for_test(limited.to_string()));
+    EXPECT_TRUE(rig.client.rotation_cooled_for_test(none.to_string()));
+
     // The first header tip change, on a tip within the max tip age.
     on_header_tip_change(/*initial_block_download=*/false);
     ASSERT_TRUE(rig.client.initial_block_download_completed());
+
+    // The NODE_NETWORK_LIMITED peer passes the check now, so its hold ends at
+    // once; the peer with neither flag keeps the whole 1800 s.
+    EXPECT_FALSE(rig.client.rotation_cooled_for_test(limited.to_string()))
+        << "a drop caused only by the IBD rule ends when the flag is set";
+    EXPECT_TRUE(rig.client.rotation_cooled_for_test(none.to_string()));
+    rig.fake_now = at + 1800 - 1;
+    EXPECT_TRUE(rig.client.rotation_cooled_for_test(none.to_string()));
+    rig.fake_now = at + 1800;
+    EXPECT_FALSE(rig.client.rotation_cooled_for_test(none.to_string()));
 
     const NetService later = PoolRig::peer_addr(3);
     rig.handshake_at(later, SVC_LIMITED_ONLY, /*height=*/5001);
@@ -3708,15 +3738,195 @@ TEST(DashCoinP2PServiceFlags, warm_restart_requires_node_network_until_the_first
     EXPECT_EQ(rig.count(later, "verack"), 1u);
     EXPECT_TRUE(rig.handshaked(later));
     EXPECT_FALSE(rig.client.rotation_cooled_for_test(later.to_string()));
-    EXPECT_EQ(rig.client.no_block_service_disconnects(), 1u);
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 2u);
 
-    // The peer dropped before it stays off the dial plan for the whole backoff.
+    // The peer dropped before the change is dialed again and kept.
+    rig.handshake_at(limited, SVC_LIMITED_ONLY, /*height=*/5001);
+    EXPECT_FALSE(rig.flagged(limited));
+    EXPECT_TRUE(rig.handshaked(limited));
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 2u);
+}
+
+// ── a pinned HOST:PORT target is protected where it lands ───────────────
+//
+// The protected set holds the --coin-p2p-connect targets as given, so a pin
+// given as a name is "name:port", while the session key is the address the
+// dial landed on. The pin is read from the dial target (core::Socket::
+// dial_target(), set by the Factory): Dash Core marks -connect/-addnode by
+// connection type (MANUAL), whatever the name, and ExpectServicesFromConn is
+// false for it (net.h:939-949). Here the name lands on a public address (not
+// loopback, not LAN), in the initial block download, and the peer offers
+// NODE_NETWORK_LIMITED only: it is kept and never held off the dial plan.
+TEST(DashCoinP2PServiceFlags, a_pinned_hostname_is_protected_at_the_address_it_resolved_to)
+{
+    ServiceRig rig;
+    rig.client.set_initial_block_download_completed(false);
+    const NetService pin{"dashd.pinned.example", 19999};
+    const NetService landed{"198.51.100.7", 19999};   // RFC 5737 TEST-NET-2: public
+    rig.client.set_protected_peer_keys({pin.to_string()});
+
+    rig.client.attach_dialed_peer_for_test(landed, pin);
+    const PeerSession* s = rig.client.peer_session(landed.to_string());
+    ASSERT_NE(s, nullptr);
+    EXPECT_TRUE(s->pinned);
+    rig.client.handle(rig.version_msg(5000, "/Dash Core:24.0.2/", SVC_LIMITED_ONLY), landed);
+    rig.client.handle(p2p::message_verack::make_raw(), landed);
+    expect_kept(rig, landed, "pinned name, NODE_NETWORK_LIMITED only, in IBD");
+    EXPECT_TRUE(rig.is_primary(landed));
+    EXPECT_FALSE(rig.client.rotation_cooled_for_test(pin.to_string()));
     rig.run_seconds(1);
-    EXPECT_EQ(rig.client.peer_session(limited.to_string()), nullptr);
-    rig.fake_now = at + CoinClient<dash::Config>::NO_BLOCK_SERVICE_BACKOFF_SEC - 1;
-    EXPECT_TRUE(rig.client.rotation_cooled_for_test(limited.to_string()));
-    rig.fake_now = at + CoinClient<dash::Config>::NO_BLOCK_SERVICE_BACKOFF_SEC;
-    EXPECT_FALSE(rig.client.rotation_cooled_for_test(limited.to_string()));
+    EXPECT_NE(rig.client.peer_session(landed.to_string()), nullptr) << "still held after the tick";
+    EXPECT_FALSE(rig.client.rotation_cooled_for_test(landed.to_string()));
+    EXPECT_FALSE(rig.client.rotation_cooled_for_test(pin.to_string()));
+
+    // The same kind of peer dialed for a name that is not pinned is dropped.
+    const NetService other{"other.example", 19999};
+    const NetService landed2{"198.51.100.8", 19999};
+    rig.client.attach_dialed_peer_for_test(landed2, other);
+    ASSERT_NE(rig.client.peer_session(landed2.to_string()), nullptr);
+    EXPECT_FALSE(rig.client.peer_session(landed2.to_string())->pinned);
+    rig.client.handle(rig.version_msg(5000, "/Dash Core:24.0.2/", SVC_LIMITED_ONLY), landed2);
+    EXPECT_TRUE(rig.flagged(landed2));
+    EXPECT_EQ(rig.client.no_block_service_disconnects(), 1u);
+    EXPECT_TRUE(rig.client.rotation_cooled_for_test(landed2.to_string()));
+}
+
+// connected() reads the pin from the socket's dial target. A real loopback
+// socket (its address is loopback, so it is protected anyway; the pinned flag
+// is what this checks).
+TEST(DashCoinP2PServiceFlags, connected_takes_the_pin_from_the_socket_dial_target)
+{
+    using boost::asio::ip::tcp;
+    ServiceRig rig;
+    const NetService pin{"dashd.pinned.example", 19999};
+    rig.client.set_protected_peer_keys({pin.to_string()});
+
+    // One listener per socket: the session key is the remote endpoint, and
+    // the client holds one session per endpoint.
+    const auto open = [&](const std::optional<NetService>& dialed) {
+        tcp::acceptor acceptor(rig.ioc, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+        auto ours = std::make_unique<tcp::socket>(rig.ioc);
+        ours->connect(acceptor.local_endpoint());
+        auto theirs = std::make_shared<tcp::socket>(acceptor.accept());
+        auto sock = std::make_shared<core::Socket>(
+            std::move(ours), core::outgoing, &rig.client,
+            std::weak_ptr<core::INetwork>{}, /*was_managed=*/false);
+        sock->init();
+        if (dialed) sock->set_dial_target(*dialed);
+        rig.client.connected(sock);
+        return std::make_pair(sock->get_addr(), theirs);
+    };
+
+    const auto [pinned_addr, pinned_peer] = open(pin);
+    const PeerSession* a = rig.client.peer_session(pinned_addr.to_string());
+    ASSERT_NE(a, nullptr);
+    EXPECT_TRUE(a->pinned) << "dialed for the pinned name";
+
+    const auto [plain_addr, plain_peer] = open(NetService{"other.example", 19999});
+    ASSERT_NE(plain_addr.to_string(), pinned_addr.to_string());
+    const PeerSession* b = rig.client.peer_session(plain_addr.to_string());
+    ASSERT_NE(b, nullptr);
+    EXPECT_FALSE(b->pinned) << "dialed for a name that is not pinned";
+}
+
+// ── a peer dropped at its version is scored as a failed dial ─────────────
+//
+// m_on_peer_connected fires at the verack, so a peer disconnected at its
+// version is never credited (no score, no tried entry, no anchor, no addrman
+// good()), and the drop fires m_on_dial_failed (record_dial_failed: score -15,
+// attempt and backoff). With 8 known peers that lack block service and a
+// pool target of 8, the dial plan (get_peers_to_connect, as main_dash builds
+// it every 60 s) still reaches the peers that serve blocks. The manager does
+// not persist the time of the last attempt, so a reload stands for its
+// backoff having run out while the client still holds the 8 off its dial
+// plan.
+namespace {
+std::string pm_tmp_dir(const std::string& tag)
+{
+    const auto dir = std::filesystem::temp_directory_path()
+        / ("c2pool_dash_pool_pm_" + tag + "_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    return dir.string();
+}
+} // namespace
+
+TEST(DashCoinP2PServiceFlags, peers_without_block_service_are_scored_as_failed_dials)
+{
+    using dash::coin::DashCoinPeerManager;
+    ServiceRig rig;
+    boost::asio::io_context pm_ioc;   // never run: no seed lookups, no timers fire
+    const std::string dir = pm_tmp_dir("nbs");
+    dash::coin::DashPeerManagerConfig cfg;
+    cfg.valid_ports = {19999};
+    cfg.max_concurrent_connections = 8;   // main_dash: the pool target
+    cfg.max_connections_per_cycle = 8;
+
+    std::vector<NetService> no_service, serving;
+    for (int i = 1; i <= 8; ++i)
+        no_service.push_back(NetService{"11." + std::to_string(i) + ".0.1", 19999});
+    for (int i = 1; i <= 2; ++i)
+        serving.push_back(NetService{"22." + std::to_string(i) + ".0.1", 19999});
+
+    {
+        DashCoinPeerManager pm(pm_ioc, "DASH", dir, cfg);
+        pm.start();
+        for (const auto& a : no_service) pm.add_discovered_peer(a);
+        for (const auto& a : serving) pm.add_discovered_peer(a);
+        ASSERT_EQ(pm.peer_count(), 10u);
+        // Wired as main_dash wires it.
+        rig.client.set_on_peer_connected(
+            [&pm](const NetService& s) { pm.notify_connected(s.to_string()); });
+        rig.client.set_on_peer_disconnected(
+            [&pm](const NetService& s) { pm.notify_disconnected(s.to_string()); });
+        rig.client.set_on_dial_failed(
+            [&pm](const NetService& s) { pm.notify_dial_failed(s.to_string()); });
+
+        for (const auto& a : no_service) rig.handshake_at(a, kSvcBloomOnly);
+        rig.run_seconds(1);
+        EXPECT_EQ(rig.client.no_block_service_disconnects(), 8u);
+        EXPECT_EQ(rig.client.connected_peer_count(), 0u);
+        const auto st = pm.peer_stats();
+        EXPECT_EQ(st.anchor_count, 0) << "a peer dropped at its version is no anchor";
+        EXPECT_EQ(st.tried, 0) << "nor a tried peer";
+        EXPECT_EQ(pm.addrman().tried_count(), 0u) << "nor good() in the address table";
+        rig.client.set_on_peer_connected(nullptr);
+        rig.client.set_on_peer_disconnected(nullptr);
+        rig.client.set_on_dial_failed(nullptr);
+        pm.stop();
+    }
+
+    DashCoinPeerManager pm(pm_ioc, "DASH", dir, cfg);
+    pm.start();
+    std::vector<NetService> plan;
+    for (const auto& ep : pm.get_peers_to_connect({})) plan.push_back(ep.to_net_service());
+    ASSERT_FALSE(plan.empty());
+    std::set<std::string> in_plan;
+    for (const auto& t : plan) in_plan.insert(t.to_string());
+    for (const auto& a : serving)
+        EXPECT_EQ(in_plan.count(a.to_string()), 1u) << a.to_string() << " is in the dial plan";
+
+    rig.client.connect(plan);
+    const auto d = rig.client.dialing_keys();
+    const std::set<std::string> dialing(d.begin(), d.end());
+    for (const auto& a : serving)
+        EXPECT_EQ(dialing.count(a.to_string()), 1u) << a.to_string() << " is dialed";
+    for (const auto& a : no_service)
+        EXPECT_EQ(dialing.count(a.to_string()), 0u) << a.to_string() << " is still held off";
+
+    // A serving peer is credited when its handshake completes, not before.
+    rig.client.set_on_peer_connected(
+        [&pm](const NetService& s) { pm.notify_connected(s.to_string()); });
+    rig.client.attach_peer_for_test(serving[0]);
+    rig.client.handle(rig.version_msg(1000, "/Dash Core:24.0.2/", SVC_NETWORK), serving[0]);
+    EXPECT_EQ(pm.peer_stats().tried, 0) << "an accepted version is not yet a connect";
+    rig.client.handle(p2p::message_verack::make_raw(), serving[0]);
+    ASSERT_TRUE(rig.handshaked(serving[0]));
+    EXPECT_EQ(pm.peer_stats().tried, 1) << "the verack is";
+    EXPECT_EQ(pm.peer_stats().anchor_count, 1);
+    rig.client.set_on_peer_connected(nullptr);
+    pm.stop();
+    std::filesystem::remove_all(dir);
 }
 
 // ── (b) a redundant version: net_processing.cpp:3944-3948 ────────────────
