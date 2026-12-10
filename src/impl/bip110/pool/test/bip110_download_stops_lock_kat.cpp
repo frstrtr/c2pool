@@ -469,7 +469,7 @@ int run_bip110_download_stops_lock_checks()
         const std::string dl = code_of(src, "void NodeImpl::download_shares(");
         dexpect("[6] download_shares builds the stops under the shared try-lock",
                 dl.find(try_take) != std::string::npos && dl.find(try_lock) != std::string::npos
-                    && dl.find("stops = pool::download::build_stops(m_tracker.chain);") != std::string::npos
+                    && dl.find("stops = ::pool::download::build_stops(m_tracker.chain);") != std::string::npos
                     && dl.find(try_lock) < dl.find("build_stops("));
         dexpect("[6] download_shares reads the chain only under the lock (one m_chain->contains, one build_stops)",
                 !dl.empty() && count_of(dl, "m_tracker.chain") == 1 && count_of(dl, "m_chain->") == 1

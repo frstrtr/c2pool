@@ -1452,7 +1452,7 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
             m_downloading_shares.erase(target_hash);
             return;
         }
-        stops = pool::download::build_stops(m_tracker.chain);
+        stops = ::pool::download::build_stops(m_tracker.chain);
     }
 
     auto req_id = core::random::random_uint256();
