@@ -821,8 +821,10 @@ TEST(DashRoundSegments, BestShareThroughAHeldGuardTakesNoLock)
     const auto body = section(src, "uint256NodeImpl::best_share_hash(constTrackerReadGuard&held){",
                               "voidNodeImpl::broadcast_share(");
     ASSERT_FALSE(body.empty()) << "the held-guard best_share_hash is not defined in node.cpp";
-    for (const char* word : {"m_tracker_mutex", "lock", "best_share_hash()"})
+    for (const char* word : {"m_tracker_mutex", "tracker_mutex", "read_tracker", "lock", "best_share_hash()"})
         EXPECT_EQ(body.find(word, 1), std::string::npos) << "the held-guard overload names " << word;
+    EXPECT_NE(body.find("assert(!is_compute_thread()&&"), std::string::npos)
+        << "the held-guard overload no longer asserts its caller is off the compute thread";
 }
 
 // Both record sites may report one block (the tracker hook fires for a minted

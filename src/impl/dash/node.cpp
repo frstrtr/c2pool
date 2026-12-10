@@ -1643,8 +1643,8 @@ uint256 NodeImpl::best_share_hash(const TrackerReadGuard& held)
 {
     // The caller's guard covers the walk: no lock is taken here.
     assert(!is_compute_thread() &&
-           "best_share_hash(guard) takes an IO-side read_tracker() guard; the "
-           "compute thread holds the exclusive lock");
+           "best_share_hash(guard) is for IO-side guards; the compute thread "
+           "reads the tracker directly");
     if (!held)
         return snapshot_best_share();
     const bool has_peers = m_peer_count.load(std::memory_order_relaxed) > 0;
