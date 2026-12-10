@@ -554,6 +554,11 @@ void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
     expect("[18r-d] the report alone queues nothing, stores nothing and moves no mark",
            queue->pending() == 0 && !store.load_segment("BIP110", id1).has_value()
              && !rec->walker().mark().set);
+    // The one task it posted puts the report on the queue's list itself.
+    const size_t tasks_run = rio.poll_one();
+    expect("[18r-d] its one posted task queues the report: one pending, nothing stored, no drain",
+           tasks_run == 1 && queue->pending() == 1 && queue->stats().drains == 0
+             && !store.load_segment("BIP110", id1).has_value() && !rec->walker().mark().set);
 
     // (c) With the tracker's exclusive lock held here, the report still
     // returns at once, and the posted task records nothing.
@@ -663,6 +668,68 @@ void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
     expect("[18r] a block reported again keeps its stored segment",
            again && seg && again->total == seg->total && again->finder_script == seg->finder_script
              && again->work == seg->work);
+
+    // The start share of a won block without a minted share.
+    //  (f) Its job was built on a held share P: the walk starts at P, without
+    //      a finder, and the mark lands on P.
+    //  (g) Its job was built on no share (the genesis job): an empty segment.
+    //      A recorder of its own, without a mark, shows that no share at all
+    //      is walked for it.
+    {
+        std::vector<unsigned char> h3 = mined_header, h4 = mined_header;
+        if (h3.size() == 164) h3[77] ^= 0x01;
+        if (h4.size() == 164) h4[78] ^= 0x01;
+        const std::string id_f = id_of(h3), id_g = id_of(h4);
+        uint256 p_hash;
+        p_hash.SetHex("7b00000000000000000000000000000000000000000000000000000000000001");
+        std::vector<unsigned char> s71 = {0x00, 0x14};
+        s71.insert(s71.end(), 20, 0x71);
+        auto rec_g = std::make_shared<st::RoundSplitRecorder>(db, "BIP110-GENESIS-JOB",
+                                                              bip110::stratum::round_held_window());
+        st::RoundSplitStore store_g(*db);
+        const auto queue_g = bip110::stratum::make_round_queue(rio, node_raw, rec_g);
+        const uint64_t mark_before = rec->walker().mark().absheight;
+        {
+            std::unique_lock<std::shared_mutex> hold(node_raw->tracker_mutex());
+            auto* sh = new bip110::pool::MergedMiningShare(p_hash, minted);
+            sh->m_bits = 0x207fffff;
+            sh->m_max_bits = 0x207fffff;
+            sh->m_absheight = static_cast<uint32_t>(mark_before + 1);
+            sh->m_pubkey_type = 1;
+            std::memset(sh->m_pubkey_hash.data(), 0x71, 20);
+            node_raw->tracker().chain.add(sh);
+        }
+        std::optional<core::luck::RoundSegment> seg_f, seg_g;
+        {
+            // A shared hold keeps the tracker's exclusive users off P while it
+            // is held; the queue's read guard is a shared lock as well.
+            std::shared_lock<std::shared_mutex> keep(node_raw->tracker_mutex());
+            core::stratum::JobSnapshot job_on_p;
+            job_on_p.prev_share_hash = p_hash;
+            bip110::stratum::report_block_share(rio, queue, h3, job_on_p, uint256::ZERO);
+            if (queue_g) bip110::stratum::report_block_share(rio, queue_g, h4, job, uint256::ZERO);
+            for (int i = 0; i < 100 && !(seg_f && seg_g); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                seg_f = store.load_segment("BIP110", id_f);
+                seg_g = store_g.load_segment("BIP110-GENESIS-JOB", id_g);
+            }
+        }
+        expect("[18r-f] a block without a minted share walks from the share its job was built on",
+               seg_f && seg_f->total > 0.0 && seg_f->work.size() == 1 && seg_f->work.count(HexStr(s71)) == 1);
+        expect("[18r-f] it has no finder and the mark lands on that share",
+               seg_f && seg_f->finder_script.empty() && rec->walker().mark().set
+                 && rec->walker().mark().share == p_hash.GetHex()
+                 && rec->walker().mark().absheight == mark_before + 1);
+        expect("[18r-g] a block of the genesis job without a minted share gets an empty segment",
+               seg_g && seg_g->total == 0.0 && seg_g->work.empty() && seg_g->finder_script.empty());
+        expect("[18r-g] no share is walked for it and no mark is set",
+               queue_g && queue_g->stats().walked == 0 && queue_g->stats().empty == 1
+                 && !rec_g->walker().mark().set);
+        {
+            std::unique_lock<std::shared_mutex> hold(node_raw->tracker_mutex());
+            expect("[18r-f] the share is taken off the chain again", node_raw->tracker().chain.remove(p_hash));
+        }
+    }
 
     // The node's removal watcher (watch_round_removals): a fork X1 <- X2
     // above the mark, off the node's chain, added and pruned under the

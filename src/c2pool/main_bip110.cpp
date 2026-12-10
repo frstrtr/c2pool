@@ -2887,8 +2887,8 @@ int run_embedded(bool coin_p2p_discover,
         // #1830: the round records still pending get their segments now. This
         // handler runs on the IO context's one thread, so no won block
         // reports and no other drain runs meanwhile, and shutdown() above has
-        // returned the tracker's lock. drain_now() tries that lock once and
-        // never waits for it.
+        // returned the tracker's lock. drain_now() waits 1 s at most for that
+        // lock (20 tries, 50 ms apart).
         if (round_queue)
             round_queue->drain_now();
         // #1830: the round accumulator (its own mutex, no tracker lock).

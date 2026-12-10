@@ -429,11 +429,12 @@ inline std::string round_split_db_dir(const bip110::pool::Config& cfg)
 /// The body of Bip110WorkSource::set_block_share_fn. Runs on the won-block
 /// arm: it copies its arguments and posts one task to `ioc`, nothing else --
 /// no tracker lock, no store write, no wait. The task reads the block's
-/// identity off the header and hands `queue` the block's report:
+/// identity off the header and puts the block's report on `queue`'s pending
+/// list itself (RoundRecordQueue::report_on_io; `ioc` is the queue's context):
 ///   {id, minted ? the share minted on the block : the share its job was
 ///    built on, minted, 0 share tries, no walk from the best share}.
-/// A block without a minted share has no finder; a null start share is the
-/// best share at the walk.
+/// A block without a minted share has no finder. A block whose job was built
+/// on no share (a null start share) gets an empty segment (RoundBestShare).
 inline void report_block_share(boost::asio::io_context& ioc, RoundQueuePtr queue,
                                const std::vector<unsigned char>& header_164b,
                                const core::stratum::JobSnapshot& job,
@@ -458,7 +459,7 @@ inline void report_block_share(boost::asio::io_context& ioc, RoundQueuePtr queue
         report.start_is_finder = minted;
         report.share_tries = 0;
         report.absent_walks_from_best = false;
-        queue->report(report);
+        queue->report_on_io(report);   // this task runs on the IO context
     });
 }
 
