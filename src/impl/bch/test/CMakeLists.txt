@@ -395,6 +395,14 @@ if(BUILD_TESTING)
     # Per-peer remembered-tx cap KAT (remembered_txs_cap_test.cpp) rides the same
     # target: real bch::Legacy / bch::Actual handlers over a loopback peer.
     target_sources(bch_embedded_block_broadcast_test PRIVATE remembered_txs_cap_test.cpp)
+    # Coin peer pool: fill / refill, pins first, body re-ask, header failover,
+    # won block to every peer and the parallel submitblock leg (fake pooled
+    # peers; main() calls run_coin_peer_pool_checks()).
+    target_sources(bch_embedded_block_broadcast_test PRIVATE coin_peer_pool_kat_test.cpp)
+    # The coin P2P driver as a pooled peer, over 127.0.0.1 (handshake signal,
+    # fetch filter, notfound, relay result; main() calls
+    # run_coin_pool_driver_checks()).
+    target_sources(bch_embedded_block_broadcast_test PRIVATE coin_pool_driver_kat_test.cpp)
     # /api/explorer KAT (explorer_api_kat_test.cpp): explorer.py C2PoolClient
     # method parity over loopback HTTP, off = 404, getblock round trip on a
     # fixture block (real v35 gentx) and the body-store bounds. Same target;
