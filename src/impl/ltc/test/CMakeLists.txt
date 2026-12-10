@@ -541,6 +541,9 @@ if (BUILD_TESTING AND GTest_FOUND)
     # to the peers as after a think — and a
     # run_think() skipped while a cycle holds the slot is served by one think
     # from the cycle's epilogue (the #854 pending re-think, ported from DASH).
+    # The think watchdog is log-only (a wedged cycle keeps its slot), and a
+    # clean that loses the slot to a think runs once from that think's epilogue.
+    # A dispatch that throws gives the slot back.
     # REAL NodeImpl with its compute thread and a test io_context, plus the
     # slot protocol under thread contention. Same folding rule.
     #
@@ -642,6 +645,11 @@ if (BUILD_TESTING AND GTest_FOUND)
         ingest_convergence_test.cpp
         ingest_ownership_test.cpp
         invalid_pow_score_test.cpp
+        # io_chain_reads_lock_test.cpp: the version handler's best share and a
+        # share reply's oldest parent read the chain under the tracker lock taken
+        # with try_to_lock (busy: download runs, no parent this cycle); a churn
+        # case for ThreadSanitizer. Reads node.cpp through C2POOL_IMPL_DIR.
+        io_chain_reads_lock_test.cpp
         legacy_addrme_self_probe_test.cpp
         listen_port_guard_test.cpp
         local_share_block_hook_test.cpp

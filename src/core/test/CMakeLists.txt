@@ -433,10 +433,12 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         reloaded_block_flag_test.cpp
         sha256_dispatch_test.cpp
         sharechain_height_index_test.cpp
+        sharechain_window_cache_test.cpp
         sigop_cost_test.cpp
         socket_write_queue_test.cpp
         accept_backoff_test.cpp
         accept_emfile_test.cpp
+        block_relays_test.cpp
         tx_finality_test.cpp
         socket_read_empty_prefix_test.cpp
         stratum_port_http_test.cpp

@@ -64,6 +64,7 @@ struct SinkThrew : std::exception {
 // TU but run from this already-allowlisted executable, so it is compiled and
 // executed in CI without a new --target the token cannot add to build.yml.
 int run_share_broadcast_gate_checks();
+int run_download_stops_lock_checks();   // download_stops_lock_test.cpp
 
 // #1716 Legacy addrme self-probe KATs (legacy_addrme_self_probe_test.cpp). Same
 // fold-in: its own TU, run from this already-allowlisted executable.
@@ -87,7 +88,11 @@ int run_dashboard_feeds_checks();   // dashboard_feeds_kat_test.cpp
 int run_coin_dial_in_flight_checks();   // coin_dial_in_flight_test.cpp
 int run_remembered_txs_cap_checks();   // remembered_txs_cap_test.cpp
 int run_one_link_per_peer_checks();    // one_link_per_peer_test.cpp
+int run_coin_peer_pool_checks();        // coin_peer_pool_kat_test.cpp
+int run_coin_pool_driver_checks();      // coin_pool_driver_kat_test.cpp
 int run_explorer_api_checks();         // explorer_api_kat_test.cpp
+int run_best_share_hash_lock_checks(); // best_share_hash_lock_test.cpp
+int run_known_txs_reconstruct_race_checks();   // known_txs_reconstruct_race_test.cpp
 
 int main() {
     boost::asio::io_context ioc;
@@ -188,6 +193,8 @@ int main() {
 
     // Share-broadcast completeness gate + mark-after-send (separate TU).
     failures += run_share_broadcast_gate_checks();
+    // Share-download tracker reads: shared try-lock (LTC stops-build rule).
+    failures += run_download_stops_lock_checks();
 
     // #1716: Legacy/Actual addrme self-probe over a real loopback socket.
     failures += run_legacy_addrme_self_probe_checks();
@@ -205,9 +212,12 @@ int main() {
     failures += run_stratum_worker_rtt_checks();
     failures += run_dashboard_feeds_checks();
     failures += run_coin_dial_in_flight_checks();
+    failures += run_coin_peer_pool_checks();
+    failures += run_coin_pool_driver_checks();
 
     // Per-peer remembered-tx cap: both handlers and the send side.
     failures += run_remembered_txs_cap_checks();
+    failures += run_known_txs_reconstruct_race_checks();
 
     // One link per peer node: keep rule, dial records, unanswered-end hold.
     failures += run_one_link_per_peer_checks();
@@ -217,6 +227,9 @@ int main() {
 
     // /api/explorer: explorer.py method parity, off = 404, getblock round trip.
     failures += run_explorer_api_checks();
+
+    // best_share_hash(): the tracker's reader discipline (LTC #2150 port).
+    failures += run_best_share_hash_lock_checks();
 
     if (failures == 0) {
         std::cout << "embedded_block_broadcast_test: ALL PASS\n";

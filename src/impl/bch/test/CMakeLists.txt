@@ -53,6 +53,13 @@ if(BUILD_TESTING)
     # best-chain-only fold, reorg rewind + record fallback) rides the allowlisted
     # bch_abla_block_feed_gap_test; its main() calls run_abla_catchup_kat_checks().
     target_sources(bch_abla_block_feed_gap_test PRIVATE abla_catchup_kat_test.cpp)
+    # The sharechain window's my_addresses (payout + stratum workers, written
+    # as the window writes a share's miner) rides the allowlisted
+    # bch_cashaddr_kat_test, after its main() registers the CashAddr encoder;
+    # main() calls run_window_self_addresses_checks().
+    target_sources(bch_cashaddr_kat_test PRIVATE window_self_addresses_kat_test.cpp)
+    target_compile_definitions(bch_cashaddr_kat_test PRIVATE
+        BCH_POOL_ENTRYPOINT_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/pool_entrypoint.hpp")
     # Header rules on the mainnet anchored root (real 955701 header accepted,
     # PoW / genesis-child / MTP / future-time rejections): rides the allowlisted
     # bch_asert_kat_test; its main() calls run_seed_time_asert_checks().
@@ -348,6 +355,12 @@ if(BUILD_TESTING)
     target_sources(bch_embedded_block_broadcast_test PRIVATE one_link_per_peer_test.cpp)
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_NODE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../node.cpp")
+    # Share-download tracker reads under a shared try-lock
+    # (download_stops_lock_test.cpp, port of the LTC stops-build rule): real
+    # NodeImpl against a thread holding the tracker lock, plus source pins on
+    # node.cpp (BCH_NODE_SRC, defined just above). main() calls
+    # run_download_stops_lock_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE download_stops_lock_test.cpp)
     # v35 CashAddr gentx fix KATs ride the same EXISTING allowlisted target (no
     # new executable, no build.yml change):
     #   v35_address_kat_test.cpp  address -> script vectors from the python rule,
@@ -388,6 +401,14 @@ if(BUILD_TESTING)
     # Per-peer remembered-tx cap KAT (remembered_txs_cap_test.cpp) rides the same
     # target: real bch::Legacy / bch::Actual handlers over a loopback peer.
     target_sources(bch_embedded_block_broadcast_test PRIVATE remembered_txs_cap_test.cpp)
+    # Coin peer pool: fill / refill, pins first, body re-ask, header failover,
+    # won block to every peer and the parallel submitblock leg (fake pooled
+    # peers; main() calls run_coin_peer_pool_checks()).
+    target_sources(bch_embedded_block_broadcast_test PRIVATE coin_peer_pool_kat_test.cpp)
+    # The coin P2P driver as a pooled peer, over 127.0.0.1 (handshake signal,
+    # fetch filter, notfound, relay result; main() calls
+    # run_coin_pool_driver_checks()).
+    target_sources(bch_embedded_block_broadcast_test PRIVATE coin_pool_driver_kat_test.cpp)
     # /api/explorer KAT (explorer_api_kat_test.cpp): explorer.py C2PoolClient
     # method parity over loopback HTTP, off = 404, getblock round trip on a
     # fixture block (real v35 gentx) and the body-store bounds. Same target;
@@ -397,6 +418,21 @@ if(BUILD_TESTING)
         BCH_EXPLORER_PY_SRC="${CMAKE_SOURCE_DIR}/explorer/explorer.py")
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_NODE_HPP_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/node.hpp")
+    # best_share_hash() reader discipline (best_share_hash_lock_test.cpp, port
+    # of LTC #2150): real NodeImpl election against a thread holding the
+    # tracker lock, plus source pins on node.cpp, node.hpp and the entrypoint
+    # (BCH_NODE_SRC, BCH_NODE_HPP_SRC, BCH_POOL_ENTRYPOINT_SRC above). main()
+    # calls run_best_share_hash_lock_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE best_share_hash_lock_test.cpp)
+    # m_known_txs across threads (known_txs_reconstruct_race_test.cpp): the real
+    # remember_tx handlers race reconstruct_won_block (build with
+    # -fsanitize=thread for the race report) + source pins that every write and
+    # the compute-thread lookup take m_known_txs_mutex. Same target; main()
+    # calls run_known_txs_reconstruct_race_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE known_txs_reconstruct_race_test.cpp)
+    target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
+        BCH_PROTOCOL_ACTUAL_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/protocol_actual.cpp"
+        BCH_PROTOCOL_LEGACY_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/protocol_legacy.cpp")
 
     # #1437 topology KAT (child-without-parent + intra-template double-spend)
     # rides this EXISTING allowlisted target (bch tree is plain main()/CHECK,
