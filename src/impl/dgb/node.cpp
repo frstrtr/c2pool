@@ -721,10 +721,9 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
 std::vector<dgb::ShareType> NodeImpl::handle_get_share(std::vector<uint256> hashes, uint64_t parents, std::vector<uint256> stops, NetService peer_addr)
 {
     // try_to_lock per the architectural rule (node.hpp:67) — IO thread MUST
-    // never block on m_tracker_mutex.  A blocking shared_lock here was the
-    // root cause of the periodic event-loop freeze + SIGABRT cycle on
-    // contabo (2026-04-12, -16, -19, -21, -25): when the compute thread
-    // held the exclusive lock for a long think+clean cycle on a wedged
+    // never block on m_tracker_mutex.  A blocking shared_lock here gives a
+    // periodic event-loop freeze + SIGABRT cycle. When the compute thread
+    // holds the exclusive lock for a long think+clean cycle on a wedged
     // chain (~30+s), an incoming SHAREREQ on the IO thread would block
     // here, the watchdog would fire after 30s of io_context unresponsive,
     // and systemd would restart.
@@ -2571,11 +2570,10 @@ void NodeImpl::clean_tracker()
             for (const auto& aftertail : to_remove)
             {
                 try {
-                    // DIAG: contabo 2026-04-21 froze 40s inside
-                    // unordered_map::contains() on an aftertail at bucket 2332.
-                    // If we spin here again this is the last line flushed —
-                    // gives us the iter index, which aftertail triggered it,
-                    // and the queue size to correlate with the freeze.
+                    // DIAG: a stall inside unordered_map::contains() on an
+                    // aftertail leaves this as the last line flushed: the
+                    // iter index, the aftertail that triggered it, and the
+                    // queue size to correlate with the stall.
                     std::fprintf(stderr,
                         "[drop-tails-PRE] iter=%d drop_idx=%zu/%zu aftertail=%.16s "
                         "chain_size=%zu\n",
