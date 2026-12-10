@@ -47,25 +47,30 @@
 // and a real LevelDB recorder:
 //   a  report() posts one task and nothing else; the task only queues;
 //   b  the reports of one burst are walked in ascending absheight of their
-//      start shares, equal ones in arrival order: each gets its own round;
+//      start shares, equal ones in arrival order (24 on one share included):
+//      each gets its own round;
 //   c  a report waiting for a start share not held yet holds every other
 //      report; nothing is walked meanwhile; then all go oldest first;
 //   d  a waiting share that never arrives: an empty segment, or a walk from
 //      the best share without a finder (absent_walks_from_best); a null start
 //      share is the best share without a finder;
 //   e  a busy tracker is tried again and never waited for; when the tries run
-//      out every pending report gets an empty segment;
+//      out every pending report gets an empty segment; a tracker read that
+//      succeeds gives the next busy episode its full tries;
 //   f  the drain runs kSettle after the latest report, at most kSettleMax
 //      after the first pending one;
 //   g  the walk runs under the tracker's guard, the commit with the tracker's
 //      lock free, and the queue's own mutex is free during both;
 //   h  nothing thrown leaves report(), a drain or a retried drain; a report
 //      whose walk throws gets an empty segment and the others their walks;
-//   i  drain_now() records everything pending, a waiting report as out of
-//      tries and a busy tracker as out of busy tries;
+//   i  drain_now() records everything pending (more than one drain's worth
+//      included), a waiting report as out of tries; it waits 20 x 50 ms for
+//      a busy tracker, then stores empty segments;
 //   j  every reported block gets a segment row, more than one drain's worth
 //      included;
-//   k  the constants: 2 s, 10 s, 1 s, 30 tries.
+//   k  the constants: 2 s, 10 s, 1 s, 30 tries; 20 x 50 ms in drain_now();
+//   l  of two reports of one block in a drain one is walked: the held finder
+//      start, else a held start, else the first to arrive.
 
 #include <c2pool/storage/found_block_store.hpp>
 #include <c2pool/storage/round_record_queue.hpp>
@@ -880,7 +885,19 @@ bool queue_mutex_free(const std::shared_ptr<Queue>& q)
         (void)q->pending();
         done->set_value();
     }).detach();
-    return fut.wait_for(milliseconds(500)) == std::future_status::ready;
+    return fut.wait_for(milliseconds(3000)) == std::future_status::ready;
+}
+
+// The tracker's lock is free: another thread takes it exclusively at once.
+bool tracker_lock_free(std::shared_mutex& mtx)
+{
+    bool is_free = false;
+    std::thread probe([&] {
+        std::unique_lock<std::shared_mutex> lk(mtx, std::try_to_lock);
+        is_free = lk.owns_lock();
+    });
+    probe.join();
+    return is_free;
 }
 
 // One queue over its own node, recorder (chain label `label`) and IO context.
@@ -913,6 +930,19 @@ struct QRig {
         work.reset();
         io.stop();
         if (th.joinable()) th.join();
+    }
+
+    // Reports that arrive together: one IO task puts them all on the queue.
+    // Returns once that task has run.
+    void burst(std::vector<qst::RoundReport> reports)
+    {
+        auto ran = std::make_shared<std::promise<void>>();
+        auto fut = ran->get_future();
+        boost::asio::post(io, [queue = q, reports = std::move(reports), ran]() mutable {
+            for (auto& r : reports) queue->report_on_io(std::move(r));
+            ran->set_value();
+        });
+        fut.wait_for(milliseconds(10000));
     }
 
     // Add a share under the tracker's exclusive lock; `prev` 0: no parent.
@@ -994,6 +1024,8 @@ void queue_rules()
         boost::asio::io_context io;
         auto rec = std::make_shared<qst::RoundSplitRecorder>(db, "QK");
         const auto q = Queue::create(io, &node, rec);
+        rs_expect("[23k] drain_now() tries a busy tracker again 20 times, 50 ms apart",
+                  T::kFinalBusyTries == 20 && T::kFinalBusyWait == milliseconds(50));
         rs_expect("[23k] a queue made without a timing runs on those values",
                   q->timing().settle == T::kSettle && q->timing().settle_max == T::kSettleMax
                     && q->timing().retry == T::kRetry && q->timing().busy_tries == T::kBusyTries);
@@ -1002,7 +1034,7 @@ void queue_rules()
     }
 
     {   // a: report only posts
-        QRig g(db, "QA", qtiming(150, 600, 100, 3));
+        QRig g(db, "QA", qtiming(1000, 3000, 100, 3));   // no drain is due while the tasks are polled
         g.line(1, 3);
         const std::string b1 = qblock(0xa1), b2 = qblock(0xa2);
         g.q->report(qrep(b1, qid(3), true));
@@ -1020,10 +1052,23 @@ void queue_rules()
         rs_expect("[23a] the posted task only queues the report: no tracker read, no drain, no row",
                   g.q->pending() == 2 && g.node.reads.load() == 0 && g.q->stats().drains == 0
                     && !g.seg(b1).has_value() && !g.seg(b2).has_value());
+        const std::string b3 = qblock(0xa3);
+        size_t after_on_io = 0;
+        boost::asio::post(g.io, [&] {
+            g.q->report_on_io(qrep(b3, qid(1), true));
+            after_on_io = g.q->pending();
+        });
+        g.io.poll();
+        rs_expect("[23a] report_on_io() queues the report within its caller's task: no drain, no row",
+                  after_on_io == 3 && g.node.reads.load() == 0 && g.q->stats().drains == 0
+                    && !g.seg(b3).has_value());
         g.start();
+        const auto s3 = g.wait_seg(b3);
         const auto s1 = g.wait_seg(b1), s2 = g.wait_seg(b2);
-        rs_expect("[23a] the drain records both: the older start share first",
-                  s1 && s2 && close_to(s2->total, 2 * w1) && close_to(s1->total, w1)
+        rs_expect("[23a] the drain records all three: the oldest start share first",
+                  s3 && close_to(s3->total, w1) && s3->finder_script == qscript(1));
+        rs_expect("[23a] and the two posted by report(), a round of one share each",
+                  s1 && s2 && close_to(s2->total, w1) && close_to(s1->total, w1)
                     && s1->finder_script == qscript(3) && s2->finder_script == qscript(2)
                     && g.q->pending() == 0);
     }
@@ -1049,14 +1094,61 @@ void queue_rules()
         // Equal start shares go in arrival order; a lower one reported last goes first.
         g.line(7, 8);
         const std::string x = qblock(0xb3), y = qblock(0xb4), z = qblock(0xb5);
-        g.q->report(qrep(x, qid(8), true));
-        g.q->report(qrep(y, qid(8), true));
-        g.q->report(qrep(z, qid(7), true));
+        g.burst({qrep(x, qid(8), true), qrep(y, qid(8), true), qrep(z, qid(7), true)});
         const auto sx = g.wait_seg(x), sy = g.wait_seg(y), sz = g.wait_seg(z);
         rs_expect("[23b] the lower start share reported last is walked first (share 7 alone)",
                   sz && close_to(sz->total, w1) && sz->finder_script == qscript(7));
         rs_expect("[23b] of two reports on one start share the first to arrive has the round",
                   sx && close_to(sx->total, w1) && sx->finder_script == qscript(8) && empty_row(sy));
+    }
+
+    {   // b: 24 reports on one start share, other start shares in between
+        constexpr unsigned kTies = 24;
+        QRig g(db, "QT", qtiming(150, 600, 100, 3));
+        g.line(1, 10);
+        const std::string lo = qblock(0xb6), mid = qblock(0xb7), hi = qblock(0xb8);
+        g.q->report(qrep(lo, qid(5), true));
+        for (unsigned k = 0; k < kTies; ++k) {
+            g.q->report(qrep(qblock(0x300 + k), qid(8), true));
+            if (k == 3) g.q->report(qrep(mid, qid(9), true));
+            if (k == 11) g.q->report(qrep(hi, qid(10), true));
+        }
+        g.start();
+        const auto s_first = g.wait_seg(qblock(0x300));
+        unsigned empty_rest = 0;
+        for (unsigned k = 1; k < kTies; ++k)
+            if (empty_row(g.wait_seg(qblock(0x300 + k)))) ++empty_rest;
+        const auto s_lo = g.wait_seg(lo), s_mid = g.wait_seg(mid), s_hi = g.wait_seg(hi);
+        rs_expect("[23b] of 24 reports on one start share the first to arrive has the whole round (shares 8, 7, 6)",
+                  s_first && close_to(s_first->total, 3 * w1) && s_first->finder_script == qscript(8));
+        rs_expect("[23b] and the 23 after it have empty segments", empty_rest == kTies - 1);
+        rs_expect("[23b] the start shares below and above them keep their own rounds",
+                  s_lo && close_to(s_lo->total, 5 * w1) && s_mid && close_to(s_mid->total, w1)
+                    && s_hi && close_to(s_hi->total, w1) && g.q->stats().drains == 1
+                    && g.q->stats().walked == 4);
+    }
+
+    {   // l: one walk per block in a drain
+        QRig g(db, "QL", qtiming(150, 600, 100, 3));
+        g.line(1, 5);
+        const std::string b = qblock(0xba), c = qblock(0xbb);
+        // The block's job share first (no finder), then its finding share.
+        g.q->report(qrep(b, qid(4), false));
+        g.q->report(qrep(b, qid(5), true));
+        g.start();
+        const auto sb = g.wait_seg(b);
+        rs_expect("[23l] a block reported with its job's share and then its finding share: the finder's full round",
+                  sb && close_to(sb->total, 5 * w1) && sb->finder_script == qscript(5) && sb->work.size() == 5
+                    && g.rec->walker().mark().share == qid(5).GetHex());
+        rs_expect("[23l] one walk for the two reports", g.q->stats().walked == 1 && g.q->stats().merged == 1
+                    && g.q->stats().empty == 0);
+        // A finder start that is not held, then a held start without a finder.
+        g.line(6, 7);
+        g.burst({qrep(c, qid(99), true), qrep(c, qid(7), false)});
+        const auto sc = g.wait_seg(c);
+        rs_expect("[23l] a held start share goes before a finder start that is not held",
+                  sc && close_to(sc->total, 2 * w1) && sc->finder_script.empty()
+                    && g.q->stats().walked == 2 && g.q->stats().merged == 2 && g.q->stats().empty == 0);
     }
 
     {   // g: the locks during the walk and the commit
@@ -1070,17 +1162,15 @@ void queue_rules()
         auto write_queue_free = std::make_shared<std::atomic<bool>>(false);
         std::weak_ptr<Queue> wq = g.q;
         QNode* node = &g.node;
+        // Both probes take their lock on a thread of their own.
         g.hooks->in_walk = [=] {
             if (walk_seen->exchange(true)) return;
-            std::unique_lock<std::shared_mutex> probe(node->mtx, std::try_to_lock);
-            walk_guarded->store(!probe.owns_lock());
+            walk_guarded->store(!tracker_lock_free(node->mtx));
             if (auto q = wq.lock()) walk_queue_free->store(queue_mutex_free(q));
         };
         g.rec->before_write_for_test = [=] {
             if (write_seen->exchange(true)) return;
-            std::unique_lock<std::shared_mutex> probe(node->mtx, std::try_to_lock);
-            write_tracker_free->store(probe.owns_lock());
-            if (probe.owns_lock()) probe.unlock();
+            write_tracker_free->store(tracker_lock_free(node->mtx));
             if (auto q = wq.lock()) write_queue_free->store(queue_mutex_free(q));
         };
         const std::string b = qblock(0xc1);
@@ -1148,7 +1238,7 @@ void queue_rules()
     }
 
     {   // e: a busy tracker
-        QRig g(db, "QE", qtiming(100, 600, 200, 3));
+        QRig g(db, "QE", qtiming(100, 600, 200, 30));
         g.line(1, 3);
         const std::string h1 = qblock(0xf1), h2 = qblock(0xf2);
         {
@@ -1176,7 +1266,7 @@ void queue_rules()
             g.q->report(qrep(x2, qid(2), true));
             const auto t0 = QClock::now();
             g.start();
-            const auto s1 = g.wait_seg(x1), s2 = g.wait_seg(x2);
+            const auto s1 = g.wait_seg(x1, 20000), s2 = g.wait_seg(x2, 20000);
             const auto spent = QClock::now() - t0;
             rs_expect("[23e] 3 busy tries: the tracker is read 4 times, 3 retries apart",
                       g.node.reads.load() == 4 && g.node.busy_reads.load() == 4
@@ -1189,6 +1279,31 @@ void queue_rules()
         g.q->report(qrep(x3, qid(3), true));
         const auto s3 = g.wait_seg(x3);
         rs_expect("[23e] a later report is walked as usual", s3 && close_to(s3->total, 3 * w1));
+    }
+
+    {   // e: a tracker read that succeeds gives the next busy episode its full tries
+        QRig g(db, "QR", qtiming(100, 600, 300, 4));
+        g.line(1, 3);
+        const std::string r1 = qblock(0x108), r2 = qblock(0x109);
+        {
+            std::unique_lock<std::shared_mutex> hold(g.node.mtx);
+            g.q->report(qrep(r1, qid(2), true));
+            g.start();
+            const bool tried = g.wait_for([&] { return g.q->stats().busy_retries >= 1; });
+            rs_expect("[23e] a first busy episode spends a busy try", tried);
+        }
+        const auto s1 = g.wait_seg(r1);
+        rs_expect("[23e] and ends with the walk once the tracker is free",
+                  s1 && close_to(s1->total, 2 * w1) && g.q->stats().busy_exhausted == 0);
+        const uint64_t retries_before = g.q->stats().busy_retries;
+        {
+            std::unique_lock<std::shared_mutex> hold(g.node.mtx);
+            g.q->report(qrep(r2, qid(3), true));
+            const auto s2 = g.wait_seg(r2, 20000);
+            rs_expect("[23e] the next busy episode has all 4 tries again before its empty segment",
+                      empty_row(s2) && g.q->stats().busy_retries == retries_before + 4
+                        && g.q->stats().busy_exhausted == 1);
+        }
     }
 
     {   // f: the settle delay follows the latest report
@@ -1221,32 +1336,33 @@ void queue_rules()
     }
     {   // f: at most the settle maximum after the first pending report
         QRig g(db, "QM", qtiming(400, 1200, 100, 3));
-        g.line(1, 16);
+        constexpr unsigned kStream = 32;
+        g.line(1, kStream);
         auto first_write = std::make_shared<std::atomic<int64_t>>(0);
         g.rec->before_write_for_test = [first_write] {
             int64_t none = 0;
             first_write->compare_exchange_strong(none, QClock::now().time_since_epoch().count());
         };
         g.start();
-        // 16 reports, 150 ms apart: each arrives inside the settle delay of the one before.
+        // 32 reports, 150 ms apart (4.65 s): each arrives inside the settle delay of the one before.
         const auto t0 = QClock::now();
         auto last = t0;
         QClock::duration max_gap{};
-        for (unsigned i = 1; i <= 16; ++i) {
+        for (unsigned i = 1; i <= kStream; ++i) {
             const auto now = QClock::now();
             max_gap = std::max(max_gap, now - last);
             last = now;
             g.q->report(qrep(qblock(0x120 + i), qid(i), true));
-            if (i < 16) std::this_thread::sleep_for(milliseconds(150));
+            if (i < kStream) std::this_thread::sleep_for(milliseconds(150));
         }
         bool all = true;
-        for (unsigned i = 1; i <= 16; ++i) {
+        for (unsigned i = 1; i <= kStream; ++i) {
             const auto s = g.wait_seg(qblock(0x120 + i));
             all = all && s && close_to(s->total, w1) && s->finder_script == qscript(i);
         }
         const QClock::time_point wrote{QClock::duration(first_write->load())};
         rs_expect("[23f] the first drain runs while reports still arrive: by the settle maximum",
-                  first_write->load() != 0 && wrote < last && wrote - t0 < milliseconds(1200 + 800));
+                  first_write->load() != 0 && wrote < last && wrote - t0 < milliseconds(4000));
         // A reporter held up for a settle delay lets the drain run earlier: not judged then.
         rs_expect("[23f] and not before the settle maximum after the first report",
                   max_gap >= milliseconds(350) || wrote - t0 >= milliseconds(1200));
@@ -1264,8 +1380,7 @@ void queue_rules()
         // A share script that throws: the fork share's.
         g.hooks->throw_fill.store(0xee);
         const std::string u1 = qblock(0x141), u2 = qblock(0x142);
-        g.q->report(qrep(u1, qid(12), true));
-        g.q->report(qrep(u2, qid(3), true));
+        g.burst({qrep(u1, qid(12), true), qrep(u2, qid(3), true)});
         const auto su1 = g.wait_seg(u1), su2 = g.wait_seg(u2);
         rs_expect("[23h] a report whose walk throws gets an empty segment",
                   empty_row(su1) && g.io_free());
@@ -1276,8 +1391,7 @@ void queue_rules()
         g.share(4, 3, 4, 4);
         g.hooks->best_throws.store(true);
         const std::string v1 = qblock(0x143), v2 = qblock(0x144);
-        g.q->report(qrep(v1, uint256::ZERO, false));
-        g.q->report(qrep(v2, qid(4), true));
+        g.burst({qrep(v1, uint256::ZERO, false), qrep(v2, qid(4), true)});
         const auto sv1 = g.wait_seg(v1), sv2 = g.wait_seg(v2);
         rs_expect("[23h] a best-share read that throws: an empty segment for that report, the other is walked",
                   empty_row(sv1) && sv2 && close_to(sv2->total, w1) && sv2->finder_script == qscript(4)
@@ -1338,18 +1452,58 @@ void queue_rules()
             std::unique_lock<std::shared_mutex> hold(g.node.mtx);
             const auto t0 = QClock::now();
             g.q->drain_now();
-            rs_expect("[23i] drain_now() does not wait for a busy tracker: an empty segment at once",
-                      QClock::now() - t0 < milliseconds(500) && empty_row(g.seg(i5)) && g.q->pending() == 0
-                        && g.q->stats().busy_retries == 0 && g.q->stats().busy_exhausted == 1);
+            const auto spent = QClock::now() - t0;
+            rs_expect("[23i] drain_now() tries a busy tracker 20 more times, 50 ms apart, then stores an empty segment",
+                      spent >= milliseconds(20 * 50) && empty_row(g.seg(i5)) && g.q->pending() == 0
+                        && g.q->stats().busy_retries == 20 && g.q->stats().busy_exhausted == 1
+                        && g.node.reads.load() == 1 + 21);
         }
+        // A tracker that frees within that wait.
+        g.line(7, 7);
+        const std::string i6 = qblock(0x156);
+        g.q->report(qrep(i6, qid(7), true));
+        g.io.restart();
+        g.io.poll();
+        {
+            std::promise<void> locked;
+            std::thread holder([&] {
+                std::unique_lock<std::shared_mutex> hold(g.node.mtx);
+                locked.set_value();
+                std::this_thread::sleep_for(milliseconds(250));
+            });
+            locked.get_future().wait();
+            g.q->drain_now();
+            holder.join();
+        }
+        const auto s6 = g.seg(i6);
+        rs_expect("[23i] a tracker that frees within drain_now()'s wait: the block's walk",
+                  s6 && close_to(s6->total, w1) && s6->finder_script == qscript(7)
+                    && g.q->stats().busy_exhausted == 1 && g.q->pending() == 0);
+    }
+    {   // i: drain_now with more pending than one drain walks
+        constexpr unsigned kPending = 40;
+        QRig g(db, "QN", qtiming(60000, 600000, 60000, 3));   // no timer fires in this case
+        g.line(1, kPending);
+        for (unsigned i = kPending; i >= 1; --i) g.q->report(qrep(qblock(0x400 + i), qid(i), true));
+        g.io.poll();
+        rs_expect("[23i] 40 reports pending", g.q->pending() == kPending && g.q->stats().drains == 0);
+        g.q->drain_now();
+        unsigned own = 0;
+        for (unsigned i = 1; i <= kPending; ++i) {
+            const auto s = g.seg(qblock(0x400 + i));
+            if (s && close_to(s->total, w1) && s->finder_script == qscript(i)) ++own;
+        }
+        rs_expect("[23i] drain_now() drains until nothing is pending: 40 rows, each its own round",
+                  own == kPending && g.q->pending() == 0 && g.q->stats().drains == 2
+                    && g.q->stats().walked == kPending);
     }
 
     {   // j: every reported block gets a row
         constexpr unsigned kBlocks = 70;   // more than the recorder keeps between a walk and its write
         QRig g(db, "QJ", qtiming(150, 600, 100, 3));
         g.line(1, kBlocks);
-        g.start();
         for (unsigned i = kBlocks; i >= 1; --i) g.q->report(qrep(qblock(0x200 + i), qid(i), true));
+        g.start();
         unsigned rows = 0, own = 0;
         for (unsigned i = 1; i <= kBlocks; ++i) {
             const auto s = g.wait_seg(qblock(0x200 + i), 10000);

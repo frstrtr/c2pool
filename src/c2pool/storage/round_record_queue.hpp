@@ -13,9 +13,10 @@
 //   report(r)    posts one task to the IO context and returns. No tracker
 //                lock, no store write, no wait; nothing thrown reaches the
 //                caller.
-//   the task     appends `r` to the pending list and arms the drain timer:
-//                kSettle after the latest report, at most kSettleMax after the
-//                first pending one.
+//   the task     report_on_io(r): appends `r` to the pending list and arms
+//                the drain timer: kSettle after the latest report, at most
+//                kSettleMax after the first pending one. A caller that is
+//                already in an IO-context task calls report_on_io() itself.
 //   the drain    (IO thread; nothing thrown leaves it)
 //     1. node->read_tracker(), a try-lock. Busy: the drain runs again after
 //        kRetry, kBusyTries times at most; after that every pending report
@@ -30,24 +31,31 @@
 //     3. Any report waiting: every waiting report spends one share try, the
 //        guard is released and the drain runs again after kRetry. Nothing is
 //        walked meanwhile: the other reports wait behind it.
-//     4. Otherwise every report is walked through RoundSplitRecorder::
-//        prepare(), one after another under the one guard, in ascending
-//        absheight of its start share; equal absheights in arrival order.
-//        A report without a held start share gets an empty segment.
+//     4. Otherwise one report per block is kept: of the reports of one
+//        block in the drain, the first with a held start share that is the
+//        finder, else the first with a held start share, else the first to
+//        arrive. The others are dropped (their block has its row). Every
+//        kept report is walked through RoundSplitRecorder::prepare(), one
+//        after another under the one guard, in ascending absheight of its
+//        start share; equal absheights in arrival order. A report without a
+//        held start share gets an empty segment.
 //     5. The guard is released, then the segments are committed.
 //        One drain walks kMaxPerDrain reports at most (the recorder keeps
 //        RoundSplitRecorder::kMaxUnwritten segments between a walk and its
-//        write); the reports above them in the order stay pending and are
-//        drained at once after the commit.
+//        write); the reports above them in the order stay pending and their
+//        drain is armed right after the commit, with no retry delay (a
+//        report that arrived meanwhile still gets its settle delay).
 //   drain_now()  the shutdown path: call it when nothing reports any more and
 //                no other drain can run (the IO context has stopped, or the
-//                caller is its one thread), with the compute thread idle. It
-//                drains synchronously until nothing is pending, treats a
-//                waiting report as out of tries and a busy tracker as out of
+//                caller is its one thread). It drains synchronously until
+//                nothing is pending and treats a waiting report as out of
+//                tries. A busy tracker is tried again kFinalBusyTries times,
+//                kFinalBusyWait apart (1 s in all), then counts as out of
 //                busy tries. Every report still pending gets a segment.
 //
-// Every report gets a segment row, an empty one when nothing is walked: a
-// found-block row without a segment leaves the next round unattributed.
+// Every reported block gets a segment row, an empty one when nothing is
+// walked: a found-block row without a segment leaves the next round
+// unattributed.
 //
 // THREADS AND LOCKS. The pending list has its own mutex. It is held for list
 // work only and never while the tracker's lock or the recorder is taken, so
@@ -76,10 +84,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -106,6 +116,10 @@ struct RoundQueueTiming {
     static constexpr std::chrono::milliseconds kRetry{1000};
     /// How many times a drain is tried again while the tracker is busy.
     static constexpr int kBusyTries = 30;
+    /// drain_now(): a busy tracker is tried again this many times...
+    static constexpr int kFinalBusyTries = 20;
+    /// ...this long apart.
+    static constexpr std::chrono::milliseconds kFinalBusyWait{50};
 
     std::chrono::milliseconds settle{kSettle};
     std::chrono::milliseconds settle_max{kSettleMax};
@@ -121,6 +135,7 @@ struct RoundQueueStats {
     uint64_t share_waits{0};     ///< drains put off by a waiting report
     uint64_t walked{0};          ///< reports whose walk gave a segment
     uint64_t empty{0};           ///< reports that got an empty segment
+    uint64_t merged{0};          ///< reports dropped for another report of their block
 };
 
 template <class NodeT, class BestOf, class ScriptOf>
@@ -133,7 +148,9 @@ public:
 
     /// One drain walks this many reports at most.
     static constexpr size_t kMaxPerDrain = 32;
-    static_assert(kMaxPerDrain <= RoundSplitRecorder::kMaxUnwritten,
+    // The recorder's kMaxUnwritten slots also hold the segments of earlier
+    // failed writes, so a drain takes half of them at most.
+    static_assert(2 * kMaxPerDrain <= RoundSplitRecorder::kMaxUnwritten,
                   "a drain's segments must fit the recorder's kept writes");
 
     /// The queue of `recorder` over `node`'s tracker, its tasks on `ioc`.
@@ -160,9 +177,32 @@ public:
         try {
             if (r.block_hash.empty()) return;
             boost::asio::post(m_ioc, [self = this->shared_from_this(), r]() mutable {
-                self->on_report(std::move(r));
+                self->report_on_io(std::move(r));
             });
         } catch (...) {
+        }
+    }
+
+    /// The task of report(), for a caller that already runs as a task of the
+    /// IO context: the report joins the pending list and the drain timer is
+    /// armed. No tracker lock, no store write, no drain. IO thread only.
+    void report_on_io(RoundReport r) noexcept
+    {
+        try {
+            if (r.block_hash.empty()) return;
+            {
+                std::lock_guard<std::mutex> lk(m_mutex);
+                Entry e;
+                e.r = std::move(r);
+                e.seq = m_seq++;
+                e.arrived = Clock::now();
+                m_pending.push_back(std::move(e));
+            }
+            arm();
+        } catch (const std::exception& e) {
+            LOG_WARNING << "[" << m_tag << "] round report not queued: " << e.what();
+        } catch (...) {
+            LOG_WARNING << "[" << m_tag << "] round report not queued";
         }
     }
 
@@ -170,7 +210,14 @@ public:
     void drain_now() noexcept
     {
         try {
-            while (drain_once(/*final_drain=*/true) == Next::now) {
+            int busy_waits = RoundQueueTiming::kFinalBusyTries;
+            for (;;) {
+                const Next next = drain_once(/*final_drain=*/true, /*final_busy_waits=*/busy_waits > 0);
+                if (next == Next::done) break;
+                if (next == Next::later) {   // the tracker was busy
+                    --busy_waits;
+                    std::this_thread::sleep_for(RoundQueueTiming::kFinalBusyWait);
+                }
             }
         } catch (...) {
         }
@@ -192,6 +239,7 @@ public:
         s.share_waits = m_share_waits.load();
         s.walked = m_walked.load();
         s.empty = m_empty.load();
+        s.merged = m_merged.load();
         return s;
     }
 
@@ -236,26 +284,6 @@ private:
         p.block_hash = block_hash;
         p.segment = core::luck::RoundSegment::make(std::string(), {}, 0.0);
         return p;
-    }
-
-    /// The posted task of report(). IO thread.
-    void on_report(RoundReport r) noexcept
-    {
-        try {
-            {
-                std::lock_guard<std::mutex> lk(m_mutex);
-                Entry e;
-                e.r = std::move(r);
-                e.seq = m_seq++;
-                e.arrived = Clock::now();
-                m_pending.push_back(std::move(e));
-            }
-            arm();
-        } catch (const std::exception& e) {
-            LOG_WARNING << "[" << m_tag << "] round report not queued: " << e.what();
-        } catch (...) {
-            LOG_WARNING << "[" << m_tag << "] round report not queued";
-        }
     }
 
     /// Arm the drain timer for the pending list: kSettle after the latest
@@ -310,8 +338,10 @@ private:
         m_not_before = not_before;
     }
 
-    /// One drain of everything pending.
-    Next drain_once(bool final_drain)
+    /// One drain of everything pending. `final_drain`: drain_now()'s; a
+    /// busy tracker then puts the drain off (Next::later) only while
+    /// `final_busy_waits`.
+    Next drain_once(bool final_drain, bool final_busy_waits = false)
     {
         std::vector<Entry> batch;
         {
@@ -326,12 +356,13 @@ private:
         bool gave_up_busy = false;
         std::vector<std::optional<Pending>> segs(batch.size());
         std::vector<char> stays(batch.size(), 0);   // 1: above kMaxPerDrain, pending again
+        std::vector<char> merged(batch.size(), 0);  // 1: another report of its block is walked
         try {
             if (m_node && m_recorder) {
                 auto guard = m_node->read_tracker();
                 if (!guard) {
-                    if (!final_drain && m_busy_left > 0) {
-                        --m_busy_left;
+                    if (final_drain ? final_busy_waits : m_busy_left > 0) {
+                        if (!final_drain) --m_busy_left;
                         hold = Hold::busy;
                     } else {
                         gave_up_busy = true;
@@ -391,7 +422,30 @@ private:
                         for (const size_t i : waiting) --batch[i].r.share_tries;
                         hold = Hold::share;
                     } else {
-                        // 4. oldest first: ascending absheight of the start
+                        // 4. one report per block: a held finder start, else
+                        // a held start, else the first to arrive
+                        {
+                            const auto rank = [](const Resolved& x) {
+                                if (!x.held || x.failed) return 2;
+                                return x.finder ? 0 : 1;
+                            };
+                            std::map<std::string, size_t> kept;   // block -> position in `order`
+                            for (size_t pos = 0; pos < order.size(); ++pos) {
+                                const auto [it, fresh] =
+                                    kept.emplace(batch[order[pos].index].r.block_hash, pos);
+                                if (fresh) continue;
+                                if (rank(order[pos]) < rank(order[it->second])) {
+                                    merged[order[it->second].index] = 1;
+                                    it->second = pos;
+                                } else {
+                                    merged[order[pos].index] = 1;
+                                }
+                            }
+                            order.erase(std::remove_if(order.begin(), order.end(),
+                                                       [&](const Resolved& x) { return merged[x.index] != 0; }),
+                                        order.end());
+                        }
+                        // oldest first: ascending absheight of the start
                         // share, equal ones in arrival order; reports without
                         // a held start share last
                         std::stable_sort(order.begin(), order.end(),
@@ -431,7 +485,7 @@ private:
                 ++m_busy_retries;
             else
                 ++m_share_waits;
-            put_back(std::move(batch), Clock::now() + m_timing.retry);
+            put_back(std::move(batch), final_drain ? Clock::now() : Clock::now() + m_timing.retry);
             return Next::later;
         }
         if (gave_up_busy) {
@@ -448,6 +502,10 @@ private:
         for (size_t i = 0; i < batch.size(); ++i) {
             if (stays[i]) {
                 again.push_back(std::move(batch[i]));
+                continue;
+            }
+            if (merged[i]) {   // its block's row comes from the report kept for it
+                ++m_merged;
                 continue;
             }
             if (!segs[i]) segs[i] = empty_segment(batch[i].r.block_hash);
@@ -522,6 +580,7 @@ private:
     std::atomic<uint64_t> m_share_waits{0};
     std::atomic<uint64_t> m_walked{0};
     std::atomic<uint64_t> m_empty{0};
+    std::atomic<uint64_t> m_merged{0};
 };
 
 } // namespace storage
