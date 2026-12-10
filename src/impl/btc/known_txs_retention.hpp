@@ -233,28 +233,36 @@ inline std::size_t broadcast_and_mark(MarkedSet& marked, Peers& peers,
 // window (m_template_recent_sets, retain_template_txs): its txs are owned by
 // the window, so they neither count toward `cap` nor are erased here, even
 // when a peer also sent one. The rest, the txs learned from peers, is cut
-// oldest-first (by `order`) down to `cap`. Returns how many map entries were
-// evicted.
+// oldest-first (by `order`) down to `cap`. `order` keeps at most 2 x the
+// map's size + 1024 entries: past that, keys no longer in the map are dropped
+// from it (the bip110 shape). Returns how many map entries were evicted.
 template <typename Map, typename Key>
 inline std::size_t enforce_known_txs_cap(Map& known_txs, std::deque<Key>& order,
                                          std::size_t cap,
                                          const std::deque<std::set<Key>>& window = {})
 {
-    std::set<Key> owned;
-    for (const auto& s : window)
-        for (const auto& k : s)
-            if (known_txs.find(k) != known_txs.end())
-                owned.insert(k);
-    std::size_t learned = known_txs.size() - owned.size();
+    // A key the window rotated out of the map, or the earlier entry of a tx
+    // learned again, stays in `order` until it reaches the front; below the
+    // cap the front does not move, so past the bound they are compacted.
+    if (order.size() > 2 * known_txs.size() + 1024)
+        std::erase_if(order, [&](const Key& k) { return known_txs.find(k) == known_txs.end(); });
     std::size_t evicted = 0;
-    while (learned > cap && !order.empty()) {
-        const Key oldest = order.front();
-        order.pop_front();
-        if (owned.count(oldest))
-            continue;   // the window owns its bytes
-        if (known_txs.erase(oldest)) {
-            ++evicted;
-            --learned;
+    if (known_txs.size() > cap) {   // else the learned count cannot exceed it
+        std::set<Key> owned;   // window keys present in the map
+        for (const auto& s : window)
+            for (const auto& k : s)
+                if (known_txs.find(k) != known_txs.end())
+                    owned.insert(k);
+        std::size_t learned = known_txs.size() - owned.size();
+        while (learned > cap && !order.empty()) {
+            const Key oldest = order.front();
+            order.pop_front();
+            if (owned.count(oldest))
+                continue;   // the window owns its bytes
+            if (known_txs.erase(oldest)) {
+                ++evicted;
+                --learned;
+            }
         }
     }
     // Leading recency entries whose tx is gone (core::evict_known_txs_to_cap

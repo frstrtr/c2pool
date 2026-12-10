@@ -939,10 +939,11 @@ void NodeImpl::register_template_txs(const uint256& share_hash,
         txs.emplace_back(mtx);
     }
 
-    // Only the map mutation is serialized. A blocking unique_lock matches the
-    // stratum-thread write posture already used by create_local_share (main_btc
-    // drops that lock before calling us); the IO thread never blocks here. The
-    // retention window (not m_known_txs_order) owns these entries' lifecycle.
+    // Runs on the IO thread (the stratum work source's create-share callback),
+    // with every other reader and writer of the cache. Its blocking tracker
+    // lock is an exception to the IO thread's try-lock rule, left for a
+    // follow-up. The retention window (not m_known_txs_order) owns these
+    // entries' lifecycle.
     {
         std::unique_lock<std::shared_mutex> lk(m_tracker_mutex);
         btc::retain_template_txs(m_template_recent_sets, m_known_txs,
@@ -2008,16 +2009,18 @@ void NodeImpl::prune_shares(const uint256& /*best_share*/)
 
 void NodeImpl::evict_known_txs_io_phase()
 {
-    // IO thread (clean_tracker's IO-phase post): remember_tx inserts into
-    // m_known_txs on this thread without a lock; register_template_txs writes
-    // it under the exclusive tracker lock, which the compute thread also
-    // takes, so this takes that lock without blocking and skips the cycle
-    // when it is held. The txs learned from peers are cut oldest-first down
-    // to m_max_known_txs, keeping the most recently learned (a wholesale clear
-    // would drop every forwardable tx at once); the template window's txs are
-    // left to the window (enforce_known_txs_cap). Tx-forward cache only; no
-    // consensus, mint or payout state. Never throws: an exception here would
-    // leave clean_tracker's running flags set.
+    // IO thread (clean_tracker's IO-phase post). Every reader and writer of
+    // m_known_txs and the template window runs on this thread (pinned by
+    // TheCacheLivesOnTheIoThread), so the cache needs no lock of its own. The
+    // pass still skips a cycle while the tracker lock is held, as
+    // register_template_txs writes the cache under that lock; the next cycle
+    // that finds the lock free catches up. The txs learned from
+    // peers are cut oldest-first down to m_max_known_txs, keeping the most
+    // recently learned (a wholesale clear would drop every forwardable tx at
+    // once); the template window's txs are left to the window
+    // (enforce_known_txs_cap). Tx-forward cache only; no consensus, mint or
+    // payout state. Never throws: an exception here would leave
+    // clean_tracker's running flags set.
     try {
         std::unique_lock<std::shared_mutex> lk(m_tracker_mutex, std::try_to_lock);
         if (!lk.owns_lock())
@@ -2036,6 +2039,8 @@ void NodeImpl::evict_known_txs_io_phase()
             static_cast<std::int64_t>(core::timestamp()), std::memory_order_relaxed);
     } catch (const std::exception& e) {
         LOG_WARNING << "[Pool] known_txs cap pass skipped: " << e.what();
+    } catch (...) {
+        LOG_WARNING << "[Pool] known_txs cap pass skipped: unknown exception";
     }
 }
 

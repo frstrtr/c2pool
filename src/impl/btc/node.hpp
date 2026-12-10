@@ -67,15 +67,15 @@ protected:
     // m_max_known_txs instead of the old wholesale clear() (which dropped every
     // forwardable tx byte at once -> canonical "referenced unknown transaction"
     // disconnect). Tx-forwarding only; no consensus/mint state. See
-    // core::evict_known_txs_to_cap (core/known_txs_eviction.hpp).
+    // btc::enforce_known_txs_cap (impl/btc/known_txs_retention.hpp).
     std::deque<uint256> m_known_txs_order;
 
     // F3 template-tx retention window (btc::retain_template_txs). Rolling
     // history of the last kTemplateRetainCap DISTINCT locally-minted templates'
     // tx-hash SETS; register_template_txs feeds each freshly-minted share's
     // template txs here so their bytes live in m_known_txs and every referenced
-    // new-tx stays forwardable (the F3 backable invariant). Guarded by
-    // m_tracker_mutex like m_known_txs. Template txs are lifecycle-owned by this
+    // new-tx stays forwardable (the F3 backable invariant). On the IO thread,
+    // like m_known_txs. Template txs are lifecycle-owned by this
     // window (erased only when they fall out of every retained set) and are
     // deliberately NOT enrolled in m_known_txs_order, so the global cap eviction
     // and this window never fight over the same entries. Tx-forwarding only.
@@ -425,7 +425,8 @@ public:
 
     /// F3: retain a freshly-minted share's TEMPLATE tx set so every referenced
     /// new-tx is forwardable (remember_tx) and the share is backable. Called
-    /// from create_share_fn on the stratum thread; it hands us the template tx
+    /// from the stratum work source's create-share callback, on the IO thread
+    /// (main_btc's io_context); it hands us the template tx
     /// set (GBT transactions[] json) and NOTHING else — ownership of m_known_txs
     /// stays here, and this takes m_tracker_mutex internally (the heavy hex
     /// decode happens BEFORE the lock). See DASH #828: unlocked cross-thread

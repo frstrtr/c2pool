@@ -2,7 +2,7 @@
 // ---------------------------------------------------------------------------
 // The m_known_txs cap on the BTC sharechain node's live clean pass.
 // NodeImpl::evict_known_txs_io_phase() applies m_max_known_txs (oldest-first,
-// core::evict_known_txs_to_cap) once per clean_tracker() cycle, from its
+// btc::enforce_known_txs_cap) once per clean_tracker() cycle, from its
 // IO-phase post: remember_tx inserts into m_known_txs on the IO thread.
 //
 //   [1] a share stream with a periodic pass stays at the cap, the recency
@@ -19,7 +19,14 @@
 //       the cap nor the eviction, a peer-sent tx the window also holds
 //       included;
 //   [8] main_btc.cpp / node.cpp: every reader and writer of the cache runs on
-//       the one io_context thread.
+//       the one io_context thread;
+//   [9] the recency list stays within 2 x the cache + 1024 while the window
+//       rotates learned txs out behind an old learned tx;
+//  [10] a NodeImpl's evictor skips its cycle while another thread holds the
+//       tracker lock, and caps the cache once the lock is free.
+//
+// [3] and [8] pass without the fix too: [3] is the control, [8] a guard
+// against a writer moving to another thread.
 //
 // Folded into btc_share_test (BTC_NODE_SRC names src/impl/btc/node.cpp,
 // BTC_MAIN_SRC src/c2pool/main_btc.cpp).
@@ -31,8 +38,15 @@
 
 #include <gtest/gtest.h>
 
+#include <impl/btc/node.hpp>
+
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <future>
+#include <mutex>
+#include <shared_mutex>
+#include <thread>
 #include <deque>
 #include <fstream>
 #include <map>
@@ -158,7 +172,7 @@ TEST(BtcKnownTxsCap, ControlWithoutAPassTheCacheGrows)
 
 TEST(BtcKnownTxsCap, TheLiveCleanPassCallsTheEvictor)
 {
-    const std::string src = node_src();
+    const std::string src = code_only(node_src());   // code lines only, no comments
     ASSERT_FALSE(src.empty()) << "node.cpp readable";
     {
         const std::string body = function_body(src, "void NodeImpl::clean_tracker()");
@@ -181,6 +195,7 @@ TEST(BtcKnownTxsCap, TheLiveCleanPassCallsTheEvictor)
             << "[5] with the template window";
         EXPECT_NE(body.find("std::try_to_lock"), std::string::npos)
             << "[5] the evictor never blocks the IO thread on the tracker lock";
+        // [10] runs the evictor against a held and a free lock.
     }
     {
         const std::string body = function_body(src, "void NodeImpl::prune_shares(");
@@ -279,4 +294,77 @@ TEST(BtcKnownTxsCap, TheCacheLivesOnTheIoThread)
         }
         EXPECT_GT(posts, 0u) << pool;
     }
+}
+
+// [9] An old learned tx sits at the front of the recency list; 20,000 later
+// learned txs pass through a template and leave the map with the window's
+// rotation (retain_template_txs). The front never leaves below the cap, so
+// without the compaction their entries would pile up behind it.
+TEST(BtcKnownTxsCap, TheRecencyListStaysBoundedBelowTheCap)
+{
+    std::map<uint256, int> known;
+    std::deque<uint256> order;
+    learn(known, order, 1);
+    std::size_t max_order = 0;
+    for (uint64_t i = 2; i <= 20'001; ++i) {
+        learn(known, order, i);
+        known.erase(tx_hash(i));   // the window rotated it out
+        btc::enforce_known_txs_cap(known, order, kCap);
+        max_order = std::max(max_order, order.size());
+    }
+    EXPECT_EQ(known.size(), 1u);
+    EXPECT_LE(max_order, 2 * known.size() + 1024 + 1) << "[9] the recency list stays within 2 x the cache + 1024";
+    ASSERT_FALSE(order.empty());
+    EXPECT_EQ(order.front(), tx_hash(1)) << "[9] the old learned tx keeps its place";
+}
+
+namespace {
+
+struct CapNode : public btc::NodeImpl
+{
+    CapNode() : btc::NodeImpl() { m_chain = &m_tracker.chain; }
+    void handle(std::unique_ptr<RawMessage>, const NetService&) override {}
+
+    using btc::NodeImpl::m_known_txs;
+    using btc::NodeImpl::m_known_txs_order;
+
+    void learn_n(uint64_t n)
+    {
+        for (uint64_t i = 1; i <= n; ++i) {
+            m_known_txs.emplace(tx_hash(i), btc::coin::Transaction{});
+            m_known_txs_order.push_back(tx_hash(i));
+        }
+    }
+};
+
+} // namespace
+
+// [10] The evictor on a NodeImpl: while another thread holds the tracker lock
+// it leaves the cache as it is; once the lock is free it cuts the cache to the
+// cap, newest kept.
+TEST(BtcKnownTxsCap, TheEvictorSkipsAHeldLockAndCapsWhenItIsFree)
+{
+    CapNode node;
+    node.set_cache_limits(1000, kCap, 1000);
+    node.learn_n(200);
+    {
+        std::promise<void> held, release;
+        auto released = release.get_future().share();
+        std::thread holder([&] {
+            std::unique_lock<std::shared_mutex> lk(node.tracker_mutex());
+            held.set_value();
+            released.wait();
+        });
+        held.get_future().wait();
+        node.evict_known_txs_io_phase();
+        EXPECT_EQ(node.m_known_txs.size(), 200u) << "[10] a held tracker lock: the cycle is skipped";
+        EXPECT_EQ(node.m_known_txs_order.size(), 200u);
+        release.set_value();
+        holder.join();
+    }
+    node.evict_known_txs_io_phase();
+    EXPECT_EQ(node.m_known_txs.size(), kCap) << "[10] a free tracker lock: the cache is cut to the cap";
+    EXPECT_EQ(node.m_known_txs_order.size(), kCap);
+    for (uint64_t i = 200 - kCap + 1; i <= 200; ++i)
+        EXPECT_TRUE(node.m_known_txs.contains(tx_hash(i))) << "newest kept: " << i;
 }
