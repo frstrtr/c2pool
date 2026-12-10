@@ -372,6 +372,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # a re-arm does nothing; passed() for a pending deadline that is due. Same
     # fold-into-core_test reasoning as every TU here.
     add_executable(core_test
+        http_get_bounded_test.cpp
         accepted_payout_script_test.cpp
         peer_link_rule_test.cpp
         address_encoder_test.cpp

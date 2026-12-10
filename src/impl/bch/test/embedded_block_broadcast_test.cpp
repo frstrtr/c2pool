@@ -79,6 +79,7 @@ int run_self_connection_ban_checks();
 int run_v35_address_kat_checks();
 int run_v35_gentx_kat_checks();
 int run_pool_dialer_redial_checks();
+int run_io_phase_verified_counts_checks();   // io_phase_verified_counts_test.cpp
 // Stratum latency refresh KATs (stratum_worker_rtt_test.cpp). Same fold-in:
 // its own TU, run from this already-allowlisted executable.
 int run_stratum_worker_rtt_checks();
@@ -208,6 +209,8 @@ int main() {
 
     // Sharechain dialer: connect_failed + pinned addnode redial.
     failures += run_pool_dialer_redial_checks();
+    // run_think IO phase: verified counts taken under the lock (LTC rule).
+    failures += run_io_phase_verified_counts_checks();
     // Stratum latency refresh: a submit-time RTT replaces the authorize one.
     failures += run_stratum_worker_rtt_checks();
     failures += run_dashboard_feeds_checks();
