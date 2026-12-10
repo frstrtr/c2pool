@@ -649,7 +649,8 @@ void RunThinkServesSkippedRequests()
     const auto served = body.find("serve_owed_cycles(rethink);", catch1 == npos ? post : catch1);
     CHECK(served != npos, "the epilogue serves the owed cycles after the try");
     // The dispatch guard gives the slot back until the post succeeded.
-    const auto guard = body.find("CycleDispatchGuard dispatch{*this, /*clean=*/false};");
+    // code_of() strips comments: the guard reads without its clean= label.
+    const auto guard = body.find("CycleDispatchGuard dispatch{*this, false};");
     const auto pool_post = body.find("boost::asio::post(m_think_pool,");
     CHECK(guard != npos && pool_post != npos && guard < pool_post, "the slot is guarded until the post");
     CHECK(body.find("dispatch.posted = true;", pool_post == npos ? 0 : pool_post) != npos,
@@ -669,7 +670,7 @@ void CleanNotifiesEveryBestChangeAndServesSkippedRequests()
 
     CHECK(body.find("if (!bch::think::acquire_clean_slot(m_think_running, m_clean_owed)) {") != npos,
           "clean takes the slot with one compare-exchange, and a lost clean is owed");
-    const auto cguard = body.find("CycleDispatchGuard dispatch{*this, /*clean=*/true};");
+    const auto cguard = body.find("CycleDispatchGuard dispatch{*this, true};");
     const auto cpost = body.find("boost::asio::post(m_think_pool,");
     CHECK(cguard != npos && cpost != npos && cguard < cpost, "the clean's flags are guarded until the post");
     CHECK(body.find("dispatch.posted = true;", cpost == npos ? 0 : cpost) != npos,
