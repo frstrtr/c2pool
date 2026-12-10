@@ -12,6 +12,7 @@
 #include <pool/node.hpp>
 #include <pool/sharechain_node.hpp>
 #include <pool/protocol.hpp>
+#include <pool/share_download.hpp>     // shared downloader helpers (build_stops)
 #include <core/message.hpp>
 #include <core/tx_advertiser.hpp>
 #include <core/reply_matcher.hpp>
@@ -25,6 +26,7 @@
 #include <chrono>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <random>
 #include <thread>
@@ -98,6 +100,9 @@ protected:
     //   IO thread writes: unique_lock(try_to_lock)       — non-blocking, queue if busy
     boost::asio::thread_pool m_think_pool{1};
     std::atomic<bool> m_think_running{false};
+    // run_think() compute phases finished (the lock released, the IO phase
+    // posted but not necessarily run).
+    std::atomic<uint64_t> m_think_computed{0};
     std::atomic<bool> m_clean_running{false};
     mutable std::shared_mutex m_tracker_mutex;
 
@@ -493,6 +498,18 @@ public:
     /// Recursively fetches parents until the chain is connected or CHAIN_LENGTH reached.
     void download_shares(peer_ptr peer, const uint256& target_hash);
 
+    /// Share-chain membership as an IO-thread handler may read it: under the
+    /// tracker lock taken with try_to_lock, never blocking. nullopt while the
+    /// compute thread holds the lock, counted in m_io_chain_busy (logged every
+    /// 100th). The compute thread, which holds the lock, reads directly.
+    std::optional<bool> io_chain_contains(const uint256& hash);
+    /// A peer's advertised best share is held: false when it is not in the
+    /// chain or the chain cannot be read now (the download path runs).
+    bool peer_best_share_held(const uint256& best);
+    /// A share reply asks for the oldest share's parent: only when the chain
+    /// can be read and lacks it. A busy tracker asks for no parent this cycle.
+    bool reply_should_ask_parent(const uint256& oldest_parent);
+
     /// The best share to build work on: think()'s best when it is verified,
     /// else the best verified head by work, else ZERO (peers connected, no
     /// verified chain yet: work never builds on a MAX_TARGET head) or the
@@ -680,6 +697,14 @@ public:
     /// Triggers immediate work update for all stratum miners.
     void set_on_best_share_changed(std::function<void()> fn) { m_on_best_share_changed = std::move(fn); }
 
+    /// Called on the IO thread, no lock held, after the share chain's depth
+    /// at the best may have changed: the best share changed (think, or a
+    /// clean pass), or a clean pass dropped tails with the best unchanged.
+    /// main_btc samples the share-version ratchet here (RatchetEntry::tick),
+    /// so a node that builds no jobs still counts the best's heights, and a
+    /// pruned chain's lowered depth is seen before the next share raises it.
+    void set_on_share_chain_sample(std::function<void()> fn) { m_on_share_chain_sample = std::move(fn); }
+
     /// Callback to get local hashrate from stratum server (H/s)
     void set_local_hashrate_fn(std::function<double()> fn) { m_local_hashrate_fn = std::move(fn); }
 
@@ -731,6 +756,7 @@ protected:
     std::map<std::string, int> m_banscores;
     std::function<void(const uint256&)> m_on_bestblock;
     std::function<void()> m_on_best_share_changed;
+    std::function<void()> m_on_share_chain_sample;
     std::function<double()> m_local_hashrate_fn;
     std::function<LocalRateStats()> m_local_rate_stats_fn;
     std::function<std::vector<std::pair<std::string, uint64_t>>()> m_current_pplns_fn;
@@ -742,6 +768,12 @@ protected:
     std::atomic<uint64_t> m_broadcast_reached_send{0};
     std::set<uint256> m_rejected_share_hashes; // shares rejected by peers — never re-broadcast
     std::set<uint256> m_downloading_shares;   // hashes currently being fetched
+    // Busy tracker counts (try_to_lock misses on the IO thread), so the cost
+    // shows as a number on a live node: a download abandoned because think()
+    // held the lock while its stops were built, and a share-chain read
+    // deferred (io_chain_contains).
+    std::atomic<uint64_t> m_stops_lock_busy{0};
+    std::atomic<uint64_t> m_io_chain_busy{0};
 
     // Serve requested ancestor shares from the persistent LevelDB store instead
     // of the hot in-memory tracker. Used by handle_get_share on the two paths
