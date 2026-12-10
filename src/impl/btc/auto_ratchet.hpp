@@ -78,6 +78,18 @@ inline constexpr int MIN_DISTINCT_ORIGINS = 2;
 // after that do. Self counts whatever the timestamp. (The DGB rule, #2614.)
 inline constexpr int64_t SHARE_TIMESTAMP_LEAD_S = 600;
 
+// The state-file field a build with this guard writes on every save
+// (MIN_DISTINCT_ORIGINS), the field DGB writes too. A file without it was
+// written before the guard: its ACTIVATED may have come from one origin, and
+// nothing after VOTING reads origins, so it would mature into CONFIRMED
+// without ever meeting the guard. Such a file loads ACTIVATED as VOTING, with
+// the activation fields and the count cleared (the ACTIVATED -> VOTING
+// transition get_share_version makes itself); the node activates again at the
+// first evaluation that sees two origins. CONFIRMED is kept: it is permanent,
+// and with a full window voting below the deactivation threshold it mints
+// the current version anyway. The load does not rewrite the file.
+inline constexpr const char* ORIGIN_GUARD_STATE_KEY = "min_distinct_origins";
+
 // live_since, kept monotone against a wall clock that is set forward after
 // the start (a host that boots with its clock behind and is corrected by NTP
 // later): the start as the wall clock now dates it (wall_now minus the steady
@@ -174,6 +186,19 @@ public:
         return state_;
     }
     int64_t target_version() const { return target_version_; }
+
+    /// The heights counted toward confirmation, and the height of the
+    /// activation (0 when not activated).
+    int32_t confirm_count() const
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        return confirm_count_;
+    }
+    int32_t activated_height() const
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        return activated_height_;
+    }
 
     /// The earliest share timestamp whose peer counts as a ratchet origin:
     /// the start plus SHARE_TIMESTAMP_LEAD_S, moved later if the wall clock
@@ -503,14 +528,32 @@ private:
             if (!f.is_open()) return;
             nlohmann::json j;
             f >> j;
-            std::string s = j.value("state", "voting");
-            if (s == "activated") state_ = RatchetState::ACTIVATED;
-            else if (s == "confirmed") state_ = RatchetState::CONFIRMED;
-            else state_ = RatchetState::VOTING;
-            activated_at_ = j.value("activated_at", int64_t(0));
-            activated_height_ = j.value("activated_height", int32_t(0));
-            confirmed_at_ = j.value("confirmed_at", int64_t(0));
-            confirm_count_ = j.value("confirm_count", int32_t(0));
+            // Every field is read before any is kept: a field that fails to
+            // read leaves the ratchet as constructed (VOTING).
+            const std::string s = j.value("state", "voting");
+            RatchetState state = RatchetState::VOTING;
+            if (s == "activated") state = RatchetState::ACTIVATED;
+            else if (s == "confirmed") state = RatchetState::CONFIRMED;
+            int64_t activated_at = j.value("activated_at", int64_t(0));
+            int32_t activated_height = j.value("activated_height", int32_t(0));
+            const int64_t confirmed_at = j.value("confirmed_at", int64_t(0));
+            int32_t confirm_count = j.value("confirm_count", int32_t(0));
+            const bool guarded = j.value(ORIGIN_GUARD_STATE_KEY, int64_t(0)) >= MIN_DISTINCT_ORIGINS;
+            if (state == RatchetState::ACTIVATED && !guarded) {
+                LOG_WARNING << "[AutoRatchet] state file written before the distinct-origin guard: "
+                            << "ACTIVATED loads as VOTING (activates again on "
+                            << MIN_DISTINCT_ORIGINS << " origins)";
+                state = RatchetState::VOTING;
+                activated_at = 0;
+                activated_height = 0;
+                confirm_count = 0;
+            }
+            state_ = state;
+            activated_at_ = activated_at;
+            activated_height_ = activated_height;
+            confirmed_at_ = confirmed_at;
+            confirm_count_ = confirm_count;
+            last_seen_height_ = 0;
             LOG_INFO << "[AutoRatchet] Loaded state: " << ratchet_state_str(state_)
                      << " (target=V" << target_version_
                      << " confirmed_at=" << confirmed_at_
@@ -535,6 +578,7 @@ private:
             j["confirmed_at"] = confirmed_at_;
             j["confirm_count"] = confirm_count_;
             j["target_version"] = target_version_;
+            j[ORIGIN_GUARD_STATE_KEY] = MIN_DISTINCT_ORIGINS;
 
             std::ofstream f(state_file_);
             f << j.dump(2);

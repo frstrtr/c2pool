@@ -19,12 +19,18 @@
 #include <impl/btc/share.hpp>
 #include <impl/btc/share_tracker.hpp>
 
+#include <nlohmann/json.hpp>
+
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
+#include <sstream>
 #include <string>
+#include <unistd.h>
 
 namespace {
 
@@ -81,6 +87,7 @@ struct Rig {
     uint32_t next = 0;
 
     explicit Rig(int64_t (*wall_clock)() = nullptr) : ratchet("", 36, wall_clock) {}
+    explicit Rig(const std::string& state_file) : ratchet(state_file, 36) {}
 
     void add(uint32_t count, const std::function<Vote(uint32_t)>& vote_of)
     {
@@ -326,4 +333,114 @@ TEST(BtcRatchetDistinctOrigin, AClockSetBackAfterTheStartLeavesLiveSince)
     EXPECT_TRUE(held(rig.verdict()));
     EXPECT_EQ(rig.ratchet.live_since(), before);
     g_wall_offset = 0;
+}
+
+// ---------------------------------------------------------------------------
+// The state file. A build with the guard writes min_distinct_origins on every
+// save; a file without it was written before the guard. Its ACTIVATED loads as
+// VOTING (the activation fields and the count cleared) and activates again
+// only on two origins; its CONFIRMED is kept. The load reads every field
+// before keeping any, and does not rewrite the file.
+// ---------------------------------------------------------------------------
+namespace {
+
+std::string state_path(const char* name)
+{
+    const char* dir = std::getenv("TMPDIR");
+    return std::string(dir ? dir : "/tmp") + "/btc_ratchet_origin_" + name + "_" +
+           std::to_string(::getpid()) + ".json";
+}
+
+std::string write_state(const char* name, const std::string& body)
+{
+    const std::string path = state_path(name);
+    std::ofstream(path) << body;
+    return path;
+}
+
+std::string read_file(const std::string& path)
+{
+    std::ifstream f(path);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+const char* kUnmarkedActivated =
+    R"({"state":"activated","activated_at":5,"activated_height":7,"confirmed_at":0,"confirm_count":9,"target_version":36})";
+const char* kMarkedActivated =
+    R"({"state":"activated","activated_at":5,"activated_height":7,"confirmed_at":0,"confirm_count":9,"target_version":36,"min_distinct_origins":2})";
+
+} // namespace
+
+TEST(BtcRatchetDistinctOrigin, AnUnmarkedActivatedFileLoadsAsVoting)
+{
+    const std::string path = write_state("unmarked_activated", kUnmarkedActivated);
+    {
+        Rig rig(path);
+        EXPECT_EQ(rig.ratchet.state(), btc::RatchetState::VOTING);
+        EXPECT_EQ(rig.ratchet.mint_version_peek(), 35);
+        EXPECT_EQ(rig.ratchet.confirm_count(), 0) << "the count is cleared";
+        EXPECT_EQ(rig.ratchet.activated_height(), 0) << "the activation is cleared";
+        EXPECT_EQ(read_file(path), kUnmarkedActivated) << "the load does not rewrite the file";
+        // A window minted here alone stays held; a peer's YES-votes activate it.
+        const uint32_t len = btc::PoolConfig::chain_length();
+        rig.add(len, [](uint32_t) { return Vote{36, kSelf}; });
+        EXPECT_TRUE(held(rig.verdict()));
+        rig.add(10, [](uint32_t) { return Vote{36, kPeerA}; });
+        EXPECT_TRUE(activated(rig.verdict()));
+    }
+    const auto saved = nlohmann::json::parse(read_file(path));
+    EXPECT_EQ(saved.value("state", std::string()), "activated");
+    EXPECT_EQ(saved.value("min_distinct_origins", 0), btc::MIN_DISTINCT_ORIGINS)
+        << "a guarded build marks every save";
+    std::remove(path.c_str());
+}
+
+TEST(BtcRatchetDistinctOrigin, AnUnmarkedConfirmedFileIsKept)
+{
+    const std::string body =
+        R"({"state":"confirmed","activated_at":5,"activated_height":7,"confirmed_at":11,"confirm_count":4,"target_version":36})";
+    const std::string path = write_state("unmarked_confirmed", body);
+    btc::AutoRatchet r(path);
+    EXPECT_EQ(r.state(), btc::RatchetState::CONFIRMED);
+    EXPECT_EQ(r.mint_version_peek(), 36);
+    EXPECT_EQ(r.confirm_count(), 4);
+    EXPECT_EQ(read_file(path), body) << "kept, not marked: the load does not rewrite the file";
+    std::remove(path.c_str());
+}
+
+TEST(BtcRatchetDistinctOrigin, AMarkedFileIsHonoured)
+{
+    {
+        const std::string path = write_state("marked_activated", kMarkedActivated);
+        btc::AutoRatchet r(path);
+        EXPECT_EQ(r.state(), btc::RatchetState::ACTIVATED);
+        EXPECT_EQ(r.mint_version_peek(), 36);
+        EXPECT_EQ(r.confirm_count(), 9);
+        EXPECT_EQ(r.activated_height(), 7);
+        std::remove(path.c_str());
+    }
+    {
+        const std::string path = write_state("marked_confirmed",
+            R"({"state":"confirmed","confirm_count":4,"target_version":36,"min_distinct_origins":2})");
+        btc::AutoRatchet r(path);
+        EXPECT_EQ(r.state(), btc::RatchetState::CONFIRMED);
+        EXPECT_EQ(r.mint_version_peek(), 36);
+        EXPECT_EQ(r.confirm_count(), 4);
+        std::remove(path.c_str());
+    }
+}
+
+// A field that fails to read leaves the ratchet as constructed: nothing of
+// the file is kept, not even its state.
+TEST(BtcRatchetDistinctOrigin, AFileWithABadFieldLoadsNothing)
+{
+    const std::string path = write_state("bad_field",
+        R"({"state":"confirmed","confirm_count":"four","target_version":36,"min_distinct_origins":2})");
+    btc::AutoRatchet r(path);
+    EXPECT_EQ(r.state(), btc::RatchetState::VOTING);
+    EXPECT_EQ(r.mint_version_peek(), 35);
+    EXPECT_EQ(r.confirm_count(), 0);
+    std::remove(path.c_str());
 }
