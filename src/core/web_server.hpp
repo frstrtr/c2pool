@@ -212,21 +212,23 @@ bool is_direct_local_request(const boost::asio::ip::address& peer,
 /// value that is not an array is walked from its top.
 ///   - The string value of an address key (addr, address, addrlocal,
 ///     addrbind, host, ip, endpoint, peer, remote) becomes its
-///     core::mask_ip_endpoint() token, a host name too.
-///   - Any other string that is an IP endpoint (an object value or an array
-///     element) becomes its token as well.
+///     core::mask_coin_peer_endpoint() token, a host name too.
+///   - Any other string that names a peer becomes its token as well, as a
+///     row, an array element or under any key: an IP endpoint, a host name
+///     with a port ("seed.example.org:9999", an onion endpoint), or an I2P
+///     host with port 0 ("<b32>.b32.i2p:0").
 ///   - Under an address key a value that is not a string (a number, an
 ///     object such as PeerEndpoint's {"host","port"}, an array) is null.
-///   - An object key that is an IP endpoint or "name:port" becomes its token.
+///   - An object key that names a peer (the same rule) becomes its token.
 ///   - "" and the literal "private" (a row with no routable address) are kept,
 ///     and so are numbers, booleans, null and other strings under other keys.
-/// NetService::to_string() writes an IPv6 peer with no brackets. With a
-/// five-digit port ("2001:db8::22:22556") or eight groups before the port it
-/// is an IP endpoint anywhere (value, array element or key) and its token is
-/// that of "[2001:db8::22]:22556". Known limit: a form that is also an IPv6
-/// literal ("2001:db8::5:9999") is read as that literal, so its token is
-/// taken over the whole string, port included; it is masked all the same,
-/// but its token is not the token of "[2001:db8::5]:9999".
+/// A token is the token of the host alone (core::mask_coin_peer_endpoint()):
+/// the port is dropped, an IP host is hashed in its canonical text and an
+/// IPv4-mapped IPv6 address as its IPv4 address, so one host has one token in
+/// every written form. NetService::to_string() writes an IPv6 peer with no
+/// brackets; "2001:db8::5:9999" and "2001:db8::22:22556" are read as
+/// "v6:port" and give the tokens of "[2001:db8::5]:9999" and
+/// "[2001:db8::22]:22556".
 void mask_coin_peer_rows(nlohmann::json& rows);
 
 /// Best-tip snapshot of the sharechain.
