@@ -43,6 +43,45 @@ namespace dgb
 using Config = core::Config<PoolConfig, CoinConfig>;
 
 struct HandleSharesData;
+
+/// Identity of the heap object a ShareType variant points at (as LTC's).
+/// Ownership is tracked by POINTER, never by hash: a duplicate share has the
+/// hash of the copy the sharechain owns but is a different allocation.
+inline const void* share_ptr_id(const ShareType& s)
+{
+    return s.invoke_const([](auto* p) { return static_cast<const void*>(p); });
+}
+
+/// Count of share objects freed as ORPHANS: deserialised shares no owner ever
+/// adopted (today: the batches dropped at MAX_PENDING_ADDS). Production code
+/// never reads it; it is what the tests assert on (as LTC's).
+inline std::atomic<std::uint64_t>& orphan_share_destroy_counter()
+{
+    static std::atomic<std::uint64_t> n{0};
+    return n;
+}
+
+/// Test probe: when set, called with the identity of each orphan share just
+/// before it is freed. Null in production. IO thread.
+inline std::atomic<void (*)(const void*)>& orphan_share_destroy_probe()
+{
+    static std::atomic<void (*)(const void*)> probe{nullptr};
+    return probe;
+}
+
+/// Free a share object its container still owns (the sharechain never took
+/// it). A null slot is skipped.
+inline void destroy_orphan_share(ShareType& s)
+{
+    const void* id = share_ptr_id(s);
+    if (id == nullptr)
+        return;
+    if (auto* probe = orphan_share_destroy_probe().load(std::memory_order_relaxed))
+        probe(id);
+    s.destroy();
+    orphan_share_destroy_counter().fetch_add(1, std::memory_order_relaxed);
+}
+
 struct ShareReplyData
 {
     std::vector<ShareType> m_items;
@@ -186,6 +225,22 @@ protected:
         NetService addr;
     };
     std::vector<PendingShareBatch> m_pending_adds;
+    // Cap on m_pending_adds (the LTC/BTC value). The queue is drained only by
+    // a cycle's IO phase, so a slow or stuck think() used to let it grow with
+    // every batch a peer sent, each holding its deserialised shares. At the
+    // cap the OLDEST queued batch is dropped for the incoming one (as LTC):
+    // the newest batches extend the current tip. A dropped share is asked for
+    // again by the next run_think() whose think() wants it (a child's missing
+    // parent): only run_think's IO phase downloads, and it runs on the next
+    // arriving batch or best-share advert; clean_tracker's inline think()
+    // discards what it wants. Under heavy inbound traffic the recovery is
+    // delayed, not stalled.
+    // The cap bounds the queue in BATCHES, not memory: one sharereply can
+    // carry about 1000 shares, and LTC's shares/bytes admission budget
+    // (ltc/ingest_budget.hpp) is not ported.
+    static constexpr size_t MAX_PENDING_ADDS = 256;
+    // Batches dropped at the cap (0 on a healthy node). IO thread.
+    uint64_t m_pending_adds_dropped = 0;
 
     // Top-5 scored heads from last think() — used by clean_tracker()
     // to protect the best chains from head pruning (p2pool node.py:363).
