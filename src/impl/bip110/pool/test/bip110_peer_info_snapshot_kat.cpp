@@ -2,7 +2,7 @@
 //
 // bip110_peer_info_snapshot_kat — the 'c2pool Nodes' card / /peer_list feed KAT.
 //
-// LIVE BUG (contabo + federation node2, 2026-09-03): under M3 flag-ON the
+// LIVE BUG (two federation nodes): under M3 flag-ON the
 // sharechain :9337 had 2 ESTABLISHED TCP connections actively syncing shares,
 // yet the dashboard 'c2pool Nodes' card showed CONNECTIONS '-' / 'No peers
 // connected' / badge 0 and Node Topology showed '0 peers'. Root cause: the web
