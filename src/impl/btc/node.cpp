@@ -2412,6 +2412,7 @@ void NodeImpl::run_think()
                          << " work refresh starting";
                 auto wr_t0 = std::chrono::steady_clock::now();
                 if (m_on_best_share_changed) m_on_best_share_changed();
+                if (m_on_share_chain_sample) m_on_share_chain_sample();
                 auto wr_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - wr_t0).count();
                 LOG_INFO << "[ASYNC-THINK] IO-phase: work refresh done in " << wr_ms << "ms";
@@ -2677,6 +2678,7 @@ void NodeImpl::clean_tracker()
       m_compute_thread_id.store(std::this_thread::get_id(), std::memory_order_relaxed);
 
       bool clean_best_changed = false;
+      bool clean_dropped_tails = false;   // Step 3 removed shares
       bool bootstrap = false;
       try {
         std::unique_lock lock(m_tracker_mutex);  // exclusive
@@ -2894,6 +2896,7 @@ void NodeImpl::clean_tracker()
                 } catch (...) {}
             }
         }
+        clean_dropped_tails = total_dropped > 0;
         if (total_dropped > 0)
             LOG_INFO << "[clean-drop-tails] dropped " << total_dropped << " shares"
                      << " chain_size=" << m_tracker.chain.size()
@@ -2986,12 +2989,17 @@ void NodeImpl::clean_tracker()
       // Lock released — post work refresh + drain to IO thread.
       // Work refresh (1-5s) runs WITHOUT any lock so shared_lock readers
       // (handle_get_share, send_shares) are never blocked.
-      boost::asio::post(*m_context, [this, clean_best_changed]() {
+      boost::asio::post(*m_context, [this, clean_best_changed, clean_dropped_tails]() {
         if (clean_best_changed && m_on_best_share_changed) {
             LOG_INFO << "[CLEAN] IO-phase: work refresh (best changed)";
             m_on_best_share_changed();
             readvertise_best_share();   // root-2: re-announce new head to peers
         }
+        // The share-chain sample: a new best, or the depth the drop left
+        // (the best unchanged, its depth lowered), which the next share's
+        // sample would otherwise never see.
+        if ((clean_best_changed || clean_dropped_tails) && m_on_share_chain_sample)
+            m_on_share_chain_sample();
         drain_pending_adds();
         m_think_running.store(false);
         m_clean_running.store(false);

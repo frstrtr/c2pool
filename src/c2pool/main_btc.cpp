@@ -53,6 +53,7 @@
 #include <impl/btc/coin/rpc_conf.hpp>   // bitcoin.conf creds for the submitblock RPC backup (ARM B, #82/#744)
 #include <impl/btc/node.hpp>
 #include <impl/btc/auto_ratchet.hpp>     // AutoRatchet V35->V36 forward-version-voting
+#include <impl/btc/ratchet_entry.hpp>    // the ratchet steps only at the best, under the tracker guard
 #include <impl/btc/share_check.hpp>      // RefHashParams + compute_ref_hash_for_work
 #include <impl/btc/share_tracker.hpp>    // get_v35_expected_payouts
 #include <impl/btc/dashboard_found_block.hpp> // btc::dashboard::row_from_won_block — a won block's own row facts
@@ -2127,6 +2128,21 @@ int main(int argc, char* argv[])
     LOG_INFO << "[AutoRatchet] Initialized: state="
              << btc::ratchet_state_str(auto_ratchet->state())
              << " target=V36 file=" << ratchet_path;
+    // Every step of the ratchet goes through this entry: at the node's best
+    // share read under the tracker guard, never at a share a caller names
+    // (impl/btc/ratchet_entry.hpp). The node samples it on a best change and
+    // after a clean pass drops tails, so the count runs without jobs too. A
+    // sample the busy tracker refuses is retried 250 ms later on this
+    // io_context (no tracker lock held there) until a step takes it.
+    auto ratchet_entry = std::make_shared<btc::RatchetEntry<btc::Node>>(
+        *p2p_node_raw, auto_ratchet,
+        [&ioc, &shutdown_initiated](std::function<void()> retry) {
+            auto t = std::make_shared<boost::asio::steady_timer>(ioc, std::chrono::milliseconds(250));
+            t->async_wait([t, retry = std::move(retry), &shutdown_initiated](const boost::system::error_code& ec) {
+                if (!ec && !shutdown_initiated) retry();
+            });
+        });
+    p2p_node_raw->set_on_share_chain_sample([ratchet_entry]() { ratchet_entry->tick(); });
 
     // Wire best-share lookup: BTCWorkSource asks via this fn to determine
     // prev_share_hash for new jobs. Returns the sharechain tip the local
@@ -2156,7 +2172,7 @@ int main(int argc, char* argv[])
     }
 
     work_source->set_pplns_fn(
-        [p2p_node_raw, auto_ratchet, ws = work_source.get()](
+        [p2p_node_raw, ratchet_entry, ws = work_source.get()](
                        const uint256& best_share_hash,
                        const uint256& block_target,
                        uint64_t subsidy,
@@ -2174,8 +2190,8 @@ int main(int argc, char* argv[])
             // Pillar 1: AutoRatchet picks the live share version from chain
             // vote state. Donation script + PPLNS formula must BOTH match it
             // (v35 flat PPLNS + P2PK donation, v36 decayed PPLNS + P2SH).
-            auto [share_version, desired_ver] =
-                auto_ratchet->get_share_version(*guard, best_share_hash);
+            // It steps at the node's best, not at the job's share.
+            auto [share_version, desired_ver] = ratchet_entry->step(guard);
             auto correct_donation = btc::PoolConfig::get_donation_script(share_version);
             ws->set_donation_script(correct_donation);
             try {
@@ -2195,7 +2211,7 @@ int main(int argc, char* argv[])
     // string create_local_share_v35 writes; nullopt when the authored share
     // is V36 (the PPLNS map above runs).
     work_source->set_v35_outputs_fn(
-        [p2p_node_raw, auto_ratchet, ws = work_source.get()](
+        [p2p_node_raw, auto_ratchet, ratchet_entry, ws = work_source.get()](
                        const uint256& prev_share_hash,
                        const uint256& block_target,
                        uint64_t subsidy,
@@ -2211,8 +2227,9 @@ int main(int argc, char* argv[])
                     throw std::runtime_error("the sharechain is busy");
                 return std::nullopt;
             }
-            auto [share_version, desired_ver] =
-                auto_ratchet->get_share_version(*guard, prev_share_hash);
+            // The version from the ratchet stepped at the node's best; the
+            // payouts below are the job's own, at prev_share_hash.
+            auto [share_version, desired_ver] = ratchet_entry->step(guard);
             if (share_version >= 36) return std::nullopt;
             btc::stratum::BTCWorkSource::V35JobOutputs out;
             out.donation_script = btc::PoolConfig::get_donation_script(share_version);
@@ -2237,7 +2254,7 @@ int main(int argc, char* argv[])
     });
 
     work_source->set_ref_hash_fn(
-        [p2p_node_raw, auto_ratchet, donation_u16, &merged_configs,
+        [p2p_node_raw, ratchet_entry, donation_u16, &merged_configs,
          ws_bits = work_source.get()](const uint256& prev_share_hash,
                        const std::vector<unsigned char>& scriptSig,
                        const std::vector<unsigned char>& payout_script,
@@ -2346,9 +2363,11 @@ int main(int argc, char* argv[])
                     // network vote state, overriding the V35 genesis defaults
                     // above once a chain exists. Done before compute_share
                     // _target so p.share_version is consistent with the rest.
+                    // The ratchet steps at the node's best (not at this job's
+                    // share); the job freezes the pair it gets (frozen_ref),
+                    // and its submit mints with that pair.
                     {
-                        auto [sv, dv] = auto_ratchet->get_share_version(
-                            tracker, prev_share_hash);
+                        auto [sv, dv] = ratchet_entry->step(guard);
                         result.share_version   = sv;
                         result.desired_version = dv;
                         p.share_version        = sv;
@@ -2590,7 +2609,7 @@ int main(int argc, char* argv[])
     //     what the coinbase OP_RETURN claims
     //   - calls tracker.add(share) — attempt_verify runs later in think()
     work_source->set_create_share_fn(
-        [p2p_node_raw, auto_ratchet, &template_capture, &merged_configs, donation_u16](const std::vector<unsigned char>& full_coinbase,
+        [p2p_node_raw, &template_capture, &merged_configs, donation_u16](const std::vector<unsigned char>& full_coinbase,
                        const std::vector<uint8_t>&        header_80b,
                        const core::stratum::JobSnapshot&  job,
                        const std::vector<unsigned char>& payout_script,
@@ -2654,13 +2673,15 @@ int main(int argc, char* argv[])
             // ── Call into btc::create_local_share ──
             // v35 path: dispatches internally based on share_version arg.
             // No merged_addrs (BTC v35 has no merged mining).
-            // Pillar 1: live share version from AutoRatchet (the EXCLUSIVE
-            // tracker lock is already held above). create_local_share
-            // dispatches on this: <=35 -> V35 gentx path, >=36 -> V36 path
-            // (P2SH donation + decayed PPLNS). This is how v36_active reaches
-            // generate_share_transaction for locally created shares.
-            auto [voted_ver, voted_desired] = auto_ratchet->get_share_version(
-                p2p_node_raw->tracker(), job.prev_share_hash);
+            // Pillar 1: the share version and vote frozen on the job when it
+            // was built (the ratchet's answer then, at the node's best).
+            // create_local_share dispatches on it: <=35 -> V35 gentx path,
+            // >=36 -> V36 path (P2SH donation + decayed PPLNS). The submit
+            // does not ask the ratchet again: had it moved since the build,
+            // a new answer would not match the coinbase the miner hashed, and
+            // a step here would feed it the job's share, not the best.
+            const int64_t  voted_ver     = job.frozen_ref.share_version;
+            const uint64_t voted_desired = job.frozen_ref.desired_version;
 
             // ── C1: fail-closed mint-freshness gate (money) ──────────────────
             // job.prev_share_hash is our best-VERIFIED tip (best_share_hash_fn →
@@ -3238,7 +3259,7 @@ int main(int argc, char* argv[])
         // full rendering additionally needs the coin-work/template feed tracked
         // as a follow-up; this setter removes the missing-function half.
         mi->set_pplns_fn(
-            [p2p_node_raw, auto_ratchet, ws = work_source.get()](
+            [p2p_node_raw, ratchet_entry, ws = work_source.get()](
                            const uint256& best_share_hash,
                            const uint256& block_target,
                            uint64_t subsidy,
@@ -3248,8 +3269,8 @@ int main(int argc, char* argv[])
                 if (!p2p_node_raw) return {};
                 auto guard = p2p_node_raw->read_tracker();
                 if (!guard) return {};
-                auto [share_version, desired_ver] =
-                    auto_ratchet->get_share_version(*guard, best_share_hash);
+                // Reads the ratchet's last answer (steps nothing on a web thread).
+                auto [share_version, desired_ver] = ratchet_entry->read();
                 (void)desired_ver;
                 auto correct_donation = btc::PoolConfig::get_donation_script(share_version);
                 ws->set_donation_script(correct_donation);
@@ -3288,7 +3309,7 @@ int main(int argc, char* argv[])
         struct LastPayouts { std::mutex m; nlohmann::json j = nlohmann::json::object(); };
         auto last_payouts = std::make_shared<LastPayouts>();
         auto current_pplns =
-            [p2p_node_raw, auto_ratchet, &header_chain, ws = work_source.get(),
+            [p2p_node_raw, ratchet_entry, &header_chain, ws = work_source.get(),
              halving = chain_params.subsidy_halving_interval, testnet, last_payouts]()
             -> nlohmann::json {
                 if (!p2p_node_raw) return nlohmann::json::object();
@@ -3309,7 +3330,8 @@ int main(int argc, char* argv[])
                 // (best_share_hash() would take the shared lock again).
                 const uint256 best = p2p_node_raw->best_share_hash(guard);
                 if (best.IsNull()) return nlohmann::json::object();
-                auto [ver, dv] = auto_ratchet->get_share_version(*guard, best);
+                // Reads the ratchet's last answer (steps nothing on a web thread).
+                auto [ver, dv] = ratchet_entry->read();
                 (void)dv;
                 auto out = btc::dashboard::pplns_payouts_current(
                     *guard, best, static_cast<int>(ver), bb,
@@ -3478,7 +3500,7 @@ int main(int argc, char* argv[])
         // <10), letting live_share_version fall back to the bogus header 36.
         // Direct tracker walk under the read guard (BTC has no StatsSkipList);
         // tip-driven cadence keeps the O(chain_length) walk off the hot path.
-        mi->set_sharechain_stats_fn([p2p_node_raw, auto_ratchet, &header_chain,
+        mi->set_sharechain_stats_fn([p2p_node_raw, ratchet_entry, &header_chain,
                                      ws = work_source.get(), mi]() -> nlohmann::json {
             static std::mutex   s_cache_mutex;
             static nlohmann::json s_last_good;
@@ -3553,7 +3575,7 @@ int main(int argc, char* argv[])
             // Live share version straight from the ratchet (ground truth for
             // rest_version_signaling's auto_ratchet block + local_stats).
             int64_t live_ver = 35;
-            { auto [lv, ldv] = auto_ratchet->get_share_version(*guard, best); live_ver = lv; }
+            { auto [lv, ldv] = ratchet_entry->read(); live_ver = lv; }   // reads, steps nothing
             if (mi) mi->set_cached_share_version(live_ver);
 
             // Coin network difficulty from the last observed BTC block target
@@ -4066,6 +4088,8 @@ int main(int argc, char* argv[])
     if (pool_late_connect) *pool_late_connect = nullptr;
     // The dashboard's best-share refresh holds `mi` too.
     if (p2p_node) p2p_node->set_on_best_share_changed(nullptr);
+    // The share-chain sample holds the ratchet entry, which holds the node.
+    if (p2p_node) p2p_node->set_on_share_chain_sample(nullptr);
     stratum_server_for_shutdown.reset();
     work_source_for_shutdown.reset();
     p2p_node.reset();

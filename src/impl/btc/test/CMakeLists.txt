@@ -49,6 +49,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         merged_spec_test.cpp
         nmc_aux_block_test.cpp
         nmc_regtest_e2e_test.cpp
+        ratchet_entry_test.cpp
         reconstruct_merkle_backstop_test.cpp
         reconstruct_test.cpp
         regtest_sharechain_isolation_test.cpp
