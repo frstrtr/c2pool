@@ -3,14 +3,16 @@
 
 // DASH v36-native MINT-side auto-ratchet of the P2P accept floor.
 //
-// FENCED / ADDITIVE / UNWIRED. This header carries NO src/ call site — the live
-// consumer (node.cpp, analogous to dgb::NodeImpl min-proto-ratchet) rides the S8
-// pool-node wire-up and is consensus-bearing, so it is surfaced separately for an
-// integrator merge tap. Landing the skeleton here de-risks that wire-up and closes
-// the single gap the #357 AutoRatchet mint-gate weighting audit found: DASH already
-// defines the WEIGHTED desired-version tally (version_negotiation.hpp
-// get_desired_version_weights) and the 60%/95% accept gates consume it, but there
-// was NO mint-side consumer that lifts MINIMUM_PROTOCOL_VERSION off the same window.
+// Pure decision functions. Caller: node.cpp NodeImpl::apply_min_protocol_ratchet
+// (analogous to dgb::NodeImpl min-proto-ratchet). It runs only on a best share of
+// share type >= 36 whose desired_version is >= 36, and reads the WEIGHTED
+// desired-version tally (version_negotiation.hpp get_desired_version_weights)
+// over the [9/10 .. 10/10] window. On the public DASH sharechain (share type 16)
+// the floor stays at the profile floor 1700. On the isolated v36 network the
+// floor starts at ISOLATED_V36_PROTOCOL_VERSION (3601), at or above the 3600
+// target, so the ratchet is latched there. Share admission does not use these
+// functions: it applies the share-type rule (share_check.hpp
+// verify_version_transition).
 //
 // v36-STANDARDIZATION (operator 3-bucket rule, bucket 2 = v36-NATIVE SHARED
 // STRUCTURE): the auto-ratchet is standardized cross-coin toward the v37 shape. It
@@ -187,7 +189,7 @@ inline uint32_t ratchet_min_protocol_version(
 // partial window it ratchets (0 >= 0), because the oracle's full-window guard lives
 // at the CALL SITE (main.py: only update when len(shares) > CHAIN_LENGTH, sampling
 // get_desired_version over [nth_parent(prev, CHAIN_LENGTH*9/10), CHAIN_LENGTH/10] --
-// the SAME window the 60% version-switch gate reads, version_negotiation.hpp). Without
+// the window version_negotiation.hpp negotiation_window describes). Without
 // this guard a fresh node (parent_height < CHAIN_LENGTH -> partial window) would
 // spuriously lift the floor and reject every legitimate peer. This function is that
 // guard: no lift until a FULL window exists behind the best share's parent, then

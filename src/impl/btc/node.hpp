@@ -777,6 +777,14 @@ public:
     /// Triggers immediate work update for all stratum miners.
     void set_on_best_share_changed(std::function<void()> fn) { m_on_best_share_changed = std::move(fn); }
 
+    /// Called on the IO thread, no lock held, after the share chain's depth
+    /// at the best may have changed: the best share changed (think, or a
+    /// clean pass), or a clean pass dropped tails with the best unchanged.
+    /// main_btc samples the share-version ratchet here (RatchetEntry::tick),
+    /// so a node that builds no jobs still counts the best's heights, and a
+    /// pruned chain's lowered depth is seen before the next share raises it.
+    void set_on_share_chain_sample(std::function<void()> fn) { m_on_share_chain_sample = std::move(fn); }
+
     /// Callback to get local hashrate from stratum server (H/s)
     void set_local_hashrate_fn(std::function<double()> fn) { m_local_hashrate_fn = std::move(fn); }
 
@@ -828,6 +836,7 @@ protected:
     std::map<std::string, int> m_banscores;
     std::function<void(const uint256&)> m_on_bestblock;
     std::function<void()> m_on_best_share_changed;
+    std::function<void()> m_on_share_chain_sample;
     std::function<double()> m_local_hashrate_fn;
     std::function<LocalRateStats()> m_local_rate_stats_fn;
     std::function<std::vector<std::pair<std::string, uint64_t>>()> m_current_pplns_fn;

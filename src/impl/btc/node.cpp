@@ -7,6 +7,7 @@
 
 #include <core/reloaded_block_flag.hpp>   // core::restore_block_flag (a reloaded share keeps its block flag)
 #include <core/common.hpp>
+#include <core/log_text.hpp>
 #include <core/hash.hpp>
 #include <core/random.hpp>
 #include <core/target_utils.hpp>
@@ -348,7 +349,7 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
                  << " says protocol version is "
                  << msg->m_version
                  << ", client version "
-                 << msg->m_subversion;
+                 << core::log_text(msg->m_subversion);
 
         if (peer->m_other_version.has_value())
         {
@@ -550,7 +551,7 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
     // acquired we must NOT release until all m_tracker.chain mutations are done:
     // the prior code released here and ran the body lock-free, letting the
     // compute-thread clean_tracker() exclusive prune (drop_tails) free chain nodes
-    // mid-mutation -> SIGSEGV (kr1z1s LTC/DGB). Released just before run_think().
+    // mid-mutation -> SIGSEGV (seen on LTC/DGB). Released just before run_think().
     std::unique_lock lock(m_tracker_mutex, std::try_to_lock);
     if (!lock.owns_lock()) {
         // ── Backpressure (V36 livelock defense-in-depth) ──────────────
@@ -830,13 +831,11 @@ std::vector<btc::ShareType> NodeImpl::handle_get_share(std::vector<uint256> hash
     parents = std::min(parents, (uint64_t)1000/hashes.size());
 
     // try_to_lock per the architectural rule (node.hpp:67) — IO thread MUST
-    // never block on m_tracker_mutex.  A blocking shared_lock here was the
-    // root cause of the periodic event-loop freeze + SIGABRT cycle on
-    // contabo (2026-04-12, -16, -19, -21, -25): when the compute thread
-    // held the exclusive lock for a long think+clean cycle on a wedged
-    // chain (~30+s), an incoming SHAREREQ on the IO thread would block
-    // here, the watchdog would fire after 30s of io_context unresponsive,
-    // and systemd would restart.
+    // never block on m_tracker_mutex. With a blocking shared_lock here, while
+    // the compute thread holds the exclusive lock for a long think+clean
+    // cycle on a wedged chain (~30+s), an incoming SHAREREQ on the IO thread
+    // would block here, the watchdog would fire after 30s of io_context
+    // unresponsive, and systemd would restart the node.
     std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);
     if (!lock.owns_lock())
     {
@@ -845,7 +844,7 @@ std::vector<btc::ShareType> NodeImpl::handle_get_share(std::vector<uint256> hash
         // large fraction of the time on a big chain under the fold self-check),
         // EVERY ancestor request got an empty "success", and a requesting
         // python p2pool peer that had us as its only/primary peer re-requested
-        // the same parent forever and never converged (kr1z1s desync, 2026-09).
+        // the same parent forever and never converged (an operator report).
         // Serve the request from the immutable LevelDB history instead — no
         // tracker lock needed. The peer gets real shares and fills its gap.
         static int defer_log = 0;
@@ -1305,7 +1304,7 @@ void NodeImpl::notify_local_share(const uint256& share_hash)
     // Both the chain.contains() read AND attempt_verify() run UNDER the tracker
     // lock (mirrors LTC f445db8e). A bare m_tracker.chain.contains() here (the
     // prior code) raced the compute-thread clean_tracker() exclusive prune freeing
-    // chain nodes -> SIGSEGV (kr1z1s LTC/DGB). try_to_lock keeps the IO thread
+    // chain nodes -> SIGSEGV (seen on LTC/DGB). try_to_lock keeps the IO thread
     // non-blocking; if think()/clean holds the lock we skip the inline verify —
     // the share is already in-chain and run_think() below will score it next cycle.
     {
@@ -2581,6 +2580,7 @@ void NodeImpl::run_think()
                          << " work refresh starting";
                 auto wr_t0 = std::chrono::steady_clock::now();
                 if (m_on_best_share_changed) m_on_best_share_changed();
+                if (m_on_share_chain_sample) m_on_share_chain_sample();
                 auto wr_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - wr_t0).count();
                 LOG_INFO << "[ASYNC-THINK] IO-phase: work refresh done in " << wr_ms << "ms";
@@ -2863,6 +2863,7 @@ void NodeImpl::clean_tracker()
       m_compute_thread_id.store(std::this_thread::get_id(), std::memory_order_relaxed);
 
       bool clean_best_changed = false;
+      bool clean_dropped_tails = false;   // Step 3 removed shares
       bool bootstrap = false;
       // The tip when this cycle took the lock, and after the last step that
       // set it. Step 1 and Step 4 both run think() and set the best share;
@@ -3060,11 +3061,11 @@ void NodeImpl::clean_tracker()
             for (const auto& aftertail : to_remove)
             {
                 try {
-                    // DIAG: contabo 2026-04-21 froze 40s inside
-                    // unordered_map::contains() on an aftertail at bucket 2332.
-                    // If we spin here again this is the last line flushed —
-                    // gives us the iter index, which aftertail triggered it,
-                    // and the queue size to correlate with the freeze.
+                    // DIAG: a per-aftertail marker flushed before the
+                    // lookups below. If a drop ever stalls inside
+                    // unordered_map::contains(), this is the last line
+                    // flushed: it gives the iter index, the aftertail and the
+                    // queue size.
                     std::fprintf(stderr,
                         "[drop-tails-PRE] iter=%d drop_idx=%zu/%zu aftertail=%.16s "
                         "chain_size=%zu\n",
@@ -3088,6 +3089,7 @@ void NodeImpl::clean_tracker()
                 } catch (...) {}
             }
         }
+        clean_dropped_tails = total_dropped > 0;
         if (total_dropped > 0)
             LOG_INFO << "[clean-drop-tails] dropped " << total_dropped << " shares"
                      << " chain_size=" << m_tracker.chain.size()
@@ -3184,7 +3186,7 @@ void NodeImpl::clean_tracker()
       // Lock released — post work refresh + drain to IO thread.
       // Work refresh (1-5s) runs WITHOUT any lock so shared_lock readers
       // (handle_get_share, send_shares) are never blocked.
-      boost::asio::post(*m_context, [this, clean_best_changed]() {
+      boost::asio::post(*m_context, [this, clean_best_changed, clean_dropped_tails]() {
         // The flags are released after the try, on every path: nothing else
         // releases a posted cycle's flags.
         try {
@@ -3197,6 +3199,11 @@ void NodeImpl::clean_tracker()
             // (run_think's IO phase): re-push the head walk.
             if (clean_best_changed)
                 readvertise_best_share();
+            // The share-chain sample: a new best, or the depth the drop left
+            // (the best unchanged, its depth lowered), which the next share's
+            // sample would otherwise never see.
+            if ((clean_best_changed || clean_dropped_tails) && m_on_share_chain_sample)
+                m_on_share_chain_sample();
             drain_pending_adds();
         } catch (const std::exception& e) {
             LOG_ERROR << "[CLEAN] IO phase failed: " << e.what();

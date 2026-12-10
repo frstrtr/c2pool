@@ -865,7 +865,7 @@ TEST(DashCoinP2PPool, stateful_request_legs_go_to_the_primary_only)
     for (int i = 1; i <= 3; ++i) before.push_back(rig.session(i)->msgs_sent);
 
     rig.client.send_getheaders(70230, {}, uint256::ZERO);
-    rig.client.send_getmnlistd(uint256::ZERO, uint256::ONE);
+    rig.client.send_getmnlistd(uint256::ZERO, uint256::ONE, dash::coin::AskPurpose::Tip);
     rig.client.send_mempool();
 
     EXPECT_EQ(rig.session(1)->msgs_sent, before[0] + 3u)
@@ -1807,7 +1807,7 @@ TEST(DashStatefulFold, fold_getmnlistd_rotates_across_archival_peers_and_skips_p
     // the live tip follower still uses — puts every ask on the primary.
     const uint64_t p1_before_pinned = rig.session(1)->msgs_sent;
     for (int i = 0; i < 3; ++i)
-        rig.client.send_getmnlistd(uint256::ZERO, hash_n(500 + i));
+        rig.client.send_getmnlistd(uint256::ZERO, hash_n(500 + i), dash::coin::AskPurpose::Tip);
     EXPECT_EQ(rig.session(1)->msgs_sent, p1_before_pinned + 3u)
         << "the pinned getmnlistd leg must still land on the primary";
 
@@ -1817,7 +1817,7 @@ TEST(DashStatefulFold, fold_getmnlistd_rotates_across_archival_peers_and_skips_p
     std::vector<uint64_t> before;
     for (int i = 1; i <= 4; ++i) before.push_back(rig.session(i)->msgs_sent);
     for (int i = 0; i < 3; ++i)
-        rig.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(9000 + i));
+        rig.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(9000 + i), dash::coin::AskPurpose::Historical);
 
     const uint64_t d1 = rig.session(1)->msgs_sent - before[0];
     const uint64_t d2 = rig.session(2)->msgs_sent - before[1];
@@ -1869,7 +1869,7 @@ TEST(DashStatefulFold, fold_getmnlistd_never_wedges_when_only_pruned_peers_exist
     std::vector<uint64_t> before{rig.session(1)->msgs_sent,
                                  rig.session(2)->msgs_sent};
     for (int i = 0; i < 4; ++i)
-        rig.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(300 + i));
+        rig.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(300 + i), dash::coin::AskPurpose::Historical);
     const uint64_t sent = (rig.session(1)->msgs_sent - before[0])
                         + (rig.session(2)->msgs_sent - before[1]);
     EXPECT_EQ(sent, 4u) << "the fold request must never be dropped even when no "
@@ -1968,10 +1968,10 @@ TEST(DashStatefulFold, stateful_getmnlistd_stall_expands_outbound_like_a_body_st
     // The fold asks peer 1 (records it as the stateful carrier), then two
     // timeout re-asks go unanswered — each strikes the carrier. Two strikes =
     // BULK_NONSERVER_STRIKE_MAX => demoted.
-    rig.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(700));   // first ask
+    rig.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(700), dash::coin::AskPurpose::Historical);   // first ask
     ASSERT_EQ(rig.client.bulk_nonserver_strikes_for_test(PoolRig::peer_key(1)), 0);
-    rig.client.send_getmnlistd_reask(uint256::ZERO, hash_n(700));      // re-ask #1
-    rig.client.send_getmnlistd_reask(uint256::ZERO, hash_n(700));      // re-ask #2
+    rig.client.send_getmnlistd_reask(uint256::ZERO, hash_n(700), dash::coin::AskPurpose::Historical);      // re-ask #1
+    rig.client.send_getmnlistd_reask(uint256::ZERO, hash_n(700), dash::coin::AskPurpose::Historical);      // re-ask #2
     EXPECT_GE(rig.client.bulk_nonserver_strikes_for_test(PoolRig::peer_key(1)), 2);
     ASSERT_TRUE(rig.client.bulk_demoted_for_test(PoolRig::peer_key(1)))
         << "a chronically-unanswered stateful carrier must demote, exactly like "
@@ -2003,9 +2003,9 @@ TEST(DashStatefulFold, stateful_getmnlistd_stall_expands_outbound_like_a_body_st
     for (int i = 2; i <= 8; ++i) red.handshake_services(i, SVC_LIMITED_ONLY);
     red.client.update_dial_targets({PoolRig::peer_addr(9), PoolRig::peer_addr(10),
                                     PoolRig::peer_addr(11), PoolRig::peer_addr(12)});
-    red.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(700));
-    red.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(700));
-    red.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(700));
+    red.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(700), dash::coin::AskPurpose::Historical);
+    red.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(700), dash::coin::AskPurpose::Historical);
+    red.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(700), dash::coin::AskPurpose::Historical);
     red.run_seconds(5);
     EXPECT_EQ(red.client.bulk_nonserver_strikes_for_test(PoolRig::peer_key(1)), 0)
         << "the plain rotating send must never strike — that is why EXPANSION "
@@ -2031,7 +2031,7 @@ TEST(DashStatefulFold, getmnlistd_reask_strikes_the_stalled_carrier)
     ASSERT_EQ(rig.client.bulk_nonserver_strikes_for_test(c1), 0);
 
     // A timeout re-ask strikes THAT carrier (it did not answer in time).
-    rig.client.send_getmnlistd_reask(uint256::ZERO, hash_n(11));
+    rig.client.send_getmnlistd_reask(uint256::ZERO, hash_n(11), dash::coin::AskPurpose::Historical);
     EXPECT_EQ(rig.client.bulk_nonserver_strikes_for_test(c1), 1)
         << "the stalled stateful carrier must be struck (dashd disconnect-on-stall)";
 
@@ -2041,7 +2041,7 @@ TEST(DashStatefulFold, getmnlistd_reask_strikes_the_stalled_carrier)
     red.handshake_services(2, SVC_FULL);
     const std::string rc = red.client.select_stateful_peer_key_for_test();
     ASSERT_FALSE(rc.empty());
-    red.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(12));
+    red.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(12), dash::coin::AskPurpose::Historical);
     EXPECT_EQ(red.client.bulk_nonserver_strikes_for_test(rc), 0)
         << "a first-ask rotating send must not demote its carrier";
 }
@@ -3185,7 +3185,7 @@ TEST(DashTipSml, tip_getmnlistd_second_ask_goes_to_a_peer_other_than_the_primary
         std::vector<uint64_t> before;
         for (int i = 1; i <= 3; ++i) before.push_back(rig.session(i)->msgs_sent);
         const uint256 tip = hash_n(7200 + round);
-        rig.client.send_getmnlistd(base, tip);
+        rig.client.send_getmnlistd(base, tip, dash::coin::AskPurpose::Tip);
         const std::string second = rig.client.send_getmnlistd_second(base, tip);
 
         EXPECT_EQ(rig.session(1)->msgs_sent - before[0], 1u)
@@ -3269,9 +3269,231 @@ TEST(DashTipSml, reask_strikes_the_fold_carrier_not_the_second_tip_peer)
     ASSERT_FALSE(y.empty());
     ASSERT_NE(x, y);
 
-    rig.client.send_getmnlistd_reask(hash_n(7700), hash_n(7702));
+    rig.client.send_getmnlistd_reask(hash_n(7700), hash_n(7702), dash::coin::AskPurpose::Tip);
     EXPECT_EQ(rig.client.bulk_nonserver_strikes_for_test(x), 1)
         << "the silent fold carrier is the one struck";
     EXPECT_EQ(rig.client.bulk_nonserver_strikes_for_test(y), 0)
         << "the second tip peer must not be struck for the fold's silence";
+}
+
+// Only a getmnlistd sent for the tip feed (AskPurpose::Tip) is recorded in
+// the tip ask book. A historical ask (member-set, fold or anchor snapshot) is
+// written to the peer and not recorded, through every send function.
+TEST(DashTipSml, only_tip_getmnlistd_asks_enter_the_tip_ask_book)
+{
+    using dash::coin::AskPurpose;
+    PoolRig rig;
+    rig.handshake_services(1, SVC_FULL);   // primary
+    rig.handshake_services(2, SVC_FULL);
+    rig.handshake_services(3, SVC_FULL);
+    const auto sent = [&] {
+        uint64_t n = 0;
+        for (int i = 1; i <= 3; ++i) n += rig.session(i)->msgs_sent;
+        return n;
+    };
+    const auto& book = rig.client.tip_ask_book();
+    ASSERT_EQ(book.ask_count(), 0u);
+
+    uint64_t before = sent();
+    rig.client.send_getmnlistd(uint256::ZERO, hash_n(7801), AskPurpose::Historical);
+    rig.client.send_getmnlistd_rotating(uint256::ZERO, hash_n(7802), AskPurpose::Historical);
+    rig.client.send_getmnlistd_reask(uint256::ZERO, hash_n(7802), AskPurpose::Historical);
+    EXPECT_GE(sent() - before, 3u) << "the three historical asks were written";
+    EXPECT_EQ(book.ask_count(), 0u) << "a historical ask is not a tip ask";
+
+    before = sent();
+    const uint256 base = hash_n(7810);
+    rig.client.send_getmnlistd(base, hash_n(7811), AskPurpose::Tip);
+    EXPECT_TRUE(book.has_ask(hash_n(7811), PoolRig::peer_key(1)))
+        << "the tip ask to the primary is recorded";
+    const std::string second = rig.client.send_getmnlistd_second(base, hash_n(7811));
+    ASSERT_FALSE(second.empty());
+    EXPECT_TRUE(book.has_ask(hash_n(7811), second)) << "the second tip ask is recorded";
+    rig.client.send_getmnlistd_rotating(base, hash_n(7812), AskPurpose::Tip);
+    rig.client.send_getmnlistd_reask(base, hash_n(7813), AskPurpose::Tip);
+    rig.client.send_getmnlistd_reask_refused(base, hash_n(7814), PoolRig::peer_key(2));
+    EXPECT_GE(sent() - before, 5u);
+    EXPECT_EQ(book.ask_count(), 5u) << "every tip ask is recorded";
+    EXPECT_EQ(book.target_count(), 4u);
+}
+
+// A historical ask answered twice by the peer that was asked. The consumer
+// claims the first reply and drops its await (as the quorum member source
+// does), so the second copy reaches the tip feed. It arrives there as not
+// solicited: the historical ask was never a tip ask. A tip ask is the
+// control: its first reply is solicited, a second copy is not.
+TEST(DashTipSml, second_copy_of_a_historical_reply_is_unsolicited_on_the_tip_feed)
+{
+    using dash::coin::AskPurpose;
+    using dash::coin::vendor::CSimplifiedMNListDiff;
+    PoolRig rig;
+    rig.handshake_services(1, SVC_FULL);   // primary
+    rig.handshake_services(2, SVC_FULL);
+
+    const uint256 old_block = hash_n(7820);
+    bool awaiting = true;
+    rig.client.add_historical_mnlistdiff_filter(
+        [&](const CSimplifiedMNListDiff& d) {
+            if (!awaiting || d.blockHash != old_block) return false;
+            awaiting = false;
+            return true;
+        });
+    std::vector<dash::coin::TipDiffContext> fed;
+    rig.coin_state.new_mnlistdiff.subscribe(
+        [&](const CSimplifiedMNListDiff&) {
+            fed.push_back(rig.client.current_tip_diff_context());
+        });
+
+    const uint64_t p1 = rig.session(1)->msgs_sent;
+    rig.client.send_getmnlistd(uint256::ZERO, old_block, AskPurpose::Historical);
+    ASSERT_EQ(rig.session(1)->msgs_sent, p1 + 1u) << "the ask went to the primary";
+    EXPECT_EQ(rig.client.tip_ask_book().ask_count(), 0u);
+
+    CSimplifiedMNListDiff reply;   // ZERO base
+    reply.blockHash = old_block;
+    rig.deliver(1, p2p::message_mnlistdiff::make_raw(reply));
+    EXPECT_FALSE(awaiting) << "the historical consumer claimed the first reply";
+    EXPECT_TRUE(fed.empty()) << "a claimed reply does not reach the tip feed";
+    rig.deliver(1, p2p::message_mnlistdiff::make_raw(reply));
+    ASSERT_EQ(fed.size(), 1u) << "the second copy reaches the tip feed";
+    EXPECT_EQ(fed[0].peer_key, PoolRig::peer_key(1));
+    EXPECT_FALSE(fed[0].solicited) << "a historical ask does not make a tip diff solicited";
+
+    const uint256 tip = hash_n(7821);
+    rig.client.send_getmnlistd(uint256::ZERO, tip, AskPurpose::Tip);
+    CSimplifiedMNListDiff tip_reply;
+    tip_reply.blockHash = tip;
+    rig.deliver(1, p2p::message_mnlistdiff::make_raw(tip_reply));
+    rig.deliver(1, p2p::message_mnlistdiff::make_raw(tip_reply));
+    ASSERT_EQ(fed.size(), 3u);
+    EXPECT_TRUE(fed[1].solicited) << "the reply to a tip ask is solicited";
+    EXPECT_FALSE(fed[2].solicited) << "one ask covers one reply";
+}
+
+namespace {
+
+// Puts the process-wide K-carrier fan-out flag and width
+// (fresh_datum_race_enabled / fresh_datum_race_k) and the getmnlistd tracker
+// flag back as they were when the test ends.
+struct GetmnlistdFlagsGuard
+{
+    bool fanout  = dash::coin::fresh_datum_race_enabled();
+    int  k       = dash::coin::fresh_datum_race_k();
+    bool tracker = dash::coin::embedded_getmnlistd_tracker_enabled();
+    ~GetmnlistdFlagsGuard()
+    {
+        dash::coin::set_fresh_datum_race_enabled(fanout);
+        dash::coin::set_fresh_datum_race_k(k);
+        dash::coin::set_embedded_getmnlistd_tracker_enabled(tracker);
+    }
+};
+
+// Full attach + version/verack for a peer at `addr`, advertising SVC_FULL.
+void handshake_full_at(PoolRig& rig, const NetService& addr)
+{
+    rig.client.attach_peer_for_test(addr);
+    rig.client.handle(rig.version_msg(1000, "/Dash Core:21.1.0/", SVC_FULL), addr);
+    rig.client.handle(p2p::message_verack::make_raw(), addr);
+}
+
+uint64_t msgs_sent_to(const PoolRig& rig, const std::vector<std::string>& keys)
+{
+    uint64_t n = 0;
+    for (const auto& key : keys)
+        if (const PeerSession* s = rig.client.peer_session(key)) n += s->msgs_sent;
+    return n;
+}
+
+} // namespace
+
+// The two re-ask send paths other than the single rotating carrier record a
+// Tip ask for every carrier they write to, and nothing for a historical
+// re-ask:
+//   * the K-carrier fan-out (race_getmnlistd; fresh_datum_race_enabled on,
+//     K = 2), three peers in three /16 groups: every re-ask goes to two of
+//     them;
+//   * the slot tracker (reask_via_tracker; tracker flag on, fan-out off, so
+//     K = 1): every re-ask goes to one capable peer.
+TEST(DashTipSml, fanout_and_tracker_reasks_record_tip_asks_only)
+{
+    using dash::coin::AskPurpose;
+    GetmnlistdFlagsGuard flags;
+    {   // K-carrier fan-out
+        PoolRig rig;
+        const std::vector<NetService> addrs{PoolRig::peer_addr(1),
+                                            NetService{std::string("198.51.100.1"), 19999},
+                                            NetService{std::string("203.0.113.1"), 19999}};
+        std::vector<std::string> keys;
+        for (const auto& a : addrs) {
+            handshake_full_at(rig, a);
+            keys.push_back(a.to_string());
+        }
+        ASSERT_EQ(rig.client.handshaked_peer_count(), 3u);
+        dash::coin::set_fresh_datum_race_enabled(true);
+        dash::coin::set_fresh_datum_race_k(2);
+        ASSERT_EQ(dash::coin::fresh_datum_race_width(), 2);
+        const auto& book = rig.client.tip_ask_book();
+
+        uint64_t before = msgs_sent_to(rig, keys);
+        rig.client.send_getmnlistd_reask(uint256::ZERO, hash_n(7850), AskPurpose::Historical);
+        EXPECT_EQ(msgs_sent_to(rig, keys) - before, 2u)
+            << "the historical re-ask goes to two peers";
+        EXPECT_EQ(book.ask_count(), 0u) << "a historical re-ask is not a tip ask";
+
+        const uint256 base = hash_n(7851);
+        before = msgs_sent_to(rig, keys);
+        rig.client.send_getmnlistd_reask(base, hash_n(7852), AskPurpose::Tip);
+        rig.client.send_getmnlistd_reask_refused(base, hash_n(7853), std::string());
+        EXPECT_EQ(msgs_sent_to(rig, keys) - before, 4u)
+            << "each tip re-ask goes to two peers";
+        EXPECT_EQ(book.ask_count(), 4u) << "every tip ask of the fan-out is recorded";
+        EXPECT_EQ(book.target_count(), 2u);
+        size_t asked = 0;
+        for (const auto& key : keys) asked += book.has_ask(hash_n(7852), key) ? 1u : 0u;
+        EXPECT_EQ(asked, 2u);
+    }
+    for (const AskPurpose purpose : {AskPurpose::Historical, AskPurpose::Tip}) {
+        SCOPED_TRACE(purpose == AskPurpose::Tip ? "tracker, tip re-ask"
+                                                : "tracker, historical re-ask");
+        PoolRig rig;
+        rig.handshake_services(1, SVC_FULL);   // primary
+        rig.handshake_services(2, SVC_FULL);
+        rig.handshake_services(3, SVC_FULL);
+        dash::coin::set_fresh_datum_race_enabled(false);
+        dash::coin::set_embedded_getmnlistd_tracker_enabled(true);
+        ASSERT_EQ(dash::coin::fresh_datum_race_width(), 1);
+        const std::vector<std::string> keys{PoolRig::peer_key(1), PoolRig::peer_key(2),
+                                            PoolRig::peer_key(3)};
+        const uint64_t before = msgs_sent_to(rig, keys);
+        rig.client.send_getmnlistd_reask(hash_n(7860), hash_n(7861), purpose);
+        EXPECT_EQ(msgs_sent_to(rig, keys) - before, 1u) << "the tracker asks one capable peer";
+        EXPECT_EQ(rig.client.tip_ask_book().ask_count(), purpose == AskPurpose::Tip ? 1u : 0u);
+        dash::coin::set_embedded_getmnlistd_tracker_enabled(false);
+    }
+}
+
+// The refusal re-ask strikes the peer whose reply was refused (the key the
+// maintainer passes), not the last stateful carrier. An empty key strikes
+// nobody.
+TEST(DashTipSml, refusal_reask_strikes_the_refused_peer_not_the_last_carrier)
+{
+    PoolRig rig;
+    rig.handshake_services(1, SVC_FULL);   // primary
+    rig.handshake_services(2, SVC_FULL);
+    rig.handshake_services(3, SVC_FULL);
+
+    rig.client.send_getmnlistd_reask_refused(hash_n(7870), hash_n(7871), std::string());
+    for (int i = 1; i <= 3; ++i)
+        EXPECT_EQ(rig.client.bulk_nonserver_strikes_for_test(PoolRig::peer_key(i)), 0)
+            << "an empty key strikes nobody (peer " << i << ")";
+
+    const std::string last = rig.client.select_stateful_peer_key_for_test();
+    ASSERT_FALSE(last.empty());
+    const std::string refused =
+        last == PoolRig::peer_key(2) ? PoolRig::peer_key(3) : PoolRig::peer_key(2);
+    rig.client.send_getmnlistd_reask_refused(hash_n(7870), hash_n(7872), refused);
+    EXPECT_EQ(rig.client.bulk_nonserver_strikes_for_test(refused), 1)
+        << "the peer whose reply was refused is struck";
+    EXPECT_EQ(rig.client.bulk_nonserver_strikes_for_test(last), 0)
+        << "the last stateful carrier is not struck for another peer's reply";
 }
