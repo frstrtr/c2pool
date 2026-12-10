@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // #920 distinct-origin precondition for the DGB AutoRatchet
 // (auto_ratchet_origin.hpp, the VOTING -> ACTIVATED gate in auto_ratchet.hpp).
-// Built into dgb_auto_ratchet_sim_test.
+// Built into dgb_auto_ratchet_sim_test, which passes DGB_NODE_SRC (node.cpp)
+// for the LevelDB reload marker pin.
 //
 // The chain cases run AutoRatchet::get_share_version on a real ShareTracker
 // holding a full testnet window (CHAIN_LENGTH 400) of shares, each with a
@@ -21,6 +22,7 @@
 #include <core/netaddress.hpp>
 #include <core/uint256.hpp>
 
+#include <boost/asio/ip/address.hpp>
 #include <nlohmann/json.hpp>
 
 #include <chrono>
@@ -28,9 +30,14 @@
 #include <cstdio>
 #include <fstream>
 #include <functional>
+#include <sstream>
 #include <string>
 #include <unistd.h>
 #include <vector>
+
+#ifndef DGB_NODE_SRC
+#error "DGB_NODE_SRC (path of src/impl/dgb/node.cpp) is not defined"
+#endif
 
 namespace {
 
@@ -43,6 +50,10 @@ const NetService RESTORED = dgb::restored_share_origin();  // LevelDB reload
 const NetService PEER_A{"203.0.113.7", 5024};
 const NetService PEER_A_PORT2{"203.0.113.7", 51234};
 const NetService PEER_B{"198.51.100.9", 5024};
+// Peers as the socket gives them (NetService of the remote endpoint): an IPv6
+// peer, and PEER_A's host reaching the dual-stack listener as IPv4-mapped.
+const NetService PEER_V6{boost::asio::ip::make_address("2001:db8::7"), 5024};
+const NetService PEER_A_MAPPED{boost::asio::ip::make_address("::ffff:203.0.113.7"), 40001};
 
 int64_t now_s()
 {
@@ -260,6 +271,69 @@ TEST(DgbYesVoteOrigins, RestoredOnlyIsZeroOrigins)
     EXPECT_EQ(o.count(), 1);
 }
 
+// The LevelDB reload in node.cpp stamps every share it restores with
+// restored_share_origin(): each dgb::load_share call in load_persisted_shares
+// passes it as the peer_addr. A plain self NetService there would make every
+// restored share a self origin again.
+TEST(DgbYesVoteOrigins, LevelDbReloadStampsTheRestoredMarker)
+{
+    std::ifstream f(DGB_NODE_SRC);
+    ASSERT_TRUE(f.good()) << DGB_NODE_SRC;
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string src = ss.str();
+
+    const auto begin = src.find("\nvoid NodeImpl::load_persisted_shares()\n");
+    ASSERT_NE(begin, std::string::npos);
+    const auto end = src.find("\n}\n", begin);
+    ASSERT_NE(end, std::string::npos);
+    std::string body;
+    for (char c : src.substr(begin, end - begin))
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r')
+            body += c;
+
+    const std::string call = "dgb::load_share(";
+    int calls = 0;
+    for (auto at = body.find(call); at != std::string::npos; at = body.find(call, at + 1)) {
+        ++calls;
+        int depth = 0;
+        auto close = at + call.size() - 1;
+        for (; close < body.size(); ++close) {
+            if (body[close] == '(')
+                ++depth;
+            else if (body[close] == ')' && --depth == 0)
+                break;
+        }
+        ASSERT_LT(close, body.size());
+        const std::string args = body.substr(at, close + 1 - at);
+        const std::string last = ",dgb::restored_share_origin())";
+        EXPECT_TRUE(args.size() > last.size() &&
+                    args.compare(args.size() - last.size(), last.size(), last) == 0)
+            << args;
+    }
+    EXPECT_GE(calls, 1);
+}
+
+// Keys are address strings as the endpoint gives them: an IPv6 peer is an
+// origin, one host seen over IPv4 and over IPv6 is two (two addresses), and
+// an IPv4 peer on the dual-stack listener, IPv4-mapped, is keyed by its IPv4
+// address and counts once.
+TEST(DgbYesVoteOrigins, PeerKeysAreAddressStrings)
+{
+    EXPECT_EQ(PEER_V6.address(), "2001:db8::7");
+    EXPECT_EQ(PEER_A_MAPPED.address(), PEER_A.address());
+    EXPECT_FALSE(dgb::is_self_origin(PEER_V6));
+    EXPECT_FALSE(dgb::is_restored_origin(PEER_V6));
+
+    dgb::YesVoteOrigins o(100);
+    o.add(PEER_V6, 200);
+    EXPECT_EQ(o.count(), 1);
+    o.add(PEER_A, 200);
+    EXPECT_EQ(o.count(), 2);
+    o.add(PEER_A_MAPPED, 200);
+    EXPECT_EQ(o.count(), 2);
+}
+
 TEST(DgbYesVoteOrigins, PeerIsKeyedByIpNotPort)
 {
     dgb::YesVoteOrigins o(100);
@@ -467,6 +541,40 @@ TEST_F(DgbRatchetOrigin, TwoPeersActivate)
 {
     const uint256 tip = build_window([](int i) {
         return Vote{TARGET, (i % 2) ? PEER_B : PEER_A};
+    });
+    expect_activated(run(tip));
+}
+
+// Restored shares add no origin but keep their weight in the 95% vote: here
+// they are 80% of the YES-votes, and self plus one live peer are the origins.
+TEST_F(DgbRatchetOrigin, RestoredVotesCountInTheVoteGate)
+{
+    const uint256 tip = build_window([](int i) {
+        switch (i % 10) {
+        case 0:  return Vote{TARGET, PEER_A};
+        case 5:  return Vote{TARGET, SELF_DEFAULT};
+        default: return Vote{TARGET, RESTORED, EARLIER};
+        }
+    });
+    expect_activated(run(tip));
+}
+
+// A vote above the target (37 while the target is 36) is a YES-vote and its
+// sender an origin: the YES test is desired_version >= the target.
+TEST_F(DgbRatchetOrigin, VoteAboveTheTargetIsAYesVoteAndAnOrigin)
+{
+    const uint256 tip = build_window([](int i) {
+        return (i % 2) ? Vote{TARGET, SELF_DEFAULT} : Vote{TARGET + 1, PEER_A};
+    });
+    expect_activated(run(tip));
+}
+
+// An IPv6 peer is an origin, and one host seen over IPv4 and over IPv6 is two
+// origins: the key is the address string.
+TEST_F(DgbRatchetOrigin, SameHostOverIpv4AndIpv6IsTwoOrigins)
+{
+    const uint256 tip = build_window([](int i) {
+        return Vote{TARGET, (i % 2) ? PEER_V6 : PEER_A};
     });
     expect_activated(run(tip));
 }

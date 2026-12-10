@@ -19,20 +19,25 @@
 //    whose port is never 0.
 //  - A share restored from LevelDB at startup adds no origin, neither self nor
 //    a peer. node.cpp loads it with restored_share_origin() (port 0, address
-//    RESTORED_SHARE_ADDRESS). DGB stores only the shares it received from a
-//    peer (node.cpp processing_shares), never one it minted, so every
-//    restored share arrived from another node; the address it arrived from
-//    was not stored. Counted as self, they would be an origin that nothing in
-//    this run has shown: after a restart, a node whose window holds YES-votes
-//    from one peer only would count 2 origins (the restored shares as self,
-//    plus that peer's new shares) and activate, where before the restart the
-//    same window held it in VOTING. The restored shares still count in the
-//    95% vote.
+//    "database"). DGB stores only the shares it received from a peer
+//    (node.cpp processing_shares), never one it minted, so every restored
+//    share arrived from another node; the address it arrived from was not
+//    stored. Counted as self, they would be an origin that nothing in this
+//    run has shown: after a restart, a node whose window holds YES-votes from
+//    one peer only would count 2 origins (the restored shares as self, plus
+//    that peer's new shares) and activate, where before the restart the same
+//    window held it in VOTING. The restored shares still count in the 95%
+//    vote.
 //  - Each other origin is one peer IP address. The port is not part of the key,
-//    so a peer that reconnects from a new port counts once.
+//    so a peer that reconnects from a new port counts once. The key is the
+//    address string the connection's endpoint gives: an IPv6 peer is an
+//    origin; one host seen over IPv4 and over IPv6 is two origins (two
+//    addresses); an IPv4 peer that reaches the dual-stack listener as an
+//    IPv4-mapped IPv6 address is keyed by its IPv4 address (NetAddress).
 //  - Only YES-votes count, the same set the 95% gate counts (desired_version >=
 //    the target): a peer on the chain that votes for something else is not an
-//    origin of the supermajority.
+//    origin of the supermajority. A vote above the target (37 while the target
+//    is 36) is a YES-vote, and its sender an origin.
 //  - A peer origin counts only for a share stamped at or after live_since:
 //    this process's start plus SHARE_TIMESTAMP_LEAD_S, the most a share's
 //    timestamp may run ahead of the clock (share_check.hpp:1784). DGB stores
@@ -86,20 +91,17 @@ inline int64_t advance_live_since(int64_t current, int64_t wall_now, int64_t ste
     return dated > current ? dated : current;
 }
 
-// The peer_addr of a share restored from LevelDB at startup: node.cpp passes
-// restored_share_origin() to load_share, so the loader and the origin rule
-// read the same value. NetService keeps the address string as given.
-inline constexpr const char* RESTORED_SHARE_ADDRESS = "database";
-
+// The one marker of a share restored from LevelDB at startup: node.cpp
+// (load_persisted_shares) passes it to load_share as the share's peer_addr,
+// and the origin rule compares against it, so both read the same value.
 inline NetService restored_share_origin()
 {
-    return NetService{RESTORED_SHARE_ADDRESS, 0};
+    return NetService{"database", 0};
 }
 
-// Restored from LevelDB at startup: port 0 and the restored address.
 inline bool is_restored_origin(const NetService& peer_addr)
 {
-    return peer_addr.port() == 0 && peer_addr.address() == RESTORED_SHARE_ADDRESS;
+    return peer_addr == restored_share_origin();
 }
 
 // Minted here: port 0 (not received from a peer) and not restored.
