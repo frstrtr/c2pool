@@ -247,7 +247,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
              << " submitblock fallback). Structural broadcaster-gate criterion-C"
              << " satisfied; live VM300 e2e is the behavioural half.";
 
-    // 5b: SHARECHAIN LISTENER + OUTBOUND DIAL (contabo BCH revival FIX).
+    // 5b: SHARECHAIN LISTENER + OUTBOUND DIAL (sharechain bootstrap fix).
     // Until now this entrypoint stood up NO sharechain listener and NEVER called
     // start_outbound_connections(), so the node had 0 sharechain peers forever
     // (no :9349 LISTEN, addrs never dialed). Bind the pool P2P listener on
@@ -960,7 +960,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         mi->set_p2p_port(PoolConfig::P2P_PORT);
 
         // Cross-coin dashboard parity: serve the shared refined web-static
-        // dashboard over --http (bch.voidbind, same UI as LTC/DASH). This lane
+        // dashboard over --http (same UI as LTC/DASH). This lane
         // passes a NULL IMiningNode, so refresh_work() never fills
         // m_cached_template and the readiness gate (http_session.cpp) would
         // redirect every .html to loading.html forever; mark the dashboard
