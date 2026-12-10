@@ -520,12 +520,14 @@ if (BUILD_TESTING AND GTest_FOUND)
 
     # test_dash_round_segment_wiring.cpp: the round segment of each DASH found
     # block (#1830, impl/dash/round_segment_wiring.hpp). A record site only
-    # posts a task; the task walks under the tracker's read guard and writes
-    # after releasing it; a busy tracker and a win's share not held yet are
-    # tried again by a timer; a block without a share has no finder; every
-    # reported block gets a segment. REAL NodeImpl, share chain and LevelDB;
-    # the two record sites of main_dash.cpp through C2POOL_IMPL_DIR. Same
-    # harness and link set; folded in for the same reason.
+    # reports to the lane's ordered round-record queue; the queue's drain
+    # walks the reports oldest first under the tracker's read guard and
+    # writes after releasing it; a busy tracker and a win's share not held
+    # yet are tried again by a timer; a block without a share has no finder;
+    # every reported block gets a segment. REAL NodeImpl, share chain and
+    # LevelDB; the record sites, the queue and the shutdown drain of
+    # main_dash.cpp through C2POOL_IMPL_DIR. Same harness and link set;
+    # folded in for the same reason.
     target_sources(test_dash_node PRIVATE test_dash_round_segment_wiring.cpp)
     target_compile_definitions(test_dash_node PRIVATE
         C2POOL_IMPL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../src/impl")
