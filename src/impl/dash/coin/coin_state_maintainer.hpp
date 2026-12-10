@@ -683,7 +683,7 @@ public:
         if (m_have_mn && m_have_mn_sml) {
             const uint32_t vh = m_sml_current_height ? m_sml_current_height
                                                      : as_of_height;
-            // ── FRESHNESS GATE (contabo, 2026-08-05, h=2516956) ───────────
+            // ── FRESHNESS GATE (canary node, 2026-08-05, h=2516956) ───────
             // An SML OLDER than the snapshot cannot speak to the snapshot's
             // height. The snapshot already reflects every ban and revive up
             // to as_of_height; an older attestation can only undo them.
@@ -2189,7 +2189,7 @@ private:
         // anti-mint latch below refuses to SERVE, but which was still being
         // COMPUTED, and whose mismatch was then reported as a divergence.
         //
-        // MEASURED, three independent runs (contabo soaks 0803c/d/e, started at
+        // MEASURED, three independent runs (canary soaks 0803c/d/e, started at
         // tips 2515478/2515518/2515558, identical heights every time). In the
         // pure-daemonless posture nothing seeds this machine until
         // MnCheckpointLane publishes. Meanwhile the lane's own request_window()
