@@ -3,9 +3,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # collision with src/impl/ltc/test (both subdirs build in the same tree).
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     add_executable(btc_share_test
+        auto_ratchet_origin_test.cpp
         auto_ratchet_sim_test.cpp
         aux_pre36_parent_key_test.cpp
         aux_witness_commitment_test.cpp
+        best_share_hash_lock_test.cpp
         bip34_height_push_test.cpp
         block_assembly_test.cpp
         block_body_check_test.cpp
@@ -23,6 +25,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         dashboard_pplns_current_test.cpp
         dashboard_sharechain_test.cpp
         explorer_api_test.cpp
+        explorer_self_addresses_test.cpp
         f10b_version_punish_removal_test.cpp
         f11_donation_invariance_test.cpp
         finder_fee_integer_exact_test.cpp
@@ -37,6 +40,8 @@ if (BUILD_TESTING AND GTest_FOUND)
         gentx_unpack_test.cpp
         header_source_step_test.cpp
         idle_progress_gate_test.cpp
+        io_tracker_reads_test.cpp
+        think_slot_test.cpp
         known_txs_retention_test.cpp
         legacy_addrme_self_probe_test.cpp
         listen_port_guard_test.cpp   # #925 (b): addrme only from a bound listener
@@ -47,6 +52,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         merged_spec_test.cpp
         nmc_aux_block_test.cpp
         nmc_regtest_e2e_test.cpp
+        ratchet_entry_test.cpp
         reconstruct_merkle_backstop_test.cpp
         reconstruct_test.cpp
         regtest_sharechain_isolation_test.cpp
@@ -82,6 +88,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         version_follow_test.cpp
         job_guards_test.cpp
         job_snapshot_header_test.cpp
+        job_merkle_check_test.cpp
         template_finality_test.cpp
         web_stratum_once_test.cpp
         won_share_dualpath_test.cpp
@@ -109,6 +116,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     target_compile_definitions(btc_share_test PRIVATE
         EXPLORER_PY_SRC="${CMAKE_SOURCE_DIR}/explorer/explorer.py"
         HTTP_SESSION_SRC="${CMAKE_SOURCE_DIR}/src/core/http_session.cpp")
+    # best_share_hash_lock_test.cpp: NodeImpl::best_share_hash() reads the
+    # tracker under the reader discipline (direct on the compute thread, a
+    # shared try-lock elsewhere, the published verified best while busy, the
+    # caller's guard when it holds one), driven on a REAL btc::NodeImpl
+    # against a compute thread moving the best share (the LTC lane's #2150).
     # btc_stratum: won_block_mints_share_test.cpp (#887) constructs a live
     # BTCWorkSource and drives mining_submit. FOLDED into this EXISTING
     # allowlisted target rather than a new add_executable -- a new one would

@@ -19,6 +19,10 @@
 //   (c) feerate fee * 1000 / vsize >= min_feerate_sat_per_kvb;
 //   (d) no witness when the coinbase carries no witness commitment;
 //   (e) IsFinalTx at height h with the tip's median time past (BIP113);
+//   (e2) params.tx_eligible accepts the wtxid of the pool's copy (the
+//       announce quorum: a tx announced by at least 2 peers in distinct
+//       netgroups, keyed by wtxid); refused or no hook: "not-quorum",
+//       counted in MempoolBody::quorum_refused;
 //   (f) every input is a coin of the view below height h, or an output of a
 //       tx selected earlier in this body; an input of an in-pool parent that
 //       is unpriced or not selected excludes the tx; an outpoint spent by an
@@ -244,6 +248,19 @@ inline std::optional<int64_t> tx_sigop_cost(const MutableTransaction& tx,
 
 // ─── The selector ───────────────────────────────────────────────────────────
 
+/// Whether a tx may enter the body: the announce quorum (the tx was announced
+/// by at least 2 peers in distinct netgroups), keyed by wtxid. Its argument
+/// is the wtxid of the copy the pool holds (the txid when it carries no
+/// witness). False: the tx is left out as "not-quorum".
+using MempoolTxEligibleFn = std::function<bool(const uint256& wtxid)>;
+
+/// The eligibility hook until the announce-quorum helper is wired: it refuses
+/// every tx; a body built with it holds none.
+inline MempoolTxEligibleFn announce_quorum_unwired()
+{
+    return [](const uint256&) { return false; };
+}
+
 struct MempoolBodyParams {
     uint32_t  height = 0;          // the block's height h (tip + 1)
     int64_t   tip_mtp = 0;         // median time past of the tip: the BIP113 lock-time cutoff
@@ -253,6 +270,9 @@ struct MempoolBodyParams {
     /// src/policy/policy.h: `static const unsigned int DEFAULT_BLOCK_MIN_TX_FEE
     /// = 100000;` (sat/kvB), BlockAssembler's blockMinFeeRate.
     uint64_t  min_feerate_sat_per_kvb = 100000;
+    /// Check (e2), asked once per candidate that passed (a)-(e), with the
+    /// pool copy's wtxid; empty: every tx is refused ("not-quorum").
+    MempoolTxEligibleFn tx_eligible;
 };
 
 struct MempoolBodyExclusion {
@@ -265,6 +285,7 @@ struct MempoolBody {
     uint64_t total_fees = 0;                      // Σ JobTx.fee over body.txs
     std::vector<MempoolBodyExclusion> excluded;   // every snapshot entry and stub not in the body
     uint64_t evaluations = 0;                     // candidates checked against the body, each at most once
+    uint64_t quorum_refused = 0;                  // candidates tx_eligible refused ("not-quorum")
 };
 
 /// The coin an outpoint holds in the view at the tip (value, scriptPubKey,
@@ -376,6 +397,19 @@ inline MempoolBody select_mempool_body(const MempoolSnapshot& snapshot,
 
         // (e) IsFinalTx at h with the tip's median time past.
         if (!is_final_tx(tx, block.height, block.mtp)) { exclude(i, "non-final"); continue; }
+
+        // (e2) The announce quorum, keyed by the pool copy's wtxid; no hook
+        // refuses.
+        uint256 wtxid = e.txid;
+        if (tx.HasWitness()) {
+            auto packed = pack(TX_WITH_WITNESS(tx));
+            wtxid = Hash(packed.get_span());
+        }
+        if (!params.tx_eligible || !params.tx_eligible(wtxid)) {
+            ++out.quorum_refused;
+            exclude(i, "not-quorum");
+            continue;
+        }
 
         state[i] = State::Pending;
         cands.push_back(i);

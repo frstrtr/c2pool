@@ -3,6 +3,7 @@
 
 #include <memory>
 #include <core/log.hpp>
+#include <core/log_text.hpp>
 #include <core/p2p_message_stats.hpp>
 #include <core/timer.hpp>
 #include <core/socket.hpp>
@@ -74,7 +75,7 @@ public:
             // hot-path mechanism, this is the opt-in magnifying glass.
             if (stats.trace_enabled.load(std::memory_order_relaxed))
                 LOG_DEBUG_POOL << "[p2p-msg] out "
-                               << std::string(core::obs::trim_command(rmsg->m_command))
+                               << core::log_text(core::obs::trim_command(rmsg->m_command))
                                << " -> " << m_socket->get_addr().to_string();
         }
         m_socket->write(std::move(rmsg));
