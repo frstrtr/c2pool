@@ -318,6 +318,8 @@ public:
         TrackerReadGuard& operator=(TrackerReadGuard&&) = default;
 
         explicit operator bool() const { return ok_; }
+        /// Held (or on the compute thread) and over `t`.
+        bool guards(const ShareTracker& t) const { return ok_ && &tracker_ == &t; }
         ShareTracker& operator*()  { return tracker_; }
         ShareTracker* operator->() { return &tracker_; }
     };
@@ -425,6 +427,13 @@ public:
 
     /// Return the hash of our tallest chain head, or uint256::ZERO if empty.
     uint256 best_share_hash();
+
+    /// The node's best for a caller that holds `held` (any thread): think()'s
+    /// best when it is verified, else the best verified head by work, else
+    /// ZERO. It reads only state written under the exclusive tracker lock (not
+    /// the peer set). A guard that is not held, or is not over this node's
+    /// tracker, gives ZERO.
+    uint256 best_share_hash(const TrackerReadGuard& held);
 
     /// Phase 1c: whale-departure recovery state, published by run_think()'s
     /// detect() call under the tracker lock. Non-consensus -- only affects what
@@ -620,6 +629,10 @@ public:
     /// Triggers immediate work update for all stratum miners.
     void set_on_best_share_changed(std::function<void()> fn) { m_on_best_share_changed = std::move(fn); }
 
+    /// Called in the IO phase of every clean pass (IO thread, no tracker lock
+    /// held), with whether that pass dropped tails. Single slot.
+    void set_on_clean_pass(std::function<void(bool)> fn) { m_on_clean_pass = std::move(fn); }
+
     /// Callback to get local hashrate from stratum server (H/s)
     void set_local_hashrate_fn(std::function<double()> fn) { m_local_hashrate_fn = std::move(fn); }
 
@@ -675,6 +688,7 @@ protected:
     uint64_t m_forgiveness_passes = 0;
     std::function<void(const uint256&)> m_on_bestblock;
     std::function<void()> m_on_best_share_changed;
+    std::function<void(bool)> m_on_clean_pass;
     std::function<double()> m_local_hashrate_fn;
     std::function<LocalRateStats()> m_local_rate_stats_fn;
     std::function<std::vector<std::pair<std::string, uint64_t>>()> m_current_pplns_fn;
@@ -752,6 +766,9 @@ protected:
 
     // Cached best share hash from the most recent think() cycle
     uint256 m_best_share_hash;
+    // The verified head with the most work, or ZERO (no verified chain).
+    // Caller holds the tracker guard.
+    uint256 best_verified_head_by_work();
 
     // ── Restart-reorg supersede hint (see share_tracker.hpp SupersedeHint) ──
     // From the last think()/clean cycle; used by clean_tracker() to exempt the

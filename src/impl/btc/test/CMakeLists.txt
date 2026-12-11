@@ -3,6 +3,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # collision with src/impl/ltc/test (both subdirs build in the same tree).
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     add_executable(btc_share_test
+        auto_ratchet_origin_test.cpp
         auto_ratchet_sim_test.cpp
         aux_pre36_parent_key_test.cpp
         aux_witness_commitment_test.cpp
@@ -39,6 +40,8 @@ if (BUILD_TESTING AND GTest_FOUND)
         gentx_unpack_test.cpp
         header_source_step_test.cpp
         idle_progress_gate_test.cpp
+        io_tracker_reads_test.cpp
+        think_slot_test.cpp
         known_txs_retention_test.cpp
         legacy_addrme_self_probe_test.cpp
         listen_port_guard_test.cpp   # #925 (b): addrme only from a bound listener
@@ -49,6 +52,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         merged_spec_test.cpp
         nmc_aux_block_test.cpp
         nmc_regtest_e2e_test.cpp
+        ratchet_entry_test.cpp
         reconstruct_merkle_backstop_test.cpp
         reconstruct_test.cpp
         regtest_sharechain_isolation_test.cpp
