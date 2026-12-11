@@ -884,6 +884,7 @@ C2P_PARAM("embedded.utxo_fold_expect", Embedded, HEX, RESTART, C_DASH, LIT, "", 
 
 C2P_PARAM("embedded.creditpool_publish_at_serve_tip", Embedded, BOOL, MONEY_RESTART, C_DASH, LIT, "false", NONE, "PR-5 creditpool publish (MONEY)")
   C2P_ALIAS("embedded.creditpool_publish_at_serve_tip", BIN_DASH, "--embedded-mined-commitment-index", FLAG)
+  C2P_ALIAS("embedded.creditpool_publish_at_serve_tip", BIN_DASH, "--embedded-publish-at-serve-tip", FLAG)
 
 C2P_PARAM("embedded.no_dashd_mn_seed", Embedded, BOOL, RESTART, C_DASH, LIT, "false", NONE, "cut E2c protx-list seed")
   C2P_ALIAS("embedded.no_dashd_mn_seed", BIN_DASH, "--embedded-no-dashd-mn-seed", FLAG)
