@@ -1775,7 +1775,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             }
             return t;
         };
-        ops.clear = [&] { jobs.clear(); };
+        ops.clear = [&] { jobs.clear(); template_kept = false; };   // nothing is held after a clear: nothing kept
         ops.lane_update = [&] {
             const LaneSuspendState::Edge edge = lane_state.update(nv.hold.hold, fork_fuse);
             if (edge.suspend_edge || edge.resume_edge)

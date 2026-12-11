@@ -25102,8 +25102,8 @@ void md_keep(const std::string& k) {
     check(false, tag + ": no such key");
 }
 // The kept display, read as text in the main program's source (no KAT runs its serve loop): the template step's arm
-// sets the display flag template_kept on NoTemplate and on a Defer on a median row, and the template line prints
-// "kept", not "none", while the held template is served.
+// sets the display flag template_kept on NoTemplate and on a Defer on a median row, a clear resets it, and the
+// template line prints "kept", not "none", while the held template is served.
 #ifndef V37_MAIN_SRC
 #error "V37_MAIN_SRC must name src/c2pool/v37/main_v37_xmr.cpp"
 #endif
@@ -25124,10 +25124,13 @@ void md_kept_display_pin() {
             text.find("const bool kept_now = tstatus != pb::TemplateStatus::Ok && template_kept && jobs.has_template();")
                     != std::string::npos
             && text.find("kept_now ? \"kept\" : \"none\"") != std::string::npos;
-    std::printf("  mdscreen (kept display): source bytes %zu; keep arm %d; template line %d\n", text.size(), arm ? 1 : 0,
-                line ? 1 : 0);
+    // a clear withdraws the held template: the display flag is reset with it (display only; master's clear too)
+    const bool clear = md_text_follows(text, "ops.clear = [&] { jobs.clear();", "template_kept = false; };");
+    std::printf("  mdscreen (kept display): source bytes %zu; keep arm %d; template line %d; clear resets %d\n", text.size(),
+                arm ? 1 : 0, line ? 1 : 0, clear ? 1 : 0);
     check(arm, "mdscreen (kept display): the template step sets the kept flag on NoTemplate and on a Defer on a median row");
     check(line, "mdscreen (kept display): the template line prints kept, not none, while the held template is served");
+    check(clear, "mdscreen (kept display): a clear resets the kept flag (nothing is held after it)");
 }
 void mdscreen() {
     for (const char* k : {"40a", "40b", "40c", "40d", "40e", "40f", "35a", "35c", "35d"}) md_screen(k);
