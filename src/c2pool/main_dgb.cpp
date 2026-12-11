@@ -72,11 +72,12 @@
 #include <impl/dgb/stratum_work_gate.hpp>        // no work without sharechain peers / digibyted contact
 #include <impl/dgb/sharechain_stats.hpp>         // dashboard sharechain stats (guarded)
 #include <impl/dgb/dashboard_sharechain.hpp>     // delta / share page / current payouts (core::sharechain_views)
+#include <impl/dgb/explorer_self_addresses.hpp>  // window my_address / my_addresses, a share's miner label
 #include <impl/dgb/coin/work_ref_hash.hpp>      // make_work_ref_hash_params (ref preimage SSOT)
 #include <impl/dgb/coin/coinbase_scriptsig.hpp>   // build_coinbase_scriptsig (BIP34 height + /c2pool-dgb/ tag, #902)
 #include <impl/dgb/run_loop_mint.hpp>              // parse_min_header_80 + mint_local_share_at_frozen_version (#884/#294)
 #include <impl/dgb/mint_retry.hpp>                // mint_with_retry (#11: no share dropped on a busy tracker)
-#include <impl/dgb/auto_ratchet_wire.hpp>          // dgb_select_mint_versions + DGB_BASE/TARGET_VERSION (#884)
+#include <impl/dgb/auto_ratchet_wire.hpp>          // DgbVersionPolicy (step_at_best) + DGB_BASE/TARGET_VERSION (#884)
 #include <impl/dgb/conn_pplns_producer.hpp>        // make_conn_pplns_inputs (ref-hash bind SSOT)
 #include <impl/dgb/conn_job_producer.hpp>          // build_conn_job_inputs (the job producer SSOT)
 #include <impl/dgb/coin/pplns_weight_walk.hpp>   // compute_pplns_weight_walk (PPLNS step-1 SSOT)
@@ -338,7 +339,7 @@ int run_node(const core::CoinParams& params, bool testnet,
              // --sharechain-addnode HOST:PORT (repeatable): explicit sharechain
              // (pool P2P) peer(s) to pin. When non-empty, seeds ONLY these into
              // m_bootstrap_addrs (public defaults suppressed); empty falls back to
-             // DEFAULT_BOOTSTRAP_HOSTS. Contabo DGB revival lever. Mirrors BCH.
+             // DEFAULT_BOOTSTRAP_HOSTS. DGB revival lever. Mirrors BCH.
              const std::vector<std::pair<std::string, uint16_t>>& sharechain_addnodes = {},
              // Parent coin-daemon P2P dial port ported from the LTC seam
              // (main_ltc.cpp coind_p2p_port / --coind-p2p-port). -1 (unset) keeps the
@@ -415,7 +416,7 @@ int run_node(const core::CoinParams& params, bool testnet,
     // the YAML path never sets it here). OFF by default; the only flip is the
     // explicit --dev-relax-algo-softforks marker. Mainnet stays fail-closed.
     config.coin()->m_dev_relax_algo_softforks = dev_relax_algo_softforks;
-    // Sharechain bootstrap addr-store seed (contabo DGB revival FIX).
+    // Sharechain bootstrap addr-store seed (DGB revival FIX).
     // run_node hand-builds Config WITHOUT PoolConfig::load() (the sole YAML
     // populator of m_bootstrap_addrs), and on master DEFAULT_BOOTSTRAP_HOSTS was
     // ALSO empty AND there was no --sharechain-addnode flag -> a public DGB node
@@ -1817,12 +1818,18 @@ int run_node(const core::CoinParams& params, bool testnet,
     // (NodeImpl::best_share_hash reads the tracker unlocked); the same hook
     // marks the DOGE payouts dirty under --merged and bumps the work
     // generation so miners get jobs on the new best share.
+    // With --v36-ratchet the hook also samples the share-version ratchet at
+    // the node's best (a tick after the dirty mark), and so does every clean
+    // pass that dropped tails (chain_ratchet_samples, auto_ratchet_wire.hpp):
+    // a node that builds no jobs still steps it, as p2pool's best-change tick
+    // (work.py:1129). Held: no sample, the hook as before.
     {
         std::function<void()> also_on_best;
 #ifdef AUX_DOGE
         if (auto* mm = mm_manager.get())
             also_on_best = [mm]() { mm->mark_pplns_dirty(); };
 #endif // AUX_DOGE
+        also_on_best = dgb::chain_ratchet_samples(p2p_node, dgb_versions, std::move(also_on_best));
         dgb::wire_best_share(p2p_node, stratum_best_share, work_source.get(), ioc,
                              std::move(also_on_best));
     }
@@ -1905,6 +1912,13 @@ int run_node(const core::CoinParams& params, bool testnet,
     // persists per-coin under <net_subdir>/v36_ratchet.json so a crossed node
     // never regresses on restart.
     //
+    // The step is at the node's best read under this job's tracker guard
+    // (DgbVersionPolicy::step_at_best), never at the job's own prev: the
+    // ratchet counts the rise of the depth between calls, and a prev behind
+    // the best, or on a fork the best left, counted heights twice. A job
+    // whose prev is not the best (its best-share cell not yet refreshed) is
+    // still built, as before, with the best's pair.
+    //
     // The version policy (dgb_versions) is made above, before the DOGE
     // wiring: the V35 DOGE payout rule reads it.
     {
@@ -1926,8 +1940,9 @@ int run_node(const core::CoinParams& params, bool testnet,
 
                 // The producer SSOT (conn_job_producer.hpp, lifted from this
                 // lambda): PPLNS inputs + the frozen share fields at the prev
-                // share. #884: the AutoRatchet is asked ONCE, at the point the
-                // producer needs the {mint, vote} pair.
+                // share. #884: the AutoRatchet is stepped ONCE, at the point
+                // the producer needs the {mint, vote} pair, at the node's best
+                // under this guard.
                 dgb::ConnJobRequest req;
                 req.prev_share_hash   = prev_share_hash;
                 req.payout_script     = payout_script;
@@ -1946,7 +1961,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                 return dgb::build_conn_job_inputs(
                     pplns_tracker, params, req,
                     [&]() -> std::pair<int64_t, uint64_t> {
-                        const auto [mv, vv] = dgb_versions->select(pplns_tracker, prev_share_hash);
+                        const auto [mv, vv] = dgb_versions->step_at_best(p2p_node, guard);
                         return {mv, static_cast<uint64_t>(vv)};
                     });
             });
@@ -2675,10 +2690,19 @@ int run_node(const core::CoinParams& params, bool testnet,
         //      proven ltc wiring (main_ltc.cpp set_sharechain_window_fn) so the
         //      shared web-static explorer renders a real DGB share window instead
         //      of an empty stub. Coin-specific bits: dgb::PoolConfig, the
-        //      dgb::get_share_script + dgb::dgb_script_to_address helpers, and the
+        //      dgb::get_share_script + dgb::explorer::miner_label helpers, and the
         //      value p2p_node handle (ltc uses a pointer). No src/core edit; no
         //      DOGE merged-mining leg (DGB is a standalone scrypt lane).
-        mi->set_sharechain_window_fn([&p2p_node, mi]() -> nlohmann::json {
+        mi->set_sharechain_window_fn([&p2p_node, mi, own = dgb::address_acceptance(testnet, regtest)]()
+                                         -> nlohmann::json {
+            // This node's stratum worker addresses, read before the tracker
+            // lock is taken so the two locks are never held together.
+            std::vector<std::string> worker_addresses;
+            if (mi) {
+                for (const auto& [session, worker] : mi->get_stratum_workers())
+                    worker_addresses.push_back(worker.username);
+            }
+
             auto guard = p2p_node.read_tracker();
             if (!guard) return nlohmann::json::object();
 
@@ -2701,14 +2725,11 @@ int run_node(const core::CoinParams& params, bool testnet,
             result["chain_length"] = static_cast<int>(chain.size());
             result["window_size"] = static_cast<int>(dgb::PoolConfig::chain_length());
 
-            // Local payout address so the frontend can mark "mine" shares.
-            std::string local_addr;
-            if (mi && !mi->get_payout_address().empty()) {
-                auto script = core::address_to_script(mi->get_payout_address());
-                if (!script.empty())
-                    local_addr = dgb::dgb_script_to_address(script);
-            }
-            result["my_address"] = local_addr;
+            // The addresses the dashboard marks as this node's: the payout
+            // address and every stratum worker's, each read as the stratum
+            // reads a login and written as a share's miner below.
+            dgb::explorer::write_self_addresses(result, mi ? mi->get_payout_address() : std::string{},
+                                                worker_addresses, own);
 
             // Node fee address for marking pool-fee shares.
             std::string fee_addr;
@@ -2748,8 +2769,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                                 s["dv"] = obj->m_desired_version;
 
                                 auto script = dgb::get_share_script(obj);
-                                std::string addr = dgb::dgb_script_to_address(script);
-                                s["m"] = addr.empty() ? HexStr(script) : addr;
+                                s["m"] = dgb::explorer::miner_label(script);
 
                                 // Longest printable ASCII run from the coinbase.
                                 if (!obj->m_coinbase.m_data.empty()) {
@@ -3334,7 +3354,7 @@ int main(int argc, char** argv)
     bool serve_mempool_txs_off = false;     // --embedded-serve-mempool-txs=false: explicit opt-out
     // --sharechain-addnode HOST:PORT (repeatable): explicit sharechain (pool
     // P2P) peer(s) to pin. Seeds m_bootstrap_addrs before the Node ctor reads it
-    // (contabo DGB revival FIX). e.g. --sharechain-addnode 92.53.224.27:5024
+    // (DGB revival FIX). e.g. --sharechain-addnode 92.53.224.27:5024
     // pins the live kr1z1s DGB sharechain. Mirrors main_bch.cpp.
     std::vector<std::pair<std::string, uint16_t>> sharechain_addnodes;
     // ── DGB-as-DOGE-parent embedded merged-mining arm (--merged DOGE) [SLICE 2] ──
