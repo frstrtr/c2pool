@@ -24823,7 +24823,8 @@ void md_screen(const std::string& k) {
 //   nck9   the listener gate closed, the lane open: on the view's best tip the preview and the gate open and the drained
 //          share runs; off it both stay closed and the share is dropped.
 //   nck10  off the best tip, kept; A's chain then moves until the held job's origin bin is sealed at B: an own share on
-//          the held job runs and ends refused or deferred, stored nowhere (its row printed).
+//          the held job runs and ends REFUSE at row 21 (basis Computed: B has no claim view), stored nowhere (its row,
+//          verdict and basis printed).
 //   nck11  the row below the oldest kept row (RowBelowKept): kept, a later own share runs.
 //   nck12  the walk stops Inconsistent (a block served under another id): the build's Defer names it with cause
 //          MissingBlock; kept, a later own share runs. The relay's want for that id is not called (the rig has no
@@ -25075,18 +25076,29 @@ void md_keep(const std::string& k) {
         const std::optional<pb::NodeEventResult> r = s.share(t1, 6221, &own);
         const ScreenCount c1 = screen_count(s);
         print_screen(tag, c0, c1);
-        std::printf("  %s: origin bin %llu, H(L) %llu, open bins %llu; share end %d, verdict %d, row %d, body %zu\n",
+        // Row 21 (pathb_admit.hpp:1617-1623) reads the origin bin's basis by basis_of (pathb_claim_view.hpp:66-67):
+        // Computed when the node has no claim view. B is built with no loaded state and never joins (its claim view is
+        // set only from a loaded joined store or at a join, pathb_node.hpp:552-556, :3312), so the basis is Computed: a
+        // sealed origin bin is REFUSE at row 21 with no alarm (fail_row, pathb_admit.hpp:422-426); a claim basis would
+        // give a ClaimAlarm DEFER with the alarm raised (pathb_admit.hpp:413-418).
+        const bool computed = s.B().joined() == nullptr;
+        std::printf("  %s: origin bin %llu, H(L) %llu, open bins %llu; share end %d, verdict %d, row %d, body %zu, "
+                    "alarm %d; basis %s\n",
                     tag.c_str(), static_cast<unsigned long long>(origin.value_or(0)),
                     static_cast<unsigned long long>(H.value_or(0)), static_cast<unsigned long long>(F),
                     r ? static_cast<int>(r->action) : -1, r ? static_cast<int>(r->admit.verdict) : -1,
-                    r ? static_cast<int>(r->admit.row) : -1, r ? r->admit.body : std::size_t{0});
+                    r ? static_cast<int>(r->admit.row) : -1, r ? r->admit.body : std::size_t{0},
+                    r ? (r->admit.alarm ? 1 : 0) : -1, computed ? "Computed (no claim view)" : "a claim view");
+        const bool row21 = r && r->admit.verdict == pb::AdmitVerdict::Refuse && r->admit.row == pb::RowId::R21
+                           && !r->admit.alarm;
         const bool nowhere = r && r->action != pb::NodeAction::Pending && r->action != pb::NodeAction::Placed
                              && !s.B().pending().holds(own) && s.B().tree().find(own) == nullptr
                              && c1.deferred == c0.deferred;
         check(kept, tag + ": off the best tip the median DEFER keeps the held template and voids the list");
-        check(follows && sealed && c1.calls == c0.calls + 1 && nowhere,
+        check(follows && sealed && computed && c1.calls == c0.calls + 1 && row21 && nowhere,
               tag + ": the best chain moved past the held job's origin bin during the keep: an own share on the held job "
-                    "runs (one call) and ends refused or deferred, stored nowhere");
+                    "runs (one call) and ends REFUSE at row 21 (its origin bin sealed, basis Computed, no alarm), "
+                    "stored nowhere");
         return;
     }
     if (k == "nck7") {
