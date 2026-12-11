@@ -14,6 +14,11 @@
 //      the chain, and a duplicate of it is freed without touching the chain's
 //      copy.
 //
+// C, D and E also count live share objects (dash::live_share_objects()): the
+// count after the dropped, unanswered or duplicate shares are gone equals the
+// count before they arrived, so a path that keeps an object fails even when it
+// reports the share as freed.
+//
 // Folded into test_dash_node (needs dash::NodeImpl + c2pool_storage).
 
 #include <gtest/gtest.h>
@@ -158,6 +163,7 @@ TEST(DashUnadoptedShares, NodeBatchDroppedAtTheDeferredAddCapFreesItsShares)
     LiveNode n(p, sub);
     const NetService from{"127.0.0.1", 18998};
     const uint64_t before = n.node->unadopted_shares_freed();
+    const std::int64_t live_before = dash::live_share_objects();
     {
         // The tracker is busy: every batch is deferred until the queue is full.
         std::unique_lock busy(n.node->tracker_mutex());
@@ -176,6 +182,8 @@ TEST(DashUnadoptedShares, NodeBatchDroppedAtTheDeferredAddCapFreesItsShares)
         EXPECT_TRUE(batch.m_raw_items.empty());
         EXPECT_TRUE(batch.m_txs.empty());
     }
+    EXPECT_EQ(dash::live_share_objects(), live_before)
+        << "a batch dropped at the cap must leave no share object behind";
     auto g = n.node->read_tracker();
     ASSERT_TRUE(g);
     EXPECT_FALSE(g->chain.contains(gen.share.m_hash));
@@ -196,6 +204,7 @@ TEST(DashUnadoptedShares, NodeShareReplyWithNoPendingRequestFreesItsShares)
 
     LiveNode n(p, sub);
     const uint64_t before = n.node->unadopted_shares_freed();
+    const std::int64_t live_before = dash::live_share_objects();
 
     dash::ShareReplyData reply;
     reply.m_items.push_back(var_of(gen.share));
@@ -204,6 +213,8 @@ TEST(DashUnadoptedShares, NodeShareReplyWithNoPendingRequestFreesItsShares)
 
     EXPECT_EQ(n.node->unadopted_shares_freed(), before + 2)
         << "a sharereply that reaches no request must free its shares";
+    EXPECT_EQ(dash::live_share_objects(), live_before)
+        << "a sharereply that reaches no request must leave no share object behind";
     auto g = n.node->read_tracker();
     ASSERT_TRUE(g);
     EXPECT_FALSE(g->chain.contains(gen.share.m_hash));
@@ -229,11 +240,15 @@ TEST(DashUnadoptedShares, NodeAdoptedShareIsNotFreedAndStaysReadable)
         << "the share must be adopted by the node receive path";
     EXPECT_EQ(n.node->unadopted_shares_freed(), before)
         << "an adopted share must not be freed";
+    for (int i = 0; i < 20; ++i) { n.ioc.restart(); n.ioc.run_for(std::chrono::milliseconds(20)); }
+    const std::int64_t live_adopted = dash::live_share_objects();
 
     // A duplicate is freed by the duplicate rule; the chain's copy is untouched.
     n.receive({{36, wg}});
     for (int i = 0; i < 20; ++i) { n.ioc.restart(); n.ioc.run_for(std::chrono::milliseconds(20)); }
     EXPECT_EQ(n.node->unadopted_shares_freed(), before);
+    EXPECT_EQ(dash::live_share_objects(), live_adopted)
+        << "a duplicate must leave no share object behind";
 
     auto& t = n.quiesce();
     ASSERT_TRUE(t.chain.contains(hg));

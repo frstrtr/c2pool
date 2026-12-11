@@ -328,7 +328,8 @@ bool tracker_has(SharesRig& rig, const uint256& h)
 
 // One network profile: the exact wire of a share of `type` loads, and the
 // same wire with bytes after the share's end is refused by load_share, by the
-// 'shares' handler and by the 'sharereply' handler, with nothing of it kept.
+// 'shares' handler and by the 'sharereply' handler, with nothing of it kept:
+// the live share object count after each refusal equals the count before it.
 // p2pool util/pack.py Type._unpack: `if pos != len(data) and not
 // ignore_trailing: raise LateEnd()`; p2pool/data.py load_share unpacks the
 // share contents with that rule.
@@ -340,6 +341,7 @@ void check_bytes_after_the_end(const core::CoinParams& p, uint64_t type,
     const Bytes plus7 = with_tail(exact, 7);
 
     // load_share itself.
+    const std::int64_t live_at_start = dash::live_share_objects();
     {
         auto s = load(type, exact);
         EXPECT_EQ(wire_of_variant(s), exact);
@@ -349,6 +351,8 @@ void check_bytes_after_the_end(const core::CoinParams& p, uint64_t type,
               std::string::npos);
     EXPECT_NE(invalid_arg_text([&] { load(type, plus7); }).find("7 " + kAfterEnd),
               std::string::npos);
+    EXPECT_EQ(dash::live_share_objects(), live_at_start)
+        << "a refused share must leave no share object behind";
 
     SharesRig rig(p, SharechainConfig::data_subdir(false));
 
@@ -356,11 +360,14 @@ void check_bytes_after_the_end(const core::CoinParams& p, uint64_t type,
     // tracker; the exact contents of the same share are then adopted.
     {
         LogCapture log;
+        const std::int64_t live_before = dash::live_share_objects();
         rig.send({raw(type, plus1)});
         EXPECT_TRUE(log.contains(kAfterEnd)) << log.text();
         EXPECT_EQ(rig.parse_failures(), failures_per_refusal);
         rig.pump();
         EXPECT_FALSE(tracker_has(rig, hash));
+        EXPECT_EQ(dash::live_share_objects(), live_before)
+            << "a share the 'shares' handler refused must leave no share object behind";
     }
     rig.send({raw(type, exact)});
     EXPECT_TRUE(rig.inserted(hash));
@@ -389,9 +396,12 @@ void check_bytes_after_the_end(const core::CoinParams& p, uint64_t type,
     };
     {
         LogCapture log;
+        const std::int64_t live_before = dash::live_share_objects();
         ask(tag_hash(0xe1));
         reply(tag_hash(0xe1), plus1);
         EXPECT_TRUE(log.contains(kAfterEnd)) << log.text();
+        EXPECT_EQ(dash::live_share_objects(), live_before)
+            << "a share the 'sharereply' handler refused must leave no share object behind";
     }
     ASSERT_EQ(handed.size(), 1u);
     EXPECT_EQ(handed[0], 0u);
