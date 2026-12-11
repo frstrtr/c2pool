@@ -27,8 +27,8 @@ a test. Accept/reject results are the same in both trees.
 
 Layout
 ------
-  upstream/         the tree above, byte for byte, minus one file (below);
-                    its own git tree id is 59433765e130d52fa8be6612a27ed5aceb7e4b69
+  upstream/         the tree above, byte for byte, minus two files (below);
+                    its own git tree id is d1c6b2e8f266fd571f4dcd1270c220ec6687f5d5
                     (git rev-parse HEAD:src/impl/ltc/third_party/secp256k1-zkp/upstream)
   MANIFEST          per file: git mode, git blob id, sha256, path; "x" = not vendored
   verify.py         checks upstream/ against MANIFEST and rebuilds the git tree id
@@ -49,12 +49,17 @@ Not vendored
                     ci/attribution-patterns.txt, which the attribution gate
                     applies to every added line. Its blob id and sha256 stay in
                     MANIFEST so the tree id can be rebuilt.
+  src/gen_context.c upstream's build-time generator of the ecmult_gen table;
+                    not built by c2pool (USE_ECMULT_STATIC_PRECOMPUTATION is
+                    not set, see Build configuration). It creates its output file
+                    without restricting permissions. Its blob id and sha256
+                    stay in MANIFEST.
 
 Verify
 ------
   Offline, against MANIFEST (exit 0 = every vendored file matches, no extra
   file, the tree id rebuilt from MANIFEST is 55a3b6c4... and the one rebuilt
-  from the vendored entries is 59433765...):
+  from the vendored entries is d1c6b2e8...):
       python3 src/impl/ltc/third_party/secp256k1-zkp/verify.py
   Against upstream (needs the archive or a clone):
       curl -L -o lc.tgz <archive URL above> && sha256sum lc.tgz

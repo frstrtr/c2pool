@@ -30,6 +30,10 @@ VENDORED = os.path.join(HERE, "upstream")
 EXCLUDED = {
     "src/tests.c": "upstream test runner, not built; line 1114 matches a "
                    "ci/attribution-patterns.txt marker",
+    "src/gen_context.c": "upstream build-time generator of the ecmult_gen "
+                         "table, not built (USE_ECMULT_STATIC_PRECOMPUTATION "
+                         "is not set); it creates its output file without "
+                         "restricting permissions",
 }
 
 
