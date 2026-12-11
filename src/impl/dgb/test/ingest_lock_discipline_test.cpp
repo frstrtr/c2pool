@@ -39,7 +39,10 @@
 //       counts its compute phase took under the lock: a share minted after
 //       the unlock is seen by the next cycle, a mint while the IO phase runs
 //       races nothing, and neither IO phase (think(), clean_tracker()) names
-//       the tracker or the chain.
+//       the tracker or the chain;
+//   (9) a downloaded reply hands its shares to the batch once: the reply
+//       frees none of them, phase 2 adopts the new one (the same object)
+//       and the batch frees only the duplicate.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
@@ -620,6 +623,47 @@ TEST(DgbIngestLockDiscipline, TheReplyWalkReadsTheChainOnlyUnderTheGuard)
     EXPECT_EQ(node.m_downloading_shares.count(H(0x1f)), 0u);
     EXPECT_EQ(node.m_stops_lock_busy.load(), busy_before)
         << "the walk read the chain off a held tracker and tried to download";
+    node.m_peers.clear();
+}
+
+// (9) The download callback moves the reply's shares into the batch and
+// clears the reply: the reply frees none of them, phase 2 adopts the new
+// share (the same object) and the batch frees only the duplicate.
+TEST(DgbIngestLockDiscipline, AReplyHandsItsSharesToTheBatchOnce)
+{
+    QuietLog quiet;
+    SocketPeer sp;   // outlives the node
+    TestNode node;
+    boost::asio::io_context ioc;
+    auto* original = mk(H(0x30), uint256(), 1);
+    node.m_tracker.add(var(original));
+    node.m_peers[1] = sp.peer;
+    node.download_shares(sp.peer, H(0x31));
+    ASSERT_EQ(node.m_pending_share_reqs.size(), 1u);
+    const uint256 req = node.m_pending_share_reqs.begin()->first;
+
+    const auto destroyed = [] {
+        return dgb::orphan_share_destroy_counter().load(std::memory_order_relaxed);
+    };
+    const uint64_t before = destroyed();
+    auto* fresh = mk(H(0x31), H(0x30), 2);
+    node.m_context = &ioc;   // phase 2 runs here
+    {
+        dgb::ShareReplyData r;
+        r.owned().m_items.push_back(var(fresh));
+        r.owned().m_items.push_back(var(mk(H(0x30), uint256(), 1)));   // a duplicate, oldest
+        node.m_share_getter.got_response(req, r);
+    }
+    EXPECT_EQ(destroyed() - before, 0u) << "the reply freed shares it had handed to the batch";
+
+    const bool done = run_until(ioc, [&] { return destroyed() - before >= 1; }, std::chrono::seconds(10));
+    EXPECT_TRUE(done) << "phase 2 did not run";
+    EXPECT_EQ(destroyed() - before, 1u) << "only the duplicate is the batch's to free";
+    ASSERT_TRUE(node.m_tracker.chain.contains(H(0x31)));
+    EXPECT_EQ(dgb::share_ptr_id(node.m_tracker.chain.get_share(H(0x31))), static_cast<const void*>(fresh));
+    EXPECT_EQ(node.m_tracker.chain.get_share(H(0x31)).prev_hash(), H(0x30));
+    EXPECT_EQ(dgb::share_ptr_id(node.m_tracker.chain.get_share(H(0x30))), static_cast<const void*>(original));
+    node.m_context = &idle_context();
     node.m_peers.clear();
 }
 
