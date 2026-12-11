@@ -249,7 +249,8 @@ public:
     Checkpoint checkpoint() const
     {
         std::lock_guard<std::mutex> lk(m_mutex);
-        return Checkpoint{m_acc, state_bytes(), m_version};
+        Checkpoint cp{m_acc, state_bytes(), m_version};
+        return cp;
     }
 
     /// The checkpoint at `version` is stored.
