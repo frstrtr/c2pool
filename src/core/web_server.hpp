@@ -656,6 +656,64 @@ public:
         const std::optional<double>& desired_share_difficulty)>;
     void set_ref_hash_fn(ref_hash_fn_t fn) { m_ref_hash_fn = std::move(fn); }
 
+    // One share-version pair per job (pair mode: the three hooks of
+    // set_pair_hooks set).
+    // A job's share version, the version it votes for and the donation script
+    // of that version are taken ONCE, at the start of the job build, and the
+    // job's PPLNS split, V35 finder fee and ref_hash all use that one pair.
+    // share_version is the job's effective version (the coin's own rules,
+    // e.g. a flag day at the job's timestamp, already applied).
+    struct JobSharePair {
+        int64_t share_version{0};
+        int64_t desired_version{0};
+        std::vector<unsigned char> donation_script;
+        bool operator==(const JobSharePair&) const = default;
+    };
+    // The pair for a job on `prev_share_hash` with header time `job_timestamp`
+    // (the template's curtime, 0 when it has none: the value ref_hash_job_fn
+    // gets). nullopt: no pair (the sharechain is busy); the job is held.
+    using job_pair_fn_t = std::function<std::optional<JobSharePair>(
+        const uint256& prev_share_hash, uint32_t job_timestamp)>;
+    // pplns_fn_t for the given pair (its version's split, its donation script).
+    using pplns_job_fn_t = std::function<std::map<std::vector<unsigned char>, double>(
+        const JobSharePair& pair, const uint256& best_hash, const uint256& block_target,
+        uint64_t subsidy)>;
+    // ref_hash_fn_t for the given pair: the ref_hash commits to its version,
+    // vote and donation, and RefHashResult carries them.
+    using ref_hash_job_fn_t = std::function<RefHashResult(
+        const JobSharePair& pair,
+        const uint256& prev_share_hash,
+        const std::vector<unsigned char>& coinbase_scriptSig,
+        const std::vector<unsigned char>& payout_script,
+        const core::stratum::PayoutKey& rate_key,
+        uint64_t subsidy, uint32_t bits, uint32_t timestamp,
+        bool segwit_active, const std::string& witness_commitment_hex,
+        const uint256& witness_root,
+        const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs,
+        const std::vector<uint256>& merkle_branches,
+        const std::optional<uint16_t>& share_donation,
+        const std::optional<double>& desired_share_difficulty)>;
+    // The three are set together, at start-up, before work is served. With
+    // one or two of them empty every job is held and refresh_work builds no
+    // PPLNS split. job_pair_fn and ref_hash_job_fn run on the caller's thread
+    // (each takes its own non-blocking tracker guard; job_pair_fn is called
+    // with no MiningInterface mutex held); pplns_job_fn runs on the node's
+    // io_context, as pplns_fn does.
+    void set_pair_hooks(job_pair_fn_t job_pair_fn, pplns_job_fn_t pplns_job_fn,
+                        ref_hash_job_fn_t ref_hash_job_fn)
+    {
+        m_job_pair_fn = std::move(job_pair_fn);
+        m_pplns_job_fn = thread_safe_wrap(std::move(pplns_job_fn));
+        m_ref_hash_job_fn = std::move(ref_hash_job_fn);
+    }
+    // How many of the three pair hooks are set: 0 (no pair mode), 3 (pair
+    // mode), else a partial set.
+    int pair_hook_count() const
+    {
+        return static_cast<int>(static_cast<bool>(m_job_pair_fn)) + static_cast<int>(static_cast<bool>(m_pplns_job_fn))
+             + static_cast<int>(static_cast<bool>(m_ref_hash_job_fn));
+    }
+
     // Atomically snapshot work-related fields under m_work_mutex.
     // Used by StratumSession to freeze consistent state matching the coinbase.
     // (Hoisted to core::stratum::WorkSnapshot — see core/stratum_types.hpp.)
@@ -2521,6 +2579,11 @@ private:
     // Ref hash computation hook (per-connection work generation)
     ref_hash_fn_t m_ref_hash_fn;
 
+    // Pair mode hooks (set_pair_hooks).
+    job_pair_fn_t m_job_pair_fn;
+    pplns_job_fn_t m_pplns_job_fn;
+    ref_hash_job_fn_t m_ref_hash_job_fn;
+
     // Cached PPLNS outputs for per-connection coinbase generation
     // (populated in refresh_work, consumed in build_connection_coinbase)
     // m_cached_pplns_best_share records which share the PPLNS was computed from.
@@ -2540,15 +2603,51 @@ private:
     uint64_t m_cached_pplns_value{0};
     std::string m_cached_pplns_bits;
     std::vector<unsigned char> m_cached_pplns_donation;
+    // In pair mode a split is also keyed by the pair it was computed for
+    // (nullopt outside pair mode, and for a split from no pair): it is reused
+    // only for that same pair. Guarded by m_work_mutex.
+    std::optional<JobSharePair> m_cached_pplns_pair;
+    // The pair refresh_work last took (pair mode), the one m_donation_script
+    // and m_cached_share_version were written from. Guarded by m_work_mutex.
+    std::optional<JobSharePair> m_refresh_pair;
+    // The cache key, copied as one under m_work_mutex (a job compares it
+    // with its pair once the pair is known, after the mutex is released).
+    struct PplnsCacheKey {
+        bool valid{false};
+        uint256 best;
+        uint64_t value{0};
+        std::string bits;
+        std::vector<unsigned char> donation;
+        std::optional<JobSharePair> pair;
+        // `pair`: the pair the caller needs the split for (pair mode), or
+        // null (no pair mode: the key has no pair part).
+        bool matches(const uint256& b, uint64_t v, const std::string& bi,
+                     const std::vector<unsigned char>& d, const JobSharePair* p) const
+        {
+            return valid && best == b && value == v && bits == bi && donation == d
+                && (p == nullptr || (pair && *pair == *p));
+        }
+    };
+    PplnsCacheKey pplns_cache_key() const
+    {
+        return {m_cached_pplns_valid, m_cached_pplns_best_share, m_cached_pplns_value, m_cached_pplns_bits,
+                m_cached_pplns_donation, m_cached_pplns_pair};
+    }
     bool cached_pplns_matches(const uint256& best, uint64_t value, const std::string& bits,
-                              const std::vector<unsigned char>& donation) const
+                              const std::vector<unsigned char>& donation,
+                              const JobSharePair* pair = nullptr) const
     {
         return m_cached_pplns_valid && m_cached_pplns_best_share == best && m_cached_pplns_value == value
-            && m_cached_pplns_bits == bits && m_cached_pplns_donation == donation;
+            && m_cached_pplns_bits == bits && m_cached_pplns_donation == donation
+            && (pair == nullptr || (m_cached_pplns_pair && *m_cached_pplns_pair == *pair));
     }
     // Jobs not built because the sharechain was busy (CoinbaseResult::held),
     // and refreshes that found no valid PPLNS: /local_stats-free counters, logged.
     mutable std::atomic<uint64_t> m_jobs_held{0};
+    // Jobs held and refreshes without a split because one or two of the
+    // three pair hooks are set (pair_hook_count()).
+    mutable std::atomic<uint64_t> m_partial_pair_jobs{0};
+    std::atomic<uint64_t> m_partial_pair_refreshes{0};
     std::atomic<uint64_t> m_refresh_without_pplns{0};
     void note_job_held(const char* why) const;
     // build_connection_coinbase(_for): the job's share target is sized by the

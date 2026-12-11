@@ -1334,13 +1334,11 @@ std::vector<ltc::ShareType> NodeImpl::handle_get_share(std::vector<uint256> hash
     }
 
     // try_to_lock per the architectural rule (node.hpp:67) — IO thread MUST
-    // never block on m_tracker_mutex.  A blocking shared_lock here was the
-    // root cause of the periodic event-loop freeze + SIGABRT cycle on
-    // contabo (2026-04-12, -16, -19, -21, -25): when the compute thread
-    // held the exclusive lock for a long think+clean cycle on a wedged
-    // chain (~30+s), an incoming SHAREREQ on the IO thread would block
-    // here, the watchdog would fire after 30s of io_context unresponsive,
-    // and systemd would restart.
+    // never block on m_tracker_mutex. With a blocking shared_lock here, a
+    // compute thread holding the exclusive lock for a long think+clean
+    // cycle on a wedged chain (~30+ s) blocks an incoming SHAREREQ on the
+    // IO thread; the watchdog fires after 30 s of an unresponsive
+    // io_context and systemd restarts the node.
     //
     // Empty reply does NOT cause peer disconnect — p2pool's downloader
     // (node.py:120) picks a random peer per request and retries; an empty
@@ -4021,7 +4019,8 @@ void NodeImpl::clean_tracker()
       // Lock released — post work refresh + drain to IO thread.
       // Work refresh (1-5s) runs WITHOUT any lock so shared_lock readers
       // (handle_get_share, send_shares) are never blocked.
-      boost::asio::post(*m_context, [this, clean_best_changed]() {
+      const bool tails_dropped = pass_timing.removed > 0;
+      boost::asio::post(*m_context, [this, clean_best_changed, tails_dropped]() {
         // The flags are released after the try, on every path: nothing else
         // releases a posted cycle's flags.
         try {
@@ -4032,6 +4031,8 @@ void NodeImpl::clean_tracker()
             if (clean_best_changed && m_on_best_share_changed) {
                 LOG_INFO << "[CLEAN] IO-phase: work refresh (best changed)";
                 m_on_best_share_changed();
+            } else if (tails_dropped && m_on_tails_dropped) {
+                m_on_tails_dropped();
             }
             // Peers learn the new best share the way they do after a think
             // (run_think's IO phase): re-push the head walk.
