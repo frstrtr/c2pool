@@ -167,8 +167,10 @@ if (BUILD_TESTING AND GTest_FOUND)
     # view is all or nothing (coin/utxo_accrual.hpp connect_and_flush) over a
     # real UTXOViewDB in a temp dir. It and mempool_ingest_test.cpp read
     # main_dgb.cpp (DGB_MAIN_SRC, source guard of the live wiring).
+    # mul_u64_compare_test.cpp: the exact a*b against c*d the mempool body
+    # uses, on both 128-bit types (native and the MSVC boost type).
     add_executable(dgb_mempool_ingest_test mempool_ingest_test.cpp mempool_body_test.cpp tx_request_test.cpp
-                   utxo_connect_flush_test.cpp)
+                   utxo_connect_flush_test.cpp mul_u64_compare_test.cpp)
     target_link_libraries(dgb_mempool_ingest_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum

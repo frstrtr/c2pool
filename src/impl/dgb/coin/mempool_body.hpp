@@ -63,6 +63,10 @@
 #include <btclibs/span.h>
 #include <btclibs/util/strencodings.h>   // HexStr
 
+#if !defined(__SIZEOF_INT128__)
+#include <boost/multiprecision/cpp_int.hpp>   // MSVC: the 128-bit products below
+#endif
+
 #include <algorithm>
 #include <cstdint>
 #include <exception>
@@ -83,6 +87,38 @@ namespace coin {
 
 /// The block a tx must be final in: its height and the lock-time cutoff, the
 /// median time past of its parent (BIP113).
+// a * b against c * d, exact for any uint64_t operands (the product needs up to
+// 128 bits). The core is a template on the 128-bit type so a test can run both
+// types and compare them. GCC and Clang use the native unsigned __int128; MSVC
+// has no __int128 (error C4235) and uses boost::multiprecision::uint128_t, the
+// same fallback as amount_of_pct (payout_manager.cpp) and
+// bch::coin::abla::muldiv. Both products are exact, so the result is the same.
+template <typename U128>
+inline int cmp_mul_u64_as(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    const U128 lhs = U128(a) * U128(b);
+    const U128 rhs = U128(c) * U128(d);
+    return lhs < rhs ? -1 : (rhs < lhs ? 1 : 0);
+}
+
+#if defined(__SIZEOF_INT128__)
+using mul_u64_wide = unsigned __int128;
+#else
+using mul_u64_wide = boost::multiprecision::uint128_t;
+#endif
+
+/// -1, 0 or 1 as a * b is below, equal to or above c * d.
+inline int cmp_mul_u64(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    return cmp_mul_u64_as<mul_u64_wide>(a, b, c, d);
+}
+
+/// a * b < c * d.
+inline bool mul_u64_less(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    return cmp_mul_u64(a, b, c, d) < 0;
+}
+
 struct LockTimeCutoff {
     uint32_t height{0};  // the block's height (tip + 1)
     int64_t  mtp{0};     // the median time past of its parent (the tip)
@@ -386,8 +422,7 @@ inline MempoolBody select_mempool_body(const MempoolSnapshot& snapshot,
 
         // (c) BlockAssembler blockMinFeeRate: fee * 1000 / vsize >= min.
         const uint64_t vsize = (static_cast<uint64_t>(e.weight) + 3) / 4;
-        if (static_cast<unsigned __int128>(e.fee) * 1000
-            < static_cast<unsigned __int128>(params.min_feerate_sat_per_kvb) * vsize) {
+        if (mul_u64_less(e.fee, 1000, params.min_feerate_sat_per_kvb, vsize)) {
             exclude(i, "below-min-feerate");
             continue;
         }
@@ -419,10 +454,10 @@ inline MempoolBody select_mempool_body(const MempoolSnapshot& snapshot,
     auto better = [&](size_t a, size_t b) {
         const auto& ea = entries[a];
         const auto& eb = entries[b];
-        const unsigned __int128 lhs = static_cast<unsigned __int128>(ea.fee) * ((static_cast<uint64_t>(eb.weight) + 3) / 4);
-        const unsigned __int128 rhs = static_cast<unsigned __int128>(eb.fee) * ((static_cast<uint64_t>(ea.weight) + 3) / 4);
-        if (lhs != rhs)
-            return lhs > rhs;
+        const int c = cmp_mul_u64(ea.fee, (static_cast<uint64_t>(eb.weight) + 3) / 4,
+                                  eb.fee, (static_cast<uint64_t>(ea.weight) + 3) / 4);
+        if (c != 0)
+            return c > 0;
         return ea.txid < eb.txid;
     };
 
