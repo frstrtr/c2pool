@@ -876,18 +876,18 @@ TEST(DashConformanceVersionNeg, PlainCountAndWeightVsOutOfBandKat) {
         << "v36 weight != CPython KAT (3x diff1 work)";
 }
 
-// 60% SUCCESSOR switch gate, PPLNS-WEIGHTED exact-rational semantics (D1 /
-// F10 685669e9). KAT booleans from CPython have_w*100 >= total_w*60 (no floor).
-// The 4/7 case now REJECTS (400 < 420) where the prior plain-floor gate cleared
-// it (thr=floor(4.2)=4) -- the exact divergence D1 standardizes away.
+// 60% SUCCESSOR switch gate, PPLNS-WEIGHTED, oracle floor form (#1944):
+// p2pool-merged-v36 data.py:1492 rejects iff have < sum*60//100. KAT booleans
+// from CPython `not (have < total*60//100)`. The 4/7 case ACCEPTS: the threshold
+// is floor(4.2) = 4 (the cross-multiplied 400 >= 420 would reject it).
 TEST(DashConformanceVersionNeg, SuccessorGuard60PercentWeightedKat) {
     using dash::version_negotiation::successor_switch_allowed;
     EXPECT_TRUE (successor_switch_allowed({{36u, uint288(6u)},  {16u, uint288(4u)}},  36u)); // 6/10 = 60%
     EXPECT_FALSE(successor_switch_allowed({{36u, uint288(5u)},  {16u, uint288(5u)}},  36u)); // 5/10 = 50%
     EXPECT_TRUE (successor_switch_allowed({{36u, uint288(60u)}, {16u, uint288(40u)}}, 36u)); // 60/100 = 60%
     EXPECT_FALSE(successor_switch_allowed({{36u, uint288(59u)}, {16u, uint288(41u)}}, 36u)); // 59/100 = 59%
-    EXPECT_FALSE(successor_switch_allowed({{36u, uint288(4u)},  {16u, uint288(3u)}},  36u)); // 4/7: 400 < 420 -> reject
-    EXPECT_FALSE(successor_switch_allowed({{36u, uint288(3u)},  {16u, uint288(4u)}},  36u)); // 3/7: 300 < 420 -> reject
+    EXPECT_TRUE (successor_switch_allowed({{36u, uint288(4u)},  {16u, uint288(3u)}},  36u)); // 4/7: 4 >= floor(4.2)=4 -> accept
+    EXPECT_FALSE(successor_switch_allowed({{36u, uint288(3u)},  {16u, uint288(4u)}},  36u)); // 3/7: 3 <  4 -> reject
     EXPECT_FALSE(successor_switch_allowed({}, 36u));                                          // empty
 }
 
@@ -913,9 +913,18 @@ TEST(DashConformanceVersionNeg, CrossingSuccessorFloor85Kat) {
     EXPECT_TRUE (successor_switch_allowed(w70, 36u, false)); // post-crossing: clears (delegates)
     EXPECT_FALSE(successor_switch_allowed(w70, 36u, true));  // crossing: 70 < 85 -> DENY (fork-safe)
 
-    // 85% boundary: exact rational, floor cleared at exactly 85%.
-    EXPECT_TRUE (successor_switch_allowed(w85, 36u, true));  // 8500 >= 8500
-    EXPECT_FALSE(successor_switch_allowed(w84, 36u, true));  // 8400 <  8500 -> deny
+    // 85% boundary, T=100 (85*T a multiple of 100: floor and exact agree).
+    EXPECT_TRUE (successor_switch_allowed(w85, 36u, true));  // 85 >= 85
+    EXPECT_FALSE(successor_switch_allowed(w84, 36u, true));  // 84 <  85 -> deny
+
+    // 85% boundary, T=7 (#1944): oracle p2pool-dash data.py:392 threshold is
+    // 7*85//100 = floor(5.95) = 5, so have=5 ACCEPTS and have=4 rejects.
+    const std::map<uint64_t, uint288> w5of7 = {{36u, uint288(5u)}, {16u, uint288(2u)}};
+    const std::map<uint64_t, uint288> w4of7 = {{36u, uint288(4u)}, {16u, uint288(3u)}};
+    EXPECT_TRUE (successor_switch_allowed(w5of7, 36u, true));  // 5 >= 5 -> accept
+    EXPECT_FALSE(successor_switch_allowed(w4of7, 36u, true));  // 4 <  5 -> deny
+    // The unified 60% gate at T=7: threshold floor(4.2) = 4, so 4/7 clears there.
+    EXPECT_TRUE (successor_switch_allowed(w4of7, 36u, false));
 
     // Above the floor: both gates agree.
     EXPECT_TRUE (successor_switch_allowed(w90, 36u, true));
@@ -933,6 +942,30 @@ TEST(DashConformanceVersionNeg, CrossingSuccessorFloor85Kat) {
     for (const auto* w : {&w50, &w70, &w85, &w90})
         EXPECT_EQ(successor_switch_allowed(*w, 36u, false),
                   successor_switch_allowed(*w, 36u));
+}
+
+// #1944: both successor gates equal the oracle expression for every tally of
+// T = 1..200 equal-weight shares, every have = 0..T. The oracle rejects iff
+//   have < T*pct//100     (p2pool-dash data.py:392 pct=85; merged-v36 data.py:1492 pct=60)
+// Written here with plain integers as the oracle writes it, independent of uint288.
+TEST(DashConformanceVersionNeg, SuccessorGatesMatchOracleFloorTable) {
+    using dash::version_negotiation::successor_switch_allowed;
+    int split_60 = 0, split_85 = 0;  // cases where floor and cross-multiplied differ
+    for (uint64_t T = 1; T <= 200; ++T) {
+        for (uint64_t have = 0; have <= T; ++have) {
+            const std::map<uint64_t, uint288> w = {{36u, uint288(have)}, {16u, uint288(T - have)}};
+            const bool oracle_60 = !(have < T * 60 / 100);
+            const bool oracle_85 = !(have < T * 85 / 100);
+            ASSERT_EQ(successor_switch_allowed(w, 36u), oracle_60) << "T=" << T << " have=" << have;
+            ASSERT_EQ(successor_switch_allowed(w, 36u, false), oracle_60) << "T=" << T << " have=" << have;
+            ASSERT_EQ(successor_switch_allowed(w, 36u, true), oracle_85) << "T=" << T << " have=" << have;
+            split_60 += oracle_60 != (have * 100 >= T * 60);
+            split_85 += oracle_85 != (have * 100 >= T * 85);
+        }
+    }
+    // The table covers the boundary cases where the two forms disagree (T=7 is one).
+    EXPECT_GT(split_60, 0);
+    EXPECT_GT(split_85, 0);
 }
 
 // v36 activation gate, exact-rational 95% on the work-weighted tally. KAT
@@ -1097,6 +1130,74 @@ TEST(DashConformanceVersionWiring, GenesisShareAdmitted) {
     const uint160 A = miner_h160(0x15);
     add_versioned(sc, 0x86, uint256(), 36, BITS_DIFF1, A);    // null prev_hash
     EXPECT_NO_THROW(dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false));
+}
+
+// #1944 on a real chain: a desired_version 16 -> 36 share whose [9/10..10/10]
+// tail window (CL=20 -> 2 shares) holds 1 of 2 successor votes. The shares use
+// bits 0x2100ffff (target 0xffff << 240), whose work is exactly 1, so the
+// weighted tally equals the vote count: have = 1, total = 2. Floor threshold
+// floor(2*60/100) = floor(2*85/100) = 1, so both gates accept, as the oracle
+// does (1 < 1 is false); the cross-multiplied form rejected it (100 < 120,
+// 100 < 170). With diff-1 shares (work ~2^32 each) the same 1-of-2 window is
+// 1*W < floor(1.2*W) and rejects under both forms, which is why the unit-work
+// bits are used here. The share itself is admitted by verify_share (share-type
+// rule, data.py:345).
+namespace { constexpr uint32_t BITS_UNIT_WORK = 0x2100ffffu; }
+TEST(DashConformanceVersionWiring, UpgradeAtFloorBoundaryAdmitted) {
+    SyntheticChain sc;
+    const uint160 A = miner_h160(0x16);
+    // 22 shares with one v36 among v16: the tip's window is the 2 shares
+    // ending 18 back (CL*9/10 = 18, CL/10 = 2), i.e. indexes 3 and 2.
+    uint256 prev = uint256();
+    for (int i = 0; i < 22; ++i) {
+        const uint64_t v = (i == 3) ? 36u : 16u;
+        prev = add_versioned(sc, static_cast<uint8_t>(0xa0 + i), prev, v, BITS_UNIT_WORK, A);
+    }
+    auto win = dash::version_negotiation::negotiation_window(sc.chain, prev, CL);
+    ASSERT_TRUE(win.has_value());
+    ASSERT_EQ(win->dist, 2u);
+    auto weights = dash::version_negotiation::get_desired_version_weights(sc.chain, win->start_hash, win->dist);
+    ASSERT_TRUE(weights.contains(36u) && weights.contains(16u))
+        << "fixture: the window must hold one v36 and one v16 vote";
+    ASSERT_TRUE(weights[36u] == uint288(1u)) << "fixture: unit-work bits must weigh 1";
+    ASSERT_TRUE(weights[16u] == uint288(1u)) << "fixture: unit-work bits must weigh 1";
+    EXPECT_TRUE(dash::version_negotiation::successor_switch_allowed(weights, 36u));
+    EXPECT_TRUE(dash::version_negotiation::successor_switch_allowed(weights, 36u, /*crossing_active=*/true));
+    EXPECT_TRUE(dash::version_negotiation::successor_switch_allowed(weights, 36u, /*crossing_active=*/false));
+    add_versioned(sc, 0xc0, prev, 36, BITS_UNIT_WORK, A);      // desired_version 16 -> 36
+    EXPECT_NO_THROW(dash::verify_share(*sc.pool.back(), sc.chain, CL, kVgParams, /*verify_init=*/false));
+}
+
+// #1944 total == 0: the gates reject an empty tally (the oracle would accept
+// 0 < 0). A window from negotiation_window is never empty: it exists only when
+// CHAIN_LENGTH ancestors exist, and then holds CHAIN_LENGTH/10 >= 1 shares, each
+// with work >= 1, so total > 0 at every height from CL up.
+TEST(DashConformanceVersionWiring, EmptyTallyUnreachableAfterHistoryCheck) {
+    using namespace dash::version_negotiation;
+    EXPECT_FALSE(successor_switch_allowed({}, 36u));
+    EXPECT_FALSE(successor_switch_allowed({}, 36u, true));
+    EXPECT_FALSE(successor_switch_allowed({}, 36u, false));
+
+    // Real networks: the window is never empty.
+    EXPECT_GE(dash::SharechainConfig::CHAIN_LENGTH / 10, 1u);
+    EXPECT_GE(dash::SharechainConfig::TESTNET_CHAIN_LENGTH / 10, 1u);
+
+    SyntheticChain sc;
+    const uint160 A = miner_h160(0x17);
+    uint256 prev = uint256();
+    for (int n = 1; n <= static_cast<int>(CL) + 5; ++n) {
+        prev = add_versioned(sc, static_cast<uint8_t>(0xd0 + n), prev, 16, BITS_DIFF1, A);
+        auto win = negotiation_window(sc.chain, prev, CL);
+        if (n < static_cast<int>(CL)) {
+            EXPECT_FALSE(win.has_value()) << "n=" << n;   // no window below CL ancestors
+            continue;
+        }
+        ASSERT_TRUE(win.has_value()) << "n=" << n;
+        uint288 total(0);
+        for (const auto& [v, w] : get_desired_version_weights(sc.chain, win->start_hash, win->dist))
+            total += w;
+        EXPECT_TRUE(total > uint288(0)) << "empty window tally at n=" << n;
+    }
 }
 
 // Phase-1 composition: with verify_init=true the combined entry runs
