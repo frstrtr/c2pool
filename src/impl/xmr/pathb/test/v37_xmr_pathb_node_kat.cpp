@@ -24796,7 +24796,10 @@ void md_screen(const std::string& k) {
 // template and its issued jobs stay, the held template is ticked). Each key on a fresh ScreenRig; template 1 is made
 // first (none for nck4 and ncw4); `low` is the lowest of the 60 median rows of the build at the Monero tip now (40f's
 // placement: on template 1's tip, whose window was cached when template 1 was made, so the build meets the row at its
-// median step). Every key prints the attempt pass's build (its status and fetch_cause).
+// median step). Off the best tip, and for nck4's first build, the keys hide P_r's parent with the Monero tip two above
+// the build's P_t (md_off_best_above; nck4 the same at the genesis tip): the window step reads from P_t down, so the
+// build passes it and Defers at the median step. Every key prints the attempt pass's build (its status and
+// fetch_cause).
 //   ncw1   the control off the best tip: the lowest median row of the new best's build hidden, at or below its P_t on
 //          its window walk (not cached): the build Defers at the window step (no fetch_cause), the pass clears, a later
 //          own share on the held job stale, as on master.
@@ -24827,8 +24830,9 @@ void md_screen(const std::string& k) {
 //          relay node); the want reads only the Defer, its cause and its fetch, the three fields checked (mdbuild calls it).
 //   nck13  the ids on a keep: the list unchanged, no new id; a peer's receipt pending, the next keep re-issues once.
 //   nck14  P_r itself not held after a keep: the next attempt clears, every kept id withdrawn, a later own share stale.
-//   nck15  off the best tip while the best chain moves twice: each own share ends at row 20 or a later row (its end
-//          printed), row 20's verdict the same at both.
+//   nck15  off the best tip while the best chain moves twice (each attempt with P_r's parent hidden, two above that
+//          build's P_t): each own share ends at row 20 or a later row (its end printed), row 20's verdict the
+//          same at both.
 //   nck18  on the best tip with the list current: a keep leaves it current, a later own share is its own carrier.
 bool md_median_defer(const pb::PathbTemplate& t, const pb::Hash32& row, pb::Missing cause) {
     return t.status == pb::TemplateStatus::Defer && t.fetch == row && t.fetch_cause && *t.fetch_cause == cause;
@@ -24844,11 +24848,26 @@ bool md_off_best(ScreenRig& s) {
     s.hidden.insert(mon_block(s.h.mon_tip - 59));
     return placed;
 }
+// The keep's placement off the best tip (the placement stated above MedianRows): B's best moves as in md_off_best, then
+// the Monero tip two above the new best's P_t and P_r's parent hidden. The window step reads from P_t down, so the
+// attempt's build passes it and Defers at the median step (fetch_cause set).
+bool md_off_best_above(ScreenRig& s) {
+    s.h.tick_monero();
+    const bool placed = s.h.mine(s.a, 1, 6090).action == pb::NodeAction::Placed
+                        && s.B().tree().best().id == s.h[s.a].tree().best().id;
+    s.h.tick_monero(2);
+    s.hidden.insert(mon_block(s.h.mon_tip - 1));
+    return placed;
+}
 bool md_kept(const pb::ServePassOut& p, ScreenRig& s, std::uint32_t t1) {
     return p.tmpl == pb::PassTemplate::NoTemplate && p.subject == pb::TickSubject::Kept && s.g->js.has_template()
            && s.g->js.issued(t1, kRigMine).has_value();
 }
-// The attempt pass's own build (PassRig::made_last): a Defer at the window step names the row with no fetch_cause.
+// The attempt pass's own build (PassRig::made_last): a Defer at the median step names the row with fetch_cause set; a
+// Defer at the window step names it with none.
+bool md_made_median(ScreenRig& s, const pb::Hash32& row) {
+    return s.g->made_last && md_median_defer(*s.g->made_last, row, pb::Missing::MissingBlock);
+}
 bool md_window_defer(ScreenRig& s, const pb::Hash32& row) {
     const std::optional<pb::PathbTemplate>& m = s.g->made_last;
     return m && m->status == pb::TemplateStatus::Defer && m->fetch == row && !m->fetch_cause;
@@ -24886,17 +24905,20 @@ void md_keep(const std::string& k) {
         return;
     }
     if (k == "nck4") {
-        s.hidden.insert(low);
+        // the keep's placement at the genesis tip: the Monero tip two above its P_t, P_r's parent hidden
+        s.h.tick_monero();
+        const pb::Hash32 row = mon_block(s.h.mon_tip - 1);
+        s.hidden.insert(row);
         s.g->gate.suspended = true;
         s.g->queue.push_back(RigHit{0, 6102, false, true});  // a hit queued before the pass (template id 0: none issued)
         const std::uint64_t own0 = s.g->own_calls, drop0 = s.g->dropped;
-        const pb::PathbTemplate tm = s.B().make_template(s.h.now);
         const ScreenCount c0 = screen_count(s);
         const std::uint64_t ticks0 = s.g->ticks;
         const pb::ServePassOut p = s.pass(in_attempt(false));
         const ScreenCount c1 = screen_count(s);
         print_screen(tag, c0, c1);
-        check(md_median_defer(tm, low, pb::Missing::MissingBlock) && p.tmpl == pb::PassTemplate::NoTemplate
+        md_print_made(tag, s, row);
+        check(md_made_median(s, row) && p.tmpl == pb::PassTemplate::NoTemplate
                       && p.subject == pb::TickSubject::None && s.g->ticks == ticks0 && c1.clears == c0.clears
                       && !s.g->js.has_template() && s.g->mine_job() == 0 && p.preview_closed && p.gate_closed
                       && !p.mismatch && s.g->dropped == drop0 + 1 && s.g->own_calls == own0,
@@ -24958,12 +24980,11 @@ void md_keep(const std::string& k) {
         return;
     }
     if (k == "nck5") {
-        const bool moved = md_off_best(s);
-        const pb::Hash32 row = mon_block(s.h.mon_tip - 59);
-        const pb::PathbTemplate tm = s.B().make_template(s.h.now);
+        const bool moved = md_off_best_above(s);
+        const pb::Hash32 row = mon_block(s.h.mon_tip - 1);
         const pb::ServePassOut p = s.pass(in_attempt(true));
-        const bool kept = moved && md_median_defer(tm, row, pb::Missing::MissingBlock) && md_kept(p, s, t1)
-                          && p.action == pb::TickAction::Void;
+        md_print_made(tag, s, row);
+        const bool kept = moved && md_made_median(s, row) && md_kept(p, s, t1) && p.action == pb::TickAction::Void;
         pb::Hash32 own{};
         const std::optional<pb::NodeEventResult> r = s.share(t1, 6111, &own);
         const pb::PendingReceipt* e = s.B().pending().get(own);
@@ -24987,13 +25008,13 @@ void md_keep(const std::string& k) {
         return;
     }
     if (k == "nck6") {  // B's pending cap is 1 in this rig
-        const bool moved = md_off_best(s);
-        const pb::Hash32 row = mon_block(s.h.mon_tip - 59);
-        const pb::PathbTemplate tm = s.B().make_template(s.h.now);
+        const bool moved = md_off_best_above(s);
+        const pb::Hash32 row = mon_block(s.h.mon_tip - 1);
         const pb::ServePassOut p = s.pass(in_attempt(true));
+        md_print_made(tag, s, row);
         const std::size_t size0 = s.B().pending().size();
-        const bool kept = moved && md_median_defer(tm, row, pb::Missing::MissingBlock) && md_kept(p, s, t1)
-                          && p.action == pb::TickAction::Void && s.B().pending().cap() == 1 && size0 == 0;
+        const bool kept = moved && md_made_median(s, row) && md_kept(p, s, t1) && p.action == pb::TickAction::Void
+                          && s.B().pending().cap() == 1 && size0 == 0;
         // three own shares on the held job: one tip and one h, so the full set puts out the lowest id first (as n3)
         std::vector<std::pair<pb::Hash32, std::uint32_t>> v;
         if (const std::optional<pb::IssuedJob> j = s.g->js.issued(t1, kRigMine))
@@ -25027,10 +25048,11 @@ void md_keep(const std::string& k) {
         return;
     }
     if (k == "nck10") {
-        const bool moved = md_off_best(s);
-        const pb::Hash32 row = mon_block(s.h.mon_tip - 59);
+        const bool moved = md_off_best_above(s);
+        const pb::Hash32 row = mon_block(s.h.mon_tip - 1);
         const pb::ServePassOut p = s.pass(in_attempt(true));
-        const bool kept = moved && md_kept(p, s, t1) && p.action == pb::TickAction::Void;
+        md_print_made(tag, s, row);
+        const bool kept = moved && md_made_median(s, row) && md_kept(p, s, t1) && p.action == pb::TickAction::Void;
         const std::optional<pb::IssuedJob> j = s.g->js.issued(t1, kRigMine);
         const std::optional<std::uint64_t> origin = j ? s.B().receipt_origin(j->job.body) : std::nullopt;
         // A's chain moves (per step one Monero move of Fresh and one carrier of A; the median row shown while B admits
@@ -25071,6 +25093,7 @@ void md_keep(const std::string& k) {
         // on the best tip
         s.hidden.insert(low);
         const pb::ServePassOut p = s.pass(in_attempt(true));
+        md_print_made(tag + " on the best tip", s, low);
         const bool kept = md_kept(p, s, t1);
         s.hidden.insert(pr1);
         (void)s.pass(in_check());
@@ -25086,9 +25109,11 @@ void md_keep(const std::string& k) {
         ScreenRig o;
         const std::uint32_t u1 = o.attempt(false);
         const pb::Hash32 upr = o.p_r_now();
-        const bool moved = u1 != 0 && md_off_best(o);
+        const bool moved = u1 != 0 && md_off_best_above(o);
+        const pb::Hash32 orow = mon_block(o.h.mon_tip - 1);
         const pb::ServePassOut q = o.pass(in_attempt(true));
-        const bool okept = md_kept(q, o, u1) && q.action == pb::TickAction::Void;
+        md_print_made(tag + " off the best tip", o, orow);
+        const bool okept = md_made_median(o, orow) && md_kept(q, o, u1) && q.action == pb::TickAction::Void;
         o.hidden.insert(upr);
         (void)o.pass(in_check());
         const ScreenCount d0 = screen_count(o);
@@ -25132,16 +25157,20 @@ void md_keep(const std::string& k) {
         s.g->queue.push_back(RigHit{t1, 6141, false, true});
         const std::uint64_t own0 = s.g->own_calls, drop0 = s.g->dropped;
         const pb::ServePassOut p = s.pass(in_attempt(true));
+        md_print_made(tag + " on the best tip", s, low);
         const bool on = p.tmpl == pb::PassTemplate::NoTemplate && !p.preview_closed && !p.gate_closed && !p.mismatch
                         && s.g->own_calls == own0 + 1 && s.g->dropped == drop0;
         ScreenRig o;
         const std::uint32_t u1 = o.attempt(false);
-        const bool moved = u1 != 0 && md_off_best(o);
+        const bool moved = u1 != 0 && md_off_best_above(o);
+        const pb::Hash32 orow = mon_block(o.h.mon_tip - 1);
         o.g->gate.suspended = true;
         o.g->queue.push_back(RigHit{u1, 6142, false, true});
         const std::uint64_t oown0 = o.g->own_calls, odrop0 = o.g->dropped;
         const pb::ServePassOut q = o.pass(in_attempt(true));
-        const bool off = moved && q.tmpl == pb::PassTemplate::NoTemplate && q.preview_closed && q.gate_closed && !q.mismatch
+        md_print_made(tag + " off the best tip", o, orow);
+        const bool off = moved && md_made_median(o, orow) && q.tmpl == pb::PassTemplate::NoTemplate
+                         && q.preview_closed && q.gate_closed && !q.mismatch
                          && o.g->own_calls == oown0 && o.g->dropped == odrop0 + 1;
         std::printf("  %s: on the best tip: preview closed %d, gate closed %d, own calls %+lld, dropped %+lld; off it: "
                     "preview closed %d, gate closed %d, own calls %+lld, dropped %+lld\n",
@@ -25235,16 +25264,23 @@ void md_keep(const std::string& k) {
         return;
     }
     if (k == "nck15") {
-        const bool moved = md_off_best(s);
-        const pb::Hash32 row = mon_block(s.h.mon_tip - 59);
+        const bool moved = md_off_best_above(s);
+        const pb::Hash32 row = mon_block(s.h.mon_tip - 1);
         const pb::ServePassOut p1 = s.pass(in_attempt(true));
-        const bool kept = md_kept(p1, s, t1) && p1.action == pb::TickAction::Void;
+        md_print_made(tag + " first pass", s, row);
+        const bool kept = md_made_median(s, row) && md_kept(p1, s, t1) && p1.action == pb::TickAction::Void;
         const std::optional<pb::NodeEventResult> r1 = s.share(t1, 6191);
         s.hidden.erase(row);
         const bool moved2 = s.h.mine(s.a, 1, 6192).action == pb::NodeAction::Placed
                             && s.B().tree().best().id == s.h[s.a].tree().best().id;
-        s.hidden.insert(row);
+        // the next build's P_t is the new best's: the Monero tip two above it and P_r's parent hidden (as
+        // md_off_best_above); the first row stays shown, it now lies on the new tip's window walk
+        s.h.tick_monero(2);
+        const pb::Hash32 row2 = mon_block(s.h.mon_tip - 1);
+        s.hidden.insert(row2);
         const pb::ServePassOut p2 = s.pass(in_attempt(true));
+        md_print_made(tag + " second pass", s, row2);
+        const bool kept2 = md_made_median(s, row2) && p2.action == pb::TickAction::Void;
         const std::optional<pb::NodeEventResult> r2 = s.share(t1, 6193);
         for (const std::optional<pb::NodeEventResult>* r : {&r1, &r2})
             std::printf("  %s: share end %d, verdict %d, row %d, body %zu\n", tag.c_str(),
@@ -25253,7 +25289,7 @@ void md_keep(const std::string& k) {
         const bool r20_1 = r1 && r1->admit.row == pb::RowId::R20, r20_2 = r2 && r2->admit.row == pb::RowId::R20;
         // row 20 judged both: each share ended at row 20 or at a later row (a pending end is row 30)
         const bool judged = r1 && r2 && r1->admit.row >= pb::RowId::R20 && r2->admit.row >= pb::RowId::R20;
-        check(moved && moved2 && kept && p2.action == pb::TickAction::Void && judged && r20_1 == r20_2,
+        check(moved && moved2 && kept && kept2 && judged && r20_1 == r20_2,
               tag + ": off the best tip while the best chain moves: kept and voided at each pass, each own share's end "
                     "at row 20 or a later row (printed), row 20's verdict the same at both");
         return;
