@@ -9,7 +9,9 @@
 // keeps for relay and persist is exactly the share it belongs to. Pinned
 // through the real handlers of both generations (Legacy and Actual), with a
 // packed V35 share and the same bytes plus one:
-//   (1) load_share refuses the longer contents and loads the exact ones;
+//   (1) load_share refuses the longer contents and loads the exact ones.
+//       The share sets a last_txout_nonce and the loaded share must carry
+//       it, so that field dropped from both the packer and the loader shows;
 //   (2) the shares handler hands nothing on from the longer contents: no
 //       share reaches a batch, the chain or the received-bytes maps. The exact
 //       contents reach the batch (phase 1 then refuses this made-up share and
@@ -66,6 +68,8 @@ boost::asio::io_context& idle_context()
     return ioc;
 }
 
+constexpr std::uint64_t k_last_txout_nonce = 0x0123456789abcdefULL;
+
 // A V35 share's contents, as a peer sends them. Its coinbase is empty, so
 // phase 1 refuses it at its first check (share_init_verify: bad coinbase
 // size) and the chain never takes it.
@@ -73,6 +77,7 @@ std::vector<unsigned char> packed_v35()
 {
     dgb::PaddingBugfixShare v35;
     v35.m_hash_link.m_state.m_data.assign(32, 0x00);
+    v35.m_last_txout_nonce = k_last_txout_nonce;
     dgb::ShareType st;
     st = new dgb::PaddingBugfixShare(v35);
     auto packed = pack(st);
@@ -240,6 +245,9 @@ TEST(DgbShareLateEnd, TheLoaderRefusesBytesAfterTheShare)
     auto s = dgb::load_share(ok, NetService{"test", 0});
     EXPECT_NE(dgb::share_ptr_id(s), static_cast<const void*>(nullptr)) << "the exact contents did not load";
     EXPECT_EQ(s.version(), 35);
+    std::uint64_t nonce = 0;
+    s.invoke([&](auto* obj) { nonce = obj->m_last_txout_nonce; });
+    EXPECT_EQ(nonce, k_last_txout_nonce) << "the loaded share lost its last_txout_nonce";
     s.destroy();
 }
 
