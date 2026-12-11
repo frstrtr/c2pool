@@ -10,7 +10,8 @@
 //        attempt or a check
 //   3a   an attempt: make_template (no carried list); a status other than Ok
 //        and NoTemplate (or no source snapshot) clears the job source here,
-//        before the drain
+//        before the drain; a Defer on a median row (fetch_cause set) keeps the
+//        held template as NoTemplate does
 //   3a'  the lane state updated once from this pass's HOLD / FORK-FUSE
 //   drain  the --mine hits queued so far: dropped when the gate this pass
 //        computes is closed (lane_gate_preview, the held template read after
@@ -121,9 +122,11 @@ ServePassOut serve_pass(Ops& ops, ServePassState& st, ServeDueIn in) {
     JobNetwork net;
     if (d1.due == ServeDue::Attempt) {
         made = ops.make_template(net);
-        out.tmpl = made->status == TemplateStatus::Ok           ? PassTemplate::Ok
-                   : made->status == TemplateStatus::NoTemplate ? PassTemplate::NoTemplate
-                                                                : PassTemplate::Cleared;
+        // a Defer on a median row (fetch_cause set) keeps the held template, as NoTemplate does
+        const bool median_defer = made->status == TemplateStatus::Defer && made->fetch_cause.has_value();
+        out.tmpl = made->status == TemplateStatus::Ok                             ? PassTemplate::Ok
+                   : (made->status == TemplateStatus::NoTemplate || median_defer) ? PassTemplate::NoTemplate
+                                                                                  : PassTemplate::Cleared;
         st.last = out.tmpl;
         if (out.tmpl == PassTemplate::Cleared) ops.clear();
     }
