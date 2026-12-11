@@ -11,7 +11,9 @@
 //
 //   [1] load_share refuses the longer contents, freeing the share it read
 //       (the live share count is the same before and after), and loads the
-//       exact ones;
+//       exact ones. The share sets a last_txout_nonce and the loaded share
+//       must carry it, so that field dropped from both the packer and the
+//       loader shows;
 //   [2] the shares handler hands nothing on from the longer contents: no
 //       share reaches a batch, the chain or the received-bytes maps. The
 //       exact contents reach the batch (phase 1 then refuses this made-up
@@ -87,10 +89,14 @@ boost::asio::io_context& idle_context()
 // A V36 share's contents, as a peer sends them. Its coinbase is empty, so
 // phase 1 refuses it at its first check (share_init_verify: bad coinbase
 // size) and the chain never takes it.
+// Not zero, so a field the packer and the loader both skip still shows.
+constexpr std::uint64_t k_last_txout_nonce = 0x0123456789abcdefULL;
+
 std::vector<unsigned char> packed_v36()
 {
     bp::MergedMiningShare s;
     s.m_hash_link.m_state.m_data.assign(32, 0x00);
+    s.m_last_txout_nonce = k_last_txout_nonce;
     bp::ShareType st;
     st = new bp::MergedMiningShare(s);
     auto packed = pack(st);
@@ -233,15 +239,19 @@ int run_bip110_share_late_end_checks()
                 live() == live_before);
 
         bool loaded = false;
+        std::uint64_t nonce = 0;
         chain::RawShare ok(kType, BaseScript(exact));
         try {
             auto s = bp::load_share(ok, NetService{"kat", 0});
             loaded = bp::share_ptr_id(s) != nullptr;
+            s.ACTION({ nonce = obj->m_last_txout_nonce; });
             s.destroy();
         } catch (const std::exception&) {
             loaded = false;
         }
         lexpect("[1] the exact contents load", loaded);
+        lexpect("[1] the loaded share carries the packed last_txout_nonce",
+                nonce == k_last_txout_nonce);
     }
 
     SocketPeer sp;
