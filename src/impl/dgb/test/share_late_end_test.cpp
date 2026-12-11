@@ -9,7 +9,9 @@
 // keeps for relay and persist is exactly the share it belongs to. Pinned
 // through the real handlers of both generations (Legacy and Actual), with a
 // packed V35 share and the same bytes plus one:
-//   (1) load_share refuses the longer contents and loads the exact ones.
+//   (1) load_share refuses the longer contents, freeing the share it read
+//       (the live share count is the same before and after), and loads the
+//       exact ones.
 //       The share sets a last_txout_nonce and the loaded share must carry
 //       it, so that field dropped from both the packer and the loader shows;
 //   (2) the shares handler hands nothing on from the longer contents: no
@@ -59,6 +61,11 @@ struct QuietLog {
 std::uint64_t destroyed()
 {
     return dgb::orphan_share_destroy_counter().load(std::memory_order_relaxed);
+}
+
+std::int64_t live()
+{
+    return dgb::live_share_count().load(std::memory_order_relaxed);
 }
 
 // Never run; outlives every node.
@@ -195,6 +202,7 @@ void the_handlers_refuse_contents_that_run_past_the_share(const char* gen)
     longer.push_back(0x00);
 
     SocketPeer sp;
+    const std::int64_t live_before = live();
     {
         HandlerNode<Generation> node;
         EXPECT_EQ(node.shares(longer, sp.peer), 0u)
@@ -203,6 +211,7 @@ void the_handlers_refuse_contents_that_run_past_the_share(const char* gen)
         EXPECT_EQ(node.pending_adds(), 0u);
         EXPECT_EQ(node.raw_bytes(), 0u) << "shares: bytes kept from the longer contents";
     }
+    EXPECT_EQ(live(), live_before) << "shares: the share read from the longer contents was not freed";
     {
         HandlerNode<Generation> node;
         EXPECT_EQ(node.shares(exact, sp.peer), 1u)
@@ -233,6 +242,7 @@ TEST(DgbShareLateEnd, TheLoaderRefusesBytesAfterTheShare)
     longer.push_back(0x00);
 
     chain::RawShare raw(35, BaseScript(longer));
+    const std::int64_t live_before = live();
     try {
         auto s = dgb::load_share(raw, NetService{"test", 0});
         s.destroy();
@@ -240,6 +250,7 @@ TEST(DgbShareLateEnd, TheLoaderRefusesBytesAfterTheShare)
     } catch (const std::invalid_argument& e) {
         EXPECT_EQ(std::string(e.what()), "share contents run past the share's end");
     }
+    EXPECT_EQ(live(), live_before) << "the loader did not free the share it refused";
 
     chain::RawShare ok(35, BaseScript(exact));
     auto s = dgb::load_share(ok, NetService{"test", 0});

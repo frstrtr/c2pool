@@ -170,6 +170,26 @@ size_t count_of(const std::string& s, const std::string& what)
     return n;
 }
 
+// Code lines only: block and line comments taken out, so a call or a check
+// that is commented out does not count.
+std::string code_only(const std::string& src)
+{
+    std::string out;
+    out.reserve(src.size());
+    for (size_t i = 0; i < src.size();) {
+        if (src.compare(i, 2, "/*") == 0) {
+            const size_t end = src.find("*/", i + 2);
+            i = (end == std::string::npos) ? src.size() : end + 2;
+        } else if (src.compare(i, 2, "//") == 0) {
+            const size_t end = src.find('\n', i);
+            i = (end == std::string::npos) ? src.size() : end;
+        } else {
+            out += src[i++];
+        }
+    }
+    return out;
+}
+
 // node.hpp beside DGB_NODE_SRC (dgb/test/CMakeLists.txt).
 std::string node_hpp_path()
 {
@@ -309,6 +329,7 @@ TEST(DgbRawShareBytes, TheCleanCycleLimitsEachMapOnItsOwn)
         node.m_raw_share_pending[H(100 + i)] = raw_of(100 + i);
     for (uint64_t i = 1; i <= 3; ++i)
         node.m_raw_share_cache[H(200 + i)] = raw_of(200 + i);
+    ASSERT_EQ(node.m_raw_share_pending.size(), 6u) << "control: over the limit before the pass";
 
     boost::asio::io_context ioc;
     ASSERT_TRUE(clean_cycle(node, ioc)) << "the clean cycle did not end";
@@ -321,6 +342,51 @@ TEST(DgbRawShareBytes, TheCleanCycleLimitsEachMapOnItsOwn)
     ASSERT_TRUE(clean_cycle(node, ioc)) << "the clean cycle did not end";
     EXPECT_TRUE(node.m_raw_share_cache.empty()) << "6 relay entries over a limit of 4 stayed";
     EXPECT_EQ(node.m_raw_share_pending.size(), 1u) << "the unverified map under its limit was touched";
+}
+
+// (6b) Through the live path: phase 2 adopts six shares with their bytes
+// while the limit is 4. With no clean pass the unverified map holds all six
+// (the control: nothing on the ingest path bounds it); after one real
+// clean_tracker() pass it is at the limit or under. (That pass also runs
+// think(), whose refusals drop unverified bytes too; the limit's own effect is
+// pinned by (6) on entries the pass does not verify.)
+TEST(DgbRawShareBytes, PhaseTwoGrowsTheUnverifiedBytesPastTheLimitUntilACleanPass)
+{
+    QuietLog quiet;
+    TestNode node;
+    node.set_cache_limits(1000, 1000, 4);
+    for (uint64_t i = 1; i <= 6; ++i)
+        ingest(node, mk(H(400 + i), uint256()), raw_of(400 + i));
+    ASSERT_EQ(node.m_tracker.chain.size(), 6u);
+    EXPECT_EQ(node.m_raw_share_pending.size(), 6u)
+        << "control: phase 2 alone should keep every adopted share's bytes";
+
+    boost::asio::io_context ioc;
+    ASSERT_TRUE(clean_cycle(node, ioc)) << "the clean cycle did not end";
+    EXPECT_LE(node.m_raw_share_pending.size(), 4u) << "unverified bytes over the limit after a clean pass";
+    EXPECT_LE(node.m_raw_share_cache.size(), 4u);
+}
+
+// (6c) Source, code lines only: the live 5 s tick in main_dgb.cpp calls
+// clean_tracker(), and clean_tracker() checks both maps against the limit and
+// clears the one over it.
+TEST(DgbRawShareBytes, TheLiveTickCallsTheCleanPassThatLimitsBothMaps)
+{
+    const std::string main_cpp = code_only(read_file(DGB_MAIN_SRC));
+    const std::string node_cpp = code_only(read_file(DGB_NODE_SRC));
+    ASSERT_FALSE(main_cpp.empty());
+    ASSERT_FALSE(node_cpp.empty());
+    EXPECT_EQ(count_of(main_cpp, "p2p_node.clean_tracker();"), 1u)
+        << "the live tick does not call clean_tracker()";
+
+    const auto begin = node_cpp.find("void NodeImpl::clean_tracker()");
+    ASSERT_NE(begin, std::string::npos);
+    const auto end = node_cpp.find("\nvoid NodeImpl::", begin + 1);
+    const std::string body = node_cpp.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+    EXPECT_EQ(count_of(body, "m_raw_share_pending.size() > m_max_raw_shares"), 1u);
+    EXPECT_EQ(count_of(body, "m_raw_share_pending.clear()"), 1u);
+    EXPECT_EQ(count_of(body, "m_raw_share_cache.size() > m_max_raw_shares"), 1u);
+    EXPECT_EQ(count_of(body, "m_raw_share_cache.clear()"), 1u);
 }
 
 // Source: phase 2 writes no relay bytes itself (only the acceptance hook

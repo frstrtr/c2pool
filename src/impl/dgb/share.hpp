@@ -12,6 +12,8 @@
 #include <core/version_gate.hpp>   // SSOT: core::version_gate::is_v36_active
 #include <core/target_utils.hpp>
 
+#include <atomic>
+#include <cstdint>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -52,6 +54,29 @@ namespace dgb
 // hash_link
 // merkle_link
 
+/// The number of DGB share objects alive in the process, a counter that
+/// tests read. The sanitizer CI leg runs with leak detection off, so this
+/// count, equal before an ingest and after its owners are gone, is what shows
+/// a share nobody freed. One relaxed atomic add when a share is made, copied
+/// or moved, one subtract when it is destroyed; nothing else.
+inline std::atomic<std::int64_t>& live_share_count()
+{
+    static std::atomic<std::int64_t> n{0};
+    return n;
+}
+
+/// Held by every share (BaseShare::m_live_mark): counts it in
+/// live_share_count() over every constructor and the destructor.
+struct LiveShareMark
+{
+    LiveShareMark() noexcept { live_share_count().fetch_add(1, std::memory_order_relaxed); }
+    LiveShareMark(const LiveShareMark&) noexcept { live_share_count().fetch_add(1, std::memory_order_relaxed); }
+    LiveShareMark(LiveShareMark&&) noexcept { live_share_count().fetch_add(1, std::memory_order_relaxed); }
+    LiveShareMark& operator=(const LiveShareMark&) noexcept { return *this; }
+    LiveShareMark& operator=(LiveShareMark&&) noexcept { return *this; }
+    ~LiveShareMark() { live_share_count().fetch_sub(1, std::memory_order_relaxed); }
+};
+
 template <int64_t Version>
 struct BaseShare : chain::BaseShare<uint256, Version>
 {
@@ -84,6 +109,8 @@ struct BaseShare : chain::BaseShare<uint256, Version>
     MerkleLink m_merkle_link;
 
     NetService peer_addr; // WHERE?
+
+    LiveShareMark m_live_mark; // not serialized: counts this share in live_share_count()
 
     BaseShare() {}
     BaseShare(const uint256& hash, const uint256& prev_hash) : chain::BaseShare<uint256, Version>(hash, prev_hash) {}

@@ -20,7 +20,9 @@
 //       shares the chain does not take are freed.
 //
 // ORACLE: dgb::orphan_share_destroy_counter(), one per object a container
-// frees because nobody adopted it (the sanitizer CI leg runs with leak
+// frees because nobody adopted it, and dgb::live_share_count(), the number of
+// share objects alive: for (2)-(5b) it is the same before the ingest and once
+// the node and the batch are gone (the sanitizer CI leg runs with leak
 // detection off, so it does not see this class).
 // ---------------------------------------------------------------------------
 
@@ -57,6 +59,11 @@ uint256 H(uint64_t n) { return uint256(n); }
 std::uint64_t destroyed()
 {
     return dgb::orphan_share_destroy_counter().load(std::memory_order_relaxed);
+}
+
+std::int64_t live()
+{
+    return dgb::live_share_count().load(std::memory_order_relaxed);
 }
 
 // Never run; outlives every node.
@@ -218,38 +225,46 @@ TEST(DgbIngestOwnership, ASameHashPairInOneBatchHandsOverTheObjectTheChainKeeps)
 TEST(DgbIngestOwnership, ADuplicateIsFreedWhileTheChainCopySurvives)
 {
     QuietLog quiet;
-    TestNode node;
-    auto* original = mk(H(1), uint256());
-    node.m_tracker.chain.add(original);
-
-    const std::uint64_t before = destroyed();
+    const std::int64_t live_before = live();
     {
-        dgb::HandleSharesData d;
-        d.add(var(mk(H(1), uint256())), {});
-        node.processing_shares_phase2(d, NetService{});
+        TestNode node;
+        auto* original = mk(H(1), uint256());
+        node.m_tracker.chain.add(original);
+
+        const std::uint64_t before = destroyed();
+        {
+            dgb::HandleSharesData d;
+            d.add(var(mk(H(1), uint256())), {});
+            node.processing_shares_phase2(d, NetService{});
+        }
+        EXPECT_EQ(destroyed() - before, 1u) << "the duplicate phase 2 skips was not freed";
+        ASSERT_TRUE(node.m_tracker.chain.contains(H(1)));
+        EXPECT_EQ(dgb::share_ptr_id(node.m_tracker.chain.get_share(H(1))),
+                  static_cast<const void*>(original));
+        EXPECT_EQ(node.m_tracker.chain.get_share(H(1)).hash(), H(1));
     }
-    EXPECT_EQ(destroyed() - before, 1u) << "the duplicate phase 2 skips was not freed";
-    ASSERT_TRUE(node.m_tracker.chain.contains(H(1)));
-    EXPECT_EQ(dgb::share_ptr_id(node.m_tracker.chain.get_share(H(1))),
-              static_cast<const void*>(original));
-    EXPECT_EQ(node.m_tracker.chain.get_share(H(1)).hash(), H(1));
+    EXPECT_EQ(live(), live_before) << "a share outlived the node and the batch";
 }
 
 // (3) Phase 1 left the hash null (its verification threw): freed.
 TEST(DgbIngestOwnership, AShareThatFailedPhaseOneIsFreed)
 {
     QuietLog quiet;
-    TestNode node;
-    const std::uint64_t before = destroyed();
+    const std::int64_t live_before = live();
     {
-        auto* s = new dgb::PaddingBugfixShare();
-        ASSERT_TRUE(s->m_hash.IsNull());
-        dgb::HandleSharesData d;
-        d.add(var(s), {});
-        node.processing_shares_phase2(d, NetService{});
+        TestNode node;
+        const std::uint64_t before = destroyed();
+        {
+            auto* s = new dgb::PaddingBugfixShare();
+            ASSERT_TRUE(s->m_hash.IsNull());
+            dgb::HandleSharesData d;
+            d.add(var(s), {});
+            node.processing_shares_phase2(d, NetService{});
+        }
+        EXPECT_EQ(destroyed() - before, 1u);
+        EXPECT_EQ(node.m_tracker.chain.size(), 0u);
     }
-    EXPECT_EQ(destroyed() - before, 1u);
-    EXPECT_EQ(node.m_tracker.chain.size(), 0u);
+    EXPECT_EQ(live(), live_before) << "a share outlived the node and the batch";
 }
 
 // (4) The share getter no longer holds the request (it timed out, or was
@@ -257,17 +272,21 @@ TEST(DgbIngestOwnership, AShareThatFailedPhaseOneIsFreed)
 TEST(DgbIngestOwnership, AShareReplyForAnEndedRequestIsFreed)
 {
     QuietLog quiet;
-    TestNode node;
-    const std::uint64_t before = destroyed();
+    const std::int64_t live_before = live();
     {
-        dgb::ShareReplyData reply;
-        auto& owned = reply.owned();
-        owned.m_items.push_back(var(mk(H(7), H(6))));
-        owned.m_items.push_back(var(mk(H(8), H(7))));
-        ASSERT_EQ(reply.size(), 2u);
-        node.got_share_reply(H(4242), reply);
+        TestNode node;
+        const std::uint64_t before = destroyed();
+        {
+            dgb::ShareReplyData reply;
+            auto& owned = reply.owned();
+            owned.m_items.push_back(var(mk(H(7), H(6))));
+            owned.m_items.push_back(var(mk(H(8), H(7))));
+            ASSERT_EQ(reply.size(), 2u);
+            node.got_share_reply(H(4242), reply);
+        }
+        EXPECT_EQ(destroyed() - before, 2u) << "a reply whose request had ended kept its shares";
     }
-    EXPECT_EQ(destroyed() - before, 2u) << "a reply whose request had ended kept its shares";
+    EXPECT_EQ(live(), live_before) << "a share outlived the node and the reply";
 }
 
 // (5a) A batch queued while the tracker is held moves into the queue whole and
@@ -306,6 +325,7 @@ TEST(DgbIngestOwnership, AQueuedBatchIsAdoptedWhenDrained)
 TEST(DgbIngestOwnership, AQueuedBatchNobodyDrainsIsFreedWithTheNode)
 {
     QuietLog quiet;
+    const std::int64_t live_before = live();
     const std::uint64_t before = destroyed();
     {
         TestNode node;
@@ -318,6 +338,7 @@ TEST(DgbIngestOwnership, AQueuedBatchNobodyDrainsIsFreedWithTheNode)
         hold.release();
     }
     EXPECT_EQ(destroyed() - before, 2u) << "the queued batch's shares outlived the node";
+    EXPECT_EQ(live(), live_before) << "a share outlived the node and the queued batch";
 }
 
 // (6) Through both phases: phase 1 on the verify pool, phase 2 posted to the
