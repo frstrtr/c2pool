@@ -18878,6 +18878,7 @@ struct PassRig {
     std::uint32_t tid_at_drain = 0;
     std::vector<pb::NodeEventResult> results;
     std::chrono::steady_clock::time_point drained_at{}, passed_at{};
+    std::optional<pb::PathbTemplate> made_last;  // the make_template op's last result (an attempt pass's build)
 
     PassRig(Harness& hh, std::size_t node)
         : h(hh), a(node),
@@ -18924,6 +18925,7 @@ struct PassRig {
             }
             fork_fuse = t.status == pb::TemplateStatus::ForkFuse;
             net = pb::JobNetwork{};
+            made_last = t;
             return t;
         };
         o.clear = [this] {
@@ -24792,7 +24794,17 @@ void md_screen(const std::string& k) {
 }
 // The keep on a median-row Defer (the serve pass maps the builder's Defer with fetch_cause set to NoTemplate: the held
 // template and its issued jobs stay, the held template is ticked). Each key on a fresh ScreenRig; template 1 is made
-// first (none for nck4); `low` is the lowest of the 60 median rows of the build at the Monero tip now (40f's placement).
+// first (none for nck4 and ncw4); `low` is the lowest of the 60 median rows of the build at the Monero tip now (40f's
+// placement: on template 1's tip, whose window was cached when template 1 was made, so the build meets the row at its
+// median step). Every key prints the attempt pass's build (its status and fetch_cause).
+//   ncw1   the control off the best tip: the lowest median row of the new best's build hidden, at or below its P_t on
+//          its window walk (not cached): the build Defers at the window step (no fetch_cause), the pass clears, a later
+//          own share on the held job stale, as on master.
+//   ncw4   the control with no template held: nck4's first build with `low` hidden (on the genesis tip's window walk,
+//          nothing built before): a window-step Defer, cleared with nothing held, no job; the listener gate closed: the
+//          preview and the gate closed, the queued hit dropped.
+//   ncw9   the control of nck9 off the best tip: ncw1's placement, the listener gate closed, a hit on the held job
+//          queued: cleared, the preview and the gate closed, the hit dropped.
 //   nck2   a Defer that names no median row (scripted): cleared as before, a later own share stale.
 //   nck4   no template held, the median Defer at the first attempt, the listener gate closed: nothing cleared, no job,
 //          no tick, the preview and the gate closed, a hit queued before the pass dropped by the drain.
@@ -24822,7 +24834,9 @@ bool md_median_defer(const pb::PathbTemplate& t, const pb::Hash32& row, pb::Miss
     return t.status == pb::TemplateStatus::Defer && t.fetch == row && t.fetch_cause && *t.fetch_cause == cause;
 }
 // B's best moves off template 1's tip (35c's step: A's carrier on the next Monero tip, placed at B), then the lowest
-// median row of the next build's P_r hidden.
+// median row of the next build's P_r hidden. That row lies at or below the new best's P_t, on its window walk, and the
+// new tip's window is not cached: the build Defers at the window step (no fetch_cause) and the pass clears, as on
+// master (the controls ncw1, ncw9).
 bool md_off_best(ScreenRig& s) {
     s.h.tick_monero();
     const bool placed = s.h.mine(s.a, 1, 6090).action == pb::NodeAction::Placed
@@ -24834,13 +24848,27 @@ bool md_kept(const pb::ServePassOut& p, ScreenRig& s, std::uint32_t t1) {
     return p.tmpl == pb::PassTemplate::NoTemplate && p.subject == pb::TickSubject::Kept && s.g->js.has_template()
            && s.g->js.issued(t1, kRigMine).has_value();
 }
+// The attempt pass's own build (PassRig::made_last): a Defer at the window step names the row with no fetch_cause.
+bool md_window_defer(ScreenRig& s, const pb::Hash32& row) {
+    const std::optional<pb::PathbTemplate>& m = s.g->made_last;
+    return m && m->status == pb::TemplateStatus::Defer && m->fetch == row && !m->fetch_cause;
+}
+// Printed at every md_keep attempt pass: the build's status and fetch_cause as their enum values (-1: none), and
+// whether its fetch is the hidden row.
+void md_print_made(const std::string& tag, ScreenRig& s, const pb::Hash32& row) {
+    const std::optional<pb::PathbTemplate>& m = s.g->made_last;
+    std::printf("  %s: the attempt pass's build: status %d, fetch_cause %d, fetch is the hidden row %d\n", tag.c_str(),
+                m ? static_cast<int>(m->status) : -1, m && m->fetch_cause ? static_cast<int>(*m->fetch_cause) : -1,
+                m && m->fetch == row ? 1 : 0);
+}
 void md_keep(const std::string& k) {
     ScreenRig s(k == "nck6" ? 1 : 0);  // nck6: B's pending cap 1, the smallest that a second receipt overflows (as n3)
     const std::string tag = "mdscreen (" + k + ")";
-    const std::uint32_t t1 = k == "nck4" ? 0 : s.attempt(false);
+    const bool none_held = k == "nck4" || k == "ncw4";  // no template made before the pass
+    const std::uint32_t t1 = none_held ? 0 : s.attempt(false);
     const pb::Hash32 pr1 = s.p_r_now();
     const pb::Hash32 low = mon_block(s.h.mon_tip - 59);
-    if (k != "nck4" && (t1 == 0 || pr1 == pb::Hash32{})) {
+    if (!none_held && (t1 == 0 || pr1 == pb::Hash32{})) {
         check(false, tag + ": setup (template 1 and its job)");
         return;
     }
@@ -24874,6 +24902,59 @@ void md_keep(const std::string& k) {
                       && !p.mismatch && s.g->dropped == drop0 + 1 && s.g->own_calls == own0,
               tag + ": no template held and the median DEFER: nothing cleared, no job, no tick; the listener gate closed: "
                     "the preview and the gate stay closed, the queued hit dropped");
+        return;
+    }
+    if (k == "ncw1") {
+        const bool moved = md_off_best(s);
+        const pb::Hash32 row = mon_block(s.h.mon_tip - 59);
+        const ScreenCount c0 = screen_count(s);
+        const pb::ServePassOut p = s.pass(in_attempt(true));
+        const std::optional<pb::NodeEventResult> r = s.share(t1, 6111);
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag, c0, c1);
+        md_print_made(tag, s, row);
+        check(moved && md_window_defer(s, row) && p.tmpl == pb::PassTemplate::Cleared
+                      && p.subject == pb::TickSubject::None && c1.clears == c0.clears + 1 && !s.g->js.has_template() && !r
+                      && c1.calls == c0.calls && c1.stale == c0.stale + 1,
+              tag + ": control: off the best tip with the row on the new tip's window walk, the build's Defer comes from "
+                    "the window step (no fetch_cause) and the pass clears, as on master: a later own share stale, no call");
+        return;
+    }
+    if (k == "ncw4") {
+        s.hidden.insert(low);
+        s.g->gate.suspended = true;
+        s.g->queue.push_back(RigHit{0, 6102, false, true});  // a hit queued before the pass (template id 0: none issued)
+        const std::uint64_t own0 = s.g->own_calls, drop0 = s.g->dropped;
+        const ScreenCount c0 = screen_count(s);
+        const pb::ServePassOut p = s.pass(in_attempt(false));
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag, c0, c1);
+        md_print_made(tag, s, low);
+        check(md_window_defer(s, low) && p.tmpl == pb::PassTemplate::Cleared && c1.clears == c0.clears + 1
+                      && !s.g->js.has_template() && s.g->mine_job() == 0 && p.preview_closed && p.gate_closed
+                      && s.g->dropped == drop0 + 1 && s.g->own_calls == own0,
+              tag + ": control: no template held and the row on the genesis tip's window walk: a window-step Defer, "
+                    "cleared with nothing held, no job; the listener gate closed: the preview and the gate closed, the "
+                    "queued hit dropped");
+        return;
+    }
+    if (k == "ncw9") {
+        const bool moved = md_off_best(s);
+        const pb::Hash32 row = mon_block(s.h.mon_tip - 59);
+        s.g->gate.suspended = true;
+        s.g->queue.push_back(RigHit{t1, 6142, false, true});
+        const std::uint64_t own0 = s.g->own_calls, drop0 = s.g->dropped;
+        const ScreenCount c0 = screen_count(s);
+        const pb::ServePassOut p = s.pass(in_attempt(true));
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag, c0, c1);
+        md_print_made(tag, s, row);
+        std::printf("  %s: preview closed %d, gate closed %d, own calls %+lld, dropped %+lld\n", tag.c_str(),
+                    p.preview_closed ? 1 : 0, p.gate_closed ? 1 : 0, dl(s.g->own_calls, own0), dl(s.g->dropped, drop0));
+        check(moved && md_window_defer(s, row) && p.tmpl == pb::PassTemplate::Cleared && c1.clears == c0.clears + 1
+                      && p.preview_closed && p.gate_closed && s.g->own_calls == own0 && s.g->dropped == drop0 + 1,
+              tag + ": control: the listener gate closed, off the best tip with the row on the new tip's window walk: "
+                    "cleared as on master, the preview and the gate closed, the hit dropped");
         return;
     }
     if (k == "nck5") {
@@ -25238,8 +25319,8 @@ void md_kept_display_pin() {
 }
 void mdscreen() {
     for (const char* k : {"40a", "40b", "40c", "40d", "40e", "40f", "35a", "35c", "35d"}) md_screen(k);
-    for (const char* k : {"nck2", "nck4", "nck5", "nck6", "nck7", "nck8", "nck9", "nck10", "nck11", "nck12", "nck13",
-                          "nck14", "nck15", "nck18"})
+    for (const char* k : {"nck2", "ncw1", "ncw4", "ncw9", "nck4", "nck5", "nck6", "nck7", "nck8", "nck9", "nck10",
+                          "nck11", "nck12", "nck13", "nck14", "nck15", "nck18"})
         md_keep(k);
     md_kept_display_pin();
 }
