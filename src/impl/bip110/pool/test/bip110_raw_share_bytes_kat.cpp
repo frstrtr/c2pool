@@ -197,6 +197,26 @@ size_t count_of(const std::string& s, const std::string& what)
     return n;
 }
 
+// Code lines only: block and line comments taken out, so a call or a check
+// that is commented out does not count.
+std::string code_only(const std::string& src)
+{
+    std::string out;
+    out.reserve(src.size());
+    for (size_t i = 0; i < src.size();) {
+        if (src.compare(i, 2, "/*") == 0) {
+            const size_t end = src.find("*/", i + 2);
+            i = (end == std::string::npos) ? src.size() : end + 2;
+        } else if (src.compare(i, 2, "//") == 0) {
+            const size_t end = src.find('\n', i);
+            i = (end == std::string::npos) ? src.size() : end;
+        } else {
+            out += src[i++];
+        }
+    }
+    return out;
+}
+
 // A file beside node.cpp (BIP110_POOL_NODE_SRC).
 std::string beside_node_cpp(const std::string& name)
 {
@@ -332,6 +352,8 @@ int run_bip110_raw_share_bytes_checks()
             node.m_raw_share_pending[H(100 + i)] = raw_of(100 + i);
         for (uint64_t i = 1; i <= 3; ++i)
             node.m_raw_share_cache[H(200 + i)] = raw_of(200 + i);
+        rexpect("[8] control: 6 unverified entries before the pass",
+                node.m_raw_share_pending.size() == 6);
 
         const bool first = clean_cycle(node, ioc);
         rexpect("[8] the first clean cycle ended", first);
@@ -349,6 +371,56 @@ int run_bip110_raw_share_bytes_checks()
                 node.m_raw_share_cache.empty());
         rexpect("[8] the unverified map under its limit is left alone",
                 node.m_raw_share_pending.size() == 1);
+    }
+
+    // [8b] Through the live path: phase 2 adopts six shares with their bytes
+    // while the limit is 4. With no clean pass the unverified map holds all
+    // six (the control: nothing on the ingest path bounds it); after one real
+    // clean_tracker() pass it is at the limit or under. (That pass also runs
+    // think(), whose refusals drop unverified bytes too; the limit's own
+    // effect is pinned by [8] on entries the pass does not verify.)
+    {
+        boost::asio::io_context ioc;
+        RawNode node(ioc);
+        node.set_cache_limits(1000, 1000, 4);
+        for (uint64_t i = 1; i <= 6; ++i)
+            ingest(node, mk(H(400 + i), uint256()), raw_of(400 + i));
+        rexpect("[8b] phase 2 adopts all six", node.m_tracker.chain.size() == 6);
+        rexpect("[8b] control: phase 2 alone keeps every adopted share's bytes (6 > 4)",
+                node.m_raw_share_pending.size() == 6);
+        const bool ended = clean_cycle(node, ioc);
+        rexpect("[8b] the clean cycle ended", ended);
+        rexpect("[8b] unverified bytes at the limit or under after a clean pass",
+                node.m_raw_share_pending.size() <= 4);
+        rexpect("[8b] relay bytes at the limit or under", node.m_raw_share_cache.size() <= 4);
+    }
+
+    // [8c] Source, code lines only: the live 5 s tick in main_bip110.cpp calls
+    // clean_tracker(), and clean_tracker() checks both maps against the limit
+    // and clears the one over it.
+    {
+        const std::string main_cpp =
+            code_only(read_file(beside_node_cpp("../../../c2pool/main_bip110.cpp")));
+        const std::string node_cpp = code_only(read_file(BIP110_POOL_NODE_SRC));
+        rexpect("[8c] main_bip110.cpp and node.cpp read", !main_cpp.empty() && !node_cpp.empty());
+        rexpect("[8c] the live tick calls clean_tracker()",
+                count_of(main_cpp, "scn->clean_tracker();") == 1);
+        const auto begin = node_cpp.find("void NodeImpl::clean_tracker()");
+        const auto end = begin == std::string::npos
+                             ? std::string::npos
+                             : node_cpp.find("\nvoid NodeImpl::", begin + 1);
+        const std::string body = begin == std::string::npos
+                                     ? std::string()
+                                     : node_cpp.substr(begin, end == std::string::npos
+                                                                  ? std::string::npos
+                                                                  : end - begin);
+        rexpect("[8c] clean_tracker() found", !body.empty());
+        rexpect("[8c] clean_tracker() checks and clears the unverified map",
+                count_of(body, "m_raw_share_pending.size() > m_max_raw_shares") == 1 &&
+                count_of(body, "m_raw_share_pending.clear()") == 1);
+        rexpect("[8c] clean_tracker() checks and clears the relay cache",
+                count_of(body, "m_raw_share_cache.size() > m_max_raw_shares") == 1 &&
+                count_of(body, "m_raw_share_cache.clear()") == 1);
     }
 
     // [9] Source: phase 2 writes no relay bytes itself (only the acceptance

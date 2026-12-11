@@ -23,6 +23,8 @@
 #include <core/uint256.hpp>
 #include <core/target_utils.hpp>
 
+#include <atomic>
+#include <cstdint>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -44,6 +46,29 @@ namespace bip110::pool
 //     merged_coinbase_info [list], merged_payout_hash,
 //   ref_merkle_link, last_txout_nonce, hash_link[V36HashLinkType], merkle_link,
 //   message_data [Optional, at END]
+
+/// The number of BIP110 share objects alive in the process, a counter that
+/// tests read. The sanitizer CI leg runs with leak detection off, so this
+/// count, equal before an ingest and after its owners are gone, is what shows
+/// a share nobody freed. One relaxed atomic add when a share is made, copied
+/// or moved, one subtract when it is destroyed; nothing else.
+inline std::atomic<std::int64_t>& live_share_count()
+{
+    static std::atomic<std::int64_t> n{0};
+    return n;
+}
+
+/// Held by every share (MergedMiningShare::m_live_mark): counts it in
+/// live_share_count() over every constructor and the destructor.
+struct LiveShareMark
+{
+    LiveShareMark() noexcept { live_share_count().fetch_add(1, std::memory_order_relaxed); }
+    LiveShareMark(const LiveShareMark&) noexcept { live_share_count().fetch_add(1, std::memory_order_relaxed); }
+    LiveShareMark(LiveShareMark&&) noexcept { live_share_count().fetch_add(1, std::memory_order_relaxed); }
+    LiveShareMark& operator=(const LiveShareMark&) noexcept { return *this; }
+    LiveShareMark& operator=(LiveShareMark&&) noexcept { return *this; }
+    ~LiveShareMark() { live_share_count().fetch_sub(1, std::memory_order_relaxed); }
+};
 
 struct MergedMiningShare : chain::BaseShare<uint256, 36>
 {
@@ -82,6 +107,8 @@ struct MergedMiningShare : chain::BaseShare<uint256, 36>
     BaseScript m_message_data;   // empty = none (serialized at END)
 
     NetService peer_addr;
+
+    LiveShareMark m_live_mark; // not serialized: counts this share in live_share_count()
 
     MergedMiningShare() {}
     MergedMiningShare(const uint256& hash, const uint256& prev_hash)

@@ -26,8 +26,11 @@
 //       the batch frees only the duplicate.
 //
 // ORACLE: bip110::pool::orphan_share_destroy_counter(), one per object a
-// container frees because nobody adopted it (the sanitizer CI leg runs with
-// leak detection off, so it does not see this class).
+// container frees because nobody adopted it, and bip110::pool::
+// live_share_count(), the number of share objects alive: for [2], [3], [4],
+// [6] and [8] it is the same before the case and once the node and the batch
+// are gone (the sanitizer CI leg runs with leak detection off, so it does not
+// see this class).
 //
 // Rides bip110_peer_info_snapshot_kat; its main() calls
 // run_bip110_ingest_ownership_checks().
@@ -80,6 +83,11 @@ uint256 H(uint64_t n) { return uint256(0x300000 + n); }
 std::uint64_t destroyed()
 {
     return bp::orphan_share_destroy_counter().load(std::memory_order_relaxed);
+}
+
+std::int64_t live()
+{
+    return bp::live_share_count().load(std::memory_order_relaxed);
 }
 
 // The share getter's request timers wait here. Never run; outlives every node.
@@ -247,6 +255,7 @@ struct SocketPeer
 
 int run_bip110_ingest_ownership_checks()
 {
+    std::int64_t live_before = 0;
     std::printf("bip110 ingest ownership: every loaded share ends with one owner\n");
     QuietLog quiet;
 
@@ -325,6 +334,7 @@ int run_bip110_ingest_ownership_checks()
 
     // [2] A duplicate is another allocation under the same hash: freed, while
     // the chain's own object stays.
+    live_before = live();
     {
         boost::asio::io_context ioc;
         OwnNode node(ioc);
@@ -341,8 +351,10 @@ int run_bip110_ingest_ownership_checks()
                 chain_holds(node, H(1), original) &&
                 node.m_tracker.chain.get_share(H(1)).hash() == H(1));
     }
+    oexpect("[2] no share outlives the node and the batch", live() == live_before);
 
     // [3] Phase 1 left the hash null (its verification threw): freed.
+    live_before = live();
     {
         boost::asio::io_context ioc;
         OwnNode node(ioc);
@@ -355,9 +367,11 @@ int run_bip110_ingest_ownership_checks()
         oexpect("[3] a share that failed phase 1 is freed", destroyed() - before == 1);
         oexpect("[3] and the chain stays empty", node.m_tracker.chain.size() == 0);
     }
+    oexpect("[3] no share outlives the node and the batch", live() == live_before);
 
     // [4] The share getter no longer holds the request (it timed out, or was
     // cancelled on disconnect): got_share_reply drops the reply, which frees.
+    live_before = live();
     {
         boost::asio::io_context ioc;
         OwnNode node(ioc);
@@ -374,6 +388,7 @@ int run_bip110_ingest_ownership_checks()
         oexpect("[4] the reply holds its two shares", sized);
         oexpect("[4] a reply whose request had ended frees its shares", destroyed() - before == 2);
     }
+    oexpect("[4] no share outlives the node and the reply", live() == live_before);
 
     // [5] A batch queued while the tracker is held moves into the queue whole
     // and is adopted when drained; only what the chain does not take is
@@ -409,6 +424,7 @@ int run_bip110_ingest_ownership_checks()
     }
 
     // [6] A queued batch nobody drains is freed with the node.
+    live_before = live();
     {
         const std::uint64_t before = destroyed();
         bool queued = false;
@@ -426,6 +442,7 @@ int run_bip110_ingest_ownership_checks()
         oexpect("[6] the batch was queued", queued);
         oexpect("[6] a queued batch nobody drains is freed with the node", destroyed() - before == 2);
     }
+    oexpect("[6] no share outlives the node and the queued batch", live() == live_before);
 
     // [7] Through both phases: phase 1 on the verify pool, phase 2 posted to
     // the IO thread. The batch lives until both are done and then frees
@@ -455,6 +472,7 @@ int run_bip110_ingest_ownership_checks()
     // [8] The deferred queue is at its limit while the tracker is held: phase
     // 2 drops the new batch, and its shares are freed when phase 1's batch
     // goes; the queue does not grow.
+    live_before = live();
     {
         boost::asio::io_context ioc;
         OwnNode node(ioc);
@@ -480,6 +498,7 @@ int run_bip110_ingest_ownership_checks()
         oexpect("[8] nothing of the dropped batch reaches the chain",
                 !node.m_tracker.chain.contains(H(40)) && !node.m_tracker.chain.contains(H(41)));
     }
+    oexpect("[8] no share outlives the node and the dropped batch", live() == live_before);
 
     // [9] The download callback moves the reply's shares into the batch and
     // clears the reply: the reply frees none of them, phase 2 adopts the new

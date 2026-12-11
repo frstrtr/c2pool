@@ -9,7 +9,9 @@
 // Pinned through the real handlers, with a packed V36 share and the same
 // bytes plus one:
 //
-//   [1] load_share refuses the longer contents and loads the exact ones;
+//   [1] load_share refuses the longer contents, freeing the share it read
+//       (the live share count is the same before and after), and loads the
+//       exact ones;
 //   [2] the shares handler hands nothing on from the longer contents: no
 //       share reaches a batch, the chain or the received-bytes maps. The
 //       exact contents reach the batch (phase 1 then refuses this made-up
@@ -68,6 +70,11 @@ struct QuietLog {
 std::uint64_t destroyed()
 {
     return bp::orphan_share_destroy_counter().load(std::memory_order_relaxed);
+}
+
+std::int64_t live()
+{
+    return bp::live_share_count().load(std::memory_order_relaxed);
 }
 
 // The share getter's request timers wait here. Never run; outlives every node.
@@ -212,6 +219,7 @@ int run_bip110_share_late_end_checks()
         bool refused = false;
         std::string why;
         chain::RawShare raw(kType, BaseScript(longer));
+        const std::int64_t live_before = live();
         try {
             auto s = bp::load_share(raw, NetService{"kat", 0});
             s.destroy();
@@ -221,6 +229,8 @@ int run_bip110_share_late_end_checks()
         }
         lexpect("[1] load_share refuses contents with a byte after the share",
                 refused && why == "share contents run past the share's end");
+        lexpect("[1] the share the loader refused is freed (live count unchanged)",
+                live() == live_before);
 
         bool loaded = false;
         chain::RawShare ok(kType, BaseScript(exact));
@@ -237,12 +247,17 @@ int run_bip110_share_late_end_checks()
     SocketPeer sp;
     // [2] The shares handler.
     {
-        boost::asio::io_context ioc;
-        HandlerNode node(ioc);
-        const auto freed = node.shares(longer, sp.peer);
-        lexpect("[2] shares: nothing read from the longer contents reaches a batch, the chain or the bytes maps",
-                freed == 0 && node.chain_size() == 0 && node.pending_adds() == 0 &&
-                node.raw_bytes() == 0);
+        const std::int64_t live_before = live();
+        {
+            boost::asio::io_context ioc;
+            HandlerNode node(ioc);
+            const auto freed = node.shares(longer, sp.peer);
+            lexpect("[2] shares: nothing read from the longer contents reaches a batch, the chain or the bytes maps",
+                    freed == 0 && node.chain_size() == 0 && node.pending_adds() == 0 &&
+                    node.raw_bytes() == 0);
+        }
+        lexpect("[2] shares: the share read from the longer contents is freed (live count unchanged)",
+                live() == live_before);
     }
     {
         boost::asio::io_context ioc;
