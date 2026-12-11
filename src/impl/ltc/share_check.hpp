@@ -524,6 +524,21 @@ inline thread_local uint256 g_last_pow_hash;  // scrypt hash of the share header
 // NOTE: The full GenerateShareTransaction reconstruction from check() is
 // deferred to a later PR (P2.5).  This function covers the PoW + hash-link
 // verification path from legacy Share::init().
+// The reference's segwit_data none-value (p2pool-merged-v36 data.py:831 and
+// :2364-2365): txid_merkle_link {branch [], index 0}, wtxid_merkle_root
+// 2**256-1. The index is not on the wire. The reference reads it as None, and
+// a share of a segwit-activated version without segwit_data does not load
+// there (data.py:1495), so a share carrying it is refused here too.
+inline bool is_segwit_none_value(const SegwitData& sd)
+{
+    static const uint256 all_ones = [] {
+        uint256 v;
+        v.SetHex(std::string(64, 'f'));
+        return v;
+    }();
+    return sd.m_txid_merkle_link.m_branch.empty() && sd.m_wtxid_merkle_root == all_ones;
+}
+
 // ============================================================================
 template <typename ShareT>
 uint256 share_init_verify(const ShareT& share, const core::CoinParams& params, bool check_pow = true)
@@ -553,6 +568,8 @@ uint256 share_init_verify(const ShareT& share, const core::CoinParams& params, b
             {
                 if (share.m_segwit_data->m_txid_merkle_link.m_branch.size() > 16)
                     throw std::invalid_argument("segwit txid merkle branch too long");
+                if (is_segwit_none_value(*share.m_segwit_data))
+                    throw std::invalid_argument("segwit_data is the none-value");
             }
         }
     }
