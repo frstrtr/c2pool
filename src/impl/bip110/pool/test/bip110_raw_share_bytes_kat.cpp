@@ -174,10 +174,10 @@ bool clean_cycle(RawNode& node, boost::asio::io_context& ioc)
     ran.wait();
     const bool ended = run_until(ioc, [&] { return !node.m_clean_running.load(); },
                                  std::chrono::seconds(10));
+    node.m_think_running.store(true);   // a run_think() still queued returns at once
     if (ioc.stopped())
         ioc.restart();
     ioc.poll();   // the watchdog's cancelled wait
-    node.m_think_running.store(true);
     return ended;
 }
 

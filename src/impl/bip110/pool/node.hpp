@@ -29,6 +29,8 @@
 #include <random>
 #include <thread>
 #include <set>
+#include <cstdint>
+#include <memory>
 #include <nlohmann/json.hpp>
 
 namespace bip110::pool
@@ -36,18 +38,75 @@ namespace bip110::pool
 struct HandleSharesData;
 
 /// The heap object a ShareType variant points at. The ingest path ties a
-/// share's received bytes to this POINTER, never to the hash: a duplicate
-/// carries the same hash as the share the chain already holds but is another
-/// allocation.
+/// share's received bytes (and, below, its ownership) to this POINTER, never
+/// to the hash: a duplicate carries the same hash as the share the chain
+/// already holds but is another allocation.
 inline const void* share_ptr_id(const ShareType& s)
 {
     return s.invoke_const([](auto* p) { return static_cast<const void*>(p); });
 }
 
-struct ShareReplyData
+/// Give up ownership of the pointee WITHOUT freeing it, once the sharechain
+/// holds it. Keeps the variant's alternative, nulls the pointer.
+inline void share_release(ShareType& s)
+{
+    s.invoke([&s](auto* p) {
+        using share_t = std::remove_pointer_t<decltype(p)>;
+        s = static_cast<share_t*>(nullptr);
+    });
+}
+
+/// Count of share objects freed because no owner took them. Read only by the
+/// ownership KAT (the sanitizer CI leg runs with leak detection off).
+inline std::atomic<std::uint64_t>& orphan_share_destroy_counter()
+{
+    static std::atomic<std::uint64_t> n{0};
+    return n;
+}
+
+/// Free a share this container still owns (the sharechain never took it).
+/// A released slot holds nullptr and is skipped.
+inline void destroy_orphan_share(ShareType& s)
+{
+    if (share_ptr_id(s) == nullptr) return;
+    s.destroy();
+    orphan_share_destroy_counter().fetch_add(1, std::memory_order_relaxed);
+}
+
+/// The shares of one sharereply, OWNED: ShareType holds a raw pointer
+/// (sharechain/share.hpp: `new` on load, freed only by destroy()), and the
+/// only other container that frees one is the sharechain. Whatever is still
+/// here at destruction is freed: a reply that came after its request timed
+/// out or was cancelled, or one nobody moved into a batch.
+struct OwnedShares
 {
     std::vector<ShareType> m_items;
     std::vector<chain::RawShare> m_raw_items;
+
+    OwnedShares() = default;
+    // Held through a shared_ptr only.
+    OwnedShares(const OwnedShares&) = delete;
+    OwnedShares& operator=(const OwnedShares&) = delete;
+    OwnedShares(OwnedShares&&) = delete;
+    OwnedShares& operator=(OwnedShares&&) = delete;
+    ~OwnedShares() { for (auto& s : m_items) destroy_orphan_share(s); }
+};
+
+/// The share getter's response type. The payload sits behind a shared_ptr:
+/// core/reply_matcher.hpp copies the response on its way to the callback, so
+/// an owning value type would free twice. A null m_owned is the empty
+/// response the matcher makes on timeout or cancel.
+struct ShareReplyData
+{
+    std::shared_ptr<OwnedShares> m_owned;
+
+    OwnedShares& owned()
+    {
+        if (!m_owned) m_owned = std::make_shared<OwnedShares>();
+        return *m_owned;
+    }
+    std::size_t size() const { return m_owned ? m_owned->m_items.size() : 0; }
+    bool empty() const { return size() == 0; }
 };
 
 class NodeImpl : public ::pool::SharechainNode<bip110::pool::Config, bip110::pool::ShareChain, bip110::pool::Peer>
@@ -1005,11 +1064,48 @@ protected:
     std::unordered_map<uint256, chain::RawShare, ShareHasher> m_raw_share_pending;
 };
 
+/// OWNING batch on the ingest path: protocol handler -> verify pool (phase 1)
+/// -> m_pending_adds -> phase 2. Like OwnedShares it frees every ShareType it
+/// still holds at destruction. Phase 2 releases (share_release) each object
+/// the sharechain ADOPTED, so the shares no owner took (phase-1 failures,
+/// duplicates, anything the topological build left out, a batch dropped at
+/// the m_pending_adds limit, a batch never drained) are freed here instead
+/// of being lost.
+///
+/// Move-only. The moves are written out so a moved-from batch holds no
+/// share: its destructor must not free what the target now owns.
 struct HandleSharesData
 {
     std::vector<ShareType> m_items;
     std::vector<chain::RawShare> m_raw_items; // original raw bytes, parallel with m_items
     std::map<uint256, std::vector<coin::MutableTransaction>> m_txs;
+
+    HandleSharesData() = default;
+    HandleSharesData(const HandleSharesData&) = delete;
+    HandleSharesData& operator=(const HandleSharesData&) = delete;
+
+    HandleSharesData(HandleSharesData&& o) noexcept
+        : m_items(std::move(o.m_items)),
+          m_raw_items(std::move(o.m_raw_items)),
+          m_txs(std::move(o.m_txs))
+    {
+        o.m_items.clear();
+    }
+
+    HandleSharesData& operator=(HandleSharesData&& o) noexcept
+    {
+        if (this != &o)
+        {
+            free_owned();
+            m_items     = std::move(o.m_items);
+            m_raw_items = std::move(o.m_raw_items);
+            m_txs       = std::move(o.m_txs);
+            o.m_items.clear();
+        }
+        return *this;
+    }
+
+    ~HandleSharesData() { free_owned(); }
 
     void add(const ShareType& share, std::vector<coin::MutableTransaction> txs)
     {
@@ -1024,6 +1120,13 @@ struct HandleSharesData
         m_items.push_back(share);
         m_raw_items.push_back(raw);
         m_txs[share.hash()] = std::move(txs);
+    }
+
+private:
+    void free_owned()
+    {
+        for (auto& s : m_items) destroy_orphan_share(s);
+        m_items.clear();
     }
 };
 

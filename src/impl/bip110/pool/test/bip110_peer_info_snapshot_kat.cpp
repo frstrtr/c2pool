@@ -293,6 +293,7 @@ uint16_t self_free_port()
 // this target, which compiles node.cpp + protocol_actual.cpp.
 int run_bip110_remembered_txs_cap_checks();
 int run_bip110_raw_share_bytes_checks();     // bip110_raw_share_bytes_kat.cpp
+int run_bip110_ingest_ownership_checks();    // bip110_ingest_ownership_kat.cpp
 // The #925 (b) listen-port guard KAT (bip110_listen_port_guard_kat.cpp) too.
 int run_bip110_listen_port_guard_checks();
 int run_bip110_one_link_per_peer_checks();   // bip110_one_link_per_peer_kat.cpp
@@ -689,6 +690,7 @@ int main()
 
     g_fail += run_bip110_remembered_txs_cap_checks();
     g_fail += run_bip110_raw_share_bytes_checks();
+    g_fail += run_bip110_ingest_ownership_checks();
     g_fail += run_bip110_listen_port_guard_checks();
     g_fail += run_bip110_one_link_per_peer_checks();
     g_fail += run_bip110_version_gate_checks();
