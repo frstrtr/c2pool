@@ -303,3 +303,135 @@ TEST(DashActualShares, SharesUnknownTxHandling)
     EXPECT_FALSE(rig.node->is_banned(rig.peer->addr()));
     EXPECT_EQ(rig.parse_failures(), 0u);
 }
+
+namespace {
+
+const std::string kAfterEnd = "byte(s) after the end of the share";
+
+Bytes with_tail(Bytes w, std::size_t n)
+{
+    w.insert(w.end(), n, 0x00);
+    return w;
+}
+
+bool tracker_has(SharesRig& rig, const uint256& h)
+{
+    for (int i = 0; i < 400; ++i) {
+        auto g = rig.node->read_tracker();
+        if (g)
+            return g->chain.contains(h);
+        rig.pump(20);
+    }
+    ADD_FAILURE() << "tracker never readable";
+    return false;
+}
+
+// One network profile: the exact wire of a share of `type` loads, and the
+// same wire with bytes after the share's end is refused by load_share, by the
+// 'shares' handler and by the 'sharereply' handler, with nothing of it kept.
+// p2pool util/pack.py Type._unpack: `if pos != len(data) and not
+// ignore_trailing: raise LateEnd()`; p2pool/data.py load_share unpacks the
+// share contents with that rule.
+void check_bytes_after_the_end(const core::CoinParams& p, uint64_t type,
+                               const Bytes& exact, const uint256& hash,
+                               uint64_t failures_per_refusal)
+{
+    const Bytes plus1 = with_tail(exact, 1);
+    const Bytes plus7 = with_tail(exact, 7);
+
+    // load_share itself.
+    {
+        auto s = load(type, exact);
+        EXPECT_EQ(wire_of_variant(s), exact);
+        s.destroy();
+    }
+    EXPECT_NE(invalid_arg_text([&] { load(type, plus1); }).find("1 " + kAfterEnd),
+              std::string::npos);
+    EXPECT_NE(invalid_arg_text([&] { load(type, plus7); }).find("7 " + kAfterEnd),
+              std::string::npos);
+
+    SharesRig rig(p, SharechainConfig::data_subdir(false));
+
+    // 'shares': the longer contents are refused and nothing reaches the
+    // tracker; the exact contents of the same share are then adopted.
+    {
+        LogCapture log;
+        rig.send({raw(type, plus1)});
+        EXPECT_TRUE(log.contains(kAfterEnd)) << log.text();
+        EXPECT_EQ(rig.parse_failures(), failures_per_refusal);
+        rig.pump();
+        EXPECT_FALSE(tracker_has(rig, hash));
+    }
+    rig.send({raw(type, exact)});
+    EXPECT_TRUE(rig.inserted(hash));
+    EXPECT_EQ(rig.parse_failures(), failures_per_refusal);
+
+    // 'sharereply' to a pending request: the longer contents reach the
+    // request's handler as no share at all; the exact contents as one share
+    // with the exact bytes.
+    std::vector<std::size_t> handed;
+    std::vector<Bytes> handed_raw;
+    auto ask = [&](const uint256& id) {
+        rig.node->request_shares(id, rig.peer, {hash}, 0, {},
+            [&](dash::ShareReplyData r) {
+                handed.push_back(r.m_items.size());
+                for (auto& rs : r.m_raw_items)
+                    handed_raw.emplace_back(rs.contents.m_data.begin(), rs.contents.m_data.end());
+                for (auto& s : r.m_items)
+                    s.destroy();
+            });
+    };
+    auto reply = [&](const uint256& id, const Bytes& wire) {
+        rig.actual().handle_message(
+            dash::message_sharereply::make_raw(id, dash::ShareReplyResult::good,
+                                               std::vector<chain::RawShare>{raw(type, wire)}),
+            rig.peer);
+    };
+    {
+        LogCapture log;
+        ask(tag_hash(0xe1));
+        reply(tag_hash(0xe1), plus1);
+        EXPECT_TRUE(log.contains(kAfterEnd)) << log.text();
+    }
+    ASSERT_EQ(handed.size(), 1u);
+    EXPECT_EQ(handed[0], 0u);
+    EXPECT_TRUE(handed_raw.empty());
+    EXPECT_EQ(rig.parse_failures(), 2 * failures_per_refusal);
+
+    ask(tag_hash(0xe2));
+    reply(tag_hash(0xe2), exact);
+    ASSERT_EQ(handed.size(), 2u);
+    EXPECT_EQ(handed[1], 1u);
+    ASSERT_EQ(handed_raw.size(), 1u);
+    EXPECT_EQ(handed_raw[0], exact);
+    EXPECT_EQ(rig.parse_failures(), 2 * failures_per_refusal);
+    EXPECT_EQ(rig.node->unadopted_shares_freed(), 0u);
+    EXPECT_TRUE(rig.open());
+}
+
+} // namespace
+
+// A share's contents end where the share ends, on both networks.
+TEST(DashActualShares, ShareWithBytesAfterItsEndIsRefused)
+{
+    IdentityGuard guard;
+    DataDirGuard dd("c2pool_dash_actual_shares_late_end");
+
+    // Public profile, v16 shares: the refusal is logged, not scored.
+    {
+        const auto pub = public_params();
+        ASSERT_FALSE(SharechainConfig::v36_network());
+        dash::ShareChain scratch;
+        const auto b = mine_v16(scratch, pub, info(uint256(), 1, 0xc1, 16));
+        check_bytes_after_the_end(pub, 16, wire_of(b.share), b.share.m_hash, 0);
+    }
+
+    // Isolated v36 profile: each refusal is a parse failure.
+    {
+        const auto p = iso_params(36);
+        ASSERT_TRUE(SharechainConfig::v36_network());
+        dash::ShareChain scratch;
+        const auto b = mine_v36(scratch, p, info(uint256(), 1, 0xc2, 36));
+        check_bytes_after_the_end(p, 36, wire_of(b.share), b.share.m_hash, 1);
+    }
+}
