@@ -707,6 +707,8 @@ C2P_PARAM("embedded.anchor", Embedded, STRING, RESTART, C_BCH, LIT, "", NONE, "B
 
 C2P_PARAM("embedded.abla_backfill_kbps", Embedded, INT64, RESTART, C_BCH, LIT, "1024", NONE, "BCH ABLA body catch-up between the anchor and the tip, KiB/s cap (0 = off)")
   C2P_ALIAS("embedded.abla_backfill_kbps", BIN_BCH, "--abla-backfill-kbps", VALUE)
+C2P_PARAM("coin_p2p.exclusive", CoinP2P, BOOL, RESTART, C_BCH, LIT, "false", NONE, "BCH coin peer pool: dial only the --peer pin")
+  C2P_ALIAS("coin_p2p.exclusive", BIN_BCH, "--coin-p2p-exclusive", FLAG)
 
 C2P_PARAM("embedded.mainnet", Embedded, TRISTATE_BOOL, MONEY_RESTART, C_DASH, NONE, "", NONE, "gate-lift: embedded template on MAINNET")
   C2P_ALIAS("embedded.mainnet", BIN_DASH, "--embedded-mainnet", FLAG)
@@ -737,11 +739,14 @@ C2P_PARAM("embedded.govsync", Embedded, BOOL, RESTART, C_DASH, LIT, "false", NON
 C2P_PARAM("embedded.superblock_unfunded_mainnet", Embedded, BOOL, RESTART, C_DASH, LIT, "false", NONE, "TEST/SOAK ONLY - never set on a production mainnet node: serve a superblock height the node believes unfunded with a normal coinbase (default off = refuse; testnet always on)")
   C2P_ALIAS("embedded.superblock_unfunded_mainnet", BIN_DASH, "--embedded-superblock-unfunded-mainnet", FLAG)
 
-C2P_PARAM("embedded.serve_mempool_txs", Embedded, TRISTATE_BOOL, RESTART, C_DASH|C_BIP110|C_DGB, NONE, "", NONE, "fee-carrying templates (daemonless default ON; DGB: advisory GBT only -- the mined stratum job stays coinbase-only until the S2 job-commit lands)")
+C2P_PARAM("embedded.serve_mempool_txs", Embedded, TRISTATE_BOOL, RESTART, C_DASH|C_BIP110|C_DGB, NONE, "", NONE, "fee-carrying templates (daemonless default ON; DGB: the S1 fee-proof lane only, the stratum job body is --embedded-serve-mempool-body)")
   C2P_ALIAS("embedded.serve_mempool_txs", BIN_DASH, "--embedded-serve-mempool-txs", FLAG_OPT_EQFALSE)
   C2P_ALIAS("embedded.serve_mempool_txs", BIN_DGB, "--embedded-serve-mempool-txs", FLAG_OPT_EQFALSE)
   C2P_ALIAS("embedded.serve_mempool_txs", BIN_BIP110, "--serve-mempool-txs", FLAG)
   C2P_ALIAS("embedded.serve_mempool_txs", BIN_BIP110, "--no-serve-mempool-txs", FLAG_NO_PREFIX)
+
+C2P_PARAM("embedded.serve_mempool_body", Embedded, TRISTATE_BOOL, RESTART, C_DGB, NONE, "", NONE, "S2: stratum jobs carry the fee-proven mempool body (default OFF; needs the fee-proof lane; no tx is served until the announce quorum is wired)")
+  C2P_ALIAS("embedded.serve_mempool_body", BIN_DGB, "--embedded-serve-mempool-body", FLAG_OPT_EQFALSE)
 
 C2P_PARAM("embedded.tx_serve_own_set", Embedded, TRISTATE_BOOL, MONEY_RESTART, C_DASH, NONE, "", NONE, "serve-time self-validation referee (default ON)")
   C2P_ALIAS("embedded.tx_serve_own_set", BIN_DASH, "--embedded-tx-serve-own-set", FLAG_OPT_EQFALSE)
@@ -888,6 +893,9 @@ C2P_PARAM("embedded.no_dashd_mn_seed", Embedded, BOOL, RESTART, C_DASH, LIT, "fa
 
 C2P_PARAM("embedded.fold_only_proof", Embedded, BOOL, RESTART, C_DASH, LIT, "false", NONE, "strict fold-only payee population")
   C2P_ALIAS("embedded.fold_only_proof", BIN_DASH, "--embedded-fold-only-proof", FLAG)
+
+C2P_PARAM("embedded.sml_auth", Embedded, ENUM_STR, RESTART, C_DASH, LIT, "strict", ENUM_MEMBER, "tip mnlistdiff check: strict (apply only a diff whose cbTx is proven against the best-chain header and whose roots match) or shadow (apply as before, count the same checks)")
+  C2P_ALIAS("embedded.sml_auth", BIN_DASH, "--coin-sml-auth", VALUE)
 
 C2P_PARAM("embedded.mn_bridge_max", Embedded, INT64, RESTART, C_DASH, LIT, "0", NONE, "anchor staleness bound")
   C2P_ALIAS("embedded.mn_bridge_max", BIN_DASH, "--embedded-mn-bridge-max", VALUE)

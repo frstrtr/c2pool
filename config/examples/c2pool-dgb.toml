@@ -73,7 +73,8 @@ port = 8084                 # dashboard TCP port, bound on 0.0.0.0; default 0 (o
 # analytics_id = "G-XXXXXXXXXX"   # Google Analytics: GA4 page views only after the visitor accepts the consent bar, addresses and query strings stripped; you need your own privacy notice. Default "" (off). CLI --analytics-id wins
 
 [dgb.embedded]
-# serve_mempool_txs = true    # embedded fee-proof lane. Unset (default) = fee-proof lane ON, Stratum job commit OFF; true = also arm the job-commit lever (inert in this release); false = opt out of both
+# serve_mempool_txs = true    # embedded fee-proof lane (S1). Unset (default) or true = ON; false = opt out (then serve_mempool_body stays off too). It does not arm serve_mempool_body
+# serve_mempool_body = true   # S2: Stratum jobs carry the fee-proven mempool body (CLI --embedded-serve-mempool-body). Default off; only true arms it; needs the fee-proof lane. No tx is served until the announce quorum is wired
 
 [dgb.daemon_rpc]
 # submit_endpoint = "127.0.0.1:14022"                # external digibyted RPC endpoint for submitblock (CLI --coin-rpc); default none

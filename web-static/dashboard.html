@@ -4135,7 +4135,8 @@
             d3.select('#v36_status_label').text(labels[state] || (state ? state.toUpperCase() : '-'));
             d3.select('#v36_signal_pct').text(isNative ? '—' : (typeof pct === 'number' ? pct + '%' : '-'));
             // current -> target: current is the live latch version; the ratchet endpoint
-            // is V36 for every coin's cross (LTC/DOGE V35->V36, DASH V16->V36). For a
+            // is V36 for every coin's cross (LTC/DOGE V35->V36; DASH has no cross: V16
+            // on the public sharechain, V36 on the v36 network). For a
             // native coin there is no "from" version -- collapse the row to a plain
             // no-crossing statement.
             if (isNative) {
@@ -4231,6 +4232,10 @@
                        sync + hsync + tip + mweb + nowork + '</div>';
             }).join('');
             document.getElementById('node_topology_coins').innerHTML = rows;
+            // The primary coin's decline names the /local_stats no-work note.
+            var _primary = t.coins.filter(function (c) { return c.primary; })[0] || t.coins[0];
+            window._c2poolNoWorkReason = (_primary && _primary.no_work_reason) ? String(_primary.no_work_reason) : '';
+            window._c2poolNoWorkNote();
             d3.select('#node_topology_symbol').text(t.node_symbol ? '(' + t.node_symbol + ')' : '');
             d3.select('#node_topology_note').text(t.auto_detected ? 'auto-detected' : '');
             card.style.display = '';
@@ -4382,6 +4387,20 @@
                 cells[0].textContent = 'Not applicable: relay node';
         };
 
+        // node_role_basis "no_work" (/local_stats): a mining node whose template
+        // sources currently produce no mineable work, so connected miners are
+        // idle. The note names the decline from the primary coin's
+        // no_work_reason (/api/node_topology). The two endpoints load
+        // independently, so both renderers call this; the reason is set as
+        // text, never as HTML.
+        window._c2poolNoWorkNote = function () {
+            if (!window._c2poolNoWorkNode) return;
+            var why = window._c2poolNoWorkReason;
+            d3.select('#node_role_note').style('color', 'var(--warning)').text(
+                'No work: miners can connect to this node, but no template source is producing mineable work, so connected miners are idle. ' +
+                (why ? 'Decline: ' + why + '.' : 'The decline cause is not reported yet; see the Coins card.'));
+        };
+
         function renderLocalStats(local_stats, global_stats) {
                 // Logins without a payout address of their own (empty, invalid,
                 // another coin's): their shares are redistributed.
@@ -4404,12 +4423,17 @@
                 // not applicable, not a measured 0. Older binaries omit
                 // node_role and keep the old rendering.
                 var _relayNode = local_stats.node_role === 'relay';
+                // A mining node with no mineable work is not a relay: its
+                // miners are connected and idle, and the note names the decline.
+                var _noWorkNode = !_relayNode && local_stats.node_role_basis === 'no_work';
                 d3.select('#local_rate').text(_relayNode ? 'n/a (relay node)' : format_hashrate(local));
                 d3.select('#local_doa').text(_relayNode ? 'n/a' : (local > 0 ? d3.format('.2p')(local_dead/local) : '0%'));
-                d3.select('#node_role_note').style('display', _relayNode ? null : 'none');
+                d3.select('#node_role_note').style('display', (_relayNode || _noWorkNode) ? null : 'none');
                 window._c2poolRelayNode = _relayNode;
+                window._c2poolNoWorkNode = _noWorkNode;
+                if (_noWorkNode) window._c2poolNoWorkNote();
                 if (_relayNode) {
-                    d3.select('#node_role_note').text(local_stats.node_role_basis === 'no_template_source'
+                    d3.select('#node_role_note').style('color', 'var(--muted)').text(local_stats.node_role_basis === 'no_template_source'
                         ? 'Relay node: no coin daemon or embedded template source is attached, so miners cannot get work here. An empty list is expected on this node, not a fault.'
                         : 'Relay node: no Stratum acceptor runs here, so no miners can connect to it. An empty list is expected on this node, not a fault.');
                     window._relayGateMinerCounts();
@@ -4642,7 +4666,7 @@
 
                     // Protocol-floor gauge line: accept-floor (ratchet output), advert,
                     // and the version this node stamps on new shares. Only rendered when
-                    // the node reports the floor (DASH v16\u2192v36 crossing surfaces these).
+                    // the node reports the floor (the DASH node reports these).
                     (function() {
                         var vsCard = d3.select('#version-signaling');
                         vsCard.select('.protocol-floor-line').remove();
