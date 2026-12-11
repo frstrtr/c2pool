@@ -28,7 +28,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <random>
@@ -43,6 +45,16 @@ namespace dgb
 using Config = core::Config<PoolConfig, CoinConfig>;
 
 struct HandleSharesData;
+
+/// The heap object a ShareType variant points at. The ingest path ties a
+/// share's received bytes (and, below, its ownership) to this POINTER, never
+/// to the hash: a duplicate carries the same hash as the share the chain
+/// already holds but is another allocation.
+inline const void* share_ptr_id(const ShareType& s)
+{
+    return s.invoke_const([](auto* p) { return static_cast<const void*>(p); });
+}
+
 struct ShareReplyData
 {
     std::vector<ShareType> m_items;
@@ -204,6 +216,7 @@ public:
             [](uint256, peer_ptr, std::vector<uint256>, uint64_t, std::vector<uint256>){})
     {
         m_tracker.m_params = &m_coin_params;
+        wire_chain_hooks();
     }
 
     NodeImpl(boost::asio::io_context* ctx, config_t* config)
@@ -245,20 +258,59 @@ public:
                 *m_storage, core::filesystem::config_path() / net_name / "dgb_share_rules_epoch");
         load_persisted_shares();
 
-        // Wire up verified-hash persistence callback (p2pool known_verified pattern)
+        wire_chain_hooks();
+    }
+
+private:
+    /// The tracker and chain hooks, wired by BOTH constructors so the
+    /// default-constructed node of the unit tests runs the same rules. Each
+    /// runs where the tracker is changed: under the exclusive tracker lock
+    /// (think() and clean_tracker() on the compute thread, phase 2 and the
+    /// local-share verify on the IO thread), and every reader of the two
+    /// raw-byte maps below holds that lock too.
+    ///
+    /// The received bytes of a share live in m_raw_share_pending from the
+    /// moment the chain adopts it, and move to m_raw_share_cache, the bytes
+    /// send_shares relays, only once attempt_verify() accepts the share: that
+    /// is where the required share target is checked (share_check.hpp), so
+    /// a share that misses it never has relay bytes. Both maps are relay
+    /// bytes only: send_shares and the LevelDB persist fall back to
+    /// pack(share) on a miss.
+    void wire_chain_hooks()
+    {
+        // (a) Verified: persist the flag (p2pool known_verified), then
+        // promote the share's received bytes to the relay cache.
         m_tracker.m_on_share_verified = [this](const uint256& hash) {
             m_verified_flush_buf.push_back(hash);
             if (m_verified_flush_buf.size() >= 50)
                 flush_verified_to_leveldb();
+            auto it = m_raw_share_pending.find(hash);
+            if (it != m_raw_share_pending.end())
+            {
+                m_raw_share_cache[hash] = std::move(it->second);
+                m_raw_share_pending.erase(it);
+            }
         };
 
-        // Wire up share removal → LevelDB cleanup (p2pool main.py:269-270)
-        // Buffer removals; clean_tracker() flushes after drop-tails.
-        // Safe on crash: unflushed shares get pruned at next startup by load_persisted_shares().
+        // (b) Refused by attempt_verify(): its bytes are dropped. A later
+        // pass that accepts it relays pack(share).
+        m_tracker.m_on_share_verify_failed = [this](const uint256& hash) {
+            m_raw_share_pending.erase(hash);
+        };
+
+        // (c) Removed from the chain (pruned, a bad share, a dropped tail):
+        // buffer the LevelDB delete that clean_tracker() flushes after
+        // drop-tails (p2pool main.py:269-270; unflushed shares are pruned at
+        // the next startup by load_persisted_shares()), and drop the share's
+        // bytes from both maps, so neither outlives chain membership.
         m_tracker.chain.on_removed([this](const uint256& hash) {
             m_removal_flush_buf.push_back(hash);
+            m_raw_share_pending.erase(hash);
+            m_raw_share_cache.erase(hash);
         });
     }
+
+public:
 
     // INetwork: Pool node does not initiate disconnect — peer connections
     // manage their own lifecycle via close_connection()/error() below.
@@ -852,10 +904,14 @@ protected:
     // empty window otherwise never see a best-change event).
     bool m_verified_was_empty = true;
 
-    // Cache of original raw serialized bytes keyed by share hash.
-    // Used for relay so we send the exact bytes we received, avoiding
-    // any round-trip serialization differences.
+    // Original raw serialized bytes keyed by share hash, relayed by
+    // send_shares so we send the exact bytes we received. Holds only shares
+    // the chain holds and attempt_verify() accepted (wire_chain_hooks()).
     std::unordered_map<uint256, chain::RawShare, ShareHasher> m_raw_share_cache;
+    // The received bytes of shares the chain adopted and attempt_verify() has
+    // not accepted yet. Filled by phase 2 for the adopted object only; left
+    // by promotion, a refusal or the share's removal (wire_chain_hooks()).
+    std::unordered_map<uint256, chain::RawShare, ShareHasher> m_raw_share_pending;
 };
 
 struct HandleSharesData

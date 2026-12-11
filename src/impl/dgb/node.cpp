@@ -520,7 +520,7 @@ void NodeImpl::processing_shares(HandleSharesData& data_ref, NetService addr)
 void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
 {
     // Phase 2 (io_context thread): topological sort + chain insertion + LevelDB store.
-    // All shared state (m_tracker, m_chain, m_raw_share_cache, m_storage) touched here.
+    // All shared state (m_tracker, m_chain, m_raw_share_pending, m_storage) touched here.
     //
     // Non-blocking mutex: if think() holds the exclusive lock on the compute
     // thread, queue this batch for processing after think() releases. The IO
@@ -542,17 +542,22 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
     }
 
     // Step 1: collect verified shares (skip any that failed verification, hash still null)
+    // and keep each one's received bytes by share OBJECT. They go to the
+    // node's maps in step 3 only for the object the chain adopts, never for a
+    // duplicate (by hash it would replace the bytes of the share the chain
+    // holds) nor for a share the chain does not take.
     std::vector<ShareType> valid_shares;
     valid_shares.reserve(data.m_items.size());
+    std::unordered_map<const void*, chain::RawShare> raw_by_object;
     for (size_t idx = 0; idx < data.m_items.size(); ++idx)
     {
         auto& share = data.m_items[idx];
         if (share.hash().IsNull())
             continue; // verification failed in phase 1
 
-        // Cache original raw bytes for relay (keyed by computed hash)
-        if (idx < data.m_raw_items.size() && !data.m_raw_items[idx].contents.m_data.empty())
-            m_raw_share_cache[share.hash()] = std::move(data.m_raw_items[idx]);
+        if (idx < data.m_raw_items.size() && !data.m_raw_items[idx].contents.m_data.empty()
+            && data.m_raw_items[idx].type == static_cast<uint64_t>(share.version()))
+            raw_by_object.emplace(dgb::share_ptr_id(share), std::move(data.m_raw_items[idx]));
         valid_shares.push_back(share);
     }
 
@@ -612,6 +617,19 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
         });
 
         m_tracker.add(share);
+        // Adopted iff the chain now holds THIS object under that hash. Its
+        // received bytes wait in m_raw_share_pending until attempt_verify()
+        // accepts the share (wire_chain_hooks()); the relay cache never holds
+        // the bytes of a share the chain has not verified.
+        {
+            const void* adopted_id = dgb::share_ptr_id(share);
+            if (m_chain->contains(share.hash()) &&
+                dgb::share_ptr_id(m_chain->get_share(share.hash())) == adopted_id)
+            {
+                if (auto raw = raw_by_object.find(adopted_id); raw != raw_by_object.end())
+                    m_raw_share_pending[share.hash()] = std::move(raw->second);
+            }
+        }
 
         // Log fork detection: if this share's prev_hash has other children, it forks
         {
@@ -648,8 +666,8 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
         if (m_storage && m_storage->is_available())
         {
             std::vector<uint8_t> bytes;
-            auto raw_it = m_raw_share_cache.find(share.hash());
-            if (raw_it != m_raw_share_cache.end() &&
+            auto raw_it = m_raw_share_pending.find(share.hash());
+            if (raw_it != m_raw_share_pending.end() &&
                 raw_it->second.type == share.version() &&
                 !raw_it->second.contents.m_data.empty())
             {
@@ -1941,8 +1959,8 @@ void NodeImpl::prune_shares(const uint256& /*best_share*/)
     // m_known_txs eviction moved to evict_known_txs_io_phase(): this function
     // has zero callers, so the cap it enforced here never ran, and it would run
     // on the compute thread, racing the lock-free io-thread remember_tx insert.
-    if (m_raw_share_cache.size() > m_max_raw_shares)
-        m_raw_share_cache.clear();
+    // The raw-byte size limit moved to clean_tracker() for the same reason
+    // (Step 5b): nothing calls this function.
 }
 
 void NodeImpl::evict_known_txs_io_phase()
@@ -2827,6 +2845,26 @@ void NodeImpl::clean_tracker()
         else
             LOG_WARNING << "[clean-leveldb] batch remove failed, count=" << count;
         m_removal_flush_buf.clear();
+    }
+
+    // Step 5b: size limit on the two raw-byte maps (compute thread, exclusive
+    // lock). Removal from the chain already drops a share's bytes
+    // (wire_chain_hooks()), so both maps track chain membership; this is the
+    // ceiling on top. Each map is limited on its own, so bytes of shares not
+    // yet verified never push out the relay bytes of verified ones. Relay
+    // bytes only: send_shares and the LevelDB persist fall back to
+    // pack(share) on a miss.
+    if (m_raw_share_pending.size() > m_max_raw_shares)
+    {
+        LOG_INFO << "[clean] unverified raw-share bytes " << m_raw_share_pending.size()
+                 << " > limit " << m_max_raw_shares << ": cleared (relay bytes only)";
+        m_raw_share_pending.clear();
+    }
+    if (m_raw_share_cache.size() > m_max_raw_shares)
+    {
+        LOG_INFO << "[clean] raw-share cache " << m_raw_share_cache.size()
+                 << " > limit " << m_max_raw_shares << ": cleared (relay bytes only)";
+        m_raw_share_cache.clear();
     }
 
     // Orphan/fork diagnostics — understand chain topology
