@@ -2659,6 +2659,12 @@ constexpr int64_t kTnCycleSecs = int64_t{DASH_SUPERBLOCK_CYCLE_TESTNET} * 150;  
 
 RateKey rate_mn(uint64_t n) { return {hash_of(0x7100000000000000ULL + n), static_cast<uint32_t>(n)}; }
 
+// Times held for masternode `mn`, or -1 when it has no buffer.
+int held(const TriggerRateLimiter& l, const RateKey& mn) {
+    const TriggerRateBuffer* b = l.find(mn);
+    return b ? b->count() : -1;
+}
+
 // A trigger for `h` from masternode `mn` created at `time`, as object `id`.
 CoinStateMaintainer::GovObjectContext rate_obj(uint64_t id, int32_t h, const RateKey& mn,
                                                int64_t time, bool testnet) {
@@ -2719,7 +2725,7 @@ TEST(DashTriggerRate, CheckTimeWindowAndRate) {
     EXPECT_EQ(l.check(a, now, now, kTnCycleSecs), TriggerRateVerdict::RateTooHigh);
     EXPECT_EQ(l.check(a, now, now, kTnCycleSecs), TriggerRateVerdict::RateTooHigh)
         << "check() must not change the buffer";
-    EXPECT_EQ(l.find(a)->count(), 4);
+    EXPECT_EQ(held(l, a), 4);
     EXPECT_EQ(l.check(rate_mn(2), now, now, kTnCycleSecs), TriggerRateVerdict::Ok)
         << "another masternode has its own buffer";
     // Rate edge: max rate 2.2 / 3,600; 5 / 8,182 is below it, 5 / 8,181 is not.
@@ -2731,7 +2737,7 @@ TEST(DashTriggerRate, CheckTimeWindowAndRate) {
     EXPECT_EQ(e.check(b, t0 + 8181, now, kTnCycleSecs), TriggerRateVerdict::RateTooHigh);
     // An object is counted once.
     e.note(b, t0 + 8182, hash_of(9100));
-    EXPECT_EQ(e.find(b)->count(), 4) << "an object already counted was counted again";
+    EXPECT_EQ(held(e, b), 4) << "an object already counted was counted again";
     EXPECT_TRUE(e.counted(hash_of(9103)));
     EXPECT_FALSE(e.counted(hash_of(9104)));
 }
@@ -2750,7 +2756,7 @@ TEST(DashTriggerRate, FifthTriggerFromOneMasternodeNotAdmitted) {
         << "a masternode's fifth trigger inside the rate window was stored";
     EXPECT_EQ(r.m.gov_store().outstanding_count(), 0u) << "a refused trigger must not block";
     EXPECT_EQ(r.m.gov_triggers_rate_refused(), 1u);
-    EXPECT_EQ(r.m.gov_trigger_rate().find(a)->count(), 4) << "a refused trigger was counted";
+    EXPECT_EQ(held(r.m.gov_trigger_rate(), a), 4) << "a refused trigger was counted";
     r.m.on_govobject(rate_obj(1206, kMainSb, rate_mn(11), kTrigTime + 4, false));
     EXPECT_TRUE(r.m.gov_store().has_trigger(hash_of(1206)));
     EXPECT_EQ(r.m.gov_triggers_rate_refused(), 1u);
@@ -2779,7 +2785,7 @@ TEST(DashTriggerRate, TriggerRefusedForItsHeightStillCounts) {
     for (uint64_t i = 0; i < 4; ++i)
         r.m.on_govobject(rate_obj(1221 + i, kMainSb + 1, a, kTrigTime, false));
     ASSERT_EQ(r.m.gov_triggers_height_refused(), 4u);
-    EXPECT_EQ(r.m.gov_trigger_rate().find(a)->count(), 4);
+    EXPECT_EQ(held(r.m.gov_trigger_rate(), a), 4);
     r.m.on_govobject(rate_obj(1225, kMainSb, a, kTrigTime, false));
     EXPECT_FALSE(r.m.gov_store().has_trigger(hash_of(1225)));
     EXPECT_EQ(r.m.gov_triggers_rate_refused(), 1u);
@@ -2795,10 +2801,10 @@ TEST(DashTriggerRate, TriggerDeliveredAgainCountsOnce) {
     for (int i = 0; i < 5; ++i)
         r.m.on_govobject(rate_obj(1231, kMainSb, a, kTrigTime, false));
     ASSERT_EQ(r.m.gov_triggers_height_refused(), 5u);
-    EXPECT_EQ(r.m.gov_trigger_rate().find(a)->count(), 1) << "one object counted more than once";
+    EXPECT_EQ(held(r.m.gov_trigger_rate(), a), 1) << "one object counted more than once";
     for (uint64_t i = 0; i < 3; ++i)
         r.m.on_govobject(rate_obj(1232 + i, kMainSb, a, kTrigTime, false));
-    ASSERT_EQ(r.m.gov_trigger_rate().find(a)->count(), 4);
+    ASSERT_EQ(held(r.m.gov_trigger_rate(), a), 4);
     r.set_tip(kMainSb - 2 * kMainCycle);
     for (uint64_t i = 0; i < 4; ++i) {
         r.m.on_govobject(rate_obj(1231 + i, kMainSb, a, kTrigTime, false));
@@ -2837,7 +2843,7 @@ TEST(DashTriggerRate, RefusedTriggerRecords) {
     ASSERT_EQ(m.gov_pending_objects(), 1u);
     ASSERT_EQ(m.gov_store().outstanding_count(), 1u);
     EXPECT_EQ(m.gov_triggers_rate_refused(), 0u);
-    EXPECT_EQ(m.gov_trigger_rate().find(a)->count(), 4);
+    EXPECT_EQ(held(m.gov_trigger_rate(), a), 4);
     // Verifiable on a later delivery: refused, held copy and record dropped.
     answer = Sig::Valid;
     m.on_govobject(rate_obj(1245, h, a, now, true));
