@@ -433,7 +433,7 @@ int run_bip110_best_share_lock_checks()
         const std::string elect = function_body(src, "uint256 NodeImpl::best_share_hash_locked(bool& is_verified)");
         bexpect("[5] the elector keeps no plain static counter",
                 !elect.empty() && elect.find("static int ") == std::string::npos);
-        const auto at_first = src.find("m_best_share_hash = result.best;\n            }\n");
+        const auto at_first = src.find("best_at_exit = m_best_share_hash;\n            }\n");
         const auto at_first_pub = src.find("(void)best_share_hash_and_publish();", at_first);
         bexpect("[5] clean_tracker's first think publishes its decision",
                 at_first != std::string::npos && at_first_pub != std::string::npos && at_first_pub - at_first < 400);
@@ -441,7 +441,7 @@ int run_bip110_best_share_lock_checks()
         const auto at_think_pub = src.find("        publish_snapshot();\n", at_think);
         bexpect("[5] run_think publishes its decision under the lock",
                 at_think != std::string::npos && at_think_pub != std::string::npos && at_think_pub - at_think < 300);
-        const auto at_clean = src.find("\n            clean_best_changed = (m_best_share_hash != result.best);\n");
+        const auto at_clean = src.find("\n            best_at_exit = m_best_share_hash;\n        }\n");
         const auto at_clean_pub = src.find("        publish_snapshot();\n", at_clean);
         bexpect("[5] clean_tracker's last think publishes its decision under the lock",
                 at_clean != std::string::npos && at_clean_pub != std::string::npos && at_clean_pub - at_clean < 500);
