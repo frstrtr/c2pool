@@ -135,12 +135,23 @@ protected:
     //   Compute thread: unique_lock(m_tracker_mutex)     — exclusive, blocking
     //   IO thread reads: shared_lock(try_to_lock)        — non-blocking, skip if busy
     //   IO thread writes: unique_lock(try_to_lock)       — non-blocking, queue if busy
-    boost::asio::thread_pool m_think_pool{1};
+    // One compute thread: m_compute_thread_id / is_compute_thread() name THE
+    // thread that holds the exclusive lock. The think slot keeps one cycle in
+    // flight whatever the pool size; with one thread a freed slot would also
+    // gain nothing (a cycle queued behind a wedged one cannot start).
+    static constexpr std::size_t THINK_POOL_THREADS = 1;
+    static_assert(THINK_POOL_THREADS == 1,
+                  "m_think_pool must have exactly one thread: m_compute_thread_id / "
+                  "is_compute_thread() identify a single compute thread");
+    boost::asio::thread_pool m_think_pool{THINK_POOL_THREADS};
     std::atomic<bool> m_think_running{false};
     std::atomic<bool> m_clean_running{false};
     // A run_think() skipped because a cycle held m_think_running: the cycle's
     // IO-phase epilogue posts one run_think() for it (think_gate.hpp).
     std::atomic<bool> m_rethink_pending{false};
+    // A clean_tracker() skipped because a think cycle held m_think_running:
+    // that cycle's epilogue runs one clean when it releases (think_gate.hpp).
+    std::atomic<bool> m_clean_owed{false};
     mutable std::shared_mutex m_tracker_mutex;
 
     // ── Lock-free stats snapshot ─────────────────────────────────────────
@@ -221,29 +232,84 @@ protected:
     };
     std::vector<PendingShareBatch> m_pending_adds;
 
-    // ── think() watchdog + backpressure (V36 livelock defense-in-depth) ──
-    // If a think() cycle exceeds THINK_WATCHDOG_SECONDS the watchdog logs the
-    // compute-thread state (timing + backtrace dump), flags the cycle, and
-    // resets m_think_running so the pipeline recovers instead of wedging.
-    // Implemented as an atomic deadline checked by an IO-thread steady_timer:
-    // the watchdog NEVER touches m_tracker_mutex (would itself block on the
-    // stuck compute thread). MAX_PENDING_ADDS caps the deferred queue so a
-    // stuck/slow think() cannot grow memory without bound — over the cap new
-    // batches are dropped with a LOG_WARNING backpressure message.
+    // ── think()/clean watchdog + backpressure ────────────────────────────
+    // Reports a think()/clean cycle that holds the exclusive tracker lock for
+    // longer than m_think_watchdog_timeout. The io_context stays responsive
+    // while the compute thread spins under the lock (the IO thread only ever
+    // try_to_locks), so this keys on a compute-thread deadline: an atomic
+    // ns-deadline polled by an IO-thread steady_timer that NEVER touches
+    // m_tracker_mutex (it would block on the stuck compute thread).
+    //
+    // LOG-ONLY. On expiry it logs (with a backtrace on the first report of a
+    // cycle), counts the fire, and re-arms: a cycle that stays overdue is
+    // reported again every m_think_watchdog_timeout, with its time in flight.
+    // It never releases m_think_running. The slot is released by the cycle
+    // that owns it and by nothing else, and that alone keeps one cycle in
+    // flight: a slot freed under its owner has two owners, the returning
+    // cycle's release clears the newer cycle's slot, and its IO phase reads
+    // the tracker while the newer cycle writes it under the exclusive lock.
+    // THINK_POOL_THREADS == 1 is why freeing the slot would gain nothing (the
+    // newer cycle queues behind the wedged one); it is not what keeps the
+    // cycles apart.
+    // Requests made while a cycle is overdue are recorded (m_rethink_pending,
+    // m_clean_owed) and served when it releases.
+    //
+    // MAX_PENDING_ADDS caps the deferred queue so a stuck/slow think() cannot
+    // grow memory without bound — over the cap new batches are dropped with a
+    // LOG_WARNING backpressure message.
     static constexpr int THINK_WATCHDOG_SECONDS = 30;
     static constexpr size_t MAX_PENDING_ADDS = 256;
-    // Steady-clock time-point (ns since epoch) by which the in-flight think()
-    // cycle must complete. 0 == no cycle armed. Set on dispatch, cleared on
-    // completion; read by the watchdog timer on the IO thread.
+    // Steady-clock time-point (ns since epoch) by which the in-flight cycle
+    // is overdue. 0 == no cycle armed. Set on dispatch (and moved on at each
+    // report), cleared on completion; read by the watchdog timer on the IO
+    // thread.
     std::atomic<int64_t> m_think_deadline_ns{0};
-    // Generation counter: bumped each dispatch so a fired watchdog only acts
-    // on the cycle it was armed for (guards against late/duplicate fires).
+    // Counts arms: bumped once per arm_think_watchdog() (a dispatched
+    // think()/clean cycle, or one whose dispatch threw after the arm). The
+    // watchdog timer carries the value it was armed with, so a late fire
+    // never reports a newer cycle.
     std::atomic<uint64_t> m_think_generation{0};
-    // IO-thread timer that polls the deadline. Armed on run_think() dispatch.
+    // The overdue mark. A member so a test can shorten it; production keeps
+    // THINK_WATCHDOG_SECONDS.
+    std::chrono::milliseconds m_think_watchdog_timeout{
+        std::chrono::seconds(THINK_WATCHDOG_SECONDS)};
+    // How many overdue reports the watchdog made (one per timeout period of
+    // every overdue cycle).
+    std::atomic<uint64_t> m_think_watchdog_fired{0};
+    // IO-thread timer that polls the deadline.
     std::unique_ptr<boost::asio::steady_timer> m_watchdog_timer;
     // Arm/disarm helpers (defined in node.cpp).
     void arm_think_watchdog();
     void disarm_think_watchdog();
+    // One timer wait for cycle `gen`, dispatched at `started`; `report` is
+    // the number of overdue reports already made for it.
+    void wait_think_watchdog(uint64_t gen, std::chrono::steady_clock::time_point started,
+                             unsigned report);
+
+    // ── cycle dispatch ────────────────────────────────────────────────────
+    // Owns a taken think slot (and m_clean_running for a clean) from the
+    // acquire until the cycle is posted to m_think_pool. A dispatch that
+    // throws in between (the watchdog arm, a std::function copy, the post)
+    // gives the flags back: nothing else releases them.
+    struct CycleDispatchGuard {
+        NodeImpl& node;
+        bool clean;
+        bool posted = false;
+        ~CycleDispatchGuard() { if (!posted) node.abandon_cycle_dispatch(clean); }
+    };
+    void abandon_cycle_dispatch(bool clean) noexcept;
+    // After a release, on the io thread: runs the clean that lost the slot
+    // (inline, so it takes the slot ahead of every queued run_think()), then
+    // posts a run_think() when `rethink`. A throw from the clean's dispatch
+    // does not cancel the think.
+    void serve_owed_cycles(bool rethink);
+    // Called on the io thread just before a cycle is posted to m_think_pool.
+    // A test subclass overrides it to make a dispatch throw.
+    virtual void before_cycle_dispatch(bool /*clean*/) {}
+    // Called on the compute thread right after a cycle took the exclusive
+    // tracker lock. A test subclass overrides it to hold a cycle under the
+    // lock or to see which thread runs it.
+    virtual void on_cycle_locked(bool /*clean*/) {}
 
     // Top-5 scored heads from last think() — used by clean_tracker()
     // to protect the best chains from head pruning (p2pool node.py:363).
