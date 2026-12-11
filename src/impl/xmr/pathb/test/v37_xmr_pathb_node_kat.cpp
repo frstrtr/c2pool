@@ -24560,7 +24560,8 @@ void mdkeptlist() {
 // the binary wires it: screen_in reads the job source's kept templates, mark writes the marks after the hold, and an own
 // share reads its template's mark before its call (sets ServePassOps::screen_in and ::mark: these KATs run with the
 // screen). B resolves P_r on rows with some blocks hidden, through a counting wrapper of io.resolve_pr; its seed lookup
-// can answer none. B's pending set is empty at every tick. A is a second node (the void branch's other tip).
+// can answer none. B's pending set is empty at every tick, except where a md_keep case adds to it (nck5, nck6, nck13).
+// A is a second node (the void branch's other tip). b_pending_cap: B's pending cap (0: the default; A keeps the default).
 struct ScreenRig {
     const KatNet net;
     std::set<pb::Hash32> hidden;
@@ -24574,8 +24575,9 @@ struct ScreenRig {
     std::unique_ptr<PassRig> g;
     std::uint64_t calls = 0;
     std::uint64_t stale = 0;
-    ScreenRig() {
+    explicit ScreenRig(std::uint64_t b_pending_cap = 0) {
         a = h.add(table0(net), true);
+        h.pending_cap = b_pending_cap;
         b = h.nodes.size();
         pb::PathbNodeIo io = h.io(b);
         median_io(view, rows)(io);
@@ -24793,22 +24795,28 @@ void md_screen(const std::string& k) {
 // first (none for nck4); `low` is the lowest of the 60 median rows of the build at the Monero tip now (40f's placement).
 //   nck2   a Defer that names no median row (scripted): cleared as before, a later own share stale.
 //   nck4   no template held, the median Defer at the first attempt, the listener gate closed: nothing cleared, no job,
-//          no tick, the preview and the gate closed.
+//          no tick, the preview and the gate closed, a hit queued before the pass dropped by the drain.
 //   nck5   off the best tip (B's best moved by A's carrier): kept, the list voided; an own share on the held job is an
 //          unmarked pending receipt with a kept value; after the row is shown and an Ok build at the best tip, that
 //          receipt is in the new list.
+//   nck6   nck5's keep with B's pending cap 1: three own shares on the held job (one tip, one h: the set orders them by
+//          id): the middle one pends, the highest pends and puts it out, the lowest goes at once; the set stays at 1.
 //   nck7   P_r of the kept template not held (on the best tip, and off it): after a check pass (the screen's mark) an own
-//          share on it ends DEFERred at row 5 and stored nowhere.
+//          share on it ends DEFERred and stored nowhere: at row 5 on the best tip, off it as a lone receipt at row 19.
 //   nck8   after the row is shown again: a check pass (no attempt) ticks the held template and an own share runs; the due
 //          rule: a held template with no move checks, an epoch move or no template held attempts.
 //   nck9   the listener gate closed, the lane open: on the view's best tip the preview and the gate open and the drained
 //          share runs; off it both stay closed and the share is dropped.
+//   nck10  off the best tip, kept; A's chain then moves until the held job's origin bin is sealed at B: an own share on
+//          the held job runs and ends refused or deferred, stored nowhere (its row printed).
 //   nck11  the row below the oldest kept row (RowBelowKept): kept, a later own share runs.
 //   nck12  the walk stops Inconsistent (a block served under another id): the build's Defer names it with cause
-//          MissingBlock; kept, a later own share runs.
+//          MissingBlock; kept, a later own share runs. The relay's want for that id is not called (the rig has no
+//          relay node); the want reads only the Defer, its cause and its fetch, the three fields checked (mdbuild calls it).
 //   nck13  the ids on a keep: the list unchanged, no new id; a peer's receipt pending, the next keep re-issues once.
 //   nck14  P_r itself not held after a keep: the next attempt clears, every kept id withdrawn, a later own share stale.
-//   nck15  off the best tip while the best chain moves twice: each own share's end printed, row 20's verdict the same.
+//   nck15  off the best tip while the best chain moves twice: each own share ends at row 20 or a later row (its end
+//          printed), row 20's verdict the same at both.
 //   nck18  on the best tip with the list current: a keep leaves it current, a later own share is its own carrier.
 bool md_median_defer(const pb::PathbTemplate& t, const pb::Hash32& row, pb::Missing cause) {
     return t.status == pb::TemplateStatus::Defer && t.fetch == row && t.fetch_cause && *t.fetch_cause == cause;
@@ -24827,7 +24835,7 @@ bool md_kept(const pb::ServePassOut& p, ScreenRig& s, std::uint32_t t1) {
            && s.g->js.issued(t1, kRigMine).has_value();
 }
 void md_keep(const std::string& k) {
-    ScreenRig s;
+    ScreenRig s(k == "nck6" ? 1 : 0);  // nck6: B's pending cap 1, the smallest that a second receipt overflows (as n3)
     const std::string tag = "mdscreen (" + k + ")";
     const std::uint32_t t1 = k == "nck4" ? 0 : s.attempt(false);
     const pb::Hash32 pr1 = s.p_r_now();
@@ -24852,6 +24860,8 @@ void md_keep(const std::string& k) {
     if (k == "nck4") {
         s.hidden.insert(low);
         s.g->gate.suspended = true;
+        s.g->queue.push_back(RigHit{0, 6102, false, true});  // a hit queued before the pass (template id 0: none issued)
+        const std::uint64_t own0 = s.g->own_calls, drop0 = s.g->dropped;
         const pb::PathbTemplate tm = s.B().make_template(s.h.now);
         const ScreenCount c0 = screen_count(s);
         const std::uint64_t ticks0 = s.g->ticks;
@@ -24861,9 +24871,9 @@ void md_keep(const std::string& k) {
         check(md_median_defer(tm, low, pb::Missing::MissingBlock) && p.tmpl == pb::PassTemplate::NoTemplate
                       && p.subject == pb::TickSubject::None && s.g->ticks == ticks0 && c1.clears == c0.clears
                       && !s.g->js.has_template() && s.g->mine_job() == 0 && p.preview_closed && p.gate_closed
-                      && !p.mismatch,
+                      && !p.mismatch && s.g->dropped == drop0 + 1 && s.g->own_calls == own0,
               tag + ": no template held and the median DEFER: nothing cleared, no job, no tick; the listener gate closed: "
-                    "the preview and the gate stay closed");
+                    "the preview and the gate stay closed, the queued hit dropped");
         return;
     }
     if (k == "nck5") {
@@ -24895,6 +24905,87 @@ void md_keep(const std::string& k) {
               tag + ": after the row is shown, an Ok build at the best tip: that receipt is in the new list");
         return;
     }
+    if (k == "nck6") {  // B's pending cap is 1 in this rig
+        const bool moved = md_off_best(s);
+        const pb::Hash32 row = mon_block(s.h.mon_tip - 59);
+        const pb::PathbTemplate tm = s.B().make_template(s.h.now);
+        const pb::ServePassOut p = s.pass(in_attempt(true));
+        const std::size_t size0 = s.B().pending().size();
+        const bool kept = moved && md_median_defer(tm, row, pb::Missing::MissingBlock) && md_kept(p, s, t1)
+                          && p.action == pb::TickAction::Void && s.B().pending().cap() == 1 && size0 == 0;
+        // three own shares on the held job: one tip and one h, so the full set puts out the lowest id first (as n3)
+        std::vector<std::pair<pb::Hash32, std::uint32_t>> v;
+        if (const std::optional<pb::IssuedJob> j = s.g->js.issued(t1, kRigMine))
+            for (std::uint32_t nonce = 6211; nonce <= 6213; ++nonce)
+                v.emplace_back(pb::receipt_id(own_body(j->job, nonce)), nonce);
+        std::sort(v.begin(), v.end());
+        bool ends = false;
+        const ScreenCount c0 = screen_count(s);
+        if (v.size() == 3) {
+            const std::optional<pb::NodeEventResult> r_mid = s.share(t1, v[1].second);
+            const bool mid_held = s.B().pending().holds(v[1].first);
+            const std::optional<pb::NodeEventResult> r_hi = s.share(t1, v[2].second);
+            const bool put_out = r_mid && r_mid->action == pb::NodeAction::Pending && mid_held && r_hi
+                                 && r_hi->action == pb::NodeAction::Pending && !s.B().pending().holds(v[1].first)
+                                 && s.B().pending().holds(v[2].first);
+            const std::optional<pb::NodeEventResult> r_lo = s.share(t1, v[0].second);
+            const bool at_once = r_lo && r_lo->action == pb::NodeAction::None && !s.B().pending().holds(v[0].first)
+                                 && s.B().pending().holds(v[2].first);
+            ends = put_out && at_once && s.B().pending().size() == 1;
+        }
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag, c0, c1);
+        std::printf("  %s: moved %d; kept %d (action %s); cap %llu, pending before %zu, after %zu; ends %d\n", tag.c_str(),
+                    moved ? 1 : 0, kept ? 1 : 0, action_name(p.action),
+                    static_cast<unsigned long long>(s.B().pending().cap()), size0, s.B().pending().size(), ends ? 1 : 0);
+        check(kept, tag + ": off the best tip the median DEFER keeps the held template and voids the list (B's pending cap 1, "
+                          "its set empty)");
+        check(ends && c1.calls == c0.calls + 3 && c1.stale == c0.stale,
+              tag + ": the pending set full during a keep: an own share on the held job puts out the receipt below it (one "
+                    "tip, one h: the lower id), and one below every held receipt goes at once; the set stays at its cap");
+        return;
+    }
+    if (k == "nck10") {
+        const bool moved = md_off_best(s);
+        const pb::Hash32 row = mon_block(s.h.mon_tip - 59);
+        const pb::ServePassOut p = s.pass(in_attempt(true));
+        const bool kept = moved && md_kept(p, s, t1) && p.action == pb::TickAction::Void;
+        const std::optional<pb::IssuedJob> j = s.g->js.issued(t1, kRigMine);
+        const std::optional<std::uint64_t> origin = j ? s.B().receipt_origin(j->job.body) : std::nullopt;
+        // A's chain moves (per step one Monero move of Fresh and one carrier of A; the median row shown while B admits
+        // them, as nck15) until the held job's origin bin is sealed at B's best (H(L) >= origin + open_bins), in at
+        // most open_bins steps
+        const std::uint64_t F = s.B().config().p.open_bins, fresh = s.B().config().p.fresh_max;
+        s.hidden.erase(row);
+        bool follows = true;
+        std::optional<std::uint64_t> H = s.B().best_record();
+        for (std::uint64_t i = 0; origin && i < F && !(H && *H >= *origin + F); ++i) {
+            s.h.tick_monero(fresh);
+            follows = follows && s.h.mine(s.a, 1, 6300 + static_cast<std::uint32_t>(i)).action == pb::NodeAction::Placed
+                      && s.B().tree().best().id == s.h[s.a].tree().best().id;
+            H = s.B().best_record();
+        }
+        s.hidden.insert(row);
+        const bool sealed = origin && H && *H >= *origin + F;
+        pb::Hash32 own{};
+        const ScreenCount c0 = screen_count(s);
+        const std::optional<pb::NodeEventResult> r = s.share(t1, 6221, &own);
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag, c0, c1);
+        std::printf("  %s: origin bin %llu, H(L) %llu, open bins %llu; share end %d, verdict %d, row %d, body %zu\n",
+                    tag.c_str(), static_cast<unsigned long long>(origin.value_or(0)),
+                    static_cast<unsigned long long>(H.value_or(0)), static_cast<unsigned long long>(F),
+                    r ? static_cast<int>(r->action) : -1, r ? static_cast<int>(r->admit.verdict) : -1,
+                    r ? static_cast<int>(r->admit.row) : -1, r ? r->admit.body : std::size_t{0});
+        const bool nowhere = r && r->action != pb::NodeAction::Pending && r->action != pb::NodeAction::Placed
+                             && !s.B().pending().holds(own) && s.B().tree().find(own) == nullptr
+                             && c1.deferred == c0.deferred;
+        check(kept, tag + ": off the best tip the median DEFER keeps the held template and voids the list");
+        check(follows && sealed && c1.calls == c0.calls + 1 && nowhere,
+              tag + ": the best chain moved past the held job's origin bin during the keep: an own share on the held job "
+                    "runs (one call) and ends refused or deferred, stored nowhere");
+        return;
+    }
     if (k == "nck7") {
         // on the best tip
         s.hidden.insert(low);
@@ -24924,8 +25015,8 @@ void md_keep(const std::string& k) {
         const ScreenCount d1 = screen_count(o);
         print_screen(tag + " off the best tip", d0, d1);
         check(moved && okept && o.g->js.marked(u1)
-                      && d1.calls == d0.calls + 1 && r2 && r2->action == pb::NodeAction::Parked && d1.deferred == d0.deferred,
-              tag + ": off the best tip, the same: one call, parked, stored nowhere");
+                      && d1.calls == d0.calls + 1 && row_defer(r2, pb::RowId::R19, 0) && d1.deferred == d0.deferred,
+              tag + ": off the best tip: one call, its lone receipt DEFERred at row 19 (P_r not held), stored nowhere");
         return;
     }
     if (k == "nck8") {
@@ -25079,9 +25170,11 @@ void md_keep(const std::string& k) {
                         *r ? static_cast<int>((*r)->action) : -1, *r ? static_cast<int>((*r)->admit.verdict) : -1,
                         *r ? static_cast<int>((*r)->admit.row) : -1, *r ? (*r)->admit.body : std::size_t{0});
         const bool r20_1 = r1 && r1->admit.row == pb::RowId::R20, r20_2 = r2 && r2->admit.row == pb::RowId::R20;
-        check(moved && moved2 && kept && p2.action == pb::TickAction::Void && r1 && r2 && r20_1 == r20_2,
+        // row 20 judged both: each share ended at row 20 or at a later row (a pending end is row 30)
+        const bool judged = r1 && r2 && r1->admit.row >= pb::RowId::R20 && r2->admit.row >= pb::RowId::R20;
+        check(moved && moved2 && kept && p2.action == pb::TickAction::Void && judged && r20_1 == r20_2,
               tag + ": off the best tip while the best chain moves: kept and voided at each pass, each own share's end "
-                    "printed, row 20's verdict the same at both");
+                    "at row 20 or a later row (printed), row 20's verdict the same at both");
         return;
     }
     if (k == "nck18") {
@@ -25107,6 +25200,11 @@ void md_keep(const std::string& k) {
 #ifndef V37_MAIN_SRC
 #error "V37_MAIN_SRC must name src/c2pool/v37/main_v37_xmr.cpp"
 #endif
+// The serve pass's keep key (a payout-path line) and the display arm are written apart: both texts are read here, so
+// neither changes without this section going RED.
+#ifndef V37_SERVE_PASS_SRC
+#error "V37_SERVE_PASS_SRC must name src/c2pool/v37/xmr/pathb/pathb_serve_pass.hpp"
+#endif
 bool md_text_follows(const std::string& text, const std::string& a, const std::string& b) {
     const std::size_t i = text.find(a);
     if (i == std::string::npos) return false;
@@ -25126,15 +25224,22 @@ void md_kept_display_pin() {
             && text.find("kept_now ? \"kept\" : \"none\"") != std::string::npos;
     // a clear withdraws the held template: the display flag is reset with it (display only; master's clear too)
     const bool clear = md_text_follows(text, "ops.clear = [&] { jobs.clear();", "template_kept = false; };");
-    std::printf("  mdscreen (kept display): source bytes %zu; keep arm %d; template line %d; clear resets %d\n", text.size(),
-                arm ? 1 : 0, line ? 1 : 0, clear ? 1 : 0);
+    std::ifstream sp_in(V37_SERVE_PASS_SRC, std::ios::binary);
+    const std::string sp((std::istreambuf_iterator<char>(sp_in)), std::istreambuf_iterator<char>());
+    const bool key =
+            sp.find("const bool median_defer = made->status == TemplateStatus::Defer && made->fetch_cause.has_value();")
+            != std::string::npos;
+    std::printf("  mdscreen (kept display): source bytes %zu; keep arm %d; template line %d; clear resets %d; pass key %d\n",
+                text.size(), arm ? 1 : 0, line ? 1 : 0, clear ? 1 : 0, key ? 1 : 0);
     check(arm, "mdscreen (kept display): the template step sets the kept flag on NoTemplate and on a Defer on a median row");
     check(line, "mdscreen (kept display): the template line prints kept, not none, while the held template is served");
     check(clear, "mdscreen (kept display): a clear resets the kept flag (nothing is held after it)");
+    check(key, "mdscreen (kept display): the serve pass keeps on status Defer with fetch_cause set, the arm's own test");
 }
 void mdscreen() {
     for (const char* k : {"40a", "40b", "40c", "40d", "40e", "40f", "35a", "35c", "35d"}) md_screen(k);
-    for (const char* k : {"nck2", "nck4", "nck5", "nck7", "nck8", "nck9", "nck11", "nck12", "nck13", "nck14", "nck15", "nck18"})
+    for (const char* k : {"nck2", "nck4", "nck5", "nck6", "nck7", "nck8", "nck9", "nck10", "nck11", "nck12", "nck13",
+                          "nck14", "nck15", "nck18"})
         md_keep(k);
     md_kept_display_pin();
 }
