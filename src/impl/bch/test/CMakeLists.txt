@@ -424,6 +424,17 @@ if(BUILD_TESTING)
         BCH_EXPLORER_PY_SRC="${CMAKE_SOURCE_DIR}/explorer/explorer.py")
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_NODE_HPP_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/node.hpp")
+    # #2250 stale_info report KAT (stale_report_kat_test.cpp): the oracle table,
+    # the DOA rule, the ledger over a parent map and a real bch::ShareTracker,
+    # the pick's fallback to none, and the pool_entrypoint / work_source /
+    # stale_report wiring. Same target; main() calls run_stale_report_checks().
+    # v35_gentx_kat_test.cpp holds the verify-side commitment case
+    # (LocalShareCommitsItsStaleInfo) and the path from a BCHWorkSource job to
+    # the minted share (JobStaleInfoReachesTheMintedShare).
+    target_sources(bch_embedded_block_broadcast_test PRIVATE stale_report_kat_test.cpp)
+    target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
+        BCH_WORK_SOURCE_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/stratum/work_source.cpp"
+        BCH_STALE_REPORT_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/stale_report.hpp")
     # best_share_hash() reader discipline (best_share_hash_lock_test.cpp, port
     # of LTC #2150): real NodeImpl election against a thread holding the
     # tracker lock, plus source pins on node.cpp, node.hpp and the entrypoint

@@ -68,8 +68,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # allowlisted target.
     #
     # ingest_bounds_test.cpp + ingest_ownership_test.cpp: the LTC inbound-share
-    # memory bounds that replace the rss_limit_mb self-abort (contabo
-    # 2026-09-09..11). The first is KAT + source-structural (IngestBudget,
+    # memory bounds that replace the rss_limit_mb self-abort. The first is KAT + source-structural (IngestBudget,
     # ancestor-walk depth bound, per-peer remembered-tx cap, and the guards that
     # keep the cache eviction WIRED — its predecessor prune_shares had no call
     # site at all). The second drives a REAL ltc::NodeImpl through
@@ -707,6 +706,15 @@ if (BUILD_TESTING AND GTest_FOUND)
         peer_block_pow_carry_test.cpp
         per_peer_ingest_test.cpp
         pool_rate_head_select_test.cpp
+        # ratchet_recount_test.cpp: the AutoRatchet steps only at the node's
+        # best read under the tracker guard (ratchet_entry.hpp): a job's
+        # previous share is read for its timestamp only, a historical share
+        # is read and never stepped, a skipped sample is owed; the count in
+        # ACTIVATED equals the counting rule fed the samples taken (rising
+        # depth, prune plateau, sibling, revert, restart); one 3601 flag-day
+        # decision per job; source pins of the wiring; 0 reports under
+        # ThreadSanitizer with jobs, ticks, readers and the timer together.
+        ratchet_recount_test.cpp
         redistribute_script_type_test.cpp
         redistribute_split_test.cpp
         remembered_txs_cap_test.cpp

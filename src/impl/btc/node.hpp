@@ -12,6 +12,7 @@
 #include <pool/node.hpp>
 #include <pool/sharechain_node.hpp>
 #include <pool/protocol.hpp>
+#include <pool/share_download.hpp>     // shared downloader helpers (build_stops)
 #include <core/message.hpp>
 #include <core/tx_advertiser.hpp>
 #include <core/reply_matcher.hpp>
@@ -25,6 +26,7 @@
 #include <chrono>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <random>
 #include <thread>
@@ -96,8 +98,26 @@ protected:
     //   Compute thread: unique_lock(m_tracker_mutex)     — exclusive, blocking
     //   IO thread reads: shared_lock(try_to_lock)        — non-blocking, skip if busy
     //   IO thread writes: unique_lock(try_to_lock)       — non-blocking, queue if busy
-    boost::asio::thread_pool m_think_pool{1};
+    // One compute thread: m_compute_thread_id / is_compute_thread() name THE
+    // thread that holds the exclusive lock. The think slot keeps one cycle in
+    // flight whatever the pool size; with one thread a freed slot would also
+    // gain nothing (a cycle queued behind a wedged one cannot start).
+    static constexpr std::size_t THINK_POOL_THREADS = 1;
+    static_assert(THINK_POOL_THREADS == 1,
+                  "m_think_pool must have exactly one thread: m_compute_thread_id / "
+                  "is_compute_thread() identify a single compute thread");
+    boost::asio::thread_pool m_think_pool{THINK_POOL_THREADS};
     std::atomic<bool> m_think_running{false};
+    // A run_think() skipped because a cycle held m_think_running: the cycle's
+    // epilogue posts one run_think() for it (think_gate.hpp).
+    std::atomic<bool> m_rethink_pending{false};
+    std::atomic<uint64_t> m_think_kicks_posted{0};   // kick_think() posts (see the accessor)
+    // A clean_tracker() skipped because a think cycle held m_think_running:
+    // that cycle's epilogue runs one clean when it releases (think_gate.hpp).
+    std::atomic<bool> m_clean_owed{false};
+    // run_think() compute phases finished (the lock released, the IO phase
+    // posted but not necessarily run).
+    std::atomic<uint64_t> m_think_computed{0};
     std::atomic<bool> m_clean_running{false};
     mutable std::shared_mutex m_tracker_mutex;
 
@@ -161,7 +181,16 @@ protected:
     /// before its long prune under the same lock): best_share_hash()'s busy
     /// fallback moves to the new decision, so a reader during the prune does
     /// not get the previous best share.
-    void publish_best_decision() { (void)best_share_hash_and_publish(); }
+    void publish_best_decision()
+    {
+        (void)best_share_hash_and_publish();
+        on_locked_best_decision();
+    }
+    /// Right after each published best-share decision, with the exclusive
+    /// tracker lock held: run_think's election, clean_tracker's Step 1 and
+    /// Step 4, a mint's inline verify. No-op; a test subclass holds a cycle
+    /// here to land a mint between the decision and the cycle's epilogue.
+    virtual void on_locked_best_decision() {}
     /// The constructor, right after load_persisted_shares(): publish the
     /// loaded chain's elected best share (its best verified head) before any
     /// reader runs. While the first think holds the tracker lock, a job built
@@ -213,29 +242,76 @@ protected:
     };
     std::vector<PendingShareBatch> m_pending_adds;
 
-    // ── think() watchdog + backpressure (V36 livelock defense-in-depth) ──
-    // If a think() cycle exceeds THINK_WATCHDOG_SECONDS the watchdog logs the
-    // compute-thread state (timing + backtrace dump), flags the cycle, and
-    // resets m_think_running so the pipeline recovers instead of wedging.
-    // Implemented as an atomic deadline checked by an IO-thread steady_timer:
-    // the watchdog NEVER touches m_tracker_mutex (would itself block on the
-    // stuck compute thread). MAX_PENDING_ADDS caps the deferred queue so a
-    // stuck/slow think() cannot grow memory without bound — over the cap new
-    // batches are dropped with a LOG_WARNING backpressure message.
+    // ── think()/clean watchdog + backpressure ─────────────────────────────
+    // Reports a think()/clean cycle that holds the exclusive tracker lock for
+    // longer than m_think_watchdog_timeout: an atomic ns-deadline polled by
+    // an IO-thread steady_timer that NEVER touches m_tracker_mutex (it would
+    // block on the stuck compute thread).
+    //
+    // LOG-ONLY. On expiry it logs (with a backtrace on the first report of a
+    // cycle), counts the fire, and re-arms: a cycle that stays overdue is
+    // reported again every m_think_watchdog_timeout, with its time in flight.
+    // It never releases m_think_running. The slot is released by the cycle
+    // that owns it and by nothing else, and that alone keeps one cycle in
+    // flight: a slot freed under its owner has two owners, the returning
+    // cycle's release clears the newer cycle's slot, and its IO phase runs
+    // while the newer cycle holds the exclusive lock.
+    // THINK_POOL_THREADS == 1 is why freeing the slot would gain nothing (the
+    // newer cycle queues behind the wedged one); it is not what keeps the
+    // cycles apart.
+    // Requests made while a cycle is overdue are recorded (m_rethink_pending,
+    // m_clean_owed) and served when it releases.
     static constexpr int THINK_WATCHDOG_SECONDS = 30;
+    // MAX_PENDING_ADDS caps the deferred queue so a stuck/slow think() cannot
+    // grow memory without bound — over the cap new batches are dropped with a
+    // LOG_WARNING backpressure message.
     static constexpr size_t MAX_PENDING_ADDS = 256;
-    // Steady-clock time-point (ns since epoch) by which the in-flight think()
-    // cycle must complete. 0 == no cycle armed. Set on dispatch, cleared on
-    // completion; read by the watchdog timer on the IO thread.
+    // Steady-clock time-point (ns since epoch) by which the in-flight cycle
+    // must complete, or be reported again. 0 == no cycle armed. Set on
+    // dispatch, cleared on completion; read by the watchdog timer on the IO
+    // thread.
     std::atomic<int64_t> m_think_deadline_ns{0};
-    // Generation counter: bumped each dispatch so a fired watchdog only acts
-    // on the cycle it was armed for (guards against late/duplicate fires).
+    // Counts arms: bumped once per arm_think_watchdog() (a dispatched
+    // think()/clean cycle, or one whose dispatch threw after the arm). The
+    // watchdog timer carries the value it was armed with, so a late fire
+    // never reports a newer cycle.
     std::atomic<uint64_t> m_think_generation{0};
-    // IO-thread timer that polls the deadline. Armed on run_think() dispatch.
+    // The overdue mark. A member so a test can shorten it; production keeps
+    // THINK_WATCHDOG_SECONDS.
+    std::chrono::milliseconds m_think_watchdog_timeout{
+        std::chrono::seconds(THINK_WATCHDOG_SECONDS)};
+    // How many overdue reports the watchdog made (one per timeout period of
+    // every overdue cycle).
+    std::atomic<uint64_t> m_think_watchdog_fired{0};
+    // IO-thread timer that polls the deadline.
     std::unique_ptr<boost::asio::steady_timer> m_watchdog_timer;
-    // Arm/disarm helpers (defined in node.cpp).
     void arm_think_watchdog();
     void disarm_think_watchdog();
+    // One timer wait for cycle `gen`, dispatched at `started`; `report` is
+    // the number of overdue reports already made for it.
+    void wait_think_watchdog(uint64_t gen, std::chrono::steady_clock::time_point started,
+                             unsigned report);
+
+    // ── cycle dispatch ────────────────────────────────────────────────────
+    // Owns a taken think slot (and m_clean_running for a clean) from the
+    // acquire until the cycle is posted to m_think_pool. A dispatch that
+    // throws in between (the watchdog arm, a std::function copy, the post)
+    // gives the flags back: nothing else releases them.
+    struct CycleDispatchGuard {
+        NodeImpl& node;
+        bool clean;
+        bool posted = false;
+        ~CycleDispatchGuard() { if (!posted) node.abandon_cycle_dispatch(clean); }
+    };
+    void abandon_cycle_dispatch(bool clean) noexcept;
+    // After a release, on the io thread: runs the clean that lost the slot
+    // (inline, so it takes the slot ahead of every queued run_think()), then
+    // posts a run_think() when `rethink`. A throw from the clean's dispatch
+    // does not cancel the think.
+    void serve_owed_cycles(bool rethink);
+    // Called on the io thread just before a cycle is posted to m_think_pool.
+    // A test subclass overrides it to make a dispatch throw.
+    virtual void before_cycle_dispatch(bool /*clean*/) {}
 
     // Top-5 scored heads from last think() — used by clean_tracker()
     // to protect the best chains from head pruning (p2pool node.py:363).
@@ -493,6 +569,18 @@ public:
     /// Recursively fetches parents until the chain is connected or CHAIN_LENGTH reached.
     void download_shares(peer_ptr peer, const uint256& target_hash);
 
+    /// Share-chain membership as an IO-thread handler may read it: under the
+    /// tracker lock taken with try_to_lock, never blocking. nullopt while the
+    /// compute thread holds the lock, counted in m_io_chain_busy (logged every
+    /// 100th). The compute thread, which holds the lock, reads directly.
+    std::optional<bool> io_chain_contains(const uint256& hash);
+    /// A peer's advertised best share is held: false when it is not in the
+    /// chain or the chain cannot be read now (the download path runs).
+    bool peer_best_share_held(const uint256& best);
+    /// A share reply asks for the oldest share's parent: only when the chain
+    /// can be read and lacks it. A busy tracker asks for no parent this cycle.
+    bool reply_should_ask_parent(const uint256& oldest_parent);
+
     /// The best share to build work on: think()'s best when it is verified,
     /// else the best verified head by work, else ZERO (peers connected, no
     /// verified chain yet: work never builds on a MAX_TARGET head) or the
@@ -645,11 +733,20 @@ public:
     /// Should be called periodically (e.g. after processing_shares or on a timer).
     void run_think();
 
-    /// Fast-path: update best share after creating a local share.
-    /// Bypasses run_think() scoring — just sets the new tip and triggers
-    /// work refresh so miners immediately build on the new share.
+    /// After creating a local share: verifies the minted share inline (tracker
+    /// try-lock) and kicks a think() cycle on the io thread (kick_think), which
+    /// elects it and refreshes the miners' work.
     /// p2pool equivalent: set_best_share() → work_event.happened().
     void notify_local_share(const uint256& share_hash);
+
+    /// Start a think() cycle from any thread. run_think() runs on the io
+    /// thread: inline when already there, posted otherwise (a submit path on
+    /// another thread). Without an io_context (unit-test construction) it runs
+    /// inline. run_think() reads io-owned state (m_peers, m_pending_adds) and
+    /// re-arms the io-thread watchdog timer.
+    void kick_think();
+    /// How many kick_think() calls were posted to the io thread rather than run inline.
+    uint64_t think_kicks_posted_count() const { return m_think_kicks_posted.load(); }
 
     /// Periodic maintenance: eat stale heads, drop tails, then run_think().
     /// Matches p2pool's clean_tracker() (node.py:355-402).
@@ -679,6 +776,14 @@ public:
     /// Called when best_share changes (p2pool: new_work_event)
     /// Triggers immediate work update for all stratum miners.
     void set_on_best_share_changed(std::function<void()> fn) { m_on_best_share_changed = std::move(fn); }
+
+    /// Called on the IO thread, no lock held, after the share chain's depth
+    /// at the best may have changed: the best share changed (think, or a
+    /// clean pass), or a clean pass dropped tails with the best unchanged.
+    /// main_btc samples the share-version ratchet here (RatchetEntry::tick),
+    /// so a node that builds no jobs still counts the best's heights, and a
+    /// pruned chain's lowered depth is seen before the next share raises it.
+    void set_on_share_chain_sample(std::function<void()> fn) { m_on_share_chain_sample = std::move(fn); }
 
     /// Callback to get local hashrate from stratum server (H/s)
     void set_local_hashrate_fn(std::function<double()> fn) { m_local_hashrate_fn = std::move(fn); }
@@ -731,6 +836,7 @@ protected:
     std::map<std::string, int> m_banscores;
     std::function<void(const uint256&)> m_on_bestblock;
     std::function<void()> m_on_best_share_changed;
+    std::function<void()> m_on_share_chain_sample;
     std::function<double()> m_local_hashrate_fn;
     std::function<LocalRateStats()> m_local_rate_stats_fn;
     std::function<std::vector<std::pair<std::string, uint64_t>>()> m_current_pplns_fn;
@@ -742,6 +848,12 @@ protected:
     std::atomic<uint64_t> m_broadcast_reached_send{0};
     std::set<uint256> m_rejected_share_hashes; // shares rejected by peers — never re-broadcast
     std::set<uint256> m_downloading_shares;   // hashes currently being fetched
+    // Busy tracker counts (try_to_lock misses on the IO thread), so the cost
+    // shows as a number on a live node: a download abandoned because think()
+    // held the lock while its stops were built, and a share-chain read
+    // deferred (io_chain_contains).
+    std::atomic<uint64_t> m_stops_lock_busy{0};
+    std::atomic<uint64_t> m_io_chain_busy{0};
 
     // Serve requested ancestor shares from the persistent LevelDB store instead
     // of the hot in-memory tracker. Used by handle_get_share on the two paths

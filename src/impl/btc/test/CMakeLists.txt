@@ -39,6 +39,8 @@ if (BUILD_TESTING AND GTest_FOUND)
         gentx_unpack_test.cpp
         header_source_step_test.cpp
         idle_progress_gate_test.cpp
+        io_tracker_reads_test.cpp
+        think_slot_test.cpp
         known_txs_retention_test.cpp
         legacy_addrme_self_probe_test.cpp
         listen_port_guard_test.cpp   # #925 (b): addrme only from a bound listener
@@ -49,6 +51,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         merged_spec_test.cpp
         nmc_aux_block_test.cpp
         nmc_regtest_e2e_test.cpp
+        ratchet_entry_test.cpp
         reconstruct_merkle_backstop_test.cpp
         reconstruct_test.cpp
         regtest_sharechain_isolation_test.cpp
