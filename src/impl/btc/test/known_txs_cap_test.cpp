@@ -22,8 +22,8 @@
 //       the one io_context thread;
 //   [9] the recency list stays within 2 x the cache + 1024 while the window
 //       rotates learned txs out behind an old learned tx;
-//  [10] a NodeImpl's evictor skips its cycle while another thread holds the
-//       tracker lock, and caps the cache once the lock is free.
+//  [10] a NodeImpl's evictor caps the cache while another thread holds the
+//       tracker lock: the pass has no skip path.
 //
 // [3] and [8] pass without the fix too: [3] is the control, [8] a guard
 // against a writer moving to another thread.
@@ -39,6 +39,7 @@
 #include <gtest/gtest.h>
 
 #include <impl/btc/node.hpp>
+#include <core/p2p_message_stats.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -193,9 +194,11 @@ TEST(BtcKnownTxsCap, TheLiveCleanPassCallsTheEvictor)
         EXPECT_NE(cap, std::string::npos) << "[5] the evictor applies m_max_known_txs to the node's containers";
         EXPECT_NE(body.find("m_template_recent_sets);", cap), std::string::npos)
             << "[5] with the template window";
-        EXPECT_NE(body.find("std::try_to_lock"), std::string::npos)
-            << "[5] the evictor never blocks the IO thread on the tracker lock";
-        // [10] runs the evictor against a held and a free lock.
+        EXPECT_EQ(body.find("m_tracker_mutex"), std::string::npos)
+            << "[5] the evictor takes no tracker lock, so a held lock cannot skip a cycle";
+        EXPECT_EQ(body.find("try_to_lock"), std::string::npos)
+            << "[5] the evictor has no skip path";
+        // [10] runs the evictor while another thread holds the lock.
     }
     {
         const std::string body = function_body(src, "void NodeImpl::prune_shares(");
@@ -339,10 +342,11 @@ struct CapNode : public btc::NodeImpl
 
 } // namespace
 
-// [10] The evictor on a NodeImpl: while another thread holds the tracker lock
-// it leaves the cache as it is; once the lock is free it cuts the cache to the
-// cap, newest kept.
-TEST(BtcKnownTxsCap, TheEvictorSkipsAHeldLockAndCapsWhenItIsFree)
+// [10] The evictor on a NodeImpl: with another thread holding the tracker lock
+// for the whole pass, the cache is still cut to the cap, newest kept. A pass
+// that skipped on a held lock could be starved by whatever keeps that lock
+// busy.
+TEST(BtcKnownTxsCap, TheEvictorCapsWhileAnotherThreadHoldsTheTrackerLock)
 {
     CapNode node;
     node.set_cache_limits(1000, kCap, 1000);
@@ -357,14 +361,13 @@ TEST(BtcKnownTxsCap, TheEvictorSkipsAHeldLockAndCapsWhenItIsFree)
         });
         held.get_future().wait();
         node.evict_known_txs_io_phase();
-        EXPECT_EQ(node.m_known_txs.size(), 200u) << "[10] a held tracker lock: the cycle is skipped";
-        EXPECT_EQ(node.m_known_txs_order.size(), 200u);
+        EXPECT_EQ(node.m_known_txs.size(), kCap) << "[10] a held tracker lock: the cache is still cut to the cap";
+        EXPECT_EQ(node.m_known_txs_order.size(), kCap);
         release.set_value();
         holder.join();
     }
-    node.evict_known_txs_io_phase();
-    EXPECT_EQ(node.m_known_txs.size(), kCap) << "[10] a free tracker lock: the cache is cut to the cap";
-    EXPECT_EQ(node.m_known_txs_order.size(), kCap);
     for (uint64_t i = 200 - kCap + 1; i <= 200; ++i)
         EXPECT_TRUE(node.m_known_txs.contains(tx_hash(i))) << "newest kept: " << i;
+    EXPECT_GT(core::obs::p2p_stats().known_txs_updated_at.load(std::memory_order_relaxed), 0)
+        << "[10] the pass published its gauges";
 }

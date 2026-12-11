@@ -2120,11 +2120,12 @@ void NodeImpl::prune_shares(const uint256& /*best_share*/)
 void NodeImpl::evict_known_txs_io_phase()
 {
     // IO thread (clean_tracker's IO-phase post). Every reader and writer of
-    // m_known_txs and the template window runs on this thread (pinned by
-    // TheCacheLivesOnTheIoThread), so the cache needs no lock of its own. The
-    // pass still skips a cycle while the tracker lock is held, as
-    // register_template_txs writes the cache under that lock; the next cycle
-    // that finds the lock free catches up. The txs learned from
+    // m_known_txs, m_known_txs_order and the template window runs on this
+    // thread (pinned by TheCacheLivesOnTheIoThread); register_template_txs
+    // writes under the tracker lock, but on this same thread, so it cannot
+    // overlap this pass, and the compute thread never touches these
+    // containers. The pass therefore takes no tracker lock and runs on every
+    // clean cycle, whoever holds that lock. The txs learned from
     // peers are cut oldest-first down to m_max_known_txs, keeping the most
     // recently learned (a wholesale clear would drop every forwardable tx at
     // once); the template window's txs are left to the window
@@ -2132,9 +2133,6 @@ void NodeImpl::evict_known_txs_io_phase()
     // payout state. Never throws: an exception here would leave
     // clean_tracker's running flags set.
     try {
-        std::unique_lock<std::shared_mutex> lk(m_tracker_mutex, std::try_to_lock);
-        if (!lk.owns_lock())
-            return;
         btc::enforce_known_txs_cap(m_known_txs, m_known_txs_order, m_max_known_txs,
                                    m_template_recent_sets);
 
