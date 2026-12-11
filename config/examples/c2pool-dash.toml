@@ -125,7 +125,7 @@ bind = "0.0.0.0:7903"       # Stratum (miner) listener [HOST:]PORT; default off 
 #   advertise_host -- stratum advertise host (CLI: --stratum-advertise)
 # [dash.web]
 #   host -- web bind host (CLI: --web-host)
-#   explorer -- loopback-only /api/explorer surface (default on) (CLI: --explorer / --no-explorer)
+#   explorer -- /api/explorer surface, direct local requests only (default on) (CLI: --explorer / --no-explorer)
 # [dash.global]
 #   message_blob_hex -- authority message blob hex (CLI: --message-blob-hex / --transition-message)
 # [dash.money]

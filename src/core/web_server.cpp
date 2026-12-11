@@ -8872,6 +8872,8 @@ nlohmann::json MiningInterface::rest_web_currency_info()
     result["explorer_enabled"] = m_explorer_enabled;
     if (m_explorer_enabled && !m_explorer_url.empty())
         result["explorer_url"] = m_explorer_url;
+    if (m_explorer_enabled && m_explorer_local_only)
+        result["explorer_local_only"] = true;
 
     // Mode indicators for conditional UI. Coin targets whose daemon RPC is an
     // external NodeRPC arm (c2pool-dash dashd) rather than an ICoinNode set the
@@ -15619,7 +15621,7 @@ void WebServer::set_explorer_enabled(bool enabled)
 {
     mining_interface_->set_explorer_enabled(enabled);
     if (enabled)
-        LOG_INFO << "[Explorer] API enabled (loopback-only)";
+        LOG_INFO << "[Explorer] API enabled (direct local requests only)";
 }
 
 void WebServer::set_explorer_url(const std::string& url)
@@ -15627,6 +15629,11 @@ void WebServer::set_explorer_url(const std::string& url)
     mining_interface_->set_explorer_url(url);
     if (!url.empty())
         LOG_INFO << "[Explorer] Nav link URL: " << url;
+}
+
+void WebServer::set_explorer_local_only(bool local_only)
+{
+    mining_interface_->set_explorer_local_only(local_only);
 }
 
 bool WebServer::start_solo()

@@ -1384,8 +1384,9 @@ legacy YAML key set.
 | -- | `address_explorer_prefix` | Blockchair | Custom address explorer URL prefix |
 | -- | `block_explorer_prefix` | Blockchair | Custom block explorer URL prefix |
 | -- | `tx_explorer_prefix` | Blockchair | Custom tx explorer URL prefix |
-| -- | `explorer` | false | Enable lite block explorer (stores recent blocks + REST API) |
-| -- | `explorer_url` | -- | Explorer URL injected into dashboard nav (e.g. `http://localhost:9090`) |
+| `--explorer` / `--no-explorer` | `explorer` | true | Lite block explorer: `/api/explorer` (direct local requests only) + recent-block store (`explorer: false` or `--no-explorer` turns it off; the command line wins); TOML `web.explorer` |
+| -- | `explorer_host` | 127.0.0.1 | `start.sh` / `start.bat`: the address `explorer.py` binds for c2pool-ltc (`0.0.0.0` = every interface). While it is `127.x`, `localhost` or `::1`, the dashboard shows its Explorer link to a visitor on the node's host only |
+| -- | `explorer_url` | -- | Explorer URL injected into dashboard nav (e.g. `http://localhost:9090`); set, it is shown to every visitor |
 | -- | `explorer_depth_ltc` | 288 | LTC blocks to keep in explorer store |
 | -- | `explorer_depth_doge` | 1440 | DOGE blocks to keep in explorer store |
 | `--coinbase-text` | `coinbase_text` | see below | Custom coinbase scriptSig text |
@@ -1572,7 +1573,7 @@ dashd-attached default OFF)
 | `--dashboard-dir PATH` | `web-static` | Static dashboard root. |
 | `--analytics-id ID` | off | GA4 page views after the visitor accepts the consent bar, addresses and query strings stripped ([Google Analytics tag](#google-analytics-tag)); settings key `web.analytics_id`. |
 | `--external-ip ADDR` (aliases `--stratum-advertise`, `--public-host`) | auto-detect | Miner-facing host shown in the dashboard Stratum URL (NAT). |
-| `--explorer` / `--no-explorer` | on | Loopback-only `/api/explorer` surface + raw-block retention. |
+| `--explorer` / `--no-explorer` | on | `/api/explorer` surface (direct local requests only) + raw-block retention. |
 | `--give-author PCT` (alias `--dev-donation`) | 0.1 | Author donation percent. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent. |
 | `--node-owner-address ADDR` | — | Fee destination. |
@@ -1737,7 +1738,7 @@ cd /opt/c2pool-bip110 && ./c2pool-bip110 --run --coin-p2p-discover \
 | `--serve-mempool-txs` / `--no-serve-mempool-txs` | on | Include real network txs in served templates (M3 good-citizen); the `--no-` form is the coinbase-only escape hatch. |
 | `--bip110-sharechain` | off | Arm the M3 sharechain mint on `:9337` and dial the federation sharechain. First outbound is irreversible (params-freeze checkpoint). Absent → M2 header-follower only. |
 | `--sharechain-addnode HOST:PORT` (repeatable) | beacon list | Override the default sharechain bootstrap beacons. |
-| `--explorer` / `--no-explorer` | on | Loopback-only `/api/explorer` + raw-block retention. |
+| `--explorer` / `--no-explorer` | on | `/api/explorer` (direct local requests only) + raw-block retention. |
 | `--node-owner-address ADDR` (alias `--donation`) | — | Node-owner fee destination and subsidy fallback when a miner's username has no resolvable address. |
 | `--give-author PCT` (alias `--dev-donation`) | 0.1 (catalog `money.give_author_pct`) | Author donation percent. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent. |
@@ -1855,9 +1856,9 @@ node's own finds, so the flag is needed once.
 | `/current_merged_payouts` | Current merged mining payouts |
 | `/recent_merged_blocks` | Recent merged-mined blocks |
 | `/broadcaster_status` | Parent chain broadcaster status |
-| `/api/explorer/getblockchaininfo` | Chain info (loopback-only, requires `explorer: true`) |
-| `/api/explorer/getblockhash` | Block hash by height (loopback-only) |
-| `/api/explorer/getblock` | Full block JSON by hash or height (loopback-only) |
+| `/api/explorer/getblockchaininfo` | Chain info (direct local requests only; off with `explorer: false` / `--no-explorer`) |
+| `/api/explorer/getblockhash` | Block hash by height (direct local requests only) |
+| `/api/explorer/getblock` | Full block JSON by hash or height (direct local requests only) |
 
 See [docs/DASHBOARD_INTEGRATION.md](docs/DASHBOARD_INTEGRATION.md) for the
 complete REST API reference and dashboard/explorer integration guide (and
@@ -1872,9 +1873,11 @@ xdg-open http://localhost:8080/
 **Lite block explorer** — bundled Python app in `explorer/` for browsing recent blocks:
 
 ```yaml
-# Enable in config to store blocks + serve REST API
-explorer: true
+# On by default (stores recent blocks + serves the REST API); "explorer: false" turns it off
+# (without a YAML config: web.explorer = false in the TOML settings file)
 explorer_url: "http://localhost:9090"
+# start.sh / start.bat bind explorer.py to 127.0.0.1; name another address to open it
+# explorer_host: 0.0.0.0
 ```
 
 ```bash

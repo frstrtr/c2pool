@@ -541,6 +541,7 @@ add_executable(bip110_peer_info_snapshot_kat
     test/bip110_remembered_txs_cap_kat.cpp
     test/bip110_listen_port_guard_kat.cpp
     test/bip110_one_link_per_peer_kat.cpp   # one link per peer node (shared KAT)
+    test/bip110_download_stops_lock_kat.cpp # the downloader reads the tracker under its lock
     test/bip110_version_gate_kat.cpp        # share-version transition (core rule)
     test/bip110_best_share_lock_kat.cpp     # best_share_hash reader discipline
     test/bip110_think_slot_kat.cpp          # think slot: released only by its cycle
