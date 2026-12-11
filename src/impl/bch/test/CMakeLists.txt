@@ -32,7 +32,7 @@ if(BUILD_TESTING)
         share_tx_refs_kat_test    # #905: bch::new_tx_hashes accessor -- send-side flat-probe regression pin (v17/v33 nested, v34+ none) (pure)
         idle_watchdog_kat_test    # compact-relay: progress-gated block-download stall watchdog -- at-tip anti-churn + IBD stall-drop predicate (pure)
         seed_tier_kat_test        # Option-A discovery ladder: build_ladder tier-3 ordering/dedup + should_run_ladder explicit-peer-bypass gate + CandidateWalk tail-walk/wrap + EmergencyReArm backoff/re-entry/recovery (pure)
-        sharechain_bootstrap_test # contabo revival: seed_sharechain_bootstrap resolver+builder -- empty-before regression witness + explicit-pin/public-default/regtest-isolated modes + reward-safe identity-constant pins (pure)
+        sharechain_bootstrap_test # sharechain bootstrap: seed_sharechain_bootstrap resolver+builder -- empty-before regression witness + explicit-pin/public-default/regtest-isolated modes + reward-safe identity-constant pins (pure)
         graph_db_shutdown_persist_test # B-STATS.944: graph_db stat-log save-on-clean-shutdown -- Saved N == Loaded N across a graceful stop (site 3/3) (pure over core web_server)
         known_txs_evict_wiring_test # B-BCH.EVICT: clean_tracker() live-pass known_txs cap-enforcement wiring gate (wired bounded / unwired grows-past-cap perturbation) (pure over core::evict_known_txs_to_cap)
         seed_tier_recovery_gate_test # IMPLEMENTED!=PROVEN: drives live resolve_candidates() ladder recovery over a real io_context -- DNS->fixed->http-peer, each tier a SOURCE + each failure a NEGATIVE CONTROL (loopback DNS + in-proc HTTP stub + closed port; network-free)
@@ -263,7 +263,7 @@ if(BUILD_TESTING)
         btclibs)
     add_test(NAME bch_embedded_daemon_assembly_test COMMAND bch_embedded_daemon_assembly_test)
 
-    # Cold-start KATs (bch.voidbind 2026-11-29) ride this allowlisted target
+    # Cold-start KATs ride this allowlisted target
     # (no new executable, no build.yml change): the pool-mode header origin at
     # the BCHN anchor, the tip-follow / backfill body policy, and the restart
     # reload of headers + ABLA cursor; main() calls run_cold_start_*_checks().
@@ -397,7 +397,7 @@ if(BUILD_TESTING)
     # (stratum/work_source.cpp). Invoked from main() via
     # run_stratum_worker_rtt_checks(); no new executable, no build.yml change.
     target_sources(bch_embedded_block_broadcast_test PRIVATE stratum_worker_rtt_test.cpp)
-    # Dashboard feeds KAT (bch.voidbind 2026-11-29): pool_hash_rate from the
+    # Dashboard feeds KAT: pool_hash_rate from the
     # share chain, embedded_peers = a completed handshake, /api/coin_peers
     # fallback to the connected peer; main() calls run_dashboard_feeds_checks().
     target_sources(bch_embedded_block_broadcast_test PRIVATE dashboard_feeds_kat_test.cpp)
@@ -424,6 +424,23 @@ if(BUILD_TESTING)
         BCH_EXPLORER_PY_SRC="${CMAKE_SOURCE_DIR}/explorer/explorer.py")
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_NODE_HPP_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/node.hpp")
+    # Best-share change -> clean stratum work beside the dashboard refresh
+    # (best_share_new_work_test.cpp): bch::BestShareHooks, the real node slot
+    # and its teardown, node.cpp and pool_entrypoint.hpp pins. Same target;
+    # main() calls run_best_share_new_work_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE best_share_new_work_test.cpp)
+    # Its think_gate.hpp pin (the release order) reads the header.
+    target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
+        BCH_THINK_GATE_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/think_gate.hpp")
+    # Think/clean best-change KAT (think_best_change_notify_test.cpp, port of the
+    # LTC share_test file of that name; think_pipeline_settle.hpp beside it): a
+    # real bch::NodeImpl with its compute thread and a test io_context. A best
+    # elected by clean Step 1 fires the slot once and is re-advertised; a
+    # run_think() skipped while a cycle holds the slot is served by one re-post;
+    # a share minted between lock release and the epilogue is elected; a
+    # throwing handler releases both flags. Same target; main() calls
+    # run_think_best_change_notify_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE think_best_change_notify_test.cpp)
     # #2250 stale_info report KAT (stale_report_kat_test.cpp): the oracle table,
     # the DOA rule, the ledger over a parent map and a real bch::ShareTracker,
     # the pick's fallback to none, and the pool_entrypoint / work_source /

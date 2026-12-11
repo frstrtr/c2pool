@@ -138,6 +138,9 @@ protected:
     boost::asio::thread_pool m_think_pool{1};
     std::atomic<bool> m_think_running{false};
     std::atomic<bool> m_clean_running{false};
+    // A run_think() skipped because a cycle held m_think_running: the cycle's
+    // IO-phase epilogue posts one run_think() for it (think_gate.hpp).
+    std::atomic<bool> m_rethink_pending{false};
     mutable std::shared_mutex m_tracker_mutex;
 
     // ── Lock-free stats snapshot ─────────────────────────────────────────
@@ -977,8 +980,11 @@ public:
     int get_chain_count() const;
     int get_verified_count() const;
 
-    /// Called when best_share changes (p2pool: new_work_event)
-    /// Triggers immediate work update for all stratum miners.
+    /// Called when best_share changes (p2pool: new_work_event), on the IO
+    /// thread with no tracker lock held; cleared by stop_for_teardown(). One
+    /// slot: standup_pool_run fills it once with bch::BestShareHooks
+    /// (best_share_hooks.hpp), which pushes clean work to every stratum
+    /// connection and refreshes the dashboard caches.
     void set_on_best_share_changed(std::function<void()> fn) { m_on_best_share_changed = std::move(fn); }
 
     /// Callback to get local hashrate from stratum server (H/s)
