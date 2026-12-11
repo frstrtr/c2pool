@@ -7,7 +7,12 @@
 // news the object, and only destroy() frees it. The sharechain frees the
 // shares it owns; everything else on the ingest path must free what it holds.
 //
-// Share objects (oracle: btc::orphan_share_destroy_counter(), one per object a
+// Share objects. Oracle: btc::live_share_count(), the number of btc share
+// objects alive. Each test reads it before the node is built and again once
+// the batch's owners and the node are gone, and expects the two equal; around
+// the bad, duplicate or failed ingest itself it expects the count unchanged,
+// or up by exactly the shares the chain adopted. Next to it,
+// btc::orphan_share_destroy_counter() counts the frees (one per object a
 // container frees because nothing adopted it):
 //   O1 a batch dropped at the pending_adds cap frees its shares; the batches
 //      queued before it (moved into the queue) free nothing;
@@ -74,6 +79,11 @@ uint256 H(uint64_t n) { return uint256(0x7100000 + n); }
 std::uint64_t destroyed()
 {
     return btc::orphan_share_destroy_counter().load(std::memory_order_relaxed);
+}
+
+std::int64_t live()
+{
+    return btc::live_share_count().load(std::memory_order_relaxed);
 }
 
 struct IngestNode : public btc::NodeImpl
@@ -217,59 +227,77 @@ std::string function_body(const std::string& src, const std::string& sig)
 // ── O1: the batch the pending_adds cap drops ───────────────────────────────
 TEST(BtcIngestOwnership, DroppedBatchAtThePendingCapFreesItsShares)
 {
-    IngestNode node;
-    const std::uint64_t before = destroyed();
-    LockHolder hold(node.tracker_mutex());
+    const std::int64_t live0 = live();
+    {
+        IngestNode node;
+        const std::uint64_t before = destroyed();
+        LockHolder hold(node.tracker_mutex());
 
-    for (int i = 1; i <= 257; ++i) {
-        auto d = batch_of(mk(H(i), H(i - 1)));
-        node.processing_shares_phase2(d, NetService{});
+        for (int i = 1; i <= 257; ++i) {
+            auto d = batch_of(mk(H(i), H(i - 1)));
+            node.processing_shares_phase2(d, NetService{});
+        }
+
+        EXPECT_EQ(node.m_pending_adds.size(), 256u);
+        EXPECT_EQ(destroyed() - before, 1u)
+            << "the dropped batch frees its share; the 256 queued batches (moved into "
+               "the queue) free nothing";
+        EXPECT_EQ(live() - live0, 256) << "alive: the 256 queued shares, not the dropped one";
+
+        hold.release();
+        node.m_pending_adds.clear();   // a queue torn down undrained frees what it holds
+        EXPECT_EQ(destroyed() - before, 257u);
+        EXPECT_EQ(live(), live0) << "the queue torn down: none of the 257 is alive";
     }
-
-    EXPECT_EQ(node.m_pending_adds.size(), 256u);
-    EXPECT_EQ(destroyed() - before, 1u)
-        << "the dropped batch frees its share; the 256 queued batches (moved into "
-           "the queue) free nothing";
-
-    hold.release();
-    node.m_pending_adds.clear();   // a queue torn down undrained frees what it holds
-    EXPECT_EQ(destroyed() - before, 257u);
+    EXPECT_EQ(live(), live0) << "the batches and the node gone: no share left alive";
 }
 
 // ── O2: duplicate in phase 2 ───────────────────────────────────────────────
 TEST(BtcIngestOwnership, DuplicateIsFreedWhileTheChainCopySurvives)
 {
-    IngestNode node;
-    auto* original = mk(H(1), uint256::ZERO);
-    node.m_tracker.chain.add(original);
-    ASSERT_TRUE(node.m_tracker.chain.contains(H(1)));
-
-    const std::uint64_t before = destroyed();
+    const std::int64_t live0 = live();
     {
-        auto d = batch_of(mk(H(1), uint256::ZERO));   // same hash, new allocation
-        node.processing_shares_phase2(d, NetService{});
-    }
-    EXPECT_EQ(destroyed() - before, 1u) << "the duplicate phase 2 skips is freed";
+        IngestNode node;
+        auto* original = mk(H(1), uint256::ZERO);
+        node.m_tracker.chain.add(original);
+        ASSERT_TRUE(node.m_tracker.chain.contains(H(1)));
 
-    ASSERT_TRUE(node.m_tracker.chain.contains(H(1)));
-    EXPECT_EQ(btc::share_ptr_id(node.m_tracker.chain.get_share(H(1))),
-              static_cast<const void*>(original)) << "the chain keeps its own object";
-    EXPECT_EQ(node.m_tracker.chain.get_share(H(1)).hash(), H(1));
+        const std::uint64_t before = destroyed();
+        const std::int64_t live_before = live();
+        {
+            auto d = batch_of(mk(H(1), uint256::ZERO));   // same hash, new allocation
+            node.processing_shares_phase2(d, NetService{});
+        }
+        EXPECT_EQ(destroyed() - before, 1u) << "the duplicate phase 2 skips is freed";
+        EXPECT_EQ(live(), live_before) << "the duplicate is not alive after its batch";
+
+        ASSERT_TRUE(node.m_tracker.chain.contains(H(1)));
+        EXPECT_EQ(btc::share_ptr_id(node.m_tracker.chain.get_share(H(1))),
+                  static_cast<const void*>(original)) << "the chain keeps its own object";
+        EXPECT_EQ(node.m_tracker.chain.get_share(H(1)).hash(), H(1));
+    }
+    EXPECT_EQ(live(), live0) << "the batch and the node gone: no share left alive";
 }
 
 // ── O3: phase-1 verification failure ───────────────────────────────────────
 TEST(BtcIngestOwnership, ShareThatFailedPhaseOneIsFreed)
 {
-    IngestNode node;
-    const std::uint64_t before = destroyed();
+    const std::int64_t live0 = live();
     {
-        auto* s = new btc::MergedMiningShare();   // null hash == phase 1 threw
-        ASSERT_TRUE(s->m_hash.IsNull());
-        auto d = batch_of(s);
-        node.processing_shares_phase2(d, NetService{});
+        IngestNode node;
+        const std::uint64_t before = destroyed();
+        const std::int64_t live_before = live();
+        {
+            auto* s = new btc::MergedMiningShare();   // null hash == phase 1 threw
+            ASSERT_TRUE(s->m_hash.IsNull());
+            auto d = batch_of(s);
+            node.processing_shares_phase2(d, NetService{});
+        }
+        EXPECT_EQ(destroyed() - before, 1u);
+        EXPECT_EQ(live(), live_before) << "the failed share is not alive after its batch";
+        EXPECT_EQ(node.m_tracker.chain.size(), 0u);
     }
-    EXPECT_EQ(destroyed() - before, 1u);
-    EXPECT_EQ(node.m_tracker.chain.size(), 0u);
+    EXPECT_EQ(live(), live0) << "the batch and the node gone: no share left alive";
 }
 
 // ── O4: an ADOPTED share is not freed ──────────────────────────────────────
@@ -279,84 +307,108 @@ TEST(BtcIngestOwnership, ShareThatFailedPhaseOneIsFreed)
 // the batch is gone.
 TEST(BtcIngestOwnership, AdoptedShareIsHandedToTheChainAndNotFreedByTheBatch)
 {
-    IngestNode node;
-    auto* s = mk(H(5), uint256::ZERO);
-    const std::uint64_t before = destroyed();
-    const std::uint64_t adopted_before = btc::adopted_share_counter().load();
+    const std::int64_t live0 = live();
     {
-        auto d = batch_of(s);
-        node.processing_shares_phase2(d, NetService{});
-        ASSERT_EQ(d.m_items.size(), 1u);
-        EXPECT_EQ(btc::share_ptr_id(d.m_items[0]), nullptr)
-            << "the batch slot of the adopted share is released";
-    }   // ~HandleSharesData runs here
-    EXPECT_EQ(destroyed() - before, 0u) << "the batch must not free a share the sharechain adopted";
-    EXPECT_EQ(btc::adopted_share_counter().load() - adopted_before, 1u);
+        IngestNode node;
+        auto* s = mk(H(5), uint256::ZERO);
+        const std::uint64_t before = destroyed();
+        const std::int64_t live_before = live();
+        const std::uint64_t adopted_before = btc::adopted_share_counter().load();
+        {
+            auto d = batch_of(s);
+            node.processing_shares_phase2(d, NetService{});
+            ASSERT_EQ(d.m_items.size(), 1u);
+            EXPECT_EQ(btc::share_ptr_id(d.m_items[0]), nullptr)
+                << "the batch slot of the adopted share is released";
+        }   // ~HandleSharesData runs here
+        EXPECT_EQ(destroyed() - before, 0u) << "the batch must not free a share the sharechain adopted";
+        EXPECT_EQ(live(), live_before) << "the adopted share is still alive, and nothing else is";
+        EXPECT_EQ(btc::adopted_share_counter().load() - adopted_before, 1u);
 
-    ASSERT_TRUE(node.m_tracker.chain.contains(H(5)));
-    EXPECT_EQ(btc::share_ptr_id(node.m_tracker.chain.get_share(H(5))), static_cast<const void*>(s))
-        << "the chain holds the very object the batch carried";
-    EXPECT_EQ(node.m_tracker.chain.get_share(H(5)).prev_hash(), uint256::ZERO)
-        << "and it is alive and intact after the batch is gone";
-    EXPECT_EQ(s->m_bits, 0x1d00ffffu);
+        ASSERT_TRUE(node.m_tracker.chain.contains(H(5)));
+        EXPECT_EQ(btc::share_ptr_id(node.m_tracker.chain.get_share(H(5))), static_cast<const void*>(s))
+            << "the chain holds the very object the batch carried";
+        EXPECT_EQ(node.m_tracker.chain.get_share(H(5)).prev_hash(), uint256::ZERO)
+            << "and it is alive and intact after the batch is gone";
+        EXPECT_EQ(s->m_bits, 0x1d00ffffu);
+    }
+    EXPECT_EQ(live(), live0) << "the node gone: the chain freed the share it adopted";
 }
 
 // ── O5: a sharereply that lost its request ─────────────────────────────────
 TEST(BtcIngestOwnership, ShareReplyForAnEndedRequestIsFreed)
 {
-    IngestNode node;
-    const std::uint64_t before = destroyed();
+    const std::int64_t live0 = live();
     {
-        btc::ShareReplyData reply;
-        auto& owned = reply.owned();
-        owned.m_items.push_back(var(mk(H(7), H(6))));
-        owned.m_items.push_back(var(mk(H(8), H(7))));
-        ASSERT_EQ(reply.size(), 2u);
-        // The matcher throws std::invalid_argument for an id it no longer
-        // holds (timed out, or cancelled on disconnect); got_share_reply
-        // swallows it.
-        node.got_share_reply(H(4242), reply);
-        EXPECT_EQ(destroyed() - before, 0u) << "copies of the reply share one payload";
+        IngestNode node;
+        const std::uint64_t before = destroyed();
+        const std::int64_t live_before = live();
+        {
+            btc::ShareReplyData reply;
+            auto& owned = reply.owned();
+            owned.m_items.push_back(var(mk(H(7), H(6))));
+            owned.m_items.push_back(var(mk(H(8), H(7))));
+            ASSERT_EQ(reply.size(), 2u);
+            // The matcher throws std::invalid_argument for an id it no longer
+            // holds (timed out, or cancelled on disconnect); got_share_reply
+            // swallows it.
+            node.got_share_reply(H(4242), reply);
+            EXPECT_EQ(destroyed() - before, 0u) << "copies of the reply share one payload";
+        }
+        EXPECT_EQ(destroyed() - before, 2u) << "a reply whose request already ended frees its shares";
+        EXPECT_EQ(live(), live_before) << "neither reply share is alive after the reply";
     }
-    EXPECT_EQ(destroyed() - before, 2u) << "a reply whose request already ended frees its shares";
+    EXPECT_EQ(live(), live0) << "the reply and the node gone: no share left alive";
 }
 
 // ── O6: a mixed batch ──────────────────────────────────────────────────────
 TEST(BtcIngestOwnership, MixedBatchLeavesOnlyChainMembersAlive)
 {
-    IngestNode node;
-    node.m_tracker.chain.add(mk(H(10), uint256::ZERO));   // already held
-
-    const std::uint64_t before = destroyed();
+    const std::int64_t live0 = live();
     {
-        btc::HandleSharesData d;
-        d.add(var(mk(H(10), uint256::ZERO)), {});        // duplicate  -> freed
-        d.add(var(new btc::MergedMiningShare()), {});    // phase 1 failed -> freed
-        d.add(var(mk(H(11), H(10))), {});                // new        -> adopted
-        node.processing_shares_phase2(d, NetService{});
+        IngestNode node;
+        node.m_tracker.chain.add(mk(H(10), uint256::ZERO));   // already held
+
+        const std::uint64_t before = destroyed();
+        const std::int64_t live_before = live();
+        {
+            btc::HandleSharesData d;
+            d.add(var(mk(H(10), uint256::ZERO)), {});        // duplicate  -> freed
+            d.add(var(new btc::MergedMiningShare()), {});    // phase 1 failed -> freed
+            d.add(var(mk(H(11), H(10))), {});                // new        -> adopted
+            node.processing_shares_phase2(d, NetService{});
+        }
+        EXPECT_EQ(destroyed() - before, 2u);
+        EXPECT_EQ(live() - live_before, 1) << "of the three, only the adopted share is alive";
+        EXPECT_EQ(node.m_tracker.chain.size(), 2u);
+        EXPECT_TRUE(node.m_tracker.chain.contains(H(11)));
     }
-    EXPECT_EQ(destroyed() - before, 2u);
-    EXPECT_EQ(node.m_tracker.chain.size(), 2u);
-    EXPECT_TRUE(node.m_tracker.chain.contains(H(11)));
+    EXPECT_EQ(live(), live0) << "the batch and the node gone: no share left alive";
 }
 
 // ── O7: a queued batch, drained once the lock is free ──────────────────────
 TEST(BtcIngestOwnership, QueuedBatchDrainedLaterHandsItsShareToTheChain)
 {
-    IngestNode node;
-    auto* s = mk(H(20), uint256::ZERO);
-    const std::uint64_t before = destroyed();
+    const std::int64_t live0 = live();
     {
-        LockHolder hold(node.tracker_mutex());
-        auto d = batch_of(s, 64);
-        node.processing_shares_phase2(d, NetService{});
-        ASSERT_EQ(node.m_pending_adds.size(), 1u);
+        IngestNode node;
+        auto* s = mk(H(20), uint256::ZERO);
+        const std::uint64_t before = destroyed();
+        const std::int64_t live_before = live();
+        {
+            LockHolder hold(node.tracker_mutex());
+            auto d = batch_of(s, 64);
+            node.processing_shares_phase2(d, NetService{});
+            ASSERT_EQ(node.m_pending_adds.size(), 1u);
+        }
+        node.drain_pending_adds();
+        EXPECT_EQ(destroyed() - before, 0u);
+        EXPECT_EQ(live(), live_before) << "the queued share is alive in the chain, and nothing else is";
+        ASSERT_TRUE(node.m_tracker.chain.contains(H(20)));
+        EXPECT_EQ(btc::share_ptr_id(node.m_tracker.chain.get_share(H(20))), static_cast<const void*>(s));
+        EXPECT_EQ(node.m_raw_share_pending.count(H(20)), 1u) << "its bytes travelled with the queued batch";
     }
-    node.drain_pending_adds();
-    EXPECT_EQ(destroyed() - before, 0u);
-    ASSERT_TRUE(node.m_tracker.chain.contains(H(20)));
-    EXPECT_EQ(btc::share_ptr_id(node.m_tracker.chain.get_share(H(20))), static_cast<const void*>(s));
-    EXPECT_EQ(node.m_raw_share_pending.count(H(20)), 1u) << "its bytes travelled with the queued batch";
+    EXPECT_EQ(live(), live0) << "the node gone: the chain freed the share it adopted";
 }
 
 // ── R1: adopted, not verified: the bytes wait in pending ───────────────────
