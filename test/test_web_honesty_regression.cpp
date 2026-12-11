@@ -6,7 +6,7 @@
 // poolhashps=0 while the node was fully peered + mining, because the embedded
 // prod build runs MiningInterface with an UNPOPULATED m_node (the enhanced_node
 // stub whose peer/hashrate/share accessors all return 0). It lied to the
-// operator TWICE in one night about contabo LTC+DOGE prod health.)
+// operator TWICE in one night about LTC+DOGE prod health.)
 //
 // This test pins the un-stub fix in place: it constructs MiningInterface with
 // node == nullptr -- the exact embedded-prod topology that produced the false
@@ -48,7 +48,7 @@ TEST(WebHonestyRegression, GetInfoSourcesLiveHooksNotZeroStubs) {
             peers.push_back(json{{"addr", "10.0.0." + std::to_string(i)}});
         return peers;
     });
-    // Real pool hashrate -- 62.2 GH/s was the verified contabo prod truth once
+    // Real pool hashrate -- 62.2 GH/s was the verified prod truth once
     // the stub was fixed (see founding-charter-verified-prod).
     mi.set_pool_hashrate_fn([] { return 62.2e9; });
     // Live sharechain stats (same truthful source #462 used for stale/DOA).
@@ -71,8 +71,8 @@ TEST(WebHonestyRegression, GetInfoSourcesLiveHooksNotZeroStubs) {
 }
 
 // #891 coin-side: the DASH path never fills m_cached_template, so getinfo
-// reported blocks=0 on a node synced to the mainnet tip (contabo :8082 /
-// :8087, 2026-10-30) while networkhashps was already live. blocks must fall
+// reported blocks=0 on a node synced to the mainnet tip while
+// networkhashps was already live. blocks must fall
 // back to the coin-work summary height.
 TEST(WebHonestyRegression, GetInfoBlocksFallsBackToCoinWorkHeight) {
     MiningInterface mi(/*testnet=*/false, /*node=*/nullptr);
@@ -701,7 +701,7 @@ TEST(WebHonestyRegression, TransitionBannerHiddenWhenNoHigherVersionSignalled) {
     EXPECT_FALSE(r["auto_ratchet"].value("v36_active", true));
 }
 
-// (b) LTC PROD (voidbind.com, captured live mid-cross): format v35 everywhere,
+// (b) LTC PROD (captured live mid-cross): format v35 everywhere,
 //     59.79% of the full-chain vote already desiring V36, 19.15% work-weighted in
 //     the sampling window. A genuinely higher version IS signalled -> banner SHOWN.
 //     Also pins the gauges the banner renders (chain maturity, propagation bar,
@@ -2322,4 +2322,131 @@ TEST(LtcMwebTopologyState, DashboardRendersGatedMwebState) {
         EXPECT_NE(fn.find(label), std::string::npos) << "missing label: " << label;
     EXPECT_NE(fn.find("tip + mweb + nowork"), std::string::npos)
         << "the MWEB chip is computed but never rendered";
+}
+
+// #2601: the P2Pool Nodes table's TxPool column comes from /peer_txpool_sizes,
+// joined on the address string /peer_list gives the row (masked the same way
+// for a non-local viewer). A peer with no entry, or no number, shows "–",
+// never 0; so does an address that appears on more than one row of the whole
+// /peer_list (a mask drops the port, and the map holds one number for all of
+// them). The two requests go out at once; the rows never wait on the sizes.
+// Only the latest loadPeers() call renders rows and fills cells. Bytes show in
+// the first of B / kB / MB whose rounded value is below 1000.
+TEST(DashboardPeersTxpool, ColumnJoinsPeerTxpoolSizesByAddressAndShowsDashWhenMissing) {
+    std::ifstream f(DASHBOARD_HTML_PATH);
+    ASSERT_TRUE(f.is_open());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string html = ss.str();
+    auto squeeze = [](const std::string& in) {
+        std::string out;
+        for (char c : in)
+            if (c != ' ' && c != '\n' && c != '\t' && c != '\r') out += c;
+        return out;
+    };
+
+    // The header of the P2Pool Nodes table (the one whose body is
+    // #peers_tbody): Address, Version, Direction, Uptime, TxPool.
+    const auto tbody = html.find("<tbody id=\"peers_tbody\">");
+    ASSERT_NE(tbody, std::string::npos);
+    const auto thead = html.rfind("<thead>", tbody);
+    ASSERT_NE(thead, std::string::npos);
+    EXPECT_EQ(squeeze(html.substr(thead, tbody - thead)),
+              "<thead><tr><th>Address</th><th>Version</th><th>Direction</th>"
+              "<th>Uptime</th><th>TxPool</th></tr></thead>")
+        << "the P2Pool Nodes header is Address, Version, Direction, Uptime, TxPool";
+
+    // The helper: own-key lookup, one row per address, numbers only, "–"
+    // otherwise.
+    const auto hs = html.find("function peerTxpoolText(sizes, address, addressCounts)");
+    ASSERT_NE(hs, std::string::npos) << "peerTxpoolText() is gone";
+    const auto he = html.find("\n        var peersLoadGen = 0;", hs);
+    ASSERT_NE(he, std::string::npos);
+    const std::string helper = squeeze(html.substr(hs, he - hs));
+    EXPECT_NE(helper.find("if(!Object.prototype.hasOwnProperty.call(sizes,address))return'\\u2013';"),
+              std::string::npos) << "no entry must show the en dash";
+    EXPECT_NE(helper.find("if(addressCounts&&addressCounts[address]>1)return'\\u2013';"),
+              std::string::npos) << "an address on more than one row must show the en dash";
+    EXPECT_NE(helper.find("return(typeofn==='number'&&isFinite(n)&&n>=0)?format_txpool_bytes(n):'\\u2013';"),
+              std::string::npos) << "a non-number or a negative must show the en dash";
+    EXPECT_EQ(helper.find("String(n)"), std::string::npos) << "bytes are shown with a unit";
+    EXPECT_NE(helper.find("if(!sizes||typeofsizes!=='object'||typeofaddress!=='string')return'\\u2013';"),
+              std::string::npos) << "no map must show the en dash";
+    EXPECT_EQ(helper.find("||0"), std::string::npos) << "a missing entry must not read as 0";
+    EXPECT_EQ(helper,
+              "functionpeerTxpoolText(sizes,address,addressCounts){"
+              "if(!sizes||typeofsizes!=='object'||typeofaddress!=='string')return'\\u2013';"
+              "if(!Object.prototype.hasOwnProperty.call(sizes,address))return'\\u2013';"
+              "if(addressCounts&&addressCounts[address]>1)return'\\u2013';"
+              "varn=sizes[address];"
+              "return(typeofn==='number'&&isFinite(n)&&n>=0)?format_txpool_bytes(n):'\\u2013';}")
+        << "peerTxpoolText() is exactly the rules above";
+
+    // loadPeers: both requests at once; rows render with "–" and the cells
+    // are filled from the row's own address when the sizes arrive.
+    const auto ls = html.find("function loadPeers()");
+    ASSERT_NE(ls, std::string::npos);
+    const auto le = html.find("\n        function ", ls + 1);
+    ASSERT_NE(le, std::string::npos);
+    const std::string load = squeeze(html.substr(ls, le - ls));
+    EXPECT_NE(load.find("d3.json('../peer_txpool_sizes',function(sizes){txpoolSizes=sizes;"
+                        "if(peersShown)fillTxpool();});d3.json('../peer_list',function(peers){"),
+              std::string::npos) << "the sizes request must not hold up /peer_list";
+    EXPECT_NE(load.find("d3.select('#peers_tbody').selectAll('td.peer-txpool')"
+                        ".text(function(p){returnpeerTxpoolText(txpoolSizes,p.address,addressCounts);});}"),
+              std::string::npos)
+        << "fillTxpool() writes only the td.peer-txpool cells, from the row's own address";
+    // Exactly one cell per row carries the class: the one the fill selects.
+    std::size_t classes = 0;
+    for (auto at = load.find("peer-txpool"); at != std::string::npos;
+         at = load.find("peer-txpool", at + 1))
+        ++classes;
+    EXPECT_EQ(classes, 2u) << "peer-txpool names the fill selector and the TxPool cell only";
+    EXPECT_NE(load.find(".attr('colspan','5')"), std::string::npos)
+        << "the 'No peers connected' row must span the five columns";
+    // The /peer_list callback, in order: the generation check first; then
+    // addressCounts over every row of /peer_list, right before the rows
+    // render; then the TxPool cell ("–") and the fill.
+    const auto first = load.find("d3.json('../peer_list',function(peers){if(gen!==peersLoadGen)return;"
+                                 "d3.select('#peers_loading').style('display','none');");
+    EXPECT_NE(first, std::string::npos)
+        << "the generation check is the /peer_list callback's first statement";
+    const auto counted = load.find(
+        "peers.forEach(function(p){if(p&&typeofp.address==='string')"
+        "addressCounts[p.address]=(addressCounts[p.address]||0)+1;});"
+        "vartr=d3.select('#peers_tbody').selectAll('tr')"
+        ".data(pagePeers('p2pool','p2pool_peers_show_more',peers,loadPeers))");
+    EXPECT_NE(counted, std::string::npos)
+        << "addressCounts counts every /peer_list row, right before the rows render";
+    const auto filled = load.find("tr.append('td').attr('class','peer-txpool').text('\\u2013');"
+                                  "peersShown=true;fillTxpool();");
+    EXPECT_NE(filled, std::string::npos)
+        << "each row's last cell is td.peer-txpool showing the en dash, filled once the rows render";
+    EXPECT_LT(first, counted) << "the generation check comes before the counting";
+    EXPECT_LT(counted, filled) << "the counting comes before the fill";
+    // Only the latest loadPeers() call fills the TxPool cells.
+    EXPECT_NE(html.find("var peersLoadGen = 0;\n        function loadPeers()"), std::string::npos);
+    EXPECT_NE(load.find("vargen=++peersLoadGen;"), std::string::npos);
+    EXPECT_NE(load.find("functionfillTxpool(){if(gen!==peersLoadGen)return;"), std::string::npos)
+        << "an older call's sizes must not land in newer rows";
+
+    // The unit formatter: decimal B / kB / MB, the first unit whose rounded
+    // value is below 1000.
+    const auto fs = html.find("function format_txpool_bytes(n)");
+    ASSERT_NE(fs, std::string::npos);
+    ASSERT_LT(fs, hs) << "format_txpool_bytes() sits right before peerTxpoolText()";
+    const std::string fmt = squeeze(html.substr(fs, hs - fs));
+    EXPECT_NE(fmt.find("varb=Math.round(n);if(b<1000)returnb+'B';"), std::string::npos)
+        << "B while the rounded byte count is below 1000";
+    EXPECT_NE(fmt.find("varkb=(n/1000).toFixed(1);if(Number(kb)<1000)returnkb+'kB';"),
+              std::string::npos)
+        << "kB while the shown value is below 1000.0: 999950 B shows 1.00 MB";
+    EXPECT_NE(fmt.find("return(n/1000000).toFixed(2)+'MB';"), std::string::npos)
+        << "MB with two decimals";
+    EXPECT_EQ(fmt,
+              "functionformat_txpool_bytes(n){"
+              "varb=Math.round(n);if(b<1000)returnb+'B';"
+              "varkb=(n/1000).toFixed(1);if(Number(kb)<1000)returnkb+'kB';"
+              "return(n/1000000).toFixed(2)+'MB';}")
+        << "format_txpool_bytes() is exactly the three bands";
 }

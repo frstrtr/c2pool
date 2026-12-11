@@ -16,7 +16,10 @@
 //   * re-remembering a hash replaces its charge;
 //   * send side: a remember_tx batch is sent only while the receiver's total
 //     stays within the cap, charged with the same per-tx size the receiver
-//     applies.
+//     applies;
+//   * the dashboard's peer snapshot reports what the peer has remembered, in
+//     bytes, as txpool_size (#2601; p2pool web.py peer_txpool_sizes =
+//     peer.remembered_txs_size).
 //
 // The handler cases drive the REAL dgb::Legacy and dgb::Actual handlers with a
 // peer built on a real loopback socket. The probe records close_connection
@@ -224,6 +227,13 @@ public:
 
     std::map<uint256, Transaction>& known_txs() { return this->m_known_txs; }
 
+    // Hold `peer` as a handshaken peer, keyed by its nonce as the IO thread
+    // keys m_peers; the peer-info snapshot lists m_peers.
+    void adopt(std::uint64_t nonce, const dgb::NodeImpl::peer_ptr& peer)
+    {
+        this->m_peers[nonce] = peer;
+    }
+
     std::vector<NetService> closed;
 };
 
@@ -399,6 +409,41 @@ void repeated_hash_charged_once()
     EXPECT_EQ(rig.peer->m_remembered_txs.size(), 1u);
 }
 
+// What the dashboard reads for the one peer `node` holds (#2601): -1 when the
+// peer-info snapshot does not list it with an integer txpool_size.
+template <typename NodeT>
+std::int64_t reported_txpool_size(NodeT& node)
+{
+    node.publish_peer_info_snapshot();
+    const auto snap = node.get_peer_info_json();
+    if (!snap.is_array() || snap.size() != 1 || !snap[0].contains("txpool_size")
+        || !snap[0]["txpool_size"].is_number_integer())
+        return -1;
+    return snap[0]["txpool_size"].template get<std::int64_t>();
+}
+
+// The peer snapshot's txpool_size follows the handlers' account (#2601).
+template <typename ProbeT>
+void snapshot_reports_remembered_bytes()
+{
+    Rig<ProbeT> rig;
+    rig.node->adopt(1, rig.peer);
+    const std::vector<MutableTransaction> txs{make_tx(7001, 5000), make_tx(7002, 6000),
+                                              make_tx(7003, 7000)};
+
+    EXPECT_EQ(reported_txpool_size(*rig.node), 0) << "a peer that remembered nothing reports 0";
+
+    rig.remember({}, txs);
+    ASSERT_FALSE(rig.disconnected());
+    ASSERT_EQ(rig.peer->m_remembered_txs_size, charge_of(txs))
+        << "harness: the handler charges packed + 100 each";
+    EXPECT_EQ(reported_txpool_size(*rig.node), charge_of(txs)) << "txpool_size is the bytes remembered";
+
+    rig.forget({body_hash(txs[0])});
+    EXPECT_EQ(reported_txpool_size(*rig.node), charge_of(txs[1]) + charge_of(txs[2]))
+        << "forget_tx lowers it by what it gave back";
+}
+
 std::string read_node_src()
 {
     std::ifstream in(DGB_NODE_SRC);
@@ -526,6 +571,16 @@ TEST_F(DgbRememberedTxCap, LegacyRepeatedHashIsChargedOnce)
 TEST_F(DgbRememberedTxCap, ActualRepeatedHashIsChargedOnce)
 {
     repeated_hash_charged_once<ProbeActual>();
+}
+
+TEST_F(DgbRememberedTxCap, LegacySnapshotReportsTheRememberedBytes)
+{
+    snapshot_reports_remembered_bytes<ProbeLegacy>();
+}
+
+TEST_F(DgbRememberedTxCap, ActualSnapshotReportsTheRememberedBytes)
+{
+    snapshot_reports_remembered_bytes<ProbeActual>();
 }
 
 // ── send side ───────────────────────────────────────────────────────────────

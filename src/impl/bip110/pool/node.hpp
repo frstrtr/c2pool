@@ -509,7 +509,12 @@ public:
                 {"incoming", incoming},
                 {"uptime", uptime_sec},
                 {"downtime", 0},
-                {"web_port", 0}
+                {"web_port", 0},
+                // /peer_txpool_sizes (#2601): the bytes of txs this peer told
+                // us to remember (100 + packed size each), the canonical
+                // web.py peer_txpool_sizes = remembered_txs_size. IO thread,
+                // where remember_tx / forget_tx change it.
+                {"txpool_size", peer->m_remembered_txs_size}
             });
         }
         std::lock_guard<std::mutex> lock(m_snapshot_mutex);

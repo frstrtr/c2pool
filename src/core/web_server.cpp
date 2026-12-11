@@ -9342,9 +9342,16 @@ nlohmann::json MiningInterface::rest_peer_versions(bool reveal_ips)
 
 nlohmann::json MiningInterface::rest_peer_txpool_sizes(bool reveal_ips)
 {
+    // #2601: an entry only for a peer whose producer reports a numeric
+    // txpool_size (the peer's remembered_txs_size in bytes). A peer without
+    // it has no key, so the dashboard shows "–" for it instead of a made-up 0.
     nlohmann::json result = nlohmann::json::object();
-    for (const auto& p : peer_info_for_viewer(reveal_ips))
-        result[p.value("address", "")] = p.value("txpool_size", 0);
+    for (const auto& p : peer_info_for_viewer(reveal_ips)) {
+        const auto it = p.find("txpool_size");   // end() for a non-object too
+        if (it == p.end() || !it->is_number())
+            continue;
+        result[p.value("address", "")] = *it;
+    }
     return result;
 }
 

@@ -12,8 +12,11 @@
 //       charged, and forgetting a hash never remembered gives back nothing;
 //   [4] send side: remember_cap_prefix keeps one remember_tx strictly under
 //       the cap, and a remember_tx it allows never trips the receiver.
+//   [5] the dashboard's peer snapshot reports what the peer has remembered,
+//       in bytes, as txpool_size (#2601; p2pool web.py peer_txpool_sizes =
+//       peer.remembered_txs_size).
 //
-// [1]-[3] run against both handlers (btc::Legacy, btc::Actual), each with a
+// [1]-[3] and [5] run against both handlers (btc::Legacy, btc::Actual), each with a
 // real loopback socket peer and a private data dir. Rides btc_share_test.
 // ---------------------------------------------------------------------------
 
@@ -115,6 +118,13 @@ public:
     }
     bool knows(const uint256& hash) const { return this->m_known_txs.contains(hash); }
 
+    // Hold `peer` as a handshaken peer, keyed by its nonce as the IO thread
+    // keys m_peers; the peer-info snapshot lists m_peers.
+    void adopt(std::uint64_t nonce, const btc::NodeImpl::peer_ptr& peer)
+    {
+        this->m_peers[nonce] = peer;
+    }
+
     std::vector<NetService> closed;
 };
 
@@ -187,6 +197,19 @@ forget(std::vector<Tx>::const_iterator b, std::vector<Tx>::const_iterator e)
     for (; b != e; ++b)
         m->m_tx_hashes.push_back(b->hash);
     return m;
+}
+
+// What the dashboard reads for the one peer `node` holds (#2601): -1 when the
+// peer-info snapshot does not list it with an integer txpool_size.
+template <typename NodeT>
+std::int64_t reported_txpool_size(NodeT& node)
+{
+    node.publish_peer_info_snapshot();
+    const auto snap = node.get_peer_info_json();
+    if (!snap.is_array() || snap.size() != 1 || !snap[0].contains("txpool_size")
+        || !snap[0]["txpool_size"].is_number_integer())
+        return -1;
+    return snap[0]["txpool_size"].template get<std::int64_t>();
 }
 
 // A default-constructed node's AddrStore is file-backed: private data dir.
@@ -304,6 +327,27 @@ TYPED_TEST(BtcRememberedTxCap, ForgettingHashesNeverRememberedGivesNothingBack)
     node.handle(forget(strangers.begin(), strangers.end()), p.peer);
     node.handle(remember_bodies(txs.begin() + 20, txs.end()), p.peer);
     EXPECT_EQ(node.closed.size(), 1u) << "30 remembered txs (~29.7 MB) cross the cap";
+}
+
+// [5]
+TYPED_TEST(BtcRememberedTxCap, TheSnapshotReportsTheRememberedBytes)
+{
+    SocketPeer p;   // outlives the node, which holds the peer in m_peers
+    CapProbe<TypeParam> node;
+    node.adopt(1, p.peer);
+    const auto txs = make_txs(700, 3);
+
+    EXPECT_EQ(reported_txpool_size(node), 0) << "a peer that remembered nothing reports 0";
+
+    node.handle(remember_bodies(txs.begin(), txs.end()), p.peer);
+    ASSERT_TRUE(node.closed.empty()) << "harness: 3 txs stay under the cap";
+    const std::int64_t all = txs[0].charge + txs[1].charge + txs[2].charge;
+    ASSERT_EQ(p.peer->m_remembered_txs_size, all) << "harness: the handler charges packed + 100 each";
+    EXPECT_EQ(reported_txpool_size(node), all) << "txpool_size is the bytes remembered";
+
+    node.handle(forget(txs.begin(), txs.begin() + 1), p.peer);
+    EXPECT_EQ(reported_txpool_size(node), txs[1].charge + txs[2].charge)
+        << "forget_tx lowers it by what it gave back";
 }
 
 // ---- send side ----------------------------------------------------------
