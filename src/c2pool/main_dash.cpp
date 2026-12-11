@@ -1381,6 +1381,15 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
              // refused, so default false. Only meaningful on the body-first
              // (coin-P2P daemonless) arm.
              bool embedded_creditpool_publish_at_serve_tip = false,
+             // --embedded-sml-publish-at-serve-tip: hold a verified tip
+             // mnlistdiff for a block above the serve tip and make it the
+             // applied SML and quorum set in the promotion that makes that
+             // block the serve tip, so templates on the serve tip commit the
+             // serve tip's roots instead of being refused with `dmn-stale`.
+             // Default false. Needs the switch above and strict tip diff
+             // authentication; forced off while the external-daemon arm is
+             // armed (resolve_sml_publish_at_serve_tip).
+             bool embedded_sml_publish_at_serve_tip = false,
              // --pin-splice-xcheck-arm: let the pinned txs ride a template the
              // GBT cross-check SWAPPED IN. DEFAULT OFF -- money path.
              //
@@ -7104,8 +7113,12 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 (const uint256& cur_hash) {
                     uint32_t h = 0;
                     if (auto e = hc->get_header(cur_hash)) h = e->height;
-                    sml_db->write_sml(node_coin_state.sml(), cur_hash, h);
-                    quorum_db->write_quorums(node_coin_state.qmgr(), cur_hash, h);
+                    // Read-only accessors: with the SML serve-tip rule the
+                    // persist runs after the notify, and the non-const ones
+                    // would move the root-memo epoch past the template the
+                    // notify just built.
+                    sml_db->write_sml(std::as_const(node_coin_state).sml(), cur_hash, h);
+                    quorum_db->write_quorums(std::as_const(node_coin_state).qmgr(), cur_hash, h);
                 });
             // E2 credit-pool persist: written per accepted mnlistdiff with the SAME
             // (blockHash, height) the SML persist uses, so the CreditPoolDb tip
@@ -9136,6 +9149,24 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                             "bestcl-tip-cbtx-stale windows possible while "
                             "promotion is held)")
                   << "\n";
+        // The tip SML and quorum set ride the same serve-tip rule when the
+        // SML switch is on; startup forces it off without the switch above or
+        // with the external-daemon arm armed.
+        {
+            const dash::coin::SmlServeTipHoldDecision sml_hold =
+                dash::coin::resolve_sml_publish_at_serve_tip(
+                    embedded_sml_publish_at_serve_tip,
+                    embedded_creditpool_publish_at_serve_tip,
+                    static_cast<bool>(rpc));
+            maintainer->set_sml_publish_at_serve_tip(sml_hold.on);
+            std::cout << "[run] embedded tip SML/quorum publication: "
+                      << sml_hold.line
+                      << (sml_hold.on && !maintainer->sml_auth_strict_active()
+                              ? " (tip diff authentication is not strict: tip"
+                                " diffs are applied when verified)"
+                              : "")
+                      << "\n";
+        }
         maintainer->set_full_block_buffer(true);
         maintainer->set_chain_hash_at_height_fn(
             [hc = header_chain.get()](uint32_t h) -> std::optional<uint256> {
@@ -13700,6 +13731,9 @@ int main(int argc, char** argv)
     // serve-tip-based work in windows where it currently refuses with
     // `creditpool-stale` or `bestcl-tip-cbtx-stale`.
     bool embedded_creditpool_publish_at_serve_tip = false;
+    // --embedded-sml-publish-at-serve-tip: the tip SML and quorum set follow
+    // the same serve-tip rule (see run_node). Default OFF.
+    bool embedded_sml_publish_at_serve_tip = false;
     std::string pin_local_tx_hex_path;
     bool pin_splice_xcheck_arm = false;
     bool pin_splice_block_budget = false;
@@ -14077,6 +14111,8 @@ int main(int argc, char** argv)
                              "--embedded-creditpool-publish-at-serve-tip") == 0
                  || std::strcmp(argv[i], "--embedded-publish-at-serve-tip") == 0)
             embedded_creditpool_publish_at_serve_tip = true;
+        else if (std::strcmp(argv[i], "--embedded-sml-publish-at-serve-tip") == 0)
+            embedded_sml_publish_at_serve_tip = true;
         else if (std::strcmp(argv[i], "--dash-v24-activation-height") == 0 && i + 1 < argc) {
             // Validated against the network in run_node (window boundary).
             char* end = nullptr;
@@ -14959,6 +14995,7 @@ int main(int argc, char** argv)
                         pin_local_tx_hex_path,
                         serve_staleness_sentinel,
                         embedded_creditpool_publish_at_serve_tip,
+                        embedded_sml_publish_at_serve_tip,
                         pin_splice_xcheck_arm,
                         pin_splice_block_budget,
                         embedded_accrue_asset_locks,   // #107 PHASE 2

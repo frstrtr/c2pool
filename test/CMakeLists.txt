@@ -1494,10 +1494,15 @@ if (BUILD_TESTING AND GTest_FOUND)
     # retry, solicited vs unsolicited refusals, Shadow == master, the ask book,
     # and source pins over main_dash.cpp + p2p_client.hpp. Reads the real
     # testnet mnlistdiff capture via DASH_FIXTURE_DIR.
+    # Fifth TU: test_dash_sml_serve_tip_hold.cpp — a verified tip diff above
+    # the serve tip is held and committed in the promotion step; the persist
+    # runs after the notify; every accept and ask site reads the held block;
+    # source pins over coin_state_maintainer.hpp and main_dash.cpp.
     add_executable(test_dash_coin_state_maintainer test_dash_coin_state_maintainer.cpp
                    test_dash_mn_gap_repair.cpp
                    test_dash_payee_fold_feeder.cpp    # ordered connect (payee + UTXO lanes)
-                   test_dash_tip_mnlistdiff_auth.cpp) # tip mnlistdiff cbTx proof + root checks
+                   test_dash_tip_mnlistdiff_auth.cpp  # tip mnlistdiff cbTx proof + root checks
+                   test_dash_sml_serve_tip_hold.cpp)  # SML held until the serve-tip promotion
     target_link_libraries(test_dash_coin_state_maintainer PRIVATE
         GTest::gtest_main GTest::gtest
         dash_x11 core

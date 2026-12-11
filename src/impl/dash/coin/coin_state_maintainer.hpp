@@ -152,6 +152,33 @@ inline std::optional<uint256> gov_operator_fp_for_key(const MnStateMachine& mns,
                                                  mn->pubKeyOperator.size()));
 }
 
+/// Startup rule for the SML serve-tip hold switch
+/// (--embedded-sml-publish-at-serve-tip, default off). The hold rides the
+/// credit-pool / ChainLock serve-tip rule (--embedded-publish-at-serve-tip),
+/// so without that switch it is forced off. With the external-daemon arm
+/// armed the node can serve the daemon's template while the tip body is
+/// pending, so the hold is forced off there too and the node keeps applying
+/// a tip diff when it is verified. `line` is the startup line.
+struct SmlServeTipHoldDecision {
+    bool        on;
+    const char* line;
+};
+inline SmlServeTipHoldDecision resolve_sml_publish_at_serve_tip(
+    bool requested, bool credit_pool_publish_at_serve_tip, bool external_daemon_armed)
+{
+    if (!requested)
+        return {false, "applied when verified (default)"};
+    if (!credit_pool_publish_at_serve_tip)
+        return {false, "WARNING: --embedded-sml-publish-at-serve-tip needs"
+                       " --embedded-publish-at-serve-tip; forced OFF, applied"
+                       " when verified"};
+    if (external_daemon_armed)
+        return {false, "WARNING: --embedded-sml-publish-at-serve-tip is not"
+                       " used while the external-daemon arm is ARMED; forced"
+                       " OFF, applied when verified"};
+    return {true, "SERVE TIP (--embedded-sml-publish-at-serve-tip)"};
+}
+
 /// Drives a node-owned NodeCoinState from the async update events the running
 /// node observes. Non-copyable (holds a reference to the node's holder). The
 /// node constructs exactly one, wired to its NodeCoinState member; the
@@ -616,6 +643,8 @@ public:
         if (m_have_mn) {
             m_mn_needs_reseed = false;
             m_state.set_mn_needs_reseed(false);
+            // The latch episode ends here, and a re-seed owed to it ends too.
+            m_sml_reseed_redrive_owed = false;
         }
         // as_of_height also seeds the machine's forward-contiguous apply
         // cursor (E4 re-soak fix): the snapshot IS the payment queue as of
@@ -917,7 +946,9 @@ public:
     ///     lookup is unset, or the held height is not paired: Incremental
     ///     from the held block.
     TipAskPlan plan_tip_ask() const {
-        return dash::coin::plan_tip_ask(m_state.sml_current_hash(), held_block_status());
+        // effective_held() site 7: the base is the held diff's block when one
+        // is held (the next diff continues from it).
+        return dash::coin::plan_tip_ask(effective_held().hash, held_block_status());
     }
 
     /// The plan for the getmnlistd main_dash sends at a handshake and on a
@@ -998,6 +1029,16 @@ public:
     /// calls this from the header-chain tip-changed callback.
     void on_header_tip_changed() {
         refill_tip_reask_budget();   // every header tip change, parked diff or not
+        // A diff held for the promotion whose block is no longer the
+        // best-chain header at its height can never be published (the
+        // publish needs the header tip's exact hash). Production wipes the
+        // SML on such a switch anyway (on_sml_reorg); this is the defence
+        // for a switch that does not.
+        if (m_sml_pending.valid && m_tip_header_root_fn
+            && m_tip_header_root_fn(m_sml_pending.commit.target_hash,
+                                    *m_sml_pending.commit.target_height).status
+                   == TipHeaderLookup::Status::NotOnBestChain)
+            discard_held_sml(SmlDiscard::OffBestChain);
         if (!m_parked_tip_diff) return;
         const int64_t now = m_now_fn();
         if (now - m_parked_tip_diff->parked_at > kParkedTipDiffMaxAgeSec) {
@@ -1053,12 +1094,21 @@ private:
         // post-wipe, review H-1) this ALSO rejects any INCREMENTAL (non-null
         // base): only a full snapshot re-seeds us, so a skipped-delta wipe cannot
         // be papered over by a later clean incremental. Reject + keep prior state.
-        const uint256 have_at = m_state.sml_current_hash();
+        //
+        // SML serve-tip hold: a diff held for the promotion is not applied
+        // yet, but it is the block the next diff continues from. Every accept
+        // and ask site reads the held block through effective_held() (the
+        // held diff when there is one, else the applied state); serve-side
+        // readers keep reading the applied state. Outside strict mode
+        // nothing is ever held (a slot left from another mode is dropped).
+        if (!strict) discard_held_sml(SmlDiscard::NotStrict);
+        const HeldSml held = effective_held();                 // effective_held() site 1
+        const uint256 have_at = held.hash;
         // Strict: a proven diff for the block the SML is already current at
         // is the no-op below whatever its base (ZERO, have_at or another
         // block): nothing is applied, persisted or notified, and the re-ask
         // budget is not refilled.
-        const bool strict_target_held =
+        const bool strict_target_held =                         // effective_held() site 3
             strict && !have_at.IsNull() && diff.blockHash == have_at;
         if (strict_target_held
             || (!diff.baseBlockHash.IsNull() && diff.baseBlockHash != have_at)) {
@@ -1095,8 +1145,17 @@ private:
             // queue empty and m_mn_snapshot_height==0 MN-readiness stays
             // DOWN until the authoritative on_mn_list_update lands — the
             // carve-out unwedges the latch, it cannot mint a guessed payee.
-            if (diff.blockHash == have_at) {
+            if (diff.blockHash == have_at) {                    // effective_held() site 5
                 if (strict) ++m_tip_auth.noop_target_held;
+                // A duplicate of a HELD target is a plain no-op: the applied
+                // SML is still the serve tip's, so the re-drive below would
+                // ask while the list it waits on is not current. The latch
+                // is left alone and the clear + re-drive this duplicate owes
+                // runs at the commit (see note_held_duplicate).
+                if (held.from_slot) {
+                    note_held_duplicate(diff);
+                    return;
+                }
                 if (m_mn_needs_reseed) {
                     m_mn_needs_reseed = false;
                     m_state.set_mn_needs_reseed(false);
@@ -1122,12 +1181,14 @@ private:
             // Discriminating TAILs: these two hashes are compared for
             // INEQUALITY, so rendering the difficulty padding they share made
             // the line unable to show the very difference it reports.
+            // effective_held() site 2: the REJECT names the held block.
             LOG_WARNING << "[SML] REJECT diff: base ..."
                         << discriminating_hash_tail(diff.baseBlockHash)
                         << " != SML-current ..." << discriminating_hash_tail(have_at)
-                        << " @ h=" << (m_sml_height_paired
-                                           ? std::to_string(m_sml_current_height)
+                        << " @ h=" << (held.paired
+                                           ? std::to_string(held.height)
                                            : std::string("n/a"))
+                        << (held.from_slot ? " (held for the promotion)" : "")
                         << " (base-continuity guard) — awaiting a full/base-matched diff";
             return;
         }
@@ -1146,11 +1207,11 @@ private:
         // restore with height 0), only a diff we asked for whose target is
         // the best-chain header tip is exempt; every other diff is refused
         // (see tip_diff_not_newer).
-        if (strict && tip_diff_not_newer(*proven, have_at, ctx.solicited, diff.blockHash)) {
+        if (strict && tip_diff_not_newer(*proven, held, ctx.solicited, diff.blockHash)) {   // effective_held() site 4
             refuse_tip_diff(diff, ctx, TipRefusal::NotNewer,
                             "h=" + std::to_string(proven->nHeight)
-                                + (m_sml_height_paired
-                                       ? " <= held h=" + std::to_string(m_sml_current_height)
+                                + (held.paired
+                                       ? " <= held h=" + std::to_string(held.height)
                                        : std::string(", held height unknown")));
             return;
         }
@@ -1231,16 +1292,39 @@ private:
             return;
         }
 
+        // ── PHASES OF AN ACCEPTED TIP DIFF (SML serve-tip hold) ─────────────
+        //   1 ARRIVAL  every accepted diff, held or not: the re-ask budget
+        //              refill, quorum_healthy, the quorum-commitment tee, the
+        //              credit-pool publish + seed and the ChainLock adoption
+        //              (the last two follow the serve-tip rule,
+        //              --embedded-publish-at-serve-tip).
+        //   2 COMMIT   the verified lists become the applied state:
+        //              commit_applied_sml(). At arrival for a diff that is
+        //              not held; inside the promotion step
+        //              (publish_held_sml_at) for a held one. Never notifies.
+        //   3 AFTER THE NOTIFY  the SML + quorum + credit-pool persist and an
+        //              owed re-seed ask: inline for a commit at arrival (as
+        //              before), drained after the caller's notify for a
+        //              commit inside the promotion step.
         vendor::ApplyDiffResult sml_r;
         size_t q_added = 0;
         size_t q_deleted = 0;
+        // Strict, held: the verified copies, kept out of the live state until
+        // the promotion that makes their block the serve tip.
+        std::optional<VerifiedTipSml> held_copies;
         if (strict) {
             // Strict: apply to copies, compare the recomputed roots with the
             // proven cbTx, and move the copies in only when they match. On a
             // mismatch nothing has changed (refused and counted inside).
-            if (!apply_proven_tip_diff(diff, qt, *proven, ctx,
-                                       sml_r, q_added, q_deleted))
-                return;
+            std::optional<VerifiedTipSml> v = verify_tip_diff_on_copies(diff, qt, *proven, ctx);
+            if (!v) return;
+            sml_r     = v->sml_r;
+            q_added   = v->q_added;
+            q_deleted = v->q_deleted;
+            if (sml_hold_applies(static_cast<uint32_t>(proven->nHeight)))
+                held_copies = std::move(v);
+            else
+                move_verified_into_live(std::move(*v));
         } else {
             // A ZERO-base diff is a FULL snapshot: it must REPLACE the state, not
             // be upserted onto it — an MN deregistered between our held state and
@@ -1275,6 +1359,7 @@ private:
             q_added = qr.added_or_updated;
             q_deleted = qr.deleted;
         }
+        // ═══ PHASE 1: ARRIVAL ═══════════════════════════════════════════════
         // A diff that moved the SML to another block refills the solicited
         // re-ask budget. In Strict a diff for the held block never gets
         // here (the no-op above).
@@ -1307,7 +1392,9 @@ private:
                 // state is now current at (authoritative off the diff's own
                 // cbTx). Monotone by construction: incrementals ride the
                 // base-continuity guard, full snapshots the R1 guard above.
-                if (observed.nHeight > 0) {
+                // A held diff pairs its height at the commit instead (the
+                // applied list is still the serve tip's).
+                if (observed.nHeight > 0 && !held_copies) {
                     m_sml_current_height =
                         static_cast<uint32_t>(observed.nHeight);
                     // The height now describes THIS list, at this application
@@ -1355,12 +1442,203 @@ private:
             }
         }
 
+        const TipSmlCommit commit{diff.blockHash,
+                                  held_copies ? std::optional<uint32_t>(
+                                                    static_cast<uint32_t>(proven->nHeight))
+                                              : std::nullopt,
+                                  sml_r, q_added, q_deleted,
+                                  cp_seeded, cp_height, cp_balance};
+        if (held_copies) {
+            // HELD: the lists, their pairing and every PHASE 2/3 effect wait
+            // for the promotion that makes this block the serve tip. The
+            // promotion may be due now (the body folded first): it publishes
+            // the slot inside its step, and this caller notifies after it.
+            hold_tip_sml(commit, std::move(*held_copies));
+            if (maybe_promote_pending_tip()) {
+                republish();
+                notify_state_dirty();
+            } else if (m_on_new_quorum_commitments && !qt.newQuorums.empty()) {
+                // The tee was handed a commitment: the window plan for the
+                // serve tip may have become derivable. Nothing else changed
+                // in the served state, so a hold notifies only then.
+                notify_state_dirty();
+            }
+            return;
+        }
+        // ═══ PHASE 2: COMMIT at arrival (not held) ═══════════════════════════
+        commit_applied_sml(commit, SmlCommitAt::Arrival);
+        // BODY-FIRST: a diff whose authoritative cbTx re-anchored the
+        // credit-pool seed AT the pending header tip carries the same block
+        // inputs a tip-body fold does — promote the serve tip off it (this is
+        // the cold-start path: the initial header sync ends at a tip whose
+        // body is never inv'd, and the tip-targeted mnlistdiff is what makes
+        // it servable).
+        maybe_promote_pending_tip();
+        if (!m_have_mn_sml)
+            demote();
+        else
+            republish();
+        // H-6: the SML just advanced (potentially catching up to a moved tip).
+        // Bump work-generation + re-notify so a fresh template is issued now
+        // that the freshness gate can pass — otherwise miners stay on the dashd
+        // fallback until the next unrelated work signal.
+        notify_state_dirty();
+    }
+
+    // ── SML serve-tip hold ────────────────────────────────────────────────
+    //
+    // With body-first serving the tip mnlistdiff for block H usually lands
+    // before H's body. Applying it then makes the live SML and quorum set H's
+    // while the serve tip is still H-1, and every template on H-1 is refused
+    // (dmn-stale), because the template on H-1 must commit the roots of the
+    // H-1 list and quorum set (dashd builds them at pindexPrev). With the
+    // switch on (strict mode, the serve-tip rule on), a verified diff for
+    // a block above the serve tip is held here and becomes the applied state
+    // in the promotion step that makes its block the serve tip.
+    //
+    // Where each part lives:
+    //   * the slot:                 m_sml_pending (one deep; a newer verified
+    //                               diff replaces it)
+    //   * the held block:           effective_held(), read at every accept
+    //                               and ask site (sites 1-10 are marked)
+    //   * the hold predicate:       sml_hold_applies()
+    //   * phase 2, the commit:      commit_applied_sml() (never notifies)
+    //   * the publish step:         publish_held_sml_at(), called first in
+    //                               maybe_promote_pending_tip()
+    //   * phase 3, after notify:    run_owed_after_notify(), from
+    //                               notify_state_dirty()
+    //   * the reseed latch:         note_held_duplicate() + the commit
+    //   * discard:                  discard_held_sml()
+
+    /// The verified copies of one strict tip diff.
+    struct VerifiedTipSml {
+        vendor::CSimplifiedMNList sml;
+        QuorumManager             qmgr;
+        vendor::ApplyDiffResult   sml_r{};
+        size_t                    q_added{0};
+        size_t                    q_deleted{0};
+    };
+    /// What a commit records and persists. `target_height` is the proven
+    /// cbTx height for a held diff (its pairing); unused for a commit at
+    /// arrival, which pairs in place as before.
+    struct TipSmlCommit {
+        uint256                 target_hash;
+        std::optional<uint32_t> target_height;
+        vendor::ApplyDiffResult sml_r{};
+        size_t                  q_added{0};
+        size_t                  q_deleted{0};
+        bool                    cp_seeded{false};
+        uint32_t                cp_height{0};
+        int64_t                 cp_balance{0};
+    };
+    /// The slot: one verified diff held for the promotion.
+    struct HeldTipSml {
+        bool                      valid{false};
+        TipSmlCommit              commit;
+        vendor::CSimplifiedMNList sml;
+        QuorumManager             qmgr;
+    };
+    enum class SmlCommitAt : uint8_t { Arrival, PromotionStep };
+    enum class SmlDiscard : uint8_t { Superseded, Wipe, OffBestChain, NotStrict };
+    /// Phase 3 owed by a commit made inside the promotion step.
+    struct OwedAfterNotify {
+        bool     persist{false};
+        uint256  hash;
+        bool     cp_seeded{false};
+        uint32_t cp_height{0};
+        int64_t  cp_balance{0};
+        bool     reseed_redrive{false};
+    };
+
+    /// The block the next diff continues from: the held diff when there is
+    /// one, else the applied state.
+    struct HeldSml {
+        uint256  hash;
+        uint32_t height{0};
+        bool     paired{false};
+        bool     from_slot{false};
+    };
+    HeldSml effective_held() const {
+        if (m_sml_pending.valid)
+            return HeldSml{m_sml_pending.commit.target_hash,
+                           *m_sml_pending.commit.target_height, true, true};
+        return HeldSml{m_state.sml_current_hash(), m_sml_current_height,
+                       m_sml_height_paired, false};
+    }
+
+    /// Hold iff all hold: the switch, strict mode (shadow mode and an unset
+    /// lookup write through), the serve-tip rule for the target height
+    /// (its switch, body-first serving, a serve tip, the height above it),
+    /// and an applied SML (the cold path writes through). main_dash forces
+    /// the switch off when the serve-tip rule is off or the external-daemon
+    /// arm is armed.
+    bool sml_hold_applies(uint32_t target_height) const {
+        return m_sml_publish_at_serve_tip
+            && sml_auth_strict_active()
+            && held_above_serve_tip(static_cast<int32_t>(target_height))
+            && !m_state.sml_current_hash().IsNull();
+    }
+
+    /// Strict, write-through: the verified copies become the live state
+    /// through the non-const accessors (root-memo epoch bump), as before.
+    /// Any write-through clears a held slot: a slot is never published over
+    /// a newer applied state.
+    void move_verified_into_live(VerifiedTipSml&& v) {
+        discard_held_sml(SmlDiscard::Superseded);
+        m_state.sml() = std::move(v.sml);
+        // F2 (as in place): the pairing is re-established by the cbTx seed.
+        m_sml_height_paired = false;
+        m_state.qmgr() = std::move(v.qmgr);
+    }
+
+    /// Hold a verified diff for the promotion (replaces any held slot).
+    void hold_tip_sml(const TipSmlCommit& c, VerifiedTipSml&& v) {
+        const bool replaced = m_sml_pending.valid;
+        const uint32_t replaced_h =
+            replaced ? *m_sml_pending.commit.target_height : 0;
+        m_sml_pending.valid  = true;
+        m_sml_pending.commit = c;
+        m_sml_pending.sml    = std::move(v.sml);
+        m_sml_pending.qmgr   = std::move(v.qmgr);
+        ++m_sml_hold.held;
+        if (replaced) ++m_sml_hold.replaced;
+        LOG_INFO << "[SML] tip diff h=" << *c.target_height << " ..."
+                 << discriminating_hash_tail(c.target_hash)
+                 << " HELD above the serve tip h=" << m_prev_height
+                 << (replaced ? " (replaces held h=" + std::to_string(replaced_h) + ")"
+                              : std::string());
+    }
+
+    /// A duplicate of the held target: a plain no-op. With the reseed latch
+    /// set, the clear + re-drive the duplicate would have done on the applied
+    /// state is owed to the next commit.
+    void note_held_duplicate(const vendor::CSimplifiedMNListDiff& diff) {
+        ++m_sml_hold.duplicates;
+        if (m_mn_needs_reseed) m_sml_reseed_redrive_owed = true;
+        LOG_INFO << "[SML] diff target held for the promotion ..."
+                 << discriminating_hash_tail(diff.blockHash) << " (base ..."
+                 << discriminating_hash_tail(diff.baseBlockHash)
+                 << ") — redundant no-op"
+                 << (m_mn_needs_reseed ? "; reseed latch kept until the commit"
+                                       : "");
+    }
+
+    /// PHASE 2, COMMIT. The lists are already the live state (moved in at
+    /// arrival, or by publish_held_sml_at) and paired. Records the block the
+    /// SML is current at, logs, reconciles the payee validity, re-derives the
+    /// funding threshold and handles the reseed latch. Never notifies,
+    /// republishes or promotes. Phase 3 (persist, owed re-seed ask) runs
+    /// inline for a commit at arrival and after the caller's notify for a
+    /// commit inside the promotion step.
+    void commit_applied_sml(const TipSmlCommit& c, SmlCommitAt at) {
+        // A commit at arrival supersedes a held slot (a newer applied state).
+        if (at == SmlCommitAt::Arrival) discard_held_sml(SmlDiscard::Superseded);
         m_have_mn_sml = m_state.sml().size() != 0;
         m_state.set_have_sml(m_have_mn_sml);
         // Record the block the SML is now current at: the freshness gate
         // (NodeCoinState::make_embedded_work_inputs) compares this to the tip
         // we build on, and the next incremental diff's base must match it.
-        m_state.set_sml_current_hash(diff.blockHash);
+        m_state.set_sml_current_hash(c.target_hash);
         // Publish the HEIGHT beside the hash, from the same statement, so the
         // freshness pair can never disagree about which block it describes.
         // Diagnostic only — no gate reads it; it exists so a `dmn-stale`
@@ -1377,12 +1655,15 @@ private:
                  // line is the corroborating evidence for every dmn-stale
                  // episode, and printing the leading nibbles of a PoW hash left
                  // it unable to corroborate anything.
-                 << " ..." << discriminating_hash_tail(diff.blockHash)
-                 << ": SML +" << sml_r.added_or_updated
-                 << " -" << sml_r.deleted << " => " << m_state.sml().size()
-                 << " MNs; quorums +" << q_added << " -" << q_deleted
+                 << " ..." << discriminating_hash_tail(c.target_hash)
+                 << ": SML +" << c.sml_r.added_or_updated
+                 << " -" << c.sml_r.deleted << " => " << m_state.sml().size()
+                 << " MNs; quorums +" << c.q_added << " -" << c.q_deleted
                  << " => " << m_state.qmgr().active_count()
-                 << " active; have_sml=" << (m_have_mn_sml ? "yes" : "no");
+                 << " active; have_sml=" << (m_have_mn_sml ? "yes" : "no")
+                 << (at == SmlCommitAt::PromotionStep
+                         ? " (held, published at the promotion)"
+                         : "");
 
         // -- PAYEE-axis validity reconcile (Bug 12/14 wiring, 2026-07-30) ------
         // The SML just advanced and carries the AUTHORITATIVE per-MN isValid.
@@ -1407,43 +1688,122 @@ private:
                          << vr.scanned << ", matched " << vr.matched
                          << ") @ h=" << m_sml_current_height;
         }
+        // PHASE 3 effects owed by this commit: the persist, and the re-seed
+        // ask a held duplicate owed.
+        OwedAfterNotify owed;
+        owed.persist    = true;
+        owed.hash       = c.target_hash;
+        owed.cp_seeded  = c.cp_seeded;
+        owed.cp_height  = c.cp_height;
+        owed.cp_balance = c.cp_balance;
+        // The reseed latch: a duplicate of the held target left it for this
+        // commit. The commit makes the SML current, so the latch is cleared
+        // here and the re-seed ask goes out with phase 3.
+        if (m_sml_reseed_redrive_owed) {
+            m_sml_reseed_redrive_owed = false;
+            if (m_mn_needs_reseed) {
+                m_mn_needs_reseed = false;
+                m_state.set_mn_needs_reseed(false);
+                owed.reseed_redrive = true;
+                LOG_INFO << "[SML] reseed latch cleared at the commit of ..."
+                         << discriminating_hash_tail(c.target_hash)
+                         << " (a duplicate arrived while it was held),"
+                            " re-driving the authoritative payee re-seed";
+            }
+        }
+        // E-SUPERBLOCK (R4): the SML just changed, so the governance funding
+        // threshold changes with it — re-derive max(minQuorum, weighted/10)
+        // from the CURRENT weighted MN count on EVERY accepted diff (dashcore
+        // recomputes nAbsVoteReq per tally; a one-shot seed would freeze a
+        // cold-start 0 forever or drift as the list grows). It is part of the
+        // commit, so it runs before any phase 3 effect (an inline re-seed ask
+        // may re-enter the maintainer).
+        reseed_funding_threshold();
+        if (at == SmlCommitAt::Arrival) {
+            m_sml_owed = OwedAfterNotify{};
+            run_after_commit(owed);
+        } else {
+            m_sml_owed = owed;
+        }
+    }
+
+    /// PHASE 3 for one commit.
+    void run_after_commit(const OwedAfterNotify& o) {
         // SML/quorum persistence (SMLDb/QuorumDb): the applied state is now
-        // current AT diff.blockHash — flush it so a restart resumes from this
+        // current AT o.hash — flush it so a restart resumes from this
         // tip incrementally instead of a cold mnlistdiff(zero, tip). Only when
         // a non-empty SML actually applied (an empty set is a gap, not a
         // persistable tip). main_dash points this at SMLDb::write_sml +
         // QuorumDb::write_quorums; unset (KAT posture) makes it a no-op.
-        if (m_have_mn_sml && m_on_sml_persist)
-            m_on_sml_persist(diff.blockHash);
+        if (o.persist && m_have_mn_sml && m_on_sml_persist)
+            m_on_sml_persist(o.hash);
         // E2: persist the credit-pool tip alongside the SML tip (same blockHash +
         // height), so the CreditPoolDb sentinel (cp_hash == sml_hash) holds and a
         // warm restart restores the pool to exactly the SML's resume point. Only
         // when the SML actually applied non-empty (a persistable tip) AND the
         // diff carried a v3+ cbTx seed.
-        if (m_have_mn_sml && cp_seeded && m_on_credit_pool_persist)
-            m_on_credit_pool_persist(diff.blockHash, cp_height, cp_balance);
-        // E-SUPERBLOCK (R4): the SML just changed, so the governance funding
-        // threshold changes with it — re-derive max(minQuorum, weighted/10)
-        // from the CURRENT weighted MN count on EVERY accepted diff (dashcore
-        // recomputes nAbsVoteReq per tally; a one-shot seed would freeze a
-        // cold-start 0 forever or drift as the list grows).
-        reseed_funding_threshold();
-        // BODY-FIRST: a diff whose authoritative cbTx re-anchored the
-        // credit-pool seed AT the pending header tip carries the same block
-        // inputs a tip-body fold does — promote the serve tip off it (this is
-        // the cold-start path: the initial header sync ends at a tip whose
-        // body is never inv'd, and the tip-targeted mnlistdiff is what makes
-        // it servable).
-        maybe_promote_pending_tip();
-        if (!m_have_mn_sml)
-            demote();
-        else
-            republish();
-        // H-6: the SML just advanced (potentially catching up to a moved tip).
-        // Bump work-generation + re-notify so a fresh template is issued now
-        // that the freshness gate can pass — otherwise miners stay on the dashd
-        // fallback until the next unrelated work signal.
-        notify_state_dirty();
+        if (o.persist && m_have_mn_sml && o.cp_seeded && m_on_credit_pool_persist)
+            m_on_credit_pool_persist(o.hash, o.cp_height, o.cp_balance);
+        if (o.reseed_redrive && m_on_mn_reseed) m_on_mn_reseed();
+    }
+
+    /// PHASE 3 for a commit made inside the promotion step: called from
+    /// notify_state_dirty() after the sink, so the new-tip notify never waits
+    /// on the persist. A persist whose block is no longer the applied one
+    /// (wiped, or superseded by a newer commit that persisted itself) is
+    /// dropped: the stores never get one block's lists under another's hash.
+    void run_owed_after_notify() {
+        if (!m_sml_owed.persist && !m_sml_owed.reseed_redrive) return;
+        OwedAfterNotify o = m_sml_owed;
+        m_sml_owed = OwedAfterNotify{};
+        if (m_state.sml_current_hash() != o.hash) o.persist = false;
+        run_after_commit(o);
+    }
+
+    /// The publish step's first part: commit the held slot iff its target is
+    /// exactly this block (hash and height), then empty it. Called from
+    /// maybe_promote_pending_tip() before the credit pool, the ChainLock and
+    /// promote_serve_tip(). Does not promote (no re-entry) and does not
+    /// notify. Returns whether it committed.
+    bool publish_held_sml_at(const uint256& at_hash, uint32_t at_height) {
+        if (!m_sml_pending.valid) return false;
+        if (m_sml_pending.commit.target_hash != at_hash
+            || *m_sml_pending.commit.target_height != at_height)
+            return false;
+        HeldTipSml p = std::move(m_sml_pending);
+        m_sml_pending = HeldTipSml{};
+        // Through the non-const accessors: the root-memo epoch bumps, so the
+        // first template after the promotion recomputes its roots.
+        m_state.sml()  = std::move(p.sml);
+        m_state.qmgr() = std::move(p.qmgr);
+        m_sml_current_height = *p.commit.target_height;
+        m_sml_height_paired  = true;
+        ++m_sml_hold.published;
+        commit_applied_sml(p.commit, SmlCommitAt::PromotionStep);
+        return true;
+    }
+
+    /// Drop the held slot (counted per reason). The wipe (on_sml_reorg), a
+    /// held block off the best chain, a write-through or newer commit, and a
+    /// mode change drop it. The 30 s overdue demote and a body that fails the
+    /// merkle bind keep it.
+    void discard_held_sml(SmlDiscard why) {
+        if (!m_sml_pending.valid) return;
+        const uint32_t h = *m_sml_pending.commit.target_height;
+        const uint256 hash = m_sml_pending.commit.target_hash;
+        m_sml_pending = HeldTipSml{};
+        const char* reason = "superseded by a newer applied state";
+        switch (why) {
+        case SmlDiscard::Superseded:   ++m_sml_hold.discarded_superseded; break;
+        case SmlDiscard::Wipe:         ++m_sml_hold.discarded_wipe;
+                                       reason = "SML wipe"; break;
+        case SmlDiscard::OffBestChain: ++m_sml_hold.discarded_off_chain;
+                                       reason = "not on the best chain"; break;
+        case SmlDiscard::NotStrict:    ++m_sml_hold.discarded_not_strict;
+                                       reason = "not in strict mode"; break;
+        }
+        LOG_INFO << "[SML] held tip diff h=" << h << " ..."
+                 << discriminating_hash_tail(hash) << " dropped: " << reason;
     }
 
     // ── Tip mnlistdiff authentication helpers ─────────────────────────────
@@ -1536,13 +1896,14 @@ private:
     ///         header switch to a lower tip, or a warm restart before the
     ///         headers catch up). Refused unless the diff is one we asked for
     ///         and its target is the best-chain header tip.
-    bool tip_diff_not_newer(const vendor::CCbTx& proven, const uint256& have_at,
+    /// `held` is effective_held(): the held diff's block when one is held.
+    bool tip_diff_not_newer(const vendor::CCbTx& proven, const HeldSml& held,
                             bool solicited, const uint256& target) const {
-        if (have_at.IsNull() || !m_tip_header_root_fn) return false;
+        if (held.hash.IsNull() || !m_tip_header_root_fn) return false;
         const bool asked_for_tip = solicited && tip_diff_is_for_header_tip(target);
-        if (!m_sml_height_paired) return !asked_for_tip;
-        if (static_cast<uint32_t>(proven.nHeight) > m_sml_current_height) return false;
-        switch (m_tip_header_root_fn(have_at, m_sml_current_height).status) {
+        if (!held.paired) return !asked_for_tip;
+        if (static_cast<uint32_t>(proven.nHeight) > held.height) return false;
+        switch (m_tip_header_root_fn(held.hash, held.height).status) {
         case TipHeaderLookup::Status::Held:
             return true;
         case TipHeaderLookup::Status::NotOnBestChain:
@@ -1637,57 +1998,55 @@ private:
                      << tip_log_held_back(kTipLogPark);
     }
 
-    /// Strict, step 2: apply the diff to COPIES of the SML and quorum set
-    /// (the same ZERO-base replacement as the in-place path), require the
+    /// Strict, step 2: apply the diff to COPIES of the held SML and quorum
+    /// set (the same ZERO-base replacement as the in-place path), require the
     /// rebuilt SML root == cbTx.merkleRootMNList and, for a cbTx of version
     /// >= VERSION_MERKLE_ROOT_QUORUMS, the rebuilt quorum root ==
-    /// cbTx.merkleRootQuorums. Only then move the copies into the live state
-    /// through the non-const accessors (root-memo epoch bump, as in place).
-    /// Returns false (refused, nothing changed) on a mismatch.
-    bool apply_proven_tip_diff(const vendor::CSimplifiedMNListDiff& diff,
-                               const vendor::QuorumTail& qt,
-                               const vendor::CCbTx& cbtx,
-                               const TipDiffContext& ctx,
-                               vendor::ApplyDiffResult& sml_r,
-                               size_t& q_added, size_t& q_deleted) {
+    /// cbTx.merkleRootQuorums. Returns the verified copies, or nullopt
+    /// (refused, nothing changed) on a mismatch. The caller moves them into
+    /// the live state (move_verified_into_live) or holds them for the
+    /// promotion (hold_tip_sml).
+    ///
+    /// effective_held() site 10: the copies start from the held block, so
+    /// from the slot when a diff is held (a diff that reaches here continues
+    /// from it: base continuity compared its base with the slot's block).
+    std::optional<VerifiedTipSml> verify_tip_diff_on_copies(
+        const vendor::CSimplifiedMNListDiff& diff, const vendor::QuorumTail& qt,
+        const vendor::CCbTx& cbtx, const TipDiffContext& ctx) {
         ++m_tip_auth.copies;
         const NodeCoinState& cst = m_state;   // const view: no epoch bump while checking
-        vendor::CSimplifiedMNList sml_next = cst.sml();
-        QuorumManager             qmgr_next = cst.qmgr();
+        const bool from_slot = m_sml_pending.valid;
+        VerifiedTipSml v{from_slot ? m_sml_pending.sml : cst.sml(),
+                         from_slot ? m_sml_pending.qmgr : cst.qmgr(),
+                         {}, 0, 0};
         if (diff.baseBlockHash.IsNull()) {
-            sml_next.mnList.clear();          // ZERO base: the snapshot replaces the list
-            qmgr_next.clear_for_reorg();      // and the active quorums; retained ones stay
+            v.sml.mnList.clear();          // ZERO base: the snapshot replaces the list
+            v.qmgr.clear_for_reorg();      // and the active quorums; retained ones stay
         }
-        const vendor::ApplyDiffResult sr = vendor::apply_diff(sml_next, diff);
-        const QuorumManager::ApplyResult qr = qmgr_next.apply(qt);
+        v.sml_r = vendor::apply_diff(v.sml, diff);
+        const QuorumManager::ApplyResult qr = v.qmgr.apply(qt);
 
-        const uint256 mn_root = sml_next.CalcMerkleRoot();
+        const uint256 mn_root = v.sml.CalcMerkleRoot();
         if (mn_root != cbtx.merkleRootMNList) {
             refuse_tip_diff(diff, ctx, TipRefusal::MnRoot,
                             "rebuilt " + mn_root.GetHex().substr(0, 16)
                                 + " != cbTx " + cbtx.merkleRootMNList.GetHex().substr(0, 16)
                                 + " at h=" + std::to_string(cbtx.nHeight));
-            return false;
+            return std::nullopt;
         }
         if (cbtx.nVersion >= vendor::CCbTx::VERSION_MERKLE_ROOT_QUORUMS) {
-            const uint256 q_root = compute_merkle_root_quorums(qmgr_next);
+            const uint256 q_root = compute_merkle_root_quorums(v.qmgr);
             if (q_root != cbtx.merkleRootQuorums) {
                 refuse_tip_diff(diff, ctx, TipRefusal::QuorumRoot,
                                 "rebuilt " + q_root.GetHex().substr(0, 16)
                                     + " != cbTx " + cbtx.merkleRootQuorums.GetHex().substr(0, 16)
                                     + " at h=" + std::to_string(cbtx.nHeight));
-                return false;
+                return std::nullopt;
             }
         }
-
-        m_state.sml() = std::move(sml_next);
-        // F2 (as in place): the pairing is re-established by the cbTx seed.
-        m_sml_height_paired = false;
-        m_state.qmgr() = std::move(qmgr_next);
-        sml_r     = sr;
-        q_added   = qr.added_or_updated;
-        q_deleted = qr.deleted;
-        return true;
+        v.q_added   = qr.added_or_updated;
+        v.q_deleted = qr.deleted;
+        return v;
     }
 
     /// Strict refusal. Counted per reason and logged (rate-limited). It never
@@ -1760,7 +2119,7 @@ private:
             // it. With nothing held the plan is Full too (the cold path);
             // the full resync is then asked as before (it targets the header
             // tip, the re-ask the refused block).
-            if (asked == TipAskPlan::Kind::Full && !m_state.sml_current_hash().IsNull()) return;
+            if (asked == TipAskPlan::Kind::Full && !effective_held().hash.IsNull()) return;   // effective_held() site 8
             ++m_tip_auth.refusal_full_resyncs;
             LOG_WARNING << "[SML] tip diff re-ask budget used ("
                         << kTipDiffRefusalsBeforeResync
@@ -1780,11 +2139,12 @@ private:
 
     /// The lookup of the held block at the held height; nullopt when nothing
     /// is held, the lookup is unset or the held height is not paired.
+    /// effective_held() site 6: a diff held for the promotion is the held block.
     std::optional<TipHeaderLookup::Status> held_block_status() const {
-        const uint256& held = m_state.sml_current_hash();
-        if (held.IsNull() || !m_tip_header_root_fn || !m_sml_height_paired)
+        const HeldSml held = effective_held();
+        if (held.hash.IsNull() || !m_tip_header_root_fn || !held.paired)
             return std::nullopt;
-        return m_tip_header_root_fn(held, m_sml_current_height).status;
+        return m_tip_header_root_fn(held.hash, held.height).status;
     }
 
     /// Where a tip ask comes from.
@@ -1814,7 +2174,8 @@ private:
         case TipAskPlan::Kind::Incremental:
             break;
         case TipAskPlan::Kind::Full: {
-            if (m_state.sml_current_hash().IsNull()) break;   // cold path: as before
+            const HeldSml held = effective_held();             // effective_held() site 7
+            if (held.hash.IsNull()) break;   // cold path: as before
             const int64_t now = m_now_fn();
             const bool live = tip_full_ask_outstanding_at(now);
             const bool same_target = live && target == m_tip_full_ask_target;
@@ -1837,8 +2198,8 @@ private:
             ++m_tip_auth.asks_full_off_best_chain;
             if (tip_log_due(kTipLogFullAsk, now))
                 LOG_WARNING << "[SML] the held block ..."
-                            << discriminating_hash_tail(m_state.sml_current_hash())
-                            << " h=" << m_sml_current_height
+                            << discriminating_hash_tail(held.hash)
+                            << " h=" << held.height
                             << " is not the best-chain header at its height -> asking"
                                " for the full list (ZERO base) at ..."
                             << discriminating_hash_tail(target)
@@ -1931,8 +2292,13 @@ private:
         // Strict's NotNewer rule (a diff for the held block excluded, as
         // Strict's no-op), counted only: the diff is still handled as without
         // the lookup.
-        const bool would_not_newer = proof_ok && diff.blockHash != have_at
-                                     && tip_diff_not_newer(cbtx, have_at, ctx.solicited, diff.blockHash);
+        // Shadow mode never holds a diff, so the held block is the applied one.
+        const bool would_not_newer =
+            proof_ok && diff.blockHash != have_at
+            && tip_diff_not_newer(cbtx,
+                                  HeldSml{have_at, m_sml_current_height,
+                                          m_sml_height_paired, false},
+                                  ctx.solicited, diff.blockHash);
         if (would_not_newer) ++m_tip_auth.shadow_would_refuse_not_newer;
         if (have_cbtx
             && (diff.baseBlockHash.IsNull() || diff.baseBlockHash == have_at)
@@ -2609,6 +2975,12 @@ public:
                          << lp.missing.size() << " tx(s) not held, asking peers";
             report_missing_locked_txs(lp.missing);
         }
+        // A verified diff held for the promotion was built on the branch the
+        // wipe drops: it goes with the applied state (both credit-pool
+        // rollback branches below run after this), and so does a persist a
+        // promotion-step commit still owes.
+        discard_held_sml(SmlDiscard::Wipe);
+        m_sml_owed = OwedAfterNotify{};
         m_state.sml().mnList.clear();
         m_state.qmgr().clear_for_reorg();   // keeps the isdlock pass-2 retained set
         m_have_mn_sml = false;
@@ -3206,6 +3578,10 @@ private:
             // "queue" — a guessed payee by another name.
             m_mn_needs_reseed = true;
             m_state.set_mn_needs_reseed(true);   // MAKE THE STATE SAY ITS NAME
+            // A new latch episode: a re-seed owed to an earlier one is not
+            // owed to this one (only a duplicate seen while this latch is set
+            // may clear it at a commit).
+            m_sml_reseed_redrive_owed = false;
             demote();
             notify_state_dirty();
             if (m_on_mn_reseed) m_on_mn_reseed();
@@ -3330,6 +3706,39 @@ public:
     bool credit_pool_publish_at_serve_tip() const {
         return m_cp_publish_at_serve_tip;
     }
+
+    /// SML serve-tip hold switch (default off). Holds a verified tip diff
+    /// for a block above the serve tip until the promotion that makes that
+    /// block the serve tip, so templates on the serve tip are built from the
+    /// serve tip's list and quorum set. Strict mode only, and only together
+    /// with the serve-tip rule (--embedded-publish-at-serve-tip; the hold
+    /// predicate carries it); main_dash forces it off at startup when that
+    /// rule is off or the external-daemon arm is armed
+    /// (resolve_sml_publish_at_serve_tip).
+    void set_sml_publish_at_serve_tip(bool on) { m_sml_publish_at_serve_tip = on; }
+    bool sml_publish_at_serve_tip() const { return m_sml_publish_at_serve_tip; }
+
+    struct SmlHoldCounters {
+        uint64_t held{0};                    // diffs held for the promotion
+        uint64_t replaced{0};                // ... of which replaced a held diff
+        uint64_t published{0};               // held diffs committed by the promotion
+        uint64_t duplicates{0};              // duplicates of a held target (no-op)
+        uint64_t discarded_superseded{0};    // dropped: a write-through or newer commit
+        uint64_t discarded_wipe{0};          // dropped: the SML wipe
+        uint64_t discarded_off_chain{0};     // dropped: its block left the best chain
+        uint64_t discarded_not_strict{0};    // dropped: a diff handled outside strict mode
+    };
+    const SmlHoldCounters& sml_hold_counters() const { return m_sml_hold; }
+    /// The held diff's block and height, if one is held.
+    std::optional<std::pair<uint256, uint32_t>> held_sml() const {
+        if (!m_sml_pending.valid) return std::nullopt;
+        return std::make_pair(m_sml_pending.commit.target_hash,
+                              *m_sml_pending.commit.target_height);
+    }
+    /// Whether a held duplicate left the reseed latch's clear and re-seed
+    /// ask to the next commit.
+    bool sml_reseed_redrive_owed() const { return m_sml_reseed_redrive_owed; }
+
     /// Observability (STATE SAYS ITS OWN NAME): is a derived credit pool
     /// currently HELD above the serve tip, awaiting promotion? -1 = nothing
     /// held.
@@ -3697,6 +4106,9 @@ public:
 private:
     void notify_state_dirty() {
         if (m_on_state_dirty) m_on_state_dirty();
+        // PHASE 3 of a commit made inside the promotion step: the persist
+        // (and an owed re-seed ask) run after the new-tip notify.
+        run_owed_after_notify();
     }
 
     // Block identity hash (Dash: X11 of the 80-byte header). Marks the credit-pool
@@ -4750,11 +5162,31 @@ private:
         // promotion — and therefore the whole embedded arm — waited on it
         // first. Test: ColdSmlDoesNotBlockPromotion pins that a future reader
         // cannot "tighten" this into a cold-start deadlock.
-        if (!m_state.sml_current_hash().IsNull()
-            && m_state.sml_current_hash() != m_hdr_prev_hash) {
-            m_state.set_tip_body_pending_axis("sml-currency");
-            return false;
+        //
+        // The conjunct reads the held block (effective_held()): a verified
+        // diff held for this exact block meets it, and the publish step below
+        // makes it the applied state. The ZERO carve-out is unchanged (a slot
+        // is never held over a ZERO applied state).
+        {
+            const uint256 held = effective_held().hash;
+            if (!held.IsNull() && held != m_hdr_prev_hash) {
+                m_state.set_tip_body_pending_axis("sml-currency");
+                return false;
+            }
         }
+        // ── THE PUBLISH STEP (one io-thread step, in this order) ────────────
+        //   1. publish_held_sml_at                    held SML + quorum set
+        //   2. publish_held_credit_pool_at            held credit pool
+        //   3. publish_held_chain_committed_chainlock_at
+        //   4. promote_serve_tip
+        // Nothing in it notifies or republishes, and nothing re-enters this
+        // function: a template pulled between 1 and 4 would see the serve tip
+        // at H-1 with the SML at H. The caller republishes and notifies after
+        // it returns; the persist the SML commit owes runs after that notify.
+        //
+        // Step 1: a verified diff held for exactly this block (hash and
+        // height) becomes the applied SML and quorum set.
+        publish_held_sml_at(m_hdr_prev_hash, m_hdr_prev_height);
         // PUBLISH-WITH-PROMOTION (PR-5): the held pool for this exact block
         // becomes the published pool in the same indivisible step that makes
         // the block the serve tip. No observer can see the pool at H with the
@@ -4812,11 +5244,14 @@ private:
         // during a body-pending window and only the header tip converges the
         // conjunct.) A re-ask the plan turns into Skip, or that a full list
         // ask hold holds back, still counts as an attempt of the watchdog.
+        // effective_held() site 9: a diff held for the header tip is not
+        // behind it; nothing is re-asked for it.
+        const uint256 held_now = effective_held().hash;
         if (m_on_sml_rerequest && m_have_hdr_tip
-            && !m_state.sml_current_hash().IsNull()
-            && m_state.sml_current_hash() != m_hdr_prev_hash) {
+            && !held_now.IsNull()
+            && held_now != m_hdr_prev_hash) {
             if (auto req = m_sml_resync.observe(m_hdr_prev_hash,
-                                                m_state.sml_current_hash(),
+                                                held_now,
                                                 m_now_fn())) {
                 // The base follows plan_tip_ask (send_tip_reask): the held
                 // block when it is the best-chain header at its height, ZERO
@@ -4825,7 +5260,7 @@ private:
                 if (send_tip_reask(req->target, nullptr) != TipAskPlan::Kind::Skip)
                     LOG_WARNING << "[EMB-DASH] SML behind tip h=" << m_hdr_prev_height
                                 << " (currency ..."
-                                << discriminating_hash_tail(m_state.sml_current_hash())
+                                << discriminating_hash_tail(held_now)
                                 << " != tip ..." << discriminating_hash_tail(m_hdr_prev_hash)
                                 << ") — re-requesting getmnlistd (attempt "
                                 << req->attempt << ") before the doomed-tip demote";
@@ -5081,6 +5516,17 @@ private:
     // publish_credit_pool_at). Default OFF => the pending slot is never used
     // and every write goes straight through, byte-identical to header-first.
     bool    m_cp_publish_at_serve_tip{false};
+    // SML serve-tip hold (see the section of that name): the switch, the
+    // slot, the phase-3 work a promotion-step commit owes, the re-seed ask a
+    // held duplicate owes, and the counters. The owed re-seed belongs to the
+    // latch episode it was seen in: an authoritative re-seed or a new desync
+    // latch resets it. It survives a discard of the slot, so the next commit
+    // still clears the latch the duplicate proved current.
+    bool            m_sml_publish_at_serve_tip{false};
+    HeldTipSml      m_sml_pending;
+    OwedAfterNotify m_sml_owed;
+    bool            m_sml_reseed_redrive_owed{false};
+    SmlHoldCounters m_sml_hold;
     bool    m_cp_pending_valid{false};
     int64_t m_cp_pending_balance{0};
     uint256 m_cp_pending_hash;
