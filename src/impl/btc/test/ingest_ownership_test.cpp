@@ -29,8 +29,10 @@
 //   R7 a share the chain dropped, received again: the cache does not grow;
 //   R8 a phase-1 failure leaves no bytes;
 //   R9 enforce_raw_share_caps() clears a map past m_max_raw_shares and
-//      publishes the /p2p_stats ingest gauges.
-// Source pins:
+//      publishes the /p2p_stats ingest gauges;
+//   R10 without that pass, phase 2's adopted shares hold pending bytes past
+//      the cap; the pass brings the map within it.
+// Source pins (code lines only: comments are stripped before the search):
 //   S1 attempt_verify's failure path calls m_on_share_verify_failed;
 //      clean_tracker() calls enforce_raw_share_caps(); phase 2 writes no
 //      m_raw_share_cache entry (only the verified hook does).
@@ -46,6 +48,7 @@
 #include <impl/btc/node.hpp>
 #include <impl/btc/share.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <fstream>
 #include <future>
@@ -161,6 +164,36 @@ std::string read_file(const char* path)
     std::stringstream ss;
     ss << f.rdbuf();
     return ss.str();
+}
+
+// `text` without its comments (// to the end of the line, /* ... */), so a
+// source check reads code lines only. String and character literals are copied
+// whole and never read as a comment.
+std::string code_only(const std::string& text)
+{
+    std::string out;
+    out.reserve(text.size());
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const char c = text[i];
+        if (c == '"' || c == '\'') {
+            const std::size_t start = i++;
+            while (i < text.size() && text[i] != c)
+                i += (text[i] == '\\') ? 2 : 1;
+            i = std::min(i + 1, text.size());
+            out.append(text, start, i - start);
+        } else if (text.compare(i, 2, "//") == 0) {
+            const auto nl = text.find('\n', i);
+            i = (nl == std::string::npos) ? text.size() : nl;
+        } else if (text.compare(i, 2, "/*") == 0) {
+            const auto end = text.find("*/", i + 2);
+            i = (end == std::string::npos) ? text.size() : end + 2;
+        } else {
+            out += c;
+            ++i;
+        }
+    }
+    return out;
 }
 
 // The text of the function whose signature starts at `sig` (first brace to its
@@ -467,11 +500,30 @@ TEST(BtcRawShareBytes, CapsClearAMapPastTheLimitAndPublishTheGauges)
     EXPECT_GT(st.ingest_updated_at.load(), 0);
 }
 
+// ── R10: no pass, pending past the cap; the pass brings it within ─────────
+// R9's no-pass control, through the live insert path: phase 2 adopts five
+// shares and their bytes wait in pending, past a cap of 4, until the pass runs
+// (clean_tracker() calls it: S1).
+TEST(BtcRawShareBytes, WithoutThePassPendingGrowsPastTheCapAndThePassCutsIt)
+{
+    IngestNode node;
+    node.m_max_raw_shares = 4;
+    for (uint64_t i = 0; i < 5; ++i) {
+        auto d = batch_of(mk(H(300 + i), uint256::ZERO), 10);
+        node.processing_shares_phase2(d, NetService{});
+    }
+    ASSERT_EQ(node.m_tracker.chain.size(), 5u);
+    EXPECT_EQ(node.m_raw_share_pending.size(), 5u) << "no pass: past the cap";
+    node.enforce_raw_share_caps();
+    EXPECT_LE(node.m_raw_share_pending.size(), node.m_max_raw_shares) << "after the pass: within the cap";
+    EXPECT_EQ(node.m_raw_share_pending.size(), 0u);
+}
+
 // ── S1: the wiring in the sources ──────────────────────────────────────────
 TEST(BtcRawShareBytes, TheHooksAndTheCeilingAreWired)
 {
-    const std::string tracker = read_file(BTC_SHARE_TRACKER_SRC);
-    const std::string node = read_file(BTC_NODE_SRC);
+    const std::string tracker = code_only(read_file(BTC_SHARE_TRACKER_SRC));
+    const std::string node = code_only(read_file(BTC_NODE_SRC));
     ASSERT_FALSE(tracker.empty());
     ASSERT_FALSE(node.empty());
 
