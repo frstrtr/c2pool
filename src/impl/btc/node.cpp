@@ -2592,9 +2592,9 @@ void NodeImpl::run_think()
 
             // Work refresh on IO thread — NO lock held. Takes 1-5s but doesn't
             // block shared_lock readers (handle_get_share, send_shares).
-            // The tracker can change in this window (a stratum mint takes the
-            // exclusive lock on another thread): this phase reads the verified
-            // chain only through verified_counts, taken under the lock.
+            // A stratum mint runs on this IO thread too (the stratum server is
+            // on the same io_context), in its own handler. This phase reads the
+            // verified chain only through verified_counts, taken under the lock.
             if (best_changed) {
                 LOG_INFO << "[ASYNC-THINK] IO-phase: best=" << result.best.GetHex()
                          << " work refresh starting";

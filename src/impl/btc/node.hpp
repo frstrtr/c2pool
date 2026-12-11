@@ -646,9 +646,9 @@ public:
     // coinbase, payee or won-block state is read or written here.
     void advertise_known_txs(peer_ptr only_peer = nullptr)
     {
-        // m_known_txs is written by register_template_txs (exclusive tracker
-        // lock); remember_tx inserts and the cap eviction
-        // (evict_known_txs_io_phase) run on the IO thread, as does this sweep.
+        // m_known_txs is written by register_template_txs (under the exclusive
+        // tracker lock), remember_tx and the cap pass
+        // (evict_known_txs_io_phase), all on the IO thread, as is this sweep.
         // Take the NON-BLOCKING shared lock the other IO-thread readers use
         // (the #828 freed-memory GP-fault class) and skip if it is held — the
         // next sweep carries the identical delta 10s later.

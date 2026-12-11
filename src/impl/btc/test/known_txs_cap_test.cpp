@@ -103,6 +103,13 @@ std::string read_src(const char* path)
 
 std::string node_src() { return read_src(BTC_NODE_SRC); }
 
+// A file beside node.cpp, named relative to src/impl/btc.
+std::string lane_src(const std::string& rel)
+{
+    const std::string node = BTC_NODE_SRC;
+    return read_src((node.substr(0, node.rfind('/') + 1) + rel).c_str());
+}
+
 // `src` without its // comments (a "//" inside a string literal cuts the line
 // too; the counts below only look for calls).
 std::string code_only(const std::string& src)
@@ -258,12 +265,18 @@ TEST(BtcKnownTxsCap, ALearnedTxTheWindowHoldsIsKept)
 }
 
 // The cache has one thread. Every write (remember_tx, register_template_txs,
-// the cap pass) and every read of m_known_txs runs on main_btc's io_context
-// thread; the tracker lock only fences it from the compute thread. Pinned:
-// the node and the stratum server are built on `ioc`; only the main loop runs
-// `ioc`; register_template_txs is called from the stratum work source's
-// create-share callback (the HTTP server's own thread never reaches it); the
-// verify and think pools never touch the cache.
+// the cap pass) and every read of m_known_txs, m_known_txs_order and
+// m_template_recent_sets runs on main_btc's io_context thread. Pinned:
+// - the node and the stratum server are built on `ioc`, and only the main
+//   loop runs `ioc`;
+// - the stratum server accepts on that io_context and starts no thread, and
+//   the work source calls the create-share callback inline (no thread, no
+//   post), so a mint runs in the stratum session's handler on `ioc`;
+// - main_btc reaches the cache only from that callback: register_template_txs
+//   once, then broadcast_share (register before broadcast); no other cache
+//   function is called from main_btc, so the HTTP server's own thread never
+//   reaches it;
+// - the verify and think pools never touch the cache.
 TEST(BtcKnownTxsCap, TheCacheLivesOnTheIoThread)
 {
     const std::string main_code = code_only(read_src(BTC_MAIN_SRC));
@@ -281,6 +294,23 @@ TEST(BtcKnownTxsCap, TheCacheLivesOnTheIoThread)
     ASSERT_NE(call, std::string::npos);
     EXPECT_GT(call, setter);
     EXPECT_EQ(count_of(main_code, "register_template_txs("), 1u);
+    const auto bcast = main_code.find("broadcast_share(", call);
+    ASSERT_NE(bcast, std::string::npos) << "the share is broadcast after its template txs are registered";
+    EXPECT_EQ(count_of(main_code, "broadcast_share("), 1u);
+    for (const char* other : {"send_shares(", "readvertise_best_share(", "advertise_known_txs(",
+                              "evict_known_txs_io_phase(", "m_known_txs", "m_template_recent_sets"})
+        EXPECT_EQ(count_of(main_code, other), 0u) << "main_btc reaches " << other;
+
+    const std::string stratum_code = code_only(lane_src("../../core/stratum_server.cpp"));
+    const std::string work_code = code_only(lane_src("stratum/work_source.cpp"));
+    ASSERT_FALSE(stratum_code.empty());
+    ASSERT_FALSE(work_code.empty());
+    EXPECT_EQ(count_of(stratum_code, "acceptor_(ioc)"), 1u) << "the stratum server accepts on the io_context it is given";
+    EXPECT_EQ(count_of(work_code, "create_fn("), 1u) << "one inline call of the create-share callback";
+    for (const char* hop : {"std::thread", "thread_pool", "std::async", "post(", "dispatch(", "defer(", "co_spawn", "strand"}) {
+        EXPECT_EQ(count_of(stratum_code, hop), 0u) << "stratum_server.cpp: " << hop;
+        EXPECT_EQ(count_of(work_code, hop), 0u) << "work_source.cpp: " << hop;
+    }
 
     const std::string node_code = code_only(node_src());
     for (const char* pool : {"boost::asio::post(m_verify_pool", "boost::asio::post(m_think_pool"}) {
