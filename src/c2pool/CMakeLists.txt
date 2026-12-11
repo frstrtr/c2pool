@@ -852,6 +852,18 @@ if(UNIX)
   set_tests_properties(ltc_regtest_flag_parses PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+# ── c2pool-ltc explorer on by default; off by config or --no-explorer ──
+# The resolution and the main_ltc.cpp pins are in share_test
+# (src/impl/ltc/test/ltc_explorer_setting_test.cpp).
+# Behaviour: the binary takes both flags; start.sh's ltc arm follows the setting.
+if(UNIX)
+  add_test(NAME ltc_explorer_flag_parses
+           COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/ltc_explorer_flag_parses.sh $<TARGET_FILE:c2pool-ltc>)
+  add_test(NAME ltc_start_sh_explorer
+           COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/ltc_start_sh_explorer.sh ${CMAKE_SOURCE_DIR}/start.sh)
+  set_tests_properties(ltc_explorer_flag_parses ltc_start_sh_explorer PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 # ── KAT: PR-0 ARRIVAL INSTRUMENTATION schema (dashd-cut coin-P2P foundation) ──
 # Locks the OffEmbeddedWindow arrival/fold split invariant
 # (arrival_ms + fold_ms == window_ms) and the per-peer per-datum-class

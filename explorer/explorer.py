@@ -2412,6 +2412,9 @@ def main():
     parser.add_argument("--doge-c2pool", default=None, help="[legacy] c2pool explorer API URL for DOGE")
 
     parser.add_argument("--web-port", type=int, default=8888, help="Explorer web port")
+    parser.add_argument("--host", default="0.0.0.0",
+                        help="Explorer bind address. Default 0.0.0.0 (every interface); "
+                             "127.0.0.1 = this host only.")
     parser.add_argument("--url-prefix", default="",
                         help="Serve under a sub-path (e.g. /explorer) behind a reverse "
                              "proxy. Prepended to every generated link and stripped from "
@@ -2528,8 +2531,8 @@ def main():
 
     ExplorerHandler.engine = engine
     engine.start_block_poller(interval=2)
-    server = ThreadedServer(("0.0.0.0", args.web_port), ExplorerHandler)
-    print(f"\nExplorer running at http://0.0.0.0:{args.web_port}/")
+    server = ThreadedServer((args.host, args.web_port), ExplorerHandler)
+    print(f"\nExplorer running at http://{args.host}:{args.web_port}/")
     for cid in engine.coins:
         prof = engine.profile(cid)
         print(f"  {prof['name']} ({prof.get('completeness','?')}): "
