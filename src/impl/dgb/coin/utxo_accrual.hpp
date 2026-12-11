@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include <core/coin/utxo.hpp>             // core::coin::BlockUndo
+#include <core/coin/utxo_view_cache.hpp>  // core::coin::UTXOViewCache
+#include <core/uint256.hpp>
+
 #include <cstdint>
 
 /// Pure decision for the embedded UTXO fee-proof lane's full_block accrual
@@ -81,6 +85,40 @@ inline FullBlockAccrualAction classify_full_block_accrual(uint32_t best_height,
     if (incoming_height > best_height + 1)
         return FullBlockAccrualAction::ReAnchorThenConnect;  // forward gap (restart) — reanchor wipes
     return FullBlockAccrualAction::Drop;                     // reorg / <= best
+}
+
+/// Connect `block` at `height` to the view, write its undo record and flush
+/// the view at `block_id`: all or nothing (the full_block handler's connect).
+///
+/// `put_undo(height, undo)` writes the record (main_dgb:
+/// UTXOViewDB::put_block_undo); false means it was not written. The flush
+/// makes `block_id` the view's best block (UTXOViewCache::flush). True only
+/// when both succeeded: the view is at `block` now.
+///
+/// When put_undo returns false or the flush fails, the block's changes are
+/// dropped (UTXOViewCache::discard_pending) and false is returned: the view
+/// is the backing DB's, at its best block. A throw from connect_block,
+/// put_undo or the flush drops the changes the same way and is rethrown.
+///
+/// The record is written before the flush: a flush that then fails leaves a
+/// record at `height` for a block the view does not hold. The next connect
+/// at that height replaces it. blocks_connected() still counts a dropped
+/// connect; the DGB lane does not read it.
+template <class Block, class TxidFn, class PutUndo>
+bool connect_and_flush(core::coin::UTXOViewCache& view, const Block& block, uint32_t height,
+                       TxidFn txid_fn, const uint256& block_id, PutUndo&& put_undo)
+{
+    try {
+        const core::coin::BlockUndo undo = view.connect_block(block, height, txid_fn, block_id);
+        if (!put_undo(height, undo) || !view.flush(block_id, height)) {
+            view.discard_pending();
+            return false;
+        }
+        return true;
+    } catch (...) {
+        view.discard_pending();
+        throw;
+    }
 }
 
 } // namespace coin

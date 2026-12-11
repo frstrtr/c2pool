@@ -21,8 +21,8 @@
 // the decision MATH, which is oracle-faithful independent of the target's value.
 //
 // The window the runtime samples is anchor = nth_parent(prev, CHAIN_LENGTH*9/10),
-// size = CHAIN_LENGTH/10 -- the SAME window the 60% version-switch accept gate reads
-// (version_negotiation.hpp). CL below is a stand-in CHAIN_LENGTH.
+// size = CHAIN_LENGTH/10 -- the window version_negotiation.hpp negotiation_window
+// describes. CL below is a stand-in CHAIN_LENGTH.
 //
 // Every expectation is hand-derived from the oracle formula. MUST appear in BOTH this
 // dir CMakeLists.txt AND the build.yml --target allowlists (there are TWO), or it
@@ -193,15 +193,17 @@ TEST(DashAutoRatchetWiring, AlreadyAtTargetShortCircuits) {
 
 // ============================================================================
 // RUNTIME WIRE-UP KATs (branch dash/v36-ratchet-wireup). The pure decision above
-// is proven; these pin the node.cpp consumer's COMPOSED behavior:
-//   * the crossing constants are the DASH-native 1700 -> 3600 pair,
+// is proven; these pin the floor composition around the node.cpp consumer and the
+// related pure rules:
+//   * the floor constants are the DASH-native 1700 -> 3600 pair,
 //   * the LIVE handshake gate (MinProtocolGate + the atomic-runtime max() the node
-//     composes in handle_version) enforces the crossing floor AND stays backward-
-//     compatible pre-crossing,
-//   * the node's DASH-specific best_desired>=36 SAFETY GUARD is necessary (the raw
-//     decision would false-lift on a fully-agreed pre-crossing chain),
-//   * the VOTING->ACTIVATED->CONFIRMED latch is driven by the SAME 95% verdict,
-//   * the 60% weighted successor gate (the mint<->accept coupling the crossing rides).
+//     composes in handle_version) admits 1700 and 3600 peers at the 1700 floor and
+//     only >= 3600 peers at the 3600 floor,
+//   * the node's best_desired>=36 SAFETY GUARD is necessary (the raw decision keyed
+//     on desired_version 16 lifts on a window where every share desires 16),
+//   * the VOTING->ACTIVATED->CONFIRMED latch driven by the SAME 95% verdict,
+//   * the 60% weighted successor rule (version_negotiation.hpp; not part of share
+//     admission, which applies the share-type rule).
 // ============================================================================
 
 // The wire-up constants ARE the DASH-native crossing pair (config_pool.hpp SSOT).
@@ -217,10 +219,10 @@ static uint32_t effective_floor(uint32_t operator_knob, uint32_t runtime_ratchet
     return std::max(operator_knob, runtime_ratchet);
 }
 
-// BACKWARD-COMPAT (item 6d): PRE-crossing, both the operator knob and the runtime
-// ratchet sit at the cold 1700 floor, so a legacy DASH peer advertising 1700 — and a
-// v36-capable peer advertising 3600 — are BOTH admitted. The node must still JOIN at
-// the current protocol; the crossing is opt-in via the ratchet, never a hard cut.
+// BACKWARD-COMPAT (item 6d): on the public profile both the operator knob and the
+// runtime floor sit at the cold 1700 floor (the ratchet runs only on a best share of
+// share type >= 36, and the public sharechain is share type 16), so a p2pool-dash
+// peer advertising 1700 — and a peer advertising 3600 — are BOTH admitted.
 TEST(DashRatchetCrossing, PreCrossingAdmitsLegacyAndV36Peers) {
     dash::MinProtocolGate gate;  // default operator knob = 1700
     const uint32_t runtime = COLD;  // m_runtime_min_protocol_version seed (pre-ratchet)
@@ -232,9 +234,9 @@ TEST(DashRatchetCrossing, PreCrossingAdmitsLegacyAndV36Peers) {
     EXPECT_FALSE(1699u >= floor);       // genuinely below-floor peer still rejected
 }
 
-// CROSSING-FLOOR ENFORCEMENT (item 6c): once apply_min_protocol_ratchet lifts the
-// atomic runtime floor to 3600, the composed effective floor rejects legacy 1700
-// peers and admits only >= 3600 (v36) peers — the crossing has partitioned legacy off.
+// FLOOR ENFORCEMENT (item 6c): with the atomic runtime floor at 3600 (the value
+// apply_min_protocol_ratchet lifts it to, on a best share of share type >= 36), the
+// composed effective floor rejects 1700 peers and admits only >= 3600 (v36) peers.
 TEST(DashRatchetCrossing, PostCrossingRejectsLegacyAdmitsV36) {
     dash::MinProtocolGate gate;  // operator knob still cold 1700 (auto-ratchet drives it)
     const uint32_t runtime = TARGET;  // ratchet has lifted the atomic to 3600
@@ -275,12 +277,12 @@ TEST(DashRatchetCrossing, IsolatedFloorAboveTargetLatchedRefuses3600) {
     EXPECT_TRUE(3601u >= floor);    // this build admitted
 }
 
-// SAFETY GUARD RATIONALE (DASH divergence from dgb): DASH has no v36 share TYPE, so
-// the node keys the ratchet on the best share's m_desired_version VOTE and guards
-// best_desired >= 36. This test proves the guard is NECESSARY: on a fully-agreed
-// PRE-crossing chain everybody desires v16, and the raw decision keyed on 16 WOULD
-// lift the floor to 3600 (partitioning the pool). The node's >=36 guard is what
-// prevents that; keyed on 36 (the crossing vote) with a 100%-v16 window stays COLD.
+// SAFETY GUARD RATIONALE: node.cpp apply_min_protocol_ratchet runs only on a best
+// share of share type >= 36, keys the tally on that share's m_desired_version VOTE,
+// and requires best_desired >= 36. This test proves the desired_version guard is
+// NECESSARY: over a window where every share desires v16, the raw decision keyed
+// on 16 WOULD lift the floor to 3600. The node's >=36 guard is what prevents that;
+// keyed on 36 with a 100%-v16 window the decision stays COLD.
 TEST(DashRatchetCrossing, GuardPreventsPreCrossingFalseLift) {
     auto all_v16 = std::map<uint64_t, uint288>{{16, u(100)}};  // unanimous pre-crossing
     // Raw decision keyed on the CURRENT vote (16): weights[16]=100% -> WOULD lift.
@@ -291,8 +293,9 @@ TEST(DashRatchetCrossing, GuardPreventsPreCrossingFalseLift) {
               COLD);
 }
 
-// STATE MACHINE (item 6a): the VOTING->ACTIVATED->CONFIRMED latch is driven by the
-// SAME 95% work-weighted verdict the accept-floor ratchet uses. We synthesize a
+// STATE MACHINE (item 6a): drives the VOTING->ACTIVATED->CONFIRMED latch
+// (version_activation_latch.hpp, no production call site) with the SAME 95%
+// work-weighted verdict the accept-floor ratchet decision returns. We synthesize a
 // window that has crossed (v36 holds >=95% by work), feed the ratchet's own verdict
 // into the latch, and assert the progression + the pre-confirmation revert.
 TEST(DashRatchetCrossing, LatchDrivenByRatchetVerdict) {
@@ -326,9 +329,10 @@ TEST(DashRatchetCrossing, LatchDrivenByRatchetVerdict) {
     EXPECT_EQ(latch2.state, val::LatchState::Voting);
 }
 
-// 60% WEIGHTED SUCCESSOR GATE (item 6b): the mint<->accept coupling the crossing
-// rides. successor_switch_allowed consumes the WORK-WEIGHTED tally (not a flat count)
-// and clears at exactly 60% by work. This is the gate a 36-desiring share must pass.
+// 60% WEIGHTED SUCCESSOR RULE (item 6b): successor_switch_allowed consumes the
+// WORK-WEIGHTED tally (not a flat count) and clears at exactly 60% by work. Share
+// admission does not call it: it applies the share-type rule (share_check.hpp
+// verify_version_transition).
 TEST(DashRatchetCrossing, SuccessorGateIsSixtyPercentByWork) {
     namespace vn = dash::version_negotiation;
     // Exactly 60% by work -> allowed (have >= total*60/100: 60 >= 60).
@@ -358,7 +362,7 @@ TEST(DashRatchetCrossing, SuccessorGateIsWeightedNotFlatCount) {
 namespace {
 const NetService SELF{};                         // locally minted (default, localhost:0)
 const NetService SELF_ZERO{"0.0.0.0", 0};        // the other local marker
-const NetService RESTORED{"database", 0};        // loaded from LevelDB (node.cpp)
+const NetService RESTORED{"database", 0};        // loaded from the share store (node.cpp)
 const NetService PEER_A{"10.0.0.1", 8999};
 const NetService PEER_A_NEW_PORT{"10.0.0.1", 51234};  // PEER_A after a reconnect
 const NetService PEER_B{"10.0.0.2", 8999};
@@ -372,15 +376,30 @@ std::vector<dash::VoteOrigin> yes_window(int n, const NetService& from) {
 TEST(DashRatchetDistinctOrigin, SelfMarkersCollapseToOneOrigin) {
     EXPECT_TRUE(dash::is_self_origin(SELF));
     EXPECT_TRUE(dash::is_self_origin(SELF_ZERO));
-    EXPECT_TRUE(dash::is_self_origin(RESTORED));
     EXPECT_FALSE(dash::is_self_origin(PEER_A));
     EXPECT_FALSE(dash::is_self_origin(PEER_A_NEW_PORT));
     auto w = yes_window(5, SELF);
     auto z = yes_window(5, SELF_ZERO);
-    auto r = yes_window(5, RESTORED);
     w.insert(w.end(), z.begin(), z.end());
-    w.insert(w.end(), r.begin(), r.end());
     EXPECT_EQ(dash::count_distinct_yes_origins(w, 36), 1);
+}
+
+// The restored marker is the loader's one value, and it is neither self nor a
+// peer.
+TEST(DashRatchetDistinctOrigin, RestoredMarkerIsNeitherSelfNorPeer) {
+    EXPECT_EQ(dash::restored_share_origin(), RESTORED);
+    EXPECT_TRUE(dash::is_restored_origin(RESTORED));
+    EXPECT_FALSE(dash::is_self_origin(RESTORED));
+    EXPECT_FALSE(dash::is_restored_origin(SELF));
+    EXPECT_FALSE(dash::is_restored_origin(SELF_ZERO));
+    EXPECT_FALSE(dash::is_restored_origin(PEER_A));
+    // Same host string on a real port: a peer, not the marker.
+    EXPECT_FALSE(dash::is_restored_origin(NetService{"database", 8999}));
+}
+
+// A window restored from the store alone has no origin at all.
+TEST(DashRatchetDistinctOrigin, RestoredOnlyWindowHasNoOrigin) {
+    EXPECT_EQ(dash::count_distinct_yes_origins(yes_window(CL / 10, RESTORED), 36), 0);
 }
 
 TEST(DashRatchetDistinctOrigin, OnlyYesVotesCount) {
@@ -397,9 +416,10 @@ TEST(DashRatchetDistinctOrigin, OnlyYesVotesCount) {
 }
 
 // RESTART: a node alone on its chain restarts. The older part of the window was
-// restored from LevelDB (peer_addr "database":0), the newer part minted since.
-// Both parts are this node: exactly ONE origin, and the floor does not lift.
-TEST(DashRatchetDistinctOrigin, RestoredSharesCountAsSelf) {
+// restored from the share store (peer_addr "database":0), the newer part minted
+// since. The restored part adds no origin; the new mints are self: ONE origin,
+// and the floor does not lift.
+TEST(DashRatchetDistinctOrigin, RestoredSharesPlusOwnMintsAreOneOrigin) {
     auto window = yes_window(CL / 20, RESTORED);
     auto minted = yes_window(CL / 20, SELF);
     window.insert(window.end(), minted.begin(), minted.end());
@@ -410,11 +430,42 @@ TEST(DashRatchetDistinctOrigin, RestoredSharesCountAsSelf) {
     EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, w, 36, COLD, TARGET, origins), COLD);
 }
 
-// COMPANION: the same restarted node with one real peer voting YES still lifts.
-TEST(DashRatchetDistinctOrigin, RestoredSharesPlusOnePeerLift) {
+// RESTART of a node that does not vote YES itself: every YES-vote in its window
+// came from ONE peer. The older part is the restored copy of that peer's shares,
+// the newer part the same peer's new shares. One author: ONE origin, the floor
+// does not lift (the store keeps no origin, so the restored part is not self).
+TEST(DashRatchetDistinctOrigin, RestoredSharesPlusSamePeerDoNotLift) {
     auto window = yes_window(CL / 20, RESTORED);
     auto other  = yes_window(CL / 20, PEER_A);
     window.insert(window.end(), other.begin(), other.end());
+    auto w = std::map<uint64_t, uint288>{{36, u(100)}};
+    const int origins = dash::count_distinct_yes_origins(window, 36);
+    EXPECT_EQ(origins, 1);
+    EXPECT_EQ(dash::ratchet_min_protocol_version(w, 36, COLD, TARGET), TARGET);  // weight alone would
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, w, 36, COLD, TARGET, origins), COLD);
+}
+
+// COMPANION: after a restart, a fresh mint (self) and one peer still lift; the
+// restored part neither helps nor blocks.
+TEST(DashRatchetDistinctOrigin, RestoredSharesPlusSelfPlusOnePeerLift) {
+    auto window = yes_window(CL / 20, RESTORED);
+    auto minted = yes_window(1, SELF);
+    auto other  = yes_window(CL / 20, PEER_A);
+    window.insert(window.end(), minted.begin(), minted.end());
+    window.insert(window.end(), other.begin(), other.end());
+    auto w = std::map<uint64_t, uint288>{{36, u(100)}};
+    const int origins = dash::count_distinct_yes_origins(window, 36);
+    EXPECT_EQ(origins, 2);
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, w, 36, COLD, TARGET, origins), TARGET);
+}
+
+// COMPANION: two peers behind a restored part also lift.
+TEST(DashRatchetDistinctOrigin, RestoredSharesPlusTwoPeersLift) {
+    auto window = yes_window(CL / 20, RESTORED);
+    auto a = yes_window(CL / 40, PEER_A);
+    auto b = yes_window(CL / 40, PEER_B);
+    window.insert(window.end(), a.begin(), a.end());
+    window.insert(window.end(), b.begin(), b.end());
     auto w = std::map<uint64_t, uint288>{{36, u(100)}};
     const int origins = dash::count_distinct_yes_origins(window, 36);
     EXPECT_EQ(origins, 2);
