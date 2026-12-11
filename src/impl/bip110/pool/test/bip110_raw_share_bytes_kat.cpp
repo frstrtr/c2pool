@@ -352,7 +352,8 @@ int run_bip110_raw_share_bytes_checks()
     }
 
     // [9] Source: phase 2 writes no relay bytes itself (only the acceptance
-    // hook does), and attempt_verify() reports a refusal from its catch only.
+    // hook does), attempt_verify() reports an acceptance after verified.add()
+    // and a refusal from its catch only.
     {
         const std::string node_cpp = read_file(BIP110_POOL_NODE_SRC);
         const std::string node_hpp = read_file(beside_node_cpp("node.hpp"));
@@ -365,8 +366,21 @@ int run_bip110_raw_share_bytes_checks()
                 count_of(node_hpp, "m_raw_share_cache[") == 1);
         rexpect("[9] one erase of relay bytes outside the limit (the removal hook)",
                 count_of(node_hpp, "m_raw_share_cache.erase(") == 1);
+        bool no_other_writer = true;
+        for (const char* insert : {"m_raw_share_cache.emplace", "m_raw_share_cache.try_emplace",
+                                   "m_raw_share_cache.insert", "m_raw_share_cache.merge",
+                                   "m_raw_share_cache.swap", "m_raw_share_cache = "})
+            if (count_of(node_cpp, insert) != 0 || count_of(node_hpp, insert) != 0)
+                no_other_writer = false;
+        rexpect("[9] no emplace, insert, merge, swap or assignment writes relay bytes",
+                no_other_writer);
         rexpect("[9] attempt_verify() reports a refusal in one place",
                 count_of(tracker, "m_on_share_verify_failed(share_hash)") == 1);
+        const auto added = tracker.find("verified.add(share_var)");
+        const auto accepted = tracker.find("m_on_share_verified(share_hash)");
+        rexpect("[9] attempt_verify() reports an acceptance after verified.add()",
+                added != std::string::npos && accepted != std::string::npos &&
+                added < accepted);
     }
 
     std::printf("bip110 received share bytes: %s (%d failed)\n",

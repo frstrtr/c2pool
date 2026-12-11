@@ -1590,17 +1590,19 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
 
             // Feed into processing pipeline. Ownership of the share objects
             // MOVES from the reply into the batch: `data` frees what the
-            // sharechain does not adopt, and clearing the reply's vector keeps
-            // ~OwnedShares from freeing the same objects again.
+            // sharechain does not adopt. The reply's vector is emptied
+            // BEFORE the first add, so ~OwnedShares never frees an object
+            // the batch holds, even if an add throws part way.
+            std::vector<ShareType> items = std::move(owned.m_items);
+            owned.m_items.clear();
             HandleSharesData data;
-            for (size_t idx = 0; idx < owned.m_items.size(); ++idx)
+            for (size_t idx = 0; idx < items.size(); ++idx)
             {
                 if (idx < owned.m_raw_items.size())
-                    data.add(owned.m_items[idx], {}, owned.m_raw_items[idx]);
+                    data.add(items[idx], {}, owned.m_raw_items[idx]);
                 else
-                    data.add(owned.m_items[idx], {});
+                    data.add(items[idx], {});
             }
-            owned.m_items.clear();
             processing_shares(data, peer_addr_for_log);
 
             // If the oldest share's parent (read above) is unknown, keep fetching.

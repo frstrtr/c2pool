@@ -466,18 +466,19 @@ private:
     /// pack(share) on a miss.
     void wire_chain_hooks()
     {
-        // (a) Verified: persist the flag (p2pool known_verified), then
-        // promote the share's received bytes to the relay cache.
+        // (a) Verified: promote the share's received bytes to the relay
+        // cache, then persist the flag (p2pool known_verified). Promotion
+        // comes first so it never depends on the LevelDB flush.
         m_tracker.m_on_share_verified = [this](const uint256& hash) {
-            m_verified_flush_buf.push_back(hash);
-            if (m_verified_flush_buf.size() >= 50)
-                flush_verified_to_leveldb();
             auto it = m_raw_share_pending.find(hash);
             if (it != m_raw_share_pending.end())
             {
                 m_raw_share_cache[hash] = std::move(it->second);
                 m_raw_share_pending.erase(it);
             }
+            m_verified_flush_buf.push_back(hash);
+            if (m_verified_flush_buf.size() >= 50)
+                flush_verified_to_leveldb();
         };
 
         // (b) Refused by attempt_verify(): its bytes are dropped. A later

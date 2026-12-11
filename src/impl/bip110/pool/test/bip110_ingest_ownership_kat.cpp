@@ -9,6 +9,8 @@
 //
 //   [1] the share the chain ADOPTS is handed over and NOT freed by the batch:
 //       the chain holds the same object, readable;
+//   [1b] of two objects under ONE hash in one batch, the batch gives up
+//       exactly the one the chain keeps and frees the other;
 //   [2] a duplicate is freed, the chain's own object survives;
 //   [3] a share whose phase-1 verification failed is freed;
 //   [4] a sharereply whose request already ended is freed with the reply;
@@ -249,8 +251,8 @@ int run_bip110_ingest_ownership_checks()
     QuietLog quiet;
 
     // [1] The key half: the batch must NOT free a share the chain adopted. If
-    // the hand-over were dropped, or keyed by hash, the batch would free
-    // memory the chain owns and frees again.
+    // the hand-over were dropped, the batch would free memory the chain owns
+    // and frees again. (A hand-over keyed by hash is caught by [1b].)
     {
         boost::asio::io_context ioc;
         OwnNode node(ioc);
@@ -269,6 +271,56 @@ int run_bip110_ingest_ownership_checks()
         oexpect("[1] the adopted share is intact (read through the chain)",
                 node.m_tracker.chain.contains(H(6)) &&
                 node.m_tracker.chain.get_share(H(6)).prev_hash() == H(5));
+    }
+
+    // [1b] Two objects under ONE hash in the same batch: the topological
+    // build keeps one, the chain adopts it, and the batch must give up THAT
+    // object's slot. A hand-over keyed by hash would give up the other slot,
+    // free the object the chain now holds and keep the one it left out.
+    {
+        boost::asio::io_context ioc;
+        OwnNode node(ioc);
+        auto* first = mk(H(7), uint256());
+        auto* second = mk(H(7), uint256());
+        first->m_absheight = 71;
+        second->m_absheight = 72;
+        const std::uint64_t before = destroyed();
+        const void* kept = nullptr;
+        bool slots_ok = false;
+        bool none_freed_yet = false;
+        {
+            bp::HandleSharesData d;
+            d.add(var(first), {});
+            d.add(var(second), {});
+            node.processing_shares_phase2(d, NetService{});
+            if (node.m_tracker.chain.contains(H(7)))
+                kept = bp::share_ptr_id(node.m_tracker.chain.get_share(H(7)));
+            if (kept == first || kept == second)
+            {
+                // Before the batch frees anything: the kept object's slot is
+                // released, the other slot still owns its object.
+                const std::size_t kept_slot = (kept == first) ? 0 : 1;
+                const void* other = (kept_slot == 0) ? static_cast<const void*>(second)
+                                                     : static_cast<const void*>(first);
+                slots_ok = bp::share_ptr_id(d.m_items[kept_slot]) == nullptr &&
+                           bp::share_ptr_id(d.m_items[1 - kept_slot]) == other;
+            }
+            none_freed_yet = destroyed() - before == 0;
+        }
+        oexpect("[1b] the chain holds one of the two objects",
+                kept == first || kept == second);
+        oexpect("[1b] the batch gives up the slot of the object the chain keeps, only that one",
+                slots_ok && none_freed_yet);
+        oexpect("[1b] the object the chain left out is freed", destroyed() - before == 1);
+        int absheight = 0;
+        if (node.m_tracker.chain.contains(H(7)) && kept)
+            node.m_tracker.chain.get_share(H(7)).invoke([&](auto* s) {
+                if constexpr (requires { s->m_absheight; })
+                    absheight = static_cast<int>(s->m_absheight);
+            });
+        oexpect("[1b] the chain's object is the one it kept, intact",
+                kept && chain_holds(node, H(7), kept) &&
+                absheight == (kept == first ? 71 : 72));
     }
 
     // [2] A duplicate is another allocation under the same hash: freed, while
