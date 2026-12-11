@@ -107,7 +107,7 @@ Password fields only for an optional block-submit fallback to a litecoind, and
 only when the password has the form `user:password`. With the password `x`
 they have no effect. To use that fallback, set the Pool URL to the litecoind
 RPC address (e.g. `127.0.0.1:9332`) and the password to its `user:password`.
-Found blocks always go out over the embedded node's peer-to-peer relay first.
+Found blocks always go out over the embedded node's peer-to-peer relay.
 
 ### Merged Mining (LTC + DOGE + more)
 
