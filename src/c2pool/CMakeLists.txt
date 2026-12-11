@@ -423,8 +423,8 @@ endif()
 # (src/impl/bip110/pow.hpp) at Blake2bHeight=961640 and caps block weight (RDTS).
 # M1 is the daemonless SPV header-follower: main_bip110.cpp --run --coin-p2p-
 # discover dials NODE_BLAKE2B (bit 28) peers, downloads v2 headers, and follows
-# the BLAKE2b fork chain past 961640 (NO Knots/bitcoind daemon), exactly as
-# btc.voidbind runs embedded today. --selftest keeps the live BLAKE2b KAT arm.
+# the BLAKE2b fork chain past 961640 (NO Knots/bitcoind daemon), like the
+# embedded BTC lane. --selftest keeps the live BLAKE2b KAT arm.
 # It links the bip110_coin SPV lane (cloned from btc/coin) on top of the shared
 # core/pool/sharechain base — the same core OBJECT-lib web_server/stratum symbol
 # tangle that forces c2pool-btc to pull ltc/payout/merged is resolved by
@@ -543,18 +543,32 @@ add_test(NAME bip110_m2_workshape_kat COMMAND bip110_m2_workshape_kat)
 # Also (17) the work a miner gets on an EMPTY share chain with mempool serving
 # on: a real core::StratumServer on 127.0.0.1, an empty ShareTracker behind the
 # PPLNS producer; with a priced tx the sharechain job is mineable and
-# coinbase-only.
+# coinbase-only. (18) a stratum submit mints the genesis share through the
+# production seams (mint_submitted_share / job_ref_hash) on a real Node.
 # Also (19): with the share chain on, a job waits for the miner's login, an
 # empty login is refused, and a share on either arm carries the payout its
-# job's coinbase ref committed.
+# job's coinbase ref committed; the won-block arm reports the share minted on
+# the block after the submit fn and the mint, and a report that throws leaves
+# the submit accepted.
+# Also (18r) and (22): the round segments of found blocks (#1830) -- the seams
+# of sharechain_wiring.hpp on the real Node, the sharechain walk against a fake
+# lookup, and the recorder against a fake chain and a LevelDB; (23): the
+# ordered round-record queue over a test node and a LevelDB recorder.
 add_executable(bip110_m3_serving_kat
     bip110_m3_serving_kat.cpp
     bip110_relay_template_kat.cpp
     bip110_template_finality_kat.cpp
+    bip110_round_split_kat.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
+    # (18) a real bip110::pool::Node behind the production sharechain seams.
+    ${CMAKE_SOURCE_DIR}/src/impl/bip110/pool/node.cpp
+    ${CMAKE_SOURCE_DIR}/src/impl/bip110/pool/protocol_actual.cpp
 )
-target_compile_definitions(bip110_m3_serving_kat PRIVATE __C2POOL_COIN_BIP110__=1)
+# C2POOL_BIP110_TEST_SEAMS: PoolConfig::override_max_target exists (an easier
+# share floor for (18)). Test targets only; main_bip110.cpp refuses to compile
+# with it. Every TU of this target sees the same max_target().
+target_compile_definitions(bip110_m3_serving_kat PRIVATE __C2POOL_COIN_BIP110__=1 C2POOL_BIP110_TEST_SEAMS=1)
 target_link_libraries(bip110_m3_serving_kat
     bip110_coin
     c2pool_payout

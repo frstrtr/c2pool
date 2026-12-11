@@ -993,6 +993,23 @@ struct PeriodLuck {
     uint64_t unmeasured{0};     ///< blocks in the period left out of k (see period_luck)
 };
 
+/// One round's part of a period (period_parts).
+struct PeriodPart {
+    int    row{-1};           ///< index into rows; -1 = the open round
+    double expected{0.0};     ///< what it adds to blocks expected
+    bool   counted{false};    ///< its block is in k
+    bool   unmeasured{false}; ///< its block is left out of k (see period_luck)
+};
+
+/// The period's rounds one by one: what each adds to blocks expected and
+/// whether its block counts (period_luck is their sum). `first_ts` is the
+/// earliest main-chain block time, `any` whether there is one.
+struct PeriodParts {
+    std::vector<PeriodPart> parts;
+    double first_ts{0.0};
+    bool   any{false};
+};
+
 /// Period luck over [window_start, now] (window_start <= 0: all time).
 ///
 /// blocks_expected is the effort of the period's rounds, each clipped to the
@@ -1009,16 +1026,14 @@ struct PeriodLuck {
 ///   * a first block (no predecessor) is one found for one expected;
 ///   * a round whose effort cannot be had is left out of both the count and
 ///     the expectation, and reported in `unmeasured`.
-inline PeriodLuck period_luck(const std::vector<RoundInput>& rows,
-                              const std::vector<RoundResult>& res,
-                              const RateHistory& hist, const RoundOptions& opt,
-                              const OpenRound& open, double window_start, double now)
+inline PeriodParts period_parts(const std::vector<RoundInput>& rows,
+                                const std::vector<RoundResult>& res,
+                                const RateHistory& hist, const RoundOptions& opt,
+                                const OpenRound& open, double window_start, double now)
 {
-    PeriodLuck p;
+    PeriodParts out;
     const bool all = !(window_start > 0.0);
     const double w0 = all ? -std::numeric_limits<double>::infinity() : window_start;
-    double first_ts = 0.0;
-    bool any = false;
 
     // What the part [a, b] of a round [from, to] adds to the expectation.
     // `whole` is the round's contribution when all of it is in the window.
@@ -1039,31 +1054,52 @@ inline PeriodLuck period_luck(const std::vector<RoundInput>& rows,
     for (size_t i = 0; i < rows.size() && i < res.size(); ++i) {
         const RoundInput& row = rows[i];
         if (!row.main_chain) continue;
-        if (!any || row.ts < first_ts) first_ts = row.ts;
-        any = true;
+        if (!out.any || row.ts < out.first_ts) out.first_ts = row.ts;
+        out.any = true;
         if (row.ts < w0) continue;
         const RoundResult& r = res[i];
+        PeriodPart pp;
+        pp.row = static_cast<int>(i);
         // Counted, or left out (no effort, or found while the history was
         // not watching).
-        if (counts_in_period(row, r)) ++p.k;
-        else ++p.unmeasured;
+        pp.counted = counts_in_period(row, r);
+        pp.unmeasured = !pp.counted;
         if (r.method == EffortMethod::first_block) {
-            p.expected += 1.0;
+            pp.expected = 1.0;
         } else if (r.method != EffortMethod::none && r.prev >= 0) {
             const double from = rows[r.prev].ts;
-            p.expected += part(r.method, period_effort(r), from, row.ts,
+            pp.expected = part(r.method, period_effort(r), from, row.ts,
                                std::max(from, w0), row.ts, row.difficulty);
         }
+        out.parts.push_back(pp);
     }
     if (open.since >= 0 && open.effort > 0.0 && open.since < static_cast<int>(rows.size())) {
         const double from = rows[open.since].ts;
         const bool integrated = open.method == EffortMethod::integrated;
         // The open round has no block: it runs against the live difficulty.
-        p.expected += part(open.method, integrated ? open.covered_effort : open.effort, from,
+        PeriodPart pp;
+        pp.expected = part(open.method, integrated ? open.covered_effort : open.effort, from,
                            now, std::max(from, w0), now, open.difficulty);
+        out.parts.push_back(pp);
     }
-    if (any)
-        p.span = std::max(0.0, now - (all ? first_ts : std::max(first_ts, w0)));
+    return out;
+}
+
+inline PeriodLuck period_luck(const std::vector<RoundInput>& rows,
+                              const std::vector<RoundResult>& res,
+                              const RateHistory& hist, const RoundOptions& opt,
+                              const OpenRound& open, double window_start, double now)
+{
+    PeriodLuck p;
+    const bool all = !(window_start > 0.0);
+    const PeriodParts pp = period_parts(rows, res, hist, opt, open, window_start, now);
+    for (const PeriodPart& x : pp.parts) {
+        p.expected += x.expected;
+        if (x.counted) ++p.k;
+        if (x.unmeasured) ++p.unmeasured;
+    }
+    if (pp.any)
+        p.span = std::max(0.0, now - (all ? pp.first_ts : std::max(pp.first_ts, window_start)));
     if (p.expected > 0.0) {
         p.has_luck = true;
         p.luck = 100.0 * static_cast<double>(p.k) / p.expected;
