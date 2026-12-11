@@ -538,6 +538,7 @@ add_test(NAME bip110_persistence_roundtrip_kat COMMAND bip110_persistence_roundt
 # + protocol_actual.cpp + storage link closure as bip110_persistence_roundtrip_kat.
 add_executable(bip110_peer_info_snapshot_kat
     test/bip110_peer_info_snapshot_kat.cpp
+    test/bip110_raw_share_bytes_kat.cpp     # received share bytes follow the chain
     test/bip110_remembered_txs_cap_kat.cpp
     test/bip110_listen_port_guard_kat.cpp
     test/bip110_one_link_per_peer_kat.cpp   # one link per peer node (shared KAT)
