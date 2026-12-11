@@ -53,7 +53,9 @@ if (BUILD_TESTING AND GTest_FOUND)
     # ingest_ownership_test.cpp: every share object the ingest path loads ends
     # with one owner (the chain keeps what it adopts; the batch or the reply
     # frees the rest). Same folding rule.
-    add_executable(dgb_share_test share_test.cpp known_txs_retention_test.cpp broadcast_gate_test.cpp race913_lock_guard_test.cpp share_remove_owns_data_test.cpp sharechain_bootstrap_test.cpp restart_reorg_supersede_test.cpp legacy_addrme_self_probe_test.cpp mint_follows_autoratchet_test.cpp version_switch_floor_test.cpp self_connection_ban_test.cpp known_txs_evict_wiring_test.cpp listen_port_guard_test.cpp merged_payout_hash_memo_test.cpp remembered_txs_cap_test.cpp one_link_per_peer_test.cpp ingest_lock_discipline_test.cpp ratchet_step_at_best_test.cpp raw_share_bytes_test.cpp ingest_ownership_test.cpp)
+    # share_late_end_test.cpp: a share's contents end where the share ends;
+    # load_share and the real shares/sharereply handlers refuse the bytes after it.
+    add_executable(dgb_share_test share_test.cpp known_txs_retention_test.cpp broadcast_gate_test.cpp race913_lock_guard_test.cpp share_remove_owns_data_test.cpp sharechain_bootstrap_test.cpp restart_reorg_supersede_test.cpp legacy_addrme_self_probe_test.cpp mint_follows_autoratchet_test.cpp version_switch_floor_test.cpp self_connection_ban_test.cpp known_txs_evict_wiring_test.cpp listen_port_guard_test.cpp merged_payout_hash_memo_test.cpp remembered_txs_cap_test.cpp one_link_per_peer_test.cpp ingest_lock_discipline_test.cpp ratchet_step_at_best_test.cpp raw_share_bytes_test.cpp ingest_ownership_test.cpp share_late_end_test.cpp)
     target_link_libraries(dgb_share_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb
