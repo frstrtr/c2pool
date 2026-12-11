@@ -152,8 +152,10 @@ protected:
     // it unset too; src/c2pool/main_ltc.cpp is the ONLY set_on_bestblock call
     // site in the tree. Inbound bestblock on DASH is therefore observability
     // only (the "[Pool] New best block from peer" line in
-    // dash/protocol_actual.cpp + protocol_legacy.cpp). The SEND side IS wired:
-    // main_dash's fallback-arm tip-notify announces via broadcast_bestblock().
+    // dash/protocol_actual.cpp + protocol_legacy.cpp). The SEND side IS wired
+    // on both arms of main_dash, through broadcast_bestblock(): the dashd arm
+    // (rpc) from its tip-notify path, and the coin-p2p arm on each header tip
+    // change (coin/bestblock_announce.hpp).
     //
     // DASH does not need it as a tip source. Both arms already have a
     // first-party coin-tip signal that the refresh trio (invalidate template
@@ -1768,9 +1770,12 @@ public:
     /// DASH lacked entirely. Canonical trigger is node.py:137-140
     /// (`best_block_header.changed` -> `peer.send_bestblock(header=header)` for
     /// every peer), i.e. one message per NEW COIN TIP — on DASH that is ~1 per
-    /// 2.5 min, and the caller (main_dash.cpp) fires it only through the
-    /// already-deduped tip-notify path, so a poll+ZMQ double-observation of the
-    /// same block cannot double-send.
+    /// 2.5 min. main_dash.cpp calls it from one arm per node:
+    ///   * dashd arm (rpc): only through the already-deduped tip-notify path,
+    ///     so a poll+ZMQ double-observation of the same block cannot
+    ///     double-send;
+    ///   * coin-p2p arm: on each header tip change while the header chain is
+    ///     synced (coin/bestblock_announce.hpp).
     ///
     /// The peer-side HANDLER(bestblock) deliberately does NOT relay
     /// (protocol_actual.cpp:197), so this cannot amplify across the network.

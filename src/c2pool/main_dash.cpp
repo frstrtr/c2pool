@@ -103,6 +103,7 @@
 #include <impl/dash/coin/block_json.hpp>         // dash::coin::block_to_explorer_json — /api/explorer getblock body decode
 #include <impl/dash/alert_service.hpp>            // D-MINER.7 miner-offline alert relay over the sharechain p2p (non-consensus)
 #include <impl/dash/coin/bestblock_diag.hpp>     // #1046 bestblock out=0 diagnostic classifier (RpcNotString/BadHexLen/Ok)
+#include <impl/dash/coin/bestblock_announce.hpp>  // #1046 coin-p2p arm: the tip header announced as bestblock
 #include <impl/dash/coin/coin_state_maintainer.hpp>  // dash::coin::CoinStateMaintainer — populate ordering gate (E2a)
 #include <impl/dash/coin/tip_sml_auth.hpp>  // --coin-sml-auth (SmlAuthMode) + TipHeaderLookup for the tip mnlistdiff proof
 #include <impl/dash/coin/sml_quorum_db.hpp>      // dash::coin::SMLDb / QuorumDb — SML+quorum persistence (incremental restart)
@@ -9568,7 +9569,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
              &pose_oracle,
              // S2 full UTXO set: a header past the set's best is a height to
              // fill (and a reorg below it a rewind) without waiting for an inv.
-             &utxo_lane]
+             &utxo_lane,
+             // #1046: the new tip is announced to the pool peers on ioc.
+             &ioc, &p2p_node]
             (const uint256&, uint32_t, const uint256& new_tip, uint32_t new_height,
              bool was_reorg) {
                 // E2d bridge driver. Safe + REACHABLE here: HeaderChain fires
@@ -9601,6 +9604,17 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                              << " " << new_tip.GetHex().substr(0, 16)
                              << " bits=0x" << std::hex << ta->bits_for_next << std::dec
                              << " -> new_tip fired (maintainer arm)";
+                }
+                // #1046: announce the new tip header to every pool peer
+                // (canonical node.py:137-140), as the dashd arm does from its
+                // tip-notify path. Synced tips only (bestblock_announce.hpp).
+                // broadcast_bestblock reads the IO-owned peer map, so it runs
+                // on ioc. Advert only: no template, share, payout or block
+                // state is read or written.
+                if (auto hdr = dash::coin::bestblock_to_announce(*hc, new_tip)) {
+                    boost::asio::post(ioc, [hdr = *hdr, &p2p_node]() {
+                        p2p_node.broadcast_bestblock(hdr);
+                    });
                 }
                 // C-2 reorg wiring: a branch switch invalidates the incremental
                 // SML (its applied diffs were relative to the orphaned branch).
