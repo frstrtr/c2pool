@@ -2598,6 +2598,25 @@ void NodeImpl::heartbeat_log()
 // Runs on the compute thread under exclusive lock — matching p2pool where
 // clean_tracker + think() execute on the same reactor thread. Chain
 // modifications (remove shares) MUST NOT happen concurrently with think().
+// Each map is capped on its own, so pending bytes never displace verified
+// ones. Relay bytes only: send_shares and the LevelDB persist path fall back
+// to pack(share).
+void NodeImpl::cap_raw_share_maps()
+{
+    if (m_raw_share_pending.size() > m_max_raw_shares)
+    {
+        LOG_INFO << "[clean] pending raw shares " << m_raw_share_pending.size()
+                 << " > cap " << m_max_raw_shares << " — clearing (relay bytes only)";
+        m_raw_share_pending.clear();
+    }
+    if (m_raw_share_cache.size() > m_max_raw_shares)
+    {
+        LOG_INFO << "[clean] raw-share cache " << m_raw_share_cache.size()
+                 << " > cap " << m_max_raw_shares << " — clearing (relay bytes only)";
+        m_raw_share_cache.clear();
+    }
+}
+
 void NodeImpl::clean_tracker()
 {
     // Prevent concurrent clean_tracker (timer re-entry safety).
@@ -2846,22 +2865,9 @@ void NodeImpl::clean_tracker()
 
     // Step 5b: raw share bytes, size backstop (compute thread, exclusive lock).
     // The hooks (node.hpp wire_chain_hooks) keep both maps to chain members;
-    // this ceiling covers anything that escapes them. Each map is capped on
-    // its own, so pending bytes never displace verified ones. Here, not on
-    // the IO thread, because the hooks erase under this same lock. Relay bytes
-    // only: send_shares and the LevelDB persist path fall back to pack(share).
-    if (m_raw_share_pending.size() > m_max_raw_shares)
-    {
-        LOG_INFO << "[clean] pending raw shares " << m_raw_share_pending.size()
-                 << " > cap " << m_max_raw_shares << " — clearing (relay bytes only)";
-        m_raw_share_pending.clear();
-    }
-    if (m_raw_share_cache.size() > m_max_raw_shares)
-    {
-        LOG_INFO << "[clean] raw-share cache " << m_raw_share_cache.size()
-                 << " > cap " << m_max_raw_shares << " — clearing (relay bytes only)";
-        m_raw_share_cache.clear();
-    }
+    // this ceiling covers anything that escapes them. Here, not on the IO
+    // thread, because the hooks erase under this same lock.
+    cap_raw_share_maps();
 
     // Orphan/fork diagnostics — understand chain topology
     {

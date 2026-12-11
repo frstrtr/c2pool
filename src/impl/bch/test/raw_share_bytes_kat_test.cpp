@@ -40,6 +40,11 @@
 //       after its end (p2pool util/pack.py LateEnd), so it gets no entry and
 //       is never handed on; the exact bytes load. Actual keeps exactly those
 //       bytes as the raw copy; Legacy keeps no raw copy
+//   [11] the size backstop (clean_tracker step 5b, cap_raw_share_maps): each
+//       map over the cap is cleared on its own, a map at the cap is left
+//       alone, and without the pass a map grows past the cap (the control).
+//       clean_tracker calls the pass under its exclusive tracker lock (a
+//       check over node.cpp's code lines, comments stripped)
 
 #include <impl/bch/node.hpp>
 #include <impl/bch/share.hpp>
@@ -136,6 +141,16 @@ public:
     bool attempt_verify(const uint256& h) { return this->m_tracker.attempt_verify(h); }
     /// What attempt_verify does after verify_share() returned.
     void verified(const uint256& h) { this->m_tracker.m_on_share_verified(h); }
+
+    void set_raw_cap(std::size_t n) { this->m_max_raw_shares = n; }
+    void put_pending(const uint256& h, const chain::RawShare& r) { this->m_raw_share_pending[h] = r; }
+    void put_cached(const uint256& h, const chain::RawShare& r) { this->m_raw_share_cache[h] = r; }
+    /// clean_tracker step 5b, under the lock clean_tracker holds.
+    void cap_pass()
+    {
+        std::unique_lock lock(this->m_tracker_mutex);
+        this->cap_raw_share_maps();
+    }
 };
 
 bch::MergedMiningShare* mk(const uint256& hash, const uint256& prev)
@@ -299,6 +314,42 @@ std::string read_file(const char* path)
     std::stringstream ss;
     ss << f.rdbuf();
     return ss.str();
+}
+
+/// `src` with comments and the insides of string and char literals blanked
+/// (newlines kept), so a search finds only code.
+std::string code_only(const std::string& src)
+{
+    std::string out(src);
+    enum { Code, Line, Block, Str, Chr } st = Code;
+    for (std::size_t i = 0; i < out.size(); ++i)
+    {
+        const char c = src[i];
+        const char n = i + 1 < src.size() ? src[i + 1] : '\0';
+        switch (st)
+        {
+        case Code:
+            if (c == '/' && n == '/') { st = Line; out[i] = ' '; }
+            else if (c == '/' && n == '*') { st = Block; out[i] = ' '; }
+            else if (c == '"') st = Str;
+            else if (c == '\'') st = Chr;
+            break;
+        case Line:
+            if (c == '\n') st = Code; else out[i] = ' ';
+            break;
+        case Block:
+            if (c == '*' && n == '/') { out[i] = ' '; out[i + 1] = ' '; ++i; st = Code; }
+            else if (c != '\n') out[i] = ' ';
+            break;
+        case Str:
+        case Chr:
+            if (c == '\\') { out[i] = ' '; if (i + 1 < out.size() && n != '\n') out[++i] = ' '; }
+            else if ((st == Str && c == '"') || (st == Chr && c == '\'')) st = Code;
+            else if (c != '\n') out[i] = ' ';
+            break;
+        }
+    }
+    return out;
 }
 
 std::size_t count_of(const std::string& hay, const std::string& needle)
@@ -592,6 +643,49 @@ void ContentsEndWhereTheShareEnds()
     }
 }
 
+// [11]
+void EachRawMapIsCappedOnItsOwn()
+{
+    {
+        RawNode node;
+        node.set_raw_cap(3);
+        for (unsigned char i = 1; i <= 5; ++i) node.put_pending(H(1100 + i), raw_of(i));
+        for (unsigned char i = 1; i <= 3; ++i) node.put_cached(H(1200 + i), raw_of(i));
+        CHECK(node.pending_size() == 5, "control: without the pass, pending grows past the cap");
+        node.cap_pass();
+        CHECK(node.pending_size() <= 3, "after the pass, pending is within the cap");
+        CHECK(node.cache_size() == 3, "the cache, at the cap, is left alone");
+
+        node.put_cached(H(1204), raw_of(4));
+        node.put_pending(H(1106), raw_of(6));
+        CHECK(node.cache_size() == 4, "control: without the pass, the cache grows past the cap");
+        node.cap_pass();
+        CHECK(node.cache_size() <= 3, "after the pass, the cache is within the cap");
+        CHECK(node.pending_size() == 1, "pending, under the cap, is left alone");
+    }
+
+    // The live path: clean_tracker calls the pass, inside the scope of its
+    // exclusive tracker lock. Searched over code only (comments stripped).
+    const auto code = code_only(read_file(BCH_NODE_SRC));
+    const auto npos = std::string::npos;
+    const auto fn = code.find("void NodeImpl::clean_tracker()");
+    REQUIRE(fn != npos, "clean_tracker found");
+    const auto fn_end = code.find("\nvoid NodeImpl::", fn + 1);
+    const auto lock = code.find("std::unique_lock lock(m_tracker_mutex);", fn);
+    const auto call = code.find("cap_raw_share_maps();", fn);
+    REQUIRE(call != npos && call < fn_end, "clean_tracker calls cap_raw_share_maps()");
+    CHECK(count_of(code.substr(fn, fn_end - fn), "cap_raw_share_maps();") == 1, "exactly once");
+    REQUIRE(lock != npos && lock < call, "after it takes the exclusive tracker lock");
+    int depth = 0;
+    bool closed = false;
+    for (auto i = lock; i < call; ++i)
+    {
+        if (code[i] == '{') ++depth;
+        else if (code[i] == '}' && --depth < 0) closed = true;
+    }
+    CHECK(!closed, "and before that lock's scope ends");
+}
+
 int run_case(const char* name, void (*fn)())
 {
     g_case_failures = 0;
@@ -618,6 +712,7 @@ int run_raw_share_bytes_checks()
     run_case("[9] the target checks come before any entry", TheTargetChecksComeFirst);
     run_case("[10] contents end where the share ends (Legacy)", ContentsEndWhereTheShareEnds<bch::Legacy>);
     run_case("[10] contents end where the share ends (Actual)", ContentsEndWhereTheShareEnds<bch::Actual>);
+    run_case("[11] each raw-share map is capped on its own", EachRawMapIsCappedOnItsOwn);
     std::cout << "raw_share_bytes: " << (g_failures == 0 ? "ALL PASS" : "FAILURES") << "\n";
     return g_failures;
 }

@@ -8,7 +8,12 @@
 // OwnedShares (node.hpp) own what they hold and free it at destruction; phase 2
 // share_release()s exactly the slots the chain adopted, by POINTER identity.
 //
-// ORACLE: bch::orphan_share_destroy_counter(), bumped once per share freed
+// ORACLE: bch::live_share_count(), the number of bch share objects alive
+// (share.hpp LiveShareTally: every construction adds one, every destruction
+// takes it back). Each case reads it before it makes its shares, again once
+// the batch's owners are gone (only the chain's shares may remain), and again
+// after the node is gone (back where it started). Next to it,
+// bch::orphan_share_destroy_counter(), bumped once per share freed
 // unadopted. The sanitizer CI job runs with detect_leaks=0, so the counter, not
 // LeakSanitizer, sees a leak here; a double free still trips the sanitizer.
 //
@@ -62,6 +67,11 @@ uint256 H(uint64_t n) { return uint256(0x600000 + n); }
 std::uint64_t destroyed()
 {
     return bch::orphan_share_destroy_counter().load(std::memory_order_relaxed);
+}
+
+std::int64_t live()
+{
+    return bch::live_share_count().load(std::memory_order_relaxed);
 }
 
 class OwnNode : public bch::Legacy
@@ -135,97 +145,122 @@ bch::ShareType var(bch::MergedMiningShare* s)
 // [1]
 void DroppedBatchFreesItsShare()
 {
-    OwnNode node;
-    const auto before = destroyed();
+    const auto live0 = live();
     {
-        ExclusiveHolder hold(node);   // phase 2's try_to_lock fails: the deferred path
-        for (int i = 1; i <= 257; ++i)
+        OwnNode node;
+        const auto before = destroyed();
         {
-            bch::HandleSharesData d;
-            d.add(var(mk(H(i), H(i - 1))), {});
-            node.ingest(d);
+            ExclusiveHolder hold(node);   // phase 2's try_to_lock fails: the deferred path
+            for (int i = 1; i <= 257; ++i)
+            {
+                bch::HandleSharesData d;
+                d.add(var(mk(H(i), H(i - 1))), {});
+                node.ingest(d);
+            }
+            CHECK(node.pending_batches() == 256, "the cap holds 256 batches");
+            CHECK(destroyed() - before == 1, "the one dropped batch freed its share");
         }
-        CHECK(node.pending_batches() == 256, "the cap holds 256 batches");
-        CHECK(destroyed() - before == 1, "the one dropped batch freed its share");
+        CHECK(live() - live0 == 256, "alive: only the 256 queued batches' shares");
     }
-    // 256 queued batches are freed with the node (not counted here).
+    CHECK(live() == live0, "the queued batches are freed with the node");
 }
 
 // [2]
 void DuplicateIsFreedTheChainCopySurvives()
 {
-    OwnNode node;
-    auto* original = mk(H(20), H(0));
-    node.chain().add(original);
-    const auto before = destroyed();
+    const auto live0 = live();
     {
-        bch::HandleSharesData d;
-        d.add(var(mk(H(20), H(0))), {});   // same hash, another allocation
-        node.ingest(d);
+        OwnNode node;
+        auto* original = mk(H(20), H(0));
+        node.chain().add(original);
+        const auto before = destroyed();
+        {
+            bch::HandleSharesData d;
+            d.add(var(mk(H(20), H(0))), {});   // same hash, another allocation
+            node.ingest(d);
+        }
+        CHECK(destroyed() - before == 1, "the duplicate is freed");
+        CHECK(live() - live0 == 1, "alive: only the chain's copy");
+        REQUIRE(node.chain().contains(H(20)), "the chain keeps the share");
+        CHECK(node.chain_ptr(H(20)) == static_cast<const void*>(original),
+              "the chain still holds the ORIGINAL allocation");
+        CHECK(node.chain().get_share(H(20)).hash() == H(20), "and it reads intact");
     }
-    CHECK(destroyed() - before == 1, "the duplicate is freed");
-    REQUIRE(node.chain().contains(H(20)), "the chain keeps the share");
-    CHECK(node.chain_ptr(H(20)) == static_cast<const void*>(original),
-          "the chain still holds the ORIGINAL allocation");
-    CHECK(node.chain().get_share(H(20)).hash() == H(20), "and it reads intact");
+    CHECK(live() == live0, "nothing outlives its owners");
 }
 
 // [3]
 void PhaseOneFailureIsFreed()
 {
-    OwnNode node;
-    const auto before = destroyed();
+    const auto live0 = live();
     {
-        bch::HandleSharesData d;
-        auto* s = new bch::MergedMiningShare();   // null hash: phase 1 threw
-        REQUIRE(s->m_hash.IsNull(), "a default share has a null hash");
-        d.add(var(s), {});
-        node.ingest(d);
+        OwnNode node;
+        const auto before = destroyed();
+        {
+            bch::HandleSharesData d;
+            auto* s = new bch::MergedMiningShare();   // null hash: phase 1 threw
+            d.add(var(s), {});
+            CHECK(s->m_hash.IsNull(), "a default share has a null hash");
+            node.ingest(d);
+        }
+        CHECK(destroyed() - before == 1, "a share phase 2 skips is freed");
+        CHECK(live() == live0, "alive: nothing");
     }
-    CHECK(destroyed() - before == 1, "a share phase 2 skips is freed");
+    CHECK(live() == live0, "nothing outlives its owners");
 }
 
 // [4]
 void AdoptedShareIsNotFreed()
 {
-    OwnNode node;
-    auto* s = mk(H(40), H(0));
-    const auto before = destroyed();
+    const auto live0 = live();
     {
-        bch::HandleSharesData d;
-        d.add(var(s), {});
-        node.ingest(d);
+        OwnNode node;
+        auto* s = mk(H(40), H(0));
+        const auto before = destroyed();
+        {
+            bch::HandleSharesData d;
+            d.add(var(s), {});
+            node.ingest(d);
+        }
+        CHECK(destroyed() - before == 0, "the batch must not free a share the chain adopted");
+        CHECK(live() - live0 == 1, "alive: the adopted share");
+        REQUIRE(node.chain().contains(H(40)), "adopted");
+        CHECK(node.chain_ptr(H(40)) == static_cast<const void*>(s), "the chain holds that allocation");
+        CHECK(node.chain().get_share(H(40)).prev_hash() == H(0), "alive and intact");
     }
-    CHECK(destroyed() - before == 0, "the batch must not free a share the chain adopted");
-    REQUIRE(node.chain().contains(H(40)), "adopted");
-    CHECK(node.chain_ptr(H(40)) == static_cast<const void*>(s), "the chain holds that allocation");
-    CHECK(node.chain().get_share(H(40)).prev_hash() == H(0), "alive and intact");
+    CHECK(live() == live0, "the chain frees it with the node");
 }
 
 // [5]
 void SameHashPairInOneBatch()
 {
-    OwnNode node;
-    auto* a = mk(H(50), H(0));
-    auto* b = mk(H(50), H(0));
-    const auto before = destroyed();
+    const auto live0 = live();
     {
-        bch::HandleSharesData d;
-        d.add(var(a), {});
-        d.add(var(b), {});
-        node.ingest(d);
+        OwnNode node;
+        auto* a = mk(H(50), H(0));
+        auto* b = mk(H(50), H(0));
+        const auto before = destroyed();
+        {
+            bch::HandleSharesData d;
+            d.add(var(a), {});
+            d.add(var(b), {});
+            node.ingest(d);
+        }
+        CHECK(destroyed() - before == 1, "exactly the copy the chain did not take is freed");
+        CHECK(live() - live0 == 1, "alive: the adopted copy only");
+        REQUIRE(node.chain().contains(H(50)), "one copy adopted");
+        const void* kept = node.chain_ptr(H(50));
+        CHECK(kept == static_cast<const void*>(a) || kept == static_cast<const void*>(b),
+              "the chain holds one of the two allocations");
+        CHECK(node.chain().get_share(H(50)).hash() == H(50), "and it reads intact");
     }
-    CHECK(destroyed() - before == 1, "exactly the copy the chain did not take is freed");
-    REQUIRE(node.chain().contains(H(50)), "one copy adopted");
-    const void* kept = node.chain_ptr(H(50));
-    CHECK(kept == static_cast<const void*>(a) || kept == static_cast<const void*>(b),
-          "the chain holds one of the two allocations");
-    CHECK(node.chain().get_share(H(50)).hash() == H(50), "and it reads intact");
+    CHECK(live() == live0, "nothing outlives its owners");
 }
 
 // [6]
 void ReplyForAGoneRequestIsFreed()
 {
+    const auto live0 = live();
     OwnNode node;
     const auto before = destroyed();
     {
@@ -239,37 +274,44 @@ void ReplyForAGoneRequestIsFreed()
         node.got_share_reply(H(4242), reply);
     }
     CHECK(destroyed() - before == 2, "a reply whose request is gone frees its shares");
+    CHECK(live() == live0, "alive: nothing");
 }
 
 // [7]
 void DeferredBatchDrainedLater()
 {
-    OwnNode node;
-    auto* pre = mk(H(70), H(0));
-    node.chain().add(pre);
-    auto* fresh = mk(H(71), H(70));
-    const auto before = destroyed();
+    const auto live0 = live();
     {
-        ExclusiveHolder hold(node);
-        bch::HandleSharesData d;
-        d.add(var(mk(H(70), H(0))), {});   // duplicate
-        d.add(var(fresh), {});             // new
-        node.ingest(d);
-        CHECK(node.pending_batches() == 1, "queued while the lock is held");
-        CHECK(d.m_items.empty(), "the queued batch took the shares (moved-from is empty)");
-        hold.release();
-        node.drain();
+        OwnNode node;
+        auto* pre = mk(H(70), H(0));
+        node.chain().add(pre);
+        auto* fresh = mk(H(71), H(70));
+        const auto before = destroyed();
+        {
+            ExclusiveHolder hold(node);
+            bch::HandleSharesData d;
+            d.add(var(mk(H(70), H(0))), {});   // duplicate
+            d.add(var(fresh), {});             // new
+            node.ingest(d);
+            CHECK(node.pending_batches() == 1, "queued while the lock is held");
+            CHECK(d.m_items.empty(), "the queued batch took the shares (moved-from is empty)");
+            hold.release();
+            node.drain();
+        }
+        CHECK(node.pending_batches() == 0, "drained");
+        CHECK(destroyed() - before == 1, "the duplicate is freed once, the adopted share not at all");
+        CHECK(live() - live0 == 2, "alive: the chain's two shares");
+        REQUIRE(node.chain().contains(H(71)), "the new share is adopted");
+        CHECK(node.chain_ptr(H(71)) == static_cast<const void*>(fresh), "same allocation");
+        CHECK(node.chain_ptr(H(70)) == static_cast<const void*>(pre), "the chain's copy survives");
     }
-    CHECK(node.pending_batches() == 0, "drained");
-    CHECK(destroyed() - before == 1, "the duplicate is freed once, the adopted share not at all");
-    REQUIRE(node.chain().contains(H(71)), "the new share is adopted");
-    CHECK(node.chain_ptr(H(71)) == static_cast<const void*>(fresh), "same allocation");
-    CHECK(node.chain_ptr(H(70)) == static_cast<const void*>(pre), "the chain's copy survives");
+    CHECK(live() == live0, "nothing outlives its owners");
 }
 
 // [8]
 void MovedFromBatchHoldsNothing()
 {
+    const auto live0 = live();
     const auto before = destroyed();
     {
         bch::HandleSharesData a;
@@ -280,29 +322,36 @@ void MovedFromBatchHoldsNothing()
         c.add(var(mk(H(81), H(0))), {});
         c = std::move(b);   // frees c's own share, takes b's
         CHECK(destroyed() - before == 1, "move assignment frees what the target held");
+        CHECK(live() - live0 == 1, "alive: the one share c holds");
         CHECK(b.m_items.empty() && c.m_items.size() == 1, "move assignment hands the share over");
     }
     CHECK(destroyed() - before == 2, "each share freed exactly once");
+    CHECK(live() == live0, "nothing outlives its owners");
 }
 
 // [9]
 void MixedBatchLeavesOnlyChainMembers()
 {
-    OwnNode node;
-    node.chain().add(mk(H(90), H(0)));
-    const auto before = destroyed();
+    const auto live0 = live();
     {
-        bch::HandleSharesData d;
-        d.add(var(mk(H(90), H(0))), {});           // duplicate  -> freed
-        d.add(var(new bch::MergedMiningShare()), {}); // phase-1 failure -> freed
-        d.add(var(mk(H(91), H(90))), {});          // new -> adopted
-        d.add(var(mk(H(92), H(91))), {});          // new -> adopted
-        d.add(var(mk(H(92), H(91))), {});          // same hash again -> freed
-        node.ingest(d);
+        OwnNode node;
+        node.chain().add(mk(H(90), H(0)));
+        const auto before = destroyed();
+        {
+            bch::HandleSharesData d;
+            d.add(var(mk(H(90), H(0))), {});           // duplicate  -> freed
+            d.add(var(new bch::MergedMiningShare()), {}); // phase-1 failure -> freed
+            d.add(var(mk(H(91), H(90))), {});          // new -> adopted
+            d.add(var(mk(H(92), H(91))), {});          // new -> adopted
+            d.add(var(mk(H(92), H(91))), {});          // same hash again -> freed
+            node.ingest(d);
+        }
+        CHECK(destroyed() - before == 3, "three unadopted shares freed");
+        CHECK(live() - live0 == 3, "alive: the chain's three shares only");
+        CHECK(node.chain().size() == 3, "the chain holds 90, 91, 92");
+        CHECK(node.chain().contains(H(91)) && node.chain().contains(H(92)), "both new shares adopted");
     }
-    CHECK(destroyed() - before == 3, "three unadopted shares freed");
-    CHECK(node.chain().size() == 3, "the chain holds 90, 91, 92");
-    CHECK(node.chain().contains(H(91)) && node.chain().contains(H(92)), "both new shares adopted");
+    CHECK(live() == live0, "nothing outlives its owners");
 }
 
 std::string read_file(const char* path)

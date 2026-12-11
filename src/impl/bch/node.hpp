@@ -1141,6 +1141,10 @@ public:
     /// Periodic maintenance: eat stale heads, drop tails, then run_think().
     /// Matches p2pool's clean_tracker() (node.py:355-402).
     void clean_tracker();
+    /// clean_tracker step 5b: the raw-share size backstop. Each map that holds
+    /// more than m_max_raw_shares entries is cleared on its own. The caller
+    /// holds m_tracker_mutex exclusively.
+    void cap_raw_share_maps();
 
     /// Drain share batches queued while think() held the tracker mutex.
     /// Called on the IO thread after think() releases the lock.
