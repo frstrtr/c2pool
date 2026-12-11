@@ -451,32 +451,60 @@ TEST(DgbIngestLockDiscipline, ABatchIsAddedWholeUnderTheTrackerLock)
         batch.add(var(mk(H(i), i == 1 ? uint256() : H(i - 1), static_cast<uint32_t>(i))), {});
 
     std::atomic<bool> done{false};
-    std::vector<size_t> seen;
+    std::atomic<size_t> holds{0};  // times the other thread held the lock
+    std::atomic<size_t> missed{0}; // times it found the lock held (by phase 2)
+    std::vector<size_t> seen;      // the chain size at each hold (read after join)
     std::thread compute([&] {
         while (!done.load()) {
             {
                 std::unique_lock<std::shared_mutex> l(node.m_tracker_mutex, std::try_to_lock);
-                if (l.owns_lock())
+                if (l.owns_lock()) {
                     seen.push_back(node.m_tracker.chain.size());
+                    holds.fetch_add(1);
+                } else {
+                    missed.fetch_add(1);
+                }
             }
             std::this_thread::yield();
         }
     });
+    // Waits until the other thread has held the lock once more than `n`
+    // times; false after 10 s.
+    const auto held_after = [&](size_t n) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (holds.load() <= n) {
+            if (std::chrono::steady_clock::now() > deadline)
+                return false;
+            std::this_thread::yield();
+        }
+        return true;
+    };
+    // The other thread is running and has held the lock before the batch
+    // starts. It keeps trying while the batch is added, unless the host does
+    // not schedule it then: such a run checks no instant inside the batch
+    // (`missed` in the message below says how often it found phase 2 holding).
+    const bool started = held_after(0);
     // Phase 2 on this thread (the IO thread); a batch deferred because the
     // other thread held the lock at that instant is taken back and retried.
-    for (int tries = 0; tries < 10000; ++tries) {
+    for (int tries = 0; started && tries < 10000; ++tries) {
         node.processing_shares_phase2(batch, NetService{});
         if (node.m_pending_adds.empty())
             break;
         batch = std::move(*node.m_pending_adds.back().data);
         node.m_pending_adds.pop_back();
     }
+    // And it holds the lock once after the batch.
+    const bool after = started && held_after(holds.load());
     done.store(true);
     compute.join();
+    ASSERT_TRUE(started) << "the other thread never took the tracker lock";
+    ASSERT_TRUE(after) << "the other thread did not take the tracker lock after the batch";
 
     ASSERT_TRUE(node.m_pending_adds.empty()) << "the batch was never admitted";
     ASSERT_EQ(node.m_tracker.chain.size(), N);
     ASSERT_FALSE(seen.empty());
+    EXPECT_EQ(seen.front(), 0u) << "the first hold was not before the batch";
+    EXPECT_EQ(seen.back(), N) << "the last hold was not after the batch";
     size_t partial = 0, example = 0;
     for (size_t n : seen)
         if (n != 0 && n != N) {
@@ -484,7 +512,8 @@ TEST(DgbIngestLockDiscipline, ABatchIsAddedWholeUnderTheTrackerLock)
             example = n;
         }
     EXPECT_EQ(partial, 0u) << "the other thread held the tracker lock with " << example << " of the "
-                           << N << " shares added (" << partial << " of " << seen.size() << " holds)";
+                           << N << " shares added (" << partial << " of " << seen.size()
+                           << " holds; found it held " << missed.load() << " times)";
 }
 
 // (2) With the tracker free, download_shares builds its stops and sends the
