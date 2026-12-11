@@ -134,18 +134,19 @@ btc::HandleSharesData batch_of(btc::MergedMiningShare* s, std::size_t raw_bytes 
 // shape of a think()/clean cycle in flight — so phase 2's try-lock fails.
 struct LockHolder
 {
+    std::promise<void> held_p;      // members: both outlive the thread (joined below)
     std::promise<void> release_p;
     std::thread t;
     explicit LockHolder(std::shared_mutex& m)
     {
-        std::promise<void> held;
-        auto rel = release_p.get_future().share();
-        t = std::thread([&m, &held, rel] {
+        auto held = held_p.get_future();
+        auto rel = release_p.get_future();
+        t = std::thread([&m, this, rel = std::move(rel)]() mutable {
             std::unique_lock<std::shared_mutex> lk(m);
-            held.set_value();
+            held_p.set_value();
             rel.wait();
         });
-        held.get_future().wait();
+        held.wait();
     }
     void release()
     {
