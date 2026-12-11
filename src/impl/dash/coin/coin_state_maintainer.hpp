@@ -3753,6 +3753,9 @@ private:
             m_cl_pending_valid = true;
             m_cl_pending_hash  = at_hash;
             m_cl_pending_cbtx  = observed;
+            LOG_INFO << "[CL] tip cbTx ChainLock h=" << observed.nHeight << " "
+                     << at_hash.GetHex().substr(0, 16)
+                     << " HELD above the serve tip h=" << m_prev_height;
             return;
         }
         write_chain_committed_chainlock(observed);
@@ -4549,7 +4552,8 @@ private:
         m_cp_pending_height  = at_height;
         if (hold) {
             LOG_INFO
-                << "[CREDITPOOL] derived h=" << at_height
+                << "[CREDITPOOL] derived h=" << at_height << " "
+                << at_hash.GetHex().substr(0, 16)
                 << " HELD above the serve tip h=" << m_prev_height
                 << " — publishing at the serve tip (dashd derives the pool at"
                    " pindexPrev; the template building on h=" << m_prev_height
@@ -4628,6 +4632,9 @@ private:
         m_state.set_credit_pool(m_cp_pending_balance, m_cp_pending_hash,
                                 m_cp_pending_height);
         m_cp_pending_valid = false;
+        LOG_INFO << "[CREDITPOOL] held h=" << at_height << " "
+                 << at_hash.GetHex().substr(0, 16)
+                 << " published at the promotion";
     }
 
     /// The block-committed ChainLock counterpart of publish_held_credit_pool_at,
@@ -4642,6 +4649,9 @@ private:
             return;
         m_cl_pending_valid = false;
         write_chain_committed_chainlock(m_cl_pending_cbtx);
+        LOG_INFO << "[CL] held tip cbTx ChainLock h=" << at_height << " "
+                 << at_hash.GetHex().substr(0, 16)
+                 << " published at the promotion";
     }
 
     /// Drop a held block-committed ChainLock: on both rollback paths, beside
