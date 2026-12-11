@@ -231,6 +231,9 @@ if (BUILD_TESTING)
     # arm (xmr_node: the RPC bodies).
     find_package(Threads REQUIRED)
     target_link_libraries(v37_xmr_pathb_node_kat PRIVATE xmr_node Threads::Threads)
+    # mdscreen reads the main program's source for the kept display (no KAT runs the binary's serve loop).
+    target_compile_definitions(v37_xmr_pathb_node_kat PRIVATE
+            V37_MAIN_SRC="${CMAKE_SOURCE_DIR}/src/c2pool/v37/main_v37_xmr.cpp")
     # v37_xmr_pathb_node_join_kat drives a restarted joined node through the relay node as well.
     target_link_libraries(v37_xmr_pathb_node_join_kat PRIVATE Threads::Threads)
     # v37_xmr_pathb_ref_identity_kat runs relay nodes in manual mode.

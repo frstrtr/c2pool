@@ -420,7 +420,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -24776,8 +24778,37 @@ void md_screen(const std::string& k) {
           tag + ": P_r held again, no tick run: the next own share on the same job is placed (the mark ends nothing and "
                 "withdraws nothing)");
 }
+// The kept display, read as text in the main program's source (no KAT runs its serve loop): the template step's arm
+// sets the display flag template_kept on NoTemplate and on a Defer on a median row, and the template line prints
+// "kept", not "none", while the held template is served.
+#ifndef V37_MAIN_SRC
+#error "V37_MAIN_SRC must name src/c2pool/v37/main_v37_xmr.cpp"
+#endif
+bool md_text_follows(const std::string& text, const std::string& a, const std::string& b) {
+    const std::size_t i = text.find(a);
+    if (i == std::string::npos) return false;
+    std::size_t j = i + a.size();
+    while (j < text.size() && (text[j] == ' ' || text[j] == '\n' || text[j] == '\r' || text[j] == '\t')) ++j;
+    return text.compare(j, b.size(), b) == 0;
+}
+void md_kept_display_pin() {
+    std::ifstream in(V37_MAIN_SRC, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::string arm_a = "} else if (t.status == pb::TemplateStatus::NoTemplate ||";
+    const std::string arm_b = "(t.status == pb::TemplateStatus::Defer && t.fetch_cause.has_value())) {";
+    const bool arm = md_text_follows(text, arm_a, arm_b) && md_text_follows(text, arm_b, "template_kept = jobs.has_template();");
+    const bool line =
+            text.find("const bool kept_now = tstatus != pb::TemplateStatus::Ok && template_kept && jobs.has_template();")
+                    != std::string::npos
+            && text.find("kept_now ? \"kept\" : \"none\"") != std::string::npos;
+    std::printf("  mdscreen (kept display): source bytes %zu; keep arm %d; template line %d\n", text.size(), arm ? 1 : 0,
+                line ? 1 : 0);
+    check(arm, "mdscreen (kept display): the template step sets the kept flag on NoTemplate and on a Defer on a median row");
+    check(line, "mdscreen (kept display): the template line prints kept, not none, while the held template is served");
+}
 void mdscreen() {
     for (const char* k : {"40a", "40b", "40c", "40d", "40e", "40f", "35a", "35c", "35d"}) md_screen(k);
+    md_kept_display_pin();
 }
 
 // mdkeptc2 (carried kept values keyed by the own share's frame). (1) Rows held; the Monero tip at
