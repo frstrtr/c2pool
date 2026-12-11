@@ -40,6 +40,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         gentx_unpack_test.cpp
         header_source_step_test.cpp
         idle_progress_gate_test.cpp
+        ingest_ownership_test.cpp   # inbound share objects and wire bytes follow the sharechain
         io_tracker_reads_test.cpp
         think_slot_test.cpp
         known_txs_retention_test.cpp
