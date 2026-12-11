@@ -417,7 +417,7 @@ TEST_F(LtcRatchetRecount, ARestartKeepsTheSavedCountAndCountsNothingOnItsFirstCa
     const auto file = dir.path / "ratchet.json";
     {
         std::ofstream f(file);
-        f << R"({"state":"activated","activated_height":400,"confirm_count":37})";
+        f << R"({"state":"activated","activated_height":400,"confirm_count":37,"min_distinct_origins":2})";
     }
     Rig r(file.string());
     ASSERT_EQ(r.ar.state(), RatchetState::ACTIVATED);
@@ -614,7 +614,7 @@ TEST_F(LtcRatchetRecount, LastPairBeforeTheFirstStep)
         const auto file = dir.path / (state + ".json");
         {
             std::ofstream f(file);
-            f << R"({"state":")" << state << R"(","activated_height":400,"confirm_count":5})";
+            f << R"({"state":")" << state << R"(","activated_height":400,"confirm_count":5,"min_distinct_origins":2})";
         }
         AutoRatchet ar(file.string(), TARGET);
         EXPECT_EQ(ar.last_pair(), want) << state;
