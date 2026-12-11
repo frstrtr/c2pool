@@ -206,9 +206,9 @@ void NodeImpl::disconnect_ip(const std::string& ip)
     for (const auto& [service, peer] : m_connections)
         if (service.address() == ip)
             to_close.push_back(service);
-    // error(), not close_connection(): error() also drops the peer's nonce
-    // entry from m_peers, so a reconnect after the ban expires is not refused
-    // as a duplicate, and it cancels the peer's pending share requests.
+    // error() logs the reason. Like close_connection() it drops the peer's
+    // nonce entry from m_peers, so a reconnect after the ban expires is not
+    // refused as a duplicate, and it cancels the peer's pending share requests.
     for (const auto& service : to_close)
         error("misbehaviour score crossed the ban threshold", service);
     for (auto it = m_pending_outbound.begin(); it != m_pending_outbound.end(); )
@@ -495,7 +495,7 @@ void NodeImpl::load_persisted_shares()
             std::memcpy(&ver, data.data(), 8);
             chain::RawShare rshare(ver, PackStream(
                 std::vector<unsigned char>(data.begin() + 8, data.end())));
-            auto share = dash::load_share(rshare, NetService{"database", 0});
+            auto share = dash::load_share(rshare, dash::restored_share_origin());
             // A row of a type this chain does not admit is skipped, never
             // inserted (invariant; the version-keyed subdir already keeps
             // other-type rows out of this store).

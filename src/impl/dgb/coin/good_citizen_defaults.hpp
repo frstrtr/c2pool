@@ -14,41 +14,39 @@
 /// include the valid, fee-paying mempool set, filling the block.
 ///
 /// == THE TWO LEVERS =========================================================
-///   embedded_utxo      — arms the embedded UTXO fee-proof lane (this PR, S1):
-///                        open the UTXO view, fee-prove each relayed tx against
-///                        it, so make_mempool_tx_source can select fee_known txs
-///                        into a FEE-BEARING GBT template. Without it no tx ever
-///                        fee-proves (fee_known=false) and the template stays
-///                        coinbase-only — the exact behaviour before this lane.
-///   serve_mempool_txs  — RESERVED for the reward-critical S2 follow-on: commit
-///                        the selected set into the actually-mined stratum job
-///                        (merkle branches + BIP141 witness commitment + fold
-///                        fees into the connection coinbase). Until S2 lands the
-///                        won block is coinbase-only + subsidy-only by
-///                        construction (won_block_serialize fail-closes when the
-///                        job carries no merkle branches), so this lever is inert
-///                        here. It is carried in the struct so the resolver's
-///                        contract does not change shape when S2 wires it.
+///   embedded_utxo      — S1, --embedded-serve-mempool-txs (settings key
+///                        embedded.serve_mempool_txs): open the UTXO view and
+///                        fee-prove each relayed tx against it;
+///                        make_mempool_tx_source selects fee_known txs into
+///                        a FEE-BEARING GBT template. Without it no tx
+///                        fee-proves (fee_known=false) and the template is
+///                        coinbase-only.
+///   serve_mempool_body — S2, --embedded-serve-mempool-body (settings key
+///                        embedded.serve_mempool_body): the stratum jobs carry
+///                        the fee-proven mempool body (main_dgb:
+///                        DGBWorkSource::set_serve_mempool_txs): its txs under
+///                        the job's merkle branches, their fees in the
+///                        connection coinbase, and a block whose coinbase
+///                        carries no witness commitment keeps only the txs
+///                        before the first witness one. Each flag arms its own
+///                        lever only: a node that already passes
+///                        --embedded-serve-mempool-txs keeps S2 off.
 ///
-/// == DEFAULT (S1) ===========================================================
+/// == DEFAULT ================================================================
 /// embedded_utxo defaults ON (good-citizen): a DGB node opens the UTXO view and
 /// fee-proves the relayed mempool by default, so its advisory GBT template is
 /// fee-bearing rather than coinbase-only — matching digibyted's CreateNewBlock.
-/// An explicit --embedded-serve-mempool-txs=false opts out. serve_mempool_txs
-/// (the S2 job-commit lever) stays default OFF: until S2 wires the merkle/
-/// witness/fee-fold into the mined block it is inert (won_block_serialize
-/// fail-closes on a merkle-less job), so defaulting it on would change nothing
-/// and is deferred. REWARD SAFETY (below) is unchanged: arming embedded_utxo
-/// only makes fees COMPUTABLE for the advisory template; the connection
-/// coinbase stays subsidy-only and the won-block merkle stays coinbase-only.
+/// An explicit --embedded-serve-mempool-txs=false opts out. serve_mempool_body
+/// defaults OFF: only an explicit --embedded-serve-mempool-body (or the
+/// settings key set to true) arms it.
 ///
 /// == REWARD SAFETY ==========================================================
-/// Arming embedded_utxo only makes fees COMPUTABLE for the advisory GBT
-/// template. It does NOT touch the connection coinbase (subsidy-only) or the
-/// won-block merkle (coinbase-only, fail-closed) — those are S2. Selection
-/// admits only fee_known txs against the spent-aware view (never overstated),
-/// so the worst case of a stale view is an advisory template with a wrong fee
-/// number, never an invalid block.
+/// embedded_utxo alone only makes fees COMPUTABLE for the advisory GBT
+/// template: the connection coinbase stays subsidy-only and the won block
+/// coinbase-only. serve_mempool_body changes the mined block: it needs the
+/// fee-proof lane behind it (the resolver clamps it off without), and the
+/// body admits only txs whose fee is proven against the view at the tip and
+/// that the announce quorum accepts (not wired yet: it refuses every tx).
 
 namespace dgb {
 namespace coin {
@@ -63,40 +61,36 @@ struct TxServeLever {
 
 /// The levers the resolver governs (see header comment).
 struct TxServeLevers {
-    TxServeLever embedded_utxo;      // S1: fee-proof lane (this PR)
-    TxServeLever serve_mempool_txs;  // S2: commit into the mined block (reserved)
+    TxServeLever embedded_utxo;       // S1: fee-proof lane (--embedded-serve-mempool-txs)
+    TxServeLever serve_mempool_body;  // S2: the mempool body in stratum jobs (--embedded-serve-mempool-body)
 };
 
 /// The resolved posture.
 struct TxServePosture {
-    bool arm_embedded_utxo{false};   // open UTXO view + fee-prove relayed txs
-    bool arm_serve_mempool_txs{false};
+    bool arm_embedded_utxo{false};       // open UTXO view + fee-prove relayed txs
+    bool arm_serve_mempool_body{false};  // stratum jobs carry the mempool body
 };
 
 /// Pure resolver.
 ///
 /// The two levers carry SEPARATE good-citizen defaults:
-///   `embedded_utxo_default_on`     — the default for the S1 fee-proof lane.
-///                                    S1 (this lane) passes it TRUE: a
-///                                    daemonless DGB node serves the fee-paying
-///                                    mempool by default, matching digibyted's
-///                                    CreateNewBlock (good citizen). An explicit
-///                                    --embedded-serve-mempool-txs=false opts out.
-///   `serve_mempool_txs_default_on` — the default for the S2 job-commit lever.
-///                                    It defaults FALSE and stays opt-out until
-///                                    S2 wires the merkle/witness/fee-fold into
-///                                    the actually-mined block; arming it before
-///                                    then would be inert anyway (won_block_
-///                                    serialize fail-closes on a job with no
-///                                    merkle branches). Callers keep the default
-///                                    (omit the argument) until S2.
+///   `embedded_utxo_default_on`      — the default for the S1 fee-proof lane.
+///                                     main_dgb passes it TRUE: a daemonless
+///                                     DGB node serves the fee-paying mempool
+///                                     by default, matching digibyted's
+///                                     CreateNewBlock (good citizen). An
+///                                     explicit --embedded-serve-mempool-txs=false
+///                                     opts out.
+///   `serve_mempool_body_default_on` — the default for the S2 lever. main_dgb
+///                                     passes it FALSE: only an explicit
+///                                     --embedded-serve-mempool-body arms it.
 ///
-/// An explicit ON always wins; an explicit OFF always wins. serve_mempool_txs
-/// can never be armed without embedded_utxo (a fee-bearing commit requires
+/// An explicit ON always wins; an explicit OFF always wins. serve_mempool_body
+/// can never be armed without embedded_utxo (a fee-bearing job needs
 /// fee-proved txs behind it), so the resolver clamps it.
 inline TxServePosture resolve_tx_serve_posture(const TxServeLevers& levers,
                                                bool embedded_utxo_default_on,
-                                               bool serve_mempool_txs_default_on = false)
+                                               bool serve_mempool_body_default_on = false)
 {
     auto resolve = [](const TxServeLever& l, bool default_on) -> bool {
         if (l.explicit_off) return false;   // explicit opt-out wins
@@ -105,11 +99,11 @@ inline TxServePosture resolve_tx_serve_posture(const TxServeLevers& levers,
     };
 
     TxServePosture out;
-    out.arm_embedded_utxo     = resolve(levers.embedded_utxo, embedded_utxo_default_on);
-    out.arm_serve_mempool_txs = resolve(levers.serve_mempool_txs, serve_mempool_txs_default_on);
-    // Clamp: no fee-bearing commit without the fee-proof lane behind it.
+    out.arm_embedded_utxo      = resolve(levers.embedded_utxo, embedded_utxo_default_on);
+    out.arm_serve_mempool_body = resolve(levers.serve_mempool_body, serve_mempool_body_default_on);
+    // Clamp: no fee-bearing job without the fee-proof lane behind it.
     if (!out.arm_embedded_utxo)
-        out.arm_serve_mempool_txs = false;
+        out.arm_serve_mempool_body = false;
     return out;
 }
 

@@ -255,6 +255,11 @@ struct Formatter
 
 using ShareType = chain::ShareVariants<Formatter, Share, NewShare, SegwitMiningShare, PaddingBugfixShare, MergedMiningShare>;
 
+// The peer_addr of a share reloaded from LevelDB at startup (node.cpp): no
+// reception origin is stored, so a restored share names neither this node
+// nor the peer that relayed it.
+inline NetService restored_share_origin() { return NetService{"database", 0}; }
+
 inline ShareType load_share(chain::RawShare& rshare, NetService peer_addr)
 {
     auto stream = rshare.contents.as_stream();

@@ -287,7 +287,7 @@ target_link_libraries(bip110_multiminer_pplns_kat
 add_test(NAME bip110_multiminer_pplns_kat COMMAND bip110_multiminer_pplns_kat)
 
 # bip110_current_payouts_kat: the /current_payouts DASHBOARD-SEAM KAT (M3). The live
-# "Current Payouts" card showed 0.0000/empty on contabo despite 196+ shares because
+# "Current Payouts" card showed 0.0000/empty on a live node despite 196+ shares because
 # rest_current_payouts() (web_server.cpp:2408) had all three of its sources dead on
 # this lane. main_bip110 now wires the #939 direct seam via current_payouts_report,
 # which walks the SAME ShareTracker::get_expected_payouts SSOT the coinbase is minted
@@ -322,7 +322,7 @@ add_test(NAME bip110_current_payouts_kat COMMAND bip110_current_payouts_kat)
 
 # bip110_sharechain_window_kat: the /sharechain/window DASHBOARD-SEAM KAT (M3). The
 # sharechain-transparency EXPLORER was empty and the "Current Payouts" card's V36?
-# column blank on contabo despite a live 197+ share chain because
+# column blank on a live node despite a live 197+ share chain because
 # MiningInterface::m_sharechain_window_fn was UNWIRED on this lane (rest_sharechain_
 # window served the {shares:[]} stub). main_bip110 now wires it via
 # sharechain_window_report, which walks the SAME tallest-chain PPLNS window the
@@ -356,7 +356,7 @@ target_link_libraries(bip110_sharechain_window_kat
 add_test(NAME bip110_sharechain_window_kat COMMAND bip110_sharechain_window_kat)
 
 # bip110_share_detail_kat: the GET /web/share/<hash> DETAIL-DOCUMENT KAT (M3, DASH
-# parity). The individual share page (share.html) hung on "Loading" on contabo
+# parity). The individual share page (share.html) hung on "Loading" on a live node
 # because the /web/share handler served a REDUCED 12-key flat object with NO
 # parent/far_parent/type_name/children; renderShare reads share.parent.substr(-8)
 # -> TypeError on undefined -> abort -> stuck. main_bip110 now builds the RICH
@@ -397,7 +397,7 @@ add_test(NAME bip110_share_detail_kat COMMAND bip110_share_detail_kat)
 # The other bip110 KATs exercise the MINT / consensus math; NONE exercised the live
 # SERVE template + the [BIP110-WS] pre-serve reward-safety XCHECK that build_
 # connection_coinbase runs before serving a job. That gap hid a flag-ON regression
-# caught LIVE on contabo (every notify: "XCHECK FAILED — refusing to serve populated
+# caught on a live node (every notify: "XCHECK FAILED — refusing to serve populated
 # template ... job suppressed" => NO work served with --bip110-sharechain ON). Root
 # cause: XCHECK sub-check (e) recomputed the coinbase witness commitment with a
 # HARDCODED 32-zero reserved value, so it rejected the flag-ON coinbase whose
@@ -542,6 +542,9 @@ add_executable(bip110_peer_info_snapshot_kat
     test/bip110_listen_port_guard_kat.cpp
     test/bip110_one_link_per_peer_kat.cpp   # one link per peer node (shared KAT)
     test/bip110_known_txs_cap_kat.cpp       # the m_known_txs cap on the live clean pass
+    test/bip110_version_gate_kat.cpp        # share-version transition (core rule)
+    test/bip110_best_share_lock_kat.cpp     # best_share_hash reader discipline
+    test/bip110_think_slot_kat.cpp          # think slot: released only by its cycle
     node.cpp
     protocol_actual.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c

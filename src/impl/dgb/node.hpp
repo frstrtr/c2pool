@@ -318,6 +318,8 @@ public:
         TrackerReadGuard& operator=(TrackerReadGuard&&) = default;
 
         explicit operator bool() const { return ok_; }
+        /// Held (or on the compute thread) and over `t`.
+        bool guards(const ShareTracker& t) const { return ok_ && &tracker_ == &t; }
         ShareTracker& operator*()  { return tracker_; }
         ShareTracker* operator->() { return &tracker_; }
     };
@@ -421,10 +423,59 @@ public:
 
     /// Start downloading shares from a peer, beginning at `target_hash`.
     /// Recursively fetches parents until the chain is connected or CHAIN_LENGTH reached.
-    void download_shares(peer_ptr peer, const uint256& target_hash);
+    /// Returns false only when the request was abandoned because the tracker
+    /// was busy (no stops could be built); true otherwise. A target the chain
+    /// already holds is not requested.
+    bool download_shares(peer_ptr peer, const uint256& target_hash);
+
+    /// The best share a peer names in its version message: downloaded when
+    /// the chain does not have it, otherwise think() runs again. The chain is
+    /// read only under the tracker guard, released before either call. While
+    /// the tracker is busy the check is parked (defer_tracker_busy) and run
+    /// again in the next IO phase of think() or clean_tracker(). IO thread.
+    void check_version_best_share(std::weak_ptr<peer_t> peer, const uint256& best);
+
+    /// Asks for `hash` (download_shares); when its stops build finds the
+    /// tracker busy, parks it for the next IO phase instead, with `seq`
+    /// passed on to defer_tracker_busy. IO thread; call it with no tracker
+    /// guard held.
+    void request_or_park(std::weak_ptr<peer_t> peer, const uint256& hash, uint64_t seq = 0);
+
+    /// Parks `hash`, named by `peer`, after the tracker lock was busy, and
+    /// counts it (m_download_busy_deferrals). One entry per hash. A peer
+    /// naming a parked hash again takes the entry over only when the peer it
+    /// waited on has gone, so a later namer leaving does not end a check an
+    /// earlier, still connected namer is waiting on. Age: seq 0 is a new
+    /// naming, which makes the entry the newest (a hash named again stays
+    /// young); a re-park from the drain passes the entry's seq and keeps its
+    /// age. At kDownloadRetryPendingCap entries room comes first from entries
+    /// whose peer has gone (counted in m_download_retry_peer_gone), and only
+    /// then from the oldest live entry (counted in m_download_retry_dropped).
+    /// IO thread.
+    void defer_tracker_busy(const uint256& hash, std::weak_ptr<peer_t> peer, uint64_t seq = 0);
+
+    /// The IO phase of think() and clean_tracker(): runs the parked checks
+    /// again. An entry whose peer has gone is dropped and counted
+    /// (m_download_retry_peer_gone). With no peers the queue is kept. One
+    /// shared try-lock reads the chain for all entries and is released before
+    /// any request; busy: counted, every entry kept. Free: a hash the chain
+    /// holds is done; any other is asked for again (request_or_park), and a
+    /// busy stops build parks it again with the age it had. While parked, a
+    /// check leaves the queue only when its peer leaves or the cap drops it,
+    /// both counted; once asked for, it ends (download_shares' own outcome:
+    /// sent, already in flight, or a hash given up after MAX_EMPTY_RETRIES
+    /// empty replies). IO thread.
+    void run_download_retries();
 
     /// Return the hash of our tallest chain head, or uint256::ZERO if empty.
     uint256 best_share_hash();
+
+    /// The node's best for a caller that holds `held` (any thread): think()'s
+    /// best when it is verified, else the best verified head by work, else
+    /// ZERO. It reads only state written under the exclusive tracker lock (not
+    /// the peer set). A guard that is not held, or is not over this node's
+    /// tracker, gives ZERO.
+    uint256 best_share_hash(const TrackerReadGuard& held);
 
     /// Phase 1c: whale-departure recovery state, published by run_think()'s
     /// detect() call under the tracker lock. Non-consensus -- only affects what
@@ -620,6 +671,10 @@ public:
     /// Triggers immediate work update for all stratum miners.
     void set_on_best_share_changed(std::function<void()> fn) { m_on_best_share_changed = std::move(fn); }
 
+    /// Called in the IO phase of every clean pass (IO thread, no tracker lock
+    /// held), with whether that pass dropped tails. Single slot.
+    void set_on_clean_pass(std::function<void(bool)> fn) { m_on_clean_pass = std::move(fn); }
+
     /// Callback to get local hashrate from stratum server (H/s)
     void set_local_hashrate_fn(std::function<double()> fn) { m_local_hashrate_fn = std::move(fn); }
 
@@ -675,6 +730,7 @@ protected:
     uint64_t m_forgiveness_passes = 0;
     std::function<void(const uint256&)> m_on_bestblock;
     std::function<void()> m_on_best_share_changed;
+    std::function<void(bool)> m_on_clean_pass;
     std::function<double()> m_local_hashrate_fn;
     std::function<LocalRateStats()> m_local_rate_stats_fn;
     std::function<std::vector<std::pair<std::string, uint64_t>>()> m_current_pplns_fn;
@@ -700,6 +756,27 @@ protected:
     // Download requests abandoned because the tracker was busy when their
     // stops were built (download_shares).
     std::atomic<uint64_t> m_stops_lock_busy{0};
+    // Download requests not sent because the chain already held the target
+    // when the stops were built (download_shares).
+    std::atomic<uint64_t> m_download_target_held{0};
+
+    // Version-message best shares whose check found the tracker lock busy,
+    // keyed by hash, each with the peer it waits on; run again in the next
+    // IO phase of think() / clean_tracker() (run_download_retries). At most
+    // kDownloadRetryPendingCap entries; IO thread only.
+    struct ParkedCheck {
+        std::weak_ptr<peer_t> peer;
+        uint64_t seq = 0;   // age: the lowest is the oldest (see defer_tracker_busy)
+    };
+    std::map<uint256, ParkedCheck> m_download_retry_pending;
+    uint64_t m_download_retry_seq = 0;
+    static constexpr std::size_t kDownloadRetryPendingCap = 256;
+    // Parks (each one counts, a peer naming a parked hash again included) and
+    // drains that found the tracker busy.
+    std::atomic<uint64_t> m_download_busy_deferrals{0};
+    // Entries the cap dropped (the oldest), and entries whose peer had gone.
+    std::atomic<uint64_t> m_download_retry_dropped{0};
+    std::atomic<uint64_t> m_download_retry_peer_gone{0};
 
     // The head advertised_best_share() last read under the tracker lock; what
     // it advertises while the tracker is busy.
@@ -752,6 +829,9 @@ protected:
 
     // Cached best share hash from the most recent think() cycle
     uint256 m_best_share_hash;
+    // The verified head with the most work, or ZERO (no verified chain).
+    // Caller holds the tracker guard.
+    uint256 best_verified_head_by_work();
 
     // ── Restart-reorg supersede hint (see share_tracker.hpp SupersedeHint) ──
     // From the last think()/clean cycle; used by clean_tracker() to exempt the
