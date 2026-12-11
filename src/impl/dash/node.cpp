@@ -243,6 +243,12 @@ void NodeImpl::add_verified_shares(HandleSharesData& data, NetService addr)
                 LOG_WARNING << "[ASYNC-DEFER] add_verified_shares: pending queue full ("
                             << MAX_PENDING_ADDS << ") — dropping batch from "
                             << addr.to_string();
+                // None of the batch was adopted: free its shares
+                // (unadopted_shares.hpp).
+                m_unadopted_shares_freed.fetch_add(
+                    free_unadopted_shares(data.m_items), std::memory_order_relaxed);
+                data.m_raw_items.clear();
+                data.m_txs.clear();
             }
             return;
         }
