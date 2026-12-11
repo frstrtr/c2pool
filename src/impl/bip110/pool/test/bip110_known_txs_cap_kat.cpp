@@ -10,8 +10,10 @@
 //       sidecar in step, the newest txs kept;
 //   [2] under the cap a pass evicts nothing;
 //   [3] control: the same stream without a pass grows past the cap;
-//   [4] node.cpp: clean_tracker() calls evict_known_txs_io_phase() inside its
-//       IO-phase post (after `boost::asio::post(*m_context`);
+//   [4] main_bip110.cpp: the live 5 s tick calls clean_tracker(); node.cpp:
+//       clean_tracker() calls evict_known_txs_io_phase() inside its IO-phase
+//       post (after `boost::asio::post(*m_context`). Code lines only, so a
+//       call that is commented out does not count;
 //   [5] node.cpp: evict_known_txs_io_phase() applies m_max_known_txs with the
 //       template window, inside a try;
 //   [6] node.cpp: prune_shares() holds no evictor;
@@ -27,7 +29,10 @@
 //   [9] the template window: its txs count toward neither the cap nor the
 //       eviction; a learned tx the window also holds stays; the order list
 //       stays within 2 x the cache + 1024 when the window rotates learned
-//       txs out behind an old learned tx.
+//       txs out behind an old learned tx;
+//  [10] control on a real node: with no cap pass the remember_tx handler
+//       stores past the cap; one IO-phase pass brings the peer-learned txs
+//       back to the cap.
 //
 // Rides bip110_peer_info_snapshot_kat (BIP110_POOL_NODE_SRC); its main() calls
 // run_bip110_known_txs_cap_checks().
@@ -139,6 +144,26 @@ std::string strip_line_comments(const std::string& s)
             continue;
         }
         out.push_back(s[i]);
+    }
+    return out;
+}
+
+// Code lines only: block and line comments taken out, so a call or a check
+// that is commented out does not count.
+std::string code_only(const std::string& src)
+{
+    std::string out;
+    out.reserve(src.size());
+    for (std::size_t i = 0; i < src.size();) {
+        if (src.compare(i, 2, "/*") == 0) {
+            const std::size_t end = src.find("*/", i + 2);
+            i = (end == std::string::npos) ? src.size() : end + 2;
+        } else if (src.compare(i, 2, "//") == 0) {
+            const std::size_t end = src.find('\n', i);
+            i = (end == std::string::npos) ? src.size() : end;
+        } else {
+            out += src[i++];
+        }
     }
     return out;
 }
@@ -286,16 +311,20 @@ int run_bip110_known_txs_cap_checks()
                 known.size() == static_cast<std::size_t>(kShares) * kTxsPerShare);
     }
     const std::string src = node_src();
+    const std::string code = code_only(src);
     kexpect("[4..6] node.cpp readable", !src.empty());
     {
-        const std::string body = function_body(src, "void NodeImpl::clean_tracker()");
+        const std::string main_code = code_only(pool_src("../../../c2pool/main_bip110.cpp"));
+        kexpect("[4] main_bip110: the live 5 s tick calls clean_tracker() (code lines only)",
+                count_of(main_code, "scn->clean_tracker();") == 1);
+        const std::string body = function_body(code, "void NodeImpl::clean_tracker()");
         const auto io_post = body.find("boost::asio::post(*m_context");
         const auto call = body.find("evict_known_txs_io_phase();");
-        kexpect("[4] clean_tracker() calls evict_known_txs_io_phase() inside its IO-phase post",
+        kexpect("[4] clean_tracker() calls evict_known_txs_io_phase() inside its IO-phase post (code lines only)",
                 !body.empty() && io_post != std::string::npos && call != std::string::npos && call > io_post);
     }
     {
-        const std::string body = function_body(src, "void NodeImpl::evict_known_txs_io_phase()");
+        const std::string body = function_body(code, "void NodeImpl::evict_known_txs_io_phase()");
         kexpect("[5] evict_known_txs_io_phase() applies m_max_known_txs with the template window",
                 body.find("bip110::pool::enforce_known_txs_cap(m_known_txs, m_known_txs_order,") != std::string::npos
                     && body.find("m_template_recent_sets, m_max_known_txs);") != std::string::npos);
@@ -497,6 +526,47 @@ int run_bip110_known_txs_cap_checks()
         kexpect("[7] the newest template's txs stay (the retention window owns them)", kept);
         kexpect("[7] every remember_tx round stored its txs (the handler path)", stored_by_peer == kRounds);
         kexpect("[7] the peer was never dropped", node->closed.empty());
+        guard.reset();
+        ioc.stop();
+        io.join();
+    }
+    {
+        // [10] The no-pass control on a real node: the remember_tx handler
+        // (a peer's tx bodies) on the IO thread stores past the cap while no
+        // cap pass runs; one IO-phase pass brings the peer-learned txs back
+        // to the cap.
+        constexpr std::size_t kNodeCap = 64;
+        constexpr uint32_t kRounds = 20;   // 10 txs a round: 200 > 64
+        boost::asio::io_context ioc;
+        auto guard = boost::asio::make_work_guard(ioc);
+        std::thread io([&ioc] { ioc.run(); });
+        bip110::pool::Config cfg;
+        auto node = std::make_shared<CapNode>(&ioc, &cfg);
+        node->set_cache_limits(10000, kNodeCap, 10000);
+        SocketPeer peer;
+        std::promise<std::tuple<std::size_t, std::size_t>> fin;
+        boost::asio::post(ioc, [&] {
+            for (uint32_t r = 0; r < kRounds; ++r) {
+                auto remember = std::make_unique<bip110::pool::message_remember_tx>();
+                auto forget = std::make_unique<bip110::pool::message_forget_tx>();
+                for (uint32_t k = 0; k < 10; ++k) {
+                    const auto tx = tx_n(5'000'000 + r * 10 + k);
+                    remember->m_txs.push_back(tx);
+                    forget->m_tx_hashes.push_back(hash_of(tx));
+                }
+                node->handle(std::move(remember), peer.peer);
+                node->handle(std::move(forget), peer.peer);
+            }
+            const std::size_t before = node->learned();
+            node->evict_known_txs_io_phase();
+            fin.set_value({before, node->learned()});
+        });
+        const auto [before, after] = fin.get_future().get();
+        std::printf("      no pass: %zu peer-learned; after one pass: %zu, cap %zu\n", before, after, kNodeCap);
+        kexpect("[10] control: with no cap pass the handler stores past the cap",
+                before == static_cast<std::size_t>(kRounds) * 10 && before > kNodeCap);
+        kexpect("[10] one IO-phase pass brings the peer-learned txs to the cap", after == kNodeCap);
+        kexpect("[10] the peer was never dropped", node->closed.empty());
         guard.reset();
         ioc.stop();
         io.join();
