@@ -1111,7 +1111,7 @@ TEST(DgbIngestLockDiscipline, TheParkedChecksAreDrainedInBothIOPhases)
     const std::string think = io_phase_of(code, "voidNodeImpl::run_think(",
                                           "boost::asio::post(*m_context,[this,result=std::move(result)");
     const std::string clean = io_phase_of(code, "voidNodeImpl::clean_tracker(",
-                                          "boost::asio::post(*m_context,[this,clean_best_changed]");
+                                          "boost::asio::post(*m_context,[this,clean_best_changed");
     ASSERT_FALSE(think.empty()) << "run_think()'s IO phase not found";
     ASSERT_FALSE(clean.empty()) << "clean_tracker()'s IO phase not found";
     EXPECT_EQ(count_of(think, "run_download_retries();"), 1u) << "think()'s IO phase does not drain";
@@ -1236,7 +1236,7 @@ TEST(DgbIngestLockDiscipline, TheThinkEpilogueReadsNoTrackerMember)
     EXPECT_TRUE(taken != std::string::npos && taken < post) << "the counts are not taken before the IO phase";
 
     const std::string clean = io_phase_of(code, "voidNodeImpl::clean_tracker(",
-                                          "boost::asio::post(*m_context,[this,clean_best_changed]");
+                                          "boost::asio::post(*m_context,[this,clean_best_changed");
     ASSERT_FALSE(clean.empty()) << "clean_tracker()'s IO phase not found";
     const size_t clean_named = names_tracker(clean);
     EXPECT_EQ(clean_named, std::string::npos)
