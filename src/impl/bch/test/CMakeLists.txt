@@ -467,6 +467,14 @@ if(BUILD_TESTING)
     # the compute-thread lookup take m_known_txs_mutex. Same target; main()
     # calls run_known_txs_reconstruct_race_checks().
     target_sources(bch_embedded_block_broadcast_test PRIVATE known_txs_reconstruct_race_test.cpp)
+    # Raw share bytes follow chain membership and verification
+    # (raw_share_bytes_kat_test.cpp): a real default-constructed NodeImpl runs
+    # phase 2, removal and verify_share refusals; source pins on node.cpp,
+    # node.hpp and share_tracker.hpp. Same target; main() calls
+    # run_raw_share_bytes_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE raw_share_bytes_kat_test.cpp)
+    target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
+        BCH_SHARE_TRACKER_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/share_tracker.hpp")
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_PROTOCOL_ACTUAL_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/protocol_actual.cpp"
         BCH_PROTOCOL_LEGACY_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/protocol_legacy.cpp")

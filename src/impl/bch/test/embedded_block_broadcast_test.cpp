@@ -97,6 +97,7 @@ int run_think_best_change_notify_checks();   // think_best_change_notify_test.cp
 int run_stale_report_checks();         // stale_report_kat_test.cpp (#2250)
 int run_best_share_hash_lock_checks(); // best_share_hash_lock_test.cpp
 int run_known_txs_reconstruct_race_checks();   // known_txs_reconstruct_race_test.cpp
+int run_raw_share_bytes_checks();   // raw_share_bytes_kat_test.cpp
 
 int main() {
     boost::asio::io_context ioc;
@@ -244,6 +245,8 @@ int main() {
     failures += run_stale_report_checks();
     // best_share_hash(): the tracker's reader discipline (LTC #2150 port).
     failures += run_best_share_hash_lock_checks();
+    // Raw share bytes: pending until verified, erased with the chain's copy.
+    failures += run_raw_share_bytes_checks();
 
     if (failures == 0) {
         std::cout << "embedded_block_broadcast_test: ALL PASS\n";

@@ -321,10 +321,57 @@ protected:
     // Buffer of pruned share hashes, batch-deleted from LevelDB after clean_tracker()
     std::vector<uint256> m_removal_flush_buf;
 
+    /// The tracker hooks. Called from BOTH constructors, so the
+    /// default-constructed node used by the KATs has the same hooks.
+    ///
+    /// Raw share bytes (relay convenience: send_shares and the LevelDB persist
+    /// path fall back to pack(share) on a miss) live in two maps:
+    ///   m_raw_share_pending  a share the chain adopted in phase 2, not yet
+    ///                        verified. Filled only in phase 2, after the dup
+    ///                        test and m_tracker.add().
+    ///   m_raw_share_cache    a share that passed verify_share() (the required
+    ///                        target, the gentx, the PoW). Filled only here,
+    ///                        by moving the pending bytes on verification.
+    /// Both are erased when the chain drops the share (on_removed: think's
+    /// bad-share removal, clean_tracker's stale heads and drop-tails), and the
+    /// pending bytes also when verify_share() refuses it. clean_tracker step 5b
+    /// caps each map. All of this runs under the exclusive tracker lock
+    /// (phase 2; think and clean_tracker on the compute thread;
+    /// notify_local_share); send_shares reads the cache under the shared lock.
+    ///
+    /// (p2pool main.py:269-270) on_removed also buffers the LevelDB delete
+    /// batch that clean_tracker() flushes after drop-tails. Safe on crash:
+    /// unflushed shares get pruned at next startup by load_persisted_shares().
+    void wire_chain_hooks()
+    {
+        // Verified-hash persistence (p2pool known_verified pattern).
+        m_tracker.m_on_share_verified = [this](const uint256& hash) {
+            if (auto raw = m_raw_share_pending.find(hash); raw != m_raw_share_pending.end())
+            {
+                m_raw_share_cache[hash] = std::move(raw->second);
+                m_raw_share_pending.erase(raw);
+            }
+            m_verified_flush_buf.push_back(hash);
+            if (m_verified_flush_buf.size() >= 50)
+                flush_verified_to_leveldb();
+        };
+        m_tracker.m_on_share_verify_failed = [this](const uint256& hash) {
+            m_raw_share_pending.erase(hash);
+        };
+        m_tracker.chain.on_removed([this](const uint256& hash) {
+            m_removal_flush_buf.push_back(hash);
+            m_raw_share_pending.erase(hash);
+            m_raw_share_cache.erase(hash);
+        });
+    }
+
 public:
     NodeImpl()
         : m_share_getter(nullptr,
-            [](uint256, peer_ptr, std::vector<uint256>, uint64_t, std::vector<uint256>){}) {}
+            [](uint256, peer_ptr, std::vector<uint256>, uint64_t, std::vector<uint256>){})
+    {
+        wire_chain_hooks();
+    }
 
     // Reconstruct the full BCH block (header + [coinbase] + other_txs) for
     // a won share -- p2pool data.py as_block(tracker, known_txs). Declared
@@ -553,19 +600,8 @@ public:
         // while the first think holds the lock would get ZERO.
         (void)best_share_hash_and_publish();
 
-        // Wire up verified-hash persistence callback (p2pool known_verified pattern)
-        m_tracker.m_on_share_verified = [this](const uint256& hash) {
-            m_verified_flush_buf.push_back(hash);
-            if (m_verified_flush_buf.size() >= 50)
-                flush_verified_to_leveldb();
-        };
-
-        // Wire up share removal → LevelDB cleanup (p2pool main.py:269-270)
-        // Buffer removals; clean_tracker() flushes after drop-tails.
-        // Safe on crash: unflushed shares get pruned at next startup by load_persisted_shares().
-        m_tracker.chain.on_removed([this](const uint256& hash) {
-            m_removal_flush_buf.push_back(hash);
-        });
+        // Verified-hash persistence, share removal, and the raw share bytes.
+        wire_chain_hooks();
 
         // Wire the in-operation won-block fire path (broadcaster-gate A+B).
         // A verified share that meets the BCH block target -> reconstruct the
@@ -1389,6 +1425,8 @@ protected:
     // Used for relay so we send the exact bytes we received, avoiding
     // any round-trip serialization differences.
     std::unordered_map<uint256, chain::RawShare, ShareHasher> m_raw_share_cache;
+    // Raw bytes of adopted shares not yet verified (see wire_chain_hooks()).
+    std::unordered_map<uint256, chain::RawShare, ShareHasher> m_raw_share_pending;
 };
 
 struct HandleSharesData

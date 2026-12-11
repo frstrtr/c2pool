@@ -541,7 +541,7 @@ void NodeImpl::processing_shares(HandleSharesData& data_ref, NetService addr)
 void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
 {
     // Phase 2 (io_context thread): topological sort + chain insertion + LevelDB store.
-    // All shared state (m_tracker, m_chain, m_raw_share_cache, m_storage) touched here.
+    // All shared state (m_tracker, m_chain, m_raw_share_pending, m_storage) touched here.
     //
     // Non-blocking mutex: if think() holds the exclusive lock on the compute
     // thread, queue this batch for processing after think() releases. The IO
@@ -582,15 +582,18 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
     // Step 1: collect verified shares (skip any that failed verification, hash still null)
     std::vector<ShareType> valid_shares;
     valid_shares.reserve(data.m_items.size());
+    // The batch's original raw bytes, keyed by computed hash. A share the
+    // chain adopts (Step 3) keeps them in m_raw_share_pending until it is
+    // verified (node.hpp wire_chain_hooks); the rest are dropped with the batch.
+    std::unordered_map<uint256, chain::RawShare, ShareHasher> batch_raw;
     for (size_t idx = 0; idx < data.m_items.size(); ++idx)
     {
         auto& share = data.m_items[idx];
         if (share.hash().IsNull())
             continue; // verification failed in phase 1
 
-        // Cache original raw bytes for relay (keyed by computed hash)
         if (idx < data.m_raw_items.size() && !data.m_raw_items[idx].contents.m_data.empty())
-            m_raw_share_cache[share.hash()] = std::move(data.m_raw_items[idx]);
+            batch_raw.try_emplace(share.hash(), std::move(data.m_raw_items[idx]));
         valid_shares.push_back(share);
     }
 
@@ -655,6 +658,16 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
 
         m_tracker.add(share);
 
+        // Adopted: its bytes wait in m_raw_share_pending for verification.
+        if (m_tracker.chain.contains(share.hash()))
+        {
+            if (auto raw = batch_raw.find(share.hash()); raw != batch_raw.end())
+            {
+                m_raw_share_pending[share.hash()] = std::move(raw->second);
+                batch_raw.erase(raw);
+            }
+        }
+
         // Log fork detection: if this share's prev_hash has other children, it forks
         {
             uint256 prev;
@@ -690,8 +703,8 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
         if (m_storage && m_storage->is_available())
         {
             std::vector<uint8_t> bytes;
-            auto raw_it = m_raw_share_cache.find(share.hash());
-            if (raw_it != m_raw_share_cache.end() &&
+            auto raw_it = m_raw_share_pending.find(share.hash());
+            if (raw_it != m_raw_share_pending.end() &&
                 raw_it->second.type == share.version() &&
                 !raw_it->second.contents.m_data.empty())
             {
@@ -2792,6 +2805,25 @@ void NodeImpl::clean_tracker()
         else
             LOG_WARNING << "[clean-leveldb] batch remove failed, count=" << count;
         m_removal_flush_buf.clear();
+    }
+
+    // Step 5b: raw share bytes, size backstop (compute thread, exclusive lock).
+    // The hooks (node.hpp wire_chain_hooks) keep both maps to chain members;
+    // this ceiling covers anything that escapes them. Each map is capped on
+    // its own, so pending bytes never displace verified ones. Here, not on
+    // the IO thread, because the hooks erase under this same lock. Relay bytes
+    // only: send_shares and the LevelDB persist path fall back to pack(share).
+    if (m_raw_share_pending.size() > m_max_raw_shares)
+    {
+        LOG_INFO << "[clean] pending raw shares " << m_raw_share_pending.size()
+                 << " > cap " << m_max_raw_shares << " — clearing (relay bytes only)";
+        m_raw_share_pending.clear();
+    }
+    if (m_raw_share_cache.size() > m_max_raw_shares)
+    {
+        LOG_INFO << "[clean] raw-share cache " << m_raw_share_cache.size()
+                 << " > cap " << m_max_raw_shares << " — clearing (relay bytes only)";
+        m_raw_share_cache.clear();
     }
 
     // Orphan/fork diagnostics — understand chain topology
