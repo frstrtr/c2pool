@@ -566,6 +566,19 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
     std::vector<ShareType> shares = prepare_shares.build_list();
 
     // Step 3: Process sorted shares
+    //
+    // OWNERSHIP: `data` owns every ShareType in m_items until the sharechain
+    // adopts it, and ~HandleSharesData frees whatever it still holds (the
+    // phase-1 failures, the duplicates, anything the topological build above
+    // left out). The hand-over below is keyed by POINTER, never by hash: a
+    // duplicate carries the hash of an object the chain already owns but is
+    // another allocation. It happens AT the hand-over, not in a sweep after
+    // the loop, so a throw further down (pack(share) can throw) cannot leave
+    // the batch owning what the chain owns.
+    std::unordered_map<const void*, std::size_t> batch_slot;
+    batch_slot.reserve(data.m_items.size());
+    for (std::size_t bi = 0; bi < data.m_items.size(); ++bi)
+        batch_slot.emplace(dgb::share_ptr_id(data.m_items[bi]), bi);
     int32_t new_count = 0;
     int32_t dup_count = 0;
     std::map<uint256, coin::MutableTransaction> all_new_txs;
@@ -617,7 +630,8 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
         });
 
         m_tracker.add(share);
-        // Adopted iff the chain now holds THIS object under that hash. Its
+        // Adopted iff the chain now holds THIS object under that hash: the
+        // batch gives it up (ShareChain::remove()/~ShareChain free it). Its
         // received bytes wait in m_raw_share_pending until attempt_verify()
         // accepts the share (wire_chain_hooks()); the relay cache never holds
         // the bytes of a share the chain has not verified.
@@ -626,6 +640,8 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
             if (m_chain->contains(share.hash()) &&
                 dgb::share_ptr_id(m_chain->get_share(share.hash())) == adopted_id)
             {
+                if (auto slot = batch_slot.find(adopted_id); slot != batch_slot.end())
+                    dgb::share_release(data.m_items[slot->second]);
                 if (auto raw = raw_by_object.find(adopted_id); raw != raw_by_object.end())
                     m_raw_share_pending[share.hash()] = std::move(raw->second);
             }
@@ -1590,7 +1606,7 @@ bool NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
             m_downloading_shares.erase(target_hash);
             m_pending_share_reqs.erase(req_id);
 
-            if (reply.m_items.empty())
+            if (reply.empty())
             {
                 // Empty reply = timeout or peer had no matching shares.
                 // Track failures — stop requesting after MAX_EMPTY_RETRIES.
@@ -1606,22 +1622,29 @@ bool NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
             // Success — clear failure count for this hash
             m_download_fail_count.erase(target_hash);
 
-            LOG_INFO << "[Pool] Received " << reply.m_items.size() << " shares for download request";
+            auto& owned = *reply.m_owned;
+            LOG_INFO << "[Pool] Received " << owned.m_items.size() << " shares for download request";
 
-            // Feed into processing pipeline
+            // The oldest share's parent, read BEFORE ownership moves below.
+            uint256 oldest_parent;
+            owned.m_items.back().invoke([&](auto* obj) { oldest_parent = obj->m_prev_hash; });
+
+            // Feed into processing pipeline. Ownership of the share objects
+            // MOVES from the reply into the batch: `data` frees what the
+            // sharechain does not adopt, and clearing the reply's vector keeps
+            // ~OwnedShares from freeing the same objects again.
             HandleSharesData data;
-            for (size_t idx = 0; idx < reply.m_items.size(); ++idx)
+            for (size_t idx = 0; idx < owned.m_items.size(); ++idx)
             {
-                if (idx < reply.m_raw_items.size())
-                    data.add(reply.m_items[idx], {}, reply.m_raw_items[idx]);
+                if (idx < owned.m_raw_items.size())
+                    data.add(owned.m_items[idx], {}, owned.m_raw_items[idx]);
                 else
-                    data.add(reply.m_items[idx], {});
+                    data.add(owned.m_items[idx], {});
             }
+            owned.m_items.clear();
             processing_shares(data, peer_addr_for_log);
 
-            // Find the oldest share's parent — if unknown, keep fetching
-            uint256 oldest_parent;
-            reply.m_items.back().invoke([&](auto* obj) { oldest_parent = obj->m_prev_hash; });
+            // If the oldest share's parent is unknown, keep fetching
 
             // Read under the tracker guard; busy: the walk stops here and
             // the parent is asked for when think() next puts it in the

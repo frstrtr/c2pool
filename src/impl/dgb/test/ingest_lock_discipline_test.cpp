@@ -588,7 +588,7 @@ TEST(DgbIngestLockDiscipline, TheReplyWalkReadsTheChainOnlyUnderTheGuard)
 
     auto reply_for = [](const uint256& hash, const uint256& prev) {
         dgb::ShareReplyData r;
-        r.m_items.push_back(var(mk(hash, prev, 10)));
+        r.owned().m_items.push_back(var(mk(hash, prev, 10)));
         return r;
     };
     auto only_req = [&]() {
