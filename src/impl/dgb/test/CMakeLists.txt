@@ -161,13 +161,22 @@ if (BUILD_TESTING AND GTest_FOUND)
     # mempool_body_test.cpp: select_mempool_body (coin/mempool_body.hpp), the
     # job body from the embedded mempool, over the real Mempool and its
     # in-memory UTXO view. Folded into this target (no new executable).
-    add_executable(dgb_mempool_ingest_test mempool_ingest_test.cpp mempool_body_test.cpp)
+    # tx_request_test.cpp: the coin P2P node takes a `tx` only as the answer
+    # to its own getdata (coin/tx_request_tracker.hpp), new_tx with its peer.
+    # utxo_connect_flush_test.cpp: the full_block connect of the fee-proof
+    # view is all or nothing (coin/utxo_accrual.hpp connect_and_flush) over a
+    # real UTXOViewDB in a temp dir. It and mempool_ingest_test.cpp read
+    # main_dgb.cpp (DGB_MAIN_SRC, source guard of the live wiring).
+    add_executable(dgb_mempool_ingest_test mempool_ingest_test.cpp mempool_body_test.cpp tx_request_test.cpp
+                   utxo_connect_flush_test.cpp)
     target_link_libraries(dgb_mempool_ingest_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum
         c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage
         dgb_coin pool sharechain
         nlohmann_json::nlohmann_json)
+    target_compile_definitions(dgb_mempool_ingest_test PRIVATE
+        DGB_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../../../c2pool/main_dgb.cpp")
     gtest_add_tests(dgb_mempool_ingest_test "" AUTO)
 
     # --- #82: won-block reconstructor BODY (as_block composition) ----------
@@ -364,6 +373,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # stratum_best_share_test.cpp / stratum_job_rig_test.cpp: the stratum jobs
     # build on the node's best share (locked cell, one best-change hook) and a
     # miner is never served the stub coinbase (real core::StratumServer rig).
+    # mempool_job_body_test.cpp: the job body from the embedded mempool
+    # (build_mempool_body, MempoolBodyPublisher, current_template's order).
+    # mempool_body_segwit_test.cpp: a P2WPKH spend from the mempool body
+    # reaches the won block (mining_submit) with its witness under the
+    # coinbase's witness commitment; without the commitment the job stops
+    # before the first witness tx.
     # merged_pseudoshare_test.cpp: the DOGE check of a submission that is not a pool share (check_merged_submission).
     # coin_peer_pool_test.cpp: the coin peer pool (pin, won-block relay, per-peer header score, body check).
     # explorer_api_test.cpp: the read-only /api/explorer over a loopback web server (explorer.py parity, off = 404, kept bodies).
@@ -379,6 +394,7 @@ if (BUILD_TESTING AND GTest_FOUND)
                    header_link_test.cpp dashboard_sharechain_test.cpp tx_inclusion_test.cpp
                    gbt_poller_test.cpp network_plan_test.cpp stratum_won_block_test.cpp merged_pseudoshare_test.cpp
                    coin_dial_in_flight_test.cpp found_block_rules_test.cpp hash_link_state_test.cpp coin_peer_pool_test.cpp
+                   mempool_job_body_test.cpp mempool_body_segwit_test.cpp
                    explorer_api_test.cpp explorer_self_addresses_test.cpp)
     target_link_libraries(dgb_work_source_test PRIVATE
         GTest::gtest_main GTest::gtest
