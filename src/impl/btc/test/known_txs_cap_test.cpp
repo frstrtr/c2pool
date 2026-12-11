@@ -334,7 +334,7 @@ struct CapNode : public btc::NodeImpl
     void learn_n(uint64_t n)
     {
         for (uint64_t i = 1; i <= n; ++i) {
-            m_known_txs.emplace(tx_hash(i), btc::coin::Transaction{});
+            m_known_txs.emplace(tx_hash(i), btc::coin::Transaction(btc::coin::MutableTransaction{}));
             m_known_txs_order.push_back(tx_hash(i));
         }
     }
