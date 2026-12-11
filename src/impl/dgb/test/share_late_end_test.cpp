@@ -13,7 +13,9 @@
 //       (the live share count is the same before and after), and loads the
 //       exact ones.
 //       The share sets a last_txout_nonce and the loaded share must carry
-//       it, so that field dropped from both the packer and the loader shows;
+//       it, so that field dropped from both the packer and the loader shows
+//       (the packed object's memory is left with a different nonce, since
+//       the next share may reuse it and the field has no initializer);
 //   (2) the shares handler hands nothing on from the longer contents: no
 //       share reaches a batch, the chain or the received-bytes maps. The exact
 //       contents reach the batch (phase 1 then refuses this made-up share and
@@ -88,6 +90,11 @@ std::vector<unsigned char> packed_v35()
     dgb::ShareType st;
     st = new dgb::PaddingBugfixShare(v35);
     auto packed = pack(st);
+    // The next share of this type may get this object's memory back, and a
+    // BaseShare's m_last_txout_nonce has no initializer. Leave a different
+    // value in it, so a loader that skips the field cannot read the packed
+    // nonce back from reused memory.
+    st.invoke([](auto* obj) { obj->m_last_txout_nonce = ~k_last_txout_nonce; });
     st.destroy();
     const auto* p = reinterpret_cast<const unsigned char*>(packed.data());
     return std::vector<unsigned char>(p, p + packed.size());
