@@ -478,6 +478,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         utxo_set_hash_test.cpp
         utxo_stats_test.cpp
         utxo_snapshot_test.cpp
+        utxo_raw_block_prune_test.cpp
         utxo_tools_test.cpp
         view_block_hashes_test.cpp
         version_gate_test.cpp

@@ -34,6 +34,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <system_error>
 #include <thread>
@@ -2474,4 +2475,49 @@ TEST(DashboardData, ShareChainLivenessWindowAndNullTips)
     EXPECT_FALSE(mi.observe_share_chain_live(2901));   // past the window
     *tip = a;
     EXPECT_TRUE(mi.observe_share_chain_live(3000));    // moved again
+}
+
+// explorer_local_only: the explorer UI listens on the node's host only. The
+// currency info carries it only when the explorer is on and the node set it;
+// the dashboard then links to the explorer for a visitor on that host only.
+TEST(ExplorerNavLink, LocalOnlyIsInTheCurrencyInfoOnlyWhenSet)
+{
+    {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::LITECOIN);
+        mi.set_explorer_enabled(true);
+        const auto ci = mi.rest_web_currency_info();
+        EXPECT_TRUE(ci.value("explorer_enabled", false));
+        EXPECT_FALSE(ci.contains("explorer_local_only")) << ci.dump();
+    }
+    {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::LITECOIN);
+        mi.set_explorer_enabled(true);
+        mi.set_explorer_local_only(true);
+        const auto ci = mi.rest_web_currency_info();
+        EXPECT_TRUE(ci.value("explorer_local_only", false)) << ci.dump();
+    }
+    {
+        MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                           c2pool::address::Blockchain::LITECOIN);
+        mi.set_explorer_local_only(true);   // explorer off: nothing to link to
+        const auto ci = mi.rest_web_currency_info();
+        EXPECT_FALSE(ci.contains("explorer_local_only")) << ci.dump();
+    }
+}
+
+TEST(ExplorerNavLink, DashboardLinksALocalOnlyExplorerForALocalVisitorOnly)
+{
+    std::ifstream f(std::string(C2POOL_SRC_ROOT) + "/../web-static/dashboard.html", std::ios::binary);
+    ASSERT_TRUE(f.good());
+    const std::string html((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const auto at = html.find("var explorerHref = info.explorer_url ||");
+    ASSERT_NE(at, std::string::npos);
+    const std::string block = html.substr(at, 1600);
+    EXPECT_NE(block.find("if (info.explorer_local_only)\n                        return isLocal ? 'http://' + h + ':9090' : '';"),
+              std::string::npos) << block;
+    EXPECT_NE(block.find("var isLocal = h === 'localhost' || /^127\\./.test(h) || h === '::1' || h === '[::1]';"),
+              std::string::npos) << block;
+    EXPECT_NE(block.find("if (nav && explorerHref) {"), std::string::npos) << block;
 }

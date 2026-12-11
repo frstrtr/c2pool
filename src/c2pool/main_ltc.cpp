@@ -355,6 +355,7 @@ static void segfault_handler(int sig) {
 #include <yaml-cpp/yaml.h>
 #include <btclibs/util/strencodings.h>
 #include <c2pool/ltc_doge_chain_net.hpp>
+#include <c2pool/ltc_explorer_setting.hpp>   // explorer on unless --no-explorer / explorer: false
 #include <core/sha256_init.hpp>
 
 // Bring the address validation types into scope
@@ -763,6 +764,8 @@ void print_help() {
     std::cout << "  --payout-window N         PPLNS payout window in seconds (default: 86400)\n";
     std::cout << "  --storage-save-interval N Periodic sharechain save interval in seconds (default: 300)\n";
     std::cout << "  --dashboard-dir PATH      Dashboard static files directory (default: web-static)\n";
+    std::cout << "  --explorer / --no-explorer  /api/explorer (direct local requests only) and its recent-block store\n";
+    std::cout << "                            (default: on; config: explorer: false)\n";
     std::cout << "  --analytics-id ID         Google Analytics (GA4) measurement ID, G-XXXXXXXXXX; off by default.\n";
     std::cout << "                            Every HTML page then shows a consent bar; only after a visitor\n";
     std::cout << "                            accepts are GA4 page views sent, with addresses and query\n";
@@ -1139,9 +1142,13 @@ int main(int argc, char* argv[]) {
     // Google Analytics measurement ID (e.g. G-XXXXXXXXXX)
     std::string analytics_id;
 
-    // Lite block explorer
-    bool explorer_enabled = false;
+    // Lite block explorer: on unless --no-explorer or the config says
+    // "explorer: false" (ltc_explorer_setting.hpp; the command line wins).
+    std::optional<bool> explorer_cli;      // --explorer / --no-explorer, the last one given
+    std::optional<bool> explorer_config;   // YAML "explorer" / settings file web.explorer
+    bool explorer_enabled = c2pool::ltc_doge::ltc_explorer_enabled(explorer_cli, explorer_config);
     std::string explorer_url;
+    std::string explorer_host = c2pool::ltc_doge::LTC_EXPLORER_HOST_DEFAULT;   // start.sh / start.bat
     uint32_t explorer_depth_ltc = 288;
     uint32_t explorer_depth_doge = 1440;
 
@@ -2041,6 +2048,12 @@ int main(int argc, char* argv[]) {
             cli_explicit.insert("dashboard_dir");
             continue;
         }
+        if (arg == "--explorer" || arg == "--no-explorer") {
+            explorer_cli = (arg == "--explorer");
+            explorer_enabled = c2pool::ltc_doge::ltc_explorer_enabled(explorer_cli, explorer_config);
+            cli_explicit.insert("explorer");
+            continue;
+        }
         if (arg == "--analytics-id" && i + 1 < argc) {
             if (!core::parse_analytics_id(argv[++i], analytics_id)) {
                 LOG_ERROR << "Bad value: --analytics-id " << argv[i]
@@ -2344,10 +2357,14 @@ int main(int argc, char* argv[]) {
             if (!cli_explicit.count("analytics_id") && cfg["analytics_id"])
                 core::apply_analytics_id_setting("analytics_id", cfg["analytics_id"].as<std::string>(),
                                                  analytics_id);
-            if (cfg["explorer"])
-                explorer_enabled = cfg["explorer"].as<bool>();
+            if (cfg["explorer"]) {
+                explorer_config = cfg["explorer"].as<bool>();
+                explorer_enabled = c2pool::ltc_doge::ltc_explorer_enabled(explorer_cli, explorer_config);
+            }
             if (cfg["explorer_url"])
                 explorer_url = cfg["explorer_url"].as<std::string>();
+            if (cfg["explorer_host"])
+                explorer_host = cfg["explorer_host"].as<std::string>();
             if (cfg["explorer_depth_ltc"])
                 explorer_depth_ltc = cfg["explorer_depth_ltc"].as<uint32_t>();
             if (cfg["explorer_depth_doge"])
@@ -2472,6 +2489,12 @@ int main(int argc, char* argv[]) {
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
             core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
                                              analytics_id);
+        if (rc.file_set("web.explorer")) {
+            const auto t = rc.get_tri("web.explorer");
+            if (t != cs::TriBool::Unset)
+                explorer_config = (t == cs::TriBool::True);
+            explorer_enabled = c2pool::ltc_doge::ltc_explorer_enabled(explorer_cli, explorer_config);
+        }
         if (rc.file_set("stratum.http") && !cli_explicit.count("stratum_http"))   // true / false / auto
             core::apply_stratum_http_setting(rc.get_string("stratum.http").value_or(""), stratum_http_mode);
         if (rc.file_set("stratum.http_budget") && !cli_explicit.count("stratum_http_budget"))
@@ -3146,6 +3169,7 @@ int main(int argc, char* argv[]) {
                 web_server.set_explorer_enabled(true);
                 if (!explorer_url.empty())
                     web_server.set_explorer_url(explorer_url);
+                web_server.set_explorer_local_only(c2pool::ltc_doge::explorer_host_is_local(explorer_host));
             }
             if (!address_explorer_prefix.empty())
                 web_server.get_mining_interface()->set_custom_explorer_links(
@@ -9535,7 +9559,8 @@ int main(int argc, char* argv[]) {
                                             const ltc::coin::BlockType& b, const uint256& bh,
                                             uint32_t h, bool drained) {
                                         if (drained) {
-                                            if (explorer_enabled) {
+                                            if (explorer_enabled
+                                                && c2pool::ltc_doge::explorer_in_window(h, explorer_depth_doge, dc->height())) {
                                                 PackStream ps;
                                                 ps << b;
                                                 auto span = ps.get_span();
@@ -9740,7 +9765,8 @@ int main(int argc, char* argv[]) {
                                             const ltc::coin::BlockType& b, const uint256& bh, uint32_t h, bool drained) {
                                             if (!full->live.load() || !drained)
                                                 return;
-                                            if (explorer_enabled && h + explorer_depth_doge >= dc->height()) {
+                                            if (explorer_enabled
+                                                && c2pool::ltc_doge::explorer_in_window(h, explorer_depth_doge, dc->height())) {
                                                 PackStream ps;
                                                 ps << b;
                                                 auto span = ps.get_span();
@@ -11171,6 +11197,9 @@ int main(int argc, char* argv[]) {
                             } catch (...) {
                                 return nlohmann::json{{"error", "Failed to deserialize block"}};
                             }
+                            // The body stored at this height is served only for its own hash.
+                            if (ltc::coin::block_hash(block) != blk_hash)
+                                return nlohmann::json{{"error", "Raw block not stored yet"}};
 
                             ltc::coin::ExplorerChainParams params;
                             if (testnet) {
@@ -11214,6 +11243,9 @@ int main(int argc, char* argv[]) {
                             } catch (...) {
                                 return nlohmann::json{{"error", "Failed to deserialize block"}};
                             }
+                            // The body stored at this height is served only for its own hash.
+                            if (ltc::coin::block_hash(block) != blk_hash)
+                                return nlohmann::json{{"error", "Raw block not stored yet"}};
 
                             ltc::coin::ExplorerChainParams params;
                             if (testnet) {
