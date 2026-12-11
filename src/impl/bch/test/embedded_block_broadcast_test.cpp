@@ -98,6 +98,7 @@ int run_stale_report_checks();         // stale_report_kat_test.cpp (#2250)
 int run_best_share_hash_lock_checks(); // best_share_hash_lock_test.cpp
 int run_known_txs_reconstruct_race_checks();   // known_txs_reconstruct_race_test.cpp
 int run_raw_share_bytes_checks();   // raw_share_bytes_kat_test.cpp
+int run_ingest_ownership_checks();  // ingest_ownership_kat_test.cpp
 
 int main() {
     boost::asio::io_context ioc;
@@ -247,6 +248,8 @@ int main() {
     failures += run_best_share_hash_lock_checks();
     // Raw share bytes: pending until verified, erased with the chain's copy.
     failures += run_raw_share_bytes_checks();
+    // Inbound shares: freed unless the sharechain adopted them.
+    failures += run_ingest_ownership_checks();
 
     if (failures == 0) {
         std::cout << "embedded_block_broadcast_test: ALL PASS\n";

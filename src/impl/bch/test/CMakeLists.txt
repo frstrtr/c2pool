@@ -475,6 +475,12 @@ if(BUILD_TESTING)
     target_sources(bch_embedded_block_broadcast_test PRIVATE raw_share_bytes_kat_test.cpp)
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_SHARE_TRACKER_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/share_tracker.hpp")
+    # Inbound share ownership (ingest_ownership_kat_test.cpp, port of the LTC
+    # rule): a real default-constructed NodeImpl runs phase 2, the pending_adds
+    # cap and drain, and a sharereply for a gone request; the oracle is
+    # bch::orphan_share_destroy_counter(). Same target; main() calls
+    # run_ingest_ownership_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE ingest_ownership_kat_test.cpp)
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_PROTOCOL_ACTUAL_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/protocol_actual.cpp"
         BCH_PROTOCOL_LEGACY_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/protocol_legacy.cpp")
