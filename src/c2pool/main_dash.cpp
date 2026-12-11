@@ -12754,7 +12754,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         // Governance stream volume (R5 quiescence inputs) and
                         // the C2/C3 held-aside state: objects/votes received,
                         // triggers rejected for a bad masternode signature or
-                        // not admitted for their event height,
+                        // not admitted for their event height or their
+                        // masternode's trigger rate,
                         // records blocking a verdict (unparsed / pending /
                         // store-full / orphan-YES parents), signatures not yet
                         // checkable, orphan votes buffered.
@@ -12766,6 +12767,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         << (maintainer ? maintainer->gov_triggers_rejected() : 0)
                         << " gov_trig_height_refused="
                         << (maintainer ? maintainer->gov_triggers_height_refused() : 0)
+                        << " gov_trig_rate_refused="
+                        << (maintainer ? maintainer->gov_triggers_rate_refused() : 0)
                         << " gov_outstanding="
                         << (maintainer ? maintainer->gov_store().outstanding_count() : 0)
                         << " gov_pending="

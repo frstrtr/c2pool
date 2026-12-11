@@ -623,6 +623,7 @@ TEST(DashGovVoteBLS, TriggerObjectSignatureGatesAdmissionC3) {
     dash::coin::NodeCoinState ncs;
     CoinStateMaintainer m(ncs);
     m.set_gov_params(true, 1);
+    m.set_now_fn([t]() { return t; });   // the trigger rate check reads the object time
     m.set_object_verifier([pk](const CoinStateMaintainer::GovObjectContext& o) {
         return verify_govvote_operator_sig(pk, false, o.sig_hash, o.vch_sig, false)
                    ? CoinStateMaintainer::GovSigCheck::Valid
@@ -636,6 +637,7 @@ TEST(DashGovVoteBLS, TriggerObjectSignatureGatesAdmissionC3) {
     o.mn_outpoint_index = op_index;
     o.vch_sig = sig;
     o.sig_hash = digest;
+    o.time = t;
     auto forged = o;
     forged.object_hash = h(0xF0);
     forged.vch_sig = sig_bad;

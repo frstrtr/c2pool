@@ -6873,6 +6873,7 @@ private:
             msg->m_vch_sig);
         rec.object_type = msg->m_object_type;
         rec.vch_data    = msg->m_vch_data;
+        rec.time        = msg->m_time;
         rec.peer_key    = m_active ? m_active->key : std::string();
         gov_mark_received(static_cast<uint32_t>(inventory_type::govobject), rec.object_hash);
         // C3: the signer + its signature over CGovernanceObject::
