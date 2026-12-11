@@ -83,10 +83,6 @@
 namespace dgb {
 namespace coin {
 
-// ─── Lock-time rules (ported from ltc::coin, no MWEB) ───────────────────────
-
-/// The block a tx must be final in: its height and the lock-time cutoff, the
-/// median time past of its parent (BIP113).
 // a * b against c * d, exact for any uint64_t operands (the product needs up to
 // 128 bits). The core is a template on the 128-bit type so a test can run both
 // types and compare them. GCC and Clang use the native unsigned __int128; MSVC
@@ -119,6 +115,10 @@ inline bool mul_u64_less(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
     return cmp_mul_u64(a, b, c, d) < 0;
 }
 
+// ─── Lock-time rules (ported from ltc::coin, no MWEB) ───────────────────────
+
+/// The block a tx must be final in: its height and the lock-time cutoff, the
+/// median time past of its parent (BIP113).
 struct LockTimeCutoff {
     uint32_t height{0};  // the block's height (tip + 1)
     int64_t  mtp{0};     // the median time past of its parent (the tip)
