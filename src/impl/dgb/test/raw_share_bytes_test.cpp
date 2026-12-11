@@ -324,7 +324,8 @@ TEST(DgbRawShareBytes, TheCleanCycleLimitsEachMapOnItsOwn)
 }
 
 // Source: phase 2 writes no relay bytes itself (only the acceptance hook
-// does), and attempt_verify() reports a refusal from its catch only.
+// does), attempt_verify() reports an acceptance after verified.add() and a
+// refusal from its catch only.
 TEST(DgbRawShareBytes, OnlyAcceptanceWritesTheRelayCache)
 {
     const std::string node_cpp = read_file(DGB_NODE_SRC);
@@ -336,7 +337,20 @@ TEST(DgbRawShareBytes, OnlyAcceptanceWritesTheRelayCache)
     EXPECT_EQ(count_of(node_cpp, "m_raw_share_cache["), 0u) << "node.cpp writes the relay cache";
     EXPECT_EQ(count_of(node_hpp, "m_raw_share_cache["), 1u) << "one writer expected: the acceptance hook";
     EXPECT_EQ(count_of(node_hpp, "m_raw_share_cache.erase("), 1u);
+    for (const char* insert : {"m_raw_share_cache.emplace", "m_raw_share_cache.try_emplace",
+                               "m_raw_share_cache.insert", "m_raw_share_cache.merge",
+                               "m_raw_share_cache.swap", "m_raw_share_cache = "})
+    {
+        EXPECT_EQ(count_of(node_cpp, insert), 0u) << "node.cpp writes the relay cache: " << insert;
+        EXPECT_EQ(count_of(node_hpp, insert), 0u) << "node.hpp writes the relay cache: " << insert;
+    }
     EXPECT_EQ(count_of(tracker, "m_on_share_verify_failed(share_hash)"), 1u);
+    EXPECT_EQ(count_of(tracker, "m_on_share_verified(share_hash)"), 1u);
+    const auto added = tracker.find("verified.add(share_var)");
+    const auto accepted = tracker.find("m_on_share_verified(share_hash)");
+    ASSERT_NE(added, std::string::npos);
+    ASSERT_NE(accepted, std::string::npos);
+    EXPECT_LT(added, accepted) << "the acceptance hook fires before the share is in the verified chain";
 }
 
 } // namespace
