@@ -35,17 +35,27 @@
 //       its own max_bits (share_check.hpp share_init_verify), it gets no
 //       pending entry, no cache entry and no chain entry; share_init_verify
 //       on the same variant names that check as the reason
+//   [10] contents end where the share ends: the real shares and sharereply
+//       handlers (Legacy and Actual) refuse the fixture share with one byte
+//       after its end (p2pool util/pack.py LateEnd), so it gets no entry and
+//       is never handed on; the exact bytes load. Actual keeps exactly those
+//       bytes as the raw copy; Legacy keeps no raw copy
 
 #include <impl/bch/node.hpp>
 #include <impl/bch/share.hpp>
+#include <impl/bch/messages.hpp>
+#include <core/socket.hpp>
 #include <core/uint256.hpp>
 
+#include <boost/asio.hpp>
 #include <boost/asio/io_context.hpp>
 
 #include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <memory>
+#include <source_location>
 #include <sstream>
 #include <string>
 #include <type_traits>
@@ -430,6 +440,158 @@ void TheTargetChecksComeFirst()
     }
 }
 
+using boost::asio::ip::tcp;
+
+struct StubCommunicator : public core::ICommunicator
+{
+    void error(const message_error_type&, const NetService&,
+               const std::source_location = std::source_location::current()) override {}
+    void error(const boost::system::error_code&, const NetService&,
+               const std::source_location = std::source_location::current()) override {}
+    void handle(std::unique_ptr<RawMessage>, const NetService&) override {}
+    const std::vector<std::byte>& get_prefix() const override
+    {
+        static const std::vector<std::byte> p{
+            std::byte{0xe3}, std::byte{0xe1}, std::byte{0xf3}, std::byte{0xe8}};
+        return p;
+    }
+};
+
+// A connected loopback peer, as the handlers see one.
+struct SocketPeer
+{
+    boost::asio::io_context ioc;
+    std::unique_ptr<tcp::acceptor> acceptor;
+    std::unique_ptr<tcp::socket> theirs;
+    StubCommunicator stub;
+    bch::NodeImpl::peer_ptr peer;
+
+    SocketPeer()
+    {
+        acceptor = std::make_unique<tcp::acceptor>(
+            ioc, tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0));
+        acceptor->listen();
+        auto ours = std::make_unique<tcp::socket>(ioc);
+        ours->connect(acceptor->local_endpoint());
+        theirs = std::make_unique<tcp::socket>(acceptor->accept());
+        auto sock = std::make_shared<core::Socket>(
+            std::move(ours), core::outgoing, &stub,
+            std::weak_ptr<core::INetwork>{}, /*was_managed=*/false);
+        sock->init();
+        peer = std::make_shared<bch::NodeImpl::peer_t>(sock);
+    }
+};
+
+// The real shares / sharereply handlers of `Proto`.
+template <typename Proto>
+class HandlerNode : public Proto
+{
+public:
+    using Proto::handle;
+    void handle(std::unique_ptr<RawMessage>, const NetService&) override {}
+
+    HandlerNode()
+    {
+        this->m_chain = &this->m_tracker.chain;
+        this->m_think_running.store(true);
+    }
+
+    // A shares message, through phase 1 and phase 2 when it handed anything on.
+    void shares(const chain::RawShare& raw, bch::NodeImpl::peer_ptr peer)
+    {
+        boost::asio::io_context ioc;
+        this->m_context = &ioc;
+        auto m = std::make_unique<bch::message_shares>();
+        m->m_shares.push_back(raw);
+        this->handle(std::move(m), peer);
+        std::size_t ran = 0;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (ran == 0 && std::chrono::steady_clock::now() < deadline)
+        {
+            ran += ioc.run_for(std::chrono::milliseconds(10));
+            ioc.restart();
+        }
+        this->m_context = nullptr;
+    }
+
+    // A good sharereply for a request this node never made.
+    void sharereply(const chain::RawShare& raw, bch::NodeImpl::peer_ptr peer)
+    {
+        auto m = std::make_unique<bch::message_sharereply>();
+        m->m_id = uint256(0x7e57);
+        m->m_result = bch::ShareReplyResult::good;
+        m->m_shares.push_back(raw);
+        this->handle(std::move(m), peer);
+    }
+
+    bool in_chain(const uint256& h) { return this->m_tracker.chain.contains(h); }
+    std::size_t chain_size() { return this->m_tracker.chain.size(); }
+    std::size_t pending_size() const { return this->m_raw_share_pending.size(); }
+    std::vector<unsigned char> pending_bytes(const uint256& h) const
+    {
+        auto it = this->m_raw_share_pending.find(h);
+        return it == this->m_raw_share_pending.end() ? std::vector<unsigned char>{}
+                                                     : it->second.contents.m_data;
+    }
+};
+
+template <typename Proto>
+void ContentsEndWhereTheShareEnds()
+{
+    const auto hexs = fixture_hex();
+    REQUIRE(!hexs.empty(), "fixture tip_share.hex found");
+    const auto exact = unhex(hexs);
+    auto longer = exact;
+    longer.push_back(0x00);
+    uint256 tip;
+    tip.SetHex(kTipHash);
+
+    {   // the direct load
+        chain::RawShare raw(35, BaseScript(longer));
+        bool refused = false;
+        try { auto s = bch::load_share(raw, NetService{"kat", 0}); s.destroy(); }
+        catch (const std::invalid_argument&) { refused = true; }
+        CHECK(refused, "load_share refuses contents with a byte after the share");
+        chain::RawShare ok(35, BaseScript(exact));
+        auto s = bch::load_share(ok, NetService{"kat", 0});
+        CHECK(bch::share_ptr_id(s) != nullptr, "the exact contents load");
+        s.destroy();
+    }
+
+    SocketPeer p;
+    {   // shares: one byte over -> refused at load, nothing handed on
+        HandlerNode<Proto> node;
+        node.shares(chain::RawShare(35, BaseScript(longer)), p.peer);
+        CHECK(node.chain_size() == 0, "shares: the longer contents are not adopted");
+        CHECK(node.pending_size() == 0, "shares: no pending entry");
+    }
+    {   // shares: the exact bytes -> adopted. Actual keeps the received bytes,
+        // and the kept copy is exactly them; Legacy keeps no raw copy (its
+        // handler adds the share alone, and the store packs it).
+        HandlerNode<Proto> node;
+        node.shares(chain::RawShare(35, BaseScript(exact)), p.peer);
+        CHECK(node.in_chain(tip), "shares: the exact contents are adopted");
+        if constexpr (std::is_same_v<Proto, bch::Actual>)
+            CHECK(node.pending_bytes(tip) == exact, "shares: the kept raw copy is the share's bytes");
+        else
+            CHECK(node.pending_size() == 0, "shares (Legacy): no raw copy is kept");
+    }
+    {   // sharereply: one byte over -> refused at load, never in the reply
+        HandlerNode<Proto> node;
+        const auto before = bch::orphan_share_destroy_counter().load();
+        node.sharereply(chain::RawShare(35, BaseScript(longer)), p.peer);
+        CHECK(bch::orphan_share_destroy_counter().load() == before,
+              "sharereply: the longer contents never reach the reply");
+    }
+    {   // sharereply: the exact bytes load and are freed with the unclaimed reply
+        HandlerNode<Proto> node;
+        const auto before = bch::orphan_share_destroy_counter().load();
+        node.sharereply(chain::RawShare(35, BaseScript(exact)), p.peer);
+        CHECK(bch::orphan_share_destroy_counter().load() == before + 1,
+              "sharereply: the exact contents load (and the unclaimed reply frees them)");
+    }
+}
+
 int run_case(const char* name, void (*fn)())
 {
     g_case_failures = 0;
@@ -454,6 +616,8 @@ int run_raw_share_bytes_checks()
              APrunedShareIngestedAgainDoesNotGrowTheCache);
     run_case("[8] the cache is filled only after verification", TheCacheIsFilledOnlyAfterVerification);
     run_case("[9] the target checks come before any entry", TheTargetChecksComeFirst);
+    run_case("[10] contents end where the share ends (Legacy)", ContentsEndWhereTheShareEnds<bch::Legacy>);
+    run_case("[10] contents end where the share ends (Actual)", ContentsEndWhereTheShareEnds<bch::Actual>);
     std::cout << "raw_share_bytes: " << (g_failures == 0 ? "ALL PASS" : "FAILURES") << "\n";
     return g_failures;
 }
