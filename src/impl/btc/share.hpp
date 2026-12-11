@@ -264,6 +264,17 @@ inline ShareType load_share(chain::RawShare& rshare, NetService peer_addr)
 {
     auto stream = rshare.contents.as_stream();
     auto share = ShareType::load(rshare.type, stream);
+    // A share's contents end where the share ends. p2pool's unpack() refuses
+    // bytes left over (util/pack.py: LateEnd, raised by Type._unpack; data.py
+    // load_share unpacks share['contents'] that way), and so does this: the
+    // raw copy the shares and sharereply handlers keep for relay and persist
+    // is then exactly the share it belongs to. The LevelDB reload reads
+    // through the stream overload below and is unchanged.
+    if (stream.cursor_size() != 0)
+    {
+        share.destroy();
+        throw std::invalid_argument("share contents run past the share's end");
+    }
     share.ACTION({ obj->peer_addr = peer_addr; });
     return share;
 }
