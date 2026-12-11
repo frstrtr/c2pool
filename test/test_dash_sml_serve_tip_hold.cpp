@@ -1125,6 +1125,60 @@ TEST(DashSmlServeTipHold, ReseedLatchWaitsForTheCommit)
     EXPECT_LT(index_of(r.events, "notify"), index_of(r.events, "reseed"));
 }
 
+TEST(DashSmlServeTipHold, OwedReseedEndsWithItsLatchEpisode)
+{
+    // A duplicate of the held target owes the latch's clear and re-seed ask
+    // to the latch it was seen under. An authoritative re-seed ends that
+    // latch; a later desync starts a new one, which the old duplicate does
+    // not prove current.
+    Rig r;
+    const Step s1 = r.establish(8, kEmptyTail, /*payee=*/0x77);
+    ASSERT_TRUE(r.m.mn_needs_reseed_latched());
+
+    // Block H does not pay the queue's masternode either.
+    const Step s2 = r.make(H, s1.hash, {mn_entry(100)}, kEmptyTail, /*payee=*/0x77);
+    r.advance_model(s2);
+    const Step s3 = r.make(H + 1, s2.hash, {mn_entry(101)});
+    r.header(s2);
+    r.header(s3);
+    r.m.on_mnlistdiff(s2.diff);
+    ASSERT_TRUE(r.m.held_sml().has_value());
+    r.m.on_mnlistdiff(s2.diff);   // a duplicate of the held target, latched
+    ASSERT_EQ(r.m.sml_hold_counters().duplicates, 1u);
+    EXPECT_TRUE(r.m.sml_reseed_redrive_owed());
+
+    // The authoritative re-seed ends the latch, and the owed ask with it.
+    MNState s;
+    s.isValid = true;
+    s.nRegisteredHeight = 2'300'000;
+    s.nLastPaidHeight = 0;
+    s.scriptPayout.m_data = p2pkh(kPayee);
+    s.payoutSplitProvenance = MNState::SPLIT_KNOWN;
+    r.m.on_mn_list_update(
+        std::vector<std::pair<uint256, MNState>>{{h256(0x01, 0x61), s}}, H - 1);
+    ASSERT_FALSE(r.m.mn_needs_reseed_latched());
+    EXPECT_FALSE(r.m.sml_reseed_redrive_owed()) << "ended with its latch";
+    ASSERT_TRUE(r.m.held_sml().has_value());
+
+    // Block H's body does not pay the queue's masternode: a new latch and
+    // its own re-seed ask.
+    const int reseeds0 = r.reseeds;
+    r.m.on_block_connected(s2.body, H);
+    ASSERT_TRUE(r.m.mn_needs_reseed_latched());
+    ASSERT_EQ(r.reseeds, reseeds0 + 1);
+    EXPECT_FALSE(r.m.sml_reseed_redrive_owed());
+
+    // Diff H+1 continues from the slot and promotes to H+1. Its commit
+    // leaves the new latch alone.
+    r.m.on_mnlistdiff(s3.diff);
+    ASSERT_FALSE(r.m.held_sml().has_value());
+    ASSERT_EQ(r.st.sml_current_hash(), s3.hash);
+    EXPECT_EQ(r.m.serve_tip_height(), H + 1);
+    EXPECT_TRUE(r.m.mn_needs_reseed_latched())
+        << "no duplicate proved the new latch current";
+    EXPECT_EQ(r.reseeds, reseeds0 + 1) << "no second ask";
+}
+
 TEST(DashSmlServeTipHold, NoDuplicateKeepsTheLatchAsBefore)
 {
     Rig r;
@@ -1176,7 +1230,7 @@ TEST(DashSmlServeTipHold, StartupForcesTheSwitchOff)
 }
 
 // ════════════════════════════════════════════════════════════════════════
-// Source pins: the three parts the review checks at source.
+// Source pins: the publish step, the accept/ask sites and the reseed latch.
 // ════════════════════════════════════════════════════════════════════════
 
 TEST(DashSmlServeTipHold, SourcePublishStepAndCommitNeverNotify)
@@ -1242,6 +1296,18 @@ TEST(DashSmlServeTipHold, SourceEveryAcceptAndAskSiteReadsTheHeldBlock)
     const std::string apply = body_of(src, "void apply_tip_mnlistdiff(");
     EXPECT_NE(apply.find("const HeldSml held = effective_held();"), std::string::npos);
     EXPECT_NE(apply.find("tip_diff_not_newer(*proven, held,"), std::string::npos);
+    // Sites 1-5: the strict section of apply_tip_mnlistdiff, from the held
+    // read through the NotNewer refusal, reads the held block only.
+    const size_t from = apply.find("const HeldSml held = effective_held();");
+    ASSERT_NE(from, std::string::npos);
+    const size_t to = apply.find("TipRefusal::NotNewer", from);
+    ASSERT_NE(to, std::string::npos);
+    const std::string strict_part = apply.substr(from, to - from);
+    EXPECT_NE(strict_part.find("diff.blockHash == have_at"), std::string::npos)
+        << "the section reaches the target-held checks";
+    EXPECT_NE(strict_part.find("note_held_duplicate(diff)"), std::string::npos);
+    EXPECT_EQ(strict_part.find("m_state.sml_current_hash()"), std::string::npos);
+    EXPECT_EQ(strict_part.find("m_sml_current_height"), std::string::npos);
 }
 
 TEST(DashSmlServeTipHold, SourceReseedLatchClearedAtTheCommitOnly)
@@ -1261,4 +1327,30 @@ TEST(DashSmlServeTipHold, SourceReseedLatchClearedAtTheCommitOnly)
     ASSERT_NE(held_dup, std::string::npos);
     ASSERT_NE(carve, std::string::npos);
     EXPECT_LT(held_dup, carve);
+    // The funding threshold is part of the commit: it is re-derived before
+    // any phase 3 effect of an arrival commit runs.
+    const size_t funding = commit.find("reseed_funding_threshold()");
+    const size_t phase3  = commit.find("run_after_commit(owed)");
+    ASSERT_NE(funding, std::string::npos);
+    ASSERT_NE(phase3, std::string::npos);
+    EXPECT_LT(funding, phase3);
+}
+
+TEST(DashSmlServeTipHold, SourcePersistReadsTheListsReadOnly)
+{
+    // With the hold the persist runs after the notify. The non-const
+    // accessors would move the root-memo epoch past the template the notify
+    // just built, so the persist reads through the const ones.
+    const std::string main_src = strip_line_comments(read_text(DASH_MAIN_SRC));
+    const size_t at = main_src.find("set_on_sml_persist(");
+    ASSERT_NE(at, std::string::npos);
+    const size_t end = main_src.find("});", at);
+    ASSERT_NE(end, std::string::npos);
+    const std::string persist = main_src.substr(at, end - at);
+    EXPECT_NE(persist.find("write_sml(std::as_const(node_coin_state).sml(),"),
+              std::string::npos);
+    EXPECT_NE(persist.find("write_quorums(std::as_const(node_coin_state).qmgr(),"),
+              std::string::npos);
+    EXPECT_EQ(persist.find("node_coin_state.sml()"), std::string::npos);
+    EXPECT_EQ(persist.find("node_coin_state.qmgr()"), std::string::npos);
 }

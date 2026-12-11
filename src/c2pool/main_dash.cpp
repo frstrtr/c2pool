@@ -7113,8 +7113,12 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 (const uint256& cur_hash) {
                     uint32_t h = 0;
                     if (auto e = hc->get_header(cur_hash)) h = e->height;
-                    sml_db->write_sml(node_coin_state.sml(), cur_hash, h);
-                    quorum_db->write_quorums(node_coin_state.qmgr(), cur_hash, h);
+                    // Read-only accessors: with the SML serve-tip rule the
+                    // persist runs after the notify, and the non-const ones
+                    // would move the root-memo epoch past the template the
+                    // notify just built.
+                    sml_db->write_sml(std::as_const(node_coin_state).sml(), cur_hash, h);
+                    quorum_db->write_quorums(std::as_const(node_coin_state).qmgr(), cur_hash, h);
                 });
             // E2 credit-pool persist: written per accepted mnlistdiff with the SAME
             // (blockHash, height) the SML persist uses, so the CreditPoolDb tip

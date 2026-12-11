@@ -643,6 +643,8 @@ public:
         if (m_have_mn) {
             m_mn_needs_reseed = false;
             m_state.set_mn_needs_reseed(false);
+            // The latch episode ends here, and a re-seed owed to it ends too.
+            m_sml_reseed_redrive_owed = false;
         }
         // as_of_height also seeds the machine's forward-contiguous apply
         // cursor (E4 re-soak fix): the snapshot IS the payment queue as of
@@ -1294,7 +1296,8 @@ private:
         //   1 ARRIVAL  every accepted diff, held or not: the re-ask budget
         //              refill, quorum_healthy, the quorum-commitment tee, the
         //              credit-pool publish + seed and the ChainLock adoption
-        //              (the last two follow #2701's serve-tip rule).
+        //              (the last two follow the serve-tip rule,
+        //              --embedded-publish-at-serve-tip).
         //   2 COMMIT   the verified lists become the applied state:
         //              commit_applied_sml(). At arrival for a diff that is
         //              not held; inside the promotion step
@@ -1489,7 +1492,7 @@ private:
     // while the serve tip is still H-1, and every template on H-1 is refused
     // (dmn-stale), because the template on H-1 must commit the roots of the
     // H-1 list and quorum set (dashd builds them at pindexPrev). With the
-    // switch on (strict mode, #2701's serve-tip rule on), a verified diff for
+    // switch on (strict mode, the serve-tip rule on), a verified diff for
     // a block above the serve tip is held here and becomes the applied state
     // in the promotion step that makes its block the serve tip.
     //
@@ -1564,10 +1567,11 @@ private:
     }
 
     /// Hold iff all hold: the switch, strict mode (shadow mode and an unset
-    /// lookup write through), #2701's serve-tip rule for the target height
+    /// lookup write through), the serve-tip rule for the target height
     /// (its switch, body-first serving, a serve tip, the height above it),
     /// and an applied SML (the cold path writes through). main_dash forces
-    /// the switch off when #2701 is off or the external-daemon arm is armed.
+    /// the switch off when the serve-tip rule is off or the external-daemon
+    /// arm is armed.
     bool sml_hold_applies(uint32_t target_height) const {
         return m_sml_publish_at_serve_tip
             && sml_auth_strict_active()
@@ -1707,18 +1711,20 @@ private:
                             " re-driving the authoritative payee re-seed";
             }
         }
+        // E-SUPERBLOCK (R4): the SML just changed, so the governance funding
+        // threshold changes with it — re-derive max(minQuorum, weighted/10)
+        // from the CURRENT weighted MN count on EVERY accepted diff (dashcore
+        // recomputes nAbsVoteReq per tally; a one-shot seed would freeze a
+        // cold-start 0 forever or drift as the list grows). It is part of the
+        // commit, so it runs before any phase 3 effect (an inline re-seed ask
+        // may re-enter the maintainer).
+        reseed_funding_threshold();
         if (at == SmlCommitAt::Arrival) {
             m_sml_owed = OwedAfterNotify{};
             run_after_commit(owed);
         } else {
             m_sml_owed = owed;
         }
-        // E-SUPERBLOCK (R4): the SML just changed, so the governance funding
-        // threshold changes with it — re-derive max(minQuorum, weighted/10)
-        // from the CURRENT weighted MN count on EVERY accepted diff (dashcore
-        // recomputes nAbsVoteReq per tally; a one-shot seed would freeze a
-        // cold-start 0 forever or drift as the list grows).
-        reseed_funding_threshold();
     }
 
     /// PHASE 3 for one commit.
@@ -3572,6 +3578,10 @@ private:
             // "queue" — a guessed payee by another name.
             m_mn_needs_reseed = true;
             m_state.set_mn_needs_reseed(true);   // MAKE THE STATE SAY ITS NAME
+            // A new latch episode: a re-seed owed to an earlier one is not
+            // owed to this one (only a duplicate seen while this latch is set
+            // may clear it at a commit).
+            m_sml_reseed_redrive_owed = false;
             demote();
             notify_state_dirty();
             if (m_on_mn_reseed) m_on_mn_reseed();
@@ -3690,13 +3700,21 @@ public:
     /// main_dash names it --embedded-publish-at-serve-tip (alias
     /// --embedded-creditpool-publish-at-serve-tip); nothing enables it
     /// implicitly.
+    void set_credit_pool_publish_at_serve_tip(bool on) {
+        m_cp_publish_at_serve_tip = on;
+    }
+    bool credit_pool_publish_at_serve_tip() const {
+        return m_cp_publish_at_serve_tip;
+    }
+
     /// SML serve-tip hold switch (default off). Holds a verified tip diff
     /// for a block above the serve tip until the promotion that makes that
     /// block the serve tip, so templates on the serve tip are built from the
     /// serve tip's list and quorum set. Strict mode only, and only together
-    /// with #2701's switch (the hold predicate carries it); main_dash forces
-    /// it off at startup when #2701 is off or the external-daemon arm is
-    /// armed (resolve_sml_publish_at_serve_tip).
+    /// with the serve-tip rule (--embedded-publish-at-serve-tip; the hold
+    /// predicate carries it); main_dash forces it off at startup when that
+    /// rule is off or the external-daemon arm is armed
+    /// (resolve_sml_publish_at_serve_tip).
     void set_sml_publish_at_serve_tip(bool on) { m_sml_publish_at_serve_tip = on; }
     bool sml_publish_at_serve_tip() const { return m_sml_publish_at_serve_tip; }
 
@@ -3717,13 +3735,10 @@ public:
         return std::make_pair(m_sml_pending.commit.target_hash,
                               *m_sml_pending.commit.target_height);
     }
+    /// Whether a held duplicate left the reseed latch's clear and re-seed
+    /// ask to the next commit.
+    bool sml_reseed_redrive_owed() const { return m_sml_reseed_redrive_owed; }
 
-    void set_credit_pool_publish_at_serve_tip(bool on) {
-        m_cp_publish_at_serve_tip = on;
-    }
-    bool credit_pool_publish_at_serve_tip() const {
-        return m_cp_publish_at_serve_tip;
-    }
     /// Observability (STATE SAYS ITS OWN NAME): is a derived credit pool
     /// currently HELD above the serve tip, awaiting promotion? -1 = nothing
     /// held.
@@ -5503,7 +5518,10 @@ private:
     bool    m_cp_publish_at_serve_tip{false};
     // SML serve-tip hold (see the section of that name): the switch, the
     // slot, the phase-3 work a promotion-step commit owes, the re-seed ask a
-    // held duplicate owes, and the counters.
+    // held duplicate owes, and the counters. The owed re-seed belongs to the
+    // latch episode it was seen in: an authoritative re-seed or a new desync
+    // latch resets it. It survives a discard of the slot, so the next commit
+    // still clears the latch the duplicate proved current.
     bool            m_sml_publish_at_serve_tip{false};
     HeldTipSml      m_sml_pending;
     OwedAfterNotify m_sml_owed;
