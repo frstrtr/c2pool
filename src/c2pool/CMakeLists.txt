@@ -547,11 +547,17 @@ add_test(NAME bip110_m2_workshape_kat COMMAND bip110_m2_workshape_kat)
 # production seams (mint_submitted_share / job_ref_hash) on a real Node.
 # Also (19): with the share chain on, a job waits for the miner's login, an
 # empty login is refused, and a share on either arm carries the payout its
-# job's coinbase ref committed.
+# job's coinbase ref committed; the won-block arm reports the share minted on
+# the block after the submit fn and the mint, and a report that throws leaves
+# the submit accepted.
+# Also (18r) and (22): the round segments of found blocks (#1830) -- the seams
+# of sharechain_wiring.hpp on the real Node, the sharechain walk against a fake
+# lookup, and the recorder against a fake chain and a LevelDB.
 add_executable(bip110_m3_serving_kat
     bip110_m3_serving_kat.cpp
     bip110_relay_template_kat.cpp
     bip110_template_finality_kat.cpp
+    bip110_round_split_kat.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
     # (18) a real bip110::pool::Node behind the production sharechain seams.
