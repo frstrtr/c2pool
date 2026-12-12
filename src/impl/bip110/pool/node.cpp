@@ -810,9 +810,8 @@ std::vector<bip110::pool::ShareType> NodeImpl::handle_get_share(std::vector<uint
 void NodeImpl::register_template_txs(const uint256& share_hash,
                                      const nlohmann::json& template_txs)
 {
-    // Decode the GBT transactions[] (`data` = with-witness hex) OUTSIDE the node
-    // lock — the hex parse is the heavy part and must never run under
-    // m_tracker_mutex. Fail CLOSED on a malformed entry (retain nothing) rather
+    // Decode the GBT transactions[] (`data` = with-witness hex) before the
+    // m_known_txs change, which runs on the IO thread. Fail CLOSED on a malformed entry (retain nothing) rather
     // than poison the retention window.
     std::vector<coin::MutableTransaction> mtxs;
     try {
@@ -838,19 +837,20 @@ void NodeImpl::register_template_txs(const uint256& share_hash,
         txs.emplace_back(mtx);
     }
 
-    // Only the map mutation is serialized. A blocking unique_lock matches the
-    // stratum-thread write posture already used by create_local_share (main_btc
-    // drops that lock before calling us); the IO thread never blocks here. The
+    // The map change belongs to the IO thread (m_context), where the mint
+    // runs in production; from any other thread it is posted there. The
     // retention window (not m_known_txs_order) owns these entries' lifecycle.
-    {
-        std::unique_lock<std::shared_mutex> lk(m_tracker_mutex);
+    auto apply = [this, share_hash, hashes = std::move(hashes), txs = std::move(txs)]() mutable {
         bip110::pool::retain_template_txs(m_template_recent_sets, m_known_txs,
                                  hashes, txs, kTemplateRetainCap);
-    }
-
-    LOG_INFO << "[Pool] register_template_txs share=" << share_hash.GetHex().substr(0, 16)
-              << " retained " << hashes.size() << " template tx(s), window="
-              << m_template_recent_sets.size();
+        LOG_INFO << "[Pool] register_template_txs share=" << share_hash.GetHex().substr(0, 16)
+                  << " retained " << hashes.size() << " template tx(s), window="
+                  << m_template_recent_sets.size();
+    };
+    if (m_context && !m_context->get_executor().running_in_this_thread())
+        boost::asio::post(*m_context, std::move(apply));
+    else
+        apply();
 }
 
 std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint256>& share_hashes)
@@ -2177,26 +2177,50 @@ void NodeImpl::prune_shares(const uint256& /*best_share*/)
     // Cache cleanup (kept from original)
     if (m_shared_share_hashes.size() > m_max_shared_hashes)
         m_shared_share_hashes.clear();
-    // Recency-preserving bounded eviction (was: wholesale clear()). Dropping the
-    // whole cache at once destroyed every forwardable tx byte, so a share relay
-    // that referenced a just-dropped tx could no longer remember_tx-forward it
-    // and the canonical peer disconnected with "referenced unknown transaction".
-    // Evict oldest-first down to the cap, keeping the most-recently-learned txs.
-    if (m_known_txs.size() > m_max_known_txs)
-        core::evict_known_txs_to_cap(m_known_txs, m_known_txs_order, m_max_known_txs);
+    // The m_known_txs cap is enforced by evict_known_txs_io_phase(), once per
+    // clean_tracker() cycle on the IO thread.
+    if (m_raw_share_cache.size() > m_max_raw_shares)
+        m_raw_share_cache.clear();
+}
+
+bool NodeImpl::store_known_tx(const uint256& tx_hash, coin::Transaction tx)
+{
+    if (m_known_txs.contains(tx_hash))
+        return false;
+    m_known_txs.emplace(tx_hash, std::move(tx));
+    m_known_txs_order.push_back(tx_hash); // recency for bounded eviction
+    return true;
+}
+
+const coin::Transaction* NodeImpl::find_known_tx(const uint256& tx_hash) const
+{
+    auto it = m_known_txs.find(tx_hash);
+    return it == m_known_txs.end() ? nullptr : &it->second;
+}
+
+void NodeImpl::evict_known_txs_io_phase()
+{
+    // IO thread (clean_tracker's IO-phase post); m_known_txs is this
+    // thread's. The learned txs oldest-first down to m_max_known_txs; the
+    // template window's txs are the window's (enforce_known_txs_cap). A
+    // throw must not escape into clean_tracker's IO phase. Tx-forward cache
+    // only; no consensus, mint or payout state.
+    try {
+        bip110::pool::enforce_known_txs_cap(m_known_txs, m_known_txs_order,
+                                            m_template_recent_sets, m_max_known_txs);
+    } catch (const std::exception& e) {
+        LOG_WARNING << "[Pool] known_txs cap pass: " << e.what();
+    }
 
     // /p2p_stats gauges (observe-only): the SEND-side truth behind a peer
-    // dashboard reporting TXPOOL=0 for us. Published here because prune_shares
-    // is the periodic pass that already touches both containers. Relaxed
-    // stores, no lock, no consensus/mint/payout state read or written.
+    // dashboard reporting TXPOOL=0 for us. Relaxed stores, no consensus, mint
+    // or payout state read or written.
     core::obs::p2p_stats().known_txs_size.store(
         m_known_txs.size(), std::memory_order_relaxed);
     core::obs::p2p_stats().known_txs_order_size.store(
         static_cast<std::int64_t>(m_known_txs_order.size()), std::memory_order_relaxed);
     core::obs::p2p_stats().known_txs_updated_at.store(
         static_cast<std::int64_t>(core::timestamp()), std::memory_order_relaxed);
-    if (m_raw_share_cache.size() > m_max_raw_shares)
-        m_raw_share_cache.clear();
 }
 
 // (old phases 5-7 removed — replaced by p2pool-style pruning above)
@@ -3132,6 +3156,9 @@ void NodeImpl::clean_tracker()
         // releases a posted cycle's flags.
         try {
             disarm_think_watchdog();
+            // The m_known_txs cap, once per clean cycle; on the IO thread (see
+            // evict_known_txs_io_phase).
+            evict_known_txs_io_phase();
             if (clean_best_changed && m_on_best_share_changed) {
                 LOG_INFO << "[CLEAN] IO-phase: work refresh (best changed)";
                 m_on_best_share_changed();
