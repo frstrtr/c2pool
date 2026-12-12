@@ -1358,9 +1358,8 @@ private:
     /// walked (and only when no explicit peer is set) inside maybe_start_p2p().
     void configure_seed_tier() {
         if (!m_seed_tier.has_seeds()) {    // populate once (idempotent)
-            const bool testnet = m_config->m_testnet;
-            m_seed_tier.set_dns_seeds(bch_dns_seeds(testnet));     // tier 1: DNS
-            m_seed_tier.set_fixed_seeds(bch_fixed_seeds(testnet)); // tier 2: fixed
+            m_seed_tier.set_dns_seeds(bch_dns_seeds(seed_net()));     // tier 1: DNS
+            m_seed_tier.set_fixed_seeds(bch_fixed_seeds(seed_net())); // tier 2: fixed
             // Tier 3 (last-resort) bootstrap: the c2pool HTTP seed aggregator.
             // Fires only when the DNS + fixed tiers both resolve nothing, so a BCH
             // lane that loses its DNS and fixed seeds still has a recovery path.
@@ -1371,6 +1370,12 @@ private:
             m_seed_tier.set_http_peer_seeds({{"voidbind.com", 8080}});
         }
         maybe_start_peer_manager();
+    }
+
+    /// The network whose DNS and fixed seed lists this node uses: regtest,
+    /// testnet4, testnet3 or mainnet, as coin_p2p_port() below.
+    BchSeedNet seed_net() const {
+        return bch_seed_net(m_regtest, m_config->m_testnet4, m_config->m_testnet);
     }
 
     /// The coin-network P2P port for this chain (valid_ports gate + the port a
@@ -1393,13 +1398,12 @@ private:
     void maybe_start_peer_manager() {
         if (!m_coin_p2p_discover || m_peer_mgr || !m_context)
             return;
-        const bool testnet = m_config->m_testnet;
         BchPeerManagerConfig cfg;
         cfg.valid_ports = { coin_p2p_port() };
         m_peer_mgr = std::make_unique<BchCoinPeerManager>(
             *m_context, /*symbol=*/"BCH", /*data_dir=*/std::string(), cfg);
-        m_peer_mgr->set_dns_seeds(bch_dns_seeds(testnet));
-        m_peer_mgr->set_fixed_seeds(bch_fixed_seeds(testnet));
+        m_peer_mgr->set_dns_seeds(bch_dns_seeds(seed_net()));
+        m_peer_mgr->set_fixed_seeds(bch_fixed_seeds(seed_net()));
         m_peer_mgr->set_http_peer_seeds({{"voidbind.com", 8080}});
         if (m_node.rpc()) {
             // BCHN's own peers (getpeerinfo over the configured RPC).
