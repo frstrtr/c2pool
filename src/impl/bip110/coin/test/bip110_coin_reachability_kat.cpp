@@ -321,25 +321,26 @@ void t8_offline_network_plan()
 
     // --run alone (the default the staging run hit): discovery, listener, beacon.
     auto p = plan_network({false, false, 0, 0});
-    CHECK(p.discover && p.inbound_listener && p.sharechain_beacon);
+    CHECK(p.discover && p.inbound_listener && p.sharechain_beacon && p.public_ip_probe);
 
     // --run --offline, no --peer: the dial set is empty, no discovery, no listener.
     p = plan_network({false, true, 0, 0});
     CHECK(coin_dials(p, 0) == 0 && sharechain_dials(p, 0) == 0);
     CHECK(!p.discover && !p.inbound_listener && !p.sharechain_beacon && !p.discover_ignored);
+    CHECK(!p.public_ip_probe);   // no /node_info public-IP probe either
 
     // --offline wins over --coin-p2p-discover (reported as ignored).
     p = plan_network({true, true, 0, 0});
-    CHECK(!p.discover && !p.inbound_listener && p.discover_ignored);
+    CHECK(!p.discover && !p.inbound_listener && p.discover_ignored && !p.public_ip_probe);
 
     // --offline with explicit peers: only those are dialed (LAN / regtest).
     p = plan_network({false, true, 2, 1});
     CHECK(coin_dials(p, 2) == 2 && sharechain_dials(p, 1) == 1);
-    CHECK(!p.discover && !p.inbound_listener && !p.sharechain_beacon);
+    CHECK(!p.discover && !p.inbound_listener && !p.sharechain_beacon && !p.public_ip_probe);
 
     // Without --offline, --peer alone does not turn discovery on.
     p = plan_network({false, false, 1, 0});
-    CHECK(!p.discover && !p.inbound_listener && p.sharechain_beacon);
+    CHECK(!p.discover && !p.inbound_listener && p.sharechain_beacon && p.public_ip_probe);
 
     // main_bip110 goes through the plan: discovery (and with it the :8333
     // listener) from plan.discover, and no default beacon under --offline.
@@ -353,6 +354,8 @@ void t8_offline_network_plan()
     CHECK(src.find("bip110::coin::plan_network(") != std::string::npos);
     CHECK(src.find("return run_embedded(plan.discover,") != std::string::npos);
     CHECK(src.find("(offline && sharechain_addnodes.empty())") != std::string::npos);
+    CHECK(src.find("if (bip110::coin::plan_network({false, offline, 0, 0}).public_ip_probe)\n"
+                   "            mi->auto_detect_external_info();") != std::string::npos);
     CHECK(src.find("coin_p2p_discover = true;\n") == std::string::npos);   // the old --run fallback is gone
 #endif
 }

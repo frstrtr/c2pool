@@ -461,10 +461,13 @@ C2P_PARAM("web.host", WebOps, STRING, RESTART, C_DASH|C_LTC, LIT, "0.0.0.0", NON
   C2P_ALIAS("web.host", BIN_DASH, "--web-host", VALUE)
   C2P_ALIAS("web.host", BIN_LTC, "--http-host", VALUE)
 
-C2P_PARAM("web.external_ip", WebOps, STRING, LIVE, C_DASH|C_LTC, LIT, "", NONE, "miner-facing host for stratum URL")
+C2P_PARAM("web.external_ip", WebOps, STRING, LIVE, C_DASH|C_LTC|C_BTC|C_DGB|C_BCH, LIT, "", NONE, "miner-facing host for stratum URL")
   C2P_ALIAS("web.external_ip", BIN_DASH, "--external-ip", VALUE)
   C2P_ALIAS("web.external_ip", BIN_DASH, "--public-host", VALUE)
   C2P_ALIAS("web.external_ip", BIN_LTC, "--external-ip", VALUE)
+  C2P_ALIAS("web.external_ip", BIN_BTC, "--external-ip", VALUE)
+  C2P_ALIAS("web.external_ip", BIN_DGB, "--external-ip", VALUE)
+  C2P_ALIAS("web.external_ip", BIN_BCH, "--external-ip", VALUE)
 
 C2P_PARAM("web.dashboard_dir", WebOps, PATH, RESTART, C_DASH|C_LTC, LIT, "web-static", NONE, "dashboard static asset dir")
   C2P_ALIAS("web.dashboard_dir", BIN_DASH, "--dashboard-dir", VALUE)

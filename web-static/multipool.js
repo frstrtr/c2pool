@@ -169,6 +169,17 @@
         reloadCurrencyAndRefresh();
     }
 
+    // ── Stratum URL host (/node_info) ────────────────────────────────────
+    function stratumHostOf(ni) {
+        // The configured host name, else external_ip when it is an address
+        // (not 0.0.0.0), else the page's own host.
+        if (ni && typeof ni.external_host === 'string' && ni.external_host)
+            return ni.external_host;
+        if (ni && typeof ni.external_ip === 'string' && ni.external_ip && ni.external_ip !== '0.0.0.0')
+            return ni.external_ip;
+        return window.location.hostname;
+    }
+
     // ── Reload currency info and trigger full refresh ────────────────────
     function reloadCurrencyAndRefresh() {
         d3.json('../web/currency_info', function(info) {
@@ -204,8 +215,8 @@
         d3.json('../node_info', function(nodeInfo) {
             var el = document.getElementById('miner-url');
             if (el) {
-                if (nodeInfo && nodeInfo.external_ip) {
-                    el.textContent = 'stratum+tcp://' + nodeInfo.external_ip + ':' + nodeInfo.worker_port;
+                if (nodeInfo) {
+                    el.textContent = 'stratum+tcp://' + stratumHostOf(nodeInfo) + ':' + nodeInfo.worker_port;
                 } else {
                     el.textContent = 'unavailable';
                 }
