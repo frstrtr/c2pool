@@ -727,6 +727,8 @@ if (BUILD_TESTING AND GTest_FOUND)
         ${Boost_LIBRARIES}
     )
     target_link_libraries(test_dash_superblock PRIVATE c2pool_payout c2pool_hashrate c2pool_merged_mining)  # OBJECT-lib SCC direct-naming (#22/#39): core stratum/web_server TUs
+    target_compile_definitions(test_dash_superblock PRIVATE
+        DASH_P2P_CLIENT_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/impl/dash/coin/p2p_client.hpp")
     gtest_add_tests(test_dash_superblock "" AUTO)
 
 

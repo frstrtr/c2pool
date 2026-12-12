@@ -33,6 +33,7 @@
 #include <impl/dash/coin/governance_store.hpp>   // GovernanceStore (daemonless superblock)
 #include <impl/dash/coin/govsync_status.hpp>     // GovSyncStatus (R5 completeness determination)
 #include <impl/dash/coin/governance_object.hpp>  // parse_superblock_trigger, govvote_signature_hash
+#include <impl/dash/coin/trigger_rate_check.hpp> // TriggerRateLimiter (per-masternode trigger rate)
 #include <impl/dash/coin/superblock.hpp>         // resolve_superblock_payments (tri-state verdict, R6/C5 cross-check)
 #include <impl/dash/coin/deployment_status.hpp>  // V24State (R6 v24-strict payment matching)
 #include <impl/dash/coin/vendor/masternode_payments.hpp> // C5: GetBlockTxOutsForPayee (MN-derived block value)
@@ -446,6 +447,7 @@ public:
         std::vector<uint8_t> vch_sig;
         uint256              sig_hash;           // govobject_signature_hash
         std::string          peer_key;           // delivering session
+        int64_t              time{0};            // nTime: creation time (trigger rate check)
     };
     void set_object_verifier(std::function<GovSigCheck(const GovObjectContext&)> fn) {
         m_object_check = std::move(fn);
@@ -554,6 +556,9 @@ public:
     uint64_t gov_triggers_rejected() const  { return m_gov_triggers_rejected; }
     /// Triggers not admitted for their event height (admit_trigger_height).
     uint64_t gov_triggers_height_refused() const { return m_gov_triggers_height_refused; }
+    /// Triggers not admitted by the per-masternode rate check (admit_trigger_rate).
+    uint64_t gov_triggers_rate_refused() const { return m_gov_triggers_rate_refused; }
+    const TriggerRateLimiter& gov_trigger_rate() const { return m_trigger_rate; }
     uint64_t gov_votes_memo_hits() const    { return m_gov_votes_memo_hits; }
     uint64_t gov_orphans_dropped() const    { return m_orphan_dropped; }
     uint64_t gov_c5_unverified() const      { return m_c5_unverified; }
@@ -3976,6 +3981,7 @@ private:
         }
         std::string plain(o.vch_data.begin(), o.vch_data.end());
         auto trig = parse_superblock_trigger(plain, o.object_hash, m_gov_testnet);
+        if (chk == GovSigCheck::Valid && !admit_trigger_rate(o)) return;
         if (trig && !admit_trigger_height(o, trig->event_block_height)) return;
         if (chk == GovSigCheck::CannotVerify) {
             const int32_t eh = trig ? trig->event_block_height : 0;
@@ -4028,6 +4034,41 @@ private:
                  << (valid ? "more than two superblock cycles ahead of the last tip h=" +
                                  std::to_string(m_prev_height)
                            : std::string("not a superblock height"))
+                 << " (dashd parity) — not stored";
+        return false;
+    }
+
+    /// Per-masternode trigger rate check (trigger_rate_check.hpp; Dash Core
+    /// v24.0.6 MasternodeRateCheck / MasternodeRateUpdate) for a trigger whose
+    /// masternode signature verified. It runs before the event height and
+    /// store rules, so a trigger those rules then refuse still counts. A
+    /// trigger already counted is not checked or counted again (dashd
+    /// processes each object once). A trigger whose signature cannot be
+    /// checked yet is not counted; it is checked when it verifies. A refused
+    /// trigger is dropped: never stored, held or recorded. It is not
+    /// remembered as processed, so a later delivery is checked again (dashd
+    /// does not mark it erased either). Counted in gov_triggers_rate_refused().
+    /// Returns false when dropped.
+    bool admit_trigger_rate(const GovObjectContext& o) {
+        if (m_trigger_rate.counted(o.object_hash)) return true;
+        const TriggerRateLimiter::Key mn{o.mn_outpoint_hash, o.mn_outpoint_index};
+        const auto v = m_trigger_rate.check(mn, o.time, m_now_fn(),
+                                            superblock_cycle_seconds(m_gov_sb_cycle));
+        if (v == TriggerRateVerdict::Ok) {
+            m_trigger_rate.note(mn, o.time, o.object_hash);
+            return true;
+        }
+        ++m_gov_triggers_rate_refused;
+        // As for an invalid signature: a masternode YES already buffered for
+        // this object keeps the unfunded verdict unprovable.
+        if (has_orphan_yes(o.object_hash))
+            m_gov_store.note_outstanding(o.object_hash, GovOutstandingKind::OrphanYesVote, 0);
+        else
+            m_gov_store.clear_outstanding(o.object_hash);   // a held record is dropped too
+        drop_pending_object(o.object_hash);                 // never held
+        LOG_INFO << "[GOVSYNC] trigger " << o.object_hash.GetHex().substr(0, 16)
+                 << " from masternode " << o.mn_outpoint_hash.GetHex().substr(0, 16) << "-"
+                 << o.mn_outpoint_index << " NOT ADMITTED: " << trigger_rate_verdict_name(v)
                  << " (dashd parity) — not stored";
         return false;
     }
@@ -4942,6 +4983,8 @@ private:
     uint64_t m_gov_triggers_seen{0};
     uint64_t m_gov_triggers_rejected{0};
     uint64_t m_gov_triggers_height_refused{0};
+    uint64_t m_gov_triggers_rate_refused{0};
+    TriggerRateLimiter m_trigger_rate;       // per-masternode trigger rate (admit_trigger_rate)
     std::function<void()> m_on_state_dirty;  // SML/bestCL/reorg -> re-issue work
     std::function<void()> m_on_mn_reseed;    // payee desync -> authoritative protx re-seed
     ReseedReason m_last_reseed_reason{ReseedReason::None};   // F2: why the last ask fired
