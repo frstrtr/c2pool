@@ -187,7 +187,9 @@ TEST(DgbStoreRulesEpoch, TheNodeRunsItBeforeTheLoadAndHonoursIt)
     const auto fn = cpp.find("void NodeImpl::load_persisted_shares(");
     ASSERT_NE(fn, std::string::npos);
     const auto by_version = cpp.find("if (version_filter.version_refused(static_cast<int64_t>(ver), hash))", fn);
-    const auto parse = cpp.find("auto share = dgb::load_share(static_cast<int64_t>(ver), ps, NetService{\"database\", 0});", fn);
+    // The parse; its peer_addr argument, dgb::restored_share_origin(), is
+    // pinned by DgbYesVoteOrigins.LevelDbReloadStampsTheRestoredMarker.
+    const auto parse = cpp.find("auto share = dgb::load_share(static_cast<int64_t>(ver), ps,", fn);
     const auto by_parent = cpp.find("if (version_filter.parent_refused(stored_prev, hash))", fn);
     const auto add = cpp.find("m_tracker.add(share);", fn);
     const auto trust = cpp.find("if (meta.is_verified && m_trust_stored_verified) {", fn);
