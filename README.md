@@ -239,7 +239,7 @@ export PATH="$PATH:$HOME/.local/bin"   # so `conan` is on PATH (add to ~/.bashrc
 conan profile detect --force
 
 git clone https://github.com/frstrtr/c2pool.git
-cd c2pool && git checkout v0.2.12.19.1   # or the newest tag on the Releases page; omit to build master
+cd c2pool && git checkout v0.2.12.20     # or the newest tag on the Releases page; omit to build master
 mkdir build && cd build
 conan install .. --build=missing --output-folder=. --settings=build_type=Release
 cmake .. -DCMAKE_TOOLCHAIN_FILE=conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release
