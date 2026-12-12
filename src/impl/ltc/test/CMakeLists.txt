@@ -44,6 +44,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # NodeImpl + real loopback peer. Same folding rule: into the existing
     # allowlisted target.
     #
+    # send_shares_lock_test.cpp: send_shares runs under its caller's shared
+    # tracker lock and takes none of its own (a std::shared_mutex must not be
+    # locked twice by one thread). REAL NodeImpl + real loopback peer. Same
+    # folding rule: into the existing allowlisted target.
+    #
     # restart_reload_window_test.cpp: the 2026-11-13 restart stall — a restart
     # reloads the whole persisted window (the store's height index keeps every
     # share of a height; the loader reads the share records). REAL store and
@@ -729,6 +734,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         self_connection_ban_test.cpp
         one_link_per_peer_test.cpp
         serve_marked_shares_test.cpp
+        send_shares_lock_test.cpp
         bootstrap_hosts_test.cpp
         share_address_all_upper_test.cpp
         share_contents_end_test.cpp

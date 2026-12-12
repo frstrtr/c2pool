@@ -1533,24 +1533,25 @@ void NodeImpl::retry_deferred_sharereqs()
                                                               : SHAREREQ_RETRY_INTERVAL);
 }
 
-std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint256>& share_hashes)
+std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint256>& share_hashes,
+                                           const std::shared_lock<std::shared_mutex>& held)
 {
     // F2: the return value is the set of share hashes that ACTUALLY reached this
     // peer's write path. Every early return below abandons the whole batch, and
     // the caller must not mark an abandoned batch as broadcast — see
     // broadcast_share() and core/known_txs_backing.hpp.
 
-    // try_to_lock per the architectural rule (node.hpp:67) — see freeze
-    // analysis in handle_get_share above.  If we can't acquire NOW, skip
-    // this batch.  The shares are still in our chain; the next broadcast
-    // cycle (or the next think() result) picks them up.
-    std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);
-    if (!lock.owns_lock())
+    // Runs under the caller's shared tracker lock: broadcast_share and
+    // readvertise_best_share take it without blocking (try_to_lock, see
+    // tracker_mutex() in node.hpp) and pass it here. A thread must not lock a std::shared_mutex twice, so this takes
+    // no lock of its own. Without the caller's lock on m_tracker_mutex nothing
+    // is sent: the shares stay un-marked and the next broadcast re-offers them.
+    if (!held.owns_lock() || held.mutex() != &m_tracker_mutex)
     {
-        static int defer_log = 0;
-        if (defer_log++ % 50 == 0)
-            LOG_INFO << "[send_shares] tracker busy — skipping send to "
-                     << peer->addr().to_string() << " (will retry next cycle)";
+        static std::atomic<int> missing_log{0};
+        if (missing_log.fetch_add(1, std::memory_order_relaxed) % 50 == 0)
+            LOG_WARNING << "[send_shares] called without the tracker lock — nothing sent to "
+                        << peer->addr().to_string();
         return {};
     }
 
@@ -1853,7 +1854,7 @@ void NodeImpl::broadcast_share(const uint256& share_hash)
     // Walk the chain back from share_hash, collecting un-broadcast shares.
     //
     // F2: do NOT mark them shared here. send_shares() can abandon the entire
-    // batch (tracker-lock miss, empty batch) or skip individual shares (the F3
+    // batch (no tracker lock passed, empty batch) or skip individual shares (the F3
     // tx-completeness gate), and with zero peers connected nothing is written at
     // all. Marking at walk time retires those shares permanently — the next walk
     // breaks on the marked hash, no retry path exists, and m_shared_share_hashes
@@ -1885,7 +1886,7 @@ void NodeImpl::broadcast_share(const uint256& share_hash)
 
     std::vector<uint256> actually_sent;
     for (auto& [nonce, peer] : m_peers) {
-        auto sent = send_shares(peer, to_send);
+        auto sent = send_shares(peer, to_send, lock);
         actually_sent.insert(actually_sent.end(), sent.begin(), sent.end());
         // Record only OUR OWN shares that THIS peer was actually sent, not the
         // pre-gate batch: a share the gate withheld, or a batch send_shares
@@ -2152,7 +2153,7 @@ void NodeImpl::readvertise_best_share()
         return;
 
     for (auto& [nonce, peer] : m_peers) {
-        auto sent = send_shares(peer, to_send);
+        auto sent = send_shares(peer, to_send, lock);
         // Own shares actually sent to THIS peer only; see broadcast_share.
         // Other miners' head shares are re-pushed here on every best change,
         // which is how dba0be63d came to brand them.
