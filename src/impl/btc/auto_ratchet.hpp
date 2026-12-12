@@ -116,7 +116,7 @@ inline bool is_self_origin(const NetService& peer_addr)
 // BTC restores only shares it received, so it may have come from any peer,
 // and counting it as self gave a node whose only YES-voter is one peer two
 // origins after a restart (the reloaded votes as self plus that peer's new
-// ones). DASH (#2052) and DGB (#2614) count a restored share as self.
+// ones). The rule is the same on every lane: a restored share adds no origin.
 class YesVoteOrigins
 {
 public:
