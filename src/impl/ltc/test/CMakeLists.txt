@@ -47,7 +47,9 @@ if (BUILD_TESTING AND GTest_FOUND)
     # restart_reload_window_test.cpp: the 2026-11-13 restart stall — a restart
     # reloads the whole persisted window (the store's height index keeps every
     # share of a height; the loader reads the share records). REAL store and
-    # NodeImpl. Same folding rule: into the existing allowlisted target.
+    # NodeImpl. Also the startup seed: the REAL ltc::Node constructor publishes
+    # the reloaded verified best for a job built during the first think. Same
+    # folding rule: into the existing allowlisted target.
     #
     # parent_fetch_rotation_test.cpp: same incident — a parent is asked of every
     # connected peer, at once, before the pacer backs it off. REAL NodeImpl +

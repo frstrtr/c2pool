@@ -23,7 +23,11 @@
 //     of the main chain; the window is the 2*CHAIN_LENGTH+10 absheights ending
 //     at the highest VERIFIED share, so an unverified share claiming a huge
 //     absheight neither hides the chain nor gets it pruned; with nothing
-//     verified, nothing is pruned.
+//     verified, nothing is pruned;
+//   * the startup seed (the REAL ltc::Node constructor over a REAL store): a
+//     job built on another thread while the first think holds the tracker
+//     lock gets the best share of the reloaded verified chain (ZERO before
+//     the constructor published it); an unverified reload publishes nothing.
 //
 // RED on master: every store and loader test here except
 // GracefulStopReloadsTheNewestWindowAndPrunesBelowIt (master's count-based
@@ -37,15 +41,20 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <shared_mutex>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
+
+#include <boost/asio/io_context.hpp>
 
 #include <c2pool/storage/sharechain_storage.hpp>
 #include <core/filesystem.hpp>
 #include <core/leveldb_store.hpp>
 #include <core/pack.hpp>
 #include <core/uint256.hpp>
+#include <impl/ltc/config.hpp>
 #include <impl/ltc/node.hpp>
 #include <impl/ltc/persisted_reload.hpp>
 #include <impl/ltc/share.hpp>
@@ -424,6 +433,69 @@ TEST(LtcRestartReload, WindowEndsAtTheHighestVerifiedShare)
     EXPECT_FALSE(u.anchored_on_verified);
     EXPECT_EQ(u.low, 7u);
     EXPECT_FALSE(u.prune_below);
+}
+
+// ---- the startup seed -------------------------------------------------------
+
+// The REAL ltc::Node constructor (mainnet params) over the data dir's store.
+struct StartupNode
+{
+    boost::asio::io_context ioc;
+    std::unique_ptr<ltc::Config> config;
+    std::unique_ptr<ltc::Node> node;
+    StartupNode()
+    {
+        config = std::make_unique<ltc::Config>("ltc_seed_kat");
+        config->m_testnet = false;
+        config->pool()->m_bootstrap_addrs.clear();
+        node = std::make_unique<ltc::Node>(&ioc, config.get());
+    }
+};
+
+// What a job build on another thread reads while the first think holds the
+// tracker lock exclusively.
+uint256 best_during_the_first_think(ltc::Node& node)
+{
+    std::unique_lock<std::shared_mutex> first_think(node.tracker_mutex());
+    uint256 seen = H(0xdead);
+    std::thread job([&] { seen = node.best_share_hash(); });
+    job.join();
+    return seen;
+}
+
+TEST(LtcStartupSeed, AJobDuringTheFirstThinkGetsTheReloadedBest)
+{
+    DataDir dd("seed");
+    const auto main = linear_chain(0x5eed, 1, 40);
+    {
+        c2pool::storage::SharechainStorage st("litecoin");   // the mainnet node's store
+        ASSERT_TRUE(st.is_available());
+        persist(st, main);
+        mark_verified(st, main);
+    }
+    StartupNode s;
+    ASSERT_EQ(s.node->tracker().verified.size(), main.size()) << "reloaded verified";
+    EXPECT_EQ(best_during_the_first_think(*s.node), main.back().hash);
+    EXPECT_EQ(s.node->best_share_hash(), main.back().hash) << "the same once the lock is free";
+}
+
+TEST(LtcStartupSeed, AnUnverifiedReloadPublishesNothing)
+{
+    DataDir dd("seed_unverified");
+    const auto main = linear_chain(0x5eee, 1, 40);
+    {
+        c2pool::storage::SharechainStorage st("litecoin");
+        ASSERT_TRUE(st.is_available());
+        persist(st, main);   // stored, never verified
+    }
+    StartupNode s;
+    ASSERT_EQ(s.node->tracker().chain.size(), main.size());
+    ASSERT_EQ(s.node->tracker().verified.size(), 0u);
+    EXPECT_EQ(best_during_the_first_think(*s.node), uint256::ZERO);
+    // With the lock free and no peers the election answers the raw head; it
+    // is not verified, so it is never the busy answer.
+    EXPECT_EQ(s.node->best_share_hash(), main.back().hash);
+    EXPECT_EQ(best_during_the_first_think(*s.node), uint256::ZERO);
 }
 
 } // namespace
