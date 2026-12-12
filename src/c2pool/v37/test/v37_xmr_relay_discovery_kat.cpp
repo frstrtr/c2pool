@@ -6,13 +6,15 @@
 //   D1 PeerBook: learn / good / failed-backoff / bad (never re-learned) /
 //      cap (a good entry is never displaced by a candidate) / expiry / order
 //   D2 five nodes, each knowing ONLY node 0: every node ends linked to >= 3
-//      others, learned through FB_ADDR; one link per node pair
+//      others, learned through FB_ADDR; each of the 6 pairs among n1..n4
+//      holds exactly one link
 //   D3 a node of ANOTHER pool (another pool identity) offered as a candidate is
 //      refused at HELLO, never good, never re-learned from an ADDR
 //   D4 restart with node 0 DOWN and no seed: the persisted book alone
 //      reconnects the node to its stored peers
 //   D5 abuse: an unsolicited FB_ADDR is ignored; a GETADDR flood is throttled;
 //      a discovery-OFF node counts 0x4c/0x4d as unknown and keeps the socket
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -60,17 +62,26 @@ struct DNode {
     }
 };
 
-static std::string graph(const std::vector<DNode*>& ns) {
+// Per node of `ns`: the relay address of each HELLO-ok link (a duplicate shows twice).
+using LinkRead = std::vector<std::vector<std::string>>;
+
+static std::string graph_of(const std::vector<DNode*>& ns, const LinkRead& links) {
     std::map<std::string, std::string> nm;
     for (auto* n : ns) nm[n->key()] = n->name;
     std::string g;
-    for (auto* n : ns) {
-        g += "      " + n->name + " -> {";
+    for (std::size_t i = 0; i < ns.size(); ++i) {
+        g += "      " + ns[i]->name + " -> {";
         bool first = true;
-        for (const auto& k : n->link_keys()) { g += (first ? "" : ",") + (nm.count(k) ? nm[k] : k); first = false; }
+        for (const auto& k : links[i]) { g += (first ? "" : ",") + (nm.count(k) ? nm[k] : k); first = false; }
         g += "}\n";
     }
     return g;
+}
+
+static std::string graph(const std::vector<DNode*>& ns) {
+    LinkRead v;
+    for (auto* n : ns) { const auto s = n->link_keys(); v.emplace_back(s.begin(), s.end()); }
+    return graph_of(ns, v);
 }
 
 static void d1_book(Checker& C) {
@@ -138,13 +149,58 @@ int main() {
     // Every link not to n0 exists because some node learned the other's address
     // from an FB_ADDR and dialed it (a node may end with only INBOUND learned
     // links: its peers dialed it first).
-    bool via_addr = true; u64 dial_ok = 0;
-    for (auto& n : ns) { via_addr = via_addr && n->relay().stats().addr_learned.load() >= 3; dial_ok += n->relay().stats().disc_dial_ok.load(); }
+    // ">= 3 links each" holds once n1..n4 form a ring, before the last learned
+    // dials finish; and two nodes that dial each other at once hold both links
+    // until the dialer of the higher nonce closes its own (dup_link_rule). Both
+    // finish asynchronously, so D2 polls, bounded, until ONE reading of every
+    // node's HELLO-ok links shows each of the 6 pairs among n1..n4 joined by
+    // exactly one link. The pairs are counted from that reading, not from
+    // disc_dial_ok (a dial attempt, counted before the duplicate rule runs).
+    // A duplicate still open at the bound fails D2 (#1885). The checks and
+    // the printout use that same, last reading.
+    auto read_links = [&] {
+        LinkRead v;
+        for (auto* n : all) {
+            std::vector<std::string> k;
+            for (const auto& [a, o] : n->relay().ready_links()) { (void)o; k.push_back(a); }
+            v.push_back(std::move(k));
+        }
+        return v;
+    };
+    // links between all[i] and all[j] as each end sees them
+    auto nlinks = [&](const LinkRead& r, std::size_t i, std::size_t j) {
+        return (std::size_t)std::count(r[i].begin(), r[i].end(), all[j]->key());
+    };
+    LinkRead snap;
+    int linked_pairs = 0, dup_pairs = 0;
+    auto one_per_pair = [&] {
+        snap = read_links();
+        linked_pairs = 0; dup_pairs = 0;
+        for (std::size_t i = 1; i < all.size(); ++i)
+            for (std::size_t j = i + 1; j < all.size(); ++j) {
+                const std::size_t a = nlinks(snap, i, j), b = nlinks(snap, j, i);
+                if (a >= 1 && b >= 1) ++linked_pairs;
+                if (a > 1 || b > 1) ++dup_pairs;
+            }
+        return dup_pairs == 0 && linked_pairs >= 6;
+    };
+    const auto t2 = std::chrono::steady_clock::now();
+    (void)wait_until(one_per_pair, 15000ms, 50ms);
+    std::printf("    D2 settle wait %lld ms\n",
+                (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t2).count());
+    bool via_addr = true;
+    for (auto& n : ns) via_addr = via_addr && n->relay().stats().addr_learned.load() >= 3;
+    if (!(via_addr && linked_pairs >= 6 && dup_pairs == 0)) {
+        std::printf("    D2 last reading (%d of 6 pairs linked, %d with a duplicate):\n%s", linked_pairs, dup_pairs,
+                    graph_of(all, snap).c_str());
+        for (std::size_t i = 1; i < all.size(); ++i)
+            for (std::size_t j = i + 1; j < all.size(); ++j)
+                std::printf("      %s-%s: %zu link(s) at %s, %zu at %s\n", all[i]->name.c_str(), all[j]->name.c_str(),
+                            nlinks(snap, i, j), all[i]->name.c_str(), nlinks(snap, j, i), all[j]->name.c_str());
+    }
     C(via_addr, "D2 n1..n4 each learned >= 3 addresses via FB_ADDR");
-    C(dial_ok >= 6, "D2 >= 6 learned dials completed HELLO (the 6 pairs among n1..n4)");
-    bool one_link = true;
-    for (auto* n : all) one_link = one_link && n->link_keys().size() == n->links();
-    C(one_link, "D2 at most one link per node pair (duplicates dropped)");
+    C(linked_pairs >= 6, "D2 HELLO-ok links join all 6 pairs among n1..n4 (distinct pairs, one reading)");
+    C(dup_pairs == 0, "D2 one link per node pair: no duplicate open at the 15 s bound (#1885)");
     for (auto* n : all) std::printf("    %s %s\n", n->name.c_str(), n->relay().disc_describe().c_str());
 
     std::printf("-- D3 another pool's node offered as a candidate\n");
