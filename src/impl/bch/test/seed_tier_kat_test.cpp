@@ -42,7 +42,11 @@
 #include <vector>
 
 #include <core/netaddress.hpp>
+#include <boost/asio/ip/address.hpp>
+#include <set>
+#include <string>
 #include "../coin/seed_tier.hpp"
+#include "../coin/chain_seeds.hpp"
 
 namespace {
 int failures = 0;
@@ -52,6 +56,45 @@ int failures = 0;
 using bch::coin::SeedTier;
 
 NetService ns(const std::string& ip, uint16_t port) { return NetService(ip, port); }
+
+// One BCHN fixed-seed list (bitcoin-cash-node chainparamsseeds.h, 2f611e53):
+// its size and IPv6 count, every entry a numeric routable literal with a
+// port, no duplicate, and an IPv6 entry carrying NET_IPV6 (equal to the
+// NetService of its parsed address, unequal to the one made from the bare
+// string, which defaults to NET_IPV4).
+void check_fixed_list(const char* name, const std::vector<NetService>& list,
+                      std::size_t want_total, std::size_t want_v6)
+{
+    std::size_t v6 = 0;
+    std::set<std::string> seen;
+    for (const auto& s : list) {
+        boost::system::error_code ec;
+        const auto a = boost::asio::ip::make_address(s.address(), ec);
+        if (ec) { std::cerr << "FAIL: " << name << " " << s.to_string() << " is not a numeric literal\n"; ++failures; continue; }
+        CHECK(s.port() != 0);
+        CHECK(!a.is_loopback() && !a.is_unspecified() && !a.is_multicast());
+        CHECK(seen.insert(s.to_string()).second);
+        CHECK(s == NetService(a, s.port()));
+        if (a.is_v6()) {
+            ++v6;
+            CHECK(!a.to_v6().is_v4_mapped() && !a.to_v6().is_link_local());
+            CHECK(s != NetService(s.address(), s.port()));
+        }
+    }
+    if (list.size() != want_total || v6 != want_v6) {
+        std::cerr << "FAIL: " << name << " has " << list.size() << " seeds, " << v6
+                  << " IPv6; want " << want_total << ", " << want_v6 << "\n";
+        ++failures;
+    }
+}
+
+bool contains(const std::vector<NetService>& list, const NetService& s)
+{
+    for (const auto& e : list) if (e == s) return true;
+    return false;
+}
+
+NetService lit(const char* ip, uint16_t port) { return NetService(boost::asio::ip::make_address(ip), port); }
 } // namespace
 
 int main()
@@ -278,6 +321,35 @@ int main()
         CHECK(d.has_value());
         CHECK(*d == 60);                            // base, NOT 3600
         CHECK(e.attempt == 1);
+    }
+
+    // ---- 5) BCHN fixed seeds (chainparamsseeds.h at 2f611e53) -----------
+    //     mainnet: 112 IPv4, no IPv6 (BCHN lists none; its 11 .onion entries
+    //     are left out); testnet3: 15 IPv4 + 3 IPv6; testnet4: 9 IPv4 + 1 IPv6.
+    {
+        using namespace bch::coin;
+        const auto mainnet = bch_mainnet_fixed_seeds();
+        const auto t3   = bch_testnet_fixed_seeds();
+        const auto t4   = bch_testnet4_fixed_seeds();
+        check_fixed_list("mainnet",  mainnet, 112, 0);
+        check_fixed_list("testnet3", t3,    18, 3);
+        check_fixed_list("testnet4", t4,    10, 1);
+        // BCHN's first and last mainnet entries, in its order.
+        CHECK(!mainnet.empty() && mainnet.front() == lit("3.136.102.242", 11333));
+        CHECK(!mainnet.empty() && mainnet.back()  == lit("222.128.55.86", 2101));
+        CHECK(contains(t3, lit("2001:470:ec1b:dead::11", 18333)));
+        CHECK(contains(t3, lit("2607:5300:203:9012::", 18333)));
+        CHECK(contains(t3, lit("2a01:4f8:121:4295::2", 12033)));
+        CHECK(contains(t4, lit("2001:bc8:1201:711:2247:47ff:fe7f:8590", 28333)));
+        // The per-network selector keeps its routing (testnet -> testnet3).
+        CHECK(bch_fixed_seeds(false) == mainnet);
+        CHECK(bch_fixed_seeds(true)  == t3);
+        // DNS first, the literals only when DNS resolved nothing.
+        const std::vector<NetService> dns = { ns("1.1.1.1", 8333) };
+        const auto with_dns = SeedTier::build_ladder(dns, mainnet, {});
+        CHECK(with_dns.size() == 1 && with_dns[0] == dns[0]);
+        const auto no_dns = SeedTier::build_ladder({}, mainnet, {});
+        CHECK(no_dns == mainnet);
     }
 
     if (failures == 0) {
