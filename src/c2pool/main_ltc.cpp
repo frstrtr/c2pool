@@ -357,6 +357,7 @@ static void segfault_handler(int sig) {
 #include <c2pool/ltc_doge_chain_net.hpp>
 #include <c2pool/ltc_explorer_setting.hpp>   // explorer on unless --no-explorer / explorer: false
 #include <core/sha256_init.hpp>
+#include <core/thread_stack_floor.hpp>  // core::ensure_thread_stack_floor (8 MiB thread stacks)
 
 // Bring the address validation types into scope
 using Blockchain = c2pool::address::Blockchain;
@@ -895,6 +896,10 @@ static int dump_doge_schedule_anchors(const std::string& dir, const std::string&
 }
 
 int main(int argc, char* argv[]) {
+    // Thread stacks of at least 8 MiB, before any thread starts:
+    // core/thread_stack_floor.hpp (an unlimited RLIMIT_STACK soft limit
+    // otherwise gives every thread 2 MiB).
+    core::ensure_thread_stack_floor();
     // SHA-256 implementation (SSE4 / AVX2 / SHA-NI when the CPU has them),
     // self-tested, before any thread starts: core/sha256_init.hpp.
     core::init_sha256();
