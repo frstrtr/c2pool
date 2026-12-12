@@ -382,4 +382,28 @@ private:
     std::atomic<bool> m_pin_live{false};
 };
 
+/// The DGB lane's /api/coin_peers in-use sets (any thread):
+///   "connected": the pool's rows (CoinPool::rows(), its slots at the last
+///   tick);
+///   "pinned": `pin`, the --coin-daemon text as given, and every protected
+///   local node of `manager` (DgbCoinPeerManager::protected_peer_keys()):
+///   the pin by IP, a host-name pin as each IP CoinPool::resolve_pin()
+///   registered, and a protected pin loaded from the peer file.
+/// The feed is the manager's tried set, so the manager's view of the pin is
+/// the one that matches its entries.
+inline nlohmann::json coin_peers_in_use(const std::vector<btc::coin::CoinPeerRow>& rows,
+                                        const DgbCoinPeerManager* manager, const std::string& pin)
+{
+    nlohmann::json connected = nlohmann::json::array();
+    for (const auto& row : rows)
+        connected.push_back(row.addr);
+    nlohmann::json pinned = nlohmann::json::array();
+    if (!pin.empty())
+        pinned.push_back(pin);
+    if (manager)
+        for (const auto& key : manager->protected_peer_keys())
+            pinned.push_back(key);
+    return nlohmann::json{{"dgb", {{"connected", std::move(connected)}, {"pinned", std::move(pinned)}}}};
+}
+
 } // namespace dgb::coin

@@ -16,6 +16,7 @@
 #include "address_utils.hpp"
 #include "coin_registry.hpp"
 #include "ip_mask.hpp"
+#include "netaddress.hpp"   // ::is_routable (/api/coin_peers seed rule)
 #include "socket.hpp"
 
 // Real coin daemon access (optional - only active when set_coin_node() is called)
@@ -8543,7 +8544,7 @@ nlohmann::json MiningInterface::rest_web_version()
     return m_pool_version;
 }
 
-nlohmann::json MiningInterface::rest_coin_peers(const std::string& remote_ip)
+nlohmann::json MiningInterface::rest_coin_peers(const std::string& remote_ip, bool reveal_ips)
 {
     // Rate limit: max 6 requests per minute per IP
     auto now = std::chrono::steady_clock::now();
@@ -8577,7 +8578,26 @@ nlohmann::json MiningInterface::rest_coin_peers(const std::string& remote_ip)
     if (!m_coin_peers_fn)
         return nlohmann::json::object();
 
-    return m_coin_peers_fn();
+    nlohmann::json feed = m_coin_peers_fn();
+    if (reveal_ips)
+        return feed;   // direct local viewer: the lane's feed as it is
+
+    // Any other viewer, a remote c2pool node fetching seeds included: the
+    // publicly routable "ip:port" entries this node does not use now. With no
+    // in-use hook, a hook that throws or one that returns no object, the peers
+    // in use are not known: every list is empty.
+    nlohmann::json in_use;   // null: the peers in use are not known
+    if (m_coin_peers_in_use_fn) {
+        try { in_use = m_coin_peers_in_use_fn(); } catch (...) { in_use = nullptr; }
+    }
+    if (!in_use.is_object()) {
+        nlohmann::json none = nlohmann::json::object();
+        if (feed.is_object())
+            for (auto it = feed.begin(); it != feed.end(); ++it)
+                none[it.key()] = nlohmann::json::array();
+        return none;
+    }
+    return core::coin_peer_seeds_for_remote_viewer(feed, in_use);
 }
 
 namespace {
@@ -11164,7 +11184,7 @@ nlohmann::json MiningInterface::rest_tracker_debug()
 
 // ──────────── Merged mining endpoints ────────────────────────────────────
 
-nlohmann::json MiningInterface::rest_merged_stats()
+nlohmann::json MiningInterface::rest_merged_stats(bool reveal_ips)
 {
     nlohmann::json result = nlohmann::json::object();
     if (!m_mm_manager || !m_mm_manager->has_chains()) {
@@ -11194,7 +11214,11 @@ nlohmann::json MiningInterface::rest_merged_stats()
         net["blocks_found"]   = m_mm_manager->get_chain_block_count(ci.chain_id);
         net["current_height"] = ci.current_height;
         net["current_tip"]    = ci.current_tip;
-        net["rpc_host"]       = ci.rpc_host;
+        // The merged daemon's configured host name or IP: a direct local
+        // viewer only. No token for the others: the dashboard does not read
+        // this key, and a host name is not an IP endpoint.
+        if (reveal_ips)
+            net["rpc_host"]   = ci.rpc_host;
         net["rpc_port"]       = ci.rpc_port;
         net["p2p_port"]       = ci.p2p_port;
         net["multiaddress"]   = ci.multiaddress;
@@ -12215,6 +12239,216 @@ nlohmann::json MiningInterface::rest_discovered_merged_blocks()
     return arr;
 }
 
+// ── Coin peer rows for a viewer that is not direct local ────────────────────
+namespace {
+
+// A key whose value is a peer address, whatever the value's form.
+bool is_coin_peer_address_key(const std::string& key)
+{
+    static const char* const kAddressKeys[] = {
+        "addr", "address", "addrlocal", "addrbind", "host", "ip", "endpoint", "peer", "remote"};
+    for (const char* k : kAddressKeys)
+        if (key == k)
+            return true;
+    return false;
+}
+
+// A string that names a peer, as an object key or as a value: an IP endpoint
+// ("203.0.113.7", "203.0.113.7:9999", "[2001:db8::5]:9999"), a host name
+// with a port ("seed.example.org:9999", "<56 base32>.onion:9999": one colon,
+// a port in 1..65535, a host of letters, digits, '.', '-' and '_'), or an
+// I2P host with port 0 ("<52 base32>.b32.i2p:0", the form Bitcoin Core
+// writes for an I2P peer), or an onion or I2P host with no port
+// ("<56 base32>.onion", "<52 base32>.b32.i2p"). Port 0 on any other host
+// is not a peer, nor is a host name with no port. The .onion / .i2p
+// suffixes are matched in any case.
+bool is_coin_peer_endpoint(const std::string& s)
+{
+    if (core::is_ip_endpoint(s))
+        return true;
+    const core::HostPort hp = core::parse_host_port(s);
+    std::string lower(s);
+    for (char& c : lower)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const bool i2p_port0 = !hp.port && lower.ends_with(".i2p:0");
+    const bool bare_overlay = s.find(':') == std::string::npos && (lower.ends_with(".onion") || lower.ends_with(".i2p"));
+    if (!(hp.port || i2p_port0 || bare_overlay) || hp.host.empty())
+        return false;
+    for (const char c : hp.host)
+        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '-' && c != '_')
+            return false;
+    return true;
+}
+
+void mask_coin_peer_value(nlohmann::json& j, bool address_key);
+
+// An object at any depth of the coin peer rows: each value by its key, and a
+// key that names a peer replaced by its token. Keys that give one token keep
+// one entry.
+void mask_coin_peer_object(nlohmann::json& obj)
+{
+    nlohmann::json out = nlohmann::json::object();
+    for (auto it = obj.begin(); it != obj.end(); ++it) {
+        nlohmann::json value = std::move(it.value());
+        mask_coin_peer_value(value, is_coin_peer_address_key(it.key()));
+        const std::string key = is_coin_peer_endpoint(it.key()) ? core::mask_coin_peer_endpoint(it.key()) : it.key();
+        out[key] = std::move(value);
+    }
+    obj = std::move(out);
+}
+
+// One value of the coin peer rows. A string under an address key becomes its
+// core::mask_coin_peer_endpoint() token, and so does any other string that
+// names a peer (is_coin_peer_endpoint(): an IP endpoint, "name:port", an
+// onion or I2P endpoint), as a row, an array element or under any key; ""
+// and "private" are kept. Under an address key a value that is not a string
+// is null. Arrays and objects are walked; numbers, booleans and null under
+// other keys are kept.
+void mask_coin_peer_value(nlohmann::json& j, bool address_key)
+{
+    if (j.is_string()) {
+        const std::string v = j.get<std::string>();
+        if (v.empty() || v == "private")
+            return;
+        if (address_key || is_coin_peer_endpoint(v))
+            j = core::mask_coin_peer_endpoint(v);
+    } else if (address_key) {
+        j = nullptr;
+    } else if (j.is_array()) {
+        for (auto& e : j)
+            mask_coin_peer_value(e, false);
+    } else if (j.is_object()) {
+        mask_coin_peer_object(j);
+    }
+}
+
+}  // namespace
+
+void mask_coin_peer_rows(nlohmann::json& rows)
+{
+    if (!rows.is_array()) {
+        // A "peers" value that is not an array: the same rule from its top.
+        mask_coin_peer_value(rows, false);
+        return;
+    }
+    for (auto& row : rows) {
+        if (row.is_object())
+            mask_coin_peer_object(row);
+        else
+            mask_coin_peer_value(row, false);
+    }
+}
+
+namespace {
+
+// The IP hosts of in_use[coin][set] (canonical text); entries that are not
+// IP endpoints (a host name pin) match no feed entry.
+std::set<std::string> coin_peer_in_use_ips(const nlohmann::json& in_use, const std::string& coin,
+                                           const char* set)
+{
+    std::set<std::string> ips;
+    const auto c = in_use.find(coin);
+    if (c == in_use.end() || !c->is_object())
+        return ips;
+    const auto list = c->find(set);
+    if (list == c->end() || !list->is_array())
+        return ips;
+    for (const auto& e : *list)
+        if (e.is_string())
+            if (const auto ip = core::coin_peer_endpoint_ip(e.get<std::string>()))
+                ips.insert(ip->ip);
+    return ips;
+}
+
+// The IPv4 address an IPv6 form carries (canonical IPv6 text in): 6to4
+// 2002:AABB:CCDD::/48 (RFC 3056), NAT64 64:ff9b::/96 (RFC 6052) and
+// IPv4-compatible ::/96 ([::7f00:1]). The shared classifier reads only
+// ::ffff:0:0/96 that way (canonical_ip already gives that form as IPv4), so
+// this feed judges the other three here.
+std::optional<std::string> coin_peer_embedded_ipv4(const std::string& ip)
+{
+    boost::system::error_code ec;
+    const auto a = boost::asio::ip::make_address(ip, ec);
+    if (ec || !a.is_v6())
+        return std::nullopt;
+    const auto b = a.to_v6().to_bytes();
+    auto v4_at = [&b](size_t i) {
+        return boost::asio::ip::address_v4(
+                   boost::asio::ip::address_v4::bytes_type{b[i], b[i + 1], b[i + 2], b[i + 3]})
+            .to_string();
+    };
+    if (b[0] == 0x20 && b[1] == 0x02)
+        return v4_at(2);   // 6to4
+    const bool zero_4_to_12 = std::all_of(b.begin() + 4, b.begin() + 12, [](unsigned char x) { return x == 0; });
+    if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && zero_4_to_12)
+        return v4_at(12);   // NAT64 well-known prefix
+    if (b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 && zero_4_to_12)
+        return v4_at(12);   // IPv4-compatible
+    return std::nullopt;
+}
+
+// fec0::/10, IPv6 site-local (deprecated by RFC 3879, never global); the
+// shared classifier counts it routable.
+bool coin_peer_site_local(const std::string& ip)
+{
+    boost::system::error_code ec;
+    const auto a = boost::asio::ip::make_address(ip, ec);
+    if (ec || !a.is_v6())
+        return false;
+    const auto b = a.to_v6().to_bytes();
+    return b[0] == 0xfe && (b[1] & 0xc0) == 0xc0;
+}
+
+}  // namespace
+
+nlohmann::json coin_peer_seeds_for_remote_viewer(const nlohmann::json& feed,
+                                                 const nlohmann::json& in_use)
+{
+    nlohmann::json out = nlohmann::json::object();
+    if (!feed.is_object())
+        return out;
+    for (auto it = feed.begin(); it != feed.end(); ++it) {
+        const auto connected = coin_peer_in_use_ips(in_use, it.key(), "connected");
+        const auto pinned = coin_peer_in_use_ips(in_use, it.key(), "pinned");
+        nlohmann::json seeds = nlohmann::json::array();
+        if (!it.value().is_array()) {
+            out[it.key()] = std::move(seeds);
+            continue;
+        }
+        const auto use = in_use.find(it.key());
+        if (use == in_use.end() || !use->is_object()) {
+            out[it.key()] = std::move(seeds);   // this coin's peers in use are not known
+            continue;
+        }
+        for (const auto& e : it.value()) {
+            if (!e.is_string())
+                continue;
+            const std::string entry = e.get<std::string>();
+            const auto ip = core::coin_peer_endpoint_ip(entry);
+            if (!ip || !ip->port)
+                continue;   // not "ip:port"
+            if (!::is_routable(ip->ip))
+                continue;   // not publicly routable
+            if (coin_peer_site_local(ip->ip))
+                continue;   // fec0::/10
+            const auto v4 = coin_peer_embedded_ipv4(ip->ip);
+            if (v4 && !::is_routable(*v4))
+                continue;   // carries an IPv4 that is not publicly routable
+            if (connected.count(ip->ip) != 0)
+                continue;   // connected now, inbound or outbound
+            if (v4 && connected.count(*v4) != 0)
+                continue;   // connected now, by the IPv4 it carries
+            if (pinned.count(ip->ip) != 0)
+                continue;   // a pinned or connect target
+            if (v4 && pinned.count(*v4) != 0)
+                continue;   // pinned, by the IPv4 it carries
+            seeds.push_back(entry);
+        }
+        out[it.key()] = std::move(seeds);
+    }
+    return out;
+}
+
 // ── Embedded coin header-sync merge (dashboard telemetry only) ──────────────
 // Folds the per-lane coin header-sync provider snapshot into a
 // /broadcaster_status response so the dashboard's "embedded daemon REAL sync"
@@ -12280,7 +12514,27 @@ void MiningInterface::augment_with_coin_sync_status(nlohmann::json& result)
     if (!result.contains("peers") && !peers.empty()) result["peers"] = peers;
 }
 
-nlohmann::json MiningInterface::rest_broadcaster_status()
+nlohmann::json MiningInterface::rest_broadcaster_status(bool reveal_ips)
+{
+    nlohmann::json result = broadcaster_status_body();
+    if (!reveal_ips) {
+        if (result.contains("peers"))
+            core::mask_coin_peer_rows(result["peers"]);
+        if (result.contains("connected_peers"))
+            core::mask_coin_peer_rows(result["connected_peers"]);
+    }
+    return result;
+}
+
+nlohmann::json MiningInterface::rest_merged_broadcaster_status(bool reveal_ips)
+{
+    nlohmann::json result = merged_broadcaster_status_body();
+    if (!reveal_ips && result.contains("peers"))
+        core::mask_coin_peer_rows(result["peers"]);
+    return result;
+}
+
+nlohmann::json MiningInterface::broadcaster_status_body()
 {
     nlohmann::json result = nlohmann::json::object();
 
@@ -12335,7 +12589,7 @@ nlohmann::json MiningInterface::rest_broadcaster_status()
     return result;
 }
 
-nlohmann::json MiningInterface::rest_merged_broadcaster_status()
+nlohmann::json MiningInterface::merged_broadcaster_status_body()
 {
     nlohmann::json result = nlohmann::json::object();
     if (!m_mm_manager || !m_mm_manager->has_chains()) {

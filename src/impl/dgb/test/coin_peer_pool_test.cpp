@@ -33,6 +33,7 @@
 
 #include <core/hash.hpp>
 #include <core/netaddress.hpp>
+#include <core/web_server.hpp>   // core::coin_peer_seeds_for_remote_viewer
 #include <core/pack.hpp>
 #include <core/uint256.hpp>
 
@@ -574,5 +575,68 @@ TEST(DgbCoinPool, AHostnamePinIsOneAddress)
     const auto pin = PeerEndpoint::from(pins.front());
     ASSERT_TRUE(pin);
     EXPECT_TRUE(r.pool->is_pin(pin->to_string()));
+    r.pool->stop();
+}
+
+// /api/coin_peers in-use sets (dgb::coin::coin_peers_in_use, main_dgb's
+// hook). A host-name --coin-daemon is pinned as given and as each address it
+// resolved to: CoinPool::resolve_pin() registers that address with the
+// manager (set_local_node), whose tried set is the lane's feed, so a viewer
+// that is not direct local never gets it. A peer that is not protected is
+// not pinned; the pool's rows are the connected set.
+TEST(DgbCoinPool, TheInUseSetsPinTheResolvedPin)
+{
+    boost::asio::io_context ioc;
+    dgb::coin::DgbPeerManagerConfig cfg;
+    const auto dir = std::filesystem::temp_directory_path()
+                     / ("c2pool-dgb-inuse-"
+                        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir);
+    struct Gone {
+        std::filesystem::path p;
+        ~Gone() { std::filesystem::remove_all(p); }
+    } gone{dir};
+    dgb::coin::DgbCoinPeerManager mgr(ioc, "DGB", dir.string(), cfg);
+    mgr.add_discovered_peer(NetService("46.1.2.3", 12024));
+    const std::string given = "seed.example.org:12024";
+
+    // Before the name resolves: the text as given only.
+    auto u = dgb::coin::coin_peers_in_use({}, &mgr, given);
+    EXPECT_EQ(u["dgb"]["pinned"], nlohmann::json::array({given})) << u.dump();
+    EXPECT_EQ(u["dgb"]["connected"], nlohmann::json::array());
+
+    // resolve_pin() hands the manager the address the name resolved to.
+    ASSERT_TRUE(mgr.set_local_node(NetService("45.56.67.78", 12024)));
+    btc::coin::CoinPeerRow row;
+    row.addr = "44.55.66.77:12024";
+    u = dgb::coin::coin_peers_in_use({row}, &mgr, given);
+    EXPECT_EQ(u["dgb"]["pinned"], nlohmann::json::array({given, "45.56.67.78:12024"})) << u.dump();
+    EXPECT_EQ(u["dgb"]["connected"], nlohmann::json::array({"44.55.66.77:12024"})) << u.dump();
+    const nlohmann::json feed{
+        {"dgb", nlohmann::json::array({"45.56.67.78:12024", "44.55.66.77:12024", "46.1.2.3:12024"})}};
+    EXPECT_EQ(core::coin_peer_seeds_for_remote_viewer(feed, u),
+              (nlohmann::json{{"dgb", nlohmann::json::array({"46.1.2.3:12024"})}}));
+    // No manager: the text as given.
+    EXPECT_EQ(dgb::coin::coin_peers_in_use({}, nullptr, given)["dgb"]["pinned"],
+              nlohmann::json::array({given}));
+
+    // Through the pool's own resolution of a host-name pin, the manager wired.
+    Rig r;
+    auto w = r.wiring();
+    w.ioc = &ioc;
+    w.pins_only = true;
+    w.manager = &mgr;
+    w.pin_to_resolve = NetService("localhost", 12024);
+    r.start(std::move(w));
+    for (int i = 0; i < 50 && r.pool->pins().empty(); ++i)
+        ioc.run_for(std::chrono::milliseconds(100));
+    const auto pins = r.pool->pins();
+    ASSERT_EQ(pins.size(), 1u);
+    const auto pin = PeerEndpoint::from(pins.front());
+    ASSERT_TRUE(pin);
+    const nlohmann::json pinned =
+        dgb::coin::coin_peers_in_use(r.pool->rows(), &mgr, "localhost:12024")["dgb"]["pinned"];
+    EXPECT_NE(std::find(pinned.begin(), pinned.end(), nlohmann::json(pin->to_string())), pinned.end())
+        << pin->to_string() << " not in " << pinned.dump();
     r.pool->stop();
 }

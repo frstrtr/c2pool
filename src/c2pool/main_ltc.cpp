@@ -6858,6 +6858,25 @@ int main(int argc, char* argv[]) {
                 r["doge"] = doge_arr;
                 return r;
             });
+            // The peers each broadcaster uses now: /api/coin_peers leaves them
+            // out of the list a viewer that is not direct local gets.
+            web_server.get_mining_interface()->set_coin_peers_in_use_fn(
+                [coin_peer_sources]() {
+                nlohmann::json r = nlohmann::json::object();
+                for (const char* coin : {"ltc", "doge"})
+                    r[coin] = {{"connected", nlohmann::json::array()},
+                               {"pinned", nlohmann::json::array()}};
+                for (auto* bc : *coin_peer_sources) {
+                    if (!bc) continue;
+                    const auto sym = bc->symbol();
+                    auto& dst = r[(sym == "DOGE" || sym == "doge") ? "doge" : "ltc"];
+                    const auto used = bc->peers_in_use();
+                    for (const char* set : {"connected", "pinned"})
+                        for (const auto& e : used[set])
+                            dst[set].push_back(e);
+                }
+                return r;
+            });
 
             // D0.3 StatsProvider: feed /api/node_topology the REAL per-node shape
             // from live embedded-coin state -- per-coin peer count + synced flag

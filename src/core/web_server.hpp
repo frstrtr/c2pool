@@ -204,6 +204,63 @@ private:
 bool is_direct_local_request(const boost::asio::ip::address& peer,
                              const http::fields& headers);
 
+/// Coin peer rows (/broadcaster_status "peers" and "connected_peers",
+/// /merged_broadcaster_status "peers") for a viewer that is not direct local.
+/// Every row is masked, outgoing and pinned (--coin-p2p-connect) peers
+/// included: a coin peer list names the hosts this node talks to. The rule
+/// holds at every depth: objects and arrays inside the rows are walked, and a
+/// value that is not an array is walked from its top.
+///   - The string value of an address key (addr, address, addrlocal,
+///     addrbind, host, ip, endpoint, peer, remote) becomes its
+///     core::mask_coin_peer_endpoint() token, a host name too.
+///   - Any other string that names a peer becomes its token as well, as a
+///     row, an array element or under any key: an IP endpoint, a host name
+///     with a port ("seed.example.org:9999", an onion endpoint), an I2P
+///     host with port 0 ("<b32>.b32.i2p:0"), or an onion or I2P host with
+///     no port ("<b32>.onion", "<b32>.b32.i2p"). A host name token ignores
+///     case.
+///   - Under an address key a value that is not a string (a number, an
+///     object such as PeerEndpoint's {"host","port"}, an array) is null.
+///   - An object key that names a peer (the same rule) becomes its token.
+///   - "" and the literal "private" (a row with no routable address) are kept,
+///     and so are numbers, booleans, null and other strings under other keys.
+/// A token is the token of the host alone (core::mask_coin_peer_endpoint()):
+/// the port is dropped, an IP host is hashed in its canonical text and an
+/// IPv4-mapped IPv6 address as its IPv4 address, so one host has one token in
+/// every written form. NetService::to_string() writes an IPv6 peer with no
+/// brackets; "2001:db8::5:9999" and "2001:db8::22:22556" are read as
+/// "v6:port" and give the tokens of "[2001:db8::5]:9999" and
+/// "[2001:db8::22]:22556".
+void mask_coin_peer_rows(nlohmann::json& rows);
+
+/// /api/coin_peers for a viewer that is not direct local. The route is also
+/// the HTTP peer-seed feed remote c2pool nodes fetch
+/// (CoinPeerManager::http_fetch_coin_peers). `feed` is
+/// {"<coin>": ["ip:port", ...]}; `in_use` is
+/// {"<coin>": {"connected": [...], "pinned": [...]}}. The result has the
+/// keys of `feed`, each an array of the entries of that coin, as written,
+/// that meet every rule:
+///   - "ip:port" with an IP literal host (core::coin_peer_endpoint_ip()) and
+///     a port in 1..65535: no host name, onion or I2P endpoint, token or "";
+///   - the IP is publicly routable (::classify_address() is routable): no
+///     loopback, private LAN (10/8, 172.16/12, 192.168/16, fc00::/7),
+///     link-local (169.254/16, fe80::/10), CGNAT (100.64/10), unspecified,
+///     multicast, reserved (240/4), documentation or benchmark address;
+///   - not site-local fec0::/10 (the shared classifier counts it routable);
+///   - an IPv6 form that carries an IPv4 (6to4 2002::/16, NAT64
+///     64:ff9b::/96, IPv4-compatible ::/96) carries a publicly routable one;
+///   - its IP, and the IPv4 it carries, is not the IP of an entry of
+///     in_use["<coin>"]["connected"] (inbound peers too: the port is not
+///     compared);
+///   - its IP, and the IPv4 it carries, is not the IP of an entry of
+///     in_use["<coin>"]["pinned"].
+/// A coin with no entry left has an empty array; a coin value that is not an
+/// array is an empty array; a coin with no object in `in_use` is an empty
+/// array (its peers in use are not known); a feed that is not an object
+/// gives {}.
+nlohmann::json coin_peer_seeds_for_remote_viewer(const nlohmann::json& feed,
+                                                 const nlohmann::json& in_use);
+
 /// Best-tip snapshot of the sharechain.
 ///
 /// Producer is internal (share tracker). Consumers are both internal
@@ -430,7 +487,11 @@ public:
     nlohmann::json rest_tracker_debug();             // /tracker_debug — debug sharechain info
 
     // Merged mining endpoints
-    nlohmann::json rest_merged_stats();              // /merged_stats — merged mining statistics
+    // /merged_stats — merged mining statistics. reveal_ips: networks.<SYM>
+    // carries "rpc_host" (the merged daemon's configured host name or IP)
+    // only for a direct local viewer; for any other viewer the key is absent.
+    // The default is the view without it.
+    nlohmann::json rest_merged_stats(bool reveal_ips = false);
     nlohmann::json rest_current_merged_payouts();    // /current_merged_payouts — cached wrapper (legacy shape)
     nlohmann::json rest_pplns_current();             // /pplns/current — spec §5.1 shape
     nlohmann::json rest_pplns_miner(const std::string& address);  // /pplns/miner/<addr> — spec §5.2
@@ -446,8 +507,12 @@ public:
     nlohmann::json rest_recent_merged_blocks();      // /recent_merged_blocks — recent merged blocks
     nlohmann::json rest_all_merged_blocks();         // /all_merged_blocks — all merged blocks
     nlohmann::json rest_discovered_merged_blocks();  // /discovered_merged_blocks — merged block proofs
-    nlohmann::json rest_broadcaster_status();        // /broadcaster_status — parent chain broadcaster
-    nlohmann::json rest_merged_broadcaster_status(); // /merged_broadcaster_status — merged broadcaster
+    // /broadcaster_status — parent chain broadcaster, and
+    // /merged_broadcaster_status — merged broadcaster. reveal_ips: raw coin
+    // peer addresses only for a direct local viewer; otherwise every peer row
+    // goes through core::mask_coin_peer_rows(). The default is the masked view.
+    nlohmann::json rest_broadcaster_status(bool reveal_ips = false);
+    nlohmann::json rest_merged_broadcaster_status(bool reveal_ips = false);
     nlohmann::json rest_network_difficulty();         // /network_difficulty — historical network diff
     /// /network_difficulty?period=hour|day|week|month|year (#1142 item 11,
     /// p2pool-dash web.py get_network_difficulty_samples parity). An empty
@@ -865,7 +930,21 @@ public:
     // Rate-limited per IP (6 req/min), returns random subset of tried peers.
     using coin_peers_fn_t = std::function<nlohmann::json()>;
     void set_coin_peers_fn(coin_peers_fn_t fn) { m_coin_peers_fn = std::move(fn); }
-    nlohmann::json rest_coin_peers(const std::string& remote_ip);
+    // The coin peers this node uses now, per feed key:
+    //   {"<coin>": {"connected": ["host:port", ...], "pinned": [...]}}
+    // "connected": every coin peer connected now, inbound or outbound (on BCH
+    // daemon.connected_peer() too); "pinned": the pinned and connect targets
+    // (the local daemon, connect-only peers, --peer / --coin-daemon, and a
+    // host-name pin as the IPs it resolved to). A feed key with no entry here
+    // is served empty to a viewer that is not direct local.
+    void set_coin_peers_in_use_fn(coin_peers_fn_t fn) { m_coin_peers_in_use_fn = std::move(fn); }
+    // /api/coin_peers, also the HTTP peer-seed feed other c2pool nodes fetch
+    // (CoinPeerManager::http_fetch_coin_peers). reveal_ips (a direct local
+    // viewer): the lane's feed as it is. Any other viewer:
+    // core::coin_peer_seeds_for_remote_viewer() of the feed and the in-use
+    // sets; with no in-use hook wired, a hook that throws or one that returns
+    // no object, every list is empty. The default is the filtered view.
+    nlohmann::json rest_coin_peers(const std::string& remote_ip, bool reveal_ips = false);
 
     // D0.3 per-coin stats seam + D0.2 auto-detect. node_topology_fn, when set
     // by the wiring layer, feeds the real per-coin embedded-daemon topology
@@ -2487,6 +2566,7 @@ private:
     std::function<nlohmann::json()> m_current_payouts_fn;  // #939 direct source seam
     spv_progress_fn_t m_spv_progress_fn;
     coin_peers_fn_t m_coin_peers_fn;
+    coin_peers_fn_t m_coin_peers_in_use_fn;   // the coin peers in use now (/api/coin_peers)
     node_topology_fn_t m_node_topology_fn;  // D0.3 per-coin stats provider (optional)
     embedded_oracle_fn_t m_embedded_oracle_fn;  // /embedded_oracle shadow-validator stats (optional)
     embedded_template_fn_t m_embedded_template_fn;  // /embedded_template last-served snapshot (optional)
@@ -2842,6 +2922,10 @@ private:
     // response (additive fields only; running/last_broadcast untouched).
     // No-op when the provider is unwired or throws.
     void augment_with_coin_sync_status(nlohmann::json& result);
+    // The /broadcaster_status and /merged_broadcaster_status bodies before
+    // the viewer's masking (rest_broadcaster_status / _merged_ apply it).
+    nlohmann::json broadcaster_status_body();
+    nlohmann::json merged_broadcaster_status_body();
     block_verify_fn_t m_block_verify_fn;  // default (parent chain)
     std::map<std::string, block_verify_fn_t> m_chain_verify_fns; // per-chain
     // One verification pass for the row with this hash. The row is looked up
