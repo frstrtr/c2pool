@@ -100,6 +100,7 @@
 #include <impl/dash/coin/coin_peer_manager.hpp> // PR-2: peer_network_group() for distinct-netgroup racing
 #include <impl/dash/coin/compact_block_receive.hpp>      // #968a: BIP152 cmpctblock/blocktxn receive state machine
 #include <impl/dash/coin/compact_negotiation.hpp>        // #968a slice 2: BIP152 sendcmpct negotiation
+#include <impl/dash/coin/compact_announce.hpp>           // #968: BIP152 cmpctblock push of blocks we found
 #include <impl/dash/coin/proactive_rotation_policy.hpp>  // PR-3: LOW-RATE proactive rotation decision helpers (pure, shared with the KAT)
 #include <impl/dash/coin/locked_tx_request.hpp>  // asks peers for the tx of a verified lock we hold without it
 #include <impl/dash/coin/tip_body_fanout.hpp>            // new tip body asked from up to K peers at once (pure policy + ledger)
@@ -874,10 +875,19 @@ private:
     // bound passed down is Dash Core's MaxBlockSize() in BYTES: InitData
     // divides it by MIN_TRANSACTION_SIZE itself (2'000'000 / 10 = 200'000 tx).
     dash::coin::CompactBlockReceiver m_cmpct_rx{nullptr, dash::coin::DASH_MAX_BLOCK_SIZE};
-    // Per-peer sendcmpct state (dashcore m_provides_cmpctblocks). Read before
-    // asking a peer for MSG_CMPCT_BLOCK. We send no sendcmpct ourselves
-    // (compact_negotiation.hpp).
+    // Per-peer sendcmpct state (dashcore m_provides_cmpctblocks /
+    // m_requested_hb_cmpctblocks). Read before asking a peer for
+    // MSG_CMPCT_BLOCK, and when a block we found goes out: a peer that sent
+    // sendcmpct(1, 1) gets it as cmpctblock first (compact_negotiation.hpp).
     dash::coin::CompactPeerNegotiation m_cmpct_neg;
+    // #968: the send half (dashcore NewPoWValidBlock / GETBLOCKTXN): one
+    // fast announce per height, and the last block announced, which
+    // getblocktxn is answered from (compact_announce.hpp).
+    dash::coin::CompactAnnouncer m_cmpct_tx;
+    uint64_t m_cmpct_announced_blocks{0};  // won blocks that went out as cmpctblock
+    uint64_t m_cmpct_announced{0};         // cmpctblock messages pushed (per peer)
+    uint64_t m_cmpct_announce_skipped{0};  // won blocks with an hb peer but no cmpctblock
+    uint64_t m_cmpct_txn_served{0};        // blocktxn answers sent
     // The header chain as the cmpctblock gate sees it (lookups only). Unset =
     // compact blocks are OFF: nothing is requested as MSG_CMPCT_BLOCK and a
     // cmpctblock is dropped unprocessed.
@@ -906,10 +916,12 @@ private:
     std::deque<uint256> m_body_ask_order;
     // dashcore DISCOURAGEMENT_THRESHOLD. Crossing it disconnects the peer and
     // keeps its address off the dial plan for MISBEHAVE_BACKOFF_SEC (not
-    // dashcore's day-long discouragement: the only trigger left is a malformed
-    // answer to our own compact request, and a backoff this short bounds the
-    // damage if the fault is ours, e.g. a codec bug, while a hostile peer that
-    // comes back is cut again on its next bad answer). Protected peers
+    // dashcore's day-long discouragement: the triggers are a malformed
+    // answer to our own compact request, a body that does not bind to its
+    // header, and a getblocktxn index past the block we announced; a backoff
+    // this short bounds the damage if the fault is ours, e.g. a codec bug,
+    // while a hostile peer that comes back is cut again on its next bad
+    // answer). Protected peers
     // (operator-pinned, local) are never disconnected, and neither is our
     // last handshaked peer.
     static constexpr int     DISCOURAGEMENT_THRESHOLD = 100;
@@ -1731,6 +1743,7 @@ public:
         // stay.
         m_cmpct_rx.clear_parked();
         m_cmpct_neg.clear();
+        m_cmpct_tx.clear_peers();
         m_cmpct_requested.clear();
     }
 
@@ -2124,6 +2137,15 @@ public:
         return dash::coin::embedded_compact_blocks_enabled()
             && static_cast<bool>(m_cmpct_view) && m_cmpct_rx.has_mempool_provider();
     }
+    /// #968: blocks we find go out as cmpctblock too (to the peers that asked
+    /// for high-bandwidth announcements) when --embedded-compact-blocks and
+    /// --embedded-compact-announce are both on (both default ON). Also gates
+    /// our sendcmpct(0, 1) at verack and the getblocktxn answer.
+    bool compact_announce_enabled() const
+    {
+        return dash::coin::embedded_compact_blocks_enabled()
+            && dash::coin::embedded_compact_announce_enabled();
+    }
     /// Peers that misbehaving() never disconnects: the operator's
     /// --coin-p2p-connect targets (the pinned local dashd among them). Peers on
     /// loopback / private-LAN addresses are protected as well.
@@ -2147,7 +2169,12 @@ public:
              + " unbound_blamed=" + std::to_string(m_unbound_blamed)
              + " misbehavior_disconnects=" + std::to_string(m_misbehavior_disconnects)
              + " misbehavior_spared=" + std::to_string(m_misbehavior_spared)
-             + " parked=" + std::to_string(m_cmpct_rx.parked_count());
+             + " parked=" + std::to_string(m_cmpct_rx.parked_count())
+             + " announce=" + std::to_string(compact_announce_enabled() ? 1 : 0)
+             + " announced_blocks=" + std::to_string(m_cmpct_announced_blocks)
+             + " announced=" + std::to_string(m_cmpct_announced)
+             + " announce_skipped=" + std::to_string(m_cmpct_announce_skipped)
+             + " txn_served=" + std::to_string(m_cmpct_txn_served);
     }
     uint64_t cmpct_requests() const        { return m_cmpct_requests; }
     uint64_t cmpct_reconstructed() const   { return m_cmpct_reconstructed; }
@@ -2156,6 +2183,10 @@ public:
     uint64_t cmpct_rejected() const        { return m_cmpct_rejected; }
     uint64_t cmpct_unsolicited() const     { return m_cmpct_unsolicited; }
     uint64_t cmpct_gate_dropped() const    { return m_cmpct_gate_dropped; }
+    uint64_t cmpct_announced_blocks() const { return m_cmpct_announced_blocks; }
+    uint64_t cmpct_announced() const       { return m_cmpct_announced; }
+    uint64_t cmpct_announce_skipped() const { return m_cmpct_announce_skipped; }
+    uint64_t cmpct_txn_served() const      { return m_cmpct_txn_served; }
     uint64_t bodies_unbound() const        { return m_bodies_unbound; }
     uint64_t self_bind_faults() const      { return m_self_bind_faults; }
     uint64_t bodies_undecodable() const    { return m_bodies_undecodable; }
@@ -2189,6 +2220,8 @@ public:
     bool cmpct_parked_for_test(const std::string& key, const uint256& h) const
     { return m_cmpct_rx.has_parked(key, h); }
     size_t cmpct_parked_count_for_test() const { return m_cmpct_rx.parked_count(); }
+    /// TEST-ONLY: the send half (nonce source, last announced block).
+    dash::coin::CompactAnnouncer& cmpct_announcer_for_test() { return m_cmpct_tx; }
     bool have_body_for_test(const uint256& h) const { return have_body(h); }
     int misbehavior_for_test(const std::string& key) const
     { for (const auto& p : m_pool) if (p->key == key) return p->misbehavior; return 0; }
@@ -3636,18 +3669,91 @@ public:
     /// coin-P2P peer and the caller must fall back to the submitblock-RPC arm.
     /// The dual-path broadcaster's NEVER-SILENT-DROP contract depends on that
     /// count being honest, so it is logged either way.
+    ///
+    /// #968 BIP 152: a peer that asked us for high-bandwidth announcements
+    /// (sendcmpct(1, 1), dashcore m_requested_hb_cmpctblocks) gets the block
+    /// as cmpctblock FIRST and then the full block as well (dashcore
+    /// NewPoWValidBlock; compact_announce.hpp). Those peers go in a second
+    /// pass, so building the cmpctblock never delays any other peer's block.
+    /// Every handshaked peer still gets exactly one `block`.
     std::size_t submit_block_p2p_raw(const std::vector<unsigned char>& raw_block)
     {
+        const bool announce = compact_announce_enabled();
         std::size_t sent = 0;
         std::string targets;
-        for (auto& p : m_pool)
-        {
-            if (!p->handshake.complete()) continue;
+        std::vector<std::string> hb_keys;
+        auto send_block = [&](PeerSession* p) {
             auto rmsg = std::make_unique<RawMessage>("block", PackStream(raw_block));
             p->write(rmsg);
             if (!targets.empty()) targets += ",";
             targets += p->key;
             ++sent;
+        };
+        for (auto& p : m_pool)
+        {
+            if (!p->handshake.complete()) continue;
+            if (announce && m_cmpct_neg.prefers_compact_announce(p->key))
+            {
+                hb_keys.push_back(p->key);
+                continue;
+            }
+            send_block(p.get());
+        }
+        std::size_t compact_sent = 0;
+        if (!hb_keys.empty())
+        {
+            // Anything thrown while the cmpctblock is built means no
+            // cmpctblock; the loop below still writes the full block to every
+            // marked peer.
+            std::string why;
+            std::shared_ptr<const dash::coin::vendor::CBlockHeaderAndShortTxIDs> cmpct;
+            std::vector<unsigned char> cmpct_bytes;
+            try
+            {
+                cmpct = prepare_compact_announce(raw_block, why);
+                if (cmpct)
+                {
+                    auto ps = pack(*cmpct);
+                    auto sp = ps.get_span();
+                    const auto* b = reinterpret_cast<const unsigned char*>(sp.data());
+                    cmpct_bytes.assign(b, b + sp.size());
+                }
+            } catch (const std::exception& e)
+            {
+                cmpct.reset();
+                cmpct_bytes.clear();
+                why = std::string("cmpctblock build threw: ") + e.what();
+            } catch (...)
+            {
+                cmpct.reset();
+                cmpct_bytes.clear();
+                why = "cmpctblock build threw";
+            }
+            if (cmpct)
+            {
+                ++m_cmpct_announced_blocks;
+            }
+            else
+            {
+                ++m_cmpct_announce_skipped;
+                LOG_INFO << "[" << m_chain_label << "] won-block cmpctblock NOT sent ("
+                         << why << "); " << hb_keys.size()
+                         << " high-bandwidth peer[s] get the full block only";
+            }
+            for (const auto& k : hb_keys)
+            {
+                PeerSession* p = find_peer(k);
+                if (!p || !p->handshake.complete()) continue;
+                if (cmpct)
+                {
+                    auto cmsg = std::make_unique<RawMessage>("cmpctblock", PackStream(cmpct_bytes));
+                    p->write(cmsg);
+                    m_cmpct_tx.note_pushed(p->key);
+                    ++m_cmpct_announced;
+                    ++compact_sent;
+                }
+                send_block(p);
+            }
         }
         if (sent == 0)
         {
@@ -3657,8 +3763,47 @@ public:
         }
         LOG_INFO << "[" << m_chain_label << "] won-block BROADCAST over embedded P2P ("
                  << raw_block.size() << " bytes) to " << sent
-                 << " peer[s]: " << targets;
+                 << " peer[s]: " << targets
+                 << (compact_sent ? " (cmpctblock first to " + std::to_string(compact_sent)
+                                        + " high-bandwidth peer[s])"
+                                  : std::string());
         return sent;
+    }
+
+    /// #968: the cmpctblock for a block we found, or null with `why` set.
+    /// dashcore raises NewPoWValidBlock only for a block on top of its active
+    /// tip (validation.cpp:4845); ours is the best body we hold (m_body_tip,
+    /// the same tip the cmpctblock receive gate uses). No best body (compact
+    /// receive not wired, or cold) = no cmpctblock.
+    std::shared_ptr<const dash::coin::vendor::CBlockHeaderAndShortTxIDs>
+    prepare_compact_announce(const std::vector<unsigned char>& raw_block, std::string& why)
+    {
+        BlockType block;
+        try
+        {
+            PackStream ps(raw_block);
+            ps >> block;
+        } catch (const std::exception& e)
+        {
+            why = std::string("block does not decode: ") + e.what();
+            return nullptr;
+        }
+        {
+            auto re = pack(block);
+            auto sp = re.get_span();
+            const auto* b = reinterpret_cast<const unsigned char*>(sp.data());
+            if (sp.size() != raw_block.size() || !std::equal(b, b + sp.size(), raw_block.begin()))
+            {
+                why = "re-encoded block differs from the submitted bytes";
+                return nullptr;
+            }
+        }
+        auto hp = pack(static_cast<const BlockHeaderType&>(block));
+        const uint256 hash = dash::crypto::hash_x11(hp.get_span());
+        const bool on_tip = m_body_tip.has_value()
+                            && block.m_previous_block == m_body_tip->hash;
+        const uint32_t height = on_tip ? m_body_tip->height + 1 : 0;
+        return m_cmpct_tx.announce(block, hash, on_tip, height, why);
     }
 
     // ICommunicator
@@ -5028,6 +5173,7 @@ private:
         // watchdog, which re-asks another peer.
         m_cmpct_rx.on_disconnect(key);
         m_cmpct_neg.on_disconnect(key);
+        m_cmpct_tx.on_disconnect(key);
         for (auto cit = m_cmpct_requested.begin(); cit != m_cmpct_requested.end();)
             if (cit->second.key == key) cit = m_cmpct_requested.erase(cit);
             else ++cit;
@@ -6108,10 +6254,19 @@ private:
         auto msg_getsporks = message_getsporks::make_raw();
         p->write(msg_getsporks);
 
-        // #968a: NO sendcmpct (dashcore sends sendcmpct(0, 1) at VERACK
-        // because it serves compact blocks; we serve none and never ask for
-        // high-bandwidth push, and receiving by getdata(MSG_CMPCT_BLOCK) needs
-        // nothing from us: compact_negotiation.hpp).
+        // #968: sendcmpct(0, 1), as dashcore sends it at VERACK
+        // (net_processing.cpp:4224-4231): we provide version 1 compact
+        // blocks, and we do not ask this peer to push cmpctblock to us
+        // (receiving by getdata(MSG_CMPCT_BLOCK) needs nothing from us). We
+        // provide them for the blocks we find (submit_block_p2p_raw): a peer
+        // that picks us as a high-bandwidth announcer says so with
+        // sendcmpct(1, 1) (compact_announce.hpp).
+        if (compact_announce_enabled())
+        {
+            auto msg_sendcmpct = message_sendcmpct::make_raw(
+                false, dash::coin::CMPCTBLOCKS_VERSION);
+            p->write(msg_sendcmpct);
+        }
 
         // E-SUPERBLOCK GOVSYNC PRIME (routing class 3), mirroring getsporks:
         // ask THIS peer for the full governance object set exactly once, so a
@@ -7196,7 +7351,55 @@ private:
     ADD_P2P_HANDLER(getheaders)    { /* we don't serve headers */ }
     ADD_P2P_HANDLER(getmnlistd)    { /* we don't serve SML diffs */ }
     ADD_P2P_HANDLER(getqrinfo)     { /* we don't serve rotation info either */ }
-    ADD_P2P_HANDLER(getblocktxn)   { /* we don't serve compact blocks (no sendcmpct) */ }
+
+    // #968: dashcore GETBLOCKTXN, the m_most_recent_block branch
+    // (net_processing.cpp:4722-4737), and SendBlockTransactions (3118-3129).
+    // Served only for the last block we found and pushed as cmpctblock, only
+    // to a peer it was pushed to, at most once per peer and block; anything
+    // else gets nothing. An index past that block is Misbehaving(100) and
+    // gets no answer.
+    ADD_P2P_HANDLER(getblocktxn)
+    {
+        PeerSession* p = m_active;
+        if (!p) return;
+        const auto& req = msg->m_req;
+        const auto tag = req.blockhash.GetHex().substr(0, 16);
+        if (!compact_announce_enabled())
+        {
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] getblocktxn " << tag << "... from "
+                            << p->key << " ignored (compact announce off)";
+            return;
+        }
+        using TK = dash::coin::CompactAnnouncer::TxnKind;
+        auto a = m_cmpct_tx.on_getblocktxn(p->key, req);
+        switch (a.kind)
+        {
+        case TK::Answer:
+        {
+            auto out = message_blocktxn::make_raw(a.resp);
+            p->write(out);
+            ++m_cmpct_txn_served;
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] blocktxn " << tag << "... to "
+                            << p->key << ": " << req.indexes.size() << " tx";
+            break;
+        }
+        case TK::NotOurs:
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] getblocktxn " << tag << "... from "
+                            << p->key << ": not the block we last announced, nothing sent";
+            break;
+        case TK::NotPushed:
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] getblocktxn " << tag << "... from "
+                            << p->key << ": its cmpctblock did not go to this peer, nothing sent";
+            break;
+        case TK::Repeat:
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] getblocktxn " << tag << "... from "
+                            << p->key << ": already answered once, nothing sent";
+            break;
+        case TK::OutOfBounds:
+            misbehaving(p, 100, "getblocktxn with out-of-bounds tx indices");
+            break;
+        }
+    }
 
     // #968a: BIP 152 receive (dashcore ProcessMessage CMPCTBLOCK, the
     // requested_block_from_this_peer path only). A cmpctblock is processed

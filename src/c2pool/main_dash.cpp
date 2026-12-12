@@ -801,7 +801,11 @@ void print_banner(const char* argv0)
         << "           [--embedded-fresh-datum-race] [--embedded-fresh-datum-race-k N]\n"
         << "           [--embedded-getmnlistd-tracker]\n"
         << "           [--embedded-compact-blocks[=false]]  (BIP 152 compact-block receive for new\n"
-        << "              tip bodies, default ON; =false fetches every body whole)\n"
+        << "              tip bodies, default ON; =false fetches every body whole and turns\n"
+        << "              --embedded-compact-announce off too)\n"
+        << "           [--embedded-compact-announce[=false]]  (BIP 152: send sendcmpct(0,1); a found\n"
+        << "              block goes as cmpctblock first to peers that sent sendcmpct(1,1), then\n"
+        << "              as the full block to every peer; default ON)\n"
         << "           [--embedded-fold-live PATH] [--embedded-fold-live-expect HASH]\n"
         << "           [--embedded-fold-checkscripts[=false]]\n"
         << "           [--embedded-tx-inject] [--embedded-tx-inject-hex FILE]\n"
@@ -8791,8 +8795,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // #968a: BIP 152 compact blocks need the header chain (the cmpctblock
         // gate: parent known, PoW, header connected before the body) and the
         // mempool (short ids, bound above). With both wired, a new tip body is
-        // requested as MSG_CMPCT_BLOCK and up to three peers that served us
-        // tips are asked to push cmpctblock (p2p_client.hpp).
+        // requested as MSG_CMPCT_BLOCK (p2p_client.hpp). The best body this
+        // feeds is also the tip a block we find must build on to go out as
+        // cmpctblock (#968, compact_announce.hpp).
         cmpct_chain_binding.bind(coin_p2p, *header_chain);
 
         // ── PR-C1 (embedded-fold-live) LIVE tip-tracking wiring ──────────────
@@ -14053,6 +14058,16 @@ int main(int argc, char** argv)
             dash::coin::set_embedded_compact_blocks_enabled(true);
         else if (std::strcmp(argv[i], "--embedded-compact-blocks=false") == 0)
             dash::coin::set_embedded_compact_blocks_enabled(false);
+        // #968 --embedded-compact-announce[=false] (default ON): sendcmpct(0, 1)
+        // at verack; a block we find goes as cmpctblock first to the peers that
+        // asked for high-bandwidth announcements, then whole to every peer;
+        // one getblocktxn per such peer is answered. =false: no sendcmpct, no
+        // cmpctblock, the won block goes out exactly as before. Process-wide
+        // flag (compact_announce.hpp).
+        else if (std::strcmp(argv[i], "--embedded-compact-announce") == 0)
+            dash::coin::set_embedded_compact_announce_enabled(true);
+        else if (std::strcmp(argv[i], "--embedded-compact-announce=false") == 0)
+            dash::coin::set_embedded_compact_announce_enabled(false);
         else if (std::strcmp(argv[i], "--embedded-asn-diversity") == 0)
             embedded_asn_diversity = true;   // PR-4: require racing set to span >=2 ASNs
         else if (std::strcmp(argv[i], "--embedded-asn-diversity=false") == 0)
