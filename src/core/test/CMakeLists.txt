@@ -258,6 +258,16 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # coinbase value, bits and donation it was computed for (also with a
     # refresher racing four job builders). Same fold-into-core_test reasoning
     # as every TU here.
+    # web_server_pplns_miner_status_test.cpp: GET /pplns/miner/<addr> is 200
+    # for a miner in the window, 404 for an unknown well-formed address, 400
+    # for a malformed one ({"error":"invalid_address"}); /miner_thresholds carries
+    # min_payout / block_subsidy on every coin with the *_ltc keys as equal
+    # aliases (#2065). Same fold-into-core_test reasoning as every TU here.
+    # dash_pplns_hashrate_crosscheck_test.cpp: a synthetic DASH window, one
+    # miner: the /pplns/miner hashrate (ring fed by verified-share targets and
+    # the DASH stratum sink) is within 15 % of the stratum rate (d x 2^32 per
+    # accepted submission) over the same 120 s (#2065 item 2). Same
+    # fold-into-core_test reasoning as every TU here.
     # web_server_redistribute_type_test.cpp: a share's payout replaced by
     # --redistribute (Case 3) or the node fee draw keeps its recipient's own
     # script type (P2SH as P2SH, P2WPKH as P2WPKH; never a script hash as
@@ -391,6 +401,10 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # the session's authorize deadline: a timer wait armed before a disarm or
     # a re-arm does nothing; passed() for a pending deadline that is due. Same
     # fold-into-core_test reasoning as every TU here.
+    # dash_stratum_best_share_feed_test.cpp: the DASH stratum submit feed
+    # (impl/dash/dashboard_best_share.hpp, header-only over core) raises the
+    # Best Share legs only; the per-miner hashrate ring keeps the share-target
+    # rate. Same fold-into-core_test reasoning as every TU here.
     add_executable(core_test
         http_get_bounded_test.cpp
         accepted_payout_script_test.cpp
@@ -420,6 +434,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         coin_compressor_test.cpp
         coin_registry_symbol_test.cpp
         core_merkle_branches_test.cpp
+        dash_stratum_best_share_feed_test.cpp
         dashboard_hook_wiring_test.cpp
         dual_family_dial_test.cpp
         events_test.cpp
@@ -507,6 +522,8 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         web_server_merged_payout_source_test.cpp
         web_server_mweb_hogex_test.cpp
         web_server_pplns_no_burn_test.cpp
+        web_server_pplns_miner_status_test.cpp
+        dash_pplns_hashrate_crosscheck_test.cpp
         web_server_redistribute_type_test.cpp
         web_server_relay_block_test.cpp
         web_server_rpc_refresh_test.cpp
