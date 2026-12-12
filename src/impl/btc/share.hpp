@@ -12,9 +12,11 @@
 #include <core/uint256.hpp>
 #include <core/target_utils.hpp>
 
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <map>
 #include <vector>
-#include <chrono>
 
 namespace btc
 {
@@ -50,9 +52,31 @@ namespace btc
 // hash_link
 // merkle_link
 
+/// Number of btc share objects alive in this process. Every construction
+/// (default, copy or move) adds one and every destruction takes it back.
+/// Observe-only: since the sanitizer CI job runs with detect_leaks=0, the
+/// ownership tests use it as their leak oracle.
+inline std::atomic<std::int64_t>& live_share_count()
+{
+    static std::atomic<std::int64_t> n{0};
+    return n;
+}
+
+/// Member of every btc share that keeps live_share_count(): it counts the
+/// share's construction, including the implicit copy and move, and its
+/// destruction.
+struct LiveShareTally
+{
+    LiveShareTally() noexcept { live_share_count().fetch_add(1, std::memory_order_relaxed); }
+    LiveShareTally(const LiveShareTally&) noexcept : LiveShareTally() {}
+    LiveShareTally& operator=(const LiveShareTally&) noexcept { return *this; }
+    ~LiveShareTally() { live_share_count().fetch_sub(1, std::memory_order_relaxed); }
+};
+
 template <int64_t Version>
 struct BaseShare : chain::BaseShare<uint256, Version>
 {
+    [[no_unique_address]] LiveShareTally m_live_tally;
     coin::SmallBlockHeaderType m_min_header;
     // prev_hash
     BaseScript m_coinbase;              // coinbase
@@ -264,6 +288,17 @@ inline ShareType load_share(chain::RawShare& rshare, NetService peer_addr)
 {
     auto stream = rshare.contents.as_stream();
     auto share = ShareType::load(rshare.type, stream);
+    // A share's contents end where the share ends. p2pool's unpack() refuses
+    // bytes left over (util/pack.py: LateEnd, raised by Type._unpack; data.py
+    // load_share unpacks share['contents'] that way), and so does this: the
+    // raw copy the shares and sharereply handlers keep for relay and persist
+    // is then exactly the share it belongs to. The LevelDB reload reads
+    // through the stream overload below and is unchanged.
+    if (stream.cursor_size() != 0)
+    {
+        share.destroy();
+        throw std::invalid_argument("share contents run past the share's end");
+    }
     share.ACTION({ obj->peer_addr = peer_addr; });
     return share;
 }

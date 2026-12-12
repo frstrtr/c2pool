@@ -36,10 +36,92 @@
 namespace btc
 {
 struct HandleSharesData;
-struct ShareReplyData
+
+/// Identity of the heap object a ShareType points at. Ownership on the
+/// inbound path is tracked by POINTER, never by hash: a duplicate share carries
+/// the same hash as the copy the sharechain already owns but is a different
+/// allocation, and freeing by hash would free the chain's object.
+inline const void* share_ptr_id(const ShareType& s)
+{
+    return s.invoke_const([](auto* p) { return static_cast<const void*>(p); });
+}
+
+/// Give up ownership of the pointee WITHOUT freeing it: used once the
+/// sharechain has adopted the object, so the batch destructor leaves it alone.
+/// Keeps the share type, only nulls the pointer (destroy() on a null pointer
+/// is a no-op).
+inline void share_release(ShareType& s)
+{
+    s.invoke([&s](auto* p) {
+        using share_t = std::remove_pointer_t<decltype(p)>;
+        s = static_cast<share_t*>(nullptr);
+    });
+}
+
+/// Count of share objects freed because no owner adopted them (a duplicate, a
+/// share that failed phase-1 verification, a dropped batch, a reply whose
+/// request had already ended). Observe-only: /p2p_stats and the tests read it.
+inline std::atomic<std::uint64_t>& orphan_share_destroy_counter()
+{
+    static std::atomic<std::uint64_t> n{0};
+    return n;
+}
+
+/// Count of inbound share objects the sharechain adopted. Observe-only.
+inline std::atomic<std::uint64_t>& adopted_share_counter()
+{
+    static std::atomic<std::uint64_t> n{0};
+    return n;
+}
+
+/// Free a share this container still owns (the sharechain never took it). A
+/// share_release()d slot holds nullptr and is skipped.
+inline void destroy_orphan_share(ShareType& s)
+{
+    if (share_ptr_id(s) == nullptr) return;
+    s.destroy();
+    orphan_share_destroy_counter().fetch_add(1, std::memory_order_relaxed);
+}
+
+/// OWNING payload of one inbound sharereply.
+///
+/// btc::ShareType holds a raw pointer with manual lifetime
+/// (sharechain/share.hpp: load_share news the object, only destroy() frees
+/// it), and the sharechain is the only container that frees a share. Whoever
+/// takes an item out of here must move it into a container that owns it, or
+/// share_release() it after the sharechain adopted it.
+struct OwnedShares
 {
     std::vector<ShareType> m_items;
     std::vector<chain::RawShare> m_raw_items;
+
+    OwnedShares() = default;
+    // Always held through a shared_ptr; never copied, never moved.
+    OwnedShares(const OwnedShares&) = delete;
+    OwnedShares& operator=(const OwnedShares&) = delete;
+    OwnedShares(OwnedShares&&) = delete;
+    OwnedShares& operator=(OwnedShares&&) = delete;
+    ~OwnedShares() { for (auto& s : m_items) destroy_orphan_share(s); }
+};
+
+/// ReplyMatcher response type for a sharereply.
+///
+/// The payload is held by shared_ptr, not by value: core/reply_matcher.hpp
+/// copies the response on its way to the callback (got_response and the
+/// response wrapper both take it by value), so a value type that freed its
+/// shares would free them more than once. A null m_owned is the empty response
+/// the matcher hands the callback on a timeout or a cancel.
+struct ShareReplyData
+{
+    std::shared_ptr<OwnedShares> m_owned;
+
+    OwnedShares& owned()
+    {
+        if (!m_owned) m_owned = std::make_shared<OwnedShares>();
+        return *m_owned;
+    }
+    std::size_t size() const { return m_owned ? m_owned->m_items.size() : 0; }
+    bool empty() const { return size() == 0; }
 };
 
 class NodeImpl : public pool::SharechainNode<btc::Config, btc::ShareChain, btc::Peer>
@@ -327,7 +409,10 @@ protected:
 public:
     NodeImpl()
         : m_share_getter(nullptr,
-            [](uint256, peer_ptr, std::vector<uint256>, uint64_t, std::vector<uint256>){}) {}
+            [](uint256, peer_ptr, std::vector<uint256>, uint64_t, std::vector<uint256>){})
+    {
+        wire_chain_hooks();
+    }
 
     NodeImpl(boost::asio::io_context* ctx, config_t* config)
         : base_t(ctx, config),
@@ -364,19 +449,7 @@ public:
         load_persisted_shares();
         publish_loaded_best();
 
-        // Wire up verified-hash persistence callback (p2pool known_verified pattern)
-        m_tracker.m_on_share_verified = [this](const uint256& hash) {
-            m_verified_flush_buf.push_back(hash);
-            if (m_verified_flush_buf.size() >= 50)
-                flush_verified_to_leveldb();
-        };
-
-        // Wire up share removal → LevelDB cleanup (p2pool main.py:269-270)
-        // Buffer removals; clean_tracker() flushes after drop-tails.
-        // Safe on crash: unflushed shares get pruned at next startup by load_persisted_shares().
-        m_tracker.chain.on_removed([this](const uint256& hash) {
-            m_removal_flush_buf.push_back(hash);
-        });
+        wire_chain_hooks();
     }
 
     // INetwork: Pool node does not initiate disconnect — peer connections
@@ -986,17 +1059,100 @@ protected:
     // during the empty window otherwise never see a best-change event).
     bool m_verified_was_empty = true;
 
-    // Cache of original raw serialized bytes keyed by share hash.
-    // Used for relay so we send the exact bytes we received, avoiding
-    // any round-trip serialization differences.
+    // The original wire bytes of a peer share, keyed by share hash, so relay
+    // and the LevelDB store use the exact bytes received. Both maps follow
+    // chain membership:
+    //   m_raw_share_pending: shares the sharechain adopted that are not
+    //     verified yet (attempt_verify, with the share-difficulty check, has
+    //     not passed);
+    //   m_raw_share_cache:   verified shares only. A pending entry moves here
+    //     when its share verifies.
+    // A pending entry is dropped when its share fails verification, and an
+    // entry in either map when the chain drops the share (wire_chain_hooks).
+    // A duplicate, a share that failed phase 1 and a share the chain did not
+    // adopt get no entry at all. enforce_raw_share_caps() caps both maps.
+    // Touched under m_tracker_mutex only: phase 2 (IO thread, exclusive),
+    // send_shares (shared), the hooks (compute thread or the IO thread's
+    // exclusive try-lock in notify_local_share).
+    // Relay bytes only: send_shares and the store fall back to pack(share).
+    std::unordered_map<uint256, chain::RawShare, ShareHasher> m_raw_share_pending;
     std::unordered_map<uint256, chain::RawShare, ShareHasher> m_raw_share_cache;
+
+    /// The wire bytes held for `hash` (verified cache first, then pending), or
+    /// nullptr. Caller holds m_tracker_mutex.
+    const chain::RawShare* find_raw_share(const uint256& hash) const
+    {
+        if (auto it = m_raw_share_cache.find(hash); it != m_raw_share_cache.end())
+            return &it->second;
+        if (auto it = m_raw_share_pending.find(hash); it != m_raw_share_pending.end())
+            return &it->second;
+        return nullptr;
+    }
+
+    /// Hooks that tie the raw-byte maps to the sharechain, set by both
+    /// constructors:
+    ///   chain.on_removed      -> the LevelDB removal buffer, and the share's
+    ///                            bytes leave both maps;
+    ///   m_on_share_verified   -> the LevelDB verified buffer, and a pending
+    ///                            entry moves to the cache;
+    ///   m_on_share_verify_failed -> the pending entry is dropped.
+    /// They run where the tracker changes: the compute thread under the
+    /// exclusive tracker lock, or the IO thread holding it exclusively.
+    void wire_chain_hooks();
+
+    /// Size ceiling for both raw-byte maps (m_max_raw_shares each), with a
+    /// log line when one is cleared, then the /p2p_stats ingest gauges.
+    /// Compute thread, exclusive tracker lock (clean_tracker Step 5b). The
+    /// per-share erases in the hooks are the bound; this is the ceiling.
+    void enforce_raw_share_caps();
 };
 
+/// OWNING batch on the ingest path: protocol handler -> verify pool (phase 1)
+/// -> m_pending_adds -> phase 2.
+///
+/// Like OwnedShares, it frees every ShareType still held at destruction. Phase 2
+/// share_release()s each item the sharechain ADOPTED, so exactly the shares
+/// that found no owner are destroyed here: phase-1 verify failures,
+/// duplicates, anything the topological build left out, and every share of a
+/// batch the pending_adds cap dropped.
+///
+/// Move-only. The moved-from batch is left empty, so it frees nothing.
 struct HandleSharesData
 {
     std::vector<ShareType> m_items;
     std::vector<chain::RawShare> m_raw_items; // original raw bytes, parallel with m_items
     std::map<uint256, std::vector<coin::MutableTransaction>> m_txs;
+
+    HandleSharesData() = default;
+    HandleSharesData(const HandleSharesData&) = delete;
+    HandleSharesData& operator=(const HandleSharesData&) = delete;
+
+    HandleSharesData(HandleSharesData&& o) noexcept
+        : m_items(std::move(o.m_items)),
+          m_raw_items(std::move(o.m_raw_items)),
+          m_txs(std::move(o.m_txs))
+    {
+        o.m_items.clear();
+        o.m_raw_items.clear();
+        o.m_txs.clear();
+    }
+
+    HandleSharesData& operator=(HandleSharesData&& o) noexcept
+    {
+        if (this != &o)
+        {
+            free_owned();
+            m_items     = std::move(o.m_items);
+            m_raw_items = std::move(o.m_raw_items);
+            m_txs       = std::move(o.m_txs);
+            o.m_items.clear();
+            o.m_raw_items.clear();
+            o.m_txs.clear();
+        }
+        return *this;
+    }
+
+    ~HandleSharesData() { free_owned(); }
 
     void add(const ShareType& share, std::vector<coin::MutableTransaction> txs)
     {
@@ -1011,6 +1167,13 @@ struct HandleSharesData
         m_items.push_back(share);
         m_raw_items.push_back(raw);
         m_txs[share.hash()] = std::move(txs);
+    }
+
+private:
+    void free_owned()
+    {
+        for (auto& s : m_items) destroy_orphan_share(s);
+        m_items.clear();
     }
 };
 
