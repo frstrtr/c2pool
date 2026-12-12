@@ -1,6 +1,6 @@
 {
   "version": "0.1.0-alpha",
-  "generated": "2026-11-16T20:12:25.287Z",
+  "generated": "2026-12-09T21:07:46.452Z",
   "files": [
     "layout.js",
     "pplns-view.js",
@@ -22,10 +22,10 @@
     "pplns-view.js.map": "sha384-u0IcyEfgptNxkEzoFtHXIKk1MA4WzxqgqXIZ/lwyRwl6iYgWFux92qYuSSyhi8a5",
     "scene.js": "sha384-vQa0JjZSxu5nlLALtFn/wtZOiu4mz9+5hvW5uMYpnrHqlQuKDiwaxILBDjdshYhQ",
     "scene.js.map": "sha384-jhtoykjZDayAkM+XMQ3E1ZrRg2y0jn5TGp62G6iHjc5RV6aqJZW23UUMgW6nFPNF",
-    "sharechain-explorer.js": "sha384-tSVTmIOo/Li3vCA7XRq0TP04jxBbOFQLxu7KLJdGNgNc4gROgvYayN0KCEeXIUDF",
-    "sharechain-explorer.js.map": "sha384-JMU9ASm6Z/F7ZXL+9d0YUsLtV94ULcxOvuAJahEZe5Y3gNgFgqdPkh3YJ3VPI/sw",
-    "shared-core.js": "sha384-WaH4sIhVIyNuRMNgoN1ysxpl2iraZzc+UE+nv6j/rAdNY/TACXN9daLxfr0APLLY",
-    "shared-core.js.map": "sha384-VH28vuULY6fs/wyk/4X0DCMSb2AuttuvmeNswcNvr2ZhPfqPvWUJ/wTcSpzQjw7Z"
+    "sharechain-explorer.js": "sha384-m803HOydgzDmrDH+nYT7wjYqbKEnLSVf6DGpzv7wRMXO3zZL4je/LuwINuYA8v58",
+    "sharechain-explorer.js.map": "sha384-LcK7n9Es+k9kyAXjE8sf8zp3Dv/qPFAvlXF6bw0tn/qnsEQ9yxmMJtePBFrzLzkS",
+    "shared-core.js": "sha384-XaGE5RDy/9yalNFJ9R0dvrhCEV/B2TfRe73jyx90fvmjssSS4mvOZPMBdiZh0u1Q",
+    "shared-core.js.map": "sha384-lQDYKclgTnZuA5cRz151ipbT3YJdM+I2bXbmajKoB8JzkmP7QDOlcl/xJ1QV10bF"
   },
   "sizes": {
     "layout.js": 1510,
@@ -34,9 +34,9 @@
     "pplns-view.js.map": 129625,
     "scene.js": 33847,
     "scene.js.map": 171809,
-    "sharechain-explorer.js": 61455,
-    "sharechain-explorer.js.map": 300205,
-    "shared-core.js": 25949,
-    "shared-core.js.map": 118924
+    "sharechain-explorer.js": 71472,
+    "sharechain-explorer.js.map": 343726,
+    "shared-core.js": 26304,
+    "shared-core.js.map": 121985
   }
 }

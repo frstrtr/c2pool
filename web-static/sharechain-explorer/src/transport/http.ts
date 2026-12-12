@@ -1,5 +1,6 @@
 // HttpTransport — default Transport implementation over fetch + EventSource.
-// Six Explorer ops + three PPLNS ops + subscribeStream.
+// Six Explorer ops + three PPLNS ops + the two found-block ledger ops
+// + subscribeStream.
 // AbortSignal wired through every read op (M1 D3, delta v1 §A.1).
 // SSE reconnect / backoff / jitter live in the core.transport.retry
 // middleware plugin (D7), NOT here.
@@ -76,6 +77,8 @@ export function createHttpTransport(opts: HttpTransportOptions): Transport {
     fetchCurrentPayouts: (o) => doGet('/pplns/current', o),
     fetchMinerDetail:    (addr, o) =>
       doGet(`/pplns/miner/${encodeURIComponent(addr)}`, o),
+    fetchRecentBlocks:       (o) => doGet('/recent_blocks', o),
+    fetchRecentMergedBlocks: (o) => doGet('/recent_merged_blocks', o),
 
     subscribeStream(onTip, onError, onReconnect): StreamSubscription {
       const EventSourceCtor =

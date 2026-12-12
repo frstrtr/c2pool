@@ -56,6 +56,15 @@ import {
   type GridRenderer,
 } from './grid-paint.js';
 import { blockCellStyle, getColor } from './colors.js';
+import {
+  buildFoundBlockStrip,
+  clampFoundBlocksCap,
+  parseFoundBlocks,
+  parseMergedBlocks,
+  renderFoundBlockStrip,
+  sameFoundBlockStrip,
+  type FoundBlockEntry,
+} from './found-blocks.js';
 
 export interface LayoutParams {
   cellSize: number;
@@ -63,6 +72,11 @@ export interface LayoutParams {
   marginLeft: number;
   minHeight: number;
 }
+
+/** Least gap between found-block ledger reads made on SSE reconnects. */
+export const FOUND_BLOCKS_RECONNECT_GAP_MS = 5_000;
+/** The found-block refresh timer's check period (at most). */
+const FOUND_BLOCKS_TIMER_TICK_MS = 5_000;
 
 const DEFAULT_LAYOUT_PARAMS: LayoutParams = Object.freeze({
   cellSize: 10,
@@ -169,6 +183,30 @@ export interface RealtimeConfig {
   /** Called whenever a structured ExplorerError surfaces from the
    *  Transport or contract-validation path. */
   onError?: (err: ExplorerError) => void;
+  /** Read the node's found-block ledger for the found-block strip
+   *  (#946). Default: on when onFoundBlocks is given (createRealtime:
+   *  when foundBlocksContainer is), else off, so a host that shows no
+   *  strip makes no extra requests. */
+  foundBlocks?: boolean;
+  /** Found-block strip: most entries kept, newest first. Default 20,
+   *  at most 200. */
+  foundBlocksCap?: number;
+  /** Found-block ledger refresh interval, in ms (default 60 000). A
+   *  timer re-reads the ledger once this long has passed since the last
+   *  read, so statuses update on a stalled chain too; a tip reads it once
+   *  this long has passed, or at once when its delta names a block share
+   *  not named before; start() and refresh() always read it; an SSE
+   *  reconnect reads it when the last read is at least 5 s old. 0: no
+   *  timer, every tip reads. */
+  foundBlocksRefreshMs?: number;
+  /** Chain symbol for a /recent_blocks row that names none (the node's
+   *  own coin, e.g. currency_info.symbol). Without it such a row shows
+   *  "?". */
+  foundBlocksChain?: string;
+  /** Clock for the found-block pacing, ms (default Date.now). */
+  now?: () => number;
+  /** Called with the found-block strip whenever it changes. */
+  onFoundBlocks?: (entries: readonly FoundBlockEntry[]) => void;
 }
 
 export interface RealtimeStats {
@@ -196,6 +234,9 @@ export interface RealtimeState {
   lastAppliedTip: string | null;
   deltaInFlight: boolean;
   stats: RealtimeStats;
+  /** The node's found blocks, one per block hash, newest first, capped
+   *  (foundBlocksCap). Independent of the share window. */
+  foundBlocks: readonly FoundBlockEntry[];
 }
 
 /** Pure state machine — no DOM, no requestAnimationFrame. Drive it
@@ -203,9 +244,12 @@ export interface RealtimeState {
 export class RealtimeOrchestrator {
   private readonly config:
       Required<Omit<RealtimeConfig,
-        'onError' | 'layoutParams' | 'containerHeight' | 'minCellSize' | 'maxCellSize'>>
+        'onError' | 'layoutParams' | 'containerHeight' | 'minCellSize' | 'maxCellSize'
+        | 'onFoundBlocks' | 'foundBlocksChain'>>
     & {
       onError?: (err: ExplorerError) => void;
+      onFoundBlocks?: (entries: readonly FoundBlockEntry[]) => void;
+      foundBlocksChain?: string;
       layoutParams: LayoutParams;
       containerHeight?: () => number;
       minCellSize?: number;
@@ -239,6 +283,18 @@ export class RealtimeOrchestrator {
    *  behaviour (:4624). A non-empty config.userContext.myAddress wins
    *  — callers who want to override the server always can. */
   private _effectiveUserContext: UserContext;
+  /** Latest found-block ledger of each source; null until one loaded.
+   *  A failed fetch keeps the previous list. */
+  private _foundParent: FoundBlockEntry[] | null = null;
+  private _foundMerged: FoundBlockEntry[] | null = null;
+  private _foundBlocks: readonly FoundBlockEntry[] = [];
+  private _foundFetchedAt = -Infinity;
+  private _foundInFlight: Promise<void> | null = null;
+  /** A read was asked for while one was in flight: run once more after
+   *  it, so a block recorded during the first read is not missed. */
+  private _foundAgain = false;
+  private _foundNotified = false;
+  private _foundTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(config: RealtimeConfig) {
     const layoutParams: LayoutParams = {
@@ -259,8 +315,15 @@ export class RealtimeOrchestrator {
       skipAnimationThreshold: config.skipAnimationThreshold ?? SKIP_ANIMATION_NEW_COUNT_THRESHOLD,
       backgroundColor: config.backgroundColor ?? '#0d0d1a',
       fastAnimation: config.fastAnimation ?? false,
+      foundBlocks: config.foundBlocks ?? config.onFoundBlocks !== undefined,
+      foundBlocksCap: clampFoundBlocksCap(config.foundBlocksCap),
+      foundBlocksRefreshMs: typeof config.foundBlocksRefreshMs === 'number'
+        && config.foundBlocksRefreshMs >= 0 ? config.foundBlocksRefreshMs : 60_000,
+      now: config.now ?? (() => Date.now()),
       layoutParams,
       ...(config.onError       ? { onError:       config.onError       } : {}),
+      ...(config.onFoundBlocks ? { onFoundBlocks: config.onFoundBlocks } : {}),
+      ...(config.foundBlocksChain !== undefined ? { foundBlocksChain: config.foundBlocksChain } : {}),
       ...(config.containerHeight ? { containerHeight: config.containerHeight } : {}),
       ...(config.minCellSize !== undefined ? { minCellSize: config.minCellSize } : {}),
       ...(config.maxCellSize !== undefined ? { maxCellSize: config.maxCellSize } : {}),
@@ -288,7 +351,8 @@ export class RealtimeOrchestrator {
     this._started = true;
     this._stopped = false;
     this.abort = new AbortController();
-    await this.rebuildWindow();
+    await Promise.all([this.rebuildWindow(), this.refreshFoundBlocks()]);
+    this.startFoundBlocksTimer();
     this.subscribe();
   }
 
@@ -297,6 +361,8 @@ export class RealtimeOrchestrator {
     this._stopped = true;
     this._started = false;  // allow a subsequent start() (toggle support)
     this.abort?.abort();
+    if (this._foundTimer !== null) clearInterval(this._foundTimer);
+    this._foundTimer = null;
     this.subscription?.unsubscribe();
     this.subscription = null;
     this.anim.reset();
@@ -317,7 +383,57 @@ export class RealtimeOrchestrator {
   /** Force a full window re-fetch (e.g. operator clicked refresh). */
   async refresh(): Promise<void> {
     if (!this._started || this._stopped) return;
-    await this.rebuildWindow();
+    await Promise.all([this.rebuildWindow(), this.refreshFoundBlocks()]);
+  }
+
+  /** Re-read the node's found-block ledger (/recent_blocks and
+   *  /recent_merged_blocks) and rebuild the strip. No-op when the
+   *  strip is off (foundBlocks) or the transport has neither op. A call
+   *  while a read is in flight runs one more read after it. */
+  refreshFoundBlocks(): Promise<void> {
+    const t = this.config.transport;
+    const hasParent = typeof t.fetchRecentBlocks === 'function';
+    const hasMerged = typeof t.fetchRecentMergedBlocks === 'function';
+    if (!this.config.foundBlocks || (!hasParent && !hasMerged)) return Promise.resolve();
+    if (this._foundInFlight !== null) {
+      this._foundAgain = true;
+      return this._foundInFlight;
+    }
+    this._foundFetchedAt = this.config.now();
+    const signal = this.abort?.signal;
+    const opts: RequestOptions = signal !== undefined ? { signal } : {};
+    const run = async (): Promise<void> => {
+      const [p, m] = await Promise.allSettled([
+        hasParent ? t.fetchRecentBlocks!(opts) : Promise.resolve(undefined),
+        hasMerged ? t.fetchRecentMergedBlocks!(opts) : Promise.resolve(undefined),
+      ]);
+      if (this._stopped) return;
+      // Not a list (failed or foreign response): keep the previous rows.
+      if (p.status === 'fulfilled') {
+        this._foundParent = parseFoundBlocks(p.value, this.config.foundBlocksChain) ?? this._foundParent;
+      }
+      if (m.status === 'fulfilled') this._foundMerged = parseMergedBlocks(m.value) ?? this._foundMerged;
+      if (this._foundParent === null && this._foundMerged === null) return;  // nothing loaded yet
+      const next = buildFoundBlockStrip([this._foundParent, this._foundMerged], this.config.foundBlocksCap);
+      // The first load is reported even when empty, so a host can show
+      // "no blocks"; later ones only when the strip changed.
+      if (this._foundNotified && sameFoundBlockStrip(next, this._foundBlocks)) return;
+      this._foundNotified = true;
+      this._foundBlocks = next;
+      try {
+        this.config.onFoundBlocks?.(next);
+      } catch (err) {
+        this.emitError(err);
+      }
+    };
+    const done = run().finally(() => {
+      this._foundInFlight = null;
+      const again = this._foundAgain;
+      this._foundAgain = false;
+      if (again && !this._stopped) void this.refreshFoundBlocks();
+    });
+    this._foundInFlight = done;
+    return done;
   }
 
   getState(): Readonly<RealtimeState> {
@@ -332,6 +448,7 @@ export class RealtimeOrchestrator {
       lastAppliedTip: this._lastAppliedTip,
       deltaInFlight: this._deltaInFlight,
       stats: this.currentStats(),
+      foundBlocks: this._foundBlocks,
     };
   }
 
@@ -683,6 +800,9 @@ export class RealtimeOrchestrator {
 
   private async onReconnect(): Promise<void> {
     if (this._stopped) return;
+    if (this.config.now() - this._foundFetchedAt >= FOUND_BLOCKS_RECONNECT_GAP_MS) {
+      void this.refreshFoundBlocks();
+    }
     // Catch-up per delta v1 §A.3 — fetch tip, apply if changed.
     try {
       const signal = this.abort?.signal;
@@ -735,6 +855,7 @@ export class RealtimeOrchestrator {
   }
 
   private applyDelta(raw: unknown): void {
+    this.maybeRefreshFoundBlocks(raw);
     const delta = this.normaliseDelta(raw);
     // Adopt the server's window cap (server truth) before merging, so
     // cap-overflow eviction detection uses the backend's window_size
@@ -865,6 +986,39 @@ export class RealtimeOrchestrator {
     }
   }
 
+  /** On a tip: re-read the found-block ledger when the delta names a
+   *  block share the window did not, or foundBlocksRefreshMs passed
+   *  since the last read (status changes such as pending -> confirmed
+   *  arrive this way). */
+  /** The refresh timer (see foundBlocksRefreshMs): checks every
+   *  min(interval, 5 s) and reads once the interval has passed since the
+   *  last read. Not started when the strip is off or the interval is 0. */
+  private startFoundBlocksTimer(): void {
+    const t = this.config.transport;
+    const ms = this.config.foundBlocksRefreshMs;
+    if (!this.config.foundBlocks || ms <= 0 || this._foundTimer !== null) return;
+    if (typeof t.fetchRecentBlocks !== 'function' && typeof t.fetchRecentMergedBlocks !== 'function') return;
+    this._foundTimer = setInterval(() => {
+      if (!this._stopped && this.config.now() - this._foundFetchedAt >= ms) void this.refreshFoundBlocks();
+    }, Math.min(ms, FOUND_BLOCKS_TIMER_TICK_MS));
+    // Never keep a non-browser host (tests, SSR) alive on this timer.
+    (this._foundTimer as unknown as { unref?: () => void }).unref?.();
+  }
+
+  private maybeRefreshFoundBlocks(raw: unknown): void {
+    const known = new Set([...(this.window.primaryBlocks ?? []), ...(this.window.dogeBlocks ?? [])]);
+    let fresh = false;
+    if (raw !== null && typeof raw === 'object') {
+      const { blocks, doge_blocks } = raw as { blocks?: unknown; doge_blocks?: unknown };
+      for (const list of [blocks, doge_blocks]) {
+        if (Array.isArray(list) && list.some((h) => typeof h === 'string' && !known.has(h))) fresh = true;
+      }
+    }
+    if (fresh || this.config.now() - this._foundFetchedAt >= this.config.foundBlocksRefreshMs) {
+      void this.refreshFoundBlocks();
+    }
+  }
+
   private extractShares(raw: unknown): readonly ShareForClassify[] {
     if (raw === null || typeof raw !== 'object') return [];
     const arr = (raw as { shares?: unknown }).shares;
@@ -907,6 +1061,12 @@ export class RealtimeOrchestrator {
 
 export interface RealtimeDOMOptions extends RealtimeConfig {
   canvas: HTMLCanvasElement;
+  /** Element the found-block strip (#946) is rendered into. Omit to
+   *  render none (getState().foundBlocks still has the entries). */
+  foundBlocksContainer?: HTMLElement;
+  /** Transaction-explorer URL prefix per chain symbol, for the strip's
+   *  coinbase txid links (the node's currency_info tx_explorer_url_prefix). */
+  foundBlocksTxExplorer?: Readonly<Record<string, string>>;
   /** Optional override; defaults to window.devicePixelRatio. */
   getDevicePixelRatio?: () => number;
 }
@@ -916,6 +1076,8 @@ export interface RealtimeController {
   stop(): Promise<void>;
   refresh(): Promise<void>;
   getState(): Readonly<RealtimeState>;
+  /** Re-read the node's found-block ledger now. */
+  refreshFoundBlocks(): Promise<void>;
   /** PPLNS distribution for a specific share (hover-zoom lookup). */
   getPPLNSForShare(shortHash: string | undefined): readonly PPLNSEntry[];
   /** Index into getState().window.shares of the cell under (x, y),
@@ -935,7 +1097,15 @@ export interface RealtimeController {
 const AXIS_CLOCK_MS = 60_000;
 
 export function createRealtime(opts: RealtimeDOMOptions): RealtimeController {
-  const orchestrator = new RealtimeOrchestrator(opts);
+  const stripEl = opts.foundBlocksContainer;
+  const orchestrator = new RealtimeOrchestrator(stripEl === undefined ? opts : {
+    ...opts,
+    onFoundBlocks: (entries) => {
+      renderFoundBlockStrip(stripEl, entries,
+        opts.foundBlocksTxExplorer !== undefined ? { txExplorer: opts.foundBlocksTxExplorer } : {});
+      opts.onFoundBlocks?.(entries);
+    },
+  });
   const renderer: GridRenderer = createGridRenderer(opts.canvas);
   const ctx2d = opts.canvas.getContext('2d');
   if (ctx2d === null) throw new Error('createRealtime: canvas context unavailable');
@@ -1060,6 +1230,7 @@ export function createRealtime(opts: RealtimeDOMOptions): RealtimeController {
     },
     refresh: () => orchestrator.refresh(),
     getState: () => orchestrator.getState(),
+    refreshFoundBlocks: () => orchestrator.refreshFoundBlocks(),
     getPPLNSForShare: (h) => orchestrator.getPPLNSForShare(h),
     cellAtPoint(x, y) {
       return paintedLayout === null ? null : cellAtPoint(paintedLayout, x, y);

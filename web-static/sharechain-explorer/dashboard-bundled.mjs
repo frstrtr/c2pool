@@ -13,7 +13,7 @@ import {
   createHttpTransport,
   createRealtime,
   createHoverZoomPanel,
-} from './dist/sharechain-explorer.js?v=10b8f190';
+} from './dist/sharechain-explorer.js?v=36130eea';
 
 const params   = new URL(location.href).searchParams;
 const qsBase   = params.get('base');
@@ -31,6 +31,7 @@ const refreshBtn    = document.getElementById('refresh');
 const statusEl      = document.getElementById('status');
 const statsEl       = document.getElementById('stats');
 const logEl         = document.getElementById('log');
+const foundEl       = document.getElementById('found-blocks');
 
 // ── Persisted prefs ─────────────────────────────────────────────
 const STORAGE = 'c2p-bundled-prefs';
@@ -105,6 +106,10 @@ async function connect() {
   setStatus('connecting...', 'warn');
   log('info', 'connecting', { baseUrl, fast: qsFast });
 
+  // The node's currency_info: its own symbol (for a found-block row that
+  // names no chain) and each coin's tx-explorer prefix (coinbase links).
+  const coinInfo = await loadCoinInfo(baseUrl);
+
   try {
     const transport = createHttpTransport({ baseUrl });
     rt = createRealtime({
@@ -115,6 +120,10 @@ async function connect() {
       containerHeight: () => wrap.clientHeight,
       minCellSize: 4,   // default maxCellSize (120) kicks in
       fastAnimation: qsFast,
+      // Found-block strip (#946): /recent_blocks + /recent_merged_blocks.
+      foundBlocksContainer: foundEl,
+      foundBlocksTxExplorer: coinInfo.txExplorer,
+      ...(coinInfo.symbol ? { foundBlocksChain: coinInfo.symbol } : {}),
       onError: (err) => {
         setStatus('error', 'err');
         log('error', err.message, {
@@ -133,6 +142,28 @@ async function connect() {
     setStatus('connection failed', 'err');
     log('error', String(err?.message ?? err));
   }
+}
+
+/** { symbol, txExplorer: { SYMBOL: tx_explorer_url_prefix } } from
+ *  /web/currency_info; empty on any failure (the strip then shows the
+ *  coinbase txid as text). */
+async function loadCoinInfo(baseUrl) {
+  const out = { symbol: '', txExplorer: {} };
+  try {
+    const r = await fetch(baseUrl.replace(/\/+$/, '') + '/web/currency_info', { headers: { Accept: 'application/json' } });
+    if (!r.ok) return out;
+    const ci = await r.json();
+    if (!ci || typeof ci !== 'object') return out;
+    if (typeof ci.symbol === 'string') out.symbol = ci.symbol;
+    const rows = Array.isArray(ci.coins) ? ci.coins : [];
+    for (const c of [ci, ...rows]) {
+      if (c && typeof c.symbol === 'string' && typeof c.tx_explorer_url_prefix === 'string'
+          && !(c.symbol in out.txExplorer)) {
+        out.txExplorer[c.symbol] = c.tx_explorer_url_prefix;
+      }
+    }
+  } catch { /* no currency_info: no links */ }
+  return out;
 }
 
 function startHover() {
@@ -191,6 +222,7 @@ async function disconnect() {
   stopHover();
   setStatus('idle');
   statsEl.textContent = '';
+  foundEl.textContent = '';
 }
 
 async function refresh() {
