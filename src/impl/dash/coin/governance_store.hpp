@@ -212,7 +212,9 @@ public:
     /// the ECDSA/keyIDVoting path applies ONLY to PROPOSAL funding votes,
     /// which this store does not tally). The store trusts what it is given
     /// and only tallies verified votes (see FAIL-CLOSED note above).
-    void add_verified_funding_vote(const uint256& parent_hash,
+    /// Returns true when the vote was stored; false when the replacement rule
+    /// below drops it (ProcessVote returns false for it).
+    bool add_verified_funding_vote(const uint256& parent_hash,
                                    const std::string& mn_outpoint_key,
                                    int32_t outcome, int64_t timestamp) {
         auto& per_obj = m_funding_votes[parent_hash];
@@ -232,10 +234,10 @@ public:
             // A diverging rule here means c2pool and dashd keep DIFFERENT
             // latest-votes for the same MN => tally divergence => the wrong
             // trigger can win locally => wrong superblock payees.
-            if (timestamp < it->second.timestamp) return;
+            if (timestamp < it->second.timestamp) return false;
             if (timestamp == it->second.timestamp &&
                 outcome < it->second.outcome)
-                return;
+                return false;
         }
         uint256 fp;
         if (m_signer_fp_fn) {
@@ -249,6 +251,7 @@ public:
             if (m_unverifiable_total > 0) --m_unverifiable_total;
             if (uit->second.empty()) m_unverifiable.erase(uit);
         }
+        return true;
     }
 
     /// dashcore CGovernanceObject::GetAbsoluteYesCount(VOTE_SIGNAL_FUNDING) ==
