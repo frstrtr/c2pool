@@ -98,6 +98,7 @@ struct FakeChain {
         l.header = [this](const std::string& hash) {
             ++asked;
             fbi::Header h;
+            h.tip_height = tip;   // told for any hash, as header_chain_lookup does
             auto it = entries.find(hash);
             if (it == entries.end()) return h;
             h.known = true;
@@ -105,7 +106,6 @@ struct FakeChain {
             h.height = it->second.height;
             h.ts = it->second.ts;
             h.difficulty = it->second.difficulty;
-            h.tip_height = tip;
             return h;
         };
         l.ready = [this] { return synced(); };
@@ -1121,6 +1121,228 @@ TEST(FoundBlockImport, ShallowBlockIsImportedPending)
     const auto r2 = row_of(rows, "hash", hash_of(0xe2));
     EXPECT_EQ(str(r2, "status"), "pending");
     EXPECT_TRUE(r2["main_chain"].get<bool>());
+}
+
+// ── A row above the tip ──────────────────────────────────────────────────────
+// At startup a header chain counts as synced with a tip up to a day old, so a
+// block the source found after that tip is not held yet. Its row waits (it is
+// not refused as not on chain) and gets in once the chain reaches it.
+TEST(FoundBlockImport, ARowAboveTheTipWaitsForTheChainToReachIt)
+{
+    FakeChain ltc;
+    ltc.add(hash_of(0xa1), 3200001, kT0, kD);
+    ltc.tip = 3200100;
+    const nlohmann::json file = nlohmann::json::array({
+        {{"hash", hash_of(0xa1)}, {"height", 3200001}, {"ts", kT0}},
+        {{"hash", hash_of(0xa2)}, {"height", 3200105}, {"ts", kT0 + 3000}},   // after the tip
+    });
+
+    // One pass: the row above the tip waits; nothing is refused.
+    {
+        MiningInterface mi(false, nullptr, Blockchain::LITECOIN);
+        const auto rep = mi.import_found_blocks(fbi::parse(file.dump()).rows, source_over(ltc));
+        EXPECT_EQ(rep.imported, 1u) << rep.summary();
+        EXPECT_EQ(rep.rejected_total(), 0u) << rep.summary();
+        ASSERT_EQ(rep.deferred.size(), 1u);
+        EXPECT_EQ(rep.deferred[0].hash, hash_of(0xa2));
+        EXPECT_EQ(rep.deferred[0].above_tip_waits, 1u);
+    }
+
+    // The startup one-shot: a few passes wait, then the chain syncs past it.
+    boost::asio::io_context ioc;
+    MiningInterface mi(false, nullptr, Blockchain::LITECOIN);
+    mi.set_io_context(&ioc);
+    std::optional<fbi::Report> done;
+    mi.start_found_block_import(fbi::parse(file.dump()), source_over(ltc),
+                                std::chrono::milliseconds(5),
+                                [&done](const fbi::Report& r) { done = r; });
+    ioc.run_for(std::chrono::milliseconds(40));
+    EXPECT_FALSE(done.has_value()) << "the row waits while the tip is below it";
+    EXPECT_EQ(mi.get_found_blocks().size(), 1u);
+    ltc.add(hash_of(0xa2), 3200105, kT0 + 3000, kD);
+    ltc.tip = 3200110;   // 6 deep
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!done && std::chrono::steady_clock::now() < deadline)
+        ioc.run_for(std::chrono::milliseconds(20));
+    ASSERT_TRUE(done.has_value());
+    EXPECT_EQ(done->rows, 2u);
+    EXPECT_EQ(done->imported, 2u) << done->summary();
+    EXPECT_EQ(done->rejected_total(), 0u) << done->summary();
+    EXPECT_TRUE(done->deferred.empty());
+    const auto r2 = row_of(mi.rest_recent_blocks(), "hash", hash_of(0xa2));
+    EXPECT_EQ(str(r2, "status"), "confirmed");
+    EXPECT_EQ(r2["height"].get<uint64_t>(), 3200105u);
+}
+
+// header_chain_lookup, the lookup every embedded header chain gets, tells
+// the tip for a hash its chain does not hold: the rule above reads it.
+TEST(FoundBlockImport, TheHeaderChainLookupTellsTheTipForAnUnknownHash)
+{
+    struct TinyChain {
+        struct Entry {
+            uint32_t height{0};
+            uint256 block_hash;
+            struct { uint32_t m_timestamp{0}; uint32_t m_bits{0}; } header;
+        };
+        std::optional<Entry> get_header(const uint256&) const { return std::nullopt; }
+        std::optional<Entry> get_header_by_height(uint32_t) const { return std::nullopt; }
+        uint32_t height() const { return 812; }
+        bool is_synced() const { return true; }
+        uint32_t lowest_height() const { return 0; }
+    };
+    const TinyChain chain;
+    const auto lookup = fbi::header_chain_lookup(&chain);
+    const fbi::Header h = lookup.header(hash_of(0x51));
+    EXPECT_FALSE(h.known);
+    EXPECT_EQ(h.tip_height, 812u);
+}
+
+// Headers arrive on another thread: for a hash the chain holds, the tip is
+// read again after the header, so a block that arrived between the two reads
+// is not judged against an older tip (as 0 deep, pending).
+TEST(FoundBlockImport, TheHeaderChainLookupReadsTheTipAgainForAHeldHash)
+{
+    struct GrowingChain {
+        struct Entry {
+            uint32_t height{0};
+            uint256 block_hash;
+            struct { uint32_t m_timestamp{0}; uint32_t m_bits{0}; } header;
+        };
+        uint256 held;
+        mutable int reads{0};
+        std::optional<Entry> get_header(const uint256& h) const
+        {
+            if (h != held) return std::nullopt;
+            Entry e;
+            e.height = 600;
+            e.block_hash = held;
+            e.header.m_timestamp = 1800000000u;
+            e.header.m_bits = 0x1d00ffffu;
+            return e;
+        }
+        std::optional<Entry> get_header_by_height(uint32_t height) const
+        {
+            return height == 600 ? get_header(held) : std::nullopt;
+        }
+        // The first read sees the tip before the batch that brought 600..606.
+        uint32_t height() const { return reads++ == 0 ? 100 : 606; }
+        bool is_synced() const { return true; }
+        uint32_t lowest_height() const { return 0; }
+    };
+    GrowingChain chain;
+    chain.held.SetHex(hash_of(0x52));
+    const auto lookup = fbi::header_chain_lookup(&chain);
+    const fbi::Header h = lookup.header(hash_of(0x52));
+    ASSERT_TRUE(h.known);
+    EXPECT_TRUE(h.main_chain);
+    EXPECT_EQ(h.height, 600u);
+    EXPECT_EQ(h.tip_height, 606u) << "the tip read after the header, not the one before it";
+}
+
+// A row that waited above the tip comes back alone in a later pass: too few
+// rows for a median of its own, so it is judged against the file's median
+// rate of the first pass, not against nothing.
+TEST(FoundBlockImport, ALaterPassTakesTheFilesMedianRate)
+{
+    FakeChain ltc;
+    ltc.add(hash_of(0xc1), 3200001, kT0, kD);
+    ltc.add(hash_of(0xc2), 3200002, kT0 + 600, kD);
+    ltc.add(hash_of(0xc3), 3200003, kT0 + 1200, kD);
+    ltc.tip = 3200100;
+    const nlohmann::json file = nlohmann::json::array({
+        {{"hash", hash_of(0xc1)}, {"height", 3200001}, {"ts", kT0}, {"pool_hashrate_at_find", kRate}},
+        {{"hash", hash_of(0xc2)}, {"height", 3200002}, {"ts", kT0 + 600}, {"pool_hashrate_at_find", kRate}},
+        {{"hash", hash_of(0xc3)}, {"height", 3200003}, {"ts", kT0 + 1200}, {"pool_hashrate_at_find", kRate}},
+        // after the tip, at a rate no pool of this file had
+        {{"hash", hash_of(0xc4)}, {"height", 3200105}, {"ts", kT0 + 3000}, {"pool_hashrate_at_find", 4.0e6}},
+    });
+
+    // One pass: the report carries its median.
+    {
+        MiningInterface mi(false, nullptr, Blockchain::LITECOIN);
+        const auto rep = mi.import_found_blocks(fbi::parse(file.dump()).rows, source_over(ltc));
+        EXPECT_EQ(rep.imported, 3u) << rep.summary();
+        ASSERT_EQ(rep.deferred.size(), 1u);
+        EXPECT_DOUBLE_EQ(rep.file_median, kRate);
+    }
+
+    boost::asio::io_context ioc;
+    MiningInterface mi(false, nullptr, Blockchain::LITECOIN);
+    mi.set_io_context(&ioc);
+    std::optional<fbi::Report> done;
+    mi.start_found_block_import(fbi::parse(file.dump()), source_over(ltc),
+                                std::chrono::milliseconds(5),
+                                [&done](const fbi::Report& r) { done = r; });
+    ioc.run_for(std::chrono::milliseconds(20));
+    EXPECT_FALSE(done.has_value());
+    ltc.add(hash_of(0xc4), 3200105, kT0 + 3000, kD);
+    ltc.tip = 3200110;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!done && std::chrono::steady_clock::now() < deadline)
+        ioc.run_for(std::chrono::milliseconds(20));
+    ASSERT_TRUE(done.has_value());
+    EXPECT_EQ(done->imported, 4u) << done->summary();
+    EXPECT_EQ(done->rate_refused, 1u) << done->summary();
+    const auto rows = mi.rest_recent_blocks();
+    const auto r4 = row_of(rows, "hash", hash_of(0xc4));
+    EXPECT_TRUE(r4["pool_hashrate_at_find"].is_null()) << r4.dump();
+    EXPECT_EQ(str(r4, "luck_method"), "hashrate_unavailable");
+    for (unsigned tag : {0xc1u, 0xc2u, 0xc3u})
+        EXPECT_NEAR(num(row_of(rows, "hash", hash_of(tag)), "pool_hashrate_at_find"), kRate, kRate * 1e-12);
+}
+
+// The wait is bounded: a row more than kAboveTipMaxBlocks above the tip (a
+// share chain height in a block's place) is refused at once, a row past
+// kAboveTipMaxWaits passes is refused, and a row without a height cannot be
+// placed above the tip.
+TEST(FoundBlockImport, ARowAboveTheTipWaitsOnlySoLong)
+{
+    FakeChain ltc;
+    ltc.tip = 3200100;
+    auto row = [](unsigned tag, std::optional<uint64_t> height, uint32_t waits = 0) {
+        fbi::Row r;
+        r.hash = hash_of(tag);
+        r.height = height;
+        r.ts = kT0;
+        r.above_tip_waits = waits;
+        return r;
+    };
+    const std::vector<fbi::Row> rows{
+        row(0xb1, 3200100 + fbi::kAboveTipMaxBlocks),                 // waits
+        row(0xb2, 3200100 + fbi::kAboveTipMaxBlocks + 1),             // too far above
+        row(0xb3, 3200101, fbi::kAboveTipMaxWaits - 1),               // one more wait
+        row(0xb4, 3200101, fbi::kAboveTipMaxWaits),                   // waited enough
+        row(0xb5, std::nullopt),                                      // no height
+        row(0xb6, 3200100),                                           // at the tip
+    };
+    MiningInterface mi(false, nullptr, Blockchain::LITECOIN);
+    const auto rep = mi.import_found_blocks(rows, source_over(ltc));
+    ASSERT_EQ(rep.deferred.size(), 2u) << rep.summary();
+    EXPECT_EQ(rep.deferred[0].hash, hash_of(0xb1));
+    EXPECT_EQ(rep.deferred[1].hash, hash_of(0xb3));
+    EXPECT_EQ(rep.deferred[1].above_tip_waits, fbi::kAboveTipMaxWaits);
+    EXPECT_EQ(rejected(rep, fbi::kNotOnChain), 4u) << rep.summary();
+
+    // The startup one-shot ends, the row refused, when the chain never
+    // reaches it.
+    boost::asio::io_context ioc;
+    MiningInterface mi2(false, nullptr, Blockchain::LITECOIN);
+    mi2.set_io_context(&ioc);
+    std::optional<fbi::Report> done;
+    const nlohmann::json file = nlohmann::json::array({
+        {{"hash", hash_of(0xc1)}, {"height", 3200101}, {"ts", kT0}},
+    });
+    mi2.start_found_block_import(fbi::parse(file.dump()), source_over(ltc),
+                                 std::chrono::milliseconds(1),
+                                 [&done](const fbi::Report& r) { done = r; });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!done && std::chrono::steady_clock::now() < deadline)
+        ioc.run_for(std::chrono::milliseconds(20));
+    ASSERT_TRUE(done.has_value());
+    EXPECT_EQ(done->rows, 1u);
+    EXPECT_EQ(done->imported, 0u);
+    EXPECT_EQ(rejected(*done, fbi::kNotOnChain), 1u) << done->summary();
+    EXPECT_TRUE(done->deferred.empty());
 }
 
 // ── The source's effort survives a restart ───────────────────────────────────
