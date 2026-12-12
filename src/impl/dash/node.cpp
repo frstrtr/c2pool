@@ -243,6 +243,12 @@ void NodeImpl::add_verified_shares(HandleSharesData& data, NetService addr)
                 LOG_WARNING << "[ASYNC-DEFER] add_verified_shares: pending queue full ("
                             << MAX_PENDING_ADDS << ") — dropping batch from "
                             << addr.to_string();
+                // None of the batch was adopted: free its shares
+                // (unadopted_shares.hpp).
+                m_unadopted_shares_freed.fetch_add(
+                    free_unadopted_shares(data.m_items), std::memory_order_relaxed);
+                data.m_raw_items.clear();
+                data.m_txs.clear();
             }
             return;
         }
@@ -495,7 +501,7 @@ void NodeImpl::load_persisted_shares()
             std::memcpy(&ver, data.data(), 8);
             chain::RawShare rshare(ver, PackStream(
                 std::vector<unsigned char>(data.begin() + 8, data.end())));
-            auto share = dash::load_share(rshare, NetService{"database", 0});
+            auto share = dash::load_share(rshare, dash::restored_share_origin());
             // A row of a type this chain does not admit is skipped, never
             // inserted (invariant; the version-keyed subdir already keeps
             // other-type rows out of this store).

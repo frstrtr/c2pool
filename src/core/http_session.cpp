@@ -90,6 +90,21 @@ static nlohmann::json build_p2p_stats_json()
         {"saturation_fraction",    samples ? static_cast<double>(saturated) / samples : 0.0},
         {"updated_at",             s.sharechain_updated_at.load(std::memory_order_relaxed)}
     };
+
+    // Inbound-share accounting; null on a lane that does not publish it.
+    auto opt = [](const std::atomic<std::int64_t>& v) {
+        const auto n = v.load(std::memory_order_relaxed);
+        return n < 0 ? nlohmann::json(nullptr) : nlohmann::json(n);
+    };
+    out["ingest"] = {
+        {"shares_adopted",        opt(s.ingest_shares_adopted)},
+        {"shares_freed",          opt(s.ingest_shares_freed)},
+        {"raw_pending_entries",   opt(s.raw_share_pending_entries)},
+        {"raw_pending_bytes",     opt(s.raw_share_pending_bytes)},
+        {"raw_cache_entries",     opt(s.raw_share_cache_entries)},
+        {"raw_cache_bytes",       opt(s.raw_share_cache_bytes)},
+        {"updated_at",            s.ingest_updated_at.load(std::memory_order_relaxed)}
+    };
     return out;
 }
 

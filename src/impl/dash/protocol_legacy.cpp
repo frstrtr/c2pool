@@ -4,6 +4,7 @@
 #include <impl/dash/coin/dash_txid.hpp>
 
 #include <core/uint256.hpp>
+#include <core/log_text.hpp>
 #include <core/random.hpp>
 #include <core/common.hpp>
 
@@ -20,13 +21,13 @@ void Legacy::handle_message(std::unique_ptr<RawMessage> rmsg, peer_ptr peer)
     {
         // Unknown command: dropped, never charged (p2pool-dash skips it,
         // util/p2protocol.py:49-53).
-        LOG_WARNING << "Failed to parse message '" << rmsg->m_command << "' from "
-                    << peer->addr().to_string() << ": " << ec.what();
+        LOG_WARNING << "Failed to parse message '" << core::log_text(rmsg->m_command) << "' from "
+                    << peer->addr().to_string() << ": " << core::log_text(ec.what(), 512);
         return;
     } catch (const std::exception& ec)
     {
-        LOG_WARNING << "Failed to parse message '" << rmsg->m_command << "' from "
-                    << peer->addr().to_string() << ": " << ec.what();
+        LOG_WARNING << "Failed to parse message '" << core::log_text(rmsg->m_command) << "' from "
+                    << peer->addr().to_string() << ": " << core::log_text(ec.what(), 512);
         // #1829: a known command whose payload does not parse. Graded on the
         // DASH v36 network only (note_misbehaviour filters by network).
         note_misbehaviour(peer->addr(), misbehaviour::Offence::parse_failure);
@@ -39,8 +40,8 @@ void Legacy::handle_message(std::unique_ptr<RawMessage> rmsg, peer_ptr peer)
     }
     catch (const std::exception& ec)
     {
-        LOG_WARNING << "Handler error for '" << rmsg->m_command << "' from "
-                    << peer->addr().to_string() << ": " << ec.what();
+        LOG_WARNING << "Handler error for '" << core::log_text(rmsg->m_command) << "' from "
+                    << peer->addr().to_string() << ": " << core::log_text(ec.what(), 512);
         return;
     }
 }

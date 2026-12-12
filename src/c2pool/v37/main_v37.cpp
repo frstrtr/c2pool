@@ -53,19 +53,16 @@
 // W6_ENABLE_LEVELDB and stays leveldb-free. The W6 settlement store, restart
 // recovery and SettlementJournal lifecycle below (store open BEFORE
 // engine.start(), RecoveryDriver::recover(), close AFTER engine.stop()) is
-// therefore gated behind W6_ENABLE_LEVELDB, which a production node target (one
-// that links core + leveldb) defines. The header's LevelDBSettleStore is the
-// only thing that pulls <core/leveldb_store.hpp> (spec §7.1).
+// therefore gated behind W6_ENABLE_LEVELDB. The header's LevelDBSettleStore is
+// the only thing that pulls <core/leveldb_store.hpp> (spec §7.1).
 //
-// The gated code below is NOT dead and is NOT unchecked: a dedicated
-// compile-only CI target, c2pool-v37-w6-leveldb-compile-check (an OBJECT library
-// in src/c2pool/CMakeLists.txt), recompiles THIS translation unit with
-// W6_ENABLE_LEVELDB defined and inherits core's include dirs, so both the header
-// binding (LevelDBOptions' 9-field positional aggregate + create_batch()'s
-// guaranteed-elided prvalue) and this lifecycle wiring are type-checked against
-// src/core on every CI run. It is build-only (compiled, never linked or run) and
-// is listed in build.yml's --target list on both legs so it cannot silently
-// go NOT_BUILT. (Binding the ReplayDriver to the live V37Engine is OI-W6-3.)
+// The gated code below is owed-payout persistence, and NO target compiles it:
+// the owed payout is retired and Path B is the only v37 mode, so nothing defines
+// W6_ENABLE_LEVELDB. c2pool-v37-w6-leveldb-compile-check (an OBJECT library in
+// src/c2pool/CMakeLists.txt) used to recompile this translation unit with it; it
+// now compiles it without it, like c2pool-v37, and carries the owed fence. This
+// block and the LevelDB binding in w6_persistence.hpp stay until the owed code
+// is deleted.
 #if defined(W6_ENABLE_LEVELDB)
 #include <optional>
 #include <core/filesystem.hpp>

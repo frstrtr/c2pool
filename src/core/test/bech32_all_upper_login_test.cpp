@@ -19,10 +19,14 @@
 //     script of its lower-case form under the address's 20-byte login key
 //     (LTC with redistribute_unusable_logins, BTC, BIP110), through a real
 //     core::StratumServer on 127.0.0.1.
+//   - The segwit rule at the door (core/segwit_login.hpp): a wrong checksum
+//     constant for the witness version (BIP350), or witness version 2-16,
+//     is refused at mining.authorize and mining.set_merged_addresses.
 // ---------------------------------------------------------------------------
 
 #include <core/address_utils.hpp>
 #include <core/known_key_payout.hpp>
+#include <core/segwit_login.hpp>
 #include <core/merged_chain_addr.hpp>
 #include <core/stratum_server.hpp>
 #include <core/stratum_work_source.hpp>
@@ -589,4 +593,84 @@ TEST(StratumAllUpperLogin, Bip110Lower)
 {
     expect_job_pays_the_address_script(bip110_acc(), /*redistribute=*/false,
                                        spellings(bip110_acc().bech32_hrps.front(), kLoginProg20).lower);
+}
+
+// ── The segwit rule at the door (core/segwit_login.hpp) ────────────────────
+// A login address whose checksum constant is not its witness version's
+// (BIP350), or whose witness version is 2-16, or 1 with a program other than
+// 32 bytes, is refused at mining.authorize and mining.set_merged_addresses,
+// on every lane. Strings computed apart from c2pool.
+
+namespace {
+
+// P2TR of the generator x-only key: the bech32 constant, then bech32m.
+const char* kDoorP2trBech32  = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqh2y7hd";
+const char* kDoorP2trBech32m = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0";
+// P2WPKH of 0x33 x20 with bech32m; LTC P2TR of 0x55 x32 with bech32.
+const char* kDoorV0Bech32m   = "bc1qxvenxvenxvenxvenxvenxvenxvenxvenlct7w9";
+const char* kDoorLtcP2trBech32 = "ltc1p242424242424242424242424242424242424242424242424242s2az7rq";
+// Witness version 2, 16 bytes (a valid BIP350 string).
+const char* kDoorV2 = "bc1zw508d6qejxtdg4y5r3zarvaryvaxxpcs";
+
+// The result of mining.set_merged_addresses {"1": addr} on a fresh connection.
+bool set_merged_accepted(const std::string& addr)
+{
+    bool accepted = false;
+    auto ws = payout_source(btc_acc(), false);
+    boost::asio::io_context ioc;
+    auto guard = boost::asio::make_work_guard(ioc);
+    const uint16_t port = free_port_upper();
+    auto srv = std::make_unique<core::StratumServer>(ioc, "127.0.0.1", port, ws);
+    EXPECT_TRUE(srv->start());
+    std::thread io([&] { ioc.run(); });
+    {
+        UpperClient c(port);
+        EXPECT_GE(c.fd, 0);
+        c.send({{"id", 1}, {"method", "mining.subscribe"}, {"params", nlohmann::json::array()}});
+        c.wait(1);
+        nlohmann::json chains = nlohmann::json::object();
+        chains["1"] = addr;
+        nlohmann::json req = {{"id", 2}, {"method", "mining.set_merged_addresses"}};
+        req["params"] = nlohmann::json::array({chains});
+        c.send(req);
+        if (auto r = c.wait(2))
+            accepted = r->contains("result") && (*r)["result"].is_boolean() && (*r)["result"].get<bool>();
+    }
+    std::promise<void> done;
+    boost::asio::post(ioc, [&] { srv->stop(); done.set_value(); });
+    done.get_future().wait();
+    guard.reset();
+    ioc.stop();
+    io.join();
+    return accepted;
+}
+
+} // namespace
+
+TEST(StratumSegwitLogin, WrongConstantIsRefused)
+{
+    EXPECT_FALSE(authorize_and_job(payout_source(btc_acc(), false), kDoorP2trBech32).authorized);
+    EXPECT_FALSE(authorize_and_job(payout_source(btc_acc(), false), kDoorV0Bech32m).authorized);
+    EXPECT_FALSE(authorize_and_job(payout_source(bip110_acc(), false), kDoorP2trBech32).authorized);
+    // LTC redistributes the logins it cannot pay; this one is refused all the same.
+    EXPECT_FALSE(authorize_and_job(payout_source(ltc_acc(), true), kDoorLtcP2trBech32).authorized);
+}
+
+TEST(StratumSegwitLogin, VersionTwoIsRefused)
+{
+    EXPECT_FALSE(authorize_and_job(payout_source(btc_acc(), false), kDoorV2).authorized);
+}
+
+TEST(StratumSegwitLogin, TheBip350SpellingIsAuthorized)
+{
+    EXPECT_TRUE(authorize_and_job(payout_source(btc_acc(), false), kDoorP2trBech32m).authorized);
+}
+
+TEST(StratumSegwitLogin, SetMergedAddressesRefusesTheWrongConstant)
+{
+    EXPECT_FALSE(set_merged_accepted(kDoorV0Bech32m));
+    EXPECT_FALSE(set_merged_accepted(kDoorP2trBech32));
+    // The rule passes a BIP350 string on (what happens to it next is the
+    // handler's: chain 1 is not configured here).
+    EXPECT_EQ(core::segwit_login_refusal(kDoorP2trBech32m), "");
 }
