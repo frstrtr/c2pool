@@ -1150,6 +1150,9 @@ public:
     /// after the verified chain first becomes non-empty, so a peer that
     /// handshook during the empty window can still ingest our chain.
     void readvertise_best_share();
+    /// readvertise_best_share() for a best change, ahead of the work refresh:
+    /// skipped with no peers; a throw is logged and does not propagate.
+    void push_best_to_peers();
 
     /// Load persisted shares from LevelDB storage into the tracker.
     void load_persisted_shares();
