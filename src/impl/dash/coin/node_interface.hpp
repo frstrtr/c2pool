@@ -252,6 +252,7 @@ struct Node
         std::vector<uint8_t> vch_sig;
         uint256              sig_hash;      // govobject_signature_hash
         std::string          peer_key;      // session that delivered it
+        int64_t              time{0};       // nTime: creation time (trigger rate check)
     };
     Event<GovObjectRecord> new_govobject;
 
