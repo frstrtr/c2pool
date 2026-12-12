@@ -662,6 +662,45 @@ TEST(FoundBlockImport, MergedRowsNeedTheAuxHeaderChain)
     EXPECT_EQ(*blocks[0].parent_height, 3200001u);
 }
 
+// A merged row's tx_count and coinbase_txid are imported like a parent
+// row's (the parser reads them from any row), so a node importing another
+// node's /recent_merged_blocks serves them on its own. block_reward is not
+// read (the import takes `subsidy`), so the value stays null.
+TEST(FoundBlockImport, MergedRowsCarryTxCountAndCoinbaseTxid)
+{
+    FakeChain ltc, doge;
+    ltc.lowest = 3088000;
+    ltc.add(hash_of(0x91), 3200001, kT0, kD);
+    ltc.tip = 3200100;
+    doge.lowest = 6160000;
+    doge.add(hash_of(0xd1), 6454700, kT0 + 5, 3.3e7);
+    doge.tip = 6455000;
+    auto src = source_over(ltc);
+    src.aux["DOGE"] = doge.lookup();
+
+    nlohmann::json file = nlohmann::json::array({
+        {{"pow_hash", hash_of(0xd1)}, {"symbol", "DOGE"}, {"height", 6454700},
+         {"parent_hash", hash_of(0x91)}, {"tx_count", 37}, {"coinbase_txid", hash_of(0xc1)},
+         {"block_reward", 10001.17205332}, {"confirmations", 12}, {"status", "confirmed"}},
+    });
+    MiningInterface mi(false, nullptr, Blockchain::LITECOIN);
+    const auto rep = import_text(mi, file.dump(), src);
+    ASSERT_EQ(rep.imported, 1u) << rep.summary();
+
+    const auto r = row_of(mi.rest_recent_merged_blocks(), "pow_hash", hash_of(0xd1));
+    ASSERT_TRUE(r.is_object());
+    ASSERT_TRUE(r.contains("tx_count") && r["tx_count"].is_number()) << r.dump(1);
+    EXPECT_EQ(r["tx_count"].get<uint32_t>(), 37u);
+    ASSERT_TRUE(r.contains("coinbase_txid") && r["coinbase_txid"].is_string()) << r.dump(1);
+    EXPECT_EQ(r["coinbase_txid"].get<std::string>(), hash_of(0xc1));
+    EXPECT_TRUE(r["block_reward"].is_null()) << "the import does not read block_reward";
+    // Status and confirmations come from the import's own header-chain
+    // check (6455000 - 6454700 + 1 deep), never from the file.
+    ASSERT_TRUE(r.contains("status") && r["status"].is_string()) << r.dump(1);
+    EXPECT_EQ(r["status"].get<std::string>(), "confirmed");
+    EXPECT_EQ(r["confirmations"].get<uint32_t>(), 301u);
+}
+
 // ── Two files in one run: the parent chain's and the merged chain's ────────
 // What an outside operator does against a public node:
 //   curl .../recent_blocks > blocks.json; curl .../recent_merged_blocks > merged.json
