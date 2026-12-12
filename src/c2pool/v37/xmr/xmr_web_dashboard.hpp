@@ -75,7 +75,7 @@ struct XmrWebPathb {
     // alarms
     bool          hold = false;
     bool          fork_fuse = false;
-    bool          template_kept = false;  // no new template fits: the previous one kept
+    bool          template_kept = false;  // the held template kept: no new template fits, or a median-row Defer
     bool          store_poisoned = false;
     std::uint64_t coinbase_internal = 0;  // node-internal coinbase-check outcomes
 };

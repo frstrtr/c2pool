@@ -1956,8 +1956,36 @@ void p49() {
 }
 
 // ---------------------------------------------------------------------------
-// Rows 5 / 19 with 8 / 23: P_r held on resolve_pr_on_branch, a main row 30 below P_r neither held nor seeded
+// Rows 5 / 19 with 8 / 23: P_r held on resolve_pr_on_branch, a main row 30 below P_r neither held nor seeded. The
+// admission passes every other rule and names the row; the node's pass points take the DEFER it names.
 // ---------------------------------------------------------------------------
+// Rows that read as `r` does, keeping main rows from height `o` up (a node that keeps fewer rows).
+class KeptFrom final : public pb::IMoneroRows {
+public:
+    KeptFrom(const pb::IMoneroRows& r, std::uint64_t o) : r_(&r), o_(o) {}
+    std::optional<pb::BranchBlock> block(const pb::Hash32& id) const override { return r_->block(id); }
+    std::optional<pb::BranchBlock> block_at_or_below_anchor(std::uint64_t h) const override {
+        return r_->block_at_or_below_anchor(h);
+    }
+    std::optional<pb::RowWeights> weights(const pb::Hash32& id) const override { return r_->weights(id); }
+    pb::BranchBlock anchor() const override { return r_->anchor(); }
+    pb::Hash32 main_tip() const override { return r_->main_tip(); }
+    std::uint64_t oldest_kept_height() const override { return o_; }
+
+private:
+    const pb::IMoneroRows* r_;
+    std::uint64_t o_;
+};
+
+// resolve_pr on the view `v` over `rows` (both outlive the function).
+std::function<pb::PrInfo(const pb::Hash32&)> on_branch(const pb::FollowerBranchView& v, const pb::IMoneroRows& rows) {
+    return [vp = &v, rp = &rows](const pb::Hash32& id) {
+        return pb::resolve_pr_on_branch(*vp, *rp, id, [vp](const pb::Hash32& x) -> std::optional<std::uint8_t> {
+            return vp->block(x) ? std::optional<std::uint8_t>(16) : std::nullopt;
+        });
+    };
+}
+
 void median_short() {
     run_part("rows 5 / 19 median", [] {
         KatNet net;
@@ -1967,37 +1995,278 @@ void median_short() {
         const pb::Hash32 L = chain.back();
         const std::uint64_t hc = h_pos(13);
         const pb::Hash32 p_r = mon_block(hc - 1);
+        const pb::Hash32 gap = mon_block(hc - 31);
         KatMoneroRows holed = net.rows;
-        const std::size_t erased = holed.rows.erase(mon_block(hc - 31));
+        const std::size_t erased = holed.rows.erase(gap);
         const pb::FollowerBranchView hv(holed), fv(net.rows);
-        const auto on_branch = [](const pb::FollowerBranchView& v, const KatMoneroRows& rows) {
-            return [vp = &v, rp = &rows](const pb::Hash32& id) {
-                return pb::resolve_pr_on_branch(*vp, *rp, id, [vp](const pb::Hash32& x) -> std::optional<std::uint8_t> {
-                    return vp->block(x) ? std::optional<std::uint8_t>(16) : std::nullopt;
-                });
-            };
-        };
         const pb::PrInfo ph = on_branch(hv, holed)(p_r), pf = on_branch(fv, net.rows)(p_r);
-        check(erased == 1 && ph.status == pb::PrInfo::Status::Held && !ph.in.median60.has_value()
-                      && pf.status == pb::PrInfo::Status::Held && pf.in.median60.has_value() && ph.height == pf.height,
-              "row 5: P_r held, its parent 30 below not held -> Held, no median; held -> median60");
+        check(erased == 1 && ph.status == pb::PrInfo::Status::Held && !ph.in.median60.has_value() && ph.median_missing
+                      && ph.median_missing->id == gap && ph.median_missing->h == hc - 31
+                      && ph.median_missing->cause == Missing::MissingBlock && pf.status == pb::PrInfo::Status::Held
+                      && pf.in.median60.has_value() && !pf.median_missing && ph.height == pf.height,
+              "row 5: P_r held, its parent 30 below not held -> Held, no median, the row named (id, height, MissingBlock); "
+              "held -> median60");
+        // the same row below the oldest main row the node keeps: no path
+        const KeptFrom kept(holed, hc - 30);
+        const pb::FollowerBranchView kv(kept);
+        const pb::PrInfo pk = on_branch(kv, kept)(p_r);
+        check(pk.status == pb::PrInfo::Status::Held && pk.median_missing && pk.median_missing->id == gap
+                      && pk.median_missing->cause == Missing::RowBelowKept && pk.height == pf.height,
+              "row 5: the row below the oldest kept main row -> Held, the row named, cause RowBelowKept");
         pb::AdmitEnv eh = n.env();
         eh.resolve_pr = on_branch(hv, holed);
         pb::AdmitEnv ef = n.env();
         ef.resolve_pr = on_branch(fv, net.rows);
         const Tweak low = [&](pb::ReceiptBodyV3& r) { r.blob.timestamp = mon_ts(hc - 41); };
-        const std::vector<std::uint8_t> f = frame_of(carrier_on(n, L, hc, {}, 1, 9950, low));
+        const pb::CarrierBodyV3 cl = carrier_on(n, L, hc, {}, 1, 9950, low);
+        const std::vector<std::uint8_t> f = frame_of(cl);
+        const std::uint64_t rx0 = n.rx_calls;
         const pb::AdmitResult ch = pb::admit_carrier(eh, f, CarrierRole::Frame);
+        const std::uint64_t rx1 = n.rx_calls;
         const pb::AdmitResult cf = pb::admit_carrier(ef, f, CarrierRole::Frame);
-        check(ch.row != RowId::R5 && ch.row != RowId::R8 && ch.strike == 0,
-              "row 5 / 8: no median -> judged on (" + desc(ch) + ")");
+        // the admission passes every rule (RandomX included), writes nothing and names the row; the frame path's pass
+        // point takes the DEFER it names
+        check(ch.verdict == AdmitVerdict::AdmitCarrier && ch.strike == 0 && ch.randomx_called && rx1 == rx0 + 1
+                      && ch.median && ch.median->id == gap && ch.median->cause == Missing::MissingBlock
+                      && ch.median_row == RowId::R8 && ch.median_body == 0 && n.tree.find(pb::receipt_id(cl.own)) == nullptr,
+              "row 8: a median row not held -> every rule passes, the row named at R8, nothing placed (" + desc(ch) + ")");
+        const pb::AdmitResult chd = pb::admit_detail::median_defer(ch);
+        check(deferred(chd, Missing::MissingBlock) && chd.row == RowId::R8 && chd.body == 0 && chd.fetch == gap
+                      && chd.strike == 0,
+              "row 8: the median DEFER: R8, MissingBlock, fetch = the row, strike 0 (" + desc(chd) + ")");
         check(is(cf, AdmitVerdict::Strike, RowId::R8), "row 8: timestamp below median60 -> STRIKE (" + desc(cf) + ")");
         const std::vector<std::uint8_t> rb = bytes_of(body_on(n, L, hc, 2, 9951, low));
+        const std::uint64_t rx2 = n.rx_calls;
         const pb::AdmitResult rh = pb::admit_receipt(eh, rb, pb::Role::Pending);
+        const std::uint64_t rx3 = n.rx_calls;
         const pb::AdmitResult rf = pb::admit_receipt(ef, rb, pb::Role::Pending);
-        check(rh.row != RowId::R19 && rh.row != RowId::R23 && rh.strike == 0,
-              "row 19 / 23: no median -> judged on (" + desc(rh) + ")");
+        check(rh.verdict == AdmitVerdict::AdmitPending && rh.strike == 0 && rx3 == rx2 + 1 && rh.median
+                      && rh.median->id == gap && rh.median->cause == Missing::MissingBlock && rh.median_row == RowId::R23
+                      && !rh.kept,
+              "row 23: a median row not held -> R25 .. R29 pass, the row named at R23, no kept value (" + desc(rh) + ")");
+        const pb::AdmitResult rhd = pb::admit_detail::median_defer(rh);
+        check(deferred(rhd, Missing::MissingBlock) && rhd.row == RowId::R23 && rhd.fetch == gap && rhd.strike == 0,
+              "row 23: the median DEFER: R23, MissingBlock, fetch = the row (" + desc(rhd) + ")");
         check(is(rf, AdmitVerdict::Strike, RowId::R23), "row 23: timestamp below median60 -> STRIKE (" + desc(rf) + ")");
+        // a receipt judged on a selected walk keeps that walk's median60
+        const pb::AdmitResult rk = pb::admit_receipt(ef, bytes_of(body_on(n, L, hc, 3, 9952)), pb::Role::Pending);
+        check(rk.verdict == AdmitVerdict::AdmitPending && !rk.median && rk.kept && rk.kept->value == pf.in.median60,
+              "row 23: a selected walk -> AdmitPending keeps its median60 (" + desc(rk) + ")");
+        // no path, at the admission: the frame and the receipt name the row with cause RowBelowKept
+        pb::AdmitEnv ek = n.env();
+        ek.resolve_pr = on_branch(kv, kept);
+        const pb::AdmitResult ck = pb::admit_carrier(ek, f, CarrierRole::Frame);
+        const pb::AdmitResult rkk = pb::admit_receipt(ek, rb, pb::Role::Pending);
+        const pb::AdmitResult ckd = pb::admit_detail::median_defer(ck);
+        check(ck.verdict == AdmitVerdict::AdmitCarrier && ck.median && ck.median->cause == Missing::RowBelowKept
+                      && deferred(ckd, Missing::RowBelowKept) && ckd.row == RowId::R8 && ckd.fetch == gap
+                      && rkk.verdict == AdmitVerdict::AdmitPending && rkk.median
+                      && rkk.median->cause == Missing::RowBelowKept,
+              "rows 8 / 23: the row below the oldest kept main row -> named with cause RowBelowKept (" + desc(ckd) + ")");
+    });
+    // a node-local id below the anchor: no path
+    run_part("rows 5 / 19 median below the anchor", [] {
+        KatNet net;
+        KatMoneroRows holed = net.rows;
+        const std::size_t erased = holed.below.erase(kAnchorH - 20);
+        const pb::FollowerBranchView hv(holed);
+        const pb::PrInfo p = on_branch(hv, holed)(mon_block(kAnchorH + 10));
+        check(erased == 1 && p.status == pb::PrInfo::Status::Held && p.median_missing
+                      && p.median_missing->id == pb::below_anchor_id(kAnchorH - 20) && p.median_missing->h == kAnchorH - 20
+                      && p.median_missing->cause == Missing::RowBelowKept && !p.in.median60.has_value(),
+              "row 5: a node-local row below the anchor not held -> Held, the row named, cause RowBelowKept");
+    });
+    // a child below the 60-block window: no median, no row named
+    run_part("rows 5 / 19 median young chain", [] {
+        const KatMoneroRows young = monero_chain(kMonTag, 50, kMonDiff, [](std::uint64_t) -> std::optional<pb::RowWeights> {
+            return rw(kTailAgc, 300000, 300000);
+        });
+        const pb::FollowerBranchView yv(young);
+        const pb::PrInfo p = on_branch(yv, young)(mon_block(40));
+        check(p.status == pb::PrInfo::Status::Held && p.height == 40 && !p.in.median60.has_value() && !p.median_missing,
+              "row 5: a child at height 41 -> Held, no median, no row named (the timestamp rule does not apply)");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// A median row not held at the admission: every other rule keeps its word (the major, the vote, the size rules, the
+// floor, R9, R11, RandomX, the seed, R25 .. R29, the header bind); the first body in check order names the row
+// ---------------------------------------------------------------------------
+void median_order() {
+    run_part("median row not held: order and naming", [] {
+        KatNet net;
+        KatNode n(net, kJ0);
+        const std::vector<pb::Hash32> chain = pipeline_chain(n, 12);
+        if (chain.empty()) return;
+        const pb::Hash32 L = chain.back();
+        const std::uint64_t hc = h_pos(13);  // a body on P_t: P_r = mon_block(hc - 1)
+        const std::uint64_t hb = hc + 2;     // a body two rows above P_t
+        const pb::Hash32 gap = mon_block(hc);  // the row between P_t and mon_block(hb - 1)
+        KatMoneroRows holed = net.rows;
+        const std::size_t erased = holed.rows.erase(gap);
+        const pb::FollowerBranchView hv(holed), fv(net.rows);
+        pb::AdmitEnv eh = n.env();
+        eh.resolve_pr = on_branch(hv, holed);
+        pb::AdmitEnv ef = n.env();
+        ef.resolve_pr = on_branch(fv, net.rows);
+        const auto both = [&](const pb::CarrierBodyV3& c) {
+            const std::vector<std::uint8_t> f = frame_of(c);
+            return std::make_pair(pb::admit_carrier(eh, f, CarrierRole::Frame), pb::admit_carrier(ef, f, CarrierRole::Frame));
+        };
+        const auto both_r = [&](const pb::ReceiptBodyV3& r) {
+            const std::vector<std::uint8_t> b = bytes_of(r);
+            return std::make_pair(pb::admit_receipt(eh, b, pb::Role::Pending), pb::admit_receipt(ef, b, pb::Role::Pending));
+        };
+        // the same word on both nodes, and no row named
+        const auto same = [](const std::pair<pb::AdmitResult, pb::AdmitResult>& p, AdmitVerdict v, RowId row) {
+            const pb::AdmitResult& a = p.first;
+            const pb::AdmitResult& b = p.second;
+            return a.verdict == v && a.row == row && b.verdict == v && b.row == row && a.strike == b.strike
+                   && a.missing == b.missing && a.body == b.body && a.fetch == b.fetch && !a.median && !b.median;
+        };
+        check(erased == 1, "the row two below P_r is erased from the copy");
+        // carried receipt: a carried body above P_t names the row at R23 with its index; the own body's rows are held
+        {
+            const pb::ReceiptBodyV3 b = body_on(n, L, hb, 12, 9960);
+            const auto p = both(carrier_on(n, L, hc, {b}, 1, 9961));
+            const pb::AdmitResult d = pb::admit_detail::median_defer(p.first);
+            check(p.first.verdict == AdmitVerdict::AdmitCarrier && p.first.median && p.first.median->id == gap
+                          && p.first.median->cause == Missing::MissingBlock && p.first.median_row == RowId::R23
+                          && p.first.median_body == 1 && p.second.verdict == AdmitVerdict::AdmitCarrier && !p.second.median,
+                  "row 23: a carried body's median row not held -> every rule passes, the row named at R23, body 1 ("
+                          + desc(p.first) + ")");
+            check(deferred(d, Missing::MissingBlock) && d.row == RowId::R23 && d.body == 1 && d.fetch == gap,
+                  "row 23: the median DEFER names the carried body (" + desc(d) + ")");
+            const pb::ReceiptBodyV3 bl =
+                    body_on(n, L, hb, 12, 9962, [&](pb::ReceiptBodyV3& r) { r.blob.timestamp = mon_ts(hb - 41); });
+            const auto q = both(carrier_on(n, L, hc, {bl}, 1, 9963));
+            check(is(q.second, AdmitVerdict::Strike, RowId::R23) && q.second.body == 1
+                          && q.first.verdict == AdmitVerdict::AdmitCarrier && q.first.median,
+                  "row 23: on the rows held, timestamp below median60 -> STRIKE at R23, body 1 (" + desc(q.second) + ")");
+        }
+        // the first missing median row in check order: the own body before a carried one; else the first carried body
+        {
+            const pb::ReceiptBodyV3 b2 = body_on(n, L, hb, 13, 9970);
+            const auto p = both(carrier_on(n, L, hb, {b2}, 1, 9971));
+            check(p.first.verdict == AdmitVerdict::AdmitCarrier && p.first.median && p.first.median_row == RowId::R8
+                          && p.first.median_body == 0 && p.second.verdict == AdmitVerdict::AdmitCarrier && !p.second.median,
+                  "the own body and a carried body with a median row not held -> R8, the own body (" + desc(p.first) + ")");
+            const pb::ReceiptBodyV3 b1 = body_on(n, L, hc, 14, 9972);
+            const pb::ReceiptBodyV3 b3 = body_on(n, L, hb, 15, 9973);
+            const auto q = both(carrier_on(n, L, hc, {b1, b2, b3}, 1, 9974));
+            check(q.first.verdict == AdmitVerdict::AdmitCarrier && q.first.median && q.first.median_row == RowId::R23
+                          && q.first.median_body == 2 && q.second.verdict == AdmitVerdict::AdmitCarrier && !q.second.median,
+                  "carried bodies 2 and 3 with a median row not held, the own body and body 1 held -> R23, body 2 ("
+                          + desc(q.first) + ")");
+        }
+        // the own body above P_t: every rule that does not read the row keeps its word, on both nodes
+        const pb::Hash32 pr_b = mon_block(hb - 1);
+        {
+            check(same(both(carrier_on(n, L, hb, {}, 1, 9980, [](pb::ReceiptBodyV3& r) {
+                      r.blob.major = 17;
+                      r.blob.minor = 17;
+                  })), AdmitVerdict::Strike, RowId::R8),
+                  "row 8 with a median row not held: major 17 at hf 16 -> STRIKE, as on the rows held");
+            check(same(both(carrier_on(n, L, hb, {}, 1, 9981, [](pb::ReceiptBodyV3& r) { r.blob.minor = 0; })),
+                       AdmitVerdict::Strike, RowId::R8),
+                  "row 8 with a median row not held: the vote -> STRIKE, as on the rows held");
+            const Tweak many = [](pb::ReceiptBodyV3& r) {
+                r.blob.tx_count = 413;
+                for (int i = 0; i < 8; ++i) r.branch.push_back(seq32(static_cast<std::uint8_t>(0x60 + i)));
+            };
+            check(same(both(carrier_on(n, L, hb, {}, 1, 9982, many)), AdmitVerdict::Strike, RowId::R8),
+                  "row 8 with a median row not held: n_tx 412 at Z 300,000 -> STRIKE (the size rule), not a DEFER");
+            // the floor reading: P_r's weight record not held on either node
+            KatMoneroRows holed_w = holed, full_w = net.rows;
+            const std::size_t w1 = holed_w.w.erase(pr_b), w2 = full_w.w.erase(pr_b);
+            const pb::FollowerBranchView hwv(holed_w), fwv(full_w);
+            pb::AdmitEnv ehw = n.env(), efw = n.env();
+            ehw.resolve_pr = on_branch(hwv, holed_w);
+            efw.resolve_pr = on_branch(fwv, full_w);
+            const std::vector<std::uint8_t> fm = frame_of(carrier_on(n, L, hb, {}, 1, 9983, many));
+            const pb::AdmitResult a = pb::admit_carrier(ehw, fm, CarrierRole::Frame);
+            const pb::AdmitResult b = pb::admit_carrier(efw, fm, CarrierRole::Frame);
+            check(w1 == 1 && w2 == 1 && deferred(a, Missing::MissingWeights) && a.row == RowId::R8 && a.fetch == pr_b
+                          && deferred(b, Missing::MissingWeights) && b.row == RowId::R8 && b.fetch == pr_b && !a.median,
+                  "row 8 with a median row not held, on the floor: n_tx above the floor -> DEFER MissingWeights naming "
+                  "P_r, as on the rows held (" + desc(a) + ")");
+            // R9, R11, RandomX and the seed
+            check(same(both(carrier_on(n, L, hb, {}, 1, 9984, [](pb::ReceiptBodyV3& r) { r.side.t_origin -= 1; })),
+                       AdmitVerdict::Strike, RowId::R9),
+                  "row 9 with a median row not held: t_origin = d - 1 -> STRIKE, as on the rows held");
+            const pb::ReceiptBodyV3 c1 = body_on(n, L, hc, 16, 9985), c2 = body_on(n, L, hc, 17, 9986);
+            check(same(both(carrier_on(n, L, hb, {c1, c2}, 1, 9987, [&](pb::ReceiptBodyV3& r) {
+                      r.side.receipts_root = n.tree.next_receipts_root(L, {}).value();
+                  })), AdmitVerdict::Strike, RowId::R11),
+                  "row 11 with a median row not held: the carried list's fold fails -> STRIKE, as on the rows held");
+            const pb::CarrierBodyV3 cx = carrier_on(n, L, hb, {}, 1, 9988);
+            n.bad_pow.insert(pb::receipt_id(cx.own));
+            const auto px = both(cx);
+            n.bad_pow.clear();
+            check(same(px, AdmitVerdict::Ban, RowId::R12) && px.first.randomx_called,
+                  "row 12 with a median row not held: RandomX false -> BAN, as on the rows held");
+            n.no_seed.insert(pr_b);
+            const auto ps = both(cx);
+            n.no_seed.clear();
+            check(ps.first.verdict == AdmitVerdict::Defer && ps.first.missing == Missing::Seed && !ps.first.median
+                          && ps.second.verdict == ps.first.verdict && ps.second.missing == ps.first.missing
+                          && ps.second.row == ps.first.row && ps.first.strike == 0,
+                  "row 12 with a median row not held: the seed not held -> DEFER Seed, as on the rows held ("
+                          + desc(ps.first) + ")");
+            const auto pa = both(cx);
+            check(pa.first.verdict == AdmitVerdict::AdmitCarrier && pa.first.median && pa.first.median->id == gap
+                          && pa.first.median_row == RowId::R8 && pa.second.verdict == AdmitVerdict::AdmitCarrier
+                          && !pa.second.median,
+                  "row 8: every rule passes -> the row named at R8 (" + desc(pa.first) + ")");
+        }
+        // lone receipts above P_t: R25, R27 and R29 keep their words; every rule passes -> the row named at R23
+        {
+            check(same(both_r(body_on(n, L, hb, 18, 9990, [](pb::ReceiptBodyV3& r) { r.side.t_origin += 1; })),
+                       AdmitVerdict::Strike, RowId::R25),
+                  "row 25 with a median row not held: t_origin off by one -> STRIKE, as on the rows held");
+            check(same(both_r(body_on(n, L, hb, 18, 9991, {}, [](pb::ReceiptBodyV3& r) { r.side.window_root[0] ^= 1; })),
+                       AdmitVerdict::Ban, RowId::R27),
+                  "row 27 with a median row not held: a forged window_root -> BAN, as on the rows held");
+            const pb::ReceiptBodyV3 rx = body_on(n, L, hb, 18, 9992);
+            n.bad_pow.insert(pb::receipt_id(rx));
+            const auto px = both_r(rx);
+            n.bad_pow.clear();
+            check(same(px, AdmitVerdict::Ban, RowId::R29), "row 29 with a median row not held: RandomX false -> BAN");
+            const auto pa = both_r(rx);
+            check(pa.first.verdict == AdmitVerdict::AdmitPending && pa.first.median && pa.first.median->id == gap
+                          && pa.first.median_row == RowId::R23 && !pa.first.kept
+                          && pa.second.verdict == AdmitVerdict::AdmitPending && !pa.second.median && pa.second.kept,
+                  "row 23: every rule passes -> the row named at R23, no kept value (" + desc(pa.first) + ")");
+        }
+        // the header bind (closure): R9 keeps its word; every rule passes -> Wait, never Match
+        {
+            const auto variant = [&](const pb::CarrierBodyV3& c) {
+                pb::HeaderVariant y;
+                y.header = pb::header_of(c);
+                y.id = pb::receipt_id(c.own);
+                y.digest = *pb::header_digest(y.header);
+                y.peers = {9};
+                y.height = h_of(net, c.own);
+                return y;
+            };
+            const pb::HeaderVariant y9 =
+                    variant(carrier_on(n, L, hb, {}, 1, 9995, [](pb::ReceiptBodyV3& r) { r.side.t_origin -= 1; }));
+            const pb::HeaderBindResult a9 = pb::bind_header(eh, y9), b9 = pb::bind_header(ef, y9);
+            check(a9.bind == pb::HeaderBind::Mismatch && a9.word == AdmitVerdict::Strike && a9.row == RowId::R9
+                          && b9.bind == a9.bind && b9.word == a9.word && b9.row == a9.row,
+                  "closure with a median row not held: R9 fails -> Mismatch, STRIKE R9, as on the rows held");
+            const pb::HeaderVariant yl = variant(carrier_on(n, L, hb, {}, 1, 9996, [&](pb::ReceiptBodyV3& r) {
+                r.blob.timestamp = mon_ts(hb - 41);
+            }));
+            const pb::HeaderBindResult al = pb::bind_header(eh, yl), bl = pb::bind_header(ef, yl);
+            check(al.bind == pb::HeaderBind::Wait && bl.bind == pb::HeaderBind::Mismatch && bl.word == AdmitVerdict::Strike
+                          && bl.row == RowId::R8,
+                  "closure: a median row not held -> Wait; on the rows held, timestamp below median60 -> Mismatch STRIKE R8");
+            const pb::HeaderVariant ya = variant(carrier_on(n, L, hb, {}, 1, 9997));
+            const pb::HeaderBindResult aa = pb::bind_header(eh, ya), ba = pb::bind_header(ef, ya);
+            check(aa.bind == pb::HeaderBind::Wait && ba.bind == pb::HeaderBind::Match,
+                  "closure: every rule passes and a median row not held -> Wait, never Match; on the rows held -> Match");
+        }
     });
 }
 
@@ -2361,6 +2630,7 @@ int main(int argc, char** argv) {
     run("p49", p49);
     run("rows_more", rows_more);
     run("median_short", median_short);
+    run("median_order", median_order);
     run("deep_walk", deep_walk);
     run("coinbase_internal", coinbase_internal);
     return finish("v37_xmr_pathb_admit_kat");

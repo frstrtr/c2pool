@@ -10,7 +10,8 @@
 //        attempt or a check
 //   3a   an attempt: make_template (no carried list); a status other than Ok
 //        and NoTemplate (or no source snapshot) clears the job source here,
-//        before the drain
+//        before the drain; a Defer on a median row (fetch_cause set) keeps the
+//        held template as NoTemplate does
 //   3a'  the lane state updated once from this pass's HOLD / FORK-FUSE
 //   drain  the --mine hits queued so far: dropped when the gate this pass
 //        computes is closed (lane_gate_preview, the held template read after
@@ -39,7 +40,10 @@
 //   view_best() -> Hash32                   the pass's node view's best tip
 //   has_template() -> bool, current() -> std::optional<PathbTemplate>
 //   drain(bool closed)                      the --mine hits queued
-//   tick(tip, h) -> PathbNode::CarriedStep  one node-lock hold
+//   screen_in() -> kept templates           the job source's, read before the hold
+//   tick(tip, h, kept) -> PathbNode::CarriedStep  one node-lock hold (the screen's
+//                                           resolves on both branches)
+//   mark(ids)                               the screen's marks, after the hold
 //   set_template(t, net) -> id, reissue(set) -> id, notify()
 //   apply_gate() -> bool                    true: closed
 //
@@ -51,6 +55,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include "c2pool/v37/xmr/pathb/pathb_job_source.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_serve_decision.hpp"
@@ -94,7 +99,9 @@ struct ServePassOps {
     std::function<bool()> has_template;
     std::function<std::optional<PathbTemplate>()> current;
     std::function<void(bool)> drain;
-    std::function<PathbNode::CarriedStep(const Hash32&, std::uint64_t)> tick;
+    std::function<std::vector<ScreenTemplate>()> screen_in;
+    std::function<PathbNode::CarriedStep(const Hash32&, std::uint64_t, const std::vector<ScreenTemplate>&)> tick;
+    std::function<void(const std::vector<std::uint32_t>&)> mark;
     std::function<std::uint32_t(const PathbTemplate&, const JobNetwork&)> set_template;
     std::function<std::uint32_t(const std::shared_ptr<const CarriedSet>&)> reissue;
     std::function<void()> notify;
@@ -115,9 +122,11 @@ ServePassOut serve_pass(Ops& ops, ServePassState& st, ServeDueIn in) {
     JobNetwork net;
     if (d1.due == ServeDue::Attempt) {
         made = ops.make_template(net);
-        out.tmpl = made->status == TemplateStatus::Ok           ? PassTemplate::Ok
-                   : made->status == TemplateStatus::NoTemplate ? PassTemplate::NoTemplate
-                                                                : PassTemplate::Cleared;
+        // a Defer on a median row (fetch_cause set) keeps the held template, as NoTemplate does
+        const bool median_defer = made->status == TemplateStatus::Defer && made->fetch_cause.has_value();
+        out.tmpl = made->status == TemplateStatus::Ok                             ? PassTemplate::Ok
+                   : (made->status == TemplateStatus::NoTemplate || median_defer) ? PassTemplate::NoTemplate
+                                                                                  : PassTemplate::Cleared;
         st.last = out.tmpl;
         if (out.tmpl == PassTemplate::Cleared) ops.clear();
     }
@@ -145,7 +154,9 @@ ServePassOut serve_pass(Ops& ops, ServePassState& st, ServeDueIn in) {
     }
     if (out.subject != TickSubject::None) {
         const PathbTemplate& s = out.subject == TickSubject::Fresh ? *made : *cur;
-        const PathbNode::CarriedStep step = ops.tick(s.tip, s.h);
+        const std::vector<ScreenTemplate> kept = ops.screen_in ? ops.screen_in() : std::vector<ScreenTemplate>{};
+        const PathbNode::CarriedStep step = ops.tick(s.tip, s.h, kept);
+        if (ops.mark && !step.marked.empty()) ops.mark(step.marked);
         out.changed = step.changed;
         out.action = serve_tick_action(out.subject, step.tip_is_best, step.changed);
         switch (out.action) {
