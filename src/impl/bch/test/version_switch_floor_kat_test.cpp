@@ -54,6 +54,9 @@ struct Boundary { uint64_t total; uint64_t floor_60pct; const char* admit_label;
 
 } // namespace
 
+// #906 v37 empty-window gate (v37_empty_window_kat_test.cpp).
+int run_v37_empty_window_checks();
+
 int main()
 {
     std::cout << "[bch version-switch floor KAT]\n";
@@ -137,6 +140,8 @@ int main()
             }
         }
     }
+
+    failures += run_v37_empty_window_checks();
 
     std::cout << (failures ? "[FAIL] " : "[OK] ")
               << "bch version-switch floor KAT, " << failures << " failure(s)\n";

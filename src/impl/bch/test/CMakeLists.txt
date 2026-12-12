@@ -53,6 +53,15 @@ if(BUILD_TESTING)
     # best-chain-only fold, reorg rewind + record fallback) rides the allowlisted
     # bch_abla_block_feed_gap_test; its main() calls run_abla_catchup_kat_checks().
     target_sources(bch_abla_block_feed_gap_test PRIVATE abla_catchup_kat_test.cpp)
+    # #906 (add-only, unwired): the v37 version-switch predicate rejects an
+    # empty window, the share-version dispatch, and pins that check_share and
+    # every production source under src/ still use only the v36 predicate. Rides
+    # the allowlisted bch_version_switch_floor_kat_test; main() calls
+    # run_v37_empty_window_checks().
+    target_sources(bch_version_switch_floor_kat_test PRIVATE v37_empty_window_kat_test.cpp)
+    target_compile_definitions(bch_version_switch_floor_kat_test PRIVATE
+        BCH_SHARE_CHECK_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/share_check.hpp"
+        BCH_REPO_SRC_DIR="${CMAKE_SOURCE_DIR}/src")
     # The sharechain window's my_addresses (payout + stratum workers, written
     # as the window writes a share's miner) rides the allowlisted
     # bch_cashaddr_kat_test, after its main() registers the CashAddr encoder;
