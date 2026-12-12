@@ -134,10 +134,9 @@ void Actual::HANDLER(shares)
             if constexpr (share_t::version >= 13 && share_t::version < 34) 
             for (auto tx_hash : obj->m_tx_info.m_new_transaction_hashes)
             {
-                auto it = m_known_txs.find(tx_hash);
-                if (it != m_known_txs.end())
+                if (auto known = find_known_tx(tx_hash))
                 {
-                    txs.emplace_back(it->second);
+                    txs.emplace_back(*known);
                 }
                 else
                 {
@@ -255,12 +254,11 @@ void Actual::HANDLER(remember_tx)
             continue;
         }
 
-        auto it = m_known_txs.find(tx_hash);
-        if (it != m_known_txs.end())
+        if (auto known = find_known_tx(tx_hash))
         {
             // p2pool parity: charge the packed size and drop the peer over cap.
-            peer->remember_tx(tx_hash, it->second,
-                              static_cast<std::int64_t>(pack(coin::TX_WITH_WITNESS(it->second)).size()));
+            peer->remember_tx(tx_hash, *known,
+                              static_cast<std::int64_t>(pack(coin::TX_WITH_WITNESS(*known)).size()));
             if (peer->remembered_txs_over_cap())
             {
                 LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
@@ -303,11 +301,7 @@ void Actual::HANDLER(remember_tx)
             return;
         }
 
-        if (!m_known_txs.contains(tx_hash))
-        {
-            m_known_txs.emplace(tx_hash, std::move(full_tx));
-            m_known_txs_order.push_back(tx_hash); // recency for bounded eviction
-        }
+        store_known_tx(tx_hash, std::move(full_tx));
     }
 }
 

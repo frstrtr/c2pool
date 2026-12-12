@@ -32,6 +32,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # existing allowlisted target (a standalone add_executable would be absent
     # from build.yml's --target list and silently Not-Run — the #769 trap).
     #
+    # ltc_explorer_setting_test.cpp: c2pool-ltc's explorer setting (default
+    # on; off by config or --no-explorer; the command line wins), the served
+    # window, explorer_host on this host, and main_ltc.cpp's wiring of each.
+    # Same folding rule: into the existing allowlisted target.
+    #
     # serve_marked_shares_test.cpp + own_share_reject_marks_test.cpp: getshares
     # replies are complete and contiguous even for shares pushed to a peer that
     # dropped right after (dba0be63d skipped them forever); the narrowed
@@ -664,6 +669,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         legacy_addrme_self_probe_test.cpp
         listen_port_guard_test.cpp
         local_share_block_hook_test.cpp
+        ltc_explorer_setting_test.cpp
         ltc_fd_plan_test.cpp
         ltc_full_view_prices_old_inputs_test.cpp
         ltc_gentx_golden_kat_test.cpp
@@ -719,11 +725,13 @@ if (BUILD_TESTING AND GTest_FOUND)
         script_spend_fixtures.cpp
         script_vectors_test.cpp
         script_verify_api_test.cpp
+        segwit_none_value_test.cpp
         self_connection_ban_test.cpp
         one_link_per_peer_test.cpp
         serve_marked_shares_test.cpp
         bootstrap_hosts_test.cpp
         share_address_all_upper_test.cpp
+        share_contents_end_test.cpp
         share_fetch_failover_test.cpp
         share_message_unpack_bounds_test.cpp
         share_remove_owns_data_test.cpp

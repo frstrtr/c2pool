@@ -2897,6 +2897,9 @@ public:
     bool is_explorer_enabled() const { return m_explorer_enabled; }
     void set_explorer_url(const std::string& url) { m_explorer_url = url; }
     const std::string& get_explorer_url() const { return m_explorer_url; }
+    /// The explorer UI listens on this host only: the dashboard links to it
+    /// for a visitor on this host, and for no other (unless explorer_url is set).
+    void set_explorer_local_only(bool local_only) { m_explorer_local_only = local_only; }
 
     // Uppercase coin symbol for THIS node. Enum-derived for the consensus-
     // supported coins; falls back to the config-driven m_coin_label when the
@@ -3171,6 +3174,7 @@ private:
     // Explorer configuration
     bool m_explorer_enabled{false};
     std::string m_explorer_url;  // URL for dashboard nav link injection
+    bool m_explorer_local_only = false;  // explorer UI on this host only (dashboard link)
     // Explorer data callbacks (set by c2pool_refactored.cpp)
     explorer_chaininfo_fn_t m_explorer_chaininfo_fn;
     explorer_blockhash_fn_t m_explorer_blockhash_fn;
@@ -3719,6 +3723,7 @@ public:
     // Explorer API — forward to MiningInterface
     void set_explorer_enabled(bool enabled);
     void set_explorer_url(const std::string& url);
+    void set_explorer_local_only(bool local_only);
 
     // Wire the per-coin node (embedded and/or RPC) behind the agnostic seam
     void set_coin_node(core::coin::ICoinNode* node);

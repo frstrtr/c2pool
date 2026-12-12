@@ -435,7 +435,11 @@ std::optional<::pool::PeerConnectionType> NodeImpl::handle_version(std::unique_p
             LOG_INFO << "Best share hash for " << msg->m_addr_from.m_endpoint.to_string()
                      << " = " << msg->m_best_share.ToString();
 
-            if (!m_chain->contains(msg->m_best_share)) {
+            const auto known = chain_contains(msg->m_best_share);
+            if (!known) {
+                // Tracker busy: the retry timer re-checks in ~1 s.
+                defer_tracker_busy(msg->m_best_share);
+            } else if (!*known) {
                 // Start downloading shares we don't have
                 download_shares(peer, msg->m_best_share);
             } else {
@@ -842,9 +846,8 @@ std::vector<bip110::pool::ShareType> NodeImpl::handle_get_share(std::vector<uint
 void NodeImpl::register_template_txs(const uint256& share_hash,
                                      const nlohmann::json& template_txs)
 {
-    // Decode the GBT transactions[] (`data` = with-witness hex) OUTSIDE the node
-    // lock — the hex parse is the heavy part and must never run under
-    // m_tracker_mutex. Fail CLOSED on a malformed entry (retain nothing) rather
+    // Decode the GBT transactions[] (`data` = with-witness hex) before the
+    // m_known_txs change, which runs on the IO thread. Fail CLOSED on a malformed entry (retain nothing) rather
     // than poison the retention window.
     std::vector<coin::MutableTransaction> mtxs;
     try {
@@ -870,19 +873,20 @@ void NodeImpl::register_template_txs(const uint256& share_hash,
         txs.emplace_back(mtx);
     }
 
-    // Only the map mutation is serialized. A blocking unique_lock matches the
-    // stratum-thread write posture already used by create_local_share (main_btc
-    // drops that lock before calling us); the IO thread never blocks here. The
+    // The map change belongs to the IO thread (m_context), where the mint
+    // runs in production; from any other thread it is posted there. The
     // retention window (not m_known_txs_order) owns these entries' lifecycle.
-    {
-        std::unique_lock<std::shared_mutex> lk(m_tracker_mutex);
+    auto apply = [this, share_hash, hashes = std::move(hashes), txs = std::move(txs)]() mutable {
         bip110::pool::retain_template_txs(m_template_recent_sets, m_known_txs,
                                  hashes, txs, kTemplateRetainCap);
-    }
-
-    LOG_INFO << "[Pool] register_template_txs share=" << share_hash.GetHex().substr(0, 16)
-              << " retained " << hashes.size() << " template tx(s), window="
-              << m_template_recent_sets.size();
+        LOG_INFO << "[Pool] register_template_txs share=" << share_hash.GetHex().substr(0, 16)
+                  << " retained " << hashes.size() << " template tx(s), window="
+                  << m_template_recent_sets.size();
+    };
+    if (m_context && !m_context->get_executor().running_in_this_thread())
+        boost::asio::post(*m_context, std::move(apply));
+    else
+        apply();
 }
 
 std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint256>& share_hashes)
@@ -1516,24 +1520,24 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
     // parents=random(500), the chain grows along one lineage until it
     // crosses 2*CHAIN_LENGTH+10, at which point clean_tracker drop-tails
     // collapses the whole branch and verified resets to 0.
+    //
+    // The heads and their parents are the tracker's: built under a shared
+    // try-lock (IO thread, never a wait) by the shared helper. Busy: this
+    // request is dropped and the retry timer re-issues it in ~1 s.
     std::vector<uint256> stops;
     {
-        std::set<uint256> stop_set;
-        for (auto& [head_hash, tail_hash] : m_tracker.chain.get_heads()) {
-            stop_set.insert(head_hash);
-            auto h = m_tracker.chain.get_acc_height(head_hash);
-            auto nth = std::min(std::max(0, h - 1), 10);
-            if (nth > 0) {
-                auto parent = m_tracker.chain.get_nth_parent_via_skip(head_hash, nth);
-                if (!parent.IsNull())
-                    stop_set.insert(parent);
-            }
+        std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::defer_lock);
+        if (!is_compute_thread() && !lock.try_lock()) {
+            m_downloading_shares.erase(target_hash);
+            defer_tracker_busy(target_hash);
+            return;
         }
-        int count = 0;
-        for (auto& s : stop_set) {
-            if (count++ >= 100) break;
-            stops.push_back(s);
+        // A target the chain already holds is not requested.
+        if (m_chain && m_chain->contains(target_hash)) {
+            m_downloading_shares.erase(target_hash);
+            return;
         }
+        stops = ::pool::download::build_stops(m_tracker.chain);
     }
 
     auto req_id = core::random::random_uint256();
@@ -1613,8 +1617,13 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
             // the whole walk whenever that peer disconnected between reply and
             // continuation — a needless single-peer coupling absent from p2pool.
 
-            if (!oldest_parent.IsNull() && !m_chain->contains(oldest_parent))
-                download_shares(nullptr, oldest_parent);
+            if (!oldest_parent.IsNull()) {
+                const auto known = chain_contains(oldest_parent);
+                if (!known)
+                    defer_tracker_busy(oldest_parent);
+                else if (!*known)
+                    download_shares(nullptr, oldest_parent);
+            }
         }
     );
 }
@@ -1643,28 +1652,89 @@ void NodeImpl::arm_download_retry_timer()
     });
 }
 
+std::optional<bool> NodeImpl::chain_contains(const uint256& hash)
+{
+    std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::defer_lock);
+    if (!is_compute_thread() && !lock.try_lock())
+        return std::nullopt;
+    return m_chain && m_chain->contains(hash);
+}
+
+void NodeImpl::defer_tracker_busy(const uint256& hash)
+{
+    const uint64_t busy = ++m_download_busy_deferrals;
+    if (busy % 100 == 1)
+        LOG_INFO << "[Pool] download deferred (tracker busy), retried in ~1 s; count=" << busy
+                 << " queued=" << m_download_retry_pending.size()
+                 << " dropped=" << m_download_retry_dropped;
+    queue_download_retry(hash);
+}
+
+void NodeImpl::queue_download_retry(const uint256& hash)
+{
+    if (const auto it = m_download_retry_pending.find(hash); it != m_download_retry_pending.end()) {
+        // Already queued: still one entry, now the newest.
+        m_download_retry_age.erase(it->second);
+        it->second = ++m_download_retry_seq;
+        m_download_retry_age.emplace(it->second, hash);
+    } else {
+        // Full: the oldest entry makes room. The new hash is never turned
+        // away; think/clean's next desired list asks for the evicted one.
+        if (m_download_retry_pending.size() >= kDownloadRetryPendingCap
+            && !m_download_retry_age.empty()) {
+            const auto oldest = m_download_retry_age.begin();
+            m_download_retry_pending.erase(oldest->second);
+            m_download_retry_age.erase(oldest);
+            ++m_download_retry_dropped;
+        }
+        const uint64_t seq = ++m_download_retry_seq;
+        m_download_retry_pending.emplace(hash, seq);
+        m_download_retry_age.emplace(seq, hash);
+    }
+    arm_download_retry_timer();
+}
+
 void NodeImpl::schedule_download_retry(const uint256& target_hash)
 {
-    // Already arrived via another peer/path → nothing to retry.
-    if (m_chain->contains(target_hash))
+    // Already arrived via another peer/path → nothing to retry. Tracker busy:
+    // queue it; run_download_retries re-checks under the lock.
+    const auto known = chain_contains(target_hash);
+    if (!known) {
+        defer_tracker_busy(target_hash);
         return;
-    m_download_retry_pending.insert(target_hash);
-    arm_download_retry_timer();
+    }
+    if (*known)
+        return;
+    queue_download_retry(target_hash);
 }
 
 void NodeImpl::run_download_retries()
 {
-    std::vector<uint256> pending(m_download_retry_pending.begin(),
-                                 m_download_retry_pending.end());
+    // Oldest first.
+    std::vector<uint256> pending;
+    pending.reserve(m_download_retry_age.size());
+    for (const auto& entry : m_download_retry_age)
+        pending.push_back(entry.second);
+    // The in-chain test reads the tracker: one shared try-lock for the whole
+    // plan, released before download_shares (which takes its own). Busy: keep
+    // the pending set and re-arm.
+    std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::defer_lock);
+    if (!is_compute_thread() && !lock.try_lock()) {
+        ++m_download_busy_deferrals;
+        arm_download_retry_timer();
+        return;
+    }
     auto plan = bip110::pool::plan_download_retries(
         pending,
         /*have_peers=*/!m_peers.empty(),
-        /*in_chain=*/[this](const uint256& h) { return m_chain->contains(h); },
+        /*in_chain=*/[this](const uint256& h) { return m_chain && m_chain->contains(h); },
         /*fail_count=*/[this](const uint256& h) {
             auto it = m_download_fail_count.find(h);
             return it == m_download_fail_count.end() ? 0 : it->second;
         },
         MAX_EMPTY_RETRIES);
+    if (lock.owns_lock())
+        lock.unlock();
 
     if (plan.rearm_no_peers) {
         // p2pool: `if not self.peers: sleep(1); continue`. Keep the pending set
@@ -1677,6 +1747,7 @@ void NodeImpl::run_download_retries()
     // Drain: every survivor is (re)issued; hashes that arrived meanwhile or hit
     // the permanent-failure ceiling are dropped from the pending set here.
     m_download_retry_pending.clear();
+    m_download_retry_age.clear();
     for (const auto& h : plan.to_request)
         download_shares(nullptr, h);   // picks a fresh random peer
 }
@@ -2151,18 +2222,42 @@ void NodeImpl::prune_shares(const uint256& /*best_share*/)
     // Cache cleanup (kept from original)
     if (m_shared_share_hashes.size() > m_max_shared_hashes)
         m_shared_share_hashes.clear();
-    // Recency-preserving bounded eviction (was: wholesale clear()). Dropping the
-    // whole cache at once destroyed every forwardable tx byte, so a share relay
-    // that referenced a just-dropped tx could no longer remember_tx-forward it
-    // and the canonical peer disconnected with "referenced unknown transaction".
-    // Evict oldest-first down to the cap, keeping the most-recently-learned txs.
-    if (m_known_txs.size() > m_max_known_txs)
-        core::evict_known_txs_to_cap(m_known_txs, m_known_txs_order, m_max_known_txs);
+    // The m_known_txs cap is enforced by evict_known_txs_io_phase(), once per
+    // clean_tracker() cycle on the IO thread.
+}
+
+bool NodeImpl::store_known_tx(const uint256& tx_hash, coin::Transaction tx)
+{
+    if (m_known_txs.contains(tx_hash))
+        return false;
+    m_known_txs.emplace(tx_hash, std::move(tx));
+    m_known_txs_order.push_back(tx_hash); // recency for bounded eviction
+    return true;
+}
+
+const coin::Transaction* NodeImpl::find_known_tx(const uint256& tx_hash) const
+{
+    auto it = m_known_txs.find(tx_hash);
+    return it == m_known_txs.end() ? nullptr : &it->second;
+}
+
+void NodeImpl::evict_known_txs_io_phase()
+{
+    // IO thread (clean_tracker's IO-phase post); m_known_txs is this
+    // thread's. The learned txs oldest-first down to m_max_known_txs; the
+    // template window's txs are the window's (enforce_known_txs_cap). A
+    // throw must not escape into clean_tracker's IO phase. Tx-forward cache
+    // only; no consensus, mint or payout state.
+    try {
+        bip110::pool::enforce_known_txs_cap(m_known_txs, m_known_txs_order,
+                                            m_template_recent_sets, m_max_known_txs);
+    } catch (const std::exception& e) {
+        LOG_WARNING << "[Pool] known_txs cap pass: " << e.what();
+    }
 
     // /p2p_stats gauges (observe-only): the SEND-side truth behind a peer
-    // dashboard reporting TXPOOL=0 for us. Published here because prune_shares
-    // is the periodic pass that already touches both containers. Relaxed
-    // stores, no lock, no consensus/mint/payout state read or written.
+    // dashboard reporting TXPOOL=0 for us. Relaxed stores, no consensus, mint
+    // or payout state read or written.
     core::obs::p2p_stats().known_txs_size.store(
         m_known_txs.size(), std::memory_order_relaxed);
     core::obs::p2p_stats().known_txs_order_size.store(
@@ -2370,6 +2465,10 @@ void NodeImpl::run_think()
       bool best_changed = false;
       bool needs_continue = false;
       int64_t think_ms = 0;
+      // The verified chain's counts, read under the lock for the IO phase,
+      // which reads no tracker state itself. Unset: the compute phase failed.
+      struct VerifiedCounts { std::size_t size = 0, tails = 0, heads = 0; };
+      std::optional<VerifiedCounts> verified_counts;
 
       try {
         auto lock_t0 = std::chrono::steady_clock::now();
@@ -2423,6 +2522,14 @@ void NodeImpl::run_think()
         // Flush verified hashes to LevelDB while lock is held
         flush_verified_to_leveldb();
 
+        VerifiedCounts counts;
+        counts.size = m_tracker.verified.size();
+        if (result.best.IsNull()) {
+            counts.tails = m_tracker.verified.get_tails().size();
+            counts.heads = m_tracker.verified.get_heads().size();
+        }
+        verified_counts = counts;
+
         // Work refresh runs on the IO thread AFTER the lock is released.
         // It takes 1-5s (PPLNS + MM coinbase) — must NOT hold exclusive lock
         // or it blocks all shared_lock readers (handle_get_share, send_shares)
@@ -2445,7 +2552,7 @@ void NodeImpl::run_think()
       // These operations need the IO thread (send to peers, stratum notify).
       // The mutex is NOT held — IO thread can acquire it for drain_pending.
       boost::asio::post(*m_context, [this, result = std::move(result),
-                                      best_changed, needs_continue]() {
+                                      best_changed, needs_continue, verified_counts]() {
         // Release the think slot once, on whichever path gets there first: a
         // second release could clear the slot of a cycle started since.
         bool slot_released = false;
@@ -2519,9 +2626,12 @@ void NodeImpl::run_think()
                 // download_shares -- re-announce so it pulls our shares now.
                 readvertise_best_share();
             } else if (result.best.IsNull()) {
-                LOG_WARNING << "[ASYNC-THINK] IO-phase: result.best is NULL — verified_tails="
-                            << m_tracker.verified.get_tails().size()
-                            << " verified_heads=" << m_tracker.verified.get_heads().size();
+                if (verified_counts)
+                    LOG_WARNING << "[ASYNC-THINK] IO-phase: result.best is NULL — verified_tails="
+                                << verified_counts->tails
+                                << " verified_heads=" << verified_counts->heads;
+                else
+                    LOG_WARNING << "[ASYNC-THINK] IO-phase: result.best is NULL — compute phase failed";
             }
 
             // ROOT-2: fire ONE think-independent delayed re-advert when the
@@ -2530,7 +2640,9 @@ void NodeImpl::run_think()
             // event.  The one-shot timer runs on the IO thread, so it still
             // fires even if a later think() cycle wedges (composes with the
             // #97 think-watchdog).  Pure reads; broadcast stays try_to_lock.
-            if (m_verified_was_empty && m_tracker.verified.size() > 0) {
+            // The count is the compute phase's; a share verified after its
+            // unlock is seen by the next cycle.
+            if (m_verified_was_empty && verified_counts && verified_counts->size > 0) {
                 m_verified_was_empty = false;
                 if (!m_readvert_timer)
                     m_readvert_timer = std::make_unique<core::Timer>(m_context, false);
@@ -3108,6 +3220,9 @@ void NodeImpl::clean_tracker()
         // releases a posted cycle's flags.
         try {
             disarm_think_watchdog();
+            // The m_known_txs cap, once per clean cycle; on the IO thread (see
+            // evict_known_txs_io_phase).
+            evict_known_txs_io_phase();
             if (clean_best_changed && m_on_best_share_changed) {
                 LOG_INFO << "[CLEAN] IO-phase: work refresh (best changed)";
                 m_on_best_share_changed();
