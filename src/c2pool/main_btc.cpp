@@ -195,6 +195,9 @@ static void print_usage()
         "  --stratum-tls-handshakes N / --stratum-tls-handshakes-per-ip N  TLS\n"
         "                  handshakes in progress at once, in total and from one\n"
         "                  address (default 32 and 8; 0 = no limit).\n"
+        "  --external-ip ADDR  public IP or host name for /node_info and the\n"
+        "                  dashboard stratum URL (settings key web.external_ip);\n"
+        "                  default: looked up once at start (not with --regtest).\n"
         "  --analytics-id ID  Google Analytics (GA4) measurement ID, G-XXXXXXXXXX;\n"
         "                  off by default. Every HTML page --http serves then shows a\n"
         "                  consent bar; only after a visitor accepts are GA4 page views\n"
@@ -527,6 +530,10 @@ int main(int argc, char* argv[])
             dev_donation    = std::strtod(argv[++i], nullptr);
             give_author_set = true;
         }
+        else if (arg == "--external-ip" && i + 1 < argc)
+        {
+            core::external_ip_setting() = argv[++i];   // web.external_ip
+        }
         else if (arg == "--analytics-id" && i + 1 < argc)
         {
             if (!core::parse_analytics_id(argv[++i], core::analytics_id_setting())) {
@@ -624,6 +631,8 @@ int main(int argc, char* argv[])
         if (rc.file_set("web.port"))          http_port = static_cast<uint16_t>(rc.get_u16("web.port").value_or(http_port));
         if (rc.file_set("web.explorer"))      // --explorer / --no-explorer
             explorer_enabled = rc.get_tri("web.explorer") != cs::TriBool::False;
+        if (rc.file_set("web.external_ip"))   // --external-ip
+            core::external_ip_setting() = rc.get_string("web.external_ip").value_or(core::external_ip_setting());
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
             core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
                                              core::analytics_id_setting());
@@ -3077,6 +3086,13 @@ int main(int argc, char* argv[])
             });
         }
         mi->set_p2p_port(effective_p2p_port);
+        // /node_info external_ip: --external-ip (an address, or a name that
+        // is resolved), else the core public-IP probe (one lookup on a
+        // detached thread, as main_ltc / main_dash); no probe under --regtest.
+        if (!core::external_ip_setting().empty())
+            mi->set_external_ip(core::external_ip_setting());
+        if (!regtest)
+            mi->auto_detect_external_info();
 
         // PA/PB: surface the merged-mining manager on the dashboard /merged
         // endpoints (mirror main_ltc :6251). null absent --merged.

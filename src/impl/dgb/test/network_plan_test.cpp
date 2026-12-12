@@ -6,12 +6,13 @@
 //
 //   - the plan for --run alone, --coin-p2p-discover, --sharechain-addnode,
 //     --regtest, --offline alone, --offline with --coin-p2p-discover (ignored)
-//     and --offline with named sharechain peers;
+//     and --offline with named sharechain peers (public_ip_probe: off under
+//     --offline and --regtest);
 //   - the outbound candidates: the named peers only when the plan says so;
 //   - main_dgb parses both spellings, calls plan_network before anything
-//     dials, gates the coin peer manager, the DOGE seeds and the default
-//     sharechain seed on it, dials only the named sharechain peers offline,
-//     and logs the offline line.
+//     dials, gates the coin peer manager, the DOGE seeds, the default
+//     sharechain seed and the /node_info public-IP probe on it, dials only
+//     the named sharechain peers offline, and logs the offline line.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
@@ -48,6 +49,7 @@ TEST(DgbNetworkPlan, RunAloneSeedsTheSharechainAndDiscoversNoCoinPeers)
     EXPECT_TRUE(p.sharechain_default_seeds);
     EXPECT_FALSE(p.sharechain_named_only);
     EXPECT_FALSE(p.discover_ignored);
+    EXPECT_TRUE(p.public_ip_probe);
 }
 
 TEST(DgbNetworkPlan, CoinP2pDiscoverArmsCoinDiscovery)
@@ -63,6 +65,9 @@ TEST(DgbNetworkPlan, NamedSharechainPeersOrRegtestDropTheDefaultSeed)
     EXPECT_FALSE(plan(false, false, 1).sharechain_default_seeds);
     EXPECT_FALSE(plan(false, false, 1).sharechain_named_only) << "without --offline learned peers are still dialed";
     EXPECT_FALSE(plan(false, false, 0, true).sharechain_default_seeds);
+    EXPECT_TRUE(plan(false, false, 1).public_ip_probe);
+    EXPECT_FALSE(plan(false, false, 0, true).public_ip_probe) << "no public-IP probe under --regtest";
+    EXPECT_TRUE(plan(true, false).public_ip_probe);
 }
 
 TEST(DgbNetworkPlan, OfflineTurnsEveryDiscoveryOff)
@@ -73,6 +78,7 @@ TEST(DgbNetworkPlan, OfflineTurnsEveryDiscoveryOff)
     EXPECT_FALSE(p.sharechain_default_seeds);
     EXPECT_TRUE(p.sharechain_named_only) << "offline with no named peer dials nothing";
     EXPECT_FALSE(p.discover_ignored);
+    EXPECT_FALSE(p.public_ip_probe);
 }
 
 TEST(DgbNetworkPlan, OfflineWinsOverCoinP2pDiscover)
@@ -82,6 +88,7 @@ TEST(DgbNetworkPlan, OfflineWinsOverCoinP2pDiscover)
     EXPECT_FALSE(p.doge_discover);
     EXPECT_FALSE(p.sharechain_default_seeds);
     EXPECT_TRUE(p.discover_ignored);
+    EXPECT_FALSE(p.public_ip_probe);
 }
 
 TEST(DgbNetworkPlan, OfflineDialsOnlyTheNamedSharechainPeers)
@@ -115,6 +122,8 @@ TEST(DgbNetworkPlan, MainDgbRunsOnThePlan)
     // The default sharechain seed, the DOGE seeds and the sharechain dials.
     EXPECT_NE(s.find("/*isolated=*/regtest || !net_plan.sharechain_default_seeds"), std::string::npos);
     EXPECT_NE(s.find("pm_cfg.disable_discovery = !net_plan.doge_discover;"), std::string::npos);
+    EXPECT_NE(s.find("if (net_plan.public_ip_probe)\n            mi->auto_detect_external_info();"),
+              std::string::npos) << "the /node_info public-IP probe follows the plan";
     const auto seeds = s.find("if (net_plan.doge_discover) {");
     ASSERT_NE(seeds, std::string::npos);
     EXPECT_LT(seeds, s.find("broadcaster->peer_manager().set_dns_seeds(", seeds));

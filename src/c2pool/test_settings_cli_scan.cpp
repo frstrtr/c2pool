@@ -248,6 +248,26 @@ int main() {
         }
     }
 
+    // (11) --external-ip ADDR on every binary with a settings file: captured
+    //      into web.external_ip with Source::Cli; the row applies to all five
+    //      coins and is empty (looked up at start) by default.
+    {
+        const ParamRow* row = find_by_canon("web.external_ip");
+        CHECK(row != nullptr && row->default_literal.empty(), "web.external_ip default is empty");
+        for (Bin b : bins) {
+            const std::string name = bin_name(b);
+            CHECK(row != nullptr && row->applies_to(coin_of_bin(b)), name + " web.external_ip applies");
+            std::vector<std::string> s = {"prog", "--external-ip", "pool.example.com"};
+            std::vector<char*> p; for (auto& x : s) p.push_back(const_cast<char*>(x.c_str()));
+            CliTracker tr; ResolvedConfig rc; rc.seed_compiled_defaults(coin_of_bin(b));
+            scan_cli((int)p.size(), p.data(), b, tr, rc);
+            CHECK(tr.has("web.external_ip"), name + " --external-ip marks web.external_ip");
+            CHECK(rc.get_string("web.external_ip").value_or("") == "pool.example.com",
+                  name + " --external-ip pool.example.com -> web.external_ip=pool.example.com");
+            CHECK(rc.source_of("web.external_ip") == Source::Cli, name + " --external-ip source=cli");
+        }
+    }
+
     // (9) --redistribute's default is split (unattributable work pays the node
     //     owner and the donation half and half) on DASH and LTC;
     //     --redistribute pplns still selects the old mode.

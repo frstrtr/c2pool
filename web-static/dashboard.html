@@ -3990,12 +3990,20 @@
             }
         });
         
+        function stratumHostOf(ni) {
+            // The configured host name, else external_ip when it is an address
+            // (not 0.0.0.0), else the page's own host.
+            if (ni && typeof ni.external_host === 'string' && ni.external_host)
+                return ni.external_host;
+            if (ni && typeof ni.external_ip === 'string' && ni.external_ip && ni.external_ip !== '0.0.0.0')
+                return ni.external_ip;
+            return window.location.hostname;
+        }
+
         // Load node info for miner configuration (non-blocking, server responds instantly)
         d3.json('../node_info', function(nodeInfo) {
             if (nodeInfo) {
-                // Use configured external_ip, or fall back to browser hostname
-                var host = (nodeInfo.external_ip && nodeInfo.external_ip !== '0.0.0.0')
-                    ? nodeInfo.external_ip : window.location.hostname;
+                var host = stratumHostOf(nodeInfo);
                 // worker_port 0/absent = this node has no stratum listener
                 // (e.g. c2pool-dash without --stratum): say so, never show
                 // another coin's default port.
