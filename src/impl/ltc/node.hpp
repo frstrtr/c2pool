@@ -548,9 +548,10 @@ protected:
     mutable std::mutex m_snapshot_mutex;
     TrackerSnapshot m_snapshot;
     // The last VERIFIED best share best_share_hash() computed under the
-    // tracker lock (the compute thread at each best-share decision,
-    // run_locked_best_hook, or a reader under the shared lock); null when the
-    // last answer was not a verified head.
+    // tracker lock (the constructor after loading the persisted shares, the
+    // compute thread at each best-share decision, run_locked_best_hook, or a
+    // reader under the shared lock); null when the last answer was not a
+    // verified head.
     // What best_share_hash() returns while the lock is busy. Guarded by
     // m_snapshot_mutex.
     uint256 m_published_best;
@@ -711,6 +712,13 @@ public:
         std::string net_name = config->m_testnet ? "litecoin_testnet" : "litecoin";
         m_storage = std::make_unique<c2pool::storage::SharechainStorage>(net_name);
         load_persisted_shares();
+        // Publish the best share elected from the restored verified chain:
+        // best_share_hash()'s busy fallback serves it to a job built while the
+        // first think holds the tracker lock (ZERO before any publication).
+        {
+            std::unique_lock<std::shared_mutex> lock(m_tracker_mutex);
+            (void)best_share_hash_and_publish();
+        }
 
         // Wire up verified-hash persistence callback (p2pool known_verified pattern)
         m_tracker.m_on_share_verified = [this](const uint256& hash) {
