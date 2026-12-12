@@ -108,6 +108,7 @@
 #include <impl/dash/coin/sml_quorum_db.hpp>      // dash::coin::SMLDb / QuorumDb — SML+quorum persistence (incremental restart)
 #include <impl/dash/coin/credit_pool_db.hpp>     // dash::coin::CreditPoolDb — credit-pool tip persistence (E2 restart resume)
 #include <impl/dash/coin/live_feed.hpp>          // E2a live-feed bridge (raw wire events -> derived ingest events)
+#include <impl/dash/coin/startup_tip_event.hpp>  // one startup tip event for a restored tip
 #include <impl/dash/coin/payee_fold_feeder.hpp>  // ordered connect for the payee + UTXO lanes
 #include <impl/dash/coin/mempool_ingest.hpp>     // wire_mempool_ingest (leg 1)
 #include <impl/dash/coin/tip_ingest.hpp>         // wire_tip_ingest (leg 2)
@@ -3043,7 +3044,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // ── ZERO-LOCAL-MINER / BOOTSTRAP FALLBACK ─────────────────
                 // With no local mint the VERIFIED chain has no heads, so
                 // best_share_hash() is null even though peers have filled the
-                // RAW sharechain (the contabo / dash.voidbind.com relay case:
+                // RAW sharechain (the relay-node case:
                 // a node carrying the whole pool's shares but running zero
                 // rigs). p2pool's pool-rate graph is fed unconditionally from
                 // the tracker every 5s regardless of local miners (web.py
@@ -6056,6 +6057,13 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // FIRST at return (after ioc.run() has stopped and no further events fire):
     // subscription handles -> maintainer -> header_chain, all torn down before
     // node_coin_state / coin_state (declared earlier) they reference.
+    //
+    // The header tip-changed callback, named so the startup tip event
+    // (startup_tip_event.hpp) can run it once for a restored tip, and the
+    // once-only latch that check uses. Declared BEFORE header_chain so both
+    // outlive the chain that calls them.
+    dash::coin::StartupTipEvent startup_tip;
+    std::shared_ptr<dash::coin::HeaderChain::TipChangedCallback> on_header_tip;
     std::unique_ptr<dash::coin::HeaderChain> header_chain;
     std::unique_ptr<dash::coin::CoinStateMaintainer> maintainer;
     // #91: the MN-CKPT bridge's resumable replay cursor. Declared BEFORE the
@@ -9547,7 +9555,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 });
         }
 
-        header_chain->set_on_tip_changed(
+        // The body of the header tip-changed callback. HeaderChain calls it
+        // through the wrapper set below; the startup tip event calls it once
+        // directly (startup_tip_event.hpp).
+        on_header_tip = std::make_shared<dash::coin::HeaderChain::TipChangedCallback>(
             [&coin_state, &stratum_server, hc = header_chain.get(),
              // Dash Core v24: block version (ComputeBlockVersion) of the next
              // block -- bit 13 / 14 while a deployment is STARTED or LOCKED_IN.
@@ -9730,6 +9741,14 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     ws->bump_work_generation();
                 }
                 if (stratum_server) stratum_server->notify_all();
+            });
+        header_chain->set_on_tip_changed(
+            [cb = on_header_tip, st = &startup_tip]
+            (const uint256& old_tip, uint32_t old_height, const uint256& new_tip,
+             uint32_t new_height, bool branch_switch) {
+                // A real tip change: the startup tip event is not needed.
+                st->note_tip_change();
+                (*cb)(old_tip, old_height, new_tip, new_height, branch_switch);
             });
 
         // E2b UTXO bootstrap window-refill seam: request historical block
@@ -10542,7 +10561,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             // branch above answers it with a fresh `protx list registered`. This
             // branch used to answer it with NOTHING — the ask went into a void.
             //
-            // MEASURED, contabo daemonless soak: the ask fired THREE times in
+            // MEASURED, daemonless soak: the ask fired THREE times in
             // one run (h=2513168, 2513261, 2515266). The last is ABOVE the
             // bridge's own failure height, i.e. it fires on LIVE TIP ADVANCES,
             // independently of any bridge replay. Nothing answered, so the
@@ -11398,7 +11417,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // Everything above proves a masternode list. Nothing above
                 // ever handed it to the thing that gates serving.
                 //
-                // MEASURED on contabo (pure daemonless, no dashd, cold
+                // MEASURED on a live node (pure daemonless, no dashd, cold
                 // start): the fold reconstructed the DML to tip in 264 s,
                 // 4690/4690 byte-exact roots, DIVERGED=none — while the
                 // serve gate sat on
@@ -11554,7 +11573,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                  " whichever job they get to first\n";
 
                     // CHAIN, do not replace. The maintainer's payee-desync
-                    // re-seed ask fired THREE times in one contabo daemonless
+                    // re-seed ask fired THREE times in one daemonless
                     // run (h=2513168, 2513261, 2515266) — the last one on a
                     // LIVE tip advance, i.e. independently of any bridge
                     // replay. Answer it from the fold when the fold is still
@@ -12710,7 +12729,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // Everything below exists because of a specific incident on 2026-08-04/05
     // where the answer was in the node's head and not in its log:
     //
-    //   • [LANE-WATCHDOG] — the MN-CKPT bridge froze on BOTH .211 and contabo
+    //   • [LANE-WATCHDOG] — the MN-CKPT bridge froze on two live nodes
     //     right after a completed on-demand PoSe fold (h=2514874, h=2516862)
     //     for 11-12 minutes with NO warning, because the stall probe lived
     //     inside pump() below its own early returns and was driven by tip
@@ -13011,11 +13030,51 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // the rigs hashed on the old tip meanwhile (orphan h=2584571, 2026-12-07).
     // Timing only: the watchdog is time-based, so a tick never adds a request
     // that an event at the same moment would not have sent.
+    //
+    // The startup tip event (startup_tip_event.hpp) is checked here once, on
+    // the first tick with a handshaked coin peer, so the getmnlistd the
+    // callback sends has a peer to go to. A header tip change before that
+    // tick skips it: that change already ran the callback.
+    auto startup_tip_check = [&]() {
+        if (startup_tip.checked() || !on_header_tip || !header_chain || !maintainer
+            || !coin_p2p || coin_p2p->handshaked_peer_count() == 0)
+            return;
+        const dash::coin::NodeCoinState& cs = node_coin_state;
+        dash::coin::StartupTipLegs legs;
+        if (auto t = header_chain->tip())
+            legs.header_tip = dash::coin::StartupBlockRef{t->hash, t->height};
+        // The handshake completes after the peer's version, which carries its
+        // start height; a peer that sent none leaves 0, and 0 does not fire.
+        legs.peer_tip_height = header_chain->peer_tip_height();
+        if (utxo_lane.live() && utxo_lane.cache())
+            legs.utxo_best = dash::coin::StartupBlockRef{
+                utxo_lane.cache()->get_best_block(),
+                utxo_lane.cache()->get_best_height()};
+        if (!cs.sml_current_hash().IsNull() && maintainer->sml_height_paired())
+            legs.sml = dash::coin::StartupBlockRef{
+                cs.sml_current_hash(), maintainer->sml_current_height()};
+        if (!cs.credit_pool_current_hash().IsNull() && cs.credit_pool_height() > 0)
+            legs.credit_pool = dash::coin::StartupBlockRef{
+                cs.credit_pool_current_hash(),
+                static_cast<uint32_t>(cs.credit_pool_height())};
+        if (!cs.mnstates().entries().empty())
+            legs.payee_cursor = cs.mnstates().last_applied_height();
+        else if (mn_ckpt_lane && mn_ckpt_lane->cursor_restored())
+            legs.payee_cursor = mn_ckpt_lane->restored_at();
+        const dash::coin::StartupTipDecision d = startup_tip.take(legs);
+        LOG_INFO << "[EMB-DASH] startup tip event "
+                 << (d.fire ? "FIRED" : "skipped") << " (" << d.reason << "): "
+                 << dash::coin::describe_startup_legs(legs);
+        if (d.fire)
+            (*on_header_tip)(legs.header_tip->hash, legs.header_tip->height,
+                             legs.header_tip->hash, legs.header_tip->height,
+                             /*branch_switch=*/false);
+    };
     io::steady_timer maint_clock_timer(ioc);
     auto maint_clock_tick =
         std::make_shared<std::function<void(const boost::system::error_code&)>>();
     *maint_clock_tick =
-        [&maint_clock_timer, maint_clock_tick, &maintainer](
+        [&maint_clock_timer, maint_clock_tick, &maintainer, &startup_tip_check](
             const boost::system::error_code& ec) {
             if (ec) return;   // cancelled at shutdown
             // Re-arm FIRST: if the tick throws, the run loop logs it and goes
@@ -13023,6 +13082,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             maint_clock_timer.expires_after(std::chrono::seconds(1));
             maint_clock_timer.async_wait(*maint_clock_tick);
             if (maintainer) maintainer->on_clock_tick();
+            startup_tip_check();
         };
     maint_clock_timer.expires_after(std::chrono::seconds(1));
     maint_clock_timer.async_wait(*maint_clock_tick);
