@@ -1146,6 +1146,9 @@ public:
         return r;
     }
 
+    /// The FIFO bound of the prioritisation deltas (MAX_FEE_DELTAS), for KATs.
+    static constexpr size_t fee_delta_cap() { return MAX_FEE_DELTAS; }
+
     /// How many confirmed injects are kept (diagnostics, KATs).
     size_t confirmed_injects_kept() const {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -1720,8 +1723,15 @@ private:
     /// W5-B: bounded mapDeltas (dashd CTxMemPool::mapDeltas). FIFO-evicted
     /// beyond the cap (relay is untrusted input, same posture as the islock
     /// maps); confirmed txids are pruned by remove_for_block.
+    ///
+    /// A txid has at most one FIFO entry (#2122). remove_for_block and the
+    /// add_inject refusals erase the map entry and leave its FIFO entry; a new
+    /// delta for that txid first removes it, so the new delta's own entry is
+    /// the only one, and no stale entry ends it when it reaches the front.
     void record_fee_delta_locked(const uint256& txid, uint64_t delta)
     {
+        if (!m_fee_deltas.count(txid))
+            erase_fee_delta_order_locked(txid);
         while (m_fee_delta_order.size() >= MAX_FEE_DELTAS
                && !m_fee_delta_order.empty()) {
             m_fee_deltas.erase(m_fee_delta_order.front());
@@ -1732,11 +1742,105 @@ private:
         if (inserted) m_fee_delta_order.push_back(txid);
     }
 
+    /// Remove every FIFO entry of `txid` (#2122).
+    void erase_fee_delta_order_locked(const uint256& txid)
+    {
+        m_fee_delta_order.erase(
+            std::remove(m_fee_delta_order.begin(), m_fee_delta_order.end(), txid),
+            m_fee_delta_order.end());
+    }
+
+    /// Erase `txid`'s delta if it is INJECT_FEE_DELTA, with every FIFO entry
+    /// of it (#2122): its slot in the bounded FIFO is free at once, and a
+    /// later record of the same txid starts at the back. Returns true if a
+    /// delta was erased.
+    bool erase_inject_delta_locked(const uint256& txid)
+    {
+        auto d = m_fee_deltas.find(txid);
+        if (d == m_fee_deltas.end() || d->second != INJECT_FEE_DELTA)
+            return false;
+        m_fee_deltas.erase(d);
+        erase_fee_delta_order_locked(txid);
+        return true;
+    }
+
 public:
     void remove_tx(const uint256& txid)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         remove_tx_locked(txid);
+    }
+
+    /// Withdraw an inject (#2122): remove the entry AND drop its inject
+    /// priority delta, so a copy a peer relays back later is an ordinary
+    /// mempool tx (no priority; inject_txids_in_pool does not list it, so the
+    /// inject ledger does not track it again). The delta is dropped whether or
+    /// not the entry is still in the pool. Only INJECT_FEE_DELTA is dropped;
+    /// a txid whose delta was replaced after the inject (add_dstx records
+    /// with insert_or_assign) keeps that delta. Used by the inject ledger's
+    /// reconcile for expiry and for refused or evicted injects.
+    ///
+    /// Injects that leave the pool another way do not come here. A confirmed
+    /// one already lost its delta in remove_for_block; a rewind gets it back
+    /// through readmit_disconnected_injects -> add_inject. One that left
+    /// outside a block (size trim, age sweep, an islock conflict) or was
+    /// evicted by a block keeps its delta while the ledger holds its released
+    /// record, so a relayed copy is re-tracked with its original expiry; once
+    /// the record is pruned or trimmed, reconcile drops the delta through
+    /// drop_inject_delta_outside_pool. Two cases come here before that, and
+    /// in both the released record stays: a copy whose retrack the caps
+    /// refuse, and an untracked child refused with its parent
+    /// (inject-pool-parent-refused). Both are withdrawn, entry and delta.
+    ///
+    /// A released record whose expiry the next block passes does not come
+    /// here: reconcile drops the record and calls withdraw_inject_copy, which
+    /// removes the pool entry only when the txid carries INJECT_FEE_DELTA.
+    void withdraw_inject(const uint256& txid)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        remove_tx_locked(txid);
+        erase_inject_delta_locked(txid);
+    }
+
+    /// The expiry of a RELEASED inject record (#2122). The pool entry of
+    /// `txid` is removed only when m_fee_deltas holds INJECT_FEE_DELTA for
+    /// it: that entry is the inject's copy (inject_txids_in_pool lists it).
+    /// The delta goes with it, also when there is no pool entry. A pool entry
+    /// without the inject delta is an ordinary tx (a copy relayed after
+    /// withdraw_inject dropped the delta, while the released record stood):
+    /// it stays in the pool, as a copy relayed after the expiry does.
+    /// Returns true if a pool entry was removed.
+    bool withdraw_inject_copy(const uint256& txid)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!erase_inject_delta_locked(txid))
+            return false;
+        const bool had_entry = m_pool.count(txid) != 0;
+        remove_tx_locked(txid);
+        return had_entry;
+    }
+
+    /// The txids that carry INJECT_FEE_DELTA and have no pool entry (#2122).
+    std::vector<uint256> inject_delta_txids_outside_pool() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::vector<uint256> out;
+        for (const auto& [txid, delta] : m_fee_deltas)
+            if (delta == static_cast<decltype(delta)>(INJECT_FEE_DELTA) && !m_pool.count(txid))
+                out.push_back(txid);
+        return out;
+    }
+
+    /// Drop `txid`'s INJECT_FEE_DELTA while `txid` has no pool entry (#2122).
+    /// The inject ledger's reconcile calls it for a txid it holds no record
+    /// of (neither tracked nor released), so a copy a peer relays later is an
+    /// ordinary tx. Returns true if a delta was dropped.
+    bool drop_inject_delta_outside_pool(const uint256& txid)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_pool.count(txid))
+            return false;
+        return erase_inject_delta_locked(txid);
     }
 
     /// Eviction on block confirm. Two phases:
@@ -1780,10 +1884,10 @@ public:
         }
 
         // W5-B: a confirmed tx no longer needs its prioritisation delta
-        // (dashd also clears mapDeltas on block connect). Stale txids left
-        // in m_fee_delta_order are harmless — the FIFO eviction in
-        // record_fee_delta_locked erases them from the (already-pruned)
-        // map as it pops.
+        // (dashd also clears mapDeltas on block connect). Its txid stays in
+        // m_fee_delta_order until the FIFO pops it, or until the same txid is
+        // recorded again: record_fee_delta_locked removes the stale entry
+        // first (#2122), so it never ends the new delta.
         for (const auto& mtx : block.m_txs)
             m_fee_deltas.erase(dash_txid(mtx));
 
