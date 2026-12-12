@@ -27,6 +27,7 @@
 #include <cmath>
 #include <memory>
 #include <fstream>   // folded merged-gating KAT (#912)
+#include <regex>     // #926 pool-tab link rules
 #include <sstream>
 #include <vector>
 
@@ -2322,4 +2323,157 @@ TEST(LtcMwebTopologyState, DashboardRendersGatedMwebState) {
         EXPECT_NE(fn.find(label), std::string::npos) << "missing label: " << label;
     EXPECT_NE(fn.find("tip + mweb + nowork"), std::string::npos)
         << "the MWEB chip is computed but never rendered";
+}
+
+// ===========================================================================
+// #926: a coin switcher at the coin name in the header (#pool-tabs). An
+// optional nodes.json beside the page (the node's --dashboard-dir) lists the
+// operator's coin nodes, [{"coin": "LTC", "url": "https://..."}, ...]. On a
+// page with #pool-tabs that reads its own node, multipool.js adds a button
+// after the coin name that opens a dropdown: this node's own coins
+// (/api/node_topology) are current entries and not links, every other listed
+// coin a link to its node. No file, a reply other than 200, a malformed file
+// or a list with no link: the strip is exactly what it is without the
+// feature. The DOM behaviour runs against multipool.js itself in
+// web-static/sharechain-explorer/tests/unit/multipool-node-tabs.test.ts; these
+// KATs pin the same rules in the C++ suite and run the url and coin rules
+// through the regexes multipool.js uses.
+// ===========================================================================
+namespace {
+// `var <name> = /<body>/<flags>;` in `src` -> the regex, ECMAScript grammar.
+std::regex js_regex_var(const std::string& src, const std::string& name) {
+    const std::string head = "var " + name + " = /";
+    const auto at = src.find(head);
+    EXPECT_NE(at, std::string::npos) << name << " not found in multipool.js";
+    if (at == std::string::npos) return std::regex("$^");
+    const auto eol = src.find(";\n", at);
+    const std::string lit = src.substr(at + head.size(), eol - at - head.size());
+    const auto slash = lit.rfind('/');
+    const std::string body = lit.substr(0, slash), flags = lit.substr(slash + 1);
+    auto f = std::regex::ECMAScript;
+    if (flags.find('i') != std::string::npos) f |= std::regex::icase;
+    return std::regex(body, f);
+}
+std::string section(const std::string& src, const std::string& from, const std::string& to) {
+    const auto a = src.find(from);
+    const auto b = src.find(to, a == std::string::npos ? 0 : a);
+    EXPECT_NE(a, std::string::npos) << "missing: " << from;
+    EXPECT_NE(b, std::string::npos) << "missing: " << to;
+    if (a == std::string::npos || b == std::string::npos) return {};
+    return src.substr(a, b - a);
+}
+size_t count_of(const std::string& s, const std::string& what) {
+    size_t n = 0;
+    for (auto p = s.find(what); p != std::string::npos; p = s.find(what, p + 1)) ++n;
+    return n;
+}
+} // namespace
+
+// No nodes.json: the page keeps today's strip. The static markup is the one
+// active label, and multipool.js draws today's strip (renderTabs) before it
+// asks for nodes.json, only on a page with #pool-tabs that reads this node.
+TEST(DashboardPoolTabs, NoNodesJsonKeepsTodaysSingleActiveLabel) {
+    const auto html = read_dashboard();
+    const auto inner = section(html, "<div class=\"pool-tabs\" id=\"pool-tabs\">", "</div>");
+    EXPECT_NE(inner.find("<span class=\"pool-tab active\" id=\"currency-symbol\">...</span>"),
+              std::string::npos)
+        << "#pool-tabs must hold the single active label as its static markup";
+    EXPECT_EQ(count_of(inner, "<span"), 1u) << inner;
+    EXPECT_EQ(inner.find("<a "), std::string::npos) << inner;
+    EXPECT_EQ(inner.find("<button"), std::string::npos) << inner;
+
+    const auto js = read_web_static("multipool.js");
+    EXPECT_NE(js.find("            renderTabs();\n"
+                      "            if (config.activePool === poolId && document.getElementById('pool-tabs')) "
+                      "loadNodeMenu(info.symbol);\n"),
+              std::string::npos)
+        << "nodes.json is read after today's strip is drawn, only on a page with "
+           "#pool-tabs that reads this node (direct mode, this node's coin active)";
+    EXPECT_EQ(count_of(js, "loadNodeMenu("), 2u) << "one definition, one call (direct mode only)";
+}
+
+// Only a 200 reply that parses is a list; anything else, or an exception on
+// the way, leaves the strip. node_topology is asked only when the list has a
+// link.
+TEST(DashboardPoolTabs, SwitcherComesOnlyFromA200NodesJson) {
+    const auto js = read_web_static("multipool.js");
+    const auto get = section(js, "function getJson(url, cb)", "function loadNodeMenu(own)");
+    EXPECT_NE(get.find("function done(v) { try { cb(v); } catch (e)"), std::string::npos);
+    EXPECT_NE(get.find("if (xhr.status === 200) {\n"
+                       "                    try { v = JSON.parse(xhr.responseText); } catch (e) { v = null; }"),
+              std::string::npos)
+        << "a reply other than 200, or a body that does not parse, is no list";
+    EXPECT_NE(get.find("xhr.onerror = xhr.ontimeout = function() { done(null); };"), std::string::npos);
+    EXPECT_EQ(count_of(get, ".open("), 1u);
+
+    const auto load = section(js, "function loadNodeMenu(own)", "// ── Proxy mode flag");
+    EXPECT_NE(load.find("getJson('nodes.json', function(list) {\n"
+                        "            if (!nodeMenu(list, own, [])) return;\n"
+                        "            getJson('../api/node_topology', function(topo) {"),
+              std::string::npos)
+        << "nodes.json beside the page first; node_topology only for a list with a link";
+    EXPECT_EQ(count_of(js, "getJson('"), 2u) << "no other request";
+}
+
+// The dropdown: this node's coins are current entries without href; other
+// coins are links whose text and href are set as text and attribute; a plain
+// click opens the chosen node. Closed until asked; floats and scrolls.
+TEST(DashboardPoolTabs, DropdownWritesTextNeverHtml) {
+    const auto js = read_web_static("multipool.js");
+    const auto feature = section(js, "// ── Coin switcher (optional nodes.json)", "// ── Proxy mode flag");
+    EXPECT_EQ(feature.find("innerHTML"), std::string::npos)
+        << "nodes.json and node_topology data must never be written as HTML";
+    EXPECT_NE(feature.find("var NODE_URL_MAX = 2048;"), std::string::npos);
+    EXPECT_NE(feature.find("url.length > NODE_URL_MAX"), std::string::npos);
+    EXPECT_NE(feature.find("var NODE_ENTRIES_MAX = 16;"), std::string::npos);
+    EXPECT_NE(feature.find("if (!links) return null;"), std::string::npos)
+        << "a list with no link must leave today's strip";
+
+    const auto render = section(js, "function renderNodeMenu(entries)", "function getJson(url, cb)");
+    EXPECT_NE(render.find("var item = document.createElement(t.current ? 'span' : 'a');"), std::string::npos)
+        << "a current (this node) entry is never a link";
+    EXPECT_NE(render.find("item.setAttribute('aria-current', 'true');"), std::string::npos);
+    EXPECT_NE(render.find("item.textContent = t.symbol + ' \\u00B7 this node';"), std::string::npos);
+    EXPECT_NE(render.find("item.setAttribute('href', t.url);"), std::string::npos);
+    EXPECT_NE(render.find("item.textContent = t.symbol;"), std::string::npos);
+    EXPECT_NE(render.find("window.location.assign(t.url);"), std::string::npos);
+    EXPECT_NE(render.find("menu.hidden = true;"), std::string::npos) << "closed until asked";
+    EXPECT_NE(render.find("btn.setAttribute('aria-haspopup', 'true');"), std::string::npos);
+    for (const char* s : {"ms.position = 'absolute';", "ms.maxHeight = '60vh';", "ms.overflowY = 'auto';",
+                          "ms.maxWidth = 'calc(100vw - 32px)';"})
+        EXPECT_NE(render.find(s), std::string::npos) << "phone-safe dropdown: " << s;
+}
+
+// The link and coin rules, run through multipool.js's own regexes with the
+// search RE.test() does: an http(s) URL with a host and no user part; a short
+// plain coin symbol. Anything else renders no entry.
+TEST(DashboardPoolTabs, LinkRulesAcceptOnlyHttpUrls) {
+    const auto js = read_web_static("multipool.js");
+    const auto url_re = js_regex_var(js, "NODE_URL_RE");
+    const auto coin_re = js_regex_var(js, "NODE_COIN_RE");
+    for (const char* ok : {"https://dash.example.org", "http://10.0.0.5:8082/",
+                           "HTTPS://DASH.EXAMPLE.ORG/dashboard.html", "https://dash.example.org/?a=1#x",
+                           "https://dash.example.org#top"})
+        EXPECT_TRUE(std::regex_search(std::string(ok), url_re)) << ok;
+    for (const std::string bad : {std::string("javascript:alert(1)"), std::string("JavaScript:alert(1)"),
+                                  std::string("data:text/html,x"), std::string("vbscript:x"),
+                                  std::string("//evil.example"), std::string("/"),
+                                  std::string("/dash/dashboard.html"), std::string("/\\evil.example"),
+                                  std::string("\\\\evil.example"), std::string("https://user@evil.example"),
+                                  std::string("https://a:b@evil.example/"),
+                                  std::string("https://dash.example.org/\"><script>x</script>"),
+                                  std::string("https://dash.example.org/'x"),
+                                  std::string("https://dash.example.org/a b"),
+                                  std::string("https://dash.example.org/\x01"),
+                                  std::string("https://dash.example.org/\0", 26),
+                                  std::string("ftp://dash.example.org"), std::string("dash.example.org"),
+                                  std::string("dashboard.html"), std::string(""), std::string("https://"),
+                                  std::string("https:///x")})
+        EXPECT_FALSE(std::regex_search(bad, url_re)) << bad;
+    for (const char* ok : {"LTC", "DASH", "BIP110", "tLTC", "DOGE", "c2.pool_x-1"})
+        EXPECT_TRUE(std::regex_search(std::string(ok), coin_re)) << ok;
+    for (const std::string bad : {std::string(""), std::string("<b>DASH</b>"), std::string("DA SH"),
+                                  std::string("DASH\n"), std::string("-DASH"), std::string(".DASH"),
+                                  std::string(17, 'D'), std::string("D\"ASH")})
+        EXPECT_FALSE(std::regex_search(bad, coin_re)) << bad;
 }
