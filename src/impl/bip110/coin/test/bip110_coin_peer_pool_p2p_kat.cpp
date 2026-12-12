@@ -27,7 +27,8 @@
 //       seams and the BIP 35 opt-in; bodies checked by the BIP-110 rules and
 //       connected in chain order by the BLAKE2b identity; the won-block relay,
 //       the mempool's parent fetches, the fan-out (relay and crawl only, never
-//       a pooled peer), the driver and the dashboard.
+//       a pooled peer), the driver and the dashboard (its static files
+//       from --dashboard-dir, default web-static).
 //   [T] peer_has_witness follows the NODE_WITNESS bit of the peer's
 //       version (none before it). BIP 339: wtxidrelay goes before verack to
 //       a 70016 peer only, the peer's counts before its verack only, and
@@ -609,6 +610,11 @@ int run_coin_peer_pool_p2p_kat()
         CHECK(rows == 3 && has(src, "coin_pool ? coin_pool->live_count() : 0")
                   && has(src, "for (const auto& r : coin_pool->rows())"),
               "[F] the dashboard lists and counts the pooled peers");
+        CHECK(has(src, "else if (arg == \"--dashboard-dir\" && i + 1 < argc) { dashboard_dir = argv[++i]; }")
+                  && has(src, "std::string dashboard_dir = \"web-static\";")
+                  && has(src, "web_server->set_dashboard_dir(dashboard_dir);")
+                  && !has(src, "set_dashboard_dir(\"web-static\")"),
+              "[F] --dashboard-dir sets the dashboard's static files directory (default web-static)");
     }
 
     // ── [T] NODE_WITNESS, from the peer's version ─────────────────────────────
