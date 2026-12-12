@@ -467,6 +467,20 @@ if(BUILD_TESTING)
     # the compute-thread lookup take m_known_txs_mutex. Same target; main()
     # calls run_known_txs_reconstruct_race_checks().
     target_sources(bch_embedded_block_broadcast_test PRIVATE known_txs_reconstruct_race_test.cpp)
+    # Raw share bytes follow chain membership and verification
+    # (raw_share_bytes_kat_test.cpp): a real default-constructed NodeImpl runs
+    # phase 2, removal and verify_share refusals; source pins on node.cpp,
+    # node.hpp and share_tracker.hpp. Same target; main() calls
+    # run_raw_share_bytes_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE raw_share_bytes_kat_test.cpp)
+    target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
+        BCH_SHARE_TRACKER_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/share_tracker.hpp")
+    # Inbound share ownership (ingest_ownership_kat_test.cpp, port of the LTC
+    # rule): a real default-constructed NodeImpl runs phase 2, the pending_adds
+    # cap and drain, and a sharereply for a gone request; the oracle is
+    # bch::orphan_share_destroy_counter(). Same target; main() calls
+    # run_ingest_ownership_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE ingest_ownership_kat_test.cpp)
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_PROTOCOL_ACTUAL_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/protocol_actual.cpp"
         BCH_PROTOCOL_LEGACY_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/protocol_legacy.cpp")

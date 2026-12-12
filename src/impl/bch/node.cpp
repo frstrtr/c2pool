@@ -541,7 +541,7 @@ void NodeImpl::processing_shares(HandleSharesData& data_ref, NetService addr)
 void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
 {
     // Phase 2 (io_context thread): topological sort + chain insertion + LevelDB store.
-    // All shared state (m_tracker, m_chain, m_raw_share_cache, m_storage) touched here.
+    // All shared state (m_tracker, m_chain, m_raw_share_pending, m_storage) touched here.
     //
     // Non-blocking mutex: if think() holds the exclusive lock on the compute
     // thread, queue this batch for processing after think() releases. The IO
@@ -582,15 +582,20 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
     // Step 1: collect verified shares (skip any that failed verification, hash still null)
     std::vector<ShareType> valid_shares;
     valid_shares.reserve(data.m_items.size());
+    // The batch's original raw bytes, keyed by share OBJECT. The object the
+    // chain adopts (Step 3) keeps them in m_raw_share_pending until it is
+    // verified (node.hpp wire_chain_hooks); a duplicate by hash never replaces
+    // them, and the rest are dropped with the batch.
+    std::unordered_map<const void*, chain::RawShare> raw_by_object;
     for (size_t idx = 0; idx < data.m_items.size(); ++idx)
     {
         auto& share = data.m_items[idx];
         if (share.hash().IsNull())
             continue; // verification failed in phase 1
 
-        // Cache original raw bytes for relay (keyed by computed hash)
-        if (idx < data.m_raw_items.size() && !data.m_raw_items[idx].contents.m_data.empty())
-            m_raw_share_cache[share.hash()] = std::move(data.m_raw_items[idx]);
+        if (idx < data.m_raw_items.size() && !data.m_raw_items[idx].contents.m_data.empty()
+            && data.m_raw_items[idx].type == static_cast<uint64_t>(share.version()))
+            raw_by_object.emplace(share_ptr_id(share), std::move(data.m_raw_items[idx]));
         valid_shares.push_back(share);
     }
 
@@ -599,6 +604,18 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
     std::vector<ShareType> shares = prepare_shares.build_list();
 
     // Step 3: Process sorted shares
+    //
+    // OWNERSHIP: `data` owns every ShareType in m_items until the sharechain
+    // adopts it, and ~HandleSharesData frees whatever it still holds. The
+    // hand-over is keyed by POINTER IDENTITY, never by hash: a duplicate
+    // carries the hash of an object the chain owns but is another allocation.
+    // The slot is released AT the hand-over, not in a sweep after the loop: a
+    // throw further down (pack(share) can throw) would skip the sweep and the
+    // destructor would free memory the sharechain owns.
+    std::unordered_map<const void*, std::size_t> batch_slot;
+    batch_slot.reserve(data.m_items.size());
+    for (std::size_t bi = 0; bi < data.m_items.size(); ++bi)
+        batch_slot.emplace(share_ptr_id(data.m_items[bi]), bi);
     int32_t new_count = 0;
     int32_t dup_count = 0;
     std::map<uint256, coin::MutableTransaction> all_new_txs;
@@ -655,6 +672,21 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
 
         m_tracker.add(share);
 
+        // Adopted iff the chain now holds THIS allocation under that hash: null
+        // the batch's slot so ~HandleSharesData leaves it to the chain, and
+        // park its bytes in m_raw_share_pending until it is verified.
+        {
+            const void* adopted_id = share_ptr_id(share);
+            if (m_tracker.chain.contains(share.hash()) &&
+                share_ptr_id(m_tracker.chain.get_share(share.hash())) == adopted_id)
+            {
+                if (auto slot = batch_slot.find(adopted_id); slot != batch_slot.end())
+                    share_release(data.m_items[slot->second]);
+                if (auto raw = raw_by_object.find(adopted_id); raw != raw_by_object.end())
+                    m_raw_share_pending[share.hash()] = std::move(raw->second);
+            }
+        }
+
         // Log fork detection: if this share's prev_hash has other children, it forks
         {
             uint256 prev;
@@ -690,8 +722,8 @@ void NodeImpl::processing_shares_phase2(HandleSharesData& data, NetService addr)
         if (m_storage && m_storage->is_available())
         {
             std::vector<uint8_t> bytes;
-            auto raw_it = m_raw_share_cache.find(share.hash());
-            if (raw_it != m_raw_share_cache.end() &&
+            auto raw_it = m_raw_share_pending.find(share.hash());
+            if (raw_it != m_raw_share_pending.end() &&
                 raw_it->second.type == share.version() &&
                 !raw_it->second.contents.m_data.empty())
             {
@@ -1442,7 +1474,7 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
             m_downloading_shares.erase(target_hash);
             m_pending_share_reqs.erase(req_id);
 
-            if (reply.m_items.empty())
+            if (reply.empty())
             {
                 // Empty reply = timeout or peer had no matching shares.
                 // Track failures — stop requesting after MAX_EMPTY_RETRIES.
@@ -1458,22 +1490,34 @@ void NodeImpl::download_shares(peer_ptr /*unused_peer*/, const uint256& target_h
             // Success — clear failure count for this hash
             m_download_fail_count.erase(target_hash);
 
-            LOG_INFO << "[Pool] Received " << reply.m_items.size() << " shares for download request";
+            auto& owned = *reply.m_owned;
+            LOG_INFO << "[Pool] Received " << owned.m_items.size() << " shares for download request";
 
-            // Feed into processing pipeline
+            // The oldest share's parent, read before ownership moves below.
+            uint256 oldest_parent;
+            owned.m_items.back().invoke([&](auto* obj) { oldest_parent = obj->m_prev_hash; });
+
+            // Feed into processing pipeline. Ownership MOVES from the reply to
+            // the batch one share at a time, and `data` frees what the
+            // sharechain does not adopt. The reply gives each share up just
+            // before the batch takes it; the batch's vectors are reserved, so
+            // the take (add()'s first step) cannot throw. A throw anywhere in
+            // the loop therefore leaves every share with one owner.
             HandleSharesData data;
-            for (size_t idx = 0; idx < reply.m_items.size(); ++idx)
+            data.m_items.reserve(owned.m_items.size());
+            data.m_raw_items.reserve(owned.m_items.size());
+            for (size_t idx = 0; idx < owned.m_items.size(); ++idx)
             {
-                if (idx < reply.m_raw_items.size())
-                    data.add(reply.m_items[idx], {}, reply.m_raw_items[idx]);
+                ShareType share = owned.m_items[idx];
+                share_release(owned.m_items[idx]);
+                if (idx < owned.m_raw_items.size())
+                    data.add(share, {}, owned.m_raw_items[idx]);
                 else
-                    data.add(reply.m_items[idx], {});
+                    data.add(share, {});
             }
             processing_shares(data, peer_addr_for_log);
 
-            // Find the oldest share's parent — if unknown, keep fetching
-            uint256 oldest_parent;
-            reply.m_items.back().invoke([&](auto* obj) { oldest_parent = obj->m_prev_hash; });
+            // If the oldest share's parent is unknown, keep fetching.
 
             // Read under a shared try-lock; busy: treated as unknown
             // (download_shares' own try-lock decides the request).
@@ -2418,6 +2462,12 @@ void NodeImpl::heartbeat_log()
     LOG_INFO << "c2pool: " << height << " shares in chain ("
              << verified << " verified/" << chain_sz << " total)"
              << " Peers: " << peers << " (" << incoming_peers << " incoming)";
+    // Observe-only: share bytes held off the chain and shares freed unadopted
+    // (written under the exclusive lock; this reader holds the shared one).
+    LOG_INFO << " Share bytes: " << m_raw_share_pending.size() << " pending/"
+             << m_raw_share_cache.size() << " cached;"
+             << " unadopted shares freed: "
+             << orphan_share_destroy_counter().load(std::memory_order_relaxed);
 
     // L2: local hashrate
     uint32_t share_bits = 0;
@@ -2548,6 +2598,25 @@ void NodeImpl::heartbeat_log()
 // Runs on the compute thread under exclusive lock — matching p2pool where
 // clean_tracker + think() execute on the same reactor thread. Chain
 // modifications (remove shares) MUST NOT happen concurrently with think().
+// Each map is capped on its own, so pending bytes never displace verified
+// ones. Relay bytes only: send_shares and the LevelDB persist path fall back
+// to pack(share).
+void NodeImpl::cap_raw_share_maps()
+{
+    if (m_raw_share_pending.size() > m_max_raw_shares)
+    {
+        LOG_INFO << "[clean] pending raw shares " << m_raw_share_pending.size()
+                 << " > cap " << m_max_raw_shares << " — clearing (relay bytes only)";
+        m_raw_share_pending.clear();
+    }
+    if (m_raw_share_cache.size() > m_max_raw_shares)
+    {
+        LOG_INFO << "[clean] raw-share cache " << m_raw_share_cache.size()
+                 << " > cap " << m_max_raw_shares << " — clearing (relay bytes only)";
+        m_raw_share_cache.clear();
+    }
+}
+
 void NodeImpl::clean_tracker()
 {
     // Prevent concurrent clean_tracker (timer re-entry safety).
@@ -2793,6 +2862,12 @@ void NodeImpl::clean_tracker()
             LOG_WARNING << "[clean-leveldb] batch remove failed, count=" << count;
         m_removal_flush_buf.clear();
     }
+
+    // Step 5b: raw share bytes, size backstop (compute thread, exclusive lock).
+    // The hooks (node.hpp wire_chain_hooks) keep both maps to chain members;
+    // this ceiling covers anything that escapes them. Here, not on the IO
+    // thread, because the hooks erase under this same lock.
+    cap_raw_share_maps();
 
     // Orphan/fork diagnostics — understand chain topology
     {
