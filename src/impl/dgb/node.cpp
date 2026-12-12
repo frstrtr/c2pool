@@ -17,6 +17,7 @@
 #include <impl/dgb/coin/binomial_conf_interval.hpp>
 #include <impl/dgb/coin/share_tx_relay_refs.hpp>  // SSOT: per-share new-tx-ref probe (#905)
 #include <impl/dgb/stored_share_filter.hpp>
+#include <impl/dgb/auto_ratchet_origin.hpp>  // dgb::restored_share_origin
 
 #include <algorithm>
 #include <filesystem>
@@ -1104,6 +1105,15 @@ void NodeImpl::apply_min_protocol_ratchet()
     // once the best share's VERSION holds >=95% of the work-weighted desired-version
     // tally. Runtime sibling of the 60% version-switch gate (share_check.hpp step 2),
     // reading the SAME window. MUST be called under exclusive m_tracker_mutex.
+    //
+    // No distinct-origin gate here (#920): the target is the current share
+    // version's own protocol floor (data.py:81, 3500), which the current
+    // release (3501) already meets, so the lift does not shut out a peer of
+    // the current version.
+    // If the target ever moves to the successor version's protocol number,
+    // the lift turns away the old version's peers and needs the same rule as
+    // the share-version step (auto_ratchet_origin.hpp): YES-votes from at
+    // least MIN_DISTINCT_ORIGINS origins, restored shares adding none.
     const uint32_t target  = PoolConfig::SHARE_MINIMUM_PROTOCOL_VERSION;  // 3500
     const uint32_t current =
         m_runtime_min_protocol_version.load(std::memory_order_relaxed);
@@ -1734,7 +1744,10 @@ void NodeImpl::load_persisted_shares()
             std::vector<unsigned char> share_bytes(data.begin() + 8, data.end());
             PackStream ps(share_bytes);
 
-            auto share = dgb::load_share(static_cast<int64_t>(ver), ps, NetService{"database", 0});
+            // The restored marker: the AutoRatchet origin rule counts a share
+            // restored here as no origin (auto_ratchet_origin.hpp).
+            auto share = dgb::load_share(static_cast<int64_t>(ver), ps,
+                                         dgb::restored_share_origin());
             // m_hash is not part of the serialized format — it's computed
             // during share_check validation.  Restore it from the LevelDB key.
             share.ACTION({ obj->m_hash = hash; });
