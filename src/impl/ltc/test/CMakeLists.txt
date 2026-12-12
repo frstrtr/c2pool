@@ -604,6 +604,11 @@ if (BUILD_TESTING AND GTest_FOUND)
         # ThreadSanitizer.
         auto_ratchet_shared_lock_test.cpp
         auto_ratchet_sim_test.cpp
+        # auto_ratchet_state_file_test.cpp (#920): every save writes
+        # "min_distinct_origins": 2; a file without it loads its ACTIVATED as
+        # VOTING (count cleared) and keeps its CONFIRMED; a file is read whole
+        # or not at all.
+        auto_ratchet_state_file_test.cpp
         auto_ratchet_tail_guard_test.cpp
         auxpow_tree_slot_test.cpp
         best_share_hash_lock_test.cpp
