@@ -1343,31 +1343,15 @@ private:
                     // absolute best-CL height so the next template re-derives its
                     // own diff against ITS height. Only adopt when the observed
                     // sig is non-null (a real ChainLock for the window).
-                    if (observed.has_best_cl_signature()) {
-                        int32_t cb_h = observed.nHeight;
-                        int32_t best_h = (cb_h - 1)
-                            - static_cast<int32_t>(observed.bestCLHeightDiff);
-                        // H-7 monotonic-bestCL: only adopt a ChainLock that does
-                        // NOT regress our best. A stale/replayed diff carrying an
-                        // older bestCL must not roll the committed bestCL* back
-                        // (that would desync the next template's CCbTx from dashd).
-                        if (best_h > 0 && best_h >= m_state.best_cl_height()) {
-                            m_state.set_best_cl(best_h, observed.bestCLSignature,
-                                                ClProvenance::ChainCommitted);
-                            publish_chain_committed_chainlock(best_h);
-                        }
-                    }
-                    // Record what THIS block's coinbase committed, keyed by its
-                    // own on-wire nHeight. Distinct from the "best" above: this
-                    // is the term dashcore's CheckCbTxBestChainlock inequality
-                    // is stated against (block H-1's committed CL), and it is
-                    // recorded even when NULL — "block H-1 committed nothing"
-                    // is a legal, constraint-free state, not an absence of
-                    // information. See NodeCoinState::set_tip_cbtx_chainlock.
-                    m_state.set_tip_cbtx_chainlock(
-                        observed.nHeight, observed.has_best_cl_signature(),
-                        observed.nHeight - 1
-                            - static_cast<int32_t>(observed.bestCLHeightDiff));
+                    // Both ChainLock data this block's coinbase carries -- the
+                    // record of what it committed (keyed by its own on-wire
+                    // nHeight, recorded even when null) and the best-CL
+                    // adoption (monotonic) -- go through the same rule as the
+                    // body fold: published at the serve tip when the switch
+                    // is on, so a template building on H-1 is never judged
+                    // against block H's record. See
+                    // adopt_chain_committed_chainlock.
+                    adopt_chain_committed_chainlock(observed, diff.blockHash);
                 }
             }
         }
@@ -2691,6 +2675,7 @@ public:
                         // held — a held pool was derived on the branch that
                         // just went away (PR-5).
                         discard_held_credit_pool();
+                        discard_held_chain_committed_chainlock();
                         m_state.set_credit_pool(cb.creditPoolBalance, rb.hash,
                                                 static_cast<int32_t>(*fork_h));
                         cp_undone = true;
@@ -2711,6 +2696,7 @@ public:
             // fresh re-seed. A HELD pool (PR-5) is dropped with it: it was
             // derived on the orphaned branch and must never be published.
             discard_held_credit_pool();
+            discard_held_chain_committed_chainlock();
             m_state.set_credit_pool(0, uint256::ZERO, -1);
             // E2: wipe the independent running accrual as well — its balance
             // was built on the now-orphaned branch. It re-bootstraps from the
@@ -3327,10 +3313,17 @@ public:
     /// mechanism this ports and why the current write is not merely
     /// gate-tripping but reward-WRONG for the tip we are actually building on.
     ///
+    /// The same switch holds the block-committed ChainLock (the tip cbTx
+    /// record the bestCL gate checks, and the best-CL adoption from that
+    /// coinbase): see adopt_chain_committed_chainlock. One switch for both,
+    /// because the gate checks the two in sequence -- holding only one would
+    /// move the same window to the other's refusal.
+    ///
     /// MONEY PATH -> default OFF. Turning it on changes what the embedded arm
     /// serves during a held window: it serves serve-tip-based work where it
-    /// previously refused with `creditpool-stale`. main_dash exposes it as
-    /// --embedded-creditpool-publish-at-serve-tip; nothing enables it
+    /// previously refused with `creditpool-stale` or `bestcl-tip-cbtx-stale`.
+    /// main_dash names it --embedded-publish-at-serve-tip (alias
+    /// --embedded-creditpool-publish-at-serve-tip); nothing enables it
     /// implicitly.
     void set_credit_pool_publish_at_serve_tip(bool on) {
         m_cp_publish_at_serve_tip = on;
@@ -3343,6 +3336,11 @@ public:
     /// held.
     int32_t held_credit_pool_height() const {
         return m_cp_pending_valid ? m_cp_pending_height : -1;
+    }
+    /// The same for the block-committed ChainLock held under the same switch:
+    /// the height of the block whose record waits for promotion, -1 = none.
+    int32_t held_chain_committed_chainlock_height() const {
+        return m_cl_pending_valid ? m_cl_pending_cbtx.nHeight : -1;
     }
 
     /// Body-first observability (STATE SAYS ITS OWN NAME): is the maintainer
@@ -3736,7 +3734,40 @@ private:
     ///
     /// Monotonic on both axes: a late or duplicate OLD block can never roll
     /// either back (a regressed bestCL would desync our CCbTx from dashd's).
-    void adopt_chain_committed_chainlock(const vendor::CCbTx& observed) {
+    ///
+    /// PUBLICATION HEIGHT. Under the same switch as the credit pool
+    /// (held_above_serve_tip), a block ABOVE the serve tip has both data held
+    /// in one slot keyed by (block hash, height) and published by the
+    /// promotion that makes that block the serve tip. dashd derives both at
+    /// pindexPrev: until it connects block H, the template it builds on H-1
+    /// is judged against block H-1's committed ChainLock, never block H's.
+    /// Writing H's record while the serve tip is H-1 makes the gate refuse
+    /// (`bestcl-tip-cbtx-stale`, value = threshold + 1) until the promotion.
+    ///
+    /// Only a held value replaces the slot. A write-through (a block at or
+    /// below the serve tip) leaves a held slot for a higher block alone: a
+    /// late body of an older block must not drop the record the next
+    /// promotion publishes.
+    void adopt_chain_committed_chainlock(const vendor::CCbTx& observed,
+                                         const uint256& at_hash) {
+        if (held_above_serve_tip(observed.nHeight)) {
+            m_cl_pending_valid = true;
+            m_cl_pending_hash  = at_hash;
+            m_cl_pending_cbtx  = observed;
+            LOG_INFO << "[CL] tip cbTx ChainLock h=" << observed.nHeight << " "
+                     << at_hash.GetHex().substr(0, 16)
+                     << " HELD above the serve tip h=" << m_prev_height;
+            return;
+        }
+        write_chain_committed_chainlock(observed);
+    }
+
+    /// The write itself: both data, each with its own monotonic guard. Called
+    /// at once for a block at or below the serve tip, and by the promotion
+    /// for a held block -- so the best-CL guard is evaluated against the best
+    /// ChainLock as it stands at publication (a BLS-verified one adopted in
+    /// the meantime is never rolled back).
+    void write_chain_committed_chainlock(const vendor::CCbTx& observed) {
         const int32_t committed_cl_h =
             observed.nHeight - 1 - static_cast<int32_t>(observed.bestCLHeightDiff);
         m_state.set_tip_cbtx_chainlock(observed.nHeight,
@@ -3786,7 +3817,9 @@ private:
         // CheckCbTxBestChainlock measures our next template against. Recording
         // it here — not only on the far rarer mnlistdiff — is what lets
         // BestClPolicy::ConsensusExact evaluate the real rule every block.
-        adopt_chain_committed_chainlock(observed);
+        // Above the serve tip (switch on) both are held for the promotion.
+        const uint256 at_hash = block_identity_hash(block);
+        adopt_chain_committed_chainlock(observed, at_hash);
 
         const int64_t from_wire = observed.creditPoolBalance;
         // Network-aware platform-share gate (E4 re-soak fix): the MN_RR
@@ -3846,7 +3879,7 @@ private:
         // class. publish_credit_pool_at() makes the assertion true by
         // construction under the flag — it publishes at the serve tip and
         // holds anything above it for the promotion to publish.
-        publish_credit_pool_at(from_wire, block_identity_hash(block),
+        publish_credit_pool_at(from_wire, at_hash,
                                static_cast<int32_t>(height));
     }
 
@@ -4518,11 +4551,36 @@ private:
     // slot -- they move the seed to or below the tip, never above it.
     void publish_credit_pool_at(int64_t balance, const uint256& at_hash,
                                 int32_t at_height) {
-        const bool hold =
-            m_cp_publish_at_serve_tip
+        const bool hold = held_above_serve_tip(at_height);
+        m_cp_pending_valid   = hold;
+        m_cp_pending_balance = balance;
+        m_cp_pending_hash    = at_hash;
+        m_cp_pending_height  = at_height;
+        if (hold) {
+            LOG_INFO
+                << "[CREDITPOOL] derived h=" << at_height << " "
+                << at_hash.GetHex().substr(0, 16)
+                << " HELD above the serve tip h=" << m_prev_height
+                << " — publishing at the serve tip (dashd derives the pool at"
+                   " pindexPrev; the template building on h=" << m_prev_height
+                << " must commit the pool at h=" << m_prev_height << ")";
+            return;
+        }
+        m_state.set_credit_pool(balance, at_hash, at_height);
+    }
+
+    /// The publication-height rule, ONE predicate for every value the serve
+    /// tip holds back: the credit pool (publish_credit_pool_at) and the
+    /// block-committed ChainLock (adopt_chain_committed_chainlock). With the
+    /// switch on and body-first serving, a value derived for a block ABOVE
+    /// the serve tip waits for the promotion that makes that block the serve
+    /// tip. One predicate, so the two can never disagree about which block
+    /// the serve tip is.
+    bool held_above_serve_tip(int32_t at_height) const {
+        return m_cp_publish_at_serve_tip
             && m_body_first_serve_tip
             // No serve tip yet (cold start / post-demote): there is no tip for
-            // the pool to run ahead OF, so publish, exactly as today.
+            // a value to run ahead OF, so publish, exactly as today.
             // NO DEADLOCK IS CLAIMED. An earlier revision of this comment said
             // holding here "would deadlock the arm"; that was not demonstrable
             // and is retracted -- every pending slot reachable from a cold
@@ -4536,20 +4594,6 @@ private:
             // asserts -- and it is red without this line.
             && m_have_tip
             && at_height > static_cast<int32_t>(m_prev_height);
-        m_cp_pending_valid   = hold;
-        m_cp_pending_balance = balance;
-        m_cp_pending_hash    = at_hash;
-        m_cp_pending_height  = at_height;
-        if (hold) {
-            LOG_INFO
-                << "[CREDITPOOL] derived h=" << at_height
-                << " HELD above the serve tip h=" << m_prev_height
-                << " — publishing at the serve tip (dashd derives the pool at"
-                   " pindexPrev; the template building on h=" << m_prev_height
-                << " must commit the pool at h=" << m_prev_height << ")";
-            return;
-        }
-        m_state.set_credit_pool(balance, at_hash, at_height);
     }
 
     /// Drop anything held (rollback paths: the branch it was derived on is
@@ -4594,7 +4638,33 @@ private:
         m_state.set_credit_pool(m_cp_pending_balance, m_cp_pending_hash,
                                 m_cp_pending_height);
         m_cp_pending_valid = false;
+        LOG_INFO << "[CREDITPOOL] held h=" << at_height << " "
+                 << at_hash.GetHex().substr(0, 16)
+                 << " published at the promotion";
     }
+
+    /// The block-committed ChainLock counterpart of publish_held_credit_pool_at,
+    /// called beside it in the same promotion step: a held record for exactly
+    /// this block (hash and height) is written; a slot for a DIFFERENT block
+    /// is left alone.
+    void publish_held_chain_committed_chainlock_at(const uint256& at_hash,
+                                                   uint32_t at_height) {
+        if (!m_cl_pending_valid) return;
+        if (m_cl_pending_hash != at_hash
+            || m_cl_pending_cbtx.nHeight != static_cast<int32_t>(at_height))
+            return;
+        m_cl_pending_valid = false;
+        write_chain_committed_chainlock(m_cl_pending_cbtx);
+        LOG_INFO << "[CL] held tip cbTx ChainLock h=" << at_height << " "
+                 << at_hash.GetHex().substr(0, 16)
+                 << " published at the promotion";
+    }
+
+    /// Drop a held block-committed ChainLock: on both rollback paths, beside
+    /// discard_held_credit_pool. A record derived on the branch that went away
+    /// is re-derived from the block itself if that block returns; it is never
+    /// carried across a rollback.
+    void discard_held_chain_committed_chainlock() { m_cl_pending_valid = false; }
 
     /// Copy the stashed header-tip params into the SERVE slots. In
     /// header-first (legacy) mode this runs inside on_new_tip, byte-identical
@@ -4697,6 +4767,10 @@ private:
         // serve tip at H-1 — the creditpool-stale window is not shortened, it
         // ceases to have a state to exist in.
         publish_held_credit_pool_at(m_hdr_prev_hash, m_hdr_prev_height);
+        // The same step publishes the held block-committed ChainLock: the
+        // record the gate checks moves to H exactly when the serve tip does.
+        publish_held_chain_committed_chainlock_at(m_hdr_prev_hash,
+                                                  m_hdr_prev_height);
         promote_serve_tip();
         m_state.set_tip_body_pending_dbg(false);
         m_state.set_tip_body_pending_axis("");
@@ -5017,6 +5091,12 @@ private:
     int64_t m_cp_pending_balance{0};
     uint256 m_cp_pending_hash;
     int32_t m_cp_pending_height{-1};
+    // The block-committed ChainLock held under the same switch (see
+    // adopt_chain_committed_chainlock): the block's own cbTx, keyed by its
+    // hash and its own nHeight. Unused with the switch off.
+    bool    m_cl_pending_valid{false};
+    uint256 m_cl_pending_hash;
+    vendor::CCbTx m_cl_pending_cbtx;
     bool    m_tip_body_pending{false};
     bool    m_tip_overdue_latched{false};
     int64_t m_tip_pending_since{0};

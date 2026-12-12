@@ -2733,6 +2733,354 @@ TEST(DashCoinStateMaintainer, ReorgUndoDiscardsHeldPoolDerivedAboveTheForkPoint)
     EXPECT_EQ(m.serve_tip_height(), H - 1);
 }
 
+// ════════════════════════════════════════════════════════════════════════
+// THE BLOCK-COMMITTED CHAINLOCK AT THE SERVE TIP (the publication-height switch).
+//
+// Block H's coinbase records the ChainLock it committed. Under
+// BestClPolicy::ConsensusExact the gate needs the record of block H-1 -- the
+// block the template builds ON -- and refuses `bestcl-tip-cbtx-stale` for a
+// record of any other block. Written at the derived block's own height,
+// block H's record lands while the serve tip is still H-1 (another axis holds
+// the promotion), and the gate refuses until the promotion with value =
+// threshold + 1. With the switch on, the record and the best-CL adoption from
+// the same coinbase are held beside the credit pool and published by the
+// same promotion. dashd derives all three at pindexPrev.
+// ════════════════════════════════════════════════════════════════════════
+namespace {
+// A CbTx block that pays `payee` and commits a ChainLock at
+// (height - 1 - cl_diff) with an all-`sig_byte` signature.
+BlockType make_paid_cl_block(uint32_t height, int64_t credit_pool,
+                             const std::vector<unsigned char>& payee,
+                             uint32_t cl_diff, uint8_t sig_byte) {
+    dash::coin::vendor::CCbTx cb;
+    cb.nVersion = dash::coin::vendor::CCbTx::VERSION_CLSIG_AND_BALANCE;
+    cb.nHeight  = static_cast<int32_t>(height);
+    cb.creditPoolBalance = credit_pool;
+    cb.bestCLHeightDiff  = cl_diff;
+    cb.bestCLSignature.fill(sig_byte);
+    BlockType blk;
+    blk.m_txs.push_back(make_spend(raw256(0x92), 0, 500000000, height));
+    blk.m_txs[0].version = 3;
+    blk.m_txs[0].type = 5;
+    blk.m_txs[0].extra_payload = dash::coin::encode_cbtx(cb);
+    blk.m_txs[0].vout[0].scriptPubKey.m_data = payee;
+    bind_block(blk);
+    return blk;
+}
+
+// The same cbTx as make_paid_cl_block, carried by an incremental mnlistdiff.
+CSimplifiedMNListDiff diff_with_cl(const uint256& base, const uint256& block,
+                                   int32_t cb_height, int64_t credit_pool,
+                                   uint32_t cl_diff, uint8_t sig_byte) {
+    CSimplifiedMNListDiff d;
+    d.baseBlockHash = base;
+    d.blockHash     = block;
+    d.mnList = {sml_entry(0x40)};
+    dash::coin::vendor::CCbTx cb;
+    cb.nVersion = dash::coin::vendor::CCbTx::VERSION_CLSIG_AND_BALANCE;
+    cb.nHeight  = cb_height;
+    cb.creditPoolBalance = credit_pool;
+    cb.bestCLHeightDiff  = cl_diff;
+    cb.bestCLSignature.fill(sig_byte);
+    d.cbTx.version = 3;
+    d.cbTx.type    = 5;
+    d.cbTx.extra_payload = dash::coin::encode_cbtx(cb);
+    return d;
+}
+
+// Block H-1 commits a ChainLock at H-3, block H one at H-1.
+constexpr int32_t kCl1 = static_cast<int32_t>(H) - 3;
+constexpr int32_t kCl2 = static_cast<int32_t>(H) - 1;
+
+struct ClHoldScenario {
+    BlockType b1;
+    BlockType b2;
+    uint256   h1;
+    uint256   h2;
+    int64_t   bal1{111'000'000LL};
+    int64_t   bal2{0};
+};
+
+// Serve tip H-1 (header + body), SML current at H-1, ConsensusExact. Then
+// header H; with `body` the tip body H lands too and the SML axis holds the
+// promotion. `arm` is the publication-height switch.
+ClHoldScenario drive_cl_hold(NodeCoinState& st, CoinStateMaintainer& m,
+                             bool arm, bool body = true) {
+    ClHoldScenario s;
+    m.set_body_first_serve_tip(true);
+    m.set_credit_pool_publish_at_serve_tip(arm);
+    st.set_require_fresh_credit_pool(true);
+    st.set_bestcl_policy(dash::coin::BestClPolicy::ConsensusExact);
+    m.on_mn_list_update(single_mn(p2pkh_script(0x30)));
+
+    s.b1 = make_paid_cl_block(H - 1, s.bal1, p2pkh_script(0x30), 1, 0x41);
+    s.h1 = block_hash_of(s.b1);
+    m.on_new_tip(H - 1, s.h1, BITS, MTP, DASH_PUBKEY_VER, DASH_P2SH_VER,
+                 CURTIME, VERSION);
+    m.on_block_connected(s.b1, H - 1);
+    EXPECT_EQ(m.serve_tip_height(), H - 1);
+    EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H) - 1);
+    EXPECT_EQ(st.best_cl_height(), kCl1);
+    st.set_sml_current_hash(s.h1);
+
+    s.bal2 = next_balance(st, s.bal1, H);
+    s.b2 = make_paid_cl_block(H, s.bal2, p2pkh_script(0x30), 0, 0x42);
+    s.h2 = block_hash_of(s.b2);
+    m.on_new_tip(H, s.h2, BITS, MTP, DASH_PUBKEY_VER, DASH_P2SH_VER,
+                 CURTIME, VERSION);
+    if (body) m.on_block_connected(s.b2, H);
+    return s;
+}
+
+void promote_to(NodeCoinState& st, CoinStateMaintainer& m, const uint256& h) {
+    st.set_sml_current_hash(h);
+    m.on_new_tip(H, h, BITS, MTP, DASH_PUBKEY_VER, DASH_P2SH_VER, CURTIME,
+                 VERSION);
+}
+}  // namespace
+
+// CHARACTERIZATION of the default (switch off): master's behaviour, kept
+// until an operator arms the switch. Block H's record is written while the
+// serve tip is H-1 and the gate refuses with value = threshold + 1.
+TEST(DashCoinStateMaintainer, ChainLockRecordAtBlockHeightByDefault) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    auto s = drive_cl_hold(st, m, /*arm=*/false);
+    (void)s;
+    ASSERT_EQ(m.serve_tip_height(), H - 1) << "the SML axis holds promotion";
+    EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H));
+    EXPECT_EQ(st.best_cl_height(), kCl2);
+    const auto d = st.bestcl_decline();
+    ASSERT_TRUE(d.has_value());
+    EXPECT_EQ((*d)[0], "bestcl-tip-cbtx-stale");
+    EXPECT_EQ((*d)[1], std::to_string(H)) << "value = threshold + 1";
+    EXPECT_EQ((*d)[2], std::to_string(H - 1));
+    EXPECT_EQ(m.held_chain_committed_chainlock_height(), -1)
+        << "nothing is held with the switch off";
+}
+
+// THE FIX, body path. The record and the best-CL adoption stay at block H-1's
+// while the serve tip is H-1, and the promotion to H publishes block H's.
+TEST(DashCoinStateMaintainer, ChainLockRecordHeldAtTheServeTipUntilPromotion) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    auto s = drive_cl_hold(st, m, /*arm=*/true);
+    ASSERT_EQ(m.serve_tip_height(), H - 1);
+    ASSERT_TRUE(m.tip_body_pending());
+
+    EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H) - 1)
+        << "the record follows the serve tip, not the folded block";
+    EXPECT_EQ(st.tip_cbtx_cl_height(), kCl1);
+    EXPECT_EQ(st.best_cl_height(), kCl1) << "the best-CL adoption is held too";
+    EXPECT_EQ(m.held_chain_committed_chainlock_height(), static_cast<int32_t>(H));
+    EXPECT_FALSE(st.bestcl_decline().has_value());
+    {
+        const auto d = st.describe_decline();
+        EXPECT_TRUE(d.viable) << "cause=" << d.cause << " value=" << d.value
+                              << " threshold=" << d.threshold;
+        WorkSelection sel = st.select_work([]() { return DashWorkData{}; });
+        EXPECT_EQ(sel.source, WorkSource::Embedded);
+        EXPECT_EQ(sel.work.m_height, H) << "H-1-based work while the body window is open";
+    }
+
+    promote_to(st, m, s.h2);
+    ASSERT_EQ(m.serve_tip_height(), H);
+    EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H));
+    EXPECT_EQ(st.tip_cbtx_cl_height(), kCl2);
+    EXPECT_EQ(st.best_cl_height(), kCl2);
+    EXPECT_EQ(st.best_cl_provenance(), dash::coin::ClProvenance::ChainCommitted);
+    EXPECT_EQ(m.held_chain_committed_chainlock_height(), -1)
+        << "nothing left held after publication";
+    EXPECT_FALSE(st.bestcl_decline().has_value());
+    EXPECT_TRUE(st.describe_decline().viable);
+}
+
+// THE FIX, mnlistdiff path: the tip diff for H lands before the tip body (the
+// payee cursor holds the promotion). Its cbTx goes through the same rule.
+TEST(DashCoinStateMaintainer, TipDiffChainLockRecordHeldUntilTheBodyPromotes) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    auto s = drive_cl_hold(st, m, /*arm=*/true, /*body=*/false);
+    m.on_mnlistdiff(diff_with_cl(s.h1, s.h2, static_cast<int32_t>(H), s.bal2, 0, 0x42));
+    ASSERT_EQ(st.sml_current_hash(), s.h2) << "the tip diff applied";
+    ASSERT_EQ(m.serve_tip_height(), H - 1) << "the payee cursor holds promotion";
+
+    EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H) - 1);
+    EXPECT_EQ(st.best_cl_height(), kCl1);
+    EXPECT_EQ(m.held_chain_committed_chainlock_height(), static_cast<int32_t>(H));
+    EXPECT_FALSE(st.bestcl_decline().has_value());
+
+    m.on_block_connected(s.b2, H);
+    ASSERT_EQ(m.serve_tip_height(), H) << "the body promotes";
+    EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H));
+    EXPECT_EQ(st.tip_cbtx_cl_height(), kCl2);
+    EXPECT_EQ(st.best_cl_height(), kCl2);
+    EXPECT_EQ(m.held_chain_committed_chainlock_height(), -1);
+}
+
+// A promotion publishes only the record of the block it promotes: a held
+// record for another block at the same height stays held, and the gate
+// refuses on the new tip until that block's own record arrives.
+TEST(DashCoinStateMaintainer, HeldChainLockRecordForAnotherBlockIsNotPublished) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    auto s = drive_cl_hold(st, m, /*arm=*/true);
+    ASSERT_EQ(m.held_chain_committed_chainlock_height(), static_cast<int32_t>(H));
+
+    // A competing block Y at H whose credit pool, payee cursor and SML are
+    // current, with no body folded for it.
+    const uint256 hy = raw256(0x6B);
+    st.set_credit_pool(s.bal2, hy, static_cast<int32_t>(H));
+    promote_to(st, m, hy);
+    ASSERT_EQ(m.serve_tip_height(), H) << "promoted to Y";
+
+    EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H) - 1)
+        << "block H's record (another hash) must not be published for Y";
+    EXPECT_EQ(st.best_cl_height(), kCl1);
+    EXPECT_EQ(m.held_chain_committed_chainlock_height(), static_cast<int32_t>(H))
+        << "a slot for another block is left alone";
+    const auto d = st.bestcl_decline();
+    ASSERT_TRUE(d.has_value());
+    EXPECT_EQ((*d)[0], "bestcl-tip-cbtx-stale") << "fail closed until Y's record";
+}
+
+// A diff for the serve-tip block itself is written at once: nothing is held
+// for a block at the serve tip.
+TEST(DashCoinStateMaintainer, ServeTipBlockChainLockRecordIsWrittenAtOnce) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    m.set_body_first_serve_tip(true);
+    m.set_credit_pool_publish_at_serve_tip(true);
+    st.set_require_fresh_credit_pool(true);
+    st.set_bestcl_policy(dash::coin::BestClPolicy::ConsensusExact);
+    m.on_mn_list_update(single_mn(p2pkh_script(0x30)));
+    // A block without a coinbase cbTx: the serve tip exists, no record yet.
+    BlockType b1;
+    b1.m_txs.push_back(make_spend(raw256(0x93), 0, 500000000, H - 1));
+    b1.m_txs[0].vout[0].scriptPubKey.m_data = p2pkh_script(0x30);
+    bind_block(b1);
+    const uint256 h1 = block_hash_of(b1);
+    m.on_new_tip(H - 1, h1, BITS, MTP, DASH_PUBKEY_VER, DASH_P2SH_VER,
+                 CURTIME, VERSION);
+    st.set_credit_pool(111'000'000LL, h1, static_cast<int32_t>(H) - 1);
+    m.on_block_connected(b1, H - 1);
+    ASSERT_EQ(m.serve_tip_height(), H - 1);
+    ASSERT_EQ(st.tip_cbtx_at_height(), 0);
+
+    m.on_mnlistdiff(diff_with_cl(uint256::ZERO, h1, static_cast<int32_t>(H) - 1,
+                                 111'000'000LL, 1, 0x41));
+    ASSERT_EQ(st.sml_current_hash(), h1);
+    EXPECT_EQ(m.held_chain_committed_chainlock_height(), -1)
+        << "a block at the serve tip is not held";
+    EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H) - 1);
+    EXPECT_EQ(st.best_cl_height(), kCl1);
+    EXPECT_FALSE(st.bestcl_decline().has_value());
+}
+
+// A late body of an older block is written through and leaves the held
+// record alone: the next promotion still publishes it.
+TEST(DashCoinStateMaintainer, LateOlderBodyLeavesTheHeldChainLockRecord) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    auto s = drive_cl_hold(st, m, /*arm=*/true);
+    ASSERT_EQ(m.held_chain_committed_chainlock_height(), static_cast<int32_t>(H));
+
+    auto b0 = make_paid_cl_block(H - 2, 110'000'000LL, p2pkh_script(0x30), 2, 0x40);
+    m.on_block_connected(b0, H - 2);
+    EXPECT_EQ(m.held_chain_committed_chainlock_height(), static_cast<int32_t>(H))
+        << "only a held value replaces the slot";
+    EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H) - 1)
+        << "an older block never rolls the record back";
+
+    promote_to(st, m, s.h2);
+    if (m.serve_tip_height() == H) {
+        EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H));
+        EXPECT_EQ(st.tip_cbtx_cl_height(), kCl2);
+    }
+}
+
+// The best-CL guard is evaluated at publication: a BLS-verified ChainLock
+// adopted while block H's record was held is not rolled back to the older
+// committed one.
+TEST(DashCoinStateMaintainer, PublicationDoesNotRollBackANewerVerifiedChainLock) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    auto s = drive_cl_hold(st, m, /*arm=*/true);
+    m.set_chainlock_verify_fn(
+        [](int32_t, const uint256&, const std::array<uint8_t, 96>&) { return true; });
+    std::array<uint8_t, 96> sig{};
+    sig.fill(0x55);
+    m.on_new_chainlock(static_cast<int32_t>(H), s.h2, sig);
+    ASSERT_EQ(st.best_cl_height(), static_cast<int32_t>(H));
+    ASSERT_EQ(st.best_cl_provenance(), dash::coin::ClProvenance::BlsVerified);
+
+    promote_to(st, m, s.h2);
+    ASSERT_EQ(m.serve_tip_height(), H);
+    EXPECT_EQ(st.tip_cbtx_at_height(), static_cast<int32_t>(H));
+    EXPECT_EQ(st.tip_cbtx_cl_height(), kCl2) << "the record is block H's";
+    EXPECT_EQ(st.best_cl_height(), static_cast<int32_t>(H))
+        << "the newer verified ChainLock stays the best";
+    EXPECT_EQ(st.best_cl_provenance(), dash::coin::ClProvenance::BlsVerified);
+}
+
+// Both rollback paths drop the held record beside the held credit pool.
+TEST(DashCoinStateMaintainer, ColdWipeDiscardsTheHeldChainLockRecord) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    auto s = drive_cl_hold(st, m, /*arm=*/true);
+    (void)s;
+    ASSERT_EQ(m.held_chain_committed_chainlock_height(), static_cast<int32_t>(H));
+    m.on_sml_reorg();
+    ASSERT_EQ(st.credit_pool_height(), -1) << "the cold wipe path ran";
+    EXPECT_EQ(m.held_chain_committed_chainlock_height(), -1)
+        << "a record derived on the dropped branch is not carried across";
+}
+
+TEST(DashCoinStateMaintainer, ForkPointUndoDiscardsTheHeldChainLockRecord) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    m.set_full_block_buffer(true);
+    auto s = drive_cl_hold(st, m, /*arm=*/true);
+    ASSERT_EQ(m.held_chain_committed_chainlock_height(), static_cast<int32_t>(H));
+    m.set_chain_hash_at_height_fn(
+        [&](uint32_t h) -> std::optional<uint256> {
+            if (h == H - 1) return s.h1;
+            if (h == H) return raw256(0xEE);
+            return std::nullopt;
+        });
+    m.on_sml_reorg();
+    ASSERT_EQ(st.credit_pool_height(), static_cast<int32_t>(H) - 1)
+        << "the undo path ran (fork point H-1)";
+    EXPECT_EQ(m.held_chain_committed_chainlock_height(), -1);
+}
+
+// main_dash parses both names of the switch into the one flag that reaches
+// the maintainer. Comments are stripped.
+TEST(DashCoinStateMaintainer, MainDashParsesBothNamesOfThePublicationSwitch) {
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream buf;
+    buf << in.rdbuf();
+    std::string code;
+    std::istringstream lines(buf.str());
+    for (std::string line; std::getline(lines, line);) {
+        const auto c = line.find("//");
+        code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    const auto set = code.find("embedded_creditpool_publish_at_serve_tip = true;");
+    ASSERT_NE(set, std::string::npos);
+    const auto from = set > 400 ? set - 400 : 0;
+    const std::string parse = code.substr(from, set - from);
+    EXPECT_NE(parse.find("\"--embedded-creditpool-publish-at-serve-tip\""),
+              std::string::npos);
+    EXPECT_NE(parse.find("\"--embedded-publish-at-serve-tip\""), std::string::npos)
+        << "the new name must set the same flag";
+    EXPECT_NE(code.find("maintainer->set_credit_pool_publish_at_serve_tip(\n"
+                        "            embedded_creditpool_publish_at_serve_tip);"),
+              std::string::npos)
+        << "the flag must reach the maintainer";
+}
+
 // Legacy default pinned: with body-first NOT enabled, on_new_tip promotes the
 // serve tip immediately (header-first) — byte-identical pre-split behaviour
 // for every existing posture (KATs, dashd-RPC/ZMQ tip feed with no body feed).

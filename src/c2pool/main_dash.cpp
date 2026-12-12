@@ -1368,15 +1368,18 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
              // decision. See coin/serve_staleness.hpp for why report-only was
              // chosen over a detector that can stop serving.
              bool serve_staleness_sentinel = true,
-// --embedded-creditpool-publish-at-serve-tip: publish the derived
+// --embedded-publish-at-serve-tip (alias
+             // --embedded-creditpool-publish-at-serve-tip): publish the derived
              // DIP-0027 credit pool AT THE SERVE TIP instead of at the folded
              // body height (dashd derives the pool for the block you ask
              // about -- creditpool.cpp:224 GetCreditPool(block_index), read at
-             // pindexPrev by both the template and validation paths). Removes
-             // the `creditpool-stale value=threshold+1` window that opens when
-             // the fourth-axis conjunct holds promotion. MONEY PATH: it makes
-             // the arm SERVE where it previously refused, so default false.
-             // Only meaningful on the body-first (coin-P2P daemonless) arm.
+             // pindexPrev by both the template and validation paths), and the
+             // block-committed ChainLock with it. Removes the
+             // `creditpool-stale` and `bestcl-tip-cbtx-stale`
+             // value=threshold+1 windows that open while promotion is held.
+             // MONEY PATH: it makes the arm SERVE where it previously
+             // refused, so default false. Only meaningful on the body-first
+             // (coin-P2P daemonless) arm.
              bool embedded_creditpool_publish_at_serve_tip = false,
              // --pin-splice-xcheck-arm: let the pinned txs ride a template the
              // GBT cross-check SWAPPED IN. DEFAULT OFF -- money path.
@@ -9140,18 +9143,21 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             require_fresh_mn_payee,
             maintainer->body_first_serve_tip());
         // PR-5 publication height (default OFF; money path). With body-first
-        // on, the credit pool derived for a block ABOVE the serve tip is held
-        // and published atomically with the promotion that makes that block
-        // the serve tip -- so the pool the template is built from is the pool
-        // at the block it builds ON, which is what dashd does by construction
-        // (GetCreditPool(pindexPrev)).
+        // on, the credit pool and the block-committed ChainLock derived for a
+        // block ABOVE the serve tip are held and published atomically with
+        // the promotion that makes that block the serve tip -- so the values
+        // the template is built and judged from are those at the block it
+        // builds ON, which is what dashd does by construction (both derived
+        // at pindexPrev).
         maintainer->set_credit_pool_publish_at_serve_tip(
             embedded_creditpool_publish_at_serve_tip);
-        std::cout << "[run] embedded credit-pool publication height: "
+        std::cout << "[run] embedded credit-pool and committed-ChainLock"
+                     " publication height: "
                   << (embedded_creditpool_publish_at_serve_tip
-                          ? "SERVE TIP (--embedded-creditpool-publish-at-serve-tip)"
-                          : "body height (default; creditpool-stale windows "
-                            "possible while promotion is held)")
+                          ? "SERVE TIP (--embedded-publish-at-serve-tip)"
+                          : "block height (default; creditpool-stale and "
+                            "bestcl-tip-cbtx-stale windows possible while "
+                            "promotion is held)")
                   << "\n";
         maintainer->set_full_block_buffer(true);
         maintainer->set_chain_hash_at_height_fn(
@@ -13709,11 +13715,13 @@ int main(int argc, char** argv)
     // exactly --embedded-include-v24-provider-txs=false; any other value is an
     // unknown argument and the node refuses to start.
     bool embedded_include_v24_provider_txs = true;
-    // --embedded-creditpool-publish-at-serve-tip: publish the derived credit
-    // pool AT THE SERVE TIP rather than at the folded body height (PR-5,
-    // dashd GetCreditPool(pindexPrev) parity). MONEY PATH -> default OFF: it
-    // makes the body-first arm SERVE serve-tip-based work in windows where it
-    // currently refuses with `creditpool-stale`.
+    // --embedded-publish-at-serve-tip (alias
+    // --embedded-creditpool-publish-at-serve-tip): publish the derived credit
+    // pool and the block-committed ChainLock AT THE SERVE TIP rather than at
+    // the folded block's height (PR-5, dashd derives both at pindexPrev).
+    // MONEY PATH -> default OFF: it makes the body-first arm SERVE
+    // serve-tip-based work in windows where it currently refuses with
+    // `creditpool-stale` or `bestcl-tip-cbtx-stale`.
     bool embedded_creditpool_publish_at_serve_tip = false;
     std::string pin_local_tx_hex_path;
     bool pin_splice_xcheck_arm = false;
@@ -14089,7 +14097,8 @@ int main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--embedded-peer-latency-score=false") == 0)
             dash::coin::set_peer_latency_score_enabled(false);  // PR-1: explicit OFF
         else if (std::strcmp(argv[i],
-                             "--embedded-creditpool-publish-at-serve-tip") == 0)
+                             "--embedded-creditpool-publish-at-serve-tip") == 0
+                 || std::strcmp(argv[i], "--embedded-publish-at-serve-tip") == 0)
             embedded_creditpool_publish_at_serve_tip = true;
         else if (std::strcmp(argv[i], "--dash-v24-activation-height") == 0 && i + 1 < argc) {
             // Validated against the network in run_node (window boundary).
