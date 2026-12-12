@@ -131,6 +131,21 @@ static_assert(dash_superblock_cycle(false, false) == 16616);
 static_assert(dash_superblock_cycle(true, false) == 24);
 static_assert(dash_superblock_cycle(true, true) == 10);
 
+/// dashcore nSuperblockStartBlock of a network (chainparams.cpp: mainnet
+/// 614820, testnet 4200, regtest 1500): no superblock below it
+/// (CSuperblock::IsValidBlockHeight). Regtest is decided first, as above.
+inline constexpr int DASH_SUPERBLOCK_START_MAINNET = 614'820;
+inline constexpr int DASH_SUPERBLOCK_START_TESTNET = 4'200;
+inline constexpr int DASH_SUPERBLOCK_START_REGTEST = 1'500;
+inline constexpr int dash_superblock_start_block(bool testnet, bool regtest)
+{
+    return regtest ? DASH_SUPERBLOCK_START_REGTEST
+                   : (testnet ? DASH_SUPERBLOCK_START_TESTNET : DASH_SUPERBLOCK_START_MAINNET);
+}
+static_assert(dash_superblock_start_block(false, false) == 614'820);
+static_assert(dash_superblock_start_block(true, false) == 4'200);
+static_assert(dash_superblock_start_block(true, true) == 1'500);
+
 /// True if `height` is a superblock height (treasury budget payout).
 inline bool is_superblock_height(uint32_t height,
                                  int cycle = DASH_SUPERBLOCK_CYCLE_MAINNET)
