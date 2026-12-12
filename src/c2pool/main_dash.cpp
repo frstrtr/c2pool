@@ -5268,11 +5268,12 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
              mint_embed_blob, &stratum_server](
                 const uint256& prev_share_hash,
                 const std::vector<unsigned char>& payout_script,
-                const dash::coin::DashWorkData& wd)
+                const dash::coin::DashWorkData& wd,
+                const std::optional<double>& login_share_diff)
                 -> std::optional<dash::stratum::DASHWorkSource::ProducerJob>
             {
                 const auto now = std::chrono::steady_clock::now();
-                const ProducerJobKey key{prev_share_hash, payout_script};
+                const ProducerJobKey key{prev_share_hash, payout_script, login_share_diff};
 
                 // Cache hit: same sharechain tip, same coin template, fresh.
                 //
@@ -5406,6 +5407,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // cap is inert and the desired target is bit-identical to the
                 // previous params.max_target behaviour.
                 //
+                // A login "/N" (login_share_diff) replaces the cap: the desired
+                // target is difficulty_to_target(N) whatever the rate
+                // (work.py:312, dash::mint::desired_share_target).
+                //
                 // Lock note: get_local_addr_rates() takes only StratumServer's
                 // RateMonitor/cache LEAF mutexes (no sessions_mutex_, no
                 // m_work_mutex), so no new lock-order edge is introduced on the
@@ -5431,26 +5436,32 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     static_cast<uint32_t>(std::time(nullptr)), share_nonce,
                     identity->donation_u16,
                     /*coinbase_text=*/dash::SharechainConfig::coinbase_text(mint_params.is_testnet),
-                    local_hash_rate, mint_embed_blob);
+                    local_hash_rate, mint_embed_blob, login_share_diff);
                 if (!built)
                     return std::nullopt;
 
                 {
                     // Observability for the consensus-visible target choice:
-                    // what the cap asked for vs what the chain band allowed.
+                    // what the cap (or the login's "/N") asked for vs what the
+                    // chain band allowed, and which of them set the bits.
                     static int cap_log = 0;
                     if (cap_log++ % 50 == 0) {
-                        const uint256 desired = dash::mint::desired_share_target(
-                            mint_params, local_hash_rate);
+                        const uint256& desired = built->frozen.desired_target;
+                        std::ostringstream login_diff_txt;   // %g-style: "/1e-07" stays 1e-07
+                        if (login_share_diff)
+                            login_diff_txt << " login_share_diff=" << *login_share_diff;
                         LOG_INFO << "[MINT-CAP] local_hr=" << local_hash_rate
-                                 << " H/s desired="
+                                 << " H/s" << login_diff_txt.str()
+                                 << " desired="
                                  << desired.GetHex().substr(0, 16)
                                  << " -> share_bits=0x" << std::hex
                                  << built->job.share_bits << " max_bits=0x"
                                  << built->job.share_max_bits << std::dec
                                  << " share_diff="
                                  << chain::target_to_difficulty(
-                                        chain::bits_to_target(built->job.share_bits));
+                                        chain::bits_to_target(built->job.share_bits))
+                                 << " bound="
+                                 << dash::mint::mint_cap_binding(desired, built->job.share_bits);
                     }
                 }
 

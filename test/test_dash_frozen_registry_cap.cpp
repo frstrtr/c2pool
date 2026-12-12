@@ -403,7 +403,7 @@ TEST(DashFrozenJobRegistryCap, GaugeReturnsToBaseline)
             build->frozen   = job_with(tx.hex(), 100);
             build->job.ref_hash = key(i);
             reg.put(key(i), build->frozen, tip(1), share(static_cast<unsigned char>(1 + i / 5)));
-            cache.store({share(static_cast<unsigned char>(i)), {0x76}}, build, tip(1), 100, clk.t);
+            cache.store({share(static_cast<unsigned char>(i)), {0x76}, std::nullopt}, build, tip(1), 100, clk.t);
         }
     }
     EXPECT_GT(dash::coin::live_template_hex_chars(), baseline);
@@ -417,7 +417,7 @@ TEST(DashFrozenJobRegistryCap, GaugeReturnsToBaseline)
     EXPECT_EQ(s.bytes, dash::mint::frozen_entry_bytes(job_with(nullptr, 0)));
     EXPECT_GT(dash::coin::live_template_hex_chars(), baseline) << "the job cache still holds them";
 
-    (void)cache.find({uint256(), {}}, wd, clk.t);   // any call sweeps
+    (void)cache.find({uint256(), {}, std::nullopt}, wd, clk.t);   // any call sweeps
     EXPECT_EQ(cache.size(), 0u);
     EXPECT_EQ(dash::coin::live_template_hex_chars(), baseline);
 }
@@ -545,7 +545,7 @@ TEST(DashProducerJobCache, SweepsByAgeAtAnySize)
     auto build = std::make_shared<dash::mint::ProducerJobBuild>();
     build->frozen.payment_amount    = 7;
     build->frozen.desired_tx_hashes = {key(77)};
-    const ProducerJobCache::Key a{share(1), {0x01}}, b{share(2), {0x02}};
+    const ProducerJobCache::Key a{share(1), {0x01}, std::nullopt}, b{share(2), {0x02}, std::nullopt};
     cache.store(a, build, tip(1), 50, t0);
     cache.store(b, build, tip(1), 50, t0);
 
@@ -559,12 +559,43 @@ TEST(DashProducerJobCache, SweepsByAgeAtAnySize)
 
     cache.store(a, build, tip(1), 50, t0);
     cache.store(b, build, tip(1), 50, t0 + 1s);
-    (void)cache.find({share(3), {}}, wd, t0 + 60s);
+    (void)cache.find({share(3), {}, std::nullopt}, wd, t0 + 60s);
     EXPECT_EQ(cache.size(), 2u) << "60 s old is kept";
-    (void)cache.find({share(3), {}}, wd, t0 + 61s);
+    (void)cache.find({share(3), {}, std::nullopt}, wd, t0 + 61s);
     EXPECT_EQ(cache.size(), 1u) << "older than 60 s is swept at size 2";
-    (void)cache.find({share(3), {}}, wd, t0 + 62s);
+    (void)cache.find({share(3), {}, std::nullopt}, wd, t0 + 62s);
     EXPECT_EQ(cache.size(), 0u);
+}
+
+// #865: the login's "/N" sets a job's share target, so it is part of the cache
+// key: one payout on one tip with "/512", with "/1024" and without "/N" are
+// three jobs, and none is served for another.
+TEST(DashProducerJobCache, LoginShareDifficultyIsPartOfTheKey)
+{
+    using dash::mint::ProducerJobCache;
+    ProducerJobCache cache;
+    const auto t0 = std::chrono::steady_clock::time_point{} + std::chrono::hours(1);
+    dash::coin::DashWorkData wd;
+    wd.m_previous_block = tip(1);
+    wd.m_height         = 50;
+    wd.m_payment_amount = 7;
+    wd.m_tx_hashes      = {key(77)};
+    auto build = std::make_shared<dash::mint::ProducerJobBuild>();
+    build->frozen.payment_amount    = 7;
+    build->frozen.desired_tx_hashes = {key(77)};
+    const ProducerJobCache::Key with512{share(1), {0x01}, 512.0};
+    const ProducerJobCache::Key with1024{share(1), {0x01}, 1024.0};
+    const ProducerJobCache::Key none{share(1), {0x01}, std::nullopt};
+
+    cache.store(with512, build, tip(1), 50, t0);
+    EXPECT_EQ(cache.find(none, wd, t0 + 1s).outcome, ProducerJobCache::Outcome::miss)
+        << "a job asked with \"/512\" is not served to a login without \"/N\"";
+    EXPECT_EQ(cache.find(with1024, wd, t0 + 1s).outcome, ProducerJobCache::Outcome::miss);
+    EXPECT_EQ(cache.find(with512, wd, t0 + 1s).outcome, ProducerJobCache::Outcome::hit);
+
+    cache.store(none, build, tip(1), 50, t0);
+    cache.store(with1024, build, tip(1), 50, t0);
+    EXPECT_EQ(cache.size(), 3u);
 }
 
 // ── Second pass: brake release, interleaving, reorg back, late session,

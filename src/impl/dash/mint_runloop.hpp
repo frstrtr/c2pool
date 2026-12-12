@@ -87,12 +87,16 @@ namespace dash::mint {
 // producer walks are backward from prev_share_hash and therefore deterministic
 // even if the chain has since grown).
 //
-// desired_target policy: the ORACLE per-miner modulation (work.py:308-312),
-// Cap 1 only — the 1.67% pool-share cap:
+// desired_target policy: the ORACLE per-miner modulation (frstrtr/p2pool-dash
+// @7a872265 work.py:312-317), Cap 1 only — the 1.67% pool-share cap — and
+// only when the miner's login gave no share difficulty:
 //
-//   desired = 2**256-1
-//   desired = min(desired, average_attempts_to_target(
-//                              local_hash_rate * SHARE_PERIOD / 0.0167))
+//   if desired_share_target is None:                  <- no login "/N"
+//       desired = 2**256-1
+//       desired = min(desired, average_attempts_to_target(
+//                                  local_hash_rate * SHARE_PERIOD / 0.0167))
+//   else:
+//       desired = difficulty_to_target(N)             <- work.py:205-207, "/N"
 //   desired = min(desired, params.max_target)      <- c2pool ceiling, unchanged
 //
 // and then generate_prospective_share_info -> compute_share_target clips it
@@ -107,10 +111,11 @@ namespace dash::mint {
 // behaviour (max_target >= pre_target3 always clips to pre_target3 -- the
 // pool's current share target).
 //
-// Cap 2 (the dust-threshold EASE, work.py:317-326) is deliberately NOT wired
-// here: it needs a pool-attempts-per-second estimate at job time and only ever
-// makes the target EASIER, i.e. it cannot mitigate the over-minting this cap
-// addresses. work_target.hpp carries it for the later port.
+// Cap 2 (the dust-threshold EASE, work.py:321-330, under the same `is None`
+// gate) is deliberately NOT wired here: it needs a pool-attempts-per-second
+// estimate at job time and only ever makes the target EASIER, i.e. it cannot
+// mitigate the over-minting this cap addresses. work_target.hpp carries it for
+// the later port.
 //
 // Per-miner pseudoshare (vardiff) difficulty stays a session concern and is
 // untouched; the share target the mint gate enforces is the modulated one.
@@ -125,18 +130,47 @@ struct ProducerJobBuild
 // the c2pool max_target ceiling so the local_hash_rate == 0 path reproduces the
 // pre-cap value EXACTLY. compute_share_target applies the [pre_target3//30,
 // pre_target3] band afterwards; nothing here can escape it.
+//
+// `share_difficulty` is the login's "/N" (IWorkSource::
+// build_connection_coinbase_for desired_share_difficulty), in the oracle's
+// units (difficulty 1 = 0x00000000ffff0000...). With one, the desired target is
+// chain::difficulty_to_target(N) whatever the rate: Cap 1 is not applied
+// (work.py:312, `if desired_share_target is None`). An N whose python
+// difficulty_to_target raises (below ~1e-241: chain::difficulty_to_target has
+// no value) sets no target there (work.py:206-210): Cap 1 applies.
 inline uint256 desired_share_target(const core::CoinParams& params,
-                                    double local_hash_rate)
+                                    double local_hash_rate,
+                                    const std::optional<double>& share_difficulty = std::nullopt)
 {
-    dash::stratum::WorkTargetInputs wt;
-    wt.local_hash_rate = local_hash_rate;
-    wt.share_period    = static_cast<uint32_t>(params.share_period);
-    wt.dust_gate       = false;   // Cap 2 not wired (see the note above)
+    std::optional<uint256> login_target;
+    if (share_difficulty)
+        login_target = chain::difficulty_to_target(*share_difficulty);
 
-    uint256 desired = dash::stratum::modulate_desired_share_target(wt);
+    uint256 desired;
+    if (login_target) {
+        desired = *login_target;
+    } else {
+        dash::stratum::WorkTargetInputs wt;
+        wt.local_hash_rate = local_hash_rate;
+        wt.share_period    = static_cast<uint32_t>(params.share_period);
+        wt.dust_gate       = false;   // Cap 2 not wired (see the note above)
+        desired = dash::stratum::modulate_desired_share_target(wt);
+    }
     if (params.max_target < desired)
         desired = params.max_target;
     return desired;
+}
+
+// mint_cap_binding — which bound set a producer job's committed share bits
+// ([MINT-CAP] log): "desired" when the bits are the desired target's own
+// (from_target_upper_bound(desired) == share_bits), else the band edge the
+// clip moved it to: "band-easy" (desired easier than the pool target,
+// pre_target3) or "band-hard" (desired harder than pre_target3//30).
+inline const char* mint_cap_binding(const uint256& desired, uint32_t share_bits)
+{
+    if (chain::target_to_bits_upper_bound(desired) == share_bits)
+        return "desired";
+    return chain::bits_to_target(share_bits) < desired ? "band-easy" : "band-hard";
 }
 
 // shared_template_bodies — ONE body vector per template, shared by every frozen
@@ -211,7 +245,8 @@ inline std::optional<ProducerJobBuild> build_producer_job(
     uint16_t donation,
     const std::string& coinbase_text,
     double local_hash_rate = 0.0,
-    const std::vector<unsigned char>& message_data = {})
+    const std::vector<unsigned char>& message_data = {},
+    const std::optional<double>& share_difficulty = std::nullopt)   // the login's "/N"
 {
     const bool v36 = core::version_gate::is_v36_active(params.current_share_version);
     if (v36 && wd.m_tx_data_hex.size() != wd.m_tx_hashes.size()) {
@@ -270,7 +305,7 @@ inline std::optional<ProducerJobBuild> build_producer_job(
     }
     pin.desired_tx_hashes  = wd.m_tx_hashes;
     pin.desired_timestamp  = desired_timestamp;
-    pin.desired_target     = desired_share_target(params, local_hash_rate);
+    pin.desired_target     = desired_share_target(params, local_hash_rate, share_difficulty);
     if (v36)
         pin.message_data   = message_data;           // v16 has no message_data field
 
@@ -1609,10 +1644,13 @@ frozen_job_for_mint(FrozenJobRegistry& registry, const uint256& ref_hash,
 
 // ── ProducerJobCache ────────────────────────────────────────────────────────
 //
-// The run-loop's per-(prev share, payout) producer job cache: sessions
-// re-notify often, and a fresh random share nonce per notify would make every
-// job's bytes unique, defeating the session's payload reuse and churning the
-// registry. A hit serves the SAME job (and re-puts its ref).
+// The run-loop's per-(prev share, payout, login "/N") producer job cache:
+// sessions re-notify often, and a fresh random share nonce per notify would
+// make every job's bytes unique, defeating the session's payload reuse and
+// churning the registry. A hit serves the SAME job (and re-puts its ref). The
+// login's "/N" is part of the key: it sets the job's share target
+// (desired_share_target), so two logins of one payout with different "/N" (or
+// one with and one without) never share a job.
 //
 // A hit needs the same coin tip, height, payment amount, TX SET and CbTx
 // payload, and an entry younger than 30 s. "Same coin template" MUST mean the
@@ -1633,7 +1671,26 @@ frozen_job_for_mint(FrozenJobRegistry& registry, const uint256& ref_hash,
 class ProducerJobCache
 {
 public:
-    using Key       = std::pair<uint256, std::vector<unsigned char>>;   // (prev share, payout script)
+    struct Key
+    {
+        uint256                    prev_share;
+        std::vector<unsigned char> payout_script;
+        std::optional<double>      share_difficulty;   ///< the login's "/N" (none: no "/N")
+
+        // All three, always: a key built without the job's "/N" would serve a
+        // "/N" job to a login without one (and back).
+        Key(const uint256& prev, std::vector<unsigned char> script,
+            const std::optional<double>& share_diff)
+            : prev_share(prev), payout_script(std::move(script)), share_difficulty(share_diff)
+        {
+        }
+
+        bool operator<(const Key& o) const
+        {
+            return std::tie(prev_share, payout_script, share_difficulty) <
+                   std::tie(o.prev_share, o.payout_script, o.share_difficulty);
+        }
+    };
     using TimePoint = std::chrono::steady_clock::time_point;
     static constexpr std::chrono::seconds kHitTtl{30};
     static constexpr std::chrono::seconds kSweepAge{60};

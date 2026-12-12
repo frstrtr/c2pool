@@ -236,10 +236,16 @@ public:
     /// Returns nullopt when no producer job can be built right now (tracker
     /// busy, non-P2PKH payout, no template) — the coinbase then degrades to
     /// the non-producer path (block-valid, mint declines fail-closed).
+    /// `desired_share_difficulty` is the connection login's "/N"
+    /// (build_connection_coinbase_for; none: no "/N" or the plain
+    /// build_connection_coinbase): the job's share target is
+    /// difficulty_to_target(N) in place of the per-miner cap
+    /// (dash::mint::desired_share_target).
     using ProducerJobFn = std::function<std::optional<ProducerJob>(
         const uint256& prev_share_hash,
         const std::vector<unsigned char>& payout_script,
-        const coin::DashWorkData& wd)>;
+        const coin::DashWorkData& wd,
+        const std::optional<double>& desired_share_difficulty)>;
 
     /// Construct the DASH work source. Holds a NON-OWNING reference to the
     /// node-held coin-state (the embedded arm) and captures the REQUIRED dashd
@@ -328,6 +334,21 @@ public:
         const std::string& extranonce1_hex,
         const std::vector<unsigned char>& payout_script,
         const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs) const override;
+    // The same, for a stratum connection: `desired_share_difficulty` (the
+    // login's "/N") reaches the producer job (ProducerJobFn), whose share
+    // target is difficulty_to_target(N) in place of the per-miner cap, as
+    // p2pool-dash get_work takes it, clipped into the chain's band. The login
+    // key and share_donation are not used: DASH keeps the base
+    // decide_job_payout, so the job's payout is the login's own and the cap
+    // reads its rate, and no job carries a donation of its own.
+    core::stratum::CoinbaseResult       build_connection_coinbase_for(
+        const core::stratum::PayoutKey& login_key,
+        const uint256& prev_share_hash,
+        const std::string& extranonce1_hex,
+        const std::vector<unsigned char>& payout_script,
+        const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs,
+        const std::optional<uint16_t>& share_donation = std::nullopt,
+        const std::optional<double>& desired_share_difficulty = std::nullopt) const override;
 
     // ── IWorkSource: share submission (the hot path) ─────────────────────
     nlohmann::json mining_submit(
@@ -755,6 +776,15 @@ public:
     nlohmann::json embedded_template_json() const;
 
 private:
+    /// build_connection_coinbase / build_connection_coinbase_for: the
+    /// per-connection coinbase over the cached template, the producer job
+    /// asked for with `desired_share_difficulty` (the login's "/N"; none
+    /// from the plain build_connection_coinbase).
+    core::stratum::CoinbaseResult serve_connection_coinbase(
+        const uint256& prev_share_hash,
+        const std::vector<unsigned char>& payout_script,
+        const std::optional<double>& desired_share_difficulty) const;
+
     /// Template cache resolve: return the cached DashWorkData snapshot when it
     /// is still fresh (same work_generation AND younger than the staleness
     /// TTL), else re-source it through the embedded/fallback selector

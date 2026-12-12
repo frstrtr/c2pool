@@ -186,7 +186,8 @@ struct Source {
 // A deterministic producer job (the run-loop's mint path), so the producer
 // branch of build_connection_coinbase is served too.
 std::optional<DASHWorkSource::ProducerJob> stub_producer_job(
-    const uint256& prev_share, const std::vector<unsigned char>& script, const DashWorkData& wd)
+    const uint256& prev_share, const std::vector<unsigned char>& script, const DashWorkData& wd,
+    const std::optional<double>& /*desired_share_difficulty*/ = std::nullopt)
 {
     DASHWorkSource::ProducerJob pj;
     pj.gentx_bytes = {0x01, 0x00, 0x00, 0x00};
@@ -350,10 +351,20 @@ public:
         const std::vector<unsigned char>& script,
         const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged) const override
     {
-        auto r = DASHWorkSource::build_connection_coinbase(prev_share, en1, script, merged);
-        std::lock_guard<std::mutex> lk(mu_);
-        built_.push_back(Built{script, r.snapshot.height, r.snapshot.tx_data});
-        return r;
+        return record(script, DASHWorkSource::build_connection_coinbase(prev_share, en1, script, merged));
+    }
+
+    // The entry a stratum session's job comes through.
+    core::stratum::CoinbaseResult build_connection_coinbase_for(
+        const core::stratum::PayoutKey& login_key, const uint256& prev_share, const std::string& en1,
+        const std::vector<unsigned char>& script,
+        const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged,
+        const std::optional<uint16_t>& share_donation = std::nullopt,
+        const std::optional<double>& desired_share_difficulty = std::nullopt) const override
+    {
+        return record(script, DASHWorkSource::build_connection_coinbase_for(
+                                  login_key, prev_share, en1, script, merged, share_donation,
+                                  desired_share_difficulty));
     }
 
     std::vector<Built> built() const
@@ -363,6 +374,14 @@ public:
     }
 
 private:
+    core::stratum::CoinbaseResult record(const std::vector<unsigned char>& script,
+                                         core::stratum::CoinbaseResult r) const
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        built_.push_back(Built{script, r.snapshot.height, r.snapshot.tx_data});
+        return r;
+    }
+
     mutable std::mutex mu_;
     mutable std::vector<Built> built_;
 };
@@ -1092,7 +1111,7 @@ TEST(DashP5SharedTxHex, StoreBetweenCachedWorkAndFreezeKeepsBodiesWithBranches)
     (void)serve_once(ws);
     bool stored_mid_serve = false;
     ws.set_producer_job_fn([&](const uint256& prev, const std::vector<unsigned char>& script,
-                               const DashWorkData& wd) {
+                               const DashWorkData& wd, const std::optional<double>&) {
         if (!stored_mid_serve) {
             stored_mid_serve = true;
             src.set(tmpl_C());
