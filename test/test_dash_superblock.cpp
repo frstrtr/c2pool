@@ -1026,15 +1026,15 @@ TEST(DashSuperblock, GovSyncStatusCompletenessDetermination) {
     s.note_govsync_answered("peerB", t0 + 7);
     EXPECT_FALSE(s.is_complete(t0 + 30)) << "not settled (60s floor since first req)";
 
-    // Settled, but an object just arrived => not quiesced.
-    s.note_object_arrival(t0 + 61);
-    EXPECT_FALSE(s.is_complete(t0 + 70)) << "recent object arrival re-arms quiescence";
+    // Settled, but an object was just accepted => not quiesced.
+    s.note_accepted(t0 + 61);
+    EXPECT_FALSE(s.is_complete(t0 + 70)) << "a recently accepted object re-arms quiescence";
 
     // Settled AND quiesced (>=30s since last activity) AND >=2 peers => COMPLETE.
     EXPECT_TRUE(s.is_complete(t0 + 61 + 30));
 
-    // A fresh vote arrival re-opens the sync (mid-stream again) => INCOMPLETE.
-    s.note_vote_arrival(t0 + 200);
+    // A freshly accepted vote re-opens the sync (mid-stream again) => INCOMPLETE.
+    s.note_accepted(t0 + 200);
     EXPECT_FALSE(s.is_complete(t0 + 210));
     EXPECT_TRUE(s.is_complete(t0 + 200 + 30)) << "quiesces again after the vote";
 
@@ -1109,11 +1109,33 @@ TEST(DashSuperblock, MaintainerGovSyncCompleteGatesServe) {
     ASSERT_EQ(e.superblock_payments.size(), 1u);
     EXPECT_EQ(e.superblock_payments[0].script, kScriptYeRZ);
 
-    // A late govobject arrival re-opens the sync => refuse again (proves the
-    // reception path re-arms the production predicate).
-    m.on_govobject(hash_of(99), GOVERNANCE_OBJECT_TRIGGER, {});
+    // A verified trigger (the next cycle's) is accepted and stored: the stream
+    // is delivering again, so the production predicate re-opens and the height
+    // refuses with govsync-incomplete until the view quiesces again.
+    m.set_object_verifier([](const CoinStateMaintainer::GovObjectContext&) {
+        return CoinStateMaintainer::GovSigCheck::Valid;
+    });
+    m.on_govobject(hash_of(98), GOVERNANCE_OBJECT_TRIGGER,
+                   plain_bytes(trigger_json(static_cast<int>(SBH) + 24,
+                                            "yeRZBWYfeNE4yVUHV4ZLs83Ppn9aMRH57A",
+                                            "5.0", kPropHash)));
+    ASSERT_TRUE(m.gov_store().has_trigger(hash_of(98)));
+    EXPECT_FALSE(m.gov_sync_complete()) << "an accepted trigger must re-arm R5";
     EXPECT_FALSE(st.make_embedded_work_inputs().viable())
-        << "a fresh govobject re-arms quiescence => mid-sync => refuse";
+        << "an accepted item re-opens the view => refuse";
+    EXPECT_EQ(st.describe_decline().value, "govsync-incomplete");
+    now += 30;
+    ASSERT_TRUE(st.make_embedded_work_inputs().viable()) << "quiesced again => serve";
+
+    // A late unverifiable govobject re-arms nothing (only accepted objects
+    // do), but the held record blocks the height => refuse.
+    m.set_object_verifier([](const CoinStateMaintainer::GovObjectContext&) {
+        return CoinStateMaintainer::GovSigCheck::CannotVerify;
+    });
+    m.on_govobject(hash_of(99), GOVERNANCE_OBJECT_TRIGGER, {});
+    EXPECT_TRUE(m.gov_sync_complete()) << "an unverifiable object must not re-arm R5";
+    EXPECT_FALSE(st.make_embedded_work_inputs().viable())
+        << "a held unverifiable trigger blocks the superblock height => refuse";
 }
 
 // ── 9. R6: superblock desync cross-check ────────────────────────────────────
@@ -2468,4 +2490,211 @@ TEST(DashSuperblockTriState, HeldRecordWithOrphanYesBecomesOrphanYesParentMEDC) 
     });
     m.on_govobject(trig_obj(99, trig_plain(static_cast<int32_t>(SBH))));
     EXPECT_EQ(m.gov_store().outstanding_kind(hash_of(99)), GovOutstandingKind::OrphanYesVote);
+}
+
+// ── Dash Core 24.0.6 parity: only ACCEPTED items re-arm govsync quiescence,
+//    and a sync stage ends once it has run for more than 10 x quiesce ─────────
+// Dash Core bumps nTimeLastBumped only for an object it stored
+// (governance.cpp:372) or a vote ProcessVote accepted (net_governance.cpp:246),
+// and 24.0.6 ends the governance stage once GetTime() - GetAssetStartTime() >
+// MASTERNODE_SYNC_GOVERNANCE_MAX_DURATION (10 x 30 s, node/sync_manager.cpp:
+// 248-250). Our own govsync request to a peer, and that peer's first answer
+// to it, re-arm as well. Every rig below: two peers asked and answered at t0,
+// settle 60 s, quiesce 30 s, one stored trigger for votes to land on.
+namespace {
+
+constexpr int64_t kGsT0 = 1'700'000'000;
+
+struct GovSyncRig {
+    NodeCoinState st;
+    CoinStateMaintainer m{st};
+    int64_t now{kGsT0};
+    uint64_t next_vote{0};
+
+    GovSyncRig() {
+        m.set_now_fn([this]() { return now; });
+        m.set_gov_sync_params(/*min_peers=*/2, /*settle=*/60, /*quiesce=*/30);
+        m.set_gov_params(/*testnet=*/true, DASH_GOV_MIN_QUORUM_TESTNET);
+        m.note_govsync_requested("peerA");
+        m.note_govsync_requested("peerB");
+        m.note_govsync_answered("peerA");
+        m.note_govsync_answered("peerB");
+        EXPECT_TRUE(m.gov_store().add_trigger(mk_trig(500, TSH)));
+    }
+    // A funding vote on the stored trigger from masternode `key` with vote
+    // time `vote_time`, delivered at t0 + t under a new vote hash.
+    void vote_from(const std::string& key, int64_t t, int64_t vote_time,
+                   int32_t outcome = VOTE_OUTCOME_YES) {
+        now = kGsT0 + t;
+        auto v = fund_vote(hash_of(500), outcome, vote_time);
+        v.vote_id = hash_of(60000 + next_vote);
+        ++next_vote;
+        m.on_govvote(v, key);
+    }
+    // A NEW funding vote from a new masternode, delivered at t0 + t.
+    void vote_at(int64_t t) { vote_from("mn-" + std::to_string(next_vote), t, kGsT0 + t); }
+    bool complete_at(int64_t t) const { return m.gov_sync_status().is_complete(kGsT0 + t); }
+};
+
+} // namespace
+
+// A peer that keeps sending new votes we cannot verify never holds the view
+// open: unverifiable votes are counted, never re-arm.
+TEST(DashSuperblockTriState, UnverifiableVotesDoNotReArmGovSync) {
+    GovSyncRig r;
+    r.m.set_vote_check([](const CoinStateMaintainer::GovVoteContext&) {
+        return CoinStateMaintainer::GovSigCheck::CannotVerify;
+    });
+    int64_t first_open = 0;   // first settled t at which the view read open
+    for (int64_t t = 10; t <= 400; t += 10) {
+        r.vote_at(t);
+        if (t >= 60 && first_open == 0 && !r.complete_at(t)) first_open = t;
+    }
+    EXPECT_TRUE(r.complete_at(400))
+        << "an unverifiable vote every 10 s kept is_complete(t0+400) false";
+    EXPECT_EQ(first_open, 0) << "an unverifiable vote re-armed quiescence at t0+" << first_open;
+    EXPECT_TRUE(r.m.gov_sync_complete());
+    EXPECT_EQ(r.m.gov_sync_status().vote_count(), 40u) << "arrivals are still counted";
+    EXPECT_EQ(r.m.gov_unverifiable_votes(), 40u);
+}
+
+// Objects re-arm only when a trigger is verified and stored. New proposals
+// and not-yet-verifiable triggers are counted and held, never re-arm.
+TEST(DashSuperblockTriState, OnlyStoredTriggersReArmGovSync) {
+    using Sig = CoinStateMaintainer::GovSigCheck;
+    GovSyncRig r;
+    Sig answer = Sig::CannotVerify;
+    r.m.set_object_verifier([&answer](const CoinStateMaintainer::GovObjectContext&) {
+        return answer;
+    });
+    for (uint64_t t = 10; t <= 150; t += 10) {
+        r.now = kGsT0 + static_cast<int64_t>(t);
+        r.m.on_govobject(trig_obj(700 + t, trig_plain(TSH + 24)));
+        r.m.on_govobject(hash_of(900 + t), GOVERNANCE_OBJECT_PROPOSAL, plain_bytes("{}"));
+    }
+    EXPECT_EQ(r.m.gov_sync_status().object_count(), 30u);
+    EXPECT_EQ(r.m.gov_pending_objects(), 15u);
+    EXPECT_TRUE(r.complete_at(150)) << "unverifiable triggers / proposals re-armed quiescence";
+    // A verified trigger is stored and re-arms for one quiesce window.
+    answer = Sig::Valid;
+    r.now = kGsT0 + 160;
+    r.m.on_govobject(trig_obj(860, trig_plain(TSH + 48)));
+    ASSERT_TRUE(r.m.gov_store().has_trigger(hash_of(860)));
+    EXPECT_FALSE(r.complete_at(170)) << "a stored trigger must re-arm quiescence";
+    EXPECT_FALSE(r.complete_at(189));
+    EXPECT_TRUE(r.complete_at(190));
+}
+
+// Accepted votes re-arm before the stage cap; the stage ends once it has run
+// for MORE than 10 x quiesce (300 s) from its start, even while accepted
+// votes keep arriving; an accepted vote after a quiet period opens a new
+// stage. The answered-peer floor still holds past the cap.
+TEST(DashSuperblockTriState, AcceptedVotesReArmGovSyncUntilTheStageCap) {
+    GovSyncRig r;
+    r.m.set_vote_verifier([](const CoinStateMaintainer::GovVoteContext&) { return true; });
+    for (int64_t t = 10; t <= 300; t += 10) {
+        r.vote_at(t);
+        ASSERT_FALSE(r.complete_at(t)) << "an accepted vote at t0+" << t << " did not re-arm";
+    }
+    EXPECT_FALSE(r.complete_at(300)) << "the cap is strict: exactly 300 s is not past it";
+    EXPECT_TRUE(r.complete_at(301)) << "past 10 x quiesce since the stage began, the stage ends";
+    for (int64_t t = 310; t <= 400; t += 10) {
+        r.vote_at(t);
+        ASSERT_TRUE(r.complete_at(t)) << "accepted votes held the stage open past the cap (t0+"
+                                      << t << ")";
+    }
+    EXPECT_TRUE(r.m.gov_sync_complete());
+    // A quiet period, then a new accepted vote: a new stage, re-armed.
+    EXPECT_TRUE(r.complete_at(500));
+    r.vote_at(500);
+    EXPECT_FALSE(r.complete_at(500));
+    EXPECT_FALSE(r.complete_at(529));
+    EXPECT_TRUE(r.complete_at(530));
+    // The answered-peer floor holds past the cap.
+    r.m.note_govsync_unanswered("peerB");
+    EXPECT_FALSE(r.complete_at(1000)) << "past the cap, one answered peer is still under-covered";
+}
+
+// A valid vote the store drops (older than the masternode's stored vote, or
+// the same vote time with a lower outcome) re-arms nothing, as ProcessVote
+// returns false for it; a same-time higher outcome replaces the stored vote
+// and re-arms.
+TEST(DashSuperblockTriState, DroppedFundingVoteDoesNotReArmGovSync) {
+    GovSyncRig r;
+    r.m.set_vote_verifier([](const CoinStateMaintainer::GovVoteContext&) { return true; });
+    r.vote_from("mn-x", 200, /*vote_time=*/kGsT0 + 200);
+    EXPECT_EQ(r.m.gov_sync_status().last_activity_time(), kGsT0 + 200);
+    EXPECT_FALSE(r.complete_at(229));
+    // An older vote from the same masternode, delivered 40 s later.
+    r.vote_from("mn-x", 240, /*vote_time=*/kGsT0 + 100);
+    EXPECT_EQ(r.m.gov_sync_status().last_activity_time(), kGsT0 + 200)
+        << "an older vote the store dropped re-armed quiescence";
+    EXPECT_TRUE(r.complete_at(240));
+    // The same vote time with a lower outcome (NONE < YES) is dropped too.
+    r.vote_from("mn-x", 260, /*vote_time=*/kGsT0 + 200, VOTE_OUTCOME_NONE);
+    EXPECT_EQ(r.m.gov_sync_status().last_activity_time(), kGsT0 + 200)
+        << "a same-time lower outcome the store dropped re-armed quiescence";
+    EXPECT_TRUE(r.complete_at(260));
+    // The same vote time with a higher outcome (NO > YES) replaces it: re-armed.
+    r.vote_from("mn-x", 280, /*vote_time=*/kGsT0 + 200, VOTE_OUTCOME_NO);
+    EXPECT_EQ(r.m.gov_sync_status().last_activity_time(), kGsT0 + 280);
+    EXPECT_FALSE(r.complete_at(280));
+}
+
+// An answer re-arms quiescence only when it is the peer's first answer after
+// our own request to it. Coverage that lapses and closes again with no new
+// request (a newly announced object, then received) records coverage only.
+TEST(DashSuperblockTriState, AnswerReArmsGovSyncOnlyAfterOurRequest) {
+    GovSyncStatus s;
+    s.set_params(/*min_peers=*/2, /*settle=*/60, /*quiesce=*/30);
+    const int64_t t0 = kGsT0;
+    s.note_govsync_requested("peerA", t0);
+    s.note_govsync_requested("peerB", t0);
+    s.note_govsync_answered("peerA", t0 + 5);
+    s.note_govsync_answered("peerB", t0 + 5);
+    EXPECT_EQ(s.last_activity_time(), t0 + 5) << "a first answer after a request re-arms";
+    ASSERT_TRUE(s.is_complete(t0 + 65));
+    // Toggles with no request in between: coverage only, never a re-arm.
+    for (int64_t t = 70; t <= 400; t += 10) {
+        s.note_govsync_unanswered("peerA");
+        EXPECT_FALSE(s.is_complete(t0 + t)) << "one answered peer is under-covered";
+        s.note_govsync_answered("peerA", t0 + t);
+        ASSERT_TRUE(s.is_complete(t0 + t)) << "a repeated answer re-armed quiescence at t0+" << t;
+    }
+    EXPECT_EQ(s.last_activity_time(), t0 + 5);
+    // A new request to the peer: its first answer re-arms again, once.
+    s.note_govsync_requested("peerA", t0 + 500);
+    EXPECT_FALSE(s.is_complete(t0 + 520)) << "the re-requested peer has not answered";
+    s.note_govsync_answered("peerA", t0 + 520);
+    EXPECT_EQ(s.last_activity_time(), t0 + 520);
+    EXPECT_FALSE(s.is_complete(t0 + 549));
+    EXPECT_TRUE(s.is_complete(t0 + 550));
+    s.note_govsync_unanswered("peerA");
+    s.note_govsync_answered("peerA", t0 + 560);
+    EXPECT_EQ(s.last_activity_time(), t0 + 520) << "a second answer to one request re-armed";
+    EXPECT_TRUE(s.is_complete(t0 + 560));
+}
+
+// The settle floor still holds past the stage cap: accepted items arrive
+// every 10 s from t0 and the first request goes out at t0 + 290. The stage
+// began at t0, so the cap is passed at t0 + 301, but the view stays
+// incomplete until the settle floor (60 s from the first request) at t0 + 350.
+TEST(DashSuperblockTriState, GovSyncSettleFloorHoldsPastTheStageCap) {
+    GovSyncStatus s;
+    s.set_params(/*min_peers=*/2, /*settle=*/60, /*quiesce=*/30);
+    const int64_t t0 = kGsT0;
+    for (int64_t t = 0; t <= 400; t += 10) {
+        s.note_accepted(t0 + t);
+        if (t == 290) {
+            s.note_govsync_requested("peerA", t0 + t);
+            s.note_govsync_requested("peerB", t0 + t);
+            s.note_govsync_answered("peerA", t0 + t);
+            s.note_govsync_answered("peerB", t0 + t);
+        }
+        if (t >= 290 && t < 350)
+            EXPECT_FALSE(s.is_complete(t0 + t)) << "complete before the settle floor at t0+" << t;
+    }
+    EXPECT_EQ(s.stage_start_time(), t0);
+    EXPECT_FALSE(s.is_complete(t0 + 349));
+    EXPECT_TRUE(s.is_complete(t0 + 350)) << "settled and past the stage cap";
 }

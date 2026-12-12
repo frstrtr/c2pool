@@ -434,6 +434,9 @@ private:
 public:
     // Callback fired when a share passes verification (for LevelDB persistence)
     std::function<void(const uint256&)> m_on_share_verified;
+    // attempt_verify() threw for this share (it is not verified). The node
+    // drops the share's pending wire bytes here (NodeImpl::wire_chain_hooks).
+    std::function<void(const uint256&)> m_on_share_verify_failed;
     // The found-block hook (rebuild, relay, record). It fires only through
     // fire_block_found_checked.
     void set_on_block_found(std::function<void(const uint256&)> hook)
@@ -701,6 +704,8 @@ public:
                             << ") for " << share_hash.ToString().substr(0,16)
                             << " acc_height=" << acc_height << " last=" << (last.IsNull() ? "null" : last.ToString().substr(0,16))
                             << " error: " << e.what();
+            if (m_on_share_verify_failed)
+                m_on_share_verify_failed(share_hash);
             return false;
         }
 

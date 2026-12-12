@@ -522,6 +522,19 @@ uint256 share_init_verify(const ShareT& share, bool check_pow = true)
                 if (share.m_segwit_data->m_txid_merkle_link.m_branch.size() > 16)
                     throw std::invalid_argument("segwit txid merkle branch too long");
             }
+
+            // The reference's none-value for segwit_data is the whole
+            // {txid_merkle_link {branch [], index 0}, wtxid_merkle_root 2**256-1}
+            // (p2pool-merged-v36 data.py:767, :2300-2301). It reads there as
+            // None, and a segwit-active share without segwit_data is refused
+            // (data.py:1431). The loader here keeps it as a value, so the same
+            // share is refused here. A coinbase-only share's real segwit_data
+            // ({[], root 0}) is not the none-value and passes.
+            if (!share.m_segwit_data.has_value()
+                || (share.m_segwit_data->m_txid_merkle_link.m_branch.empty()
+                    && share.m_segwit_data->m_wtxid_merkle_root
+                           == SegwitDataDefault::get().m_wtxid_merkle_root))
+                throw std::invalid_argument("share without segwit_data");
         }
     }
 

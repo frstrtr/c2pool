@@ -70,7 +70,8 @@ dashboard_dir: "web-static"    # Static dashboard directory (relative or absolut
 # tx_explorer_prefix: "https://blockchair.com/litecoin/testnet/transaction/"
 
 # ─── Lite Block Explorer ─────────────────────────────────────────────────────
-# explorer: false                          # Enable block storage + explorer REST API
+# explorer: false                          # On by default; false: no block store, no explorer REST API
+# explorer_host: 127.0.0.1                 # start.sh/start.bat: explorer.py bind address; 0.0.0.0 = every interface
 # explorer_url: "http://localhost:9090"    # Explorer URL for dashboard nav link
 # explorer_depth_ltc: 288                  # LTC blocks to keep
 # explorer_depth_doge: 1440               # DOGE blocks to keep

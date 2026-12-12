@@ -485,6 +485,19 @@ inline bool share_address_payable(const ShareT& share)
     return true;
 }
 
+// segwit_data's none-value in the reference: {txid_merkle_link: {branch: [],
+// index: 0}, wtxid_merkle_root: 2**256-1} (p2pool@ece15b03f data.py:104;
+// p2pool-merged-v36@1589eaa1 data.py:831). The index is not on the wire, so a
+// segwit_data read from bytes equals it exactly when its branch is empty and
+// its root is all ones.
+inline bool segwit_data_is_none_value(const SegwitData& sd)
+{
+    if (!sd.m_txid_merkle_link.m_branch.empty())
+        return false;
+    const unsigned char* root = sd.m_wtxid_merkle_root.data();
+    return std::all_of(root, root + 32, [](unsigned char b) { return b == 0xff; });
+}
+
 // Thread-local state from share_init_verify — read by attempt_verify() without re-computing scrypt.
 inline thread_local bool g_last_init_is_block = false;
 inline thread_local uint256 g_last_pow_hash;  // scrypt hash of the share header
@@ -542,6 +555,11 @@ uint256 share_init_verify(const ShareT& share, bool check_pow = true)
             {
                 if (share.m_segwit_data->m_txid_merkle_link.m_branch.size() > 16)
                     throw std::invalid_argument("segwit txid merkle branch too long");
+                // A segwit-activated share whose segwit_data is the none-value
+                // is rejected, as the reference does (p2pool@ece15b03f
+                // data.py:458; p2pool-merged-v36@1589eaa1 data.py:1495).
+                if (segwit_data_is_none_value(*share.m_segwit_data))
+                    throw std::invalid_argument("share segwit_data is the none-value");
             }
         }
     }

@@ -27,6 +27,7 @@
 #include <jsonrpccxx/server.hpp>
 
 #include <core/accept_backoff.hpp>
+#include <core/block_relays.hpp>
 #include <core/log.hpp>
 #include <core/uint256.hpp>
 #include <core/coin_registry.hpp>
@@ -255,8 +256,16 @@ public:
     /// Stop and join the background threads (the PPLNS pre-computation, the
     /// graph-view seed). Their work runs the owner's callbacks: the owner
     /// calls this before those go away (main_ltc's ordered shutdown). Also
-    /// run by the destructor; idempotent.
+    /// run by the destructor; idempotent. Drains the block relays first
+    /// (drain_block_relays).
     void stop_background();
+
+    /// The threads relaying a block taken on an embedded node: none starts
+    /// from here on; waits up to `limit` for the P2P relay of those running,
+    /// then joins them (core/block_relays.hpp). An RPC submit result that
+    /// comes later is not logged. False, logged, when a P2P relay is still
+    /// running at the limit. Idempotent.
+    bool drain_block_relays(std::chrono::milliseconds limit = BlockRelays::kDrainLimit);
 
     // Core mining methods that miners expect
     nlohmann::json getwork(const std::string& request_id = "");
@@ -646,6 +655,64 @@ public:
         // desired_share_difficulty); none: no "/N".
         const std::optional<double>& desired_share_difficulty)>;
     void set_ref_hash_fn(ref_hash_fn_t fn) { m_ref_hash_fn = std::move(fn); }
+
+    // One share-version pair per job (pair mode: the three hooks of
+    // set_pair_hooks set).
+    // A job's share version, the version it votes for and the donation script
+    // of that version are taken ONCE, at the start of the job build, and the
+    // job's PPLNS split, V35 finder fee and ref_hash all use that one pair.
+    // share_version is the job's effective version (the coin's own rules,
+    // e.g. a flag day at the job's timestamp, already applied).
+    struct JobSharePair {
+        int64_t share_version{0};
+        int64_t desired_version{0};
+        std::vector<unsigned char> donation_script;
+        bool operator==(const JobSharePair&) const = default;
+    };
+    // The pair for a job on `prev_share_hash` with header time `job_timestamp`
+    // (the template's curtime, 0 when it has none: the value ref_hash_job_fn
+    // gets). nullopt: no pair (the sharechain is busy); the job is held.
+    using job_pair_fn_t = std::function<std::optional<JobSharePair>(
+        const uint256& prev_share_hash, uint32_t job_timestamp)>;
+    // pplns_fn_t for the given pair (its version's split, its donation script).
+    using pplns_job_fn_t = std::function<std::map<std::vector<unsigned char>, double>(
+        const JobSharePair& pair, const uint256& best_hash, const uint256& block_target,
+        uint64_t subsidy)>;
+    // ref_hash_fn_t for the given pair: the ref_hash commits to its version,
+    // vote and donation, and RefHashResult carries them.
+    using ref_hash_job_fn_t = std::function<RefHashResult(
+        const JobSharePair& pair,
+        const uint256& prev_share_hash,
+        const std::vector<unsigned char>& coinbase_scriptSig,
+        const std::vector<unsigned char>& payout_script,
+        const core::stratum::PayoutKey& rate_key,
+        uint64_t subsidy, uint32_t bits, uint32_t timestamp,
+        bool segwit_active, const std::string& witness_commitment_hex,
+        const uint256& witness_root,
+        const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& merged_addrs,
+        const std::vector<uint256>& merkle_branches,
+        const std::optional<uint16_t>& share_donation,
+        const std::optional<double>& desired_share_difficulty)>;
+    // The three are set together, at start-up, before work is served. With
+    // one or two of them empty every job is held and refresh_work builds no
+    // PPLNS split. job_pair_fn and ref_hash_job_fn run on the caller's thread
+    // (each takes its own non-blocking tracker guard; job_pair_fn is called
+    // with no MiningInterface mutex held); pplns_job_fn runs on the node's
+    // io_context, as pplns_fn does.
+    void set_pair_hooks(job_pair_fn_t job_pair_fn, pplns_job_fn_t pplns_job_fn,
+                        ref_hash_job_fn_t ref_hash_job_fn)
+    {
+        m_job_pair_fn = std::move(job_pair_fn);
+        m_pplns_job_fn = thread_safe_wrap(std::move(pplns_job_fn));
+        m_ref_hash_job_fn = std::move(ref_hash_job_fn);
+    }
+    // How many of the three pair hooks are set: 0 (no pair mode), 3 (pair
+    // mode), else a partial set.
+    int pair_hook_count() const
+    {
+        return static_cast<int>(static_cast<bool>(m_job_pair_fn)) + static_cast<int>(static_cast<bool>(m_pplns_job_fn))
+             + static_cast<int>(static_cast<bool>(m_ref_hash_job_fn));
+    }
 
     // Atomically snapshot work-related fields under m_work_mutex.
     // Used by StratumSession to freeze consistent state matching the coinbase.
@@ -1161,7 +1228,37 @@ public:
     // whose bip110::coin::Node is NOT a core::coin::ICoinNode) have no m_coin_node
     // yet ARE embedded. Mirrors the m_coin_rpc_available precedent: additive,
     // consulted only when set, byte-identical on every lane that never calls it.
-    void set_embedded_display(bool v) { m_embedded_display_override = v; }
+    // Stored as an atomic tri-state (-1 unset, 0 false, 1 true): a set false is
+    // distinct from unset, and a write takes no lock.
+    void set_embedded_display(bool v)
+    {
+        m_embedded_display_override.store(v ? 1 : 0, std::memory_order_relaxed);
+    }
+
+    // The arm that sourced this node's current template, for coin targets that
+    // attach no ICoinNode (c2pool-dash). The work source publishes it once per
+    // template re-source, the re-sources that serve nothing included, from the
+    // stratum or rpc_pool thread while the HTTP thread reads it: an atomic int8,
+    // no lock. Unset on every lane that never calls set_served_arm, and on
+    // c2pool-dash before its first re-source; the readers then use the embedded
+    // override and the coin node exactly as before. When set it decides
+    // template_source, the node_role basis and the "embedded" flag. A configured
+    // daemon RPC (m_coin_rpc_available) never decides it.
+    enum class ServedArm : int8_t { Unset = -1, None = 0, Embedded = 1, DashdFallback = 2 };
+    void set_served_arm(ServedArm a)
+    {
+        m_served_arm.store(static_cast<int8_t>(a), std::memory_order_relaxed);
+    }
+    ServedArm served_arm() const
+    {
+        return static_cast<ServedArm>(m_served_arm.load(std::memory_order_relaxed));
+    }
+
+    // The "embedded" flag /web/currency_info and /api/node_topology show: with a
+    // published served arm, true only while the embedded arm serves; otherwise
+    // the override when set, else the coin node. c2pool-dash's own topology
+    // hook reads it too, so every surface shows the same fact.
+    bool embedded_display() const;
 
     // Current PPLNS outputs for payout display
     // Coin targets (c2pool-dash) that compute PPLNS outside the
@@ -2379,6 +2476,9 @@ private:
     // Returns the error string from litecoind (empty = accepted).
     std::function<std::string(const std::string&)> m_rpc_submit_fallback;
 
+    // The threads that relay a block taken on an embedded node.
+    BlockRelays m_block_relays;
+
     // Share tracker hook
     std::function<uint256()> m_best_share_hash_fn;
 
@@ -2479,6 +2579,11 @@ private:
     // Ref hash computation hook (per-connection work generation)
     ref_hash_fn_t m_ref_hash_fn;
 
+    // Pair mode hooks (set_pair_hooks).
+    job_pair_fn_t m_job_pair_fn;
+    pplns_job_fn_t m_pplns_job_fn;
+    ref_hash_job_fn_t m_ref_hash_job_fn;
+
     // Cached PPLNS outputs for per-connection coinbase generation
     // (populated in refresh_work, consumed in build_connection_coinbase)
     // m_cached_pplns_best_share records which share the PPLNS was computed from.
@@ -2498,15 +2603,51 @@ private:
     uint64_t m_cached_pplns_value{0};
     std::string m_cached_pplns_bits;
     std::vector<unsigned char> m_cached_pplns_donation;
+    // In pair mode a split is also keyed by the pair it was computed for
+    // (nullopt outside pair mode, and for a split from no pair): it is reused
+    // only for that same pair. Guarded by m_work_mutex.
+    std::optional<JobSharePair> m_cached_pplns_pair;
+    // The pair refresh_work last took (pair mode), the one m_donation_script
+    // and m_cached_share_version were written from. Guarded by m_work_mutex.
+    std::optional<JobSharePair> m_refresh_pair;
+    // The cache key, copied as one under m_work_mutex (a job compares it
+    // with its pair once the pair is known, after the mutex is released).
+    struct PplnsCacheKey {
+        bool valid{false};
+        uint256 best;
+        uint64_t value{0};
+        std::string bits;
+        std::vector<unsigned char> donation;
+        std::optional<JobSharePair> pair;
+        // `pair`: the pair the caller needs the split for (pair mode), or
+        // null (no pair mode: the key has no pair part).
+        bool matches(const uint256& b, uint64_t v, const std::string& bi,
+                     const std::vector<unsigned char>& d, const JobSharePair* p) const
+        {
+            return valid && best == b && value == v && bits == bi && donation == d
+                && (p == nullptr || (pair && *pair == *p));
+        }
+    };
+    PplnsCacheKey pplns_cache_key() const
+    {
+        return {m_cached_pplns_valid, m_cached_pplns_best_share, m_cached_pplns_value, m_cached_pplns_bits,
+                m_cached_pplns_donation, m_cached_pplns_pair};
+    }
     bool cached_pplns_matches(const uint256& best, uint64_t value, const std::string& bits,
-                              const std::vector<unsigned char>& donation) const
+                              const std::vector<unsigned char>& donation,
+                              const JobSharePair* pair = nullptr) const
     {
         return m_cached_pplns_valid && m_cached_pplns_best_share == best && m_cached_pplns_value == value
-            && m_cached_pplns_bits == bits && m_cached_pplns_donation == donation;
+            && m_cached_pplns_bits == bits && m_cached_pplns_donation == donation
+            && (pair == nullptr || (m_cached_pplns_pair && *m_cached_pplns_pair == *pair));
     }
     // Jobs not built because the sharechain was busy (CoinbaseResult::held),
     // and refreshes that found no valid PPLNS: /local_stats-free counters, logged.
     mutable std::atomic<uint64_t> m_jobs_held{0};
+    // Jobs held and refreshes without a split because one or two of the
+    // three pair hooks are set (pair_hook_count()).
+    mutable std::atomic<uint64_t> m_partial_pair_jobs{0};
+    std::atomic<uint64_t> m_partial_pair_refreshes{0};
     std::atomic<uint64_t> m_refresh_without_pplns{0};
     void note_job_held(const char* why) const;
     // build_connection_coinbase(_for): the job's share target is sized by the
@@ -2756,6 +2897,9 @@ public:
     bool is_explorer_enabled() const { return m_explorer_enabled; }
     void set_explorer_url(const std::string& url) { m_explorer_url = url; }
     const std::string& get_explorer_url() const { return m_explorer_url; }
+    /// The explorer UI listens on this host only: the dashboard links to it
+    /// for a visitor on this host, and for no other (unless explorer_url is set).
+    void set_explorer_local_only(bool local_only) { m_explorer_local_only = local_only; }
 
     // Uppercase coin symbol for THIS node. Enum-derived for the consensus-
     // supported coins; falls back to the config-driven m_coin_label when the
@@ -2931,6 +3075,12 @@ public:
     /// Runs on detached threads — non-blocking. Only fetches if not
     /// already configured. Safe to call from any thread.
     void auto_detect_external_info();
+    /// The address /node_info shows: the configured one, else the one the
+    /// probe found, else "0.0.0.0".
+    std::string external_ip() const;
+    /// Tests: the fetch auto_detect_external_info() runs on its thread, in
+    /// place of the ifconfig.me request. Returns "" when it finds none.
+    void set_external_ip_probe(std::function<std::string()> fetch);
 
     // Best share difficulty tracking (for /best_share, /miner_stats)
     // share_hash: optional pow-hash of the record-setting share (display only;
@@ -3024,6 +3174,7 @@ private:
     // Explorer configuration
     bool m_explorer_enabled{false};
     std::string m_explorer_url;  // URL for dashboard nav link injection
+    bool m_explorer_local_only = false;  // explorer UI on this host only (dashboard link)
     // Explorer data callbacks (set by c2pool_refactored.cpp)
     explorer_chaininfo_fn_t m_explorer_chaininfo_fn;
     explorer_blockhash_fn_t m_explorer_blockhash_fn;
@@ -3062,6 +3213,15 @@ private:
     uint16_t m_p2p_port{0};
     uint16_t m_worker_port{0};
     std::string m_external_ip;
+    // The public-IP probe (auto_detect_external_info): its detached thread
+    // holds this state, never the MiningInterface.
+    struct ExternalIpProbe {
+        std::mutex m;
+        std::string ip;        // found; shown while m_external_ip is unset
+        bool closed = false;   // stop_background(): nothing written or logged after
+    };
+    std::shared_ptr<ExternalIpProbe> m_ip_probe = std::make_shared<ExternalIpProbe>();
+    std::function<std::string()> m_ip_probe_fetch;
     std::string m_pool_version{"c2pool/0.1.0-alpha"};
 
     // Best share difficulty tracking
@@ -3398,7 +3558,13 @@ private:
     address_activity_fn_t m_address_activity_fn;                              // failback evidence (coin targets)
     std::function<CoinWorkInfo()> m_coin_work_fn;                             // live template summary (coin targets)
     std::atomic<bool> m_coin_rpc_available{false};                           // external daemon RPC present
-    std::optional<bool> m_embedded_display_override;                          // display-only embedded flag (NULL-node lanes)
+    std::atomic<int8_t> m_embedded_display_override{-1};                      // display-only embedded flag (NULL-node lanes): -1 unset, 0 false, 1 true
+    std::atomic<int8_t> m_served_arm{-1};                                     // ServedArm of the current template (c2pool-dash): -1 unset
+    bool embedded_display_or(bool fallback) const
+    {
+        const int8_t v = m_embedded_display_override.load(std::memory_order_relaxed);
+        return v < 0 ? fallback : v != 0;
+    }
     std::chrono::steady_clock::time_point m_stratum_start_time{std::chrono::steady_clock::now()};
 };
 
@@ -3557,6 +3723,7 @@ public:
     // Explorer API — forward to MiningInterface
     void set_explorer_enabled(bool enabled);
     void set_explorer_url(const std::string& url);
+    void set_explorer_local_only(bool local_only);
 
     // Wire the per-coin node (embedded and/or RPC) behind the agnostic seam
     void set_coin_node(core::coin::ICoinNode* node);
