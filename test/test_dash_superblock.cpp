@@ -1119,10 +1119,17 @@ TEST(DashSuperblock, MaintainerGovSyncCompleteGatesServe) {
     m.set_object_verifier([](const CoinStateMaintainer::GovObjectContext&) {
         return CoinStateMaintainer::GovSigCheck::Valid;
     });
-    m.on_govobject(hash_of(98), GOVERNANCE_OBJECT_TRIGGER,
-                   plain_bytes(trigger_json(static_cast<int>(SBH) + 24,
-                                            "yeRZBWYfeNE4yVUHV4ZLs83Ppn9aMRH57A",
-                                            "5.0", kPropHash)));
+    // The trigger carries its creation time (nTime): a verified trigger passes
+    // the per-masternode rate check only when created within two superblock
+    // cycles of the clock, so it is created at the injected clock's now.
+    CoinStateMaintainer::GovObjectContext next;
+    next.object_hash = hash_of(98);
+    next.object_type = GOVERNANCE_OBJECT_TRIGGER;
+    next.vch_data    = plain_bytes(trigger_json(static_cast<int>(SBH) + 24,
+                                                "yeRZBWYfeNE4yVUHV4ZLs83Ppn9aMRH57A",
+                                                "5.0", kPropHash));
+    next.time        = now;
+    m.on_govobject(next);
     ASSERT_TRUE(m.gov_store().has_trigger(hash_of(98)));
     EXPECT_FALSE(m.gov_sync_complete()) << "an accepted trigger must re-arm R5";
     EXPECT_FALSE(st.make_embedded_work_inputs().viable())
