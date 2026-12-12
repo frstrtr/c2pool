@@ -37,9 +37,12 @@
 // add_executable -- the #769 NOT_BUILT trap), so CI actually builds and runs it.
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <functional>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -49,6 +52,11 @@
 #include <core/uint256.hpp>
 #include <impl/dgb/share.hpp>
 #include <impl/dgb/share_tracker.hpp>
+#include <impl/dgb/clean_drop_tails.hpp>
+
+#ifndef DGB_NODE_SRC
+#error "DGB_NODE_SRC must be defined by CMake to the path of src/impl/dgb/node.cpp"
+#endif
 
 namespace {
 
@@ -411,4 +419,122 @@ TEST(DgbRestartReorgSupersede, PrioritizeIsNoOpWhenInactive) {
         EXPECT_EQ(v[i].first, before[i].first);
         EXPECT_EQ(v[i].second, before[i].second);
     }
+}
+
+// --- Drop tails (clean_tracker Step 3): the challenger segment is exempt ------
+// #2263 (the LTC rule of #2242): get_tails() is keyed by each segment's
+// missing parent, the value compute_supersede_hint stores as
+// target_segment_last, so while the hint is active that tail is not trimmed.
+// The earlier guard required chain.contains(tail_hash), which a missing parent
+// never is, so the segment drained. Chain length 5: threshold 2*5+10 = 20.
+namespace {
+
+constexpr int32_t kDropCL = 5;
+
+dgb::SupersedeHint hint_naming(const uint256& segment, const uint256& head) {
+    dgb::SupersedeHint h;
+    h.active = true;
+    h.target_segment_last = segment;
+    h.target_head = head;
+    h.budget = kBudget;
+    return h;
+}
+
+}  // namespace
+
+// A 30-share segment whose missing parent is the hint's segment id keeps every
+// share while the hint is active; with the hint off it trims to height 19.
+TEST(DgbRestartReorgSupersede, DropTailsKeepsTheChallengerSegment) {
+    const uint256 seg = hx("d7a110");
+    {
+        dgb::ShareTracker t;
+        const uint256 tip = build_run(t, 30, seg, 21);
+        ASSERT_EQ(t.chain.get_tails().count(seg), 1u);
+        ASSERT_EQ(t.chain.get_last(tip), seg);
+        const auto r = dgb::drop_tails(t, hint_naming(seg, tip), kDropCL);
+        EXPECT_EQ(r.total_dropped, 0);
+        EXPECT_GT(r.exempted, 0);
+        EXPECT_EQ(t.chain.size(), 30u);
+        EXPECT_EQ(t.chain.get_height(tip), 30);
+    }
+    {
+        dgb::ShareTracker t;
+        const uint256 tip = build_run(t, 30, seg, 21);
+        const auto r = dgb::drop_tails(t, dgb::SupersedeHint{}, kDropCL);
+        EXPECT_EQ(r.total_dropped, 11);
+        EXPECT_EQ(r.exempted, 0);
+        EXPECT_EQ(t.chain.size(), 19u);
+        EXPECT_EQ(t.chain.get_height(tip), 19);
+    }
+}
+
+// Two segments past the threshold, the hint naming one: that one keeps every
+// share; the other trims exactly as with no hint.
+TEST(DgbRestartReorgSupersede, DropTailsTrimsTheSiblingAsWithoutHint) {
+    const uint256 seg_a = hx("d7a1a0");
+    const uint256 seg_b = hx("d7a1b0");
+    dgb::ShareTracker t;
+    const uint256 tip_a = build_run(t, 30, seg_a, 22);
+    const uint256 tip_b = build_run(t, 26, seg_b, 23);
+    const auto r = dgb::drop_tails(t, hint_naming(seg_a, tip_a), kDropCL);
+    EXPECT_EQ(t.chain.get_height(tip_a), 30);
+    EXPECT_EQ(t.chain.get_height(tip_b), 19);
+    EXPECT_EQ(r.total_dropped, 7);
+    EXPECT_GT(r.exempted, 0);
+
+    dgb::ShareTracker u;
+    build_run(u, 26, seg_b, 23);
+    const auto r0 = dgb::drop_tails(u, dgb::SupersedeHint{}, kDropCL);
+    EXPECT_EQ(r0.total_dropped, r.total_dropped);
+    EXPECT_EQ(u.chain.size(), 19u);
+}
+
+// A hint that is not active, and an active hint naming a key with no tail,
+// leave drop-tails exactly as with no hint.
+TEST(DgbRestartReorgSupersede, DropTailsIgnoresAnInactiveOrUnmatchedHint) {
+    const uint256 seg = hx("d7a110");
+    {
+        dgb::ShareTracker t;
+        const uint256 tip = build_run(t, 30, seg, 24);
+        dgb::SupersedeHint off = hint_naming(seg, tip);
+        off.active = false;
+        const auto r = dgb::drop_tails(t, off, kDropCL);
+        EXPECT_EQ(r.total_dropped, 11);
+        EXPECT_EQ(r.exempted, 0);
+        EXPECT_EQ(t.chain.get_height(tip), 19);
+    }
+    {
+        dgb::ShareTracker t;
+        const uint256 tip = build_run(t, 30, seg, 24);
+        const auto r = dgb::drop_tails(t, hint_naming(hx("ffff01"), tip), kDropCL);
+        EXPECT_EQ(r.total_dropped, 11);
+        EXPECT_EQ(r.exempted, 0);
+        EXPECT_EQ(t.chain.get_height(tip), 19);
+    }
+}
+
+// clean_tracker Step 3 must hand the live hint to drop_tails. The KATs above
+// call drop_tails directly, so a node.cpp call that passed a default
+// SupersedeHint{} would still pass them. Source pin on node.cpp, read with
+// all whitespace removed so a reformat does not break it: every drop_tails(
+// call passes (m_tracker, m_supersede_hint, CL).
+TEST(DgbRestartReorgSupersede, CleanTrackerPassesTheSupersedeHint) {
+    std::ifstream in(DGB_NODE_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DGB_NODE_SRC;
+    std::stringstream ss;
+    ss << in.rdbuf();
+    std::string flat;
+    for (const char c : ss.str())
+        if (!std::isspace(static_cast<unsigned char>(c))) flat += c;
+    const auto count = [&flat](const std::string& needle) {
+        std::size_t n = 0;
+        for (auto pos = flat.find(needle); pos != std::string::npos;
+             pos = flat.find(needle, pos + needle.size()))
+            ++n;
+        return n;
+    };
+    const std::size_t calls = count("drop_tails(");
+    ASSERT_GE(calls, 1u) << "clean_tracker no longer calls drop_tails";
+    EXPECT_EQ(count("drop_tails(m_tracker,m_supersede_hint,CL)"), calls)
+        << "a drop_tails call in node.cpp does not pass m_supersede_hint";
 }
