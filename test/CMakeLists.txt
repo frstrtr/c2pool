@@ -2194,5 +2194,18 @@ if (BUILD_TESTING AND GTest_FOUND)
                      bash ${CMAKE_CURRENT_SOURCE_DIR}/kr1z1s/kr1z1s_droptail_guard.sh)
     set_tests_properties(LtcKr1z1sDropTailGuard PROPERTIES
         TIMEOUT 180 LABELS "ltc;threading;asan-stand-in")
+
+    # #957 DASH node watcher self-test (tools/monitor/dash_watch.py): fixture
+    # log lines per class; a REJECT low-diff share line is INFO and never
+    # pages, a bad-cb block reject pages. Stdlib python3, no build target, so
+    # it stays off the build.yml --target allowlist (#143).
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME monitor_dash_watch_selftest
+                 COMMAND ${Python3_EXECUTABLE} -I
+                         ${CMAKE_SOURCE_DIR}/tools/monitor/test_dash_watch.py)
+        set_tests_properties(monitor_dash_watch_selftest PROPERTIES
+            TIMEOUT 60 LABELS "dash;monitor;python")
+    endif()
 endif()
 
