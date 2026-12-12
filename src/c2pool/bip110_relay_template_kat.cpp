@@ -153,12 +153,15 @@ int run_relay_template_kat()
     std::map<std::string, uint16_t> port_of;   // slot key -> listener port
     for (size_t i = 0; i < hosts.size(); ++i)
         port_of[NetService(hosts[i], 8333).to_string()] = listeners[i]->acc.local_endpoint().port();
-    std::map<std::string, KatNode*> drivers;   // by slot key
+    std::map<std::string, KatNode*> drivers;    // by slot key
+    std::map<std::string, PoolPeer*> pooled;    // the pool's connections, by slot key
     CoinPeerPoolHost h;
     h.dial = [&](const NetService& addr, PoolPeerHooks hooks) -> std::unique_ptr<PoolPeer> {
-        return make_pool_peer<KatConfig>(&ioc, &cfg, NetService("127.0.0.1", port_of.at(addr.to_string())),
-                                         std::move(hooks),
-                                         [&drivers, key = addr.to_string()](KatNode& d) { drivers[key] = &d; });
+        auto p = make_pool_peer<KatConfig>(&ioc, &cfg, NetService("127.0.0.1", port_of.at(addr.to_string())),
+                                           std::move(hooks),
+                                           [&drivers, key = addr.to_string()](KatNode& d) { drivers[key] = &d; });
+        pooled[addr.to_string()] = p.get();
+        return p;
     };
     h.candidates = [&hosts](const std::set<std::string>& exclude) {
         std::vector<PeerEndpoint> out;
@@ -232,6 +235,15 @@ int run_relay_template_kat()
     expect("[20] every driver negotiated wtxidrelay; D lacks NODE_WITNESS",
            A.d->wtxidrelay_negotiated() && B.d->wtxidrelay_negotiated() && S.d->wtxidrelay_negotiated()
                && D.d->wtxidrelay_negotiated() && A.d->peer_has_witness() && !D.d->peer_has_witness());
+    {
+        // The pool's connection (the stopping wrapper) reports its peer's
+        // services: every version here carries NODE_NETWORK.
+        const PoolPeer* pa = pooled.at(A.from.to_string());
+        const PoolPeer* pd = pooled.at(D.from.to_string());
+        expect("[20] a pooled connection reports its peer's services (NODE_NETWORK: serves_all_blocks)",
+               pa->services() == (fork | kWitness) && pd->services() == fork
+                   && serves_all_blocks(*pa) && serves_all_blocks(*pd));
+    }
     using p2p::inventory_type;
     auto inv = [](const Peer& p, inventory_type::inv_type t, const uint256& id) {
         p.d->handle(p2p::message_inv::make_raw({inventory_type(t, id)}), p.from);

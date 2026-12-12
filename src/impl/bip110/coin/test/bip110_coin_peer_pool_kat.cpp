@@ -58,7 +58,9 @@
 //   [P] fetch_bodies: a block below the fetch window is fetched; a pending or
 //       held one is left alone; a received one is asked again and connects
 //       without a second full_block pass; never asked of a peer that sent a
-//       bad body.
+//       bad body. With serves_all_blocks (the UTXO catch-up's filter) only a
+//       NODE_NETWORK peer is asked, never one with only NODE_NETWORK_LIMITED;
+//       with none, nothing is asked.
 //   [Q] on_bad_body: once per peer and block, with the number of such peers.
 //   [R] utxo_connect_gate and utxo_view_fresh.
 //   [S] a rollback that fails: the view is suspended (no connect, even when
@@ -285,6 +287,8 @@ struct FakePeer : PoolPeer {
 
     bool handshaked() const override { return hs; }
     bool wtxidrelay() const override { return wtxid_relay; }
+    uint64_t svc{0};
+    uint64_t services() const override { return svc; }
     bool witness() const override { return wit; }
     std::string subver() const override { return "/Satoshi:29.4.1/Knots:20260508/"; }
     uint32_t start_height() const override { return 970000; }
@@ -1150,6 +1154,29 @@ int run_coin_peer_pool_kat()
     }
 
     // ── [P] fetch_bodies ──────────────────────────────────────────────────────
+    {
+        // The catch-up's filter: NODE_NETWORK peers only.
+        Harness hx;
+        hx.pool->tick();
+        handshake(hx, 2);
+        auto live = handshaked_peers(hx);
+        live[0]->svc = uint64_t{1} << 10;                          // NODE_NETWORK_LIMITED only
+        live[1]->svc = (uint64_t{1} << 10) | (uint64_t{1} << 3);   // LIMITED | WITNESS
+        uint256 prev = hx.root;
+        std::vector<BlockType> c;
+        for (uint32_t i = 1; i <= 12; ++i) {
+            c.push_back(make_block(prev, 970000 + i, 700 + i, {make_spend(300 + i)}));
+            prev = block_hash(c.back());
+            hx.add(c.back());
+        }
+        const uint256 deep = block_hash(c[0]);
+        CHECK(hx.pool->fetch_bodies({deep}, bip110::coin::serves_all_blocks) == 0 && asks_for(hx, deep) == 0,
+              "[P] serves_all_blocks: no NODE_NETWORK peer, the body is not asked");
+        live[1]->svc |= 1;   // NODE_NETWORK
+        CHECK(hx.pool->fetch_bodies({deep}, bip110::coin::serves_all_blocks) == 1
+                  && live[1]->asked_for(deep) == 1 && live[0]->asked_for(deep) == 0,
+              "[P] serves_all_blocks: asked of the NODE_NETWORK peer only");
+    }
     {
         Harness hx;
         hx.pool->tick();
