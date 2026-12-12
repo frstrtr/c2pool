@@ -51,11 +51,11 @@ deterministic masternode list, LLMQ quorums, ChainLocks and the DIP-4 coinbase
 are reconstructed inside c2pool. No Dash Core node is required on the serve path.
 Dash Core 24 (hard fork) is supported from v0.2.11.1: the v24 rules are built
 into the node, so a daemon-less pool has no dashd to upgrade. A node that runs
-with `--coin-rpc` must be on v0.2.12.18 or later before v24 activates. v24
-signalling started at block 2,576,448: the first window did not lock in, so the
-earliest lock-in is block 2,584,512 and the earliest activation block 2,588,544;
-the date depends on miner signalling. c2pool is compatible with Dash Core 24.0.2
-peers.
+with `--coin-rpc` must be on v0.2.12.18 or later before v24 activates, and its
+dashd should run Dash Core 24.0.6: Dash Core asks miners, masternodes and nodes
+that follow governance to upgrade to 24.0.6 before v24 activates. v24 locked in
+at block 2,584,512 and activates at block 2,588,544. c2pool is compatible with
+Dash Core 24.0.6 peers.
 Blocks built this way have been accepted on Dash mainnet, including the pool
 development-fee split. A bare `c2pool-dash --run` is daemonless: with no
 `--coin-rpc` given, every embedded serving lever defaults ON
