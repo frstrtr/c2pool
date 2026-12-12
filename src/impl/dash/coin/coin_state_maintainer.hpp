@@ -296,12 +296,9 @@ public:
     /// for the unfunded verdict). This is what the NodeCoinState resolver
     /// closure calls — never reach around it to the raw store.
     SuperblockResolution superblock_resolution(uint32_t height) const {
-        auto r = resolve_at(height, gov_sync_complete());
-        if (r.verdict == SuperblockVerdict::NotTriggered) {
-            if (!m_not_triggered_enabled)
-                return SuperblockResolution::unknown("not-triggered-disabled");
+        auto r = serve_resolution(height);
+        if (r.verdict == SuperblockVerdict::NotTriggered)
             m_sb_not_triggered_served.store(height, std::memory_order_relaxed);
-        }
         return r;
     }
 
@@ -327,9 +324,10 @@ public:
     // Models dashcore CMasternodeSync's governance-phase completion (peer
     // coverage + time-quiescence) — the "is governance synced" gate the
     // NodeCoinState superblock guard consults via set_superblock_sync_complete_fn.
-    // Fed from the SAME reception path as the GovernanceStore (on_govobject /
-    // on_govvote re-arm quiescence) plus note_govsync_requested from the govsync
-    // send site. gov_sync_complete() is the production predicate main_dash wires.
+    // Fed from the SAME reception path as the GovernanceStore (a trigger stored
+    // or a vote the store kept re-arms quiescence) plus note_govsync_requested
+    // from the govsync send site and the first note_govsync_answered after
+    // it. gov_sync_complete() is the production predicate main_dash wires.
 
     /// Completeness tunables (main_dash sets these from the deployment; a
     /// single-peer deployment leaves min_peers unmet => permanently INCOMPLETE
@@ -462,11 +460,10 @@ public:
         // An object we already processed (stored, history, proposal, rejected)
         // is not news: it must not re-arm R5 quiescence (MED-3).
         if (m_objects_seen.count(o.object_hash)) return;
-        // R5: ANY NEW object arrival (trigger, proposal, or malformed) proves
-        // the peer is still streaming its set — re-arm the quiescence window
-        // BEFORE the type filter, so a stream of proposals still keeps us
-        // "mid-sync".
-        m_gov_sync_status.note_object_arrival(m_now_fn());
+        // R5: a NEW object is counted here; quiescence re-arms only once a
+        // trigger is verified and stored (admit_verified_trigger), as dashcore
+        // bumps only for an object it accepted (governance.cpp:372).
+        m_gov_sync_status.note_object_arrival();
         if (o.object_type == GOVERNANCE_OBJECT_PROPOSAL) {
             note_object_seen(o.object_hash);
             note_proposal(o.object_hash);
@@ -513,9 +510,10 @@ public:
             ++m_gov_votes_memo_hits;
             return;
         }
-        // R5: ANY NEW vote arrival re-arms the quiescence window (mid-sync
-        // signal), BEFORE the signal/outcome/known-trigger filters below.
-        m_gov_sync_status.note_vote_arrival(m_now_fn());
+        // R5: a NEW vote is counted here; quiescence re-arms only once it is
+        // verified and kept by the store (tally_vote), as dashcore bumps only
+        // after a successful ProcessVote (net_governance.cpp:246).
+        m_gov_sync_status.note_vote_arrival();
         if (v.signal != VOTE_SIGNAL_FUNDING) {                  // only the superblock tally axis
             note_vote_seen(v.vote_id);
             return;
@@ -547,6 +545,9 @@ public:
     uint64_t gov_triggers_seen() const      { return m_gov_triggers_seen; }
     uint64_t gov_triggers_rejected() const  { return m_gov_triggers_rejected; }
     uint64_t gov_votes_memo_hits() const    { return m_gov_votes_memo_hits; }
+    /// Times the superblock verdict for the next height changed after the
+    /// serve tip moved, and work was re-issued for it.
+    uint64_t gov_sb_verdict_reissues() const { return m_sb_verdict_reissues; }
     uint64_t gov_orphans_dropped() const    { return m_orphan_dropped; }
     uint64_t gov_c5_unverified() const      { return m_c5_unverified; }
     size_t   gov_pending_objects() const    { return m_pending_objects.size(); }
@@ -685,7 +686,7 @@ public:
         if (m_have_mn && m_have_mn_sml) {
             const uint32_t vh = m_sml_current_height ? m_sml_current_height
                                                      : as_of_height;
-            // ── FRESHNESS GATE (contabo, 2026-08-05, h=2516956) ───────────
+            // ── FRESHNESS GATE (canary node, 2026-08-05, h=2516956) ───────
             // An SML OLDER than the snapshot cannot speak to the snapshot's
             // height. The snapshot already reflects every ban and revive up
             // to as_of_height; an older attestation can only undo them.
@@ -3046,7 +3047,7 @@ private:
         // anti-mint latch below refuses to SERVE, but which was still being
         // COMPUTED, and whose mismatch was then reported as a divergence.
         //
-        // MEASURED, three independent runs (contabo soaks 0803c/d/e, started at
+        // MEASURED, three independent runs (canary soaks 0803c/d/e, started at
         // tips 2515478/2515518/2515558, identical heights every time). In the
         // pure-daemonless posture nothing seeds this machine until
         // MnCheckpointLane publishes. Meanwhile the lane's own request_window()
@@ -3275,10 +3276,11 @@ public:
 
     /// Wire a "state changed, re-issue work" sink (main_dash points this at
     /// DASHWorkSource::bump_work_generation + stratum notify_all). Invoked when
-    /// the SML/quorum set advances, the bestCL* moves, or a reorg wipes the
-    /// bundle — the events that change (or invalidate) the next served template
-    /// but do NOT flow through the header tip-change notify. Optional: unset
-    /// (KAT posture) makes every notify_state_dirty() a no-op.
+    /// the SML/quorum set advances, the bestCL* moves, a reorg wipes the
+    /// bundle, or the superblock verdict for the next height changes — the
+    /// events that change (or invalidate) the next served template but do NOT
+    /// flow through the header tip-change notify. Optional: unset (KAT
+    /// posture) makes every notify_state_dirty() a no-op.
     void set_on_state_dirty(std::function<void()> fn) {
         m_on_state_dirty = std::move(fn);
     }
@@ -3671,7 +3673,14 @@ public:
     /// was orphaned (h=2584571). The tick lets the configured 4 s re-ask fire
     /// at 4 s. It changes WHEN the existing checks run, not what they decide:
     /// the watchdog is time-based, so extra calls never add requests.
-    void on_clock_tick() { check_tip_body_overdue(); }
+    ///
+    /// The tick also re-issues work when the superblock verdict for the next
+    /// height has changed since the serve tip moved (see
+    /// reissue_on_superblock_verdict_change).
+    void on_clock_tick() {
+        check_tip_body_overdue();
+        reissue_on_superblock_verdict_change();
+    }
 
     /// Wire the credit-pool PERSISTENCE sink (main_dash points this at
     /// CreditPoolDb::write_state). Invoked from on_mnlistdiff after an accepted
@@ -3928,6 +3937,72 @@ private:
         bool           verified{false};   // orphan buffer: signature already Valid
     };
 
+    /// superblock_resolution without its served-NotTriggered record: the
+    /// verdict the serve path gets for `height` right now.
+    SuperblockResolution serve_resolution(uint32_t height) const {
+        auto r = resolve_at(height, gov_sync_complete());
+        if (r.verdict == SuperblockVerdict::NotTriggered && !m_not_triggered_enabled)
+            return SuperblockResolution::unknown("not-triggered-disabled");
+        return r;
+    }
+
+    /// The superblock verdict for the next height and the payments it puts in
+    /// the coinbase. The reason of an Unknown verdict is not part of it: every
+    /// Unknown refuses the same way.
+    struct NextSuperblockVerdict {
+        uint32_t                       height{0};
+        SuperblockVerdict              verdict{SuperblockVerdict::Unknown};
+        std::vector<SuperblockPayment> payments;
+
+        bool operator==(const NextSuperblockVerdict& o) const {
+            return height == o.height && verdict == o.verdict && payments == o.payments;
+        }
+    };
+
+    /// The verdict serve_resolution gives the next height, while the serve tip
+    /// is set and the next height is a superblock height; nullopt otherwise.
+    std::optional<NextSuperblockVerdict> next_superblock_verdict() const {
+        if (!m_have_tip || !m_sb_is_fn) return std::nullopt;
+        const uint32_t next = m_prev_height + 1;
+        if (!m_sb_is_fn(next)) return std::nullopt;
+        auto r = serve_resolution(next);
+        return NextSuperblockVerdict{next, r.verdict, std::move(r.payments)};
+    }
+
+    /// The work for superblock height H is built at tip H-1 from the verdict
+    /// at that moment. A vote or trigger that arrives later can change the
+    /// winner, the funded/unfunded verdict, or whether H can be served at all.
+    /// The served template would keep the old verdict until the next rebuild.
+    ///
+    /// Rule: on each clock tick while the next height is a superblock height,
+    /// compare its verdict (verdict and payments) with the one recorded when
+    /// the serve tip moved, or at the last re-issue. When they differ, record
+    /// the new one and re-issue work (notify_state_dirty).
+    /// - The verdict is the one the serve path gets, so it includes the R5
+    ///   completeness gate and the mainnet NotTriggered gate. Only an R5
+    ///   change that changes what H serves re-issues work; on mainnet, with
+    ///   NotTriggered off, an R5 change never does.
+    /// - The check runs once per tick, not per vote, so a vote burst costs at
+    ///   most one resolution per second. It runs only at tip H-1, one block
+    ///   per superblock cycle.
+    /// - The rebuild reads superblock_resolution as before; the check only
+    ///   moves the rebuild earlier.
+    void reissue_on_superblock_verdict_change() {
+        auto cur = next_superblock_verdict();
+        if (!cur || !m_sb_next_verdict || m_sb_next_verdict->height != cur->height) {
+            m_sb_next_verdict = std::move(cur);
+            return;
+        }
+        if (*cur == *m_sb_next_verdict) return;
+        LOG_INFO << "[GOV] superblock verdict for h=" << cur->height << " changed "
+                 << superblock_verdict_name(m_sb_next_verdict->verdict) << " -> "
+                 << superblock_verdict_name(cur->verdict) << " ("
+                 << cur->payments.size() << " payee(s)); re-issuing work";
+        m_sb_next_verdict = std::move(cur);
+        ++m_sb_verdict_reissues;
+        notify_state_dirty();
+    }
+
     /// The verdict with every local gate, for an explicit R5 value (the
     /// cross-check evaluates the STRUCTURAL verdict with R5 forced true).
     SuperblockResolution resolve_at(uint32_t height, bool sync_complete) const {
@@ -4023,6 +4098,7 @@ private:
         }
         m_gov_store.clear_outstanding(o.object_hash);
         note_object_seen(o.object_hash);
+        m_gov_sync_status.note_accepted(m_now_fn());   // R5: accepted => re-arm
         LOG_INFO << "[GOVSYNC] trigger " << o.object_hash.GetHex().substr(0, 16)
                  << " (signature verified) for superblock h="
                  << trig->event_block_height << " with "
@@ -4042,7 +4118,11 @@ private:
     void tally_vote(const GovVoteContext& v, const std::string& key) {
         switch (check_vote(v)) {
             case GovSigCheck::Valid:
-                m_gov_store.add_verified_funding_vote(v.parent_hash, key, v.outcome, v.time);
+                // Re-arm only when the store kept the vote: an older vote, or
+                // a same-time lower outcome, from the same masternode is
+                // dropped (ProcessVote returns false, nothing is bumped).
+                if (m_gov_store.add_verified_funding_vote(v.parent_hash, key, v.outcome, v.time))
+                    m_gov_sync_status.note_accepted(m_now_fn());
                 note_vote_seen(v.vote_id);
                 return;
             case GovSigCheck::CannotVerify:
@@ -4607,6 +4687,8 @@ private:
         m_have_tip             = true;
         m_tip_body_pending     = false;
         m_tip_overdue_latched  = false;
+        // The verdict for the next height that this tip's work is built on.
+        m_sb_next_verdict      = next_superblock_verdict();
     }
 
     /// Promote the pending header tip to the serve tip iff ALL FOUR derived
@@ -4866,6 +4948,10 @@ private:
     // C5: the last height superblock_resolution() answered NotTriggered for
     // (written from the serve path's const call, read on block connect).
     mutable std::atomic<uint32_t> m_sb_not_triggered_served{0};
+    // The next height's superblock verdict as of the serve-tip move or the
+    // last re-issue (reissue_on_superblock_verdict_change).
+    std::optional<NextSuperblockVerdict> m_sb_next_verdict;
+    uint64_t m_sb_verdict_reissues{0};
     // C3 held objects / votes awaiting a verifiable signer; C4 orphans.
     std::vector<GovObjectContext> m_pending_objects;
     std::vector<HeldVote> m_unverifiable_votes;
