@@ -4,6 +4,8 @@
 #include "log.hpp"
 #include <btclibs/util/strencodings.h>
 
+#include <algorithm>
+
 // Per-socket TCP liveness (keepalive + user-timeout). Linux-specific socket
 // options are guarded by __linux__; the portable boost::asio keep_alive option
 // is armed unconditionally. See Socket::init().
@@ -150,6 +152,7 @@ void Socket::read()
         abort_connection();
         return;
     }
+    m_inbound = packet;
     read_prefix(packet);
 }
 
@@ -306,20 +309,17 @@ void Socket::read_length(std::shared_ptr<Packet> packet)
                 m_node->error(ec, get_addr());
                 return;
             }
-            // DoS cap: a malicious or corrupt peer can send a huge length here
-            // and crash us with std::bad_alloc / std::length_error from the
-            // payload resize. Bitcoin Core uses MAX_PROTOCOL_MESSAGE_LENGTH=4MiB;
-            // we use 32MiB to accommodate Dash's larger mnlistdiff messages with
-            // headroom. Disconnect cleanly on cap exceedance.
-            constexpr uint32_t MAX_MESSAGE_LENGTH = 32u * 1024u * 1024u;
-            if (packet->message_length > MAX_MESSAGE_LENGTH)
+            // A declared length above this socket's cap (default
+            // DEFAULT_MAX_MESSAGE_LENGTH, 32 MiB) ends the connection. Nothing
+            // is allocated for the payload here: read_payload grows the
+            // buffer as the payload bytes arrive.
+            if (packet->message_length > m_max_message_length)
             {
                 m_node->error("message_length " + std::to_string(packet->message_length)
-                              + " exceeds cap " + std::to_string(MAX_MESSAGE_LENGTH),
+                              + " exceeds cap " + std::to_string(m_max_message_length),
                               get_addr());
                 return;
             }
-            packet->payload.resize(packet->message_length);
             read_checksum(packet);
         }
     );
@@ -341,13 +341,39 @@ void Socket::read_checksum(std::shared_ptr<Packet> packet)
     );
 }
 
+// Make room for the next `step` payload bytes of a payload declared `declared`
+// bytes long. The capacity at least doubles when it runs out (so the copying
+// stays linear in the payload size) but never exceeds `declared`, and never
+// exceeds the larger of (bytes held + step) and twice the previous capacity:
+// the buffer only ever runs ahead of the bytes received by a bounded amount.
+static void grow_payload(std::vector<std::byte>& payload, size_t step, size_t declared)
+{
+    const size_t need = payload.size() + step;
+    if (need > payload.capacity())
+        payload.reserve(std::min(declared, std::max(need, 2 * payload.capacity())));
+    payload.resize(need);
+}
+
+// Reads the payload PAYLOAD_READ_CHUNK bytes at a time, each piece into a
+// buffer just grown to hold it; then the message is processed and the next
+// one read. A payload of at most one chunk (an empty one included) is a single
+// read of exactly its length.
 void Socket::read_payload(std::shared_ptr<Packet> packet)
 {
-    ASYNC_READ(boost::asio::buffer(packet->payload.data(), packet->message_length),
+    const size_t have = packet->payload.size();
+    const size_t step = std::min<size_t>(packet->message_length - have, PAYLOAD_READ_CHUNK);
+    grow_payload(packet->payload, step, packet->message_length);
+    ASYNC_READ(boost::asio::buffer(packet->payload.data() + have, step),
         {
             if (ec)
             {
                 m_node->error(ec, get_addr());
+                return;
+            }
+
+            if (packet->payload.size() < packet->message_length)
+            {
+                read_payload(packet);
                 return;
             }
 

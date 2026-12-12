@@ -20,6 +20,7 @@
 
 #include "dash_v36_live_fixture.hpp"   // IdentityGuard, DataDirGuard, LiveNode, ProbeNode, mine_v36, ...
 
+#include <impl/dash/auto_ratchet.hpp>
 #include <impl/dash/dashboard_views.hpp>
 
 #include <functional>
@@ -109,6 +110,67 @@ TEST(DashReloadBlockFlag, AReloadedBlockSolutionKeepsItsFlagAndFiresNoEvent)
     const dash::dashboard::ViewContext ctx;
     EXPECT_TRUE(dash::dashboard::build_share_detail(t, hg.GetHex(), ctx).value("is_block_solution", false));
     EXPECT_FALSE(dash::dashboard::build_share_detail(t, hc.GetHex(), ctx).value("is_block_solution", true));
+
+    node->hold_think_slot(false);
+    node->shutdown_persistence();
+    node.reset();
+}
+
+// A share received from a peer and reloaded from the store carries the restored
+// marker, not its old peer and not self: the store keeps no origin, so the
+// reloaded share adds no origin to the ratchet window.
+TEST(DashReloadBlockFlag, AReloadedShareCarriesTheRestoredMarkerAndAddsNoOrigin)
+{
+    IdentityGuard guard;
+    DataDirGuard dd("c2pool_dash_reload_origin");
+    const auto p = iso_params(36);
+    const std::string sub = SharechainConfig::data_subdir(false);
+
+    dash::ShareChain scratch;
+    const auto gen = mine_v36(scratch, p, info(uint256(), 1, 0xa1, 36));
+    scratch.add(new dash::DashV36Share(gen.share));
+    const auto child = mine_v36(scratch, p, info(gen.share.m_hash, 2, 0xb1, 36));
+    const uint256 hg = gen.share.m_hash, hc = child.share.m_hash;
+
+    auto origins_of = [](dash::ShareTracker& t, std::initializer_list<uint256> hs) {
+        std::vector<dash::VoteOrigin> w;
+        for (const auto& h : hs)
+            t.chain.get_share(h).invoke([&](auto* obj) {
+                w.push_back({static_cast<int64_t>(obj->m_desired_version), obj->peer_addr});
+            });
+        return w;
+    };
+
+    {
+        LiveNode n(p, sub);
+        n.receive({{36, wire_of(gen.share)}, {36, wire_of(child.share)}});
+        ASSERT_TRUE(n.pump_until([&](dash::ShareTracker& t) {
+            return t.chain.contains(hg) && t.chain.contains(hc);
+        }));
+        auto& t = n.quiesce();
+        EXPECT_EQ(dash::count_distinct_yes_origins(origins_of(t, {hg, hc}), 36), 1)
+            << "received from one peer: one origin";
+        n.node->shutdown_persistence();
+    }   // LevelDB closed
+
+    boost::asio::io_context ioc;
+    dash::Config cfg("dash-reload-origin-kat");
+    auto node = std::make_unique<ProbeNode>(&ioc, &cfg);
+    node->tracker().m_coin_params = p;
+    fs::create_directories(core::filesystem::config_path() / sub);
+    node->init_storage(sub);   // load_persisted_shares
+    node->join_compute_pools();
+    auto& t = node->tracker();
+
+    ASSERT_TRUE(t.chain.contains(hg));
+    ASSERT_TRUE(t.chain.contains(hc));
+    for (const auto& h : {hg, hc})
+        t.chain.get_share(h).invoke([&](auto* obj) {
+            EXPECT_EQ(obj->peer_addr, dash::restored_share_origin());
+            EXPECT_FALSE(dash::is_self_origin(obj->peer_addr));
+        });
+    EXPECT_EQ(dash::count_distinct_yes_origins(origins_of(t, {hg, hc}), 36), 0)
+        << "a reloaded share adds no origin";
 
     node->hold_think_slot(false);
     node->shutdown_persistence();

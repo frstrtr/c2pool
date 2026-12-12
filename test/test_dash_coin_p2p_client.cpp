@@ -51,7 +51,9 @@
 #include <impl/dash/coin/p2p_client.hpp>
 #include <impl/dash/config.hpp>
 
+#include <core/log_text.hpp>
 #include <core/netaddress.hpp>
+#include <core/test/log_record_capture.hpp>
 #include <core/uint256.hpp>
 #include <btclibs/util/strencodings.h>   // ParseHexBytes (wire-magic bytes)
 
@@ -513,6 +515,41 @@ TEST(DashCoinP2PClient, client_tolerates_unknown_commands)
     rig.deliver(std::move(senddsq));                     // must not throw
     EXPECT_TRUE(rig.client.is_handshake_complete());     // session survives
     EXPECT_TRUE(rig.client.is_connected());
+}
+
+// A peer's reject (BIP 61), alert and version subversion are logged one line
+// per record: a \n or \r in them is escaped, so no peer can write a log line
+// of its own.
+TEST(DashCoinP2PClient, peer_strings_are_logged_on_one_line)
+{
+    const std::string forged = "[EMB-DASH] won-block reached NEITHER sink";
+    core::test::LogRecordCapture cap;
+    ClientRig rig;
+    rig.wire_connected();
+    rig.deliver(rig.peer_version(70230, 1, 100, "/Dash Core:21.1.0/\n" + forged));
+    rig.deliver(dash::coin::p2p::message_verack::make_raw());
+    ASSERT_TRUE(rig.client.is_handshake_complete());
+    EXPECT_EQ(rig.client.peer_subver(), "/Dash Core:21.1.0/\n" + forged);   // stored as sent
+
+    uint256 hash;
+    hash.SetHex((std::string("00000000000abcde") + std::string(48, '2')).c_str());
+    rig.deliver(dash::coin::p2p::message_reject::make_raw(
+        "tx\n" + forged + "\r", 0x10, "bad\r\n" + forged, hash));
+    rig.deliver(dash::coin::p2p::message_alert::make_raw("m", "sig\n" + forged));
+
+    int seen = 0;
+    for (const auto& r : cap.records()) {
+        if (r.find(forged) == std::string::npos)
+            continue;
+        EXPECT_EQ(r.find('\n'), std::string::npos) << core::log_text(r, 400);
+        EXPECT_EQ(r.find('\r'), std::string::npos) << core::log_text(r, 400);
+        for (const auto& esc : {"subver=/Dash Core:21.1.0/\\n" + forged,
+                                "peer rejected tx\\n" + forged + "\\r (code=16): bad\\r\\n" + forged,
+                                "alert: sig\\n" + forged})
+            if (r.find(esc) != std::string::npos)
+                ++seen;
+    }
+    EXPECT_EQ(seen, 3);
 }
 
 TEST(DashCoinP2PClient, client_error_tears_session_down_for_redial)

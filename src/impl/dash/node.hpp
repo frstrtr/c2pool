@@ -21,6 +21,7 @@
 #include "share_chain.hpp"
 #include "share_tracker.hpp"
 #include "share_precheck.hpp"        // #1828 per-message caps on incoming shares
+#include "unadopted_shares.hpp"      // frees received shares dropped before adoption
 #include "peer_misbehaviour.hpp"     // #1829 graded misbehaviour score + IP ban
 #include "peer.hpp"
 #include "min_protocol_gate.hpp"
@@ -338,6 +339,10 @@ protected:
         NetService addr;
     };
     std::vector<PendingShareBatch> m_pending_adds;
+    // Received shares freed without adoption on the two drop paths: a batch
+    // dropped at the MAX_PENDING_ADDS cap and a sharereply with no pending
+    // request (unadopted_shares.hpp).
+    std::atomic<uint64_t> m_unadopted_shares_freed{0};
     // Deferred mint drain hook (set_deferred_mint_drain). IO-thread-only.
     std::function<void()> m_deferred_mint_drain;
 
@@ -1827,10 +1832,20 @@ public:
 
     // Completes a pending async share request when a sharereply arrives.
     // Inline (mirrors dgb) so the reply-matcher plumbing needs no node.cpp.
+    // A reply whose request already ended (timed out or cancelled) reaches no
+    // handler: its parsed shares are freed here.
     void got_share_reply(uint256 id, dash::ShareReplyData shares)
     {
-        try { m_share_getter.got_response(id, shares); }
-        catch (const std::invalid_argument&) { /* request already timed out */ }
+        m_unadopted_shares_freed.fetch_add(
+            deliver_share_reply(m_share_getter, id, std::move(shares)),
+            std::memory_order_relaxed);
+    }
+
+    /// Received shares freed without adoption (cap-dropped batches and
+    /// sharereplies with no pending request).
+    uint64_t unadopted_shares_freed() const
+    {
+        return m_unadopted_shares_freed.load(std::memory_order_relaxed);
     }
 
     // Register a callback fired when a bestblock message is received from a

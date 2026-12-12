@@ -77,9 +77,9 @@ std::vector<std::string> ltc_addresses(bool testnet)
         out.push_back(core::script_to_address(p2sh(h(0x22)), "", acc.p2pkh_versions[0], v));
     out.push_back(core::script_to_address(witness(0, h(0x33)), hrp, acc.p2pkh_versions[0], acc.p2sh_versions[0]));
     out.push_back(core::script_to_address(witness(0, h(0x44, 32)), hrp, acc.p2pkh_versions[0], acc.p2sh_versions[0]));
-    const auto p2tr = bech32::encode_segwit(hrp, 1, std::vector<uint8_t>(32, 0x55));
-    if (!p2tr.empty())
-        out.push_back(p2tr);
+    // P2TR of 0x55 x32 in its BIP350 spelling (bech32m), computed apart from c2pool.
+    out.push_back(testnet ? "tltc1p242424242424242424242424242424242424242424242424242s5wkveh"
+                          : "ltc1p242424242424242424242424242424242424242424242424242slpjjxz");
     return out;
 }
 

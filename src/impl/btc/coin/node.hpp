@@ -8,6 +8,7 @@
 #include <boost/asio.hpp>
 
 #include <btclibs/util/strencodings.h>          // HexStr
+#include <core/host_port_diag.hpp>             // format_host_port: [v6]:port in the ARMED line
 
 #include "rpc.hpp"
 #include "p2p_node.hpp"
@@ -134,7 +135,8 @@ public:
         m_rpc = std::make_unique<NodeRPC>(m_context, this, m_config->coin()->m_testnet);
         m_rpc->connect(addr, userpass);
         LOG_INFO << "[BTC] submitblock RPC backup ARMED: NodeRPC -> "
-                 << addr.to_string() << " (creds from bitcoin.conf)";
+                 << core::format_host_port(addr.address(), addr.port())
+                 << " (creds from bitcoin.conf)";
     }
 
     /// True once arm_submit_rpc has bound the submitblock backup leg.

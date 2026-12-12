@@ -12,6 +12,8 @@
 #include <core/uint256.hpp>
 #include <core/pack_types.hpp>
 
+#include <atomic>
+#include <cstdint>
 #include <optional>
 #include <type_traits>
 #include <string>
@@ -19,6 +21,26 @@
 
 namespace dash
 {
+
+// The number of share objects of one type alive in this process. Not a wire
+// field: it lives in each share as an empty member that counts itself in and
+// out, so a copy counts as a new object and assignment changes nothing. The
+// KATs read it to check that a share the node refuses, drops or already holds
+// leaves no object behind.
+template <typename Tag>
+struct LiveShareCount
+{
+    static inline std::atomic<std::int64_t> s_live{0};
+
+    LiveShareCount() noexcept { s_live.fetch_add(1, std::memory_order_relaxed); }
+    LiveShareCount(const LiveShareCount&) noexcept : LiveShareCount() {}
+    LiveShareCount(LiveShareCount&&) noexcept : LiveShareCount() {}
+    LiveShareCount& operator=(const LiveShareCount&) noexcept { return *this; }
+    LiveShareCount& operator=(LiveShareCount&&) noexcept { return *this; }
+    ~LiveShareCount() { s_live.fetch_sub(1, std::memory_order_relaxed); }
+
+    static std::int64_t live() noexcept { return s_live.load(std::memory_order_relaxed); }
+};
 
 // Dash Share v16 — inherits from BaseShare<uint256, 16>
 // Wire format: [VarInt type=16][VarStr packed_contents]
@@ -69,6 +91,9 @@ struct DashShare : chain::BaseShare<uint256, 16>
     // audit trail can show which peer gossiped each share (matches LTC
     // share.hpp's NetService peer_addr field).
     NetService peer_addr;
+
+    // Not on the wire: counts live DashShare objects (LiveShareCount above).
+    LiveShareCount<DashShare> m_live_count;
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -159,6 +184,9 @@ struct DashV36Share : chain::BaseShare<uint256, 36>
     // Ingestion metadata — not on the wire (parity with DashShare::peer_addr).
     NetService peer_addr;
 
+    // Not on the wire: counts live DashV36Share objects (LiveShareCount above).
+    LiveShareCount<DashV36Share> m_live_count;
+
     DashV36Share() {}
     DashV36Share(const uint256& hash, const uint256& prev_hash)
         : chain::BaseShare<uint256, 36>(hash, prev_hash) {}
@@ -170,5 +198,11 @@ struct DashV36Share : chain::BaseShare<uint256, 36>
 // (check_share_type_admitted) is accepted.
 template <typename T>
 concept is_live_share = std::is_same_v<T, DashShare> || std::is_same_v<T, DashV36Share>;
+
+// Live share objects of both DASH share types in this process.
+inline std::int64_t live_share_objects() noexcept
+{
+    return LiveShareCount<DashShare>::live() + LiveShareCount<DashV36Share>::live();
+}
 
 } // namespace dash

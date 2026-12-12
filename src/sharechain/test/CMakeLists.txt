@@ -4,8 +4,14 @@ if (BUILD_TESTING AND GTest_FOUND)
     # forests (random_forest.hpp). In this allowlisted target (the #769 trap).
     # merged_payout_hash_memo_test.cpp: the compute_merged_payout_hash memo
     # (merged_payout_hash_memo.hpp): key fields, LRU replacement, threads.
+    # share_variants_load_throw_test.cpp: ShareVariants::load frees the share
+    # it allocated when the read throws (a live-instance count is the oracle).
+    # prepared_list_same_hash_test.cpp: PreparedList keeps one node per hash
+    # (the same share twice in a batch), checked against a verbatim copy of
+    # the previous header (prepared_list_master_ref.hpp).
     add_executable(sharechain_test share_test.cpp share_variants_clone_ownership_test.cpp
-        get_chain_bound_test.cpp merged_payout_hash_memo_test.cpp)
+        get_chain_bound_test.cpp merged_payout_hash_memo_test.cpp
+        share_variants_load_throw_test.cpp prepared_list_same_hash_test.cpp)
     target_link_libraries(sharechain_test PRIVATE
         GTest::gtest_main GTest::gtest
         core ltc

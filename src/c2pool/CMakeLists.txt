@@ -543,18 +543,31 @@ add_test(NAME bip110_m2_workshape_kat COMMAND bip110_m2_workshape_kat)
 # Also (17) the work a miner gets on an EMPTY share chain with mempool serving
 # on: a real core::StratumServer on 127.0.0.1, an empty ShareTracker behind the
 # PPLNS producer; with a priced tx the sharechain job is mineable and
-# coinbase-only.
+# coinbase-only. (18) a stratum submit mints the genesis share through the
+# production seams (mint_submitted_share / job_ref_hash) on a real Node.
 # Also (19): with the share chain on, a job waits for the miner's login, an
 # empty login is refused, and a share on either arm carries the payout its
-# job's coinbase ref committed.
+# job's coinbase ref committed; the won-block arm reports the share minted on
+# the block after the submit fn and the mint, and a report that throws leaves
+# the submit accepted.
+# Also (18r) and (22): the round segments of found blocks (#1830) -- the seams
+# of sharechain_wiring.hpp on the real Node, the sharechain walk against a fake
+# lookup, and the recorder against a fake chain and a LevelDB.
 add_executable(bip110_m3_serving_kat
     bip110_m3_serving_kat.cpp
     bip110_relay_template_kat.cpp
     bip110_template_finality_kat.cpp
+    bip110_round_split_kat.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
+    # (18) a real bip110::pool::Node behind the production sharechain seams.
+    ${CMAKE_SOURCE_DIR}/src/impl/bip110/pool/node.cpp
+    ${CMAKE_SOURCE_DIR}/src/impl/bip110/pool/protocol_actual.cpp
 )
-target_compile_definitions(bip110_m3_serving_kat PRIVATE __C2POOL_COIN_BIP110__=1)
+# C2POOL_BIP110_TEST_SEAMS: PoolConfig::override_max_target exists (an easier
+# share floor for (18)). Test targets only; main_bip110.cpp refuses to compile
+# with it. Every TU of this target sees the same max_target().
+target_compile_definitions(bip110_m3_serving_kat PRIVATE __C2POOL_COIN_BIP110__=1 C2POOL_BIP110_TEST_SEAMS=1)
 target_link_libraries(bip110_m3_serving_kat
     bip110_coin
     c2pool_payout
@@ -845,6 +858,18 @@ if(UNIX)
   set_tests_properties(ltc_regtest_flag_parses PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+# ── c2pool-ltc explorer on by default; off by config or --no-explorer ──
+# The resolution and the main_ltc.cpp pins are in share_test
+# (src/impl/ltc/test/ltc_explorer_setting_test.cpp).
+# Behaviour: the binary takes both flags; start.sh's ltc arm follows the setting.
+if(UNIX)
+  add_test(NAME ltc_explorer_flag_parses
+           COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/ltc_explorer_flag_parses.sh $<TARGET_FILE:c2pool-ltc>)
+  add_test(NAME ltc_start_sh_explorer
+           COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/ltc_start_sh_explorer.sh ${CMAKE_SOURCE_DIR}/start.sh)
+  set_tests_properties(ltc_explorer_flag_parses ltc_start_sh_explorer PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 # ── KAT: PR-0 ARRIVAL INSTRUMENTATION schema (dashd-cut coin-P2P foundation) ──
 # Locks the OffEmbeddedWindow arrival/fold split invariant
 # (arrival_ms + fold_ms == window_ms) and the per-peer per-datum-class
@@ -924,26 +949,21 @@ add_executable(c2pool-v37 v37/main_v37.cpp)
 c2pool_wire_version(c2pool-v37)
 target_include_directories(c2pool-v37 PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(c2pool-v37 Threads::Threads)
+target_compile_definitions(c2pool-v37 PRIVATE C2POOL_V37_OWED_RETIRED)   # the owed fence (assertion below)
 
-# ── Track A2 / W6: compile-only type-check of the LevelDB-backed persistence ──
-# HONESTY GUARD (bch-embedded #1506 review). The W6 persistence binding
-# (LevelDBSettleStore in c2pool/v37/w6_persistence.hpp) and the main_v37.cpp W6
-# lifecycle (store open -> RecoveryDriver::recover -> close) sit behind
-# W6_ENABLE_LEVELDB, which the leveldb-free c2pool-v37 simnet scaffold above does
-# NOT define. Left at that, the binding + wiring would compile on NO target in
-# the tree -- proven only through the in-memory FaultSettleStore double, never
-# against core. This target recompiles THAT SAME main_v37.cpp translation unit
-# with W6_ENABLE_LEVELDB defined; linking core (PRIVATE, usage-requirements only)
-# inherits the leveldb + Boost include dirs, so LevelDBOptions' 9-field
-# positional aggregate and create_batch()'s guaranteed-elided prvalue are
-# type-checked against src/core. COMPILE-ONLY by design -- an OBJECT library:
-# its source is compiled (which is the whole point), nothing is linked or run.
-# It is listed in build.yml's --target list on BOTH legs so CI actually compiles
-# it; a c2pool/ target (not under */test/) it is outside the drift-guard glob,
-# and being build-only it registers no CTest.
+# ── c2pool-v37-w6-leveldb-compile-check: kept by name, owed path removed ─────
+# This OBJECT target used to recompile v37/main_v37.cpp with W6_ENABLE_LEVELDB,
+# the W0 scaffold's LevelDB settle-store lifecycle (store open ->
+# RecoveryDriver::recover -> close, through v37/w6_persistence.hpp into the
+# owed ledger). The owed payout is retired and Path B is the only v37 mode, so
+# that path is built nowhere: the target no longer defines W6_ENABLE_LEVELDB and
+# carries the owed fence like every v37 product target. It now compiles the
+# same main_v37.cpp TU as c2pool-v37, against core's usage requirements. It
+# stays because build.yml lists it by name on both legs. COMPILE-ONLY: an
+# OBJECT library, nothing links it, it registers no CTest.
 add_library(c2pool-v37-w6-leveldb-compile-check OBJECT v37/main_v37.cpp)
 target_compile_features(c2pool-v37-w6-leveldb-compile-check PRIVATE cxx_std_20)
-target_compile_definitions(c2pool-v37-w6-leveldb-compile-check PRIVATE W6_ENABLE_LEVELDB)
+target_compile_definitions(c2pool-v37-w6-leveldb-compile-check PRIVATE C2POOL_V37_OWED_RETIRED)   # the owed fence (assertion below)
 target_include_directories(c2pool-v37-w6-leveldb-compile-check PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(c2pool-v37-w6-leveldb-compile-check PRIVATE core Threads::Threads)
 # ── Track A2 / Milestone A: the live stagenet Monero/RandomX daemon ──────────
@@ -981,6 +1001,7 @@ target_include_directories(c2pool-v37-xmr PRIVATE
     ${CMAKE_SOURCE_DIR}/src/impl/xmr/coin/vendor
     ${CMAKE_SOURCE_DIR}/src/impl/xmr/coin/compat)
 target_compile_definitions(c2pool-v37-xmr PRIVATE V37_XMR_HAVE_MONERO_CRYPTO)
+target_compile_definitions(c2pool-v37-xmr PRIVATE C2POOL_V37_OWED_RETIRED)   # the owed fence (assertion below)
 c2pool_xmr_drops_default(c2pool-v37-xmr)   # V37_XMR_DROPS_DEFAULT (default OFF; see the helper)
 target_compile_features(c2pool-v37-xmr PRIVATE cxx_std_20)
 # xmr_template carries the clean-room block template + the authored primitive
@@ -1065,66 +1086,69 @@ if (XMR_BUILD_RANDOMX AND TARGET randomx)
     target_compile_definitions(c2pool-v37-xmr PRIVATE
         V37_XMR_O2_WITH_RANDOMX XMR_NATIVE_NODE_HAVE_RANDOMX=1)
 endif()
-# ── Track A2 / Milestone A-BTC: the live BITCOIN-FAMILY single-node daemon ────
-# c2pool-v37-btc: the single-node DASH-regtest/devnet-capable (LTC testnet4
-# alternate) daemon (XbtcNode, src/c2pool/v37/btc/). It wires the MERGED v37
-# lane (V37Engine / OwedLedger / W5 NATIVE coinbase) to the mature v36 coin
-# plumbing behind ICoinBackend + core::StratumServer; it defines NO consensus
-# digest. Like c2pool-v37 it links ONLY Threads — the lifecycle is header-only
-# and the local/CI compile gate runs against MockCoinBackend (HARD SAFETY 6: the
-# heavy DASH/LTC coin libs link on the follow-on that fills DashCoinBackend /
-# LtcCoinBackend). EXPERIMENTAL — prototype, DASH-regtest/devnet only (mainnet
-# refused without --i-understand-mainnet); see the file banner + btc/README.md.
+# ── c2pool-v37-btc / c2pool-v37-btc-dash: RETIRED with the owed payout ──────
+# The owed payout is retired and Path B is the only v37 mode. Both BTC-family
+# v37 binaries start nothing: main() calls the pure refusal
+# (v37/v37_owed_retired.hpp) first and refuses every start (exit 11) except
+# --help given alone. Neither includes or constructs an owed-ledger,
+# settle-store, finalize-driver or payout object. The targets stay because CI
+# builds them by name (build.yml --target lists); v37_owed_retired_binary_kat
+# runs both. The lifecycle headers under v37/btc/ and their own test targets
+# (v37_btc_node_smoke, v37_btc_digest_drift_kat, f1_finalize_kat_btc, ...)
+# still build until that code is deleted; they are tests, not products.
 add_executable(c2pool-v37-btc v37/main_v37_btc.cpp)
 c2pool_wire_version(c2pool-v37-btc)
 target_include_directories(c2pool-v37-btc PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(c2pool-v37-btc Threads::Threads)
+target_compile_definitions(c2pool-v37-btc PRIVATE C2POOL_V37_OWED_RETIRED)   # the owed fence (assertion below)
 
-# ── Track A2 / Milestone A-BTC, PR-1: the DASH-regtest LIVE leg ──────────────
-# c2pool-v37-btc-dash: the same XbtcNode lifecycle as c2pool-v37-btc, bound to
-# ONE `dashd -regtest`/`-devnet` over the mature v36 dash::coin::NodeRPC client
-# (btc/dash_rpc_coin_backend.hpp, a REAL ICoinBackend: getblockchaininfo /
-# getblockheader / getblocktemplate / submitblock) and the v36 DASHWorkSource
-# stratum front-end, plus the coin-agnostic block-event driver
-# (btc/block_event_driver.hpp: FOUND -> FINALIZED -> ORPHANED sequencing, the
-# write-ahead pending-FOUND sidecar and the restart re-drive through the one
-# consumer-tree seam BtcFinalizeDriver::reseed_found). It defines NO consensus
-# digest; nothing under src/sharechain/v37 and no w4_settlement.hpp line changes.
-# This is the HEAVY leg (Boost.Asio/Beast + jsonrpccxx + LevelDB + X11):
-# c2pool-v37-btc above STAYS Threads-only (HARD SAFETY 6) and keeps the
-# CI-runnable --selftest. Link set = the DASH library set of c2pool-dash /
-# dash_hdr_backfill_window_kat (the DASHWorkSource bodies pull the whole
-# c2pool-dash SCC); dash_scriptcheck is omitted exactly as the DASH KATs omit it
-# (its only consumer is main_dash.cpp's --embedded-fold-checkscripts lambda).
-# Listed in build.yml's linux-leg --target list next to c2pool-v37-btc so it is
-# compiled + linked at PR time (a c2pool/ target, not under */test/, so outside
-# the drift-guard glob; registers no CTest -- the runtime gate is the
-# operator-run DASH-regtest runbook, v37/tools/runbook_dash_regtest.sh). Like
-# c2pool-dash it is NOT on the ASan+UBSan leg: that leg carries no heavy coin
-# executable (its -j4 memory cap), and the DASH object graph it would exercise
-# is already sanitizer-built there through dash_hdr_backfill_window_kat.
-# EXPERIMENTAL -- DASH regtest/devnet only; mainnet refused without
-# --i-understand-mainnet. Build: cmake --build <dir> --target c2pool-v37-btc-dash
+# c2pool-v37-btc-dash: the same refusal-only entrypoint. Its former link set
+# (core, pool, sharechain, c2pool_node_enhanced, dash, c2pool_payout,
+# c2pool_merged_mining, c2pool_hashrate, c2pool_storage, c2pool_difficulty,
+# dash_x11, dash_rpc, dash_stratum, dash_block_replay, dash_bls_verify, btclibs,
+# yaml-cpp, nlohmann_json, Boost) is dropped: nothing the entrypoint reaches
+# needs it. It links like c2pool-v37-btc (Threads, kept for parity), so it is
+# light enough for the ASan+UBSan leg, where v37_owed_retired_binary_kat builds
+# it as a dependency.
 add_executable(c2pool-v37-btc-dash v37/main_v37_btc_dash.cpp)
 c2pool_wire_version(c2pool-v37-btc-dash)
 target_compile_features(c2pool-v37-btc-dash PRIVATE cxx_std_20)
 target_include_directories(c2pool-v37-btc-dash PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(c2pool-v37-btc-dash
-    core pool sharechain
-    c2pool_node_enhanced
-    dash
-    c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage c2pool_difficulty
-    dash_x11
-    dash_rpc
-    dash_stratum
-    dash_block_replay
-    dash_bls_verify
-    btclibs
-    yaml-cpp::yaml-cpp
-    nlohmann_json::nlohmann_json
-    ${Boost_LIBRARIES}
-    Threads::Threads
-)
+target_link_libraries(c2pool-v37-btc-dash Threads::Threads)
+target_compile_definitions(c2pool-v37-btc-dash PRIVATE C2POOL_V37_OWED_RETIRED)   # the owed fence (assertion below)
+
+# ── OWED RETIRED: the fence on every v37 product target ──────────────────────
+# The owed payout is retired and Path B is the only v37 mode. Every v37 product
+# target carries C2POOL_V37_OWED_RETIRED, and each owed-ledger header
+# (v37/w4_settlement.hpp, v37/w4_owed_incremental.hpp, v37/owed_event_log.hpp,
+# v37/settle_finalize_driver.hpp, v37/w5_coinbase.hpp with the owed payout
+# floor, v37/btc/btc_settle_store.hpp, v37/btc/btc_finalize_driver.hpp) stops
+# the compile with #error under it: no product can include owed code. Test
+# targets of that code do not carry it while the code still exists
+# (v37_owed_retired_fence_kat* prove the fence fires). This configure-time
+# assertion fails unless every listed product target, and every c2pool-v37*
+# executable defined in src/c2pool/CMakeLists.txt, carries the definition.
+set(C2POOL_V37_PRODUCT_TARGETS c2pool-v37 c2pool-v37-w6-leveldb-compile-check c2pool-v37-xmr
+                               c2pool-v37-btc c2pool-v37-btc-dash)
+set(_c2pool_v37_fence_targets ${C2POOL_V37_PRODUCT_TARGETS})
+get_property(_c2pool_dir_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(_t IN LISTS _c2pool_dir_targets)
+    get_target_property(_tt ${_t} TYPE)
+    if (_t MATCHES "^c2pool-v37" AND _tt STREQUAL "EXECUTABLE")
+        list(APPEND _c2pool_v37_fence_targets ${_t})
+    endif()
+endforeach()
+list(REMOVE_DUPLICATES _c2pool_v37_fence_targets)
+foreach(_t IN LISTS _c2pool_v37_fence_targets)
+    if (NOT TARGET ${_t})
+        message(FATAL_ERROR "v37 product target ${_t} is listed but not defined")
+    endif()
+    get_target_property(_defs ${_t} COMPILE_DEFINITIONS)
+    if (NOT _defs OR NOT "C2POOL_V37_OWED_RETIRED" IN_LIST _defs)
+        message(FATAL_ERROR "v37 product target ${_t} does not carry C2POOL_V37_OWED_RETIRED: "
+                            "the owed payout is retired and no v37 product may build owed code")
+    endif()
+endforeach()
 
 # W0 HAND-WIRES its consumer-side test dir explicitly. Test wiring in this repo
 # is hand-listed add_subdirectory/add_test — there is no file(GLOB) over
