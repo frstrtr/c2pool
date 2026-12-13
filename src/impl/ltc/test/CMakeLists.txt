@@ -606,6 +606,13 @@ if (BUILD_TESTING AND GTest_FOUND)
     # verify_input_script driven with spends signed here by libsecp256k1
     # (P2PKH, P2WPKH, P2TR key path, P2SH multisig, malformed requests).
     # Same folding rule.
+    # utxo_write_watch_test.cpp: the c2pool-ltc watchdog rule for a silent io
+    # thread (abort past 30 s outside marked UTXO writes or past 300 s in all;
+    # a stall line per check while it waits), writes held open by a test
+    # thread, and main_ltc.cpp's wiring of the mark at each write to the LTC
+    # UTXO store, in the io pulse and in the external watchdog. Reads
+    # main_ltc.cpp through C2POOL_IMPL_DIR. Same folding rule.
+    #
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     add_executable(share_test
         auto_ratchet_blocked_by_test.cpp
@@ -767,6 +774,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         tip_age_synced_test.cpp
         utxo_order_test.cpp
         utxo_view_stats_test.cpp
+        utxo_write_watch_test.cpp
         version_switch_floor_test.cpp
         wirecompat_runtime_test.cpp
     )
