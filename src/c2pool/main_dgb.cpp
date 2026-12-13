@@ -1513,13 +1513,11 @@ int run_node(const core::CoinParams& params, bool testnet,
                     }
                     dgb_utxo_ptr->prune_undo(height, core::coin::DGB_MIN_BLOCKS_TO_KEEP);
 
-                    // Post-tip mempool maintenance (mirror BTC/LTC): drop mined
-                    // txs, then price newly-provable txs and evict inputs the
-                    // block spent out from under us.
-                    mempool.set_tip_height(height);
-                    mempool.remove_for_block(block);
-                    mempool.recompute_unknown_fees(dgb_utxo_ptr);
-                    mempool.revalidate_inputs(dgb_utxo_ptr);
+                    // Post-tip mempool maintenance (mirror BTC/LTC), under one
+                    // lock: drop mined txs, price newly-provable txs, evict
+                    // inputs the block spent out from under us, then the
+                    // 14-day expiry and the unpriced expiry and bound.
+                    mempool.on_block_connected(block, height, dgb_utxo_ptr);
                     // The view is at this block now: a body for the next one
                     // (built on the publisher's thread).
                     if (mempool_body_pub)

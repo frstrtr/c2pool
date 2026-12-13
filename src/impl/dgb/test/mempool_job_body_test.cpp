@@ -896,7 +896,7 @@ TEST(DgbMempoolJobBody, MainDgbWiresTheBodyFailClosed)
     EXPECT_NE(s.find("work_source->set_mempool_tx_eligible(dgb::coin::announce_quorum_unwired());"),
               std::string::npos) << "production does not install the refusing quorum hook";
     EXPECT_EQ(count_of(s, "set_mempool_tx_eligible("), 1u) << "another eligibility hook is installed";
-    const auto reval = s.find("mempool.revalidate_inputs(dgb_utxo_ptr);");
+    const auto reval = s.find("mempool.on_block_connected(block, height, dgb_utxo_ptr);");
     ASSERT_NE(reval, std::string::npos);
     const auto req = s.find("mempool_body_pub->request();", reval);
     ASSERT_NE(req, std::string::npos) << "a view connect does not ask for a new body";

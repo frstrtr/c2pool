@@ -76,6 +76,9 @@ MutableTransaction relay_tx(uint32_t index)
     tx.vin.push_back(in);
     dgb::coin::TxOut out;
     out.value = 40'000;
+    // A 25-byte output script: the relay path refuses a tx under 65
+    // non-witness bytes (tx-size-small).
+    out.scriptPubKey.m_data.assign(25, 0x76);
     tx.vout.push_back(out);
     return tx;
 }
