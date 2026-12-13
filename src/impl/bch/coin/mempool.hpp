@@ -286,9 +286,9 @@ public:
             for (const auto& vin : mtx.vin) {
                 auto key = std::make_pair(vin.prevout.hash, vin.prevout.index);
                 // Every mempool tx spending the same output is now invalid.
-                auto range = m_spent_outputs.equal_range(key);
                 std::vector<uint256> spenders;
-                for (auto it = range.first; it != range.second; ++it)
+                for (auto it = m_spent_outputs.lower_bound(std::make_pair(key, uint256()));
+                     it != m_spent_outputs.end() && it->first == key; ++it)
                     spenders.push_back(it->second);
                 for (const auto& conflict_txid : spenders) {
                     if (m_pool.count(conflict_txid)) {
@@ -820,14 +820,8 @@ private:
 
         // Clean up spent outputs index
         for (const auto& vin : it->second.tx.vin) {
-            auto key = std::make_pair(vin.prevout.hash, vin.prevout.index);
-            auto range = m_spent_outputs.equal_range(key);
-            for (auto so = range.first; so != range.second; ++so) {
-                if (so->second == txid) {
-                    m_spent_outputs.erase(so);
-                    break;
-                }
-            }
+            m_spent_outputs.erase(
+                std::make_pair(std::make_pair(vin.prevout.hash, vin.prevout.index), txid));
         }
 
         // Remove from time index
@@ -894,7 +888,8 @@ private:
         while (!stack.empty()) {
             const uint256 h = stack.back();
             stack.pop_back();
-            for (auto so = m_spent_outputs.lower_bound(std::make_pair(h, uint32_t{0}));
+            for (auto so = m_spent_outputs.lower_bound(
+                     std::make_pair(std::make_pair(h, uint32_t{0}), uint256()));
                  so != m_spent_outputs.end() && so->first.first == h; ++so) {
                 if (m_pool.count(so->second) && out.insert(so->second).second)
                     stack.push_back(so->second);
@@ -986,8 +981,10 @@ private:
     /// Conflict detection: (prev_txid, prev_n) → spending mempool txid.
     /// Mirrors Bitcoin Cash Node's mapNextTx for O(1) double-spend detection.
     // Every pooled spender of each outpoint (the pool may hold two spenders of
-    // one outpoint).
-    std::multimap<std::pair<uint256, uint32_t>, uint256> m_spent_outputs;
+    // one outpoint), keyed by (outpoint, spender txid): a removal erases its
+    // own record in O(log n), and the spenders of an outpoint, or of every
+    // output of a txid, are one ordered range.
+    std::set<std::pair<std::pair<uint256, uint32_t>, uint256>> m_spent_outputs;
 
     size_t m_total_bytes{0};    // sum of byte_size across all entries
     // The unpriced entries, (unpriced since, txid), oldest first.

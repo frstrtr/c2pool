@@ -40,6 +40,9 @@
 //      through every spender of an output (two pool entries may spend the
 //      same one): random pools checked against a fixed-point reference, one
 //      2,000-deep chain, and two pool spenders of one confirmed coin.
+//  12. REMOVING ONE OF MANY SPENDERS of an outpoint erases its own record
+//      only: a later block's spend of that outpoint still finds every other
+//      spender.
 //
 // Build posture matches the ABLA seam tests: header-only over coin/*.hpp +
 // <core/*>, plus coin/transaction.cpp for the MutableTransaction ctors. impl_bch
@@ -807,6 +810,48 @@ int main() {
 
         if (failures == at_start)
             std::cout << "[case 11] the conflict removal set is every pool spender and every in-pool descendant: ok\n";
+    }
+
+    // ---- 12) Removing one of many spenders of an outpoint -----------------
+    {
+        const int at_start = failures;
+        for (unsigned drop = 0; drop < 5; ++drop) {
+            Mempool pool;
+            const uint256 c = coin_hash(0xd0, drop);
+            std::vector<MutableTransaction> sp, kids;
+            for (unsigned i = 0; i < 5; ++i) {
+                sp.push_back(spend(c, 0, 9'000 + i));             // five spenders of c:0
+                CHECK(pool.add_tx_with_known_fee(sp.back(), 100));
+            }
+            for (unsigned i = 0; i < 5; ++i) {
+                if (i == drop)
+                    continue;
+                kids.push_back(spend(compute_txid(sp[i]), 0, 8'000 + i));
+                CHECK(pool.add_tx_with_known_fee(kids.back(), 100));
+            }
+            MutableTransaction other = spend(coin_hash(0xd1, drop), 0, 5'000);
+            CHECK(pool.add_tx_with_known_fee(other, 100));
+            CHECK(pool.size() == 10);
+
+            pool.remove_tx(compute_txid(sp[drop]));
+            CHECK(pool.size() == 9);
+
+            BlockType blk = make_block(/*nonce=*/7000 + drop);
+            blk.m_txs.push_back(spend(coin_hash(0xbf, 10 + drop), 0, 50));
+            blk.m_txs.push_back(spend(c, 0, 9));
+            pool.remove_for_block(blk);
+            for (const auto& t : sp)
+                CHECK(!pool.contains(compute_txid(t)));
+            for (const auto& t : kids)
+                CHECK(!pool.contains(compute_txid(t)));
+            CHECK(pool.contains(compute_txid(other)));
+            CHECK(pool.size() == 1);
+            PoolCounts pc = counts(pool);
+            CHECK(pc.index_nodes == 1 && pc.priced == 1);
+            CHECK(pc.counter_bytes == pc.entry_bytes);
+        }
+        if (failures == at_start)
+            std::cout << "[case 12] removing one of many spenders keeps the others' records: ok\n";
     }
 
     if (failures == 0) {
