@@ -99,7 +99,8 @@ struct Pool {
 /// A child spending output 0 of `parent`, at a fee its sender picks.
 MutableTransaction child_of(const MutableTransaction& parent, int64_t fee, uint8_t tag)
 {
-    return spend(txid_of(parent), 0, parent.vout[0].value - fee, tag);
+    MutableTransaction child = spend(txid_of(parent), 0, parent.vout[0].value - fee, tag);
+    return child;
 }
 
 /// Every byte and class gauge against a recount of the pool's entries.
