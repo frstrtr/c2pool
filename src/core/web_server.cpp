@@ -4601,13 +4601,18 @@ nlohmann::json MiningInterface::rest_miner_thresholds()
     double min_hr_dust = min_hr_normal / 30.0; // 30x DUST range
 
     // min_payout = subsidy / chain_length
-    double min_payout = static_cast<double>(subsidy) / 1e8 / chain_length;
+    const double block_subsidy = static_cast<double>(subsidy) / 1e8;
+    double min_payout = block_subsidy / chain_length;
 
     result["pool_hashrate"] = pool_hr;
     result["min_hashrate_normal"] = min_hr_normal;
     result["min_hashrate_dust"] = min_hr_dust;
+    // #2065: coin-neutral keys, in the node's own coin. The *_ltc keys carry
+    // the same values on every coin and are deprecated aliases.
+    result["min_payout"] = min_payout;
+    result["block_subsidy"] = block_subsidy;
     result["min_payout_ltc"] = min_payout;
-    result["block_subsidy_ltc"] = static_cast<double>(subsidy) / 1e8;
+    result["block_subsidy_ltc"] = block_subsidy;
     result["chain_length"] = chain_length;
     result["share_period"] = share_period;
     result["window_seconds"] = window_sec;

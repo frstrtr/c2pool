@@ -50,7 +50,7 @@ custom dashboard, or scraping pool metrics.
 |----------|---------|
 | `/current_payouts` | Current PPLNS payout distribution |
 | `/pplns/current` | PPLNS window snapshot |
-| `/pplns/miner/<address>` | PPLNS share/weight for one address |
+| `/pplns/miner/<address>` | PPLNS share/weight for one address. For an unknown miner: `400` with `{"error":"invalid_address"}` if the address is not 1–128 characters of `[0-9A-Za-z]`, else `404` with `{"error":"miner_not_found"}` |
 | `/miner_payouts/<address>` | Payout history/estimate for one address |
 | `/payout_addr`, `/payout_addrs` | Configured payout address(es) |
 
@@ -64,6 +64,9 @@ custom dashboard, or scraping pool metrics.
 | `/miner_thresholds` | Minimum viable hashrate and dust range |
 | `/stratum_security` | Stratum connection/security posture |
 | `/users`, `/user_stales`, `/stale_rates` | Per-user list and stale-share rates |
+
+### `/miner_thresholds` keys
+On the share-chain (v36) lanes, `block_subsidy` (the current block template's coinbase value) and `min_payout` (`block_subsidy / chain_length`, where `chain_length` is the share chain's length in shares, returned in the same reply) are in the node's own coin, printed as JSON decimal numbers in whole coins (the smallest unit divided by 10^8). Until the node has a block template, `block_subsidy` is a fixed `1.5625`. The older keys `block_subsidy_ltc` and `min_payout_ltc` carry the same values and are deprecated aliases. A v37 (Path B) node also answers this route; the formula above does not describe v37 payouts.
 
 ## Blocks & luck
 
