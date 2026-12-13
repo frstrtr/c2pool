@@ -156,6 +156,7 @@
 #include <core/uint256.hpp>                    // uint160 payout pubkey hash
 #include <core/target_utils.hpp>              // chain::target_to_difficulty (dashboard net-diff)
 #include <impl/dash/dashboard_found_block.hpp> // any-participant /recent_blocks feed (peer-found blocks)
+#include <impl/dash/dashboard_best_share.hpp>  // stratum submit feed -> Best Share legs only
 #include <impl/dash/dashboard_views.hpp>       // sharechain window / delta / share-detail read-models
 #include <impl/dash/dashboard_pplns.hpp>       // PPLNS payout read-model (pool-wide + per-share)
 
@@ -5170,20 +5171,21 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // ── REAL best-share feed for the dashboard "Best Share" card ──────
         // Every ACCEPTED stratum submit reports the actual PoW difficulty of
         // the found hash (target_to_difficulty(pow_hash)) + miner + pow-hash.
-        // record_share_difficulty tracks the pool-wide/session/round max WITH
-        // the hash + timestamp; /best_share + /local_stats render it. This is
-        // the ONLY Best Share feed on DASH: the tracker's verified-share
-        // m_on_share_difficulty hook (wired above) feeds the ring and share
-        // stats only (update_best=false). Display only; the callback touches
-        // no share/target/payout logic (consensus-neutral).
+        // It raises the pool-wide/session/round Best Share legs WITH the hash
+        // + timestamp; /best_share + /local_stats render it. This is the ONLY
+        // Best Share feed on DASH, and it feeds nothing else: the per-miner
+        // hashrate ring and share stats are fed by the tracker's
+        // verified-share m_on_share_difficulty hook (wired above) with the
+        // share TARGET difficulty (dashboard_best_share.hpp). Display only;
+        // the callback touches no share/target/payout logic.
         if (web_server) {
             core::WebServer* ws = web_server.get();
             work_source->set_on_share_difficulty_fn(
                 [ws](double diff, const std::string& miner, const uint256& pow_hash,
                      const std::string& nbits_hex) {
                     // The job's block bits: the target this hash was checked against.
-                    ws->get_mining_interface()->record_share_difficulty(
-                        diff, miner, pow_hash.GetHex(), /*update_best=*/true,
+                    dash::dashboard::record_stratum_best_share(
+                        *ws->get_mining_interface(), diff, miner, pow_hash,
                         core::MiningInterface::bits_hex_to_difficulty(nbits_hex));
                 });
 
