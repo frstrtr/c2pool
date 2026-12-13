@@ -63,6 +63,13 @@ struct Bip110PoolCoin {
         auto packed = pack(TX_WITH_WITNESS(mtx));
         return Hash(packed.get_span());
     }
+
+    /// Its serialized size, witness included (a peer's delivered bytes).
+    static size_t tx_bytes(const Tx& tx)
+    {
+        MutableTransaction mtx(tx);
+        return pack(TX_WITH_WITNESS(mtx)).size();
+    }
 };
 
 using btc::coin::PoolPeer;
