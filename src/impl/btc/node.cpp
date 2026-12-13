@@ -2,6 +2,7 @@
 #include "node.hpp"
 #include "known_txs_retention.hpp"      // F3 retain_template_txs + select_backable_shares
 #include "share_tx_refs.hpp"          // btc::new_tx_hashes -- uniform gate probe (#880)
+#include "clean_drop_tails.hpp"  // btc::drop_tails -- clean_tracker Step 3
 #include "think_gate.hpp"             // btc::think -- the think-slot protocol
 #include "coin/template_other_txs.hpp"  // deserialize_template_other_txs (GBT data[] -> MutableTransaction)
 
@@ -3138,96 +3139,20 @@ void NodeImpl::clean_tracker()
         }
     }
 
-    // Step 3: Drop tails — remove ALL children of qualifying tails.
-    // C++ implementation of the p2pool tail-dropping step.
-    // p2pool has NO best-chain protection — the 2*CHAIN_LENGTH+10 threshold
-    // ensures only shares far beyond the PPLNS window are removed.
+    // Step 3: Drop tails — remove ALL children of qualifying tails
+    // (clean_drop_tails.hpp). p2pool has NO best-chain protection — the
+    // 2*CHAIN_LENGTH+10 threshold ensures only shares well beyond the PPLNS
+    // window are removed. While the supersede hint is active, the challenger
+    // segment's tail (keyed by its segment id) is not trimmed.
     {
-        int total_dropped = 0;
-        for (int iter = 0; iter < 1000; ++iter)
-        {
-            std::vector<uint256> to_remove;
-            auto tails_copy = m_tracker.chain.get_tails();
-            for (auto& [tail_hash, head_hashes] : tails_copy)
-            {
-                // Restart-reorg: never drop the tail of the converging challenger
-                // segment (it needs its FULL ~2*CL depth to reach CHAIN_LENGTH
-                // verified shares; trimming mid-verification silently restarts
-                // convergence). Exemption lifts once it verifies to CL and the
-                // hint deactivates. Matched by segment id.
-                if (m_supersede_hint.active) {
-                    try {
-                        if (m_tracker.chain.contains(tail_hash) &&
-                            m_tracker.chain.get_last(tail_hash) == m_supersede_hint.target_segment_last)
-                            continue;
-                    } catch (...) {}
-                }
-
-                int32_t min_height = 0;  // default 0 → skip if no valid heads
-                for (auto& hh : head_hashes) {
-                    if (!m_tracker.chain.contains(hh)) continue;
-                    auto h = m_tracker.chain.get_height(hh);
-                    if (min_height == 0 || h < min_height)
-                        min_height = h;
-                }
-                if (min_height < 2 * CL + 10) continue;
-
-                if (iter == 0) {
-                    LOG_WARNING << "[drop-tails-QUALIFY] tail=" << tail_hash.GetHex().substr(0,16)
-                                << " min_height=" << min_height << " threshold=" << (2*CL+10)
-                                << " n_heads=" << head_hashes.size()
-                                << " chain_size=" << m_tracker.chain.size();
-                }
-
-                // p2pool node.py:386: to_remove.update(tracker.reverse.get(tail, set()))
-                auto& rev = m_tracker.chain.get_reverse();
-                auto rev_it = rev.find(tail_hash);
-                if (rev_it != rev.end()) {
-                    for (const auto& child : rev_it->second)
-                        to_remove.push_back(child);
-                }
-            }
-
-            if (to_remove.empty()) break;
-
-            // p2pool node.py:392-398
-            size_t _drop_idx = 0;
-            for (const auto& aftertail : to_remove)
-            {
-                try {
-                    // DIAG: a per-aftertail marker flushed before the
-                    // lookups below. If a drop ever stalls inside
-                    // unordered_map::contains(), this is the last line
-                    // flushed: it gives the iter index, the aftertail and the
-                    // queue size.
-                    std::fprintf(stderr,
-                        "[drop-tails-PRE] iter=%d drop_idx=%zu/%zu aftertail=%.16s "
-                        "chain_size=%zu\n",
-                        iter, _drop_idx, to_remove.size(),
-                        aftertail.GetHex().c_str(),
-                        m_tracker.chain.size());
-                    std::fflush(stderr);
-                    ++_drop_idx;
-
-                    if (!m_tracker.chain.contains(aftertail)) continue;
-                    // p2pool node.py:393: if items[aftertail].previous_hash not in tails: continue
-                    auto* idx = m_tracker.chain.get_index(aftertail);
-                    if (!idx) continue;
-                    if (!m_tracker.chain.get_tails().count(idx->tail)) {
-                        continue;
-                    }
-                    if (m_tracker.verified.contains(aftertail))
-                        m_tracker.verified.remove(aftertail, /*owns_data=*/false);
-                    m_tracker.chain.remove(aftertail);
-                    ++total_dropped;
-                } catch (...) {}
-            }
-        }
+        const auto dropped = btc::drop_tails(m_tracker, m_supersede_hint, CL);
+        const int total_dropped = dropped.total_dropped;
         clean_dropped_tails = total_dropped > 0;
-        if (total_dropped > 0)
+        if (total_dropped > 0 || dropped.exempted > 0)
             LOG_INFO << "[clean-drop-tails] dropped " << total_dropped << " shares"
                      << " chain_size=" << m_tracker.chain.size()
-                     << " heads=" << m_tracker.chain.get_heads().size();
+                     << " heads=" << m_tracker.chain.get_heads().size()
+                     << " exempted=" << dropped.exempted;
     }
 
     // Step 4: re-score after pruning (inline, already holding lock)
