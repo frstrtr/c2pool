@@ -165,6 +165,12 @@ struct MempoolEntry {
     // fold-exact, never overstated". The template selector gates on THIS, never
     // on fee_known; fee_known stays the RELAY/index/stats predicate unchanged.
     bool     fee_fold_proven{false};
+    // Legacy + P2SH sigop count, as Dash Core counts it for the mempool entry
+    // (validation.cpp:1036 with consensus/tx_verify.cpp:149-161@v24.0.5,
+    // standard flags, so P2SH counts). Set together with the fee by
+    // compute_fee_locked, which resolves the coins the P2SH count reads; 0
+    // while the fee is unpriced. Feeds the relay size (Mempool::policy_vsize).
+    uint32_t sigops{0};
     time_t   time_added{0};
 
     uint64_t modified_fee() const { return fee + fee_delta; }
@@ -254,6 +260,27 @@ public:
     /// canonical dashd default: keeping it here makes the embedded selection
     /// terminate at the SAME floor as dashd's own miner out of the box.
     static constexpr int64_t DEFAULT_BLOCK_MIN_TX_FEE = 1000;
+
+    /// Dash Core DEFAULT_MIN_RELAY_TX_FEE (policy/policy.h:49,
+    /// kernel/mempool_options.h:54@v24.0.5): the default -minrelaytxfee, in
+    /// duffs per 1000 bytes of relay size. A tx paying less is refused at
+    /// admission (validation.cpp:1068-1072).
+    static constexpr int64_t DEFAULT_MIN_RELAY_TX_FEE = 1000;
+
+    /// Dash Core DEFAULT_BYTES_PER_SIGOP (policy/policy.h:37@v24.0.5): the
+    /// default -bytespersigop, the bytes one sigop counts as in the relay size
+    /// (policy_vsize).
+    static constexpr uint32_t DEFAULT_BYTES_PER_SIGOP = 20;
+
+    /// Dash Core DUST_RELAY_TX_FEE (policy/policy.h:47,
+    /// kernel/mempool_options.h:55@v24.0.5): the default -dustrelayfee, in
+    /// duffs per 1000 bytes. It defines the dust threshold of an output
+    /// (dust_threshold): 546 duffs for P2PKH, 540 for P2SH.
+    static constexpr int64_t DUST_RELAY_TX_FEE = 3000;
+
+    /// Dash Core MAX_SCRIPT_SIZE (script/script.h:33@v24.0.5): a longer
+    /// scriptPubKey is unspendable (script/script.h:534-537).
+    static constexpr size_t MAX_SCRIPT_SIZE = 10000;
 
     /// dashd BlockAssembler MAX_CONSECUTIVE_FAILURES (src/node/miner.cpp:490):
     /// once this many packages in a row fail the byte/sigop caps AND the block
@@ -511,6 +538,89 @@ public:
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_min_standard_tx_size;
+    }
+
+    /// Dash Core -minrelaytxfee (node/mempool_args.cpp:60-66@v24.0.5), in
+    /// duffs per 1000 bytes of relay size. Admission refuses a priced tx whose
+    /// modified fee is below the fee for its relay size at this rate
+    /// (fee_floor_refusal_locked). 0 (default, unit tests) disables the rule;
+    /// c2pool-dash arms DEFAULT_MIN_RELAY_TX_FEE at startup.
+    void set_min_relay_tx_fee(int64_t duff_per_k)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_min_relay_tx_fee = duff_per_k;
+    }
+    int64_t min_relay_tx_fee() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_min_relay_tx_fee;
+    }
+    /// Txs refused for the min relay fee: at admission, and when an entry
+    /// admitted unpriced is priced (recompute_unknown_fees).
+    uint64_t min_relay_fee_refusals() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_min_relay_fee_refusals;
+    }
+
+    /// Dash Core's relay size of a tx (policy/policy.cpp:214-217, as the
+    /// mempool entry reads it, kernel/mempool_entry.h:142-145@v24.0.5): the
+    /// serialized size, or its sigop count times the bytes per sigop when
+    /// that is larger. Dash has no witness, so the serialized size is the
+    /// whole tx, extra payload included (primitives/transaction.cpp:142-145).
+    static uint64_t policy_vsize(uint32_t serialized_size, uint32_t sigops,
+                                 uint32_t bytes_per_sigop = DEFAULT_BYTES_PER_SIGOP)
+    {
+        return std::max<uint64_t>(serialized_size,
+                                  static_cast<uint64_t>(sigops) * bytes_per_sigop);
+    }
+
+    /// The fee Dash Core asks of `vsize` relay bytes at `duff_per_k`
+    /// (policy/feerate.cpp:23-37@v24.0.5): rounded up, and at least 1 duff for
+    /// a nonzero size at a positive rate.
+    static int64_t min_relay_fee_for_vsize(int64_t duff_per_k, uint64_t vsize)
+    {
+        return block_min_fee_for_size(duff_per_k, vsize);
+    }
+
+    /// Dash Core -dustrelayfee (node/mempool_args.cpp:75-80@v24.0.5), in duffs
+    /// per 1000 bytes. Admission refuses a tx with an output below its dust
+    /// threshold at this rate (dust_output_locked). 0 (default, unit tests)
+    /// makes every threshold 0, as -dustrelayfee=0 does in Core; c2pool-dash
+    /// arms DUST_RELAY_TX_FEE at startup.
+    void set_dust_relay_fee(int64_t duff_per_k)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_dust_relay_fee = duff_per_k;
+    }
+    int64_t dust_relay_fee() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_dust_relay_fee;
+    }
+    /// Txs refused at admission for a dust output.
+    uint64_t dust_refusals() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_dust_refusals;
+    }
+
+    /// Dash Core's dust threshold of an output (policy/policy.cpp:29-45
+    /// @v24.0.5): 0 for an unspendable scriptPubKey (OP_RETURN first, or longer
+    /// than MAX_SCRIPT_SIZE, script/script.h:534-537); otherwise the fee at
+    /// `duff_per_k` (rounded up, policy/feerate.cpp:23-37) for the serialized
+    /// output (8-byte value, compact-size length, script) plus the 148 bytes
+    /// of the input that would spend it. An output whose value is below it is
+    /// dust (policy/policy.cpp:47-50).
+    static int64_t dust_threshold(const std::vector<unsigned char>& script_pubkey,
+                                  int64_t duff_per_k)
+    {
+        if ((!script_pubkey.empty() && script_pubkey[0] == 0x6a /* OP_RETURN */)
+            || script_pubkey.size() > MAX_SCRIPT_SIZE)
+            return 0;
+        const uint64_t n = script_pubkey.size();
+        const uint64_t len_bytes = n < 253 ? 1 : n <= 0xffff ? 3 : n <= 0xffffffffull ? 5 : 9;
+        return block_min_fee_for_size(duff_per_k, 8 + len_bytes + n + 148);
     }
 
     /// Arm/disarm the IS/CL mining-safety hold. The caller (main_dash, off the
@@ -926,6 +1036,8 @@ public:
         BadAssetLock,        // a type-8 asset lock that fails CheckAssetLockTx
                              // (asset_lock_fold.hpp, Dash Core's reject reason).
                              // The selector would drop it anyway; refuse by name.
+        Dust,                // an output below its dust threshold at -dustrelayfee
+                             // (dust_output_locked; Dash Core reason "dust").
     };
     static const char* inject_gate_name(InjectGate g) {
         switch (g) {
@@ -942,6 +1054,7 @@ public:
             case InjectGate::ScriptInvalid:      return "inject-script-invalid";
             case InjectGate::SpentShapedOutput:  return "inject-spent-shaped-output";
             case InjectGate::BadAssetLock:       return "inject-bad-assetlocktx";
+            case InjectGate::Dust:               return "inject-dust";
         }
         return "inject-unknown";
     }
@@ -1228,8 +1341,8 @@ public:
         if (const auto g = inject_shape_gate_locked(tx)) { r.gate = *g; return r; }
         // (3) dedup
         if (m_pool.count(r.txid)) { r.gate = InjectGate::AlreadyKnown; return r; }
-        // (5) add_tx_locked: its contextual and spent-shaped refusals are in
-        //     the shape gate above; what is left is the #125 check.
+        // (5) add_tx_locked: its contextual, spent-shaped and dust refusals
+        //     are in the shape gate above; what is left is the #125 check.
         if (own_output_already_a_coin_locked(tx, r.txid, utxo)) {
             r.gate = InjectGate::AlreadyConfirmed;
             return r;
@@ -1496,6 +1609,83 @@ private:
         return std::nullopt;
     }
 
+    /// A fee floor refused the tx: Core's reject reason, the fee asked and the
+    /// relay size it was asked for.
+    struct FeeFloorRefusal {
+        const char* reason;
+        int64_t     need{0};
+        uint64_t    vsize{0};
+    };
+
+    /// The fee floors of Dash Core's mempool admission, in its order
+    /// (validation.cpp:1061-1084@v24.0.5), for an entry compute_fee_locked
+    /// has priced:
+    ///   * an MNHF signal (special version, type 7) is exempt from all of them
+    ///     (:1066-1068: it has no inputs, outputs or fee);
+    ///   * min relay fee: the modified fee (base fee plus the prioritisation
+    ///     deltas recorded before admission, :1038-1040) must reach
+    ///     min_relay_fee_for_vsize(-minrelaytxfee, relay size) (:1069-1072).
+    ///     No other exemption: an InstantSend lock does not waive it, and a
+    ///     special tx of any other type pays it like any tx. Core skips it
+    ///     only for the txs it puts back from disconnected blocks (:450-452);
+    ///     this pool puts none back that way (confirmed injects come back
+    ///     through add_inject, carrying their priority delta).
+    /// An entry whose fee is not proven (fee_fold_proven false: an input no
+    /// source resolves, or the zero fee forced on an unpriceable DSTX) makes
+    /// no claim and is not refused here; recompute_unknown_fees applies the
+    /// floors once it is priced.
+    std::optional<FeeFloorRefusal> fee_floor_refusal_locked(const MempoolEntry& e) const
+    {
+        if (tx_is_special_version(e.tx.version) && e.tx.type == tx_type::MNHF_SIGNAL)
+            return std::nullopt;
+        if (!e.fee_fold_proven) return std::nullopt;
+        const uint64_t vsize = policy_vsize(e.base_size, e.sigops);
+        const int64_t need = min_relay_fee_for_vsize(m_min_relay_tx_fee, vsize);
+        if (need > 0 && e.modified_fee() < static_cast<uint64_t>(need))
+            return FeeFloorRefusal{"min relay fee not met", need, vsize};
+        // Next in Core's order (:1073-1083): the mempool's rolling minimum fee
+        // (step 2, the trim port), which, unlike the floor above, is waived for
+        // a tx with InstantSend evidence. It belongs here.
+        return std::nullopt;
+    }
+
+    /// The first output of `tx` below its dust threshold at -dustrelayfee, as
+    /// Dash Core's standardness check finds it at admission
+    /// (policy/policy.cpp:113-143, called at validation.cpp:877-879@v24.0.5).
+    /// Every output is checked, whatever the tx type and whether or not an
+    /// InstantSend lock is held: Core has no exemption by type or lock. The
+    /// one output skipped is the shared-collateral template at the declared
+    /// collateral index of a shared ProRegTx with internal collateral
+    /// (policy/policy.cpp:118-129); consensus requires that output to hold
+    /// the collateral amount (evo/specialtxman.cpp:1272-1276). An OP_RETURN
+    /// output has threshold 0, so it is never dust. Core applies the check
+    /// before it reads any input, so an unpriced tx is checked too, and to
+    /// the txs it puts back from disconnected blocks (validation.cpp:450-452
+    /// does not skip it). The other standardness rules of that loop are not
+    /// ported here; a tx this refuses, Core refuses.
+    std::optional<uint32_t> dust_output_locked(const MutableTransaction& tx) const
+    {
+        if (m_dust_relay_fee == 0) return std::nullopt;
+        std::optional<vendor::CProRegTx> shared_reg;
+        bool shared_reg_read = false;
+        for (uint32_t i = 0; i < tx.vout.size(); ++i) {
+            const auto& out = tx.vout[i];
+            if (tx_is_special_version(tx.version) && tx.type == vendor::CProRegTx::SPECIALTX_TYPE
+                && is_shared_collateral_script(out.scriptPubKey.m_data)) {
+                if (!shared_reg_read) {
+                    shared_reg_read = true;
+                    vendor::CProRegTx p;
+                    if (vendor::decode_special_payload(tx.extra_payload, p)) shared_reg = std::move(p);
+                }
+                if (shared_reg && shared_reg->IsShared() && shared_reg->collateralOutpoint.hash.IsNull()
+                    && shared_reg->collateralOutpoint.index == i)
+                    continue;
+            }
+            if (out.value < dust_threshold(out.scriptPubKey.m_data, m_dust_relay_fee)) return i;
+        }
+        return std::nullopt;
+    }
+
     bool add_tx_locked(const MutableTransaction& tx,
                        ::core::coin::UTXOViewCache* utxo,
                        bool is_dstx,
@@ -1533,6 +1723,17 @@ private:
                          << " (an output with value 0 and an empty script)";
                 return false;
             }
+        }
+        // Dash Core's dust rule, in its place: the standardness check
+        // (validation.cpp:877-879@v24.0.5) runs just before tx-size-small
+        // (:885-886) and before any input is read (dust_output_locked).
+        if (const auto i = dust_output_locked(tx)) {
+            ++m_dust_refusals;
+            LOG_INFO << "[MEMPOOL] reject dust txid=" << dash_txid(tx).GetHex().substr(0, 16)
+                     << " output " << *i << " value=" << tx.vout[*i].value << " < "
+                     << dust_threshold(tx.vout[*i].scriptPubKey.m_data, m_dust_relay_fee)
+                     << " at " << m_dust_relay_fee << " duff/kB";
+            return false;
         }
         if (m_min_standard_tx_size != 0
             && ::pack(tx).get_span().size() < m_min_standard_tx_size) {
@@ -1621,37 +1822,11 @@ private:
         auto packed      = ::pack(tx);
         entry.base_size  = static_cast<uint32_t>(packed.size());
         entry.time_added = std::time(nullptr);
-        // W5-B: dashd's ONE automatic mapDeltas write that EVERY node performs.
-        // CTxMemPool::addUnchecked prioritises every MNHF/EHF-signal tx by
-        // +0.1 COIN at admission — src/txmempool.cpp:701-702 (v23.1.7):
-        //     if (tx.nType == TRANSACTION_MNHF_SIGNAL)
-        //         PrioritiseTransaction(entry.GetTx().GetHash(), 0.1 * COIN);
-        // These type-7 EHF-signal txs are ~0-fee on the wire but MUST sort to
-        // the very top of the block template; without the delta the embedded
-        // ancestor-score selector orders them at their base (≈0) feerate and
-        // drops/misplaces them, diverging dashd's tx-set and tx-merkle root.
-        // Unlike the DSTX delta (recorded in add_dstx, network-DSTX-only), this
-        // one is intrinsic to the tx type, so it is reproduced on EVERY
-        // admission path (plain MSG_TX included), exactly as dashd does it in
-        // addUnchecked. Recorded into m_fee_deltas (dashd mapDeltas) so the
-        // entry.fee_delta read just below picks it up AND it survives /
-        // retro-applies identically to the DSTX delta.
-        //
-        // REWARD-SAFE: the delta only raises modified_fee() — the scoring /
-        // ordering / blockMinFeeRate basis (dashd nModFeesWithAncestors). The
-        // raw `fee` that feeds total_fees → coinbasevalue is UNTOUCHED, so the
-        // coinbase is never overstated and no invalid block can result. A
-        // type-7 whose inputs our UTXO fold cannot price stays fee_fold_proven
-        // == false → template-excluded (fail-closed), matching the exclusion
-        // discipline; the recorded delta simply lets it ride at the correct
-        // modified fee once recompute_unknown_fees can price it.
-        // TRANSACTION_MNHF_SIGNAL == nType 7 (dashd primitives/transaction.h).
-        static constexpr uint16_t TRANSACTION_MNHF_SIGNAL = 7;
-        if (tx.type == TRANSACTION_MNHF_SIGNAL)
-            record_fee_delta_locked(txid, DSTX_FEE_DELTA);
         // W5-B: a recorded prioritisation delta applies WHENEVER the tx is
         // admitted, on either path (dashd mapDeltas semantics — the delta
-        // pre-dates and survives acceptance).
+        // pre-dates and survives acceptance). Read before the fee floors
+        // below, as Dash Core reads it (validation.cpp:1038-1040@v24.0.5): a
+        // delta recorded before admission (DSTX, inject) counts toward them.
         if (auto dit = m_fee_deltas.find(txid); dit != m_fee_deltas.end())
             entry.fee_delta = dit->second;
 
@@ -1672,6 +1847,48 @@ private:
             entry.fee = 0;
             entry.fee_known = true;
             // entry.fee_fold_proven deliberately stays false → template-excluded.
+        }
+
+        // Dash Core's fee floors, after pricing and before anything is
+        // evicted to make room (fee_floor_refusal_locked).
+        if (const auto r = fee_floor_refusal_locked(entry)) {
+            ++m_min_relay_fee_refusals;
+            LOG_INFO << "[MEMPOOL] reject " << r->reason << " txid="
+                     << txid.GetHex().substr(0, 16)
+                     << " fee=" << entry.fee << " modified=" << entry.modified_fee()
+                     << " < " << r->need << " for " << r->vsize << " relay bytes"
+                     << " (serialized " << entry.base_size << ", sigops " << entry.sigops << ")";
+            return false;
+        }
+
+        // W5-B: the one priority delta every dashd records by itself. Dash
+        // Core adds 0.1 DASH to the modified fee of every MNHF/EHF-signal tx
+        // (type 7) when the tx enters its pool (txmempool.cpp:690-691
+        // @v24.0.5). These signals are ~0-fee on the wire but MUST sort to
+        // the very top of the block template; without the delta the embedded
+        // ancestor-score selector orders them at their base (≈0) feerate and
+        // drops/misplaces them, diverging dashd's tx-set and tx-merkle root.
+        // Unlike the DSTX delta (recorded in add_dstx, network-DSTX-only), this
+        // one is intrinsic to the tx type, so it is reproduced on EVERY
+        // admission path (plain MSG_TX included), exactly as dashd does it.
+        // Recorded into m_fee_deltas so it survives / retro-applies
+        // identically to the DSTX delta. Applied after the fee floors, in
+        // Core's order (its fee checks run before the tx enters the pool): the
+        // floors never see it; an MNHF signal is exempt from them by type
+        // (fee_floor_refusal_locked).
+        //
+        // REWARD-SAFE: the delta only raises modified_fee() — the scoring /
+        // ordering / blockMinFeeRate basis. The raw `fee` that feeds
+        // total_fees → coinbasevalue is UNTOUCHED, so the coinbase is never
+        // overstated and no invalid block can result. A type-7 whose inputs
+        // our UTXO fold cannot price stays fee_fold_proven == false →
+        // template-excluded (fail-closed), matching the exclusion discipline;
+        // the recorded delta simply lets it ride at the correct modified fee
+        // once recompute_unknown_fees can price it.
+        static constexpr uint16_t TRANSACTION_MNHF_SIGNAL = 7;
+        if (tx.type == TRANSACTION_MNHF_SIGNAL) {
+            record_fee_delta_locked(txid, DSTX_FEE_DELTA);
+            entry.fee_delta = DSTX_FEE_DELTA;
         }
 
         // LRU eviction if over size cap.
@@ -3063,16 +3280,28 @@ public:
     /// Re-attempt fee computation for entries marked fee_known=false.
     /// Call after a block-connect: the block's outputs are now in
     /// UTXO and may resolve previously-unknown inputs. Returns the
-    /// number of newly-resolved entries.
+    /// number of newly-resolved entries kept in the pool.
+    ///
+    /// An entry priced here meets the fee floors now (fee_floor_refusal_locked)
+    /// and leaves the pool if it fails them: Dash Core prices every tx when it
+    /// admits it (an orphan when its parents arrive) and never holds one below
+    /// them, and this pool admitted the entry only because it could not price
+    /// it then. Its in-pool children stay, as with any removal here; the
+    /// selector drops a child whose parent is gone.
     int recompute_unknown_fees(::core::coin::UTXOViewCache* utxo)
     {
         if (!utxo) return 0;
         std::lock_guard<std::mutex> lock(m_mutex);
         int resolved = 0, still_unknown = 0;
         uint64_t resolved_fees = 0;
+        std::vector<uint256> refused;
         for (auto& [txid, entry] : m_pool) {
             if (entry.fee_known) continue;
             if (compute_fee_locked(entry, utxo)) {
+                if (fee_floor_refusal_locked(entry)) {
+                    refused.push_back(txid);
+                    continue;
+                }
                 m_feerate_index.insert(
                     FeeKey{entry.modified_fee(), entry.base_size, txid});
                 resolved_fees += entry.fee;
@@ -3081,9 +3310,14 @@ public:
                 ++still_unknown;
             }
         }
-        if (resolved > 0 || still_unknown > 0) {
+        // Not in the feerate index yet (inserted only above), so the
+        // fee_known removal path finds no stale key to erase.
+        for (const auto& txid : refused) remove_tx_locked(txid);
+        m_min_relay_fee_refusals += refused.size();
+        if (resolved > 0 || still_unknown > 0 || !refused.empty()) {
             LOG_INFO << "[MEMPOOL] fee revalidation: resolved=" << resolved
                      << " still_unknown=" << still_unknown
+                     << " refused_min_relay_fee=" << refused.size()
                      << " resolved_fees=" << resolved_fees << " sat"
                      << " pool_size=" << m_pool.size();
         }
@@ -4270,6 +4504,10 @@ private:
     // via set_block_min_tx_fee (also under the lock).
     int64_t                                            m_block_min_tx_fee{DEFAULT_BLOCK_MIN_TX_FEE};
     uint32_t                                           m_min_standard_tx_size{0};   // 0 = off; c2pool-dash: 65
+    int64_t                                            m_min_relay_tx_fee{0};       // 0 = off; c2pool-dash: 1000
+    uint64_t                                           m_min_relay_fee_refusals{0};
+    int64_t                                            m_dust_relay_fee{0};         // 0 = off; c2pool-dash: 3000
+    uint64_t                                           m_dust_refusals{0};
     std::atomic<::core::coin::UTXOViewCache*>          m_utxo{nullptr};
     // Second-source coin lookup for the PINNED-TX gate only (see
     // set_external_coin_lookup). Set once at wiring time, before any template
@@ -4435,6 +4673,11 @@ private:
                 vout_running += vout.value;
             }
         }
+        // (2c) Dash Core's dust rule (dust_output_locked). add_tx_locked
+        //     refuses it too, but that refusal would surface here as
+        //     AlreadyConfirmed; name it, for the dry run as well.
+        if (dust_output_locked(tx))
+            return InjectGate::Dust;
         return std::nullopt;
     }
 
@@ -5018,13 +5261,28 @@ private:
         m_pool.erase(it);
     }
 
+    /// Dash Core's legacy sigop count (consensus/tx_verify.cpp:118-130
+    /// @v24.0.5): every scriptSig and every scriptPubKey, inexact (a multisig
+    /// counts 20).
+    static uint32_t legacy_sigop_count(const MutableTransaction& tx)
+    {
+        uint32_t n = 0;
+        for (const auto& vin : tx.vin) n += count_script_sigops(vin.scriptSig.m_data, /*accurate=*/false);
+        for (const auto& vout : tx.vout) n += count_script_sigops(vout.scriptPubKey.m_data, /*accurate=*/false);
+        return n;
+    }
+
     /// Compute fee = sum(input_values) - sum(output_values).
     /// Inputs come from UTXO set (confirmed); falls back to parent
     /// mempool tx outputs (CPFP / chain-of-unconfirmed). Sets
-    /// entry.fee_known on success.
+    /// entry.fee_known on success, and entry.sigops: the legacy count plus,
+    /// for each input spending a P2SH coin, its redeem script's count (Dash
+    /// Core with the standard flags, consensus/tx_verify.cpp:132-161
+    /// @v24.0.5), read from the coins resolved here.
     bool compute_fee_locked(MempoolEntry& entry,
                             ::core::coin::UTXOViewCache* utxo)
     {
+        entry.sigops = 0;
         // DIP-0027 asset-UNLOCK special case (type 9, E2b/#738). An
         // asset-unlock tx mints UTXO from the credit pool and carries NO
         // regular inputs, so the generic in-minus-out path below yields
@@ -5049,6 +5307,8 @@ private:
                 // Explicit, exact miner fee from the DIP-0027 payload (no UTXO
                 // fold needed, never overstated) → fold-proven for selection.
                 entry.fee_fold_proven = true;
+                // No inputs: the outputs' legacy count is the whole count.
+                entry.sigops = legacy_sigop_count(entry.tx);
                 return true;
             }
             entry.fee_known = false;
@@ -5075,11 +5335,16 @@ private:
             return false;
         }
         uint64_t in_sum = 0, out_sum = 0;
+        uint32_t sigops = legacy_sigop_count(entry.tx);
         for (const auto& vin : entry.tx.vin) {
+            const auto p2sh_sigops = [&sigops, &vin](const std::vector<unsigned char>& spk) {
+                if (is_p2sh_script(spk)) sigops += count_p2sh_sigops(vin.scriptSig.m_data);
+            };
             ::core::coin::Outpoint op(vin.prevout.hash, vin.prevout.index);
             ::core::coin::Coin coin;
             if (utxo->get_coin(op, coin)) {
                 in_sum += static_cast<uint64_t>(coin.value);
+                p2sh_sigops(coin.scriptPubKey.m_data);
                 continue;
             }
             // Try parent mempool tx (CPFP).
@@ -5088,6 +5353,7 @@ private:
                 && vin.prevout.index < pit->second.tx.vout.size()) {
                 in_sum += static_cast<uint64_t>(
                     pit->second.tx.vout[vin.prevout.index].value);
+                p2sh_sigops(pit->second.tx.vout[vin.prevout.index].scriptPubKey.m_data);
                 continue;
             }
             // PR-C1 (embedded-fold-live): the forward-from-start UTXO view and
@@ -5103,6 +5369,7 @@ private:
                 ::core::coin::Coin fc;
                 if (fold_resolve(op, fc)) {
                     in_sum += static_cast<uint64_t>(fc.value);
+                    p2sh_sigops(fc.scriptPubKey.m_data);
                     continue;
                 }
             }
@@ -5124,6 +5391,7 @@ private:
                 if (m_fee_coin_lookup(op, fold_coin)
                     && !fold_coin.is_spent()) {
                     in_sum += static_cast<uint64_t>(fold_coin.value);
+                    p2sh_sigops(fold_coin.scriptPubKey.m_data);
                     continue;
                 }
             }
@@ -5166,6 +5434,7 @@ private:
         // in_sum >= out_sum → the fee is fold-exact and inputs are proven
         // present. This is the ONE bit the template selector trusts.
         entry.fee_fold_proven = true;
+        entry.sigops = sigops;
         return true;
     }
 };
