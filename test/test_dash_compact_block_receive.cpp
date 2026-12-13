@@ -26,6 +26,7 @@
 #include <impl/dash/coin/block.hpp>
 #include <impl/dash/coin/transaction.hpp>
 
+#include <core/coin/utxo_view_cache.hpp>
 #include <core/hash.hpp>
 #include <core/pack.hpp>
 #include <core/uint256.hpp>
@@ -492,6 +493,8 @@ struct BindingTestClient {
     void set_compact_mempool_provider(v::MempoolShortIdProvider p)
     { rx.set_mempool_provider(std::move(p)); }
     bool has_compact_mempool_provider() const { return rx.has_mempool_provider(); }
+    void set_compact_extra_txn(CompactExtraTxn x) { rx.set_extra_txn(std::move(x)); }
+    bool has_compact_extra_txn() const { return rx.has_extra_txn(); }
 };
 
 using Binding = CompactMempoolBinding<BindingTestClient>;
@@ -509,6 +512,7 @@ TEST(DashCompactBinding, DeclaredOrderTeardownDetachesBeforeMempoolDies) {
         cmpct_mempool_binding.bind(coin_p2p, node_coin_state->mempool());
         ASSERT_TRUE(cmpct_mempool_binding.bound());
         ASSERT_TRUE(coin_p2p->has_compact_mempool_provider());
+        ASSERT_TRUE(coin_p2p->has_compact_extra_txn());
 
         auto live = coin_p2p->rx.on_cmpctblock(kPeer, v::CBlockHeaderAndShortTxIDs(b), bhash(46));
         ASSERT_EQ(live.kind, Kind::Complete) << live.reason;
@@ -519,6 +523,7 @@ TEST(DashCompactBinding, DeclaredOrderTeardownDetachesBeforeMempoolDies) {
     // order. The pinned client must not reach the freed Mempool.
     ASSERT_EQ(pin.use_count(), 1);
     EXPECT_FALSE(pin->has_compact_mempool_provider());
+    EXPECT_FALSE(pin->has_compact_extra_txn());
     auto late = pin->rx.on_cmpctblock(kPeer, v::CBlockHeaderAndShortTxIDs(b), bhash(47));
     ASSERT_EQ(late.kind, Kind::NeedTxn);
     EXPECT_EQ(late.request.indexes, (std::vector<uint16_t>{1, 2, 3}));
@@ -536,6 +541,7 @@ TEST(DashCompactBinding, UnbindClearsTheClient) {
     binding.unbind();
     EXPECT_FALSE(binding.bound());
     EXPECT_FALSE(client->has_compact_mempool_provider());
+    EXPECT_FALSE(client->has_compact_extra_txn());
     auto vd = client->rx.on_cmpctblock(kPeer, v::CBlockHeaderAndShortTxIDs(b), bhash(48));
     ASSERT_EQ(vd.kind, Kind::NeedTxn);
     EXPECT_EQ(vd.request.indexes, (std::vector<uint16_t>{1, 2}));
@@ -552,6 +558,8 @@ TEST(DashCompactBinding, RebindMovesTheProvider) {
     binding.bind(second, mp);
     EXPECT_FALSE(first->has_compact_mempool_provider());
     EXPECT_TRUE(second->has_compact_mempool_provider());
+    EXPECT_FALSE(first->has_compact_extra_txn());
+    EXPECT_TRUE(second->has_compact_extra_txn());
     auto vd = second->rx.on_cmpctblock(kPeer, v::CBlockHeaderAndShortTxIDs(b), bhash(49));
     ASSERT_EQ(vd.kind, Kind::Complete) << vd.reason;
 }
@@ -574,6 +582,120 @@ TEST(DashCompactBinding, ClientGoneFirstIsSafe) {
     EXPECT_FALSE(binding.bound());
     binding.unbind();   // nothing to take out; must not touch the freed client
     EXPECT_FALSE(binding.bound());
+}
+
+// ── Extra-txn ring (Dash Core vExtraTxnForCompact) ───────────────────────────
+//
+// A tx the pool refused (here: its inputs total less than its outputs) stays
+// in the Mempool's extra ring; a compact block that carries it completes
+// from the ring with no getblocktxn, and the slot counts as an extra hit.
+// Revert-red arms:
+//   InitData gets no extra_txn            -> ExtraRing... red (NeedTxn {2})
+//   bind does not set the extra ring      -> ExtraRing... red
+//   hits are not reported                 -> ExtraRing... red (hits 0)
+
+namespace {
+
+// A 1-in/1-out spend of `prev:0` paying `out` (mk_tx shape plus one input
+// and one output).
+MutableTransaction spend_of(const uint256& prev, int64_t out, uint32_t lock) {
+    MutableTransaction tx = mk_tx(lock);
+    TxIn in;
+    in.prevout.hash = prev;
+    in.prevout.index = 0;
+    in.sequence = 0xffffffff;
+    tx.vin.push_back(in);
+    TxOut o;
+    o.value = out;
+    tx.vout.push_back(o);
+    return tx;
+}
+
+BlockType block_of(std::vector<MutableTransaction> txs) {
+    BlockType b;
+    b.m_version = 1;
+    b.m_bits = 0x1d00ffff;
+    b.m_timestamp = 1700000000;
+    b.m_nonce = 9;
+    std::vector<uint256> ids;
+    for (const auto& tx : txs) ids.push_back(txid(tx));
+    b.m_txs = std::move(txs);
+    b.m_merkle_root = compute_merkle_root(ids);
+    return b;
+}
+
+} // namespace
+
+TEST(DashCompactExtraTxn, ExtraRingFillsASlotThePoolRefused) {
+    ::core::coin::UTXOViewCache utxo(nullptr);
+    Mempool mp;
+    mp.set_utxo(&utxo);
+    uint256 prev_ok, prev_low;
+    prev_ok.data()[0] = 0x71;
+    prev_low.data()[0] = 0x72;
+    utxo.add_coin(::core::coin::Outpoint(prev_ok, 0),
+                  ::core::coin::Coin(100'000, {}, 1, false));
+    utxo.add_coin(::core::coin::Outpoint(prev_low, 0),
+                  ::core::coin::Coin(1'000, {}, 1, false));
+    const auto pooled = spend_of(prev_ok, 90'000, 8101);
+    const auto refused = spend_of(prev_low, 5'000, 8102);   // in 1000 < out 5000
+    ASSERT_TRUE(mp.add_tx(pooled));
+    ASSERT_FALSE(mp.add_tx(refused));
+    ASSERT_EQ(mp.extra_txn_snapshot().size(), 1u);
+
+    const BlockType b = block_of({mk_coinbase(8100), pooled, refused});
+    auto client = std::make_shared<BindingTestClient>();
+    Binding binding;
+    binding.bind(client, mp);
+    auto vd = client->rx.on_cmpctblock(kPeer, v::CBlockHeaderAndShortTxIDs(b), bhash(70));
+    ASSERT_EQ(vd.kind, Kind::Complete) << vd.reason;
+    expect_same(vd.block, b);
+    EXPECT_EQ(mp.limit_stats().cmpct_extra_hits, 1u);
+}
+
+TEST(DashCompactExtraTxn, ExpiredUnknownInputTxIsFoundInTheRing) {
+    int64_t now = 1'700'000'000;
+    ::core::coin::UTXOViewCache utxo(nullptr);
+    Mempool mp;
+    mp.set_utxo(&utxo);
+    mp.set_clock_for_test([&] { return now; });
+    uint256 unseen;
+    unseen.data()[0] = 0x74;                                // no coin anywhere
+    const auto orphan = spend_of(unseen, 5'000, 8302);
+    ASSERT_TRUE(mp.add_tx(orphan));
+    now += Mempool::UNKNOWN_INPUTS_EXPIRE_SECS;
+    mp.maintain_unknown_class();
+    ASSERT_FALSE(mp.contains(dtxid(orphan))) << "expired out of the pool";
+
+    const BlockType b = block_of({mk_coinbase(8300), orphan});
+    auto client = std::make_shared<BindingTestClient>();
+    Binding binding;
+    binding.bind(client, mp);
+    auto vd = client->rx.on_cmpctblock(kPeer, v::CBlockHeaderAndShortTxIDs(b), bhash(72));
+    ASSERT_EQ(vd.kind, Kind::Complete) << vd.reason;
+    expect_same(vd.block, b);
+    EXPECT_EQ(mp.limit_stats().cmpct_extra_hits, 1u);
+}
+
+TEST(DashCompactExtraTxn, NoRingMeansTheRefusedTxIsRequested) {
+    ::core::coin::UTXOViewCache utxo(nullptr);
+    Mempool mp;
+    mp.set_utxo(&utxo);
+    uint256 prev_low;
+    prev_low.data()[0] = 0x73;
+    utxo.add_coin(::core::coin::Outpoint(prev_low, 0),
+                  ::core::coin::Coin(1'000, {}, 1, false));
+    const auto refused = spend_of(prev_low, 5'000, 8202);
+    ASSERT_FALSE(mp.add_tx(refused));
+
+    const BlockType b = block_of({mk_coinbase(8200), refused});
+    CompactBlockReceiver rx(make_mempool_short_id_provider(&mp), kMaxTx);
+    EXPECT_FALSE(rx.has_extra_txn());
+    auto vd = rx.on_cmpctblock(kPeer, v::CBlockHeaderAndShortTxIDs(b), bhash(71));
+    ASSERT_EQ(vd.kind, Kind::NeedTxn);
+    EXPECT_EQ(vd.request.indexes, (std::vector<uint16_t>{1}));
+    EXPECT_EQ(mp.limit_stats().cmpct_extra_hits, 0u);
+    EXPECT_FALSE(static_cast<bool>(make_mempool_extra_txn(nullptr)));
 }
 
 // ── #968a hostile / bound cases at the receiver ─────────────────────────────

@@ -2109,6 +2109,11 @@ public:
     void set_compact_mempool_provider(dash::coin::vendor::MempoolShortIdProvider p)
     { m_cmpct_rx.set_mempool_provider(std::move(p)); }
     bool has_compact_mempool_provider() const { return m_cmpct_rx.has_mempool_provider(); }
+    /// Dash Core's extra-txn ring, matched after the mempool (build it with
+    /// make_mempool_extra_txn, compact_mempool_provider.hpp). Same rule.
+    void set_compact_extra_txn(dash::coin::CompactExtraTxn x)
+    { m_cmpct_rx.set_extra_txn(std::move(x)); }
+    bool has_compact_extra_txn() const { return m_cmpct_rx.has_extra_txn(); }
     /// #968a: the header chain the cmpctblock gate reads (build it with
     /// make_header_chain_compact_view, compact_mempool_provider.hpp; bind it
     /// with CompactChainViewBinding when the chain can die first). An empty

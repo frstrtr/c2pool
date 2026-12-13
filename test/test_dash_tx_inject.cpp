@@ -3179,3 +3179,45 @@ TEST(DashTxInjectValidate, AnInputFromAPoolParentHasNoHeight)
     EXPECT_TRUE(j["inputs"][0]["immature"].is_null());
     EXPECT_FALSE(j["inputs"][0].contains("mempool_spent_by")) << "the parent is not a conflict";
 }
+
+// The relay tx-size rule (Mempool::MAX_STANDARD_TX_SIZE, >= 100000 refused)
+// does not apply to the inject lane: its own gate refuses only above
+// kMaxInjectTxBytes, so a 100,000-byte inject is admitted while the same
+// size on relay is refused.
+TEST(DashTxInject, InjectKeepsItsOwnSizeGate)
+{
+    Key k(0x5a);
+    const uint256 prev = prevhash(0x5a);
+    UTXOViewCache utxo(nullptr);
+    utxo.add_coin(Outpoint(prev, 0), Coin(100'000, to_script(k.spk), 1, false));
+    Mempool mp; mp.set_utxo(&utxo);
+    arm_script_check(mp);
+
+    // Pad the output script until the signed tx is exactly 100,000 bytes.
+    // The DER signature length moves by a byte between messages, so a pad
+    // correction alone can alternate around the target; each attempt also
+    // changes the output value, which gives a new signature to measure.
+    size_t pad = 0;
+    MutableTransaction tx;
+    for (int i = 0; i < 200; ++i) {
+        TxOut out; out.value = 90'000 - i;
+        out.scriptPubKey = to_script(std::vector<uint8_t>(pad, 0x00));
+        tx = make_signed_spend_outs(k, prev, {out});
+        const size_t got = ser(tx).size();
+        if (got == Mempool::MAX_STANDARD_TX_SIZE) break;
+        pad = pad + Mempool::MAX_STANDARD_TX_SIZE - got;
+    }
+    ASSERT_EQ(ser(tx).size(), Mempool::MAX_STANDARD_TX_SIZE);
+    ASSERT_LE(ser(tx).size(), Mempool::kMaxInjectTxBytes);
+
+    {
+        UTXOViewCache u2(nullptr);
+        u2.add_coin(Outpoint(prev, 0), Coin(100'000, to_script(k.spk), 1, false));
+        Mempool relay; relay.set_utxo(&u2);
+        EXPECT_FALSE(relay.add_tx(tx)) << "relay refuses tx-size at 100,000 bytes";
+        EXPECT_EQ(relay.limit_stats().refused_tx_size, 1u);
+    }
+    EXPECT_EQ(mp.add_inject(tx), Mempool::InjectGate::Ok);
+    EXPECT_TRUE(mp.contains(dash_txid(tx)));
+    EXPECT_EQ(mp.limit_stats().refused_tx_size, 0u);
+}

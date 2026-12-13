@@ -83,6 +83,8 @@
 #include <ctime>
 #include <deque>
 #include <map>
+#include <memory>                // the compact-block extra ring holds shared txs
+#include <random>                // unknown-input class: random eviction
 #include <set>
 #include <mutex>
 #include <optional>
@@ -165,6 +167,12 @@ struct MempoolEntry {
     // fold-exact, never overstated". The template selector gates on THIS, never
     // on fee_known; fee_known stays the RELAY/index/stats predicate unchanged.
     bool     fee_fold_proven{false};
+    // An input is in none of the coin sources (our view, the folds, the
+    // pool): the entry is in the unknown-input class, which Dash Core keeps
+    // in its orphanage (bounded in bytes, expired after 20 minutes).
+    // unknown_slot is its index in Mempool::m_unknown_ids while it is.
+    bool     inputs_unknown{false};
+    uint32_t unknown_slot{0};
     time_t   time_added{0};
 
     uint64_t modified_fee() const { return fee + fee_delta; }
@@ -246,6 +254,29 @@ public:
                                              uint32_t script_flags)>;
     static constexpr size_t DEFAULT_MAX_BYTES   = 300ULL * 1024 * 1024;
     static constexpr time_t DEFAULT_EXPIRY_SECS = 14 * 24 * 3600;
+
+    // ── Pool limits ─────────────────────────────────────────────────────
+    /// At most this many entries, priced and unknown-input alike. A new entry
+    /// at the cap evicts by the byte-cap rule (oldest first).
+    static constexpr size_t DEFAULT_MAX_ENTRIES = 200000;
+    /// Dash Core MAX_STANDARD_TX_SIZE (policy/policy.h): a relayed or DSTX tx
+    /// of this serialized size or more is refused "tx-size". The pin and
+    /// inject lanes keep their own size gates.
+    static constexpr size_t MAX_STANDARD_TX_SIZE = 100000;
+    /// Dash Core's orphanage limits for the unknown-input class:
+    /// DEFAULT_MAX_ORPHAN_TRANSACTIONS_SIZE (10 MB serialized),
+    /// ORPHAN_TX_EXPIRE_TIME (20 min) and ORPHAN_TX_EXPIRE_INTERVAL (5 min,
+    /// the sweep batching of TxOrphanage::LimitOrphans).
+    static constexpr size_t  UNKNOWN_INPUTS_MAX_BYTES   = 10'000'000;
+    static constexpr int64_t UNKNOWN_INPUTS_EXPIRE_SECS = 20 * 60;
+    static constexpr int64_t UNKNOWN_INPUTS_SWEEP_SECS  = 5 * 60;
+    /// Dash Core DEFAULT_BLOCK_RECONSTRUCTION_EXTRA_TXN: the ring of recent
+    /// unknown-input and refused txs a compact block is matched against
+    /// after the pool.
+    static constexpr size_t EXTRA_TXN_RING = 100;
+    /// Expired unknown-input txids kept to count expired_then_mined
+    /// (telemetry only; the same 100 as the ring above).
+    static constexpr size_t EXPIRED_TXID_RING = 100;
 
     /// dashd DEFAULT_BLOCK_MIN_TX_FEE (src/policy/policy.h:25) — the minimum
     /// ancestor-package feerate, in duffs per 1000 bytes, below which
@@ -992,7 +1023,8 @@ public:
         // (5) admit through the SAME path as any tx (runs the #125
         //     already-confirmed reject). A false return here, after the pool
         //     dedup above, is the own-output-present (already-mined) case.
-        if (!add_tx_locked(tx, m_utxo.load(), /*is_dstx=*/false)) {
+        if (!add_tx_locked(tx, m_utxo.load(), /*is_dstx=*/false,
+                           /*contextual_check=*/true, /*relay_policy=*/false)) {
             m_fee_deltas.erase(txid);            // undo the speculative delta
             return InjectGate::AlreadyConfirmed;
         }
@@ -1496,11 +1528,37 @@ private:
         return std::nullopt;
     }
 
+    /// `relay_policy`: the relay and DSTX paths (Dash Core
+    /// AcceptToMemoryPool for a relayed tx): refuse tx-size and
+    /// bad-txns-in-belowout, and keep refused txs under MAX_STANDARD_TX_SIZE
+    /// in the compact-block extra ring. The inject lane passes false and
+    /// keeps its own gates.
     bool add_tx_locked(const MutableTransaction& tx,
                        ::core::coin::UTXOViewCache* utxo,
                        bool is_dstx,
-                       bool contextual_check = true)
+                       bool contextual_check = true,
+                       bool relay_policy = true)
     {
+        auto packed = ::pack(tx);
+        const size_t ser_size = packed.size();
+        const uint256 txid = dash_txid(tx);
+        // Dash Core keeps a refused relayed tx for compact block
+        // reconstruction (net_processing AddToCompactExtraTransactions, under
+        // 100,000 B of dynamic usage); every refusal below comes after the
+        // tx-size check, so it is under MAX_STANDARD_TX_SIZE serialized.
+        const auto refused = [&]() {
+            if (relay_policy) extra_txn_add_locked(tx, txid);
+            return false;
+        };
+        // Dash Core IsStandardTx "tx-size" (policy.cpp): >= is refused.
+        if (relay_policy && ser_size >= MAX_STANDARD_TX_SIZE) {
+            ++m_refused_tx_size;
+            LOG_INFO << "[MEMPOOL] reject tx-size txid="
+                     << txid.GetHex().substr(0, 16)
+                     << " size=" << ser_size << " (Dash Core MAX_STANDARD_TX_SIZE "
+                     << MAX_STANDARD_TX_SIZE << ")";
+            return false;
+        }
         // ContextualCheckTransaction (dashd validation.cpp:317-349 @ v23.1.9),
         // post-DIP3 — the pool only ever serves the live tip. The single choke
         // point for relay (add_tx), DSTX (add_dstx) and inject (add_inject):
@@ -1514,10 +1572,10 @@ private:
             if (auto why = v24 ? contextual_tx_check_v24(tx, /*is_coinbase=*/false)
                                : contextual_tx_check(tx, /*is_coinbase=*/false)) {
                 LOG_INFO << "[MEMPOOL] reject " << *why << " txid="
-                         << dash_txid(tx).GetHex().substr(0, 16)
+                         << txid.GetHex().substr(0, 16)
                          << " version16=" << wire_version_i16(tx.version)
                          << " type=" << tx.type;
-                return false;
+                return refused();
             }
         }
         // VERIFY-S2 Must-Fix 1, every seam: an output with value 0 and an
@@ -1529,27 +1587,25 @@ private:
         for (const auto& vout : tx.vout) {
             if (vout.value == 0 && vout.scriptPubKey.m_data.empty()) {
                 LOG_INFO << "[MEMPOOL] reject spent-shaped-output txid="
-                         << dash_txid(tx).GetHex().substr(0, 16)
+                         << txid.GetHex().substr(0, 16)
                          << " (an output with value 0 and an empty script)";
-                return false;
+                return refused();
             }
         }
-        if (m_min_standard_tx_size != 0
-            && ::pack(tx).get_span().size() < m_min_standard_tx_size) {
+        if (m_min_standard_tx_size != 0 && ser_size < m_min_standard_tx_size) {
             LOG_INFO << "[MEMPOOL] reject tx-size-small txid="
-                     << dash_txid(tx).GetHex().substr(0, 16)
+                     << txid.GetHex().substr(0, 16)
                      << " (below Dash Core's MIN_STANDARD_TX_SIZE "
                      << m_min_standard_tx_size << ")";
-            return false;
+            return refused();
         }
-        uint256 txid = dash_txid(tx);
         if (m_pool.count(txid)) return false;
         // Dash Core's provider-tx admission conflicts for the v24 types
         // (existsProviderTxConflict / existsProviderTxCrossSchemeConflict):
         // the pool keeps a pairwise-safe set, as Core's does.
         if (auto why = provider_admission_conflict_locked(tx, txid)) {
             LOG_INFO << "[MEMPOOL] reject protx-dup txid=" << txid.GetHex().substr(0, 16) << " (" << *why << ")";
-            return false;
+            return refused();
         }
 
         // #125 — REJECT ALREADY-CONFIRMED TRANSACTIONS AT ADMISSION.
@@ -1609,7 +1665,7 @@ private:
                                  << txid.GetHex().substr(0, 16)
                                  << " (own output " << out
                                  << " already a coin, an input is missing)";
-                        return false;
+                        return refused();
                     }
                 }
             }
@@ -1618,9 +1674,8 @@ private:
         MempoolEntry entry;
         entry.tx         = tx;
         entry.txid       = txid;
-        auto packed      = ::pack(tx);
-        entry.base_size  = static_cast<uint32_t>(packed.size());
-        entry.time_added = std::time(nullptr);
+        entry.base_size  = static_cast<uint32_t>(ser_size);
+        entry.time_added = static_cast<time_t>(now_locked());
         // W5-B: dashd's ONE automatic mapDeltas write that EVERY node performs.
         // CTxMemPool::addUnchecked prioritises every MNHF/EHF-signal tx by
         // +0.1 COIN at admission — src/txmempool.cpp:701-702 (v23.1.7):
@@ -1655,7 +1710,18 @@ private:
         if (auto dit = m_fee_deltas.find(txid); dit != m_fee_deltas.end())
             entry.fee_delta = dit->second;
 
-        compute_fee_locked(entry, utxo);
+        FeeMiss miss = FeeMiss::none;
+        compute_fee_locked(entry, utxo, &miss);
+        // Dash Core bad-txns-in-belowout (Consensus::CheckTxInputs): every
+        // input is known and they total less than the outputs. No block can
+        // carry it, so the pool does not keep it.
+        if (relay_policy && miss == FeeMiss::in_below_out) {
+            ++m_refused_in_belowout;
+            LOG_INFO << "[MEMPOOL] reject bad-txns-in-belowout txid="
+                     << txid.GetHex().substr(0, 16)
+                     << " (its inputs total less than its outputs)";
+            return refused();
+        }
         // W5-B: a BLS-verified DSTX whose inputs the view cannot price is
         // admitted at fee=0 (see add_dstx — understate-only, reward-safe);
         // a priceable one keeps its computed base fee.
@@ -1674,10 +1740,12 @@ private:
             // entry.fee_fold_proven deliberately stays false → template-excluded.
         }
 
-        // LRU eviction if over size cap.
+        // Over the byte cap or the entry cap: evict the oldest first.
         int evicted = 0;
-        while (m_total_bytes + entry.base_size > m_max_bytes
-               && !m_time_index.empty()) {
+        while (!m_time_index.empty()
+               && (m_total_bytes + entry.base_size > m_max_bytes
+                   || m_pool.size() >= m_max_entries)) {
+            if (m_total_bytes + entry.base_size <= m_max_bytes) ++m_count_cap_evicted;
             evict_one_locked(m_time_index.begin()->second);
             ++evicted;
         }
@@ -1686,6 +1754,14 @@ private:
         auto& stored = m_pool[txid];
         m_time_index.emplace(stored.time_added, txid);
         m_total_bytes += stored.base_size;
+        // An input in none of the coin sources: the unknown-input class,
+        // which Dash Core keeps in its orphanage and in the compact-block
+        // extra ring. A forced-fee DSTX is a member too.
+        const bool unknown_inputs = (miss == FeeMiss::input_unknown);
+        if (unknown_inputs) {
+            unknown_class_add_locked(txid, stored);
+            if (relay_policy) extra_txn_add_locked(stored.tx, txid);
+        }
 
         // Spent-outputs index for double-spend conflict detection.
         for (const auto& vin : stored.tx.vin) {
@@ -1713,6 +1789,13 @@ private:
                      << " fee=" << (stored.fee_known
                                     ? std::to_string(stored.fee) : "?")
                      << (evicted > 0 ? " evict=" + std::to_string(evicted) : "");
+        }
+        // The class bound may take this entry back out (Dash Core
+        // LimitOrphans may evict the orphan it just added). An inject with
+        // unknown inputs is refused by add_inject right after (Unpriceable).
+        if (unknown_inputs && relay_policy) {
+            limit_unknown_class_locked(now_locked());
+            return m_pool.count(txid) > 0;
         }
         return true;
     }
@@ -1758,6 +1841,13 @@ public:
             uint256 txid = dash_txid(mtx);
             if (m_pool.count(txid)) ++removed;
             remove_tx_locked(txid);
+            // Telemetry only: an unknown-input tx that expired here and that
+            // this block carries (the last EXPIRED_TXID_RING expiries).
+            auto ex = std::find(m_expired_ids.begin(), m_expired_ids.end(), txid);
+            if (ex != m_expired_ids.end()) {
+                m_expired_ids.erase(ex);
+                ++m_expired_then_mined;
+            }
         }
 
         // Phase 2
@@ -3058,36 +3148,192 @@ public:
         m_fee_deltas.clear();
         m_fee_delta_order.clear();
         m_total_bytes = 0;
+        m_unknown_ids.clear();
+        m_unknown_bytes = 0;
+        m_unknown_next_sweep = 0;
     }
 
-    /// Re-attempt fee computation for entries marked fee_known=false.
-    /// Call after a block-connect: the block's outputs are now in
-    /// UTXO and may resolve previously-unknown inputs. Returns the
-    /// number of newly-resolved entries.
+    /// Re-attempt fee computation for entries marked fee_known=false, and
+    /// for unknown-input DSTX entries admitted at fee 0. Call after a
+    /// block-connect: the block's outputs are now in UTXO and may resolve
+    /// previously-unknown inputs. An entry whose inputs are all known
+    /// leaves the unknown-input class; one whose inputs then total less
+    /// than its outputs leaves the pool (bad-txns-in-belowout); one with
+    /// an input in no coin source joins the class. Then the class limits
+    /// run. Returns the number of newly-resolved entries.
     int recompute_unknown_fees(::core::coin::UTXOViewCache* utxo)
     {
         if (!utxo) return 0;
         std::lock_guard<std::mutex> lock(m_mutex);
         int resolved = 0, still_unknown = 0;
         uint64_t resolved_fees = 0;
+        std::vector<uint256> below_out;
         for (auto& [txid, entry] : m_pool) {
-            if (entry.fee_known) continue;
-            if (compute_fee_locked(entry, utxo)) {
+            // A DSTX admitted at fee 0 with unknown inputs (add_tx_locked).
+            const bool forced = entry.fee_known && entry.inputs_unknown;
+            if (entry.fee_known && !forced) continue;
+            if (forced)
+                m_feerate_index.erase(
+                    FeeKey{entry.modified_fee(), entry.base_size, txid});
+            FeeMiss miss = FeeMiss::none;
+            const bool priced = compute_fee_locked(entry, utxo, &miss);
+            if (miss == FeeMiss::input_unknown) unknown_class_add_locked(txid, entry);
+            else unknown_class_leave_locked(entry);
+            if (miss == FeeMiss::in_below_out) {
+                below_out.push_back(txid);
+                continue;
+            }
+            if (priced) {
                 m_feerate_index.insert(
                     FeeKey{entry.modified_fee(), entry.base_size, txid});
                 resolved_fees += entry.fee;
                 ++resolved;
             } else {
+                if (forced) {
+                    // Still unpriceable: the DSTX keeps its fee-0 admission.
+                    entry.fee = 0;
+                    entry.fee_known = true;
+                    m_feerate_index.insert(
+                        FeeKey{entry.modified_fee(), entry.base_size, txid});
+                }
                 ++still_unknown;
             }
         }
-        if (resolved > 0 || still_unknown > 0) {
+        for (const auto& id : below_out) remove_tx_locked(id);
+        m_refused_in_belowout += below_out.size();
+        limit_unknown_class_locked(now_locked());
+        if (resolved > 0 || still_unknown > 0 || !below_out.empty()) {
             LOG_INFO << "[MEMPOOL] fee revalidation: resolved=" << resolved
                      << " still_unknown=" << still_unknown
+                     << " in_belowout_removed=" << below_out.size()
                      << " resolved_fees=" << resolved_fees << " sat"
                      << " pool_size=" << m_pool.size();
         }
         return resolved;
+    }
+
+    /// Run the unknown-input class limits now (expiry sweep when due, byte
+    /// bound). The add path and recompute_unknown_fees run them too; the
+    /// periodic stats tick calls this so expiry needs no new arrival.
+    void maintain_unknown_class()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        limit_unknown_class_locked(now_locked());
+    }
+
+    /// Pool limit gauges ([MEMPOOL] stats line, explorer getmempoolinfo).
+    struct LimitStats {
+        size_t   entries{0};
+        size_t   bytes{0};
+        size_t   max_entries{0};
+        size_t   unknown_entries{0};
+        size_t   unknown_bytes{0};
+        uint64_t unknown_expired{0};
+        uint64_t unknown_evicted{0};
+        uint64_t count_cap_evicted{0};
+        uint64_t refused_tx_size{0};
+        uint64_t refused_in_belowout{0};
+        uint64_t cmpct_extra_hits{0};
+        uint64_t expired_then_mined{0};
+        size_t   extra_txn_held{0};
+        size_t   expired_ids_held{0};
+    };
+    LimitStats limit_stats() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        LimitStats s;
+        s.entries             = m_pool.size();
+        s.bytes               = m_total_bytes;
+        s.max_entries         = m_max_entries;
+        s.unknown_entries     = m_unknown_ids.size();
+        s.unknown_bytes       = m_unknown_bytes;
+        s.unknown_expired     = m_unknown_expired;
+        s.unknown_evicted     = m_unknown_evicted;
+        s.count_cap_evicted   = m_count_cap_evicted;
+        s.refused_tx_size     = m_refused_tx_size;
+        s.refused_in_belowout = m_refused_in_belowout;
+        s.cmpct_extra_hits    = m_cmpct_extra_hits.load(std::memory_order_relaxed);
+        s.expired_then_mined  = m_expired_then_mined;
+        s.extra_txn_held      = m_extra_txn.size();
+        s.expired_ids_held    = m_expired_ids.size();
+        return s;
+    }
+    std::string limit_stats_line() const
+    {
+        const LimitStats s = limit_stats();
+        return "[MEMPOOL] stats entries=" + std::to_string(s.entries)
+             + "/" + std::to_string(s.max_entries)
+             + " bytes=" + std::to_string(s.bytes)
+             + " unknown_inputs=" + std::to_string(s.unknown_entries)
+             + "/" + std::to_string(s.unknown_bytes) + "B"
+             + " unknown_expired=" + std::to_string(s.unknown_expired)
+             + " unknown_evicted=" + std::to_string(s.unknown_evicted)
+             + " count_cap_evicted=" + std::to_string(s.count_cap_evicted)
+             + " refused(tx_size/in_belowout)=" + std::to_string(s.refused_tx_size)
+             + "/" + std::to_string(s.refused_in_belowout)
+             + " cmpct_extra_hits=" + std::to_string(s.cmpct_extra_hits)
+             + " extra_ring=" + std::to_string(s.extra_txn_held)
+             + " expired_then_mined=" + std::to_string(s.expired_then_mined)
+             + " (of the last " + std::to_string(EXPIRED_TXID_RING)
+             + " expired; undercounts when more expire before a block carries one)";
+    }
+
+    /// The compact-block extra ring, oldest first (Dash Core
+    /// vExtraTxnForCompact), for PartiallyDownloadedBlock::InitData.
+    std::vector<std::pair<uint256, std::shared_ptr<const MutableTransaction>>>
+    extra_txn_snapshot() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return {m_extra_txn.begin(), m_extra_txn.end()};
+    }
+    /// Extra-ring txs that filled a compact block slot (cmpct_extra_hits).
+    void note_cmpct_extra_hits(size_t n) const
+    {
+        m_cmpct_extra_hits.fetch_add(n, std::memory_order_relaxed);
+    }
+
+    /// The entry cap (DEFAULT_MAX_ENTRIES unless set).
+    void set_max_entries(size_t n)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_max_entries = n;
+    }
+    /// TEST SEAMS: the clock the unknown-input class and time_added read,
+    /// and the seed of its random eviction.
+    void set_clock_for_test(std::function<int64_t()> fn)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_now_fn = std::move(fn);
+    }
+    void seed_rng_for_test(uint64_t seed)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_rng.seed(seed);
+    }
+    /// Whether `txid` is in the unknown-input class.
+    bool in_unknown_class(const uint256& txid) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_pool.find(txid);
+        return it != m_pool.end() && it->second.inputs_unknown;
+    }
+    /// TEST SEAM: every class slot names a pooled member that knows its
+    /// slot, the members' bytes add up, and no other entry is marked.
+    bool unknown_class_consistent_for_test() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        size_t bytes = 0;
+        for (size_t i = 0; i < m_unknown_ids.size(); ++i) {
+            auto it = m_pool.find(m_unknown_ids[i]);
+            if (it == m_pool.end() || !it->second.inputs_unknown
+                || it->second.unknown_slot != i)
+                return false;
+            bytes += it->second.base_size;
+        }
+        size_t marked = 0;
+        for (const auto& kv : m_pool)
+            if (kv.second.inputs_unknown) ++marked;
+        return bytes == m_unknown_bytes && marked == m_unknown_ids.size();
     }
 
     // ── Queries ────────────────────────────────────────────────────
@@ -4170,6 +4416,27 @@ private:
     // Step 2: feerate-sorted index. greater<double> means begin() =
     // highest feerate, so iteration is best-first.
     std::set<FeeKey>                                   m_feerate_index;
+    // Pool limits (see DEFAULT_MAX_ENTRIES and below).
+    size_t                                             m_max_entries{DEFAULT_MAX_ENTRIES};
+    // The unknown-input class: members in random-access order (the random
+    // eviction of TxOrphanage::LimitOrphans), their serialized bytes, and
+    // the next expiry sweep (TxOrphanage m_next_sweep).
+    std::vector<uint256>                               m_unknown_ids;
+    size_t                                             m_unknown_bytes{0};
+    int64_t                                            m_unknown_next_sweep{0};
+    std::mt19937_64                                    m_rng{std::random_device{}()};
+    std::function<int64_t()>                           m_now_fn;   // unset: std::time
+    // Dash Core vExtraTxnForCompact: (instance hash, tx), oldest first.
+    std::deque<std::pair<uint256, std::shared_ptr<const MutableTransaction>>> m_extra_txn;
+    // Expired unknown-input txids, oldest first (expired_then_mined).
+    std::deque<uint256>                                m_expired_ids;
+    uint64_t                                           m_unknown_expired{0};
+    uint64_t                                           m_unknown_evicted{0};
+    uint64_t                                           m_count_cap_evicted{0};
+    uint64_t                                           m_refused_tx_size{0};
+    uint64_t                                           m_refused_in_belowout{0};
+    uint64_t                                           m_expired_then_mined{0};
+    mutable std::atomic<uint64_t>                      m_cmpct_extra_hits{0};
     // G4 + IS mining-safety hold: the InstantSend lock stores
     // (islock_store.hpp). Each maps a locked txid to its inputs and its place
     // in the chain, and an outpoint to the txid locked to it; a txid held by
@@ -4698,7 +4965,9 @@ private:
                   });
     }
 
-    void evict_one_locked(const uint256& txid)
+    // By value: callers pass m_time_index.begin()->second, a node that
+    // remove_tx_locked erases before it is done with the txid.
+    void evict_one_locked(uint256 txid)
     {
         remove_tx_locked(txid);
     }
@@ -5014,17 +5283,117 @@ private:
             }
         }
 
+        unknown_class_leave_locked(it->second);
         m_total_bytes -= it->second.base_size;
         m_pool.erase(it);
     }
 
+    int64_t now_locked() const
+    {
+        return m_now_fn ? m_now_fn() : static_cast<int64_t>(std::time(nullptr));
+    }
+
+    // ── Unknown-input class (Dash Core's orphanage limits) ──────────────
+    void unknown_class_add_locked(const uint256& txid, MempoolEntry& e)
+    {
+        if (e.inputs_unknown) return;
+        e.inputs_unknown = true;
+        e.unknown_slot = static_cast<uint32_t>(m_unknown_ids.size());
+        m_unknown_ids.push_back(txid);
+        m_unknown_bytes += e.base_size;
+    }
+
+    // Swap-and-pop out of m_unknown_ids; the moved member learns its slot.
+    void unknown_class_leave_locked(MempoolEntry& e)
+    {
+        if (!e.inputs_unknown) return;
+        const uint32_t slot = e.unknown_slot;
+        const uint256 last = m_unknown_ids.back();
+        m_unknown_ids[slot] = last;
+        m_unknown_ids.pop_back();
+        if (slot < m_unknown_ids.size()) {
+            auto mv = m_pool.find(last);
+            if (mv != m_pool.end()) mv->second.unknown_slot = slot;
+        }
+        m_unknown_bytes -= e.base_size;
+        e.inputs_unknown = false;
+        e.unknown_slot = 0;
+    }
+
+    // TxOrphanage::LimitOrphans: the expiry sweep (when due, batched to run
+    // UNKNOWN_INPUTS_SWEEP_SECS after the next member is due), then random
+    // eviction down to the byte bound.
+    void limit_unknown_class_locked(int64_t now)
+    {
+        if (m_unknown_next_sweep <= now) {
+            int64_t min_exp = now + UNKNOWN_INPUTS_EXPIRE_SECS - UNKNOWN_INPUTS_SWEEP_SECS;
+            std::vector<uint256> expired;
+            for (const auto& id : m_unknown_ids) {
+                auto it = m_pool.find(id);
+                if (it == m_pool.end()) continue;
+                const int64_t exp = static_cast<int64_t>(it->second.time_added)
+                                    + UNKNOWN_INPUTS_EXPIRE_SECS;
+                if (exp <= now) expired.push_back(id);
+                else min_exp = std::min(min_exp, exp);
+            }
+            for (const auto& id : expired) {
+                m_expired_ids.push_back(id);
+                if (m_expired_ids.size() > EXPIRED_TXID_RING) m_expired_ids.pop_front();
+                remove_tx_locked(id);
+            }
+            m_unknown_expired += expired.size();
+            m_unknown_next_sweep = min_exp + UNKNOWN_INPUTS_SWEEP_SECS;
+            if (!expired.empty())
+                LOG_INFO << "[MEMPOOL] unknown-input expiry: " << expired.size()
+                         << " removed (" << (UNKNOWN_INPUTS_EXPIRE_SECS / 60)
+                         << " min), class=" << m_unknown_ids.size()
+                         << "/" << m_unknown_bytes << "B";
+        }
+        size_t evicted = 0;
+        while (m_unknown_bytes > UNKNOWN_INPUTS_MAX_BYTES && !m_unknown_ids.empty()) {
+            std::uniform_int_distribution<size_t> pick(0, m_unknown_ids.size() - 1);
+            const uint256 picked = m_unknown_ids[pick(m_rng)];
+            remove_tx_locked(picked);
+            ++evicted;
+        }
+        if (evicted > 0) {
+            m_unknown_evicted += evicted;
+            LOG_INFO << "[MEMPOOL] unknown-input class over "
+                     << UNKNOWN_INPUTS_MAX_BYTES << "B: " << evicted
+                     << " evicted at random, class=" << m_unknown_ids.size()
+                     << "/" << m_unknown_bytes << "B";
+        }
+    }
+
+    // Dash Core AddToCompactExtraTransactions: the ring a compact block is
+    // matched against after the pool, keyed by instance hash.
+    void extra_txn_add_locked(const MutableTransaction& tx, const uint256& txid)
+    {
+        const uint256 key = is_asset_unlock_with_stable_txid(tx) ? dash_instance_hash(tx) : txid;
+        m_extra_txn.emplace_back(key, std::make_shared<const MutableTransaction>(tx));
+        if (m_extra_txn.size() > EXTRA_TXN_RING) m_extra_txn.pop_front();
+    }
+
+    /// Why compute_fee_locked could not price an entry.
+    enum class FeeMiss : uint8_t {
+        none,            // priced
+        no_view,         // no UTXO view wired: nothing can be said
+        input_unknown,   // an input is in none of the coin sources
+        in_below_out,    // every input known, and they total less than the outputs
+        bad_value,       // a malformed type-9 payload, or an output outside MoneyRange
+    };
+
     /// Compute fee = sum(input_values) - sum(output_values).
     /// Inputs come from UTXO set (confirmed); falls back to parent
     /// mempool tx outputs (CPFP / chain-of-unconfirmed). Sets
-    /// entry.fee_known on success.
+    /// entry.fee_known on success; `miss`, when given, says why not.
     bool compute_fee_locked(MempoolEntry& entry,
-                            ::core::coin::UTXOViewCache* utxo)
+                            ::core::coin::UTXOViewCache* utxo,
+                            FeeMiss* miss = nullptr)
     {
+        FeeMiss dummy = FeeMiss::none;
+        FeeMiss& why = miss ? *miss : dummy;
+        why = FeeMiss::none;
         // DIP-0027 asset-UNLOCK special case (type 9, E2b/#738). An
         // asset-unlock tx mints UTXO from the credit pool and carries NO
         // regular inputs, so the generic in-minus-out path below yields
@@ -5054,6 +5423,7 @@ private:
             entry.fee_known = false;
             entry.fee_fold_proven = false;
             entry.fee = 0;
+            why = FeeMiss::bad_value;
             return false;
         }
 
@@ -5072,6 +5442,7 @@ private:
         if (!utxo) {
             entry.fee_known = false;
             entry.fee_fold_proven = false;
+            why = FeeMiss::no_view;
             return false;
         }
         uint64_t in_sum = 0, out_sum = 0;
@@ -5130,6 +5501,7 @@ private:
             entry.fee_known = false;
             entry.fee_fold_proven = false;
             entry.fee = 0;
+            why = FeeMiss::input_unknown;
             return false;
         }
         for (const auto& vout : entry.tx.vout) {
@@ -5146,6 +5518,7 @@ private:
                 entry.fee_known = false;
                 entry.fee_fold_proven = false;
                 entry.fee = 0;
+                why = FeeMiss::bad_value;
                 return false;
             }
             out_sum += static_cast<uint64_t>(vout.value);
@@ -5158,6 +5531,7 @@ private:
             entry.fee_known = false;
             entry.fee_fold_proven = false;
             entry.fee = 0;
+            why = FeeMiss::in_below_out;
             return false;
         }
         entry.fee = in_sum - out_sum;
