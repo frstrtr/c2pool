@@ -228,6 +228,7 @@ public:
         ij.template_id = tid;
         ij.extra_nonce = extra_nonce;
         ij.job = *job;
+        ij.job.seed = net.seed;  // the seed the miner hashes under (fill: seed_hash); the own share is checked by it
         encode_hashing_blob(job->body.blob, ij.hashing_blob);
         ij.nonce_offset = hashing_nonce_offset(job->body.blob);
         ij.block_blob = job_block_blob(*job, ij.hashing_blob, ij.nonce_offset, t.txs);

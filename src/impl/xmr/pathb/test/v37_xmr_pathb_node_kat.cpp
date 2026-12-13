@@ -603,7 +603,7 @@ void relay() {
         const std::vector<std::uint8_t> c0 = coinbase_bytes(h, 0, 3), c1 = coinbase_bytes(h, 1, 3), c2 = coinbase_bytes(h, 2, 3);
         same_cb = same_cb && !c0.empty() && c0 == c1 && c1 == c2;
         const pb::PathbTemplate t = listed(h[0], h[0].make_template(h.now));
-        const std::optional<pb::PathbJob> j = h[0].make_job(t, h.session(3));
+        const std::optional<pb::PathbJob> j = h.seeded(0, h[0].make_job(t, h.session(3)));
         sum_ok = sum_ok && j && vout_sum(j->miner_tx) == t.base + t.fees && t.reward == t.base + t.fees && t.fees == 5000000;
     }
     check(placed, "relay: 30 carriers mined by A are placed (extensions)");
@@ -1211,7 +1211,7 @@ void c48() {
         h.mine(a, 1, 120 + i);
     }
     const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
-    const std::optional<pb::PathbJob> j = h[a].make_job(t, h.session(2));
+    const std::optional<pb::PathbJob> j = h.seeded(a, h[a].make_job(t, h.session(2)));
     const pb::WeightInputs at_pr = *h.views[0]->weights_at(t.p_r);
     const pb::WeightInputs at_at = *h.views[0]->weights_at(t.window.inputs.a_t);
     check(j && at_pr.base_reward != at_at.base_reward, "c48: a non-tail chain: B(P_r) != B(A_t)");
@@ -1230,7 +1230,7 @@ void c48() {
     for (int i = 0; i < 3; ++i) hp.txs.push_back(pb::TemplateTx{seq32(static_cast<std::uint8_t>(0xF0 + i)), 120000, 900000000ull});
     const pb::PathbTemplate tp = listed(hp[p], hp[p].make_template(hp.now));
     const std::optional<std::uint64_t> rr = pb::reward_for_child(tp.median, tp.tx_weight + tp.coinbase, tp.base, 16);
-    const std::optional<pb::PathbJob> jp = hp[p].make_job(tp, hp.session(2));
+    const std::optional<pb::PathbJob> jp = hp.seeded(p, hp[p].make_job(tp, hp.session(2)));
     check(tp.status == pb::TemplateStatus::Ok && tp.tx_weight + tp.coinbase > tp.median && rr && tp.reward == *rr + tp.fees
                   && jp && vout_sum(jp->miner_tx) == tp.reward && jp->miner_tx.prefix.size() + 1 == tp.coinbase,
           "c48: penalised: R == reward_for_child(Z, T + c, B) + F and w == T + the coinbase size");
@@ -2460,6 +2460,7 @@ KatRelay kat_relay(Harness& h, FakeWire& w, const pb::EpochTable& T, bool launch
     k.node = h.nodes.size();
     pb::PathbNodeIo io = k.relay->bind_io(h.io(k.node));
     if (io_tweak) io_tweak(io);
+    h.keep_seed_of(k.node, io.seed_of);  // the seed_of the node is built with (its KATs' jobs take its answer)
     pb::PathbNodeConfig cfg = h.config(T, launch);
     if (cfg_tweak) cfg_tweak(cfg);
     if (failed) {
@@ -6907,7 +6908,7 @@ void statusperiod() {
         std::vector<pb::PathbJob> js;
         if (t.status == pb::TemplateStatus::Ok)
             for (std::uint32_t i = 0; i < 6; ++i)
-                if (const std::optional<pb::PathbJob> j = h[b].make_job(t, h.session(2 + (i % 3), nonce + i))) js.push_back(*j);
+                if (const std::optional<pb::PathbJob> j = h.seeded(b, h[b].make_job(t, h.session(2 + (i % 3), nonce + i)))) js.push_back(*j);
         h.mine(a, 1, nonce + 100);  // carries the receipts of the round before
         for (std::uint32_t i = 0; i < js.size(); ++i) (void)h[b].on_own_share(js[i], nonce + 200 + i, pb::Hash32{});
         h.pump();
@@ -7027,7 +7028,7 @@ void wingolden() {
             }
         const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
         const std::optional<pb::PathbJob> j = t.status == pb::TemplateStatus::Ok
-                                                  ? std::optional<pb::PathbJob>(h[a].make_job(t, h.session(1, 100 + i)))
+                                                  ? std::optional<pb::PathbJob>(h.seeded(a, h[a].make_job(t, h.session(1, 100 + i))))
                                                   : std::nullopt;
         if (!j) continue;
         buf.clear();
@@ -7074,7 +7075,7 @@ void wingoldenmb() {
             }
         const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
         const std::optional<pb::PathbJob> j = t.status == pb::TemplateStatus::Ok
-                                                  ? std::optional<pb::PathbJob>(h[a].make_job(t, h.session(1, 100 + i)))
+                                                  ? std::optional<pb::PathbJob>(h.seeded(a, h[a].make_job(t, h.session(1, 100 + i))))
                                                   : std::nullopt;
         if (!j) continue;
         buf.clear();
@@ -8079,7 +8080,7 @@ std::string order_leg(pb::PathbNode& n, const OrderLeg& L, std::uint64_t x, std:
     for (const pb::ReceiptBodyV3& b : got) keys.push_back(pb::CarriedKey{bin_of[pb::receipt_id(b)], pb::receipt_id(b)});
     if (!pb::carried_order_ok(keys, parent)) return L.name + ": carried_order_ok false";
     if (t != nullptr && s != nullptr) {
-        const std::optional<pb::PathbJob> j = n.make_job(listed(n, *t), *s);
+        const std::optional<pb::PathbJob> j = job_seeded(n.make_job(listed(n, *t), *s), kat_seed_of);
         if (!j) return L.name + ": no job";
         if (!same_bodies(j->carried, got)) return L.name + ": the job's list not byte-equal";
         const std::optional<pb::Hash32> rr = n.tree().next_receipts_root(t->tip, ids_of(r0));
@@ -8311,7 +8312,7 @@ void carriedkeys() {
     check(tl.carried && tl.carried->bodies.size() == pb::kRuledLaneParams.r_max && s2.builds - s1.builds == 1 &&
                   s2.keyed - s1.keyed == 64,
           "carriedkeys: the tick builds once and keys " + std::to_string(s2.keyed - s1.keyed) + " (64)");
-    const std::optional<pb::PathbJob> j = n.make_job(tl, b.h.session(2, 77));
+    const std::optional<pb::PathbJob> j = b.h.seeded(b.a, n.make_job(tl, b.h.session(2, 77)));
     const pb::PathbNode::CarriedStats s2j = n.carried_stats();
     check(j && j->carried.size() == pb::kRuledLaneParams.r_max && s2j.builds == s2.builds && s2j.keyed == s2.keyed,
           "carriedkeys: make_job on the ticked template builds " + std::to_string(s2j.builds - s2.builds) + " (0) and keys " +
@@ -8350,7 +8351,7 @@ void carriednocopy() {
                   std::to_string(s1.walked_copied - s0.walked_copied) + " walked ids (0)");
     const pb::PathbTemplate tl = listed(n, b.t);
     const pb::PathbNode::CarriedStats s1t = n.carried_stats();
-    const std::optional<pb::PathbJob> j = n.make_job(tl, b.h.session(2, 78));
+    const std::optional<pb::PathbJob> j = b.h.seeded(b.a, n.make_job(tl, b.h.session(2, 78)));
     const pb::PathbNode::CarriedStats s2 = n.carried_stats();
     check(j && s1t.builds - s1.builds == 1 && s2.builds == s1t.builds && s2.walked_copied == s1.walked_copied,
           "carriednocopy: the tick builds once, make_job builds " + std::to_string(s2.builds - s1t.builds) +
@@ -8542,7 +8543,7 @@ void omitrules() {
     const pb::PathbTemplate t = listed(h[b], h[b].make_template(h.now));
     std::vector<pb::PathbJob> js;
     for (std::uint32_t i = 0; t.status == pb::TemplateStatus::Ok && i < r_max + 1; ++i)
-        if (const std::optional<pb::PathbJob> j = h[b].make_job(t, h.session(2 + (i % 3), 500 + i))) js.push_back(*j);
+        if (const std::optional<pb::PathbJob> j = h.seeded(b, h[b].make_job(t, h.session(2 + (i % 3), 500 + i)))) js.push_back(*j);
     h.mine(a, 1, 310);
     std::size_t pend = 0;
     for (std::uint32_t i = 0; i < js.size(); ++i)
@@ -11396,6 +11397,7 @@ KatRelay kat_relay_loaded(Harness& h, FakeWire& w, const MemoryKv& from, const p
     if (!lr.state) throw std::runtime_error("kat_relay_loaded: the store does not load");
     pb::PathbNodeIo io = k.relay->bind_io(h.io(k.node));
     if (io_tweak) io_tweak(io);
+    h.keep_seed_of(k.node, io.seed_of);  // the seed_of the node is built with (its KATs' jobs take its answer)
     h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, std::move(io), std::move(*lr.state), &kv));
     k.relay->attach(*h.nodes.back());
     k.relay->set_drive([&w] { return w.step(); });
@@ -18941,7 +18943,7 @@ struct PassRig {
         }
         ++own_calls;
         if (const std::optional<pb::NodeEventResult> r =
-                    runner.submit(pb::OwnShare{x.template_id, kRigMine, j->job, x.nonce, pb::Hash32{}}))
+                    runner.submit(pb::own_share_of(x.template_id, kRigMine, *j, x.nonce, pb::Hash32{})))
             results.push_back(*r);
     }
     std::optional<pb::Hash32> seed_read(const pb::Hash32& p_r) {
@@ -19140,7 +19142,7 @@ void listwithdraw() {
                   "): Placed, its list the tick's 3 in the ruled order");
     // the demoted receipt, carried by the next carrier: the watch ends live
     const pb::PathbTemplate t3 = listed(n, n.make_template(h.now));
-    const std::optional<pb::PathbJob> j3 = n.make_job(t3, h.session(2, 503));
+    const std::optional<pb::PathbJob> j3 = h.seeded(a, n.make_job(t3, h.session(2, 503)));
     const pb::NodeEventResult r3 = j3 ? n.on_own_share(*j3, 503, pb::Hash32{}) : pb::NodeEventResult{};
     const pb::PathbNode::DemotedCounts d3 = n.demoted_counts();
     check(t3.carried && holds_all(t3.carried->ids, {s1}) && r3.action == pb::NodeAction::Placed && !n.pending().holds(s1) &&
@@ -19168,7 +19170,7 @@ void listquiet() {
     h.q.clear();
     const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
     const std::uint64_t seq1 = n.carried_seq();
-    const std::optional<pb::PathbJob> j1 = n.make_job(t1, h.session(2, 501));
+    const std::optional<pb::PathbJob> j1 = h.seeded(a, n.make_job(t1, h.session(2, 501)));
     h.tick_monero();
     const GotReceipt g17 = receipt_to(h, b, a, 3, 650, 850);
     h.q.clear();
@@ -19257,8 +19259,8 @@ void oldjobshare() {
     const GotReceipt x = receipt_to(h, c, a, 3, 700, 900);
     h.pump();
     const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
-    const std::optional<pb::PathbJob> j1 = n.make_job(t1, h.session(2, 501));
-    const std::optional<pb::PathbJob> j1r = n.make_job(t1, h.session(2, 502));
+    const std::optional<pb::PathbJob> j1 = h.seeded(a, n.make_job(t1, h.session(2, 501)));
+    const std::optional<pb::PathbJob> j1r = h.seeded(a, n.make_job(t1, h.session(2, 502)));
     if (!(x.action == pb::NodeAction::Pending && j1 && j1r && j1->carried.size() == 1)) {
         check(false, "oldjobshare: setup (a receipt pending at A, two jobs carrying it)");
         return;
@@ -19294,7 +19296,7 @@ void oldjobshare() {
                     "on a second node (verdict %d)\n", rb.empty() ? -1 : static_cast<int>(rb[0].admit.verdict));
     check(admitted, "oldjobshare: that receipt (tip = best, h >= H) on a second node: AdmitPending");
     const pb::PathbTemplate t3 = listed(n, n.make_template(h.now));
-    const std::optional<pb::PathbJob> j3 = n.make_job(t3, h.session(2, 503));
+    const std::optional<pb::PathbJob> j3 = h.seeded(a, n.make_job(t3, h.session(2, 503)));
     const pb::NodeEventResult r3 = j3 ? n.on_own_share(*j3, 503, pb::Hash32{}) : pb::NodeEventResult{};
     const pb::Hash32 cid = j3 ? share_id(*j3, 503) : pb::Hash32{};
     const pb::CarrierBodyV3* cb = n.bodies().get(cid);
@@ -19918,12 +19920,12 @@ void listpins() {
     pb::PathbTemplate tB = n.make_template(h.now);
     const pb::PathbNode::CarriedStep sB = n.carried_step(tB.tip, tB.h);
     tB.carried = sB.set;
-    const std::optional<pb::PathbJob> jB = n.make_job(tB, h.session(2, 501));
+    const std::optional<pb::PathbJob> jB = h.seeded(a, n.make_job(tB, h.session(2, 501)));
     check(tA.carried && tA.carried->ids.empty() && tB.tip != A && sB.changed && sB.set && sB.set->tip == tB.tip &&
                   sB.set->ids.empty() && jB.has_value(),
           "listpins: two empty lists at two tips: changed at the second, its set at its own tip; a job there is made");
     // a list that returns to an earlier value
-    const std::optional<pb::PathbJob> j0 = n.make_job(tB, h.session(2, 502));
+    const std::optional<pb::PathbJob> j0 = h.seeded(a, n.make_job(tB, h.session(2, 502)));
     const std::uint64_t s0 = n.carried_seq();
     const GotReceipt r = receipt_to(h, b, a, 3, 700, 900);
     h.q.clear();
@@ -20027,7 +20029,7 @@ void demotedseal() {
         }
         pb::PathbNode& n = h[a];
         const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
-        const std::optional<pb::PathbJob> j1 = n.make_job(t1, h.session(2, 501));
+        const std::optional<pb::PathbJob> j1 = h.seeded(a, n.make_job(t1, h.session(2, 501)));
         const GotReceipt r = receipt_to(h, b, a, 3, 700, 900);
         h.q.clear();
         const pb::PathbNode::CarriedStep st = n.carried_step(t1.tip, t1.h);
@@ -20075,7 +20077,7 @@ void demotedseal() {
         }
         pb::PathbNode& n = h[a];
         const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
-        const std::optional<pb::PathbJob> j1 = n.make_job(t1, h.session(2, 501));
+        const std::optional<pb::PathbJob> j1 = h.seeded(a, n.make_job(t1, h.session(2, 501)));
         h.tick_monero();
         const GotReceipt r = receipt_to(h, b, a, 3, 700, 900);
         h.q.clear();
@@ -20110,7 +20112,7 @@ void demotedseal() {
         }
         pb::PathbNode& n = h[a];
         const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
-        const std::optional<pb::PathbJob> j1 = n.make_job(t1, h.session(2, 501));
+        const std::optional<pb::PathbJob> j1 = h.seeded(a, n.make_job(t1, h.session(2, 501)));
         const GotReceipt r = receipt_to(h, b, a, 3, 700, 900);
         h.q.clear();
         const pb::PathbNode::CarriedStep st = n.carried_step(t1.tip, t1.h);
@@ -20128,7 +20130,7 @@ void demotedseal() {
         const std::optional<std::uint64_t> Hn = n.best_record();
         const bool next = n.tree().best().id == h[b].tree().best().id && n.pending().holds(d1) && Hn && *Hn > origin;
         const pb::PathbTemplate t2 = listed(n, n.make_template(h.now));
-        const std::optional<pb::PathbJob> j2 = n.make_job(t2, h.session(2, 502));
+        const std::optional<pb::PathbJob> j2 = h.seeded(a, n.make_job(t2, h.session(2, 502)));
         const pb::NodeEventResult r2 = j2 ? n.on_own_share(*j2, 502, pb::Hash32{}) : pb::NodeEventResult{};
         const pb::CarrierBodyV3* c2 = j2 ? n.bodies().get(share_id(*j2, 502)) : nullptr;
         const bool carried = c2 != nullptr && holds_all(ids_of(c2->carried), {d1});
@@ -21091,6 +21093,7 @@ KatRelay kat_relay_vii(Harness& h, FakeWire& w, const pb::EpochTable& T, bool la
     if (pre_io) pre_io(io0);
     pb::PathbNodeIo io = k.relay->bind_io(std::move(io0));
     if (io_tweak) io_tweak(io);
+    h.keep_seed_of(k.node, io.seed_of);  // the seed_of the node is built with (its KATs' jobs take its answer)
     const pb::PathbNodeConfig cfg = h.config(T, launch);
     if (persist) {
         h.kvs.push_back(std::make_unique<MemoryKv>());

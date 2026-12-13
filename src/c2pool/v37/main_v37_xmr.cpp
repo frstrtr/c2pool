@@ -1409,7 +1409,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         }
         own_shares.fetch_add(1, std::memory_order_relaxed);
         if (const std::optional<pb::NodeEventResult> r =
-                    own_runner.submit(pb::OwnShare{s.template_id, s.extra_nonce, j->job, s.nonce, s.pow_hash}))
+                    own_runner.submit(pb::own_share_of(s.template_id, s.extra_nonce, *j, s.nonce, s.pow_hash)))
             count_own(*r);
     });
 
@@ -2073,7 +2073,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 const auto alt_peak = nn->index().alt_class_bytes_peak();
                 std::printf("  soak: p15_drops=%llu reoffer_paused=%llu queued_bytes_hwm=%zu queue_full_drops=%llu "
                             "reoffer_queue_full_drops=%llu live_queue_full_drops=%llu "
-                            "rx_failures=%llu own_rx_failures=%llu own_kept=%zu own_stale=%llu stale_events=%llu owner_waits=%llu "
+                            "rx_failures=%llu own_rx_failures=%llu own_kept=%zu own_stale=%llu own_seed_differs=%llu "
+                            "stale_events=%llu owner_waits=%llu "
                             "owner_queue_hwm=%llu reoffer_done=%llu reoffer_last_ms=%llu reoffer_max_ms=%llu "
                             "claim_alarms=%llu claim_alarm_drops=%llu join_waits=%llu ctx_wants=%zu ctx_want_bytes=%zu ctx_wanted=%llu "
                             "ctx_resolved=%llu ctx_gave_up=%llu parked_reruns=%llu repend_offers=%llu repend_offered=%llu "
@@ -2090,6 +2091,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                             static_cast<unsigned long long>(rs.rx_failures.load()),
                             static_cast<unsigned long long>(os.rx_failures), own_runner.kept(),
                             static_cast<unsigned long long>(os.stale),
+                            static_cast<unsigned long long>(os.seed_differs),
                             static_cast<unsigned long long>(rs.stale_events.load()),
                             static_cast<unsigned long long>(rs.owner_waits.load()),
                             static_cast<unsigned long long>(rs.owner_queue_hwm.load()),
