@@ -1076,4 +1076,358 @@ TEST(DashCoinP2PIngest, locked_tx_is_asked_of_the_delivering_peer_then_another)
     EXPECT_FALSE(rig.client.locked_tx_requester().wanted(t2));
 }
 
+
+// ── Asked-for bodies only: tx and dstx ──────────────────────────────────────
+//
+// A tx or dstx body goes on to the node only when this node asked for it: an
+// ask in flight (by txid, or by instance hash for a version-2 asset unlock),
+// a txid the locked-tx lane wants, or an expired ask answered once inside the
+// late window. Anything else is counted and dropped; the peer is not scored.
+
+inline dash::coin::MutableTransaction asked_plain_tx(uint32_t tag)
+{
+    dash::coin::MutableTransaction tx;
+    tx.version = 1;
+    tx.type = 0;
+    tx.locktime = tag;
+    dash::coin::TxIn in;
+    in.prevout.hash = uint256(static_cast<uint64_t>(tag) + 1);
+    in.prevout.index = 0;
+    in.sequence = 0xffffffff;
+    tx.vin.push_back(in);
+    dash::coin::TxOut out;
+    out.value = 1000 + tag;
+    tx.vout.push_back(out);
+    return tx;
+}
+
+// Clears dstx_is_valid_structure: 3 inputs, 3 denomination outputs to P2PKH.
+inline dash::coin::MutableTransaction asked_mixing_tx(uint32_t tag)
+{
+    dash::coin::MutableTransaction tx;
+    tx.version = 1;
+    tx.type = 0;
+    tx.locktime = tag;
+    unsigned char p2pkh[25] = {0x76, 0xa9, 0x14};
+    p2pkh[23] = 0x88;
+    p2pkh[24] = 0xac;
+    for (uint32_t i = 0; i < 3; ++i) {
+        dash::coin::TxIn in;
+        in.prevout.hash = uint256(static_cast<uint64_t>(tag) * 16 + i + 1);
+        in.prevout.index = i;
+        in.sequence = 0xffffffff;
+        tx.vin.push_back(in);
+        dash::coin::TxOut out;
+        out.value = 100001;   // 0.00100001 DASH
+        p2pkh[3] = static_cast<unsigned char>(tag + i);
+        out.scriptPubKey = OPScript(p2pkh, p2pkh + sizeof(p2pkh));
+        tx.vout.push_back(out);
+    }
+    return tx;
+}
+
+// A version-2 asset unlock: its stable txid leaves out the quorum signature,
+// so two unlocks that differ only there share a txid, not an instance hash.
+inline dash::coin::MutableTransaction asked_unlock_v2(uint8_t sig_tag)
+{
+    dash::coin::MutableTransaction tx;
+    tx.version = 3;
+    tx.type = 9;   // ASSET_UNLOCK
+    tx.extra_payload.assign(dash::coin::kAssetUnlockPayloadSize, 0x11);
+    tx.extra_payload[0] = 2;   // payload version 2: stable txid
+    std::fill(tx.extra_payload.end() - 96, tx.extra_payload.end(), sig_tag);
+    dash::coin::TxOut o;
+    o.value = 123456;
+    tx.vout.push_back(o);
+    return tx;
+}
+
+struct AskRig
+{
+    ClientRig rig;
+    int txs = 0;     // new_tx fired
+    int dstxs = 0;   // new_dstx fired
+
+    explicit AskRig(bool dstx_lane = false)
+    {
+        rig.use_fake_clock();
+        rig.wire_connected();
+        rig.deliver(rig.peer_version(70230, /*services=*/5, /*height=*/2526000,
+                                     "/Dash Core:21.1.0/"));
+        rig.deliver(dash::coin::p2p::message_verack::make_raw());
+        rig.client.set_tx_pull(true);
+        if (dstx_lane) rig.client.set_dstx_pull(true);
+        rig.coin_state.new_tx.subscribe([this](dash::coin::Transaction) { ++txs; });
+        rig.coin_state.new_dstx.subscribe(
+            [this](const dash::interfaces::Node::DstxEvent&) { ++dstxs; });
+    }
+    void announce(std::vector<dash::coin::p2p::inventory_type> invs)
+    {
+        rig.deliver(dash::coin::p2p::message_inv::make_raw(std::move(invs)));
+    }
+    void announce_tx(const uint256& h)
+    {
+        announce({dash::coin::p2p::inventory_type(dash::coin::p2p::inventory_type::tx, h)});
+    }
+    void announce_dstx(const uint256& h)
+    {
+        announce({dash::coin::p2p::inventory_type(dash::coin::p2p::inventory_type::dstx, h)});
+    }
+    void send_tx(const dash::coin::MutableTransaction& tx)
+    {
+        rig.deliver(dash::coin::p2p::message_tx::make_raw(tx));
+    }
+    void send_dstx(const dash::coin::MutableTransaction& tx)
+    {
+        rig.deliver(dash::coin::p2p::message_dstx::make_raw(
+            tx, uint256(0x5050ull), std::vector<uint8_t>(96, 0x07), int64_t{1700000000}));
+    }
+};
+
+TEST(DashCoinP2PAskedOnly, unasked_tx_body_is_dropped_and_counted)
+{
+    AskRig a;
+    ASSERT_TRUE(a.rig.client.is_handshake_complete());
+    a.send_tx(asked_plain_tx(1));
+    EXPECT_EQ(a.txs, 0) << "a body nobody asked for must not reach the node";
+    EXPECT_EQ(a.rig.client.tx_received_count(), 1u);
+    EXPECT_EQ(a.rig.client.tx_unsolicited_count(), 1u);
+    const std::string status = a.rig.client.tx_ingest_status();
+    EXPECT_NE(status.find("not_asked(tx/dstx)=1/0"), std::string::npos) << status;
+}
+
+TEST(DashCoinP2PAskedOnly, asked_tx_body_is_delivered_once_and_frees_its_slot)
+{
+    AskRig a;
+    const auto tx = asked_plain_tx(2);
+    a.announce_tx(dash::coin::dash_txid(tx));
+    ASSERT_EQ(a.rig.client.tx_pull_inflight(), 1u);
+    a.send_tx(tx);
+    EXPECT_EQ(a.txs, 1);
+    EXPECT_EQ(a.rig.client.tx_pull_inflight(), 0u);
+    EXPECT_EQ(a.rig.client.tx_unsolicited_count(), 0u);
+    a.send_tx(tx);
+    EXPECT_EQ(a.txs, 1) << "one answer per ask";
+    EXPECT_EQ(a.rig.client.tx_unsolicited_count(), 1u);
+}
+
+TEST(DashCoinP2PAskedOnly, tx_and_dstx_answer_each_others_asks)
+{
+    AskRig a(/*dstx_lane=*/true);
+    // A getdata(MSG_TX) answered with a dstx.
+    const auto mix = asked_mixing_tx(3);
+    a.announce_tx(dash::coin::dash_txid(mix));
+    a.send_dstx(mix);
+    EXPECT_EQ(a.dstxs, 1);
+    EXPECT_EQ(a.rig.client.dstx_unsolicited_count(), 0u);
+    // A getdata(MSG_DSTX) answered with a tx.
+    const auto plain = asked_plain_tx(4);
+    a.announce_dstx(dash::coin::dash_txid(plain));
+    a.send_tx(plain);
+    EXPECT_EQ(a.txs, 1);
+    EXPECT_EQ(a.rig.client.tx_pull_inflight(), 0u);
+    // An unasked dstx is dropped and counted.
+    a.send_dstx(asked_mixing_tx(5));
+    EXPECT_EQ(a.dstxs, 1);
+    EXPECT_EQ(a.rig.client.dstx_unsolicited_count(), 1u);
+}
+
+TEST(DashCoinP2PAskedOnly, dstx_answer_to_a_tx_ask_with_the_dstx_lane_off_frees_the_slot)
+{
+    AskRig a;   // dstx lane off
+    const auto mix = asked_mixing_tx(6);
+    a.announce_tx(dash::coin::dash_txid(mix));
+    ASSERT_EQ(a.rig.client.tx_pull_inflight(), 1u);
+    a.send_dstx(mix);
+    EXPECT_EQ(a.dstxs, 0) << "the dstx lane is off: the body is discarded";
+    EXPECT_EQ(a.rig.client.dstx_unsolicited_count(), 1u);
+    EXPECT_EQ(a.rig.client.tx_pull_inflight(), 0u) << "the answered ask frees its slot";
+    // Past the slot timeout that ask leaves no late record.
+    a.rig.fake_now += 61;
+    a.send_tx(asked_plain_tx(11));   // runs the expiry; unasked, so dropped
+    EXPECT_EQ(a.rig.client.tx_pull_recent_count(), 0u);
+    EXPECT_EQ(a.txs, 0);
+}
+
+TEST(DashCoinP2PAskedOnly, v2_unlock_asked_by_either_hash_is_delivered)
+{
+    AskRig a;
+    const auto u1 = asked_unlock_v2(0x21);
+    const auto u2 = asked_unlock_v2(0x22);
+    ASSERT_TRUE(dash::coin::is_asset_unlock_with_stable_txid(u1));
+    ASSERT_EQ(dash::coin::dash_txid(u1), dash::coin::dash_txid(u2));
+    ASSERT_NE(dash::coin::dash_instance_hash(u1), dash::coin::dash_instance_hash(u2));
+    ASSERT_NE(dash::coin::dash_txid(u1), dash::coin::dash_instance_hash(u1));
+
+    a.announce_tx(dash::coin::dash_instance_hash(u1));   // a newer peer: instance hash
+    a.send_tx(u1);
+    EXPECT_EQ(a.txs, 1);
+    EXPECT_EQ(a.rig.client.tx_pull_inflight(), 0u);
+
+    a.announce_tx(dash::coin::dash_txid(u2));            // an older peer: stable txid
+    a.send_tx(u2);
+    EXPECT_EQ(a.txs, 2);
+    EXPECT_EQ(a.rig.client.tx_pull_inflight(), 0u);
+
+    a.send_tx(asked_unlock_v2(0x23));
+    EXPECT_EQ(a.txs, 2);
+    EXPECT_EQ(a.rig.client.tx_unsolicited_count(), 1u);
+}
+
+TEST(DashCoinP2PAskedOnly, tx_the_locked_lane_wants_is_delivered_before_its_ask)
+{
+    AskRig a;
+    const auto tx = asked_plain_tx(6);
+    const uint256 txid = dash::coin::dash_txid(tx);
+    ASSERT_TRUE(a.rig.client.request_locked_tx(txid, ""));
+    ASSERT_TRUE(a.rig.client.locked_tx_requester().wanted(txid));
+    // No tick: the lane has not sent its getdata yet.
+    a.send_tx(tx);
+    EXPECT_EQ(a.txs, 1);
+    EXPECT_EQ(a.rig.client.tx_unsolicited_count(), 0u);
+    EXPECT_FALSE(a.rig.client.locked_tx_requester().wanted(txid));
+}
+
+TEST(DashCoinP2PAskedOnly, late_answer_inside_the_window_is_delivered_once)
+{
+    AskRig a;
+    // 61 s after the ask the slot has timed out; no tick has run, so the
+    // handler itself must see the timeout. The answer is late, and taken.
+    const auto t1 = asked_plain_tx(7);
+    a.announce_tx(dash::coin::dash_txid(t1));
+    a.rig.fake_now += 61;
+    a.send_tx(t1);
+    EXPECT_EQ(a.txs, 1);
+    EXPECT_EQ(a.rig.client.tx_late_count(), 1u);
+    EXPECT_EQ(a.rig.client.tx_pull_inflight(), 0u);
+    EXPECT_EQ(a.rig.client.tx_pull_recent_count(), 0u) << "the record is spent";
+    a.send_tx(t1);
+    EXPECT_EQ(a.txs, 1) << "one answer per ask, late or not";
+    EXPECT_EQ(a.rig.client.tx_unsolicited_count(), 1u);
+
+    // Exactly the window (600 s) after the ask: still taken.
+    const auto t2 = asked_plain_tx(8);
+    a.announce_tx(dash::coin::dash_txid(t2));
+    a.rig.fake_now += 600;
+    a.send_tx(t2);
+    EXPECT_EQ(a.txs, 2);
+    EXPECT_EQ(a.rig.client.tx_late_count(), 2u);
+
+    // 601 s after the ask: dropped.
+    const auto t3 = asked_plain_tx(9);
+    a.announce_tx(dash::coin::dash_txid(t3));
+    a.rig.fake_now += 601;
+    a.send_tx(t3);
+    EXPECT_EQ(a.txs, 2);
+    EXPECT_EQ(a.rig.client.tx_late_count(), 2u);
+    EXPECT_EQ(a.rig.client.tx_unsolicited_count(), 2u);
+}
+
+TEST(DashCoinP2PAskedOnly, asks_in_flight_and_records_stay_within_640)
+{
+    AskRig a;
+    ASSERT_EQ(a.rig.client.tx_pull_recent_cap(), 576u);
+    // 64 slots, every ask left unanswered, a new round of 64 asks each time
+    // the previous round times out: the fastest records can be made.
+    for (int r = 0; r < 20; ++r) {
+        if (r > 0) a.rig.fake_now += 61;
+        std::vector<dash::coin::p2p::inventory_type> invs;
+        for (uint64_t i = 0; i < 64; ++i)
+            invs.emplace_back(dash::coin::p2p::inventory_type::tx,
+                              uint256(0x10000ull + static_cast<uint64_t>(r) * 64 + i));
+        a.announce(std::move(invs));
+        const size_t inflight = a.rig.client.tx_pull_inflight();
+        const size_t recent = a.rig.client.tx_pull_recent_count();
+        EXPECT_EQ(inflight, 64u) << "round " << r;
+        EXPECT_LE(recent, 576u) << "round " << r;
+        EXPECT_LE(inflight + recent, 640u) << "round " << r;
+    }
+    EXPECT_EQ(a.rig.client.tx_pull_recent_count(), 576u) << "steady state: 9 expired rounds";
+    const size_t before = a.rig.client.tx_pull_recent_count();
+    // A lower slot cap trims the records to the new bound at the next expiry.
+    a.rig.client.set_tx_pull(true, 8);
+    ASSERT_EQ(a.rig.client.tx_pull_recent_cap(), 72u);
+    a.rig.fake_now += 1;
+    a.send_tx(asked_plain_tx(10));   // runs the expiry; unasked, so dropped
+    EXPECT_LT(a.rig.client.tx_pull_recent_count(), before);
+    EXPECT_LE(a.rig.client.tx_pull_recent_count(), 72u);
+}
+
+TEST(DashCoinP2PAskedOnly, oldest_record_inside_the_window_survives_a_full_load)
+{
+    AskRig a;
+    // The first ask is a real tx; 19 more rounds of 64 unanswered asks follow
+    // every 61 s, so 9 rounds of records are alive at the end. The real tx was
+    // asked 9 × 61 = 549 s before the last round: still inside the window.
+    const auto tx = asked_plain_tx(11);
+    const int64_t t0 = a.rig.fake_now;
+    for (int r = 0; r < 10; ++r) {
+        if (r > 0) a.rig.fake_now += 61;
+        std::vector<dash::coin::p2p::inventory_type> invs;
+        for (uint64_t i = 0; i < 64; ++i) {
+            const uint256 h = (r == 0 && i == 0)
+                ? dash::coin::dash_txid(tx)
+                : uint256(0x20000ull + static_cast<uint64_t>(r) * 64 + i);
+            invs.emplace_back(dash::coin::p2p::inventory_type::tx, h);
+        }
+        a.announce(std::move(invs));
+    }
+    ASSERT_EQ(a.rig.fake_now - t0, 549);
+    EXPECT_EQ(a.rig.client.tx_pull_recent_count(), 576u);
+    a.send_tx(tx);
+    EXPECT_EQ(a.txs, 1) << "a record inside the window was evicted";
+    EXPECT_EQ(a.rig.client.tx_late_count(), 1u);
+}
+
+TEST(DashCoinP2PAskedOnly, pull_off_clears_asks_and_records_and_drops_every_body)
+{
+    AskRig a(/*dstx_lane=*/false);
+    const auto t1 = asked_plain_tx(12);
+    const auto t2 = asked_plain_tx(13);
+    const auto t3 = asked_plain_tx(14);
+    a.announce_tx(dash::coin::dash_txid(t1));
+    a.rig.fake_now += 61;
+    a.announce_tx(dash::coin::dash_txid(t2));   // expires t1's ask into a record
+    ASSERT_EQ(a.rig.client.tx_pull_inflight(), 1u);
+    ASSERT_EQ(a.rig.client.tx_pull_recent_count(), 1u);
+    // A notfound frees no slot and adds no record.
+    a.rig.deliver(dash::coin::p2p::message_notfound::make_raw(
+        std::vector<dash::coin::p2p::inventory_type>{dash::coin::p2p::inventory_type(
+            dash::coin::p2p::inventory_type::tx, dash::coin::dash_txid(t2))}));
+    EXPECT_EQ(a.rig.client.tx_pull_inflight(), 1u);
+    EXPECT_EQ(a.rig.client.tx_pull_recent_count(), 1u);
+    // A tx the locked lane wants, then the pull goes off.
+    ASSERT_TRUE(a.rig.client.request_locked_tx(dash::coin::dash_txid(t3), ""));
+    a.rig.client.set_tx_pull(false);
+    EXPECT_EQ(a.rig.client.tx_pull_inflight(), 0u);
+    EXPECT_EQ(a.rig.client.tx_pull_recent_count(), 0u);
+    a.send_tx(t2);
+    a.send_tx(t3);
+    EXPECT_EQ(a.txs, 0) << "with the pull off nothing was asked";
+    EXPECT_EQ(a.rig.client.tx_unsolicited_count(), 2u);
+    // Back on: the old record is gone, so t1's late answer is not taken.
+    a.rig.client.set_tx_pull(true);
+    a.send_tx(t1);
+    EXPECT_EQ(a.txs, 0);
+    EXPECT_EQ(a.rig.client.tx_unsolicited_count(), 3u);
+    // dstx lane off: an unasked dstx is dropped and counted.
+    a.send_dstx(asked_mixing_tx(15));
+    EXPECT_EQ(a.dstxs, 0);
+    EXPECT_EQ(a.rig.client.dstx_unsolicited_count(), 1u);
+}
+
+TEST(DashCoinP2PAskedOnly, a_thousand_unasked_bodies_keep_the_peer)
+{
+    AskRig a;
+    const size_t peers = a.rig.client.handshaked_peer_count();
+    ASSERT_GE(peers, 1u);
+    for (uint32_t i = 0; i < 1000; ++i)
+        a.send_tx(asked_plain_tx(100 + i));
+    EXPECT_EQ(a.txs, 0);
+    EXPECT_EQ(a.rig.client.tx_unsolicited_count(), 1000u);
+    EXPECT_EQ(a.rig.client.handshaked_peer_count(), peers)
+        << "an unasked tx is not misbehaviour";
+    EXPECT_TRUE(a.rig.client.is_handshake_complete());
+}
+
 } // namespace

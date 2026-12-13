@@ -987,12 +987,54 @@ private:
     {
         for (auto it = m_tx_pull_inflight.begin(); it != m_tx_pull_inflight.end(); ) {
             if (now - it->second > TX_PULL_TIMEOUT_SEC) {
+                // Kept answerable, once, inside the late window.
+                if (now - it->second <= TX_PULL_LATE_WINDOW_SEC)
+                    m_tx_pull_recent.emplace_back(it->first, it->second);
                 it = m_tx_pull_inflight.erase(it);
                 ++m_tx_pull_expired;
             } else {
                 ++it;
             }
         }
+        prune_tx_pull_recent(now);
+    }
+
+    /// Drop late-answer records past the window, then the oldest beyond the cap.
+    /// Records enter in expiry order, which is not ask order, so the window is
+    /// applied to every record, not just the front.
+    void prune_tx_pull_recent(int64_t now)
+    {
+        m_tx_pull_recent.erase(
+            std::remove_if(m_tx_pull_recent.begin(), m_tx_pull_recent.end(),
+                           [now](const std::pair<uint256, int64_t>& r) {
+                               return now - r.second > TX_PULL_LATE_WINDOW_SEC;
+                           }),
+            m_tx_pull_recent.end());
+        while (m_tx_pull_recent.size() > tx_pull_recent_cap())
+            m_tx_pull_recent.pop_front();
+    }
+
+    /// How a tx or dstx body relates to this node's own asks.
+    enum class TxBodyAsk : uint8_t { asked, wanted, late, unsolicited };
+
+    /// Classify a body BEFORE any slot is freed: matching after the free would
+    /// make every answer look unasked. `alt` is the instance hash of a version-2
+    /// asset unlock, which may have been asked by either hash. A late match
+    /// spends its record: one answer per ask.
+    TxBodyAsk classify_tx_body(const uint256& txid, const uint256* alt, int64_t now)
+    {
+        expire_tx_pulls(now);   // a slot past its timeout answers as late, not in time
+        if (m_tx_pull_inflight.count(txid) || (alt && m_tx_pull_inflight.count(*alt)))
+            return TxBodyAsk::asked;
+        if (m_locked_tx_req.wanted(txid))
+            return TxBodyAsk::wanted;
+        for (auto it = m_tx_pull_recent.begin(); it != m_tx_pull_recent.end(); ++it) {
+            if (it->first == txid || (alt && it->first == *alt)) {
+                m_tx_pull_recent.erase(it);
+                return TxBodyAsk::late;
+            }
+        }
+        return TxBodyAsk::unsolicited;
     }
 
     /// Re-issue getdata for tx/dstx invs parked while a tip body was in flight
@@ -1302,6 +1344,26 @@ private:
     uint64_t m_tx_pull_skipped_busy{0};
     uint64_t m_tx_received{0};       // tx bodies that arrived
     uint64_t m_tx_pull_expired{0};   // getdata that never got an answer
+
+    // ── Asked-for bodies only ────────────────────────────────────────────
+    // A tx or dstx body is passed on only when this node asked for it
+    // (classify_tx_body). An ask whose slot expired stays answerable, once,
+    // until TX_PULL_LATE_WINDOW_SEC (the InvDedup TTL) after it was sent. A
+    // slot holds an unanswered ask for more than TX_PULL_TIMEOUT_SEC before
+    // it expires, so beside its own ask in flight one slot leaves at most
+    // WINDOW / TIMEOUT - 1 expired asks inside the window: asks in flight plus
+    // records stay within m_tx_pull_inflight_cap * WINDOW / TIMEOUT (640 at
+    // the default cap of 64). The record cap is that bound less the slots
+    // (tx_pull_recent_cap). The records go with the slots when the pull is
+    // switched off. A notfound frees no slot and adds no record.
+    static constexpr int64_t TX_PULL_LATE_WINDOW_SEC = InvDedup::DEFAULT_TTL_SEC;
+    static_assert(TX_PULL_LATE_WINDOW_SEC % TX_PULL_TIMEOUT_SEC == 0,
+                  "the record bound counts whole slot timeouts per window");
+    std::deque<std::pair<uint256, int64_t>> m_tx_pull_recent;   // (hash, requested-at)
+    uint64_t m_tx_unsolicited{0};    // tx bodies dropped: not asked for
+    uint64_t m_tx_late{0};           // tx bodies taken as a late answer
+    uint64_t m_dstx_unsolicited{0};  // dstx bodies dropped: not asked for
+    uint64_t m_dstx_late{0};         // dstx bodies taken as a late answer
 
     // ── Tip-body-busy retry queue (mempool-ingest-completeness) ──────────
     // A tx/dstx inv admitted by InvDedup but then SKIPPED because a tip body
@@ -2540,7 +2602,10 @@ public:
     {
         m_tx_pull_enabled      = on;
         m_tx_pull_inflight_cap = cap ? cap : 1;
-        if (!on) m_tx_pull_inflight.clear();
+        if (!on) {
+            m_tx_pull_inflight.clear();
+            m_tx_pull_recent.clear();
+        }
     }
     bool tx_pull_enabled() const { return m_tx_pull_enabled; }
 
@@ -2674,6 +2739,10 @@ public:
              + " dstx_inv=" + std::to_string(m_dstx_inv_seen)
              + " dstx_getdata=" + std::to_string(m_dstx_pull_sent)
              + " dstx_received=" + std::to_string(m_dstx_received)
+             + " not_asked(tx/dstx)=" + std::to_string(m_tx_unsolicited)
+             + "/" + std::to_string(m_dstx_unsolicited)
+             + " late(tx/dstx)=" + std::to_string(m_tx_late)
+             + "/" + std::to_string(m_dstx_late)
              + " drain_isdlock(asked/delivered)=" + std::to_string(m_lock_drain_pulled)
              + "/" + std::to_string(m_lock_drain_delivered)
              + " drain_tx_not_pulled=" + std::to_string(m_lock_drain_tx_skipped)
@@ -2692,6 +2761,18 @@ public:
     uint64_t dstx_inv_seen_count()       const { return m_dstx_inv_seen; }
     uint64_t dstx_pull_sent_count()      const { return m_dstx_pull_sent; }
     uint64_t dstx_received_count()       const { return m_dstx_received; }
+    uint64_t tx_unsolicited_count()      const { return m_tx_unsolicited; }
+    uint64_t tx_late_count()             const { return m_tx_late; }
+    uint64_t dstx_unsolicited_count()    const { return m_dstx_unsolicited; }
+    uint64_t dstx_late_count()           const { return m_dstx_late; }
+    size_t   tx_pull_recent_count()      const { return m_tx_pull_recent.size(); }
+    /// At most this many late-answer records: per slot, one expired ask per
+    /// timeout inside the window, less the slot's own ask in flight.
+    size_t tx_pull_recent_cap() const
+    {
+        return m_tx_pull_inflight_cap
+             * static_cast<size_t>(TX_PULL_LATE_WINDOW_SEC / TX_PULL_TIMEOUT_SEC - 1);
+    }
 
     /// Request a full block via plain MSG_BLOCK getdata (E2 pull seam).
     /// Routed to the peer that ANNOUNCED this block (block_source), which holds
@@ -6394,18 +6475,32 @@ private:
     ADD_P2P_HANDLER(tx)
     {
         ++m_tx_received;
-        // Release the budget slot. The txid is the SHA256d of the serialized
-        // body; computing it here (rather than trusting the announcement we
-        // asked for) means an unsolicited or substituted body cannot free a
-        // slot it never occupied.
+        // The txid is the SHA256d of the serialized body; computing it here
+        // (rather than trusting the announcement we asked for) means an
+        // unsolicited or substituted body cannot free a slot it never occupied.
         // A version-2 asset unlock is announced by its STABLE txid to peers
         // below protocol 70242 (ours), by instance hash (MSG_ASSET_UNLOCK) to
-        // newer ones (Dash Core v24 GetTxAnnouncement): free either slot.
-        m_tx_pull_inflight.erase(dash_txid(msg->m_tx));
-        if (is_asset_unlock_with_stable_txid(msg->m_tx))
-            m_tx_pull_inflight.erase(dash_instance_hash(msg->m_tx));
-        m_locked_tx_req.on_tx(dash_txid(msg->m_tx));
-        lock_drain_watch_seen(dash_txid(msg->m_tx));   // counter only
+        // newer ones (Dash Core v24 GetTxAnnouncement): either slot matches.
+        const uint256 txid = dash_txid(msg->m_tx);
+        const bool v2_unlock = is_asset_unlock_with_stable_txid(msg->m_tx);
+        const uint256 instance = v2_unlock ? dash_instance_hash(msg->m_tx) : uint256();
+        // Only bodies this node asked for go on. With the pull off nothing
+        // was asked. No score and no disconnect: Dash Core does not treat an
+        // unasked tx as misbehaviour.
+        const TxBodyAsk ask = m_tx_pull_enabled
+            ? classify_tx_body(txid, v2_unlock ? &instance : nullptr, now_sec())
+            : TxBodyAsk::unsolicited;
+        if (ask == TxBodyAsk::unsolicited) {
+            ++m_tx_unsolicited;
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] tx txid="
+                            << txid.GetHex().substr(0, 16) << " not asked for: dropped";
+            return;
+        }
+        if (ask == TxBodyAsk::late) ++m_tx_late;
+        m_tx_pull_inflight.erase(txid);
+        if (v2_unlock) m_tx_pull_inflight.erase(instance);
+        m_locked_tx_req.on_tx(txid);
+        lock_drain_watch_seen(txid);   // counter only
         m_coin->new_tx.happened(Transaction(msg->m_tx));
     }
 
@@ -6745,25 +6840,37 @@ private:
         // decision here — the maintainer-side BLS gate
         // (CoinStateMaintainer::on_new_dstx, fail-closed without a verifier)
         // decides whether the zero-fee admission path ever runs. This
-        // handler: (1) releases the shared tx-pull budget slot by the
-        // COMPUTED txid (never the announcement's — an unsolicited or
-        // substituted body cannot free a slot it never occupied, same rule
-        // as the tx handler); (2) applies dashd's STRUCTURAL refusals
-        // (CCoinJoinBroadcastTx::IsValidStructure, coinjoin.cpp:83-102 —
-        // local drop + log, no ban); (3) fires new_dstx when the lane is
-        // armed.
+        // handler: (1) passes on only a body this node asked for, as the tx
+        // handler does (classify_tx_body; a getdata of either type may be
+        // answered with a dstx); (2) releases the shared tx-pull budget slot
+        // by the COMPUTED txid (never the announcement's — an unsolicited or
+        // substituted body cannot free a slot it never occupied); (3) applies
+        // dashd's STRUCTURAL refusals (CCoinJoinBroadcastTx::IsValidStructure,
+        // coinjoin.cpp:83-102 — local drop + log, no ban); (4) fires new_dstx
+        // when the lane is armed.
         ++m_dstx_received;
         const uint256 txid = dash_txid(msg->m_tx);
-        m_tx_pull_inflight.erase(txid);
 
         if (!m_dstx_pull_enabled) {
-            // Off-flag no getdata was ever sent; an unsolicited dstx is
-            // decode-and-discard (belt-and-suspenders).
+            // Off-flag no dstx getdata was ever sent: the body is discarded.
+            // If it answers a tx getdata, that slot is freed by the computed
+            // txid (only a body with that txid can free it).
+            m_tx_pull_inflight.erase(txid);
+            ++m_dstx_unsolicited;
             LOG_DEBUG_COIND << "[" << m_chain_label << "] dstx from "
                             << (m_active ? m_active->key : std::string("?"))
                             << " DISCARDED (--embedded-ingest-dstx off)";
             return;
         }
+        const TxBodyAsk ask = classify_tx_body(txid, nullptr, now_sec());
+        if (ask == TxBodyAsk::unsolicited) {
+            ++m_dstx_unsolicited;
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] dstx txid="
+                            << txid.GetHex().substr(0, 16) << " not asked for: dropped";
+            return;
+        }
+        if (ask == TxBodyAsk::late) ++m_dstx_late;
+        m_tx_pull_inflight.erase(txid);
 
         // dashd IsValidStructure, KAT-pinned free predicate
         // (p2p_messages.hpp dstx_is_valid_structure).
