@@ -418,9 +418,11 @@ TEST(DgbMempoolBounds, TheUnpricedBoundEvictsOneEntryByThePick)
     EXPECT_EQ(r.pool.unpriced_count(), 100u);
     EXPECT_EQ(r.pool.unpriced_evicted(), 1u);
     EXPECT_FALSE(r.pool.contains(expected)) << "the evicted entry is not the picked one";
-    for (const auto& id : unpriced)
-        if (id != expected)
+    for (const auto& id : unpriced) {
+        if (id != expected) {
             EXPECT_TRUE(r.pool.contains(id));
+        }
+    }
     EXPECT_TRUE(r.pool.contains(priced)) << "a priced entry was evicted";
     EXPECT_EQ(r.pool.size(), 101u);
 }
@@ -493,6 +495,59 @@ TEST(DgbMempoolBounds, ThePostBlockStepExpiresEntriesAfterFourteenDays)
     r.now = kT0 + Mempool::DEFAULT_EXPIRY_SECS + 1;
     r.block();
     EXPECT_FALSE(r.pool.contains(p)) << "kept past 14 days";
+}
+
+// ── The post-block step runs each maintenance step ─────────────────────────
+
+TEST(DgbMempoolBounds, ThePostBlockStepDropsMinedAndConflictingTxs)
+{
+    Rig r;
+    const Outpoint x = r.seed(), y = r.seed();
+    const MutableTransaction mined = make_tx({x}, {950'000});
+    const MutableTransaction spent = make_tx({y}, {950'000});
+    const MutableTransaction rival = make_tx({y}, {900'000});   // spends y as well
+    ASSERT_TRUE(r.pool.add_tx(mined, &r.view));
+    ASSERT_TRUE(r.pool.add_tx(spent, &r.view));
+    const uint256 other = r.add_priced();
+
+    r.block({mined, rival});
+    EXPECT_FALSE(r.pool.contains(compute_txid(mined))) << "a mined tx stayed";
+    EXPECT_FALSE(r.pool.contains(compute_txid(spent))) << "a tx the block double-spent stayed";
+    EXPECT_TRUE(r.pool.contains(other));
+}
+
+TEST(DgbMempoolBounds, ThePostBlockStepSetsTheTipHeightForTheMaturityCheck)
+{
+    Rig r;
+    const uint32_t mined_at = 1000;
+    const Outpoint cb(uint256(7'000'000), 0);
+    r.view.add_coin(cb, Coin(1'000'000, script_of(Bytes(25, 0x76)), mined_at, /*coinbase=*/true));
+
+    r.block({}, mined_at + 10);   // the coinbase output is 10 blocks deep
+    const MutableTransaction spend = make_tx({cb}, {900'000});
+    const uint256 sid = compute_txid(spend);
+    ASSERT_TRUE(r.pool.add_tx(spend, &r.view));
+    EXPECT_TRUE(r.pool.is_unpriced(sid)) << "an immature coinbase spend was priced: the step did not set the tip";
+
+    r.block({}, mined_at + 2 * core::coin::DGB_LIMITS.coinbase_maturity);
+    EXPECT_FALSE(r.pool.is_unpriced(sid)) << "the spend was not priced once the coinbase matured";
+    const auto e = r.pool.get_entry(sid);
+    ASSERT_TRUE(e);
+    EXPECT_EQ(e->fee, 100'000u);
+}
+
+TEST(DgbMempoolBounds, ThePostBlockStepEvictsAnEntryWhoseInputLeftTheView)
+{
+    Rig r;
+    const Outpoint x = r.seed();
+    const MutableTransaction gone = make_tx({x}, {950'000});
+    ASSERT_TRUE(r.pool.add_tx(gone, &r.view));
+    const uint256 other = r.add_priced();
+
+    ASSERT_TRUE(r.view.spend_coin(x));   // spent by a tx this pool never saw
+    r.block();
+    EXPECT_FALSE(r.pool.contains(compute_txid(gone))) << "an entry whose input left the view stayed";
+    EXPECT_TRUE(r.pool.contains(other));
 }
 
 // ── A-K4b: no unpriced entry, and no child of one, is selected ─────────────
