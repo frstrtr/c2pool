@@ -171,6 +171,13 @@ inline std::string relay_quorum_key(const std::string& peer_key, const std::opti
     return classify_address(host) == AddrClass::routable ? peer_key : std::string(kRelayNonRoutableKey);
 }
 inline constexpr size_t  kCoinPoolTxAnnouncersMax   = 8;
+/// Transactions asked of one peer and not answered yet: at most this many
+/// (Core net_processing.cpp MAX_PEER_TX_REQUEST_IN_FLIGHT). A new
+/// announcement past it waits until one is answered or kCoinPoolTxRetrySec
+/// passes; at most kCoinPoolTxDeferredMax wait per peer (Core
+/// MAX_PEER_TX_ANNOUNCEMENTS), and one past that is not kept.
+inline constexpr size_t  kCoinPoolTxInFlightMax     = 100;
+inline constexpr size_t  kCoinPoolTxDeferredMax     = 5000;
 inline constexpr size_t  kCoinPoolSeenTxMax         = 50000;
 inline constexpr int64_t kCoinPoolRelayDedupSec     = 120;
 
@@ -310,6 +317,9 @@ struct CoinPeerRow {
     std::string subver;
     uint32_t    start_height{0};
     int64_t     conntime{0};    // seconds since the handshake
+    size_t      tx_asks_in_flight{0};    // transactions asked of it, not answered yet
+    uint64_t    tx_delivered{0};         // transactions it delivered that were asked of it
+    uint64_t    tx_delivered_bytes{0};   // their bytes (witness included)
 };
 
 struct CoinPeerRows {
@@ -333,6 +343,9 @@ inline CoinPeerRows coin_peer_rows(const std::vector<CoinPeerRow>& live,
             {"subver", r.subver},
             {"startingheight", r.start_height},
             {"conntime", r.conntime},
+            {"tx_asks_in_flight", r.tx_asks_in_flight},
+            {"tx_delivered", r.tx_delivered},
+            {"tx_delivered_bytes", r.tx_delivered_bytes},
             {"connected", true},
         });
     }
@@ -622,6 +635,15 @@ public:
     /// Block bodies / transactions tracked (tests, diagnostics).
     size_t tracked_bodies() const { return m_bodies.size(); }
     size_t tracked_txs() const { return m_txs.size(); }
+    /// Transactions asked of the peer `key` and not answered, and its
+    /// announcements waiting for room (tests, diagnostics).
+    std::pair<size_t, size_t> tx_asks_of(const std::string& key) const
+    {
+        auto it = m_slots.find(key);
+        if (it == m_slots.end())
+            return {0, 0};
+        return {it->second->tx_in_flight.size(), it->second->tx_deferred.size()};
+    }
 
     /// Drop the slot `key`, dialing or connected (IO thread; also from inside
     /// any of this pool's callbacks): it leaves the pool at once and is
@@ -739,6 +761,13 @@ private:
         bool                  ask_unanswered{false};
         std::string           subver;
         uint32_t              start_height{0};
+        // Transactions asked of it and not answered (at most
+        // kCoinPoolTxInFlightMax), and its announcements waiting for room,
+        // oldest first.
+        std::set<uint256>     tx_in_flight;
+        std::deque<uint256>   tx_deferred;
+        uint64_t              tx_delivered{0};
+        uint64_t              tx_delivered_bytes{0};
     };
 
     struct Body {
@@ -1294,21 +1323,78 @@ private:
             m_host.on_tx_announced(hash, key);
         auto it = m_txs.find(hash);
         if (it != m_txs.end()) {
-            TxState& tx = it->second;
-            if (!tx.received && tx.asked != s->id
-                && tx.announcers.size() < kCoinPoolTxAnnouncersMax
-                && std::find(tx.announcers.begin(), tx.announcers.end(), s->id) == tx.announcers.end())
-                tx.announcers.push_back(s->id);
+            note_announcer(it->second, *s);
             return false;
         }
+        // Past kCoinPoolTxInFlightMax asks in flight to it: asked of it once
+        // one is answered or times out (drain_deferred).
+        if (s->tx_in_flight.size() >= kCoinPoolTxInFlightMax) {
+            if (s->tx_deferred.size() < kCoinPoolTxDeferredMax)
+                s->tx_deferred.push_back(hash);
+            return false;
+        }
+        new_tx_ask(hash, *s, t);
+        return true;
+    }
+
+    /// `s` announced a tracked transaction: it is asked of `s` if the one it
+    /// was asked of does not deliver (retry_txs).
+    static void note_announcer(TxState& tx, const Slot& s)
+    {
+        if (!tx.received && tx.asked != s.id
+            && tx.announcers.size() < kCoinPoolTxAnnouncersMax
+            && std::find(tx.announcers.begin(), tx.announcers.end(), s.id) == tx.announcers.end())
+            tx.announcers.push_back(s.id);
+    }
+
+    /// A new transaction, asked of `s` at `t` (the caller sends the getdata).
+    void new_tx_ask(const uint256& hash, Slot& s, Clock::time_point t)
+    {
         TxState& tx = m_txs[hash];
         tx.asked_at = t;
-        tx.asked = s->id;
+        tx.asked = s.id;
         // A wtxidrelay peer announces by wtxid (BIP 339), and its driver asks
         // for an announced id with the matching getdata.
-        tx.wtxid = s->peer->wtxidrelay();
+        tx.wtxid = s.peer->wtxidrelay();
         record_tx(hash, tx, t);
-        return true;
+        s.tx_in_flight.insert(hash);
+    }
+
+    /// The ask of `hash` from the peer `id` is no longer in flight.
+    void release_tx_ask(uint64_t id, const uint256& hash)
+    {
+        if (Slot* s = find_id(id))
+            s->tx_in_flight.erase(hash);
+    }
+
+    /// Its asks answered, moved to another peer or kCoinPoolTxRetrySec old no
+    /// longer count; then its waiting announcements are asked of it while it
+    /// has room. One another peer is asked for (within kCoinPoolTxRetrySec)
+    /// makes it an announcer instead; one received is dropped.
+    void drain_deferred(Slot& s, Clock::time_point t)
+    {
+        for (auto it = s.tx_in_flight.begin(); it != s.tx_in_flight.end();) {
+            auto tx = m_txs.find(*it);
+            const bool live = tx != m_txs.end() && !tx->second.received && tx->second.asked == s.id
+                              && secs(t - tx->second.asked_at) < kCoinPoolTxRetrySec;
+            it = live ? std::next(it) : s.tx_in_flight.erase(it);
+        }
+        if (!s.peer->handshaked())
+            return;
+        while (!s.tx_deferred.empty() && s.tx_in_flight.size() < kCoinPoolTxInFlightMax) {
+            const uint256 hash = s.tx_deferred.front();
+            s.tx_deferred.pop_front();
+            auto it = m_txs.find(hash);
+            if (it != m_txs.end()) {
+                note_announcer(it->second, s);
+                continue;
+            }
+            new_tx_ask(hash, s, t);
+            if (s.peer->wtxidrelay())
+                s.peer->request_wtxs({hash});   // getdata MSG_WTX
+            else
+                s.peer->request_tx(hash);
+        }
     }
 
     /// Track a body asked of `s` (the first ask).
@@ -1366,10 +1452,17 @@ private:
             return;   // already passed on
         it->second.received = true;
         it->second.announcers.clear();
+        s->tx_in_flight.erase(it->first);
+        ++s->tx_delivered;
+        if constexpr (requires(const Transaction& x) { Coin::tx_bytes(x); })
+            s->tx_delivered_bytes += Coin::tx_bytes(tx);
         if (m_host.on_tx_from && s->peer->witness())
             m_host.on_tx_from(key, tx);
         if (m_host.on_tx)
             m_host.on_tx(tx);
+        // A host callback may have dropped it (find again).
+        if (Slot* again = find(key, id))
+            drain_deferred(*again, now());
     }
 
     /// A new record of `hash` (asked at `t`), the newest of `tx`; at most
@@ -1389,18 +1482,24 @@ private:
         const TxRecord r = m_tx_order.front();
         m_tx_order.pop_front();
         auto it = m_txs.find(r.hash);
-        if (it != m_txs.end() && it->second.record == r.seq)
+        if (it != m_txs.end() && it->second.record == r.seq) {
+            if (!it->second.received)
+                release_tx_ask(it->second.asked, it->first);
             m_txs.erase(it);
+        }
     }
 
     /// Record `hash` as asked of `s` now (a caller's fetch): its answer from
     /// `s` is passed on. One asked before is asked anew (a new record); one
-    /// already passed on stays so.
+    /// already passed on stays so. A caller's fetch is not an announcement:
+    /// it does not count toward kCoinPoolTxInFlightMax.
     void note_tx_asked(const uint256& hash, Slot& s, Clock::time_point t)
     {
         auto it = m_txs.find(hash);
         if (it != m_txs.end() && it->second.received)
             return;
+        if (it != m_txs.end() && it->second.asked != s.id)
+            release_tx_ask(it->second.asked, hash);
         TxState& tx = it != m_txs.end() ? it->second : m_txs[hash];
         tx.asked = s.id;
         tx.asked_at = t;
@@ -1408,33 +1507,42 @@ private:
     }
 
     /// A transaction not received kCoinPoolTxRetrySec after it was asked for
-    /// is asked of its next announcer still in the pool.
+    /// is asked of its next announcer still in the pool with room for one
+    /// more ask (kCoinPoolTxInFlightMax); one without room stays an announcer.
+    /// Then each peer's waiting announcements (drain_deferred).
     void retry_txs(Clock::time_point t)
     {
         for (auto& [hash, tx] : m_txs) {
             if (tx.received || tx.announcers.empty() || secs(t - tx.asked_at) < kCoinPoolTxRetrySec)
                 continue;
-            while (!tx.announcers.empty()) {
-                const uint64_t next = tx.announcers.front();
-                tx.announcers.erase(tx.announcers.begin());
+            for (auto ai = tx.announcers.begin(); ai != tx.announcers.end();) {
+                const uint64_t next = *ai;
                 Slot* s = find_id(next);
-                if (!s || !s->peer->handshaked())
-                    continue;
                 // A wtxid is asked by wtxid, of a wtxidrelay peer only; a txid
                 // of any peer (by txid; for a tx without witness the two are
                 // the same id).
-                if (tx.wtxid) {
-                    if (!s->peer->wtxidrelay())
-                        continue;
-                    s->peer->request_wtxs({hash});   // getdata MSG_WTX
-                } else {
-                    s->peer->request_tx(hash);
+                if (!s || !s->peer->handshaked() || (tx.wtxid && !s->peer->wtxidrelay())) {
+                    ai = tx.announcers.erase(ai);
+                    continue;
                 }
+                if (s->tx_in_flight.size() >= kCoinPoolTxInFlightMax) {
+                    ++ai;
+                    continue;
+                }
+                tx.announcers.erase(ai);
+                if (tx.wtxid)
+                    s->peer->request_wtxs({hash});   // getdata MSG_WTX
+                else
+                    s->peer->request_tx(hash);
+                release_tx_ask(tx.asked, hash);
                 tx.asked = next;
                 tx.asked_at = t;
+                s->tx_in_flight.insert(hash);
                 break;
             }
         }
+        for (auto& [key, s] : m_slots)
+            drain_deferred(*s, t);
     }
 
     void prune_seen(Clock::time_point t)
@@ -1762,6 +1870,9 @@ private:
             r.row.routable = s->routable;
             r.row.subver = s->subver;
             r.row.start_height = s->start_height;
+            r.row.tx_asks_in_flight = s->tx_in_flight.size();
+            r.row.tx_delivered = s->tx_delivered;
+            r.row.tx_delivered_bytes = s->tx_delivered_bytes;
             r.since = s->handshaked_at;
             rows.push_back(std::move(r));
         }

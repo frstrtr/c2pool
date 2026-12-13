@@ -84,6 +84,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         won_block_mints_share_test.cpp
         mint_job_payout_test.cpp
         mempool_chain_limits_test.cpp
+        mempool_size_bound_test.cpp
         check_transaction_test.cpp
         template_sigops_test.cpp
         coinbase_budget_test.cpp

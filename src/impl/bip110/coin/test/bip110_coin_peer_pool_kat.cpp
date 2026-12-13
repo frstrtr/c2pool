@@ -942,8 +942,12 @@ int run_coin_peer_pool_kat()
             h.data()[31] = 0xee;
             return h;
         };
+        // The fillers by a caller's fetch (one peer has at most
+        // kCoinPoolTxInFlightMax announced asks in flight).
+        std::vector<uint256> fillers;
         for (uint32_t i = 0; i + 1 < static_cast<uint32_t>(btc::coin::kCoinPoolSeenTxMax); ++i)
-            live[0]->hooks.fetch(filler(i), false);
+            fillers.push_back(filler(i));
+        hx.pool->request_txs(fillers);
         CHECK(hx.pool->tracked_txs() == btc::coin::kCoinPoolSeenTxMax,
               "[J3] the bound dropped its older record, not the transaction");
         live[0]->hooks.fetch(filler(0xfffffff0u), false);
@@ -962,12 +966,14 @@ int run_coin_peer_pool_kat()
         CHECK(live[0]->hooks.fetch(id7, false), "[J3] fetched");
         hx.advance(1);
         hx.pool->request_txs({id7});
+        std::vector<uint256> fillers;
         for (uint32_t i = 0; i + 1 < static_cast<uint32_t>(btc::coin::kCoinPoolSeenTxMax); ++i) {
             uint256 h;
             std::memcpy(h.begin(), &i, sizeof(i));
             h.data()[31] = 0xef;
-            live[0]->hooks.fetch(h, false);
+            fillers.push_back(h);
         }
+        hx.pool->request_txs(fillers);
         live[0]->hooks.tx(t7);
         CHECK(hx.forwarded_txs == 1, "[J3] a renewed ask whose older record the bound dropped is still passed on");
     }

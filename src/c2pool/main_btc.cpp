@@ -1995,9 +1995,14 @@ int main(int argc, char* argv[])
             mempool.remove_for_block(block);
             int evicted   = mempool.revalidate_inputs(&utxo_cache);
             int resolved  = mempool.recompute_unknown_fees(&utxo_cache);
-            if (evicted > 0 || resolved > 0) {
+            // Entries past the expiry (14 days) and unpriced ones past
+            // kUnpricedExpirySecs, each with its in-pool descendants.
+            const size_t expired  = mempool.evict_expired();
+            const size_t unpriced = mempool.expire_unpriced();
+            if (evicted > 0 || resolved > 0 || expired > 0 || unpriced > 0) {
                 LOG_INFO << "[EMB] post-tip mempool maintenance: evicted="
-                         << evicted << " resolved_fees=" << resolved;
+                         << evicted << " resolved_fees=" << resolved
+                         << " expired=" << expired << " unpriced_expired=" << unpriced;
             }
         });
 
