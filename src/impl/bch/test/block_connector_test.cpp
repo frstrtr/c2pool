@@ -35,6 +35,11 @@
 //      its in-pool descendants. The new tx may be the one that goes: then
 //      add_tx returns false.
 //  10. THE POST-BLOCK HOOK runs the 14-day expiry, with descendants.
+//  11. THE CONFLICT REMOVAL SET is every pool spender of an outpoint the
+//      block spends, and every in-pool descendant of those, at any depth,
+//      through every spender of an output (two pool entries may spend the
+//      same one): random pools checked against a fixed-point reference, one
+//      2,000-deep chain, and two pool spenders of one confirmed coin.
 //
 // Build posture matches the ABLA seam tests: header-only over coin/*.hpp +
 // <core/*>, plus coin/transaction.cpp for the MutableTransaction ctors. impl_bch
@@ -45,6 +50,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
+#include <random>
 #include <set>
 #include <vector>
 
@@ -638,6 +644,169 @@ int main() {
 
         if (failures == at_start)
             std::cout << "[case 10] the post-block hook runs the 14-day expiry: ok\n";
+    }
+
+    // ---- 11) The conflict removal set ------------------------------------
+    {
+        const int at_start = failures;
+        // A tx with these inputs and three outputs; `tag` keeps txids apart.
+        auto make = [](const std::vector<std::pair<uint256, uint32_t>>& ins, unsigned tag) {
+            MutableTransaction tx;
+            for (const auto& [h, i] : ins) {
+                TxIn in;
+                in.prevout.hash = h;
+                in.prevout.index = i;
+                in.sequence = 0xffffffff;
+                tx.vin.push_back(in);
+            }
+            for (unsigned o = 0; o < 3; ++o) {
+                TxOut out;
+                out.value = 1'000 + tag * 4 + o;
+                tx.vout.push_back(out);
+            }
+            return tx;
+        };
+        // The reference: grow the removed set until no remaining tx spends
+        // an output of a removed one.
+        auto reference = [](const std::vector<MutableTransaction>& txs,
+                            std::set<uint256> gone) {
+            std::set<uint256> all = gone;
+            for (bool grew = true; grew;) {
+                grew = false;
+                for (const auto& tx : txs) {
+                    const uint256 id = compute_txid(tx);
+                    if (all.count(id))
+                        continue;
+                    for (const auto& vin : tx.vin)
+                        if (all.count(vin.prevout.hash)) {
+                            all.insert(id);
+                            grew = true;
+                            break;
+                        }
+                }
+            }
+            return all;
+        };
+
+        int seeds_ok = 0;
+        for (unsigned seed = 1; seed <= 20; ++seed) {
+            std::mt19937 rng(seed);
+            Mempool pool;
+            std::vector<MutableTransaction> txs;
+            std::vector<uint256> roots_coin;
+            unsigned coin = 0;
+            // Six roots on their own confirmed coins.
+            for (unsigned r = 0; r < 6; ++r) {
+                const uint256 c = coin_hash(0xb0, seed * 1000 + coin++);
+                txs.push_back(make({{c, 0}}, static_cast<unsigned>(txs.size())));
+                roots_coin.push_back(c);
+            }
+            // 300 more: 1-3 inputs each, an output of an earlier tx (an
+            // outpoint may be spent twice) or a fresh confirmed coin.
+            for (unsigned n = 0; n < 300; ++n) {
+                std::vector<std::pair<uint256, uint32_t>> ins;
+                const unsigned k = 1 + rng() % 3;
+                for (unsigned j = 0; j < k; ++j) {
+                    if (rng() % 4 == 0) {
+                        ins.push_back({coin_hash(0xb1, seed * 1000 + coin++), 0});
+                    } else {
+                        const auto& parent = txs[rng() % txs.size()];
+                        ins.push_back({compute_txid(parent), static_cast<uint32_t>(rng() % 3)});
+                    }
+                }
+                txs.push_back(make(ins, static_cast<unsigned>(txs.size())));
+            }
+            for (const auto& tx : txs)
+                CHECK(pool.add_tx_with_known_fee(tx, 100));
+            CHECK(pool.size() == txs.size());
+
+            // The block spends two roots' coins in other txs.
+            const unsigned a = rng() % 6, b = (a + 1 + rng() % 5) % 6;
+            BlockType blk = make_block(/*nonce=*/5000 + seed);
+            blk.m_txs.push_back(spend(coin_hash(0xbf, seed), 0, 50));  // coinbase position
+            blk.m_txs.push_back(spend(roots_coin[a], 0, 7));
+            blk.m_txs.push_back(spend(roots_coin[b], 0, 8));
+            const std::set<uint256> expect =
+                reference(txs, {compute_txid(txs[a]), compute_txid(txs[b])});
+
+            pool.remove_for_block(blk);
+            const int before = failures;
+            for (const auto& tx : txs) {
+                const uint256 id = compute_txid(tx);
+                CHECK(pool.contains(id) == !expect.count(id));
+            }
+            CHECK(pool.size() == txs.size() - expect.size());
+            PoolCounts c = counts(pool);
+            CHECK(c.index_nodes == c.priced && c.priced == c.entries);
+            CHECK(c.counter_bytes == c.entry_bytes);
+            if (failures == before)
+                ++seeds_ok;
+        }
+        CHECK(seeds_ok == 20);
+
+        // One chain 2,000 deep, a second spender of one of its outputs, and
+        // a tx on an unrelated coin.
+        {
+            Mempool pool;
+            const uint256 c = coin_hash(0xc0, 0);
+            std::vector<uint256> ids;
+            MutableTransaction prev = make({{c, 0}}, 0);
+            CHECK(pool.add_tx_with_known_fee(prev, 100));
+            ids.push_back(compute_txid(prev));
+            for (unsigned d = 1; d < 2'000; ++d) {
+                MutableTransaction t = make({{ids.back(), 0}}, d);
+                CHECK(pool.add_tx_with_known_fee(t, 100));
+                ids.push_back(compute_txid(t));
+            }
+            MutableTransaction twin = make({{ids[1'000], 0}}, 9'000);   // spends what ids[1001] spends
+            MutableTransaction twin_child = make({{compute_txid(twin), 2}}, 9'001);
+            MutableTransaction other = make({{coin_hash(0xc1, 0), 0}}, 9'002);
+            CHECK(pool.add_tx_with_known_fee(twin, 100));
+            CHECK(pool.add_tx_with_known_fee(twin_child, 100));
+            CHECK(pool.add_tx_with_known_fee(other, 100));
+            BlockType blk = make_block(/*nonce=*/6000);
+            blk.m_txs.push_back(spend(coin_hash(0xbf, 0), 0, 50));
+            blk.m_txs.push_back(spend(c, 0, 9));
+            pool.remove_for_block(blk);
+            CHECK(pool.size() == 1);
+            CHECK(pool.contains(compute_txid(other)));
+            CHECK(!pool.contains(compute_txid(twin)));
+            CHECK(!pool.contains(compute_txid(twin_child)));
+            CHECK(!pool.contains(ids.back()));
+            PoolCounts c2 = counts(pool);
+            CHECK(c2.index_nodes == 1 && c2.priced == 1);
+            CHECK(c2.counter_bytes == c2.entry_bytes);
+        }
+
+        // Two pool spenders of one confirmed coin: the block's spend of that
+        // coin takes both, and the second one's child.
+        {
+            Mempool pool;
+            const uint256 c = coin_hash(0xc2, 0);
+            MutableTransaction s1 = make({{c, 0}}, 1);
+            MutableTransaction s2 = make({{c, 0}}, 2);
+            MutableTransaction k  = make({{compute_txid(s2), 1}}, 3);
+            MutableTransaction other = make({{coin_hash(0xc3, 0), 0}}, 4);
+            CHECK(pool.add_tx_with_known_fee(s1, 100));
+            CHECK(pool.add_tx_with_known_fee(s2, 100));
+            CHECK(pool.add_tx_with_known_fee(k, 100));
+            CHECK(pool.add_tx_with_known_fee(other, 100));
+            BlockType blk = make_block(/*nonce=*/6001);
+            blk.m_txs.push_back(spend(coin_hash(0xbf, 1), 0, 50));
+            blk.m_txs.push_back(spend(c, 0, 9));
+            pool.remove_for_block(blk);
+            CHECK(!pool.contains(compute_txid(s1)));
+            CHECK(!pool.contains(compute_txid(s2)));
+            CHECK(!pool.contains(compute_txid(k)));
+            CHECK(pool.contains(compute_txid(other)));
+            CHECK(pool.size() == 1);
+            PoolCounts c3 = counts(pool);
+            CHECK(c3.index_nodes == 1 && c3.priced == 1);
+            CHECK(c3.counter_bytes == c3.entry_bytes);
+        }
+
+        if (failures == at_start)
+            std::cout << "[case 11] the conflict removal set is every pool spender and every in-pool descendant: ok\n";
     }
 
     if (failures == 0) {

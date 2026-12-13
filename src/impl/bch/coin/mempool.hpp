@@ -178,7 +178,7 @@ public:
 
         // Track spent outputs for conflict detection
         for (const auto& vin : stored.tx.vin) {
-            m_spent_outputs[std::make_pair(vin.prevout.hash, vin.prevout.index)] = txid;
+            m_spent_outputs.emplace(std::make_pair(vin.prevout.hash, vin.prevout.index), txid);
         }
 
         // Add to feerate index if fee is known; else it is unpriced.
@@ -238,7 +238,7 @@ public:
         m_time_index.emplace(stored.time_added, txid);
         m_total_bytes += stored.byte_size;
         for (const auto& vin : stored.tx.vin) {
-            m_spent_outputs[std::make_pair(vin.prevout.hash, vin.prevout.index)] = txid;
+            m_spent_outputs.emplace(std::make_pair(vin.prevout.hash, vin.prevout.index), txid);
         }
         index_locked(txid, stored);
         trim_locked();
@@ -285,10 +285,12 @@ public:
         for (const auto& mtx : block.m_txs) {
             for (const auto& vin : mtx.vin) {
                 auto key = std::make_pair(vin.prevout.hash, vin.prevout.index);
-                auto it = m_spent_outputs.find(key);
-                if (it != m_spent_outputs.end()) {
-                    // A mempool tx spends the same output — it's now invalid
-                    auto conflict_txid = it->second;
+                // Every mempool tx spending the same output is now invalid.
+                auto range = m_spent_outputs.equal_range(key);
+                std::vector<uint256> spenders;
+                for (auto it = range.first; it != range.second; ++it)
+                    spenders.push_back(it->second);
+                for (const auto& conflict_txid : spenders) {
                     if (m_pool.count(conflict_txid)) {
                         LOG_INFO << "[EMB-BCH] Mempool: removing conflict tx "
                                  << conflict_txid.GetHex().substr(0, 16)
@@ -303,29 +305,18 @@ public:
 
         // Phase 3: the in-pool descendants of the txs Phase 2 removed spend an
         // output that no longer exists, so they can never confirm on this
-        // chain: they go too, generation by generation.
+        // chain: they go too, at any depth.
         // Reference: bitcoin-cash-node txmempool.cpp removeForBlock ->
         // removeConflicts -> removeRecursive.
         // A tx spending a confirmed coin is not a descendant: it keeps its fee
-        // and its index node. The scan reads every input of every entry, not
-        // m_spent_outputs, which keeps only one spender per outpoint.
-        size_t descendants = 0;
-        std::set<uint256> gone = std::move(conflict_removed);
-        while (!gone.empty()) {
-            std::set<uint256> next;
-            for (const auto& [txid, entry] : m_pool) {
-                for (const auto& vin : entry.tx.vin) {
-                    if (gone.count(vin.prevout.hash)) {
-                        next.insert(txid);
-                        break;
-                    }
-                }
-            }
-            for (const auto& txid : next)
-                remove_tx_locked(txid);
-            descendants += next.size();
-            gone = std::move(next);
-        }
+        // and its index node. The walk reads m_spent_outputs, which holds every
+        // spender of every outpoint, so it visits only the descendants.
+        std::set<uint256> doomed;
+        for (const auto& root : conflict_removed)
+            collect_descendants_locked(root, doomed);
+        for (const auto& txid : doomed)
+            remove_tx_locked(txid);
+        const size_t descendants = doomed.size();
 
         if (removed > 0 || conflicts > 0) {
             LOG_INFO << "[EMB-BCH] Mempool: block cleanup removed=" << removed
@@ -465,9 +456,9 @@ public:
     ///       a fixed-point re-scan lets the high-feerate child still land in a
     ///       later pass — never dropped, never mis-ordered. (BCH block order is
     ///       canonical txid, but parent-PRESENCE is still required.)
-    ///   (b) intra-template double-spend — m_spent_outputs keeps only the LAST
-    ///       writer per outpoint, so two mempool txs spending the same outpoint
-    ///       both stay selectable. An outpoint may be spent by at most one tx in
+    ///   (b) intra-template double-spend — the pool may hold two txs spending
+    ///       the same outpoint (m_spent_outputs records both), and both stay
+    ///       selectable. An outpoint may be spent by at most one tx in
     ///       a block. Fix: a per-template consumed-outpoint set refuses the
     ///       second spender (the lower-feerate one, visited later).
     /// Reward-neutral: total_fees sums only INCLUDED txs' known fees, so
@@ -830,9 +821,13 @@ private:
         // Clean up spent outputs index
         for (const auto& vin : it->second.tx.vin) {
             auto key = std::make_pair(vin.prevout.hash, vin.prevout.index);
-            auto so = m_spent_outputs.find(key);
-            if (so != m_spent_outputs.end() && so->second == txid)
-                m_spent_outputs.erase(so);
+            auto range = m_spent_outputs.equal_range(key);
+            for (auto so = range.first; so != range.second; ++so) {
+                if (so->second == txid) {
+                    m_spent_outputs.erase(so);
+                    break;
+                }
+            }
         }
 
         // Remove from time index
@@ -893,9 +888,7 @@ private:
     }
 
     /// The in-pool descendants of `txid` (which need not be pooled itself),
-    /// through m_spent_outputs. That map keeps one spender per outpoint; a
-    /// second pooled spender of the same outpoint is not reached here, and
-    /// leaves at revalidate_inputs (priced) or at its own unpriced expiry.
+    /// through m_spent_outputs, which holds every spender of every outpoint.
     void collect_descendants_locked(const uint256& txid, std::set<uint256>& out) const {
         std::vector<uint256> stack{txid};
         while (!stack.empty()) {
@@ -992,7 +985,9 @@ private:
 
     /// Conflict detection: (prev_txid, prev_n) → spending mempool txid.
     /// Mirrors Bitcoin Cash Node's mapNextTx for O(1) double-spend detection.
-    std::map<std::pair<uint256, uint32_t>, uint256> m_spent_outputs;
+    // Every pooled spender of each outpoint (the pool may hold two spenders of
+    // one outpoint).
+    std::multimap<std::pair<uint256, uint32_t>, uint256> m_spent_outputs;
 
     size_t m_total_bytes{0};    // sum of byte_size across all entries
     // The unpriced entries, (unpriced since, txid), oldest first.
