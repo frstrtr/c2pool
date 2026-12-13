@@ -26,6 +26,12 @@
 //   5. RE-CONNECT PRICES: a pooled child admitted fee-unknown is priced by
 //      the block that confirms its parent (connector wires recompute).
 //   6. RE-PRICING a priced entry keeps one index node.
+//   7. UNPRICED BOUND: at most kMaxUnpricedTxs unpriced entries; past it the
+//      picked one (default random) goes; priced entries do not count.
+//   8. UNPRICED EXPIRY: an entry unpriced for kUnpricedExpirySecs goes with
+//      its in-pool descendants; one priced in time stays.
+//   9. AT THE SIZE CAP the oldest unpriced entry goes first, not the oldest.
+//  10. THE POST-BLOCK HOOK runs the 14-day expiry, with descendants.
 //
 // Build posture matches the ABLA seam tests: header-only over coin/*.hpp +
 // <core/*>, plus coin/transaction.cpp for the MutableTransaction ctors. impl_bch
@@ -417,6 +423,173 @@ int main() {
 
         if (failures == at_start)
             std::cout << "[case 6] re-pricing keeps one index node: ok\n";
+    }
+
+    // ---- 7) At most kMaxUnpricedTxs unpriced entries ----------------------
+    {
+        const int at_start = failures;
+        Mempool pool;
+        time_t now = 1'000'000;
+        pool.set_clock([&now] { return now; });
+        size_t pick_arg = 0;
+        pool.set_unpriced_pick([&pick_arg](size_t n) { pick_arg = n; return size_t{7}; });
+
+        std::vector<uint256> ids;
+        for (unsigned i = 0; i < kMaxUnpricedTxs; ++i) {
+            MutableTransaction t = spend(coin_hash(0x70, i), 0, 1'000);
+            CHECK(pool.add_tx(t));            // no view: unpriced
+            ids.push_back(compute_txid(t));
+            ++now;
+        }
+        CHECK(pool.unpriced_count() == kMaxUnpricedTxs);
+        CHECK(pool.unpriced_evicted() == 0);
+
+        // A priced entry does not count against the bound.
+        CHECK(pool.add_tx_with_known_fee(spend(coin_hash(0x72, 0), 0, 1'000), 100));
+        CHECK(pool.unpriced_count() == kMaxUnpricedTxs);
+
+        // One more unpriced: the picked one (the 8th oldest) goes.
+        MutableTransaction extra = spend(coin_hash(0x71, 0), 0, 1'000);
+        CHECK(pool.add_tx(extra));
+        CHECK(pick_arg == kMaxUnpricedTxs);
+        CHECK(!pool.contains(ids[7]));
+        CHECK(pool.contains(ids[0]));
+        CHECK(pool.contains(compute_txid(extra)));
+        CHECK(pool.unpriced_count() == kMaxUnpricedTxs);
+        CHECK(pool.unpriced_evicted() == 1);
+        CHECK(pool.size() == kMaxUnpricedTxs + 1);
+        PoolCounts c = counts(pool);
+        CHECK(c.index_nodes == c.priced && c.priced == 1);
+
+        if (failures == at_start)
+            std::cout << "[case 7] unpriced entries are bounded: ok\n";
+    }
+
+    // ---- 8) The unpriced expiry, with descendants -------------------------
+    {
+        const int at_start = failures;
+        Mempool pool;
+        time_t now = 2'000'000;
+        pool.set_clock([&now] { return now; });
+        core::coin::UTXOViewCache utxo(nullptr);
+
+        // U: unpriced (its input is unknown); UC spends U, priced through it.
+        MutableTransaction U = spend(coin_hash(0x80, 0), 0, 5'000);
+        MutableTransaction UC = spend(compute_txid(U), 0, 4'900);
+        // V: unpriced at the same time, priced before its expiry.
+        MutableTransaction V = spend(coin_hash(0x81, 0), 0, 5'000);
+        // W: priced, unrelated.
+        const uint256 w_coin = coin_hash(0x82, 0);
+        utxo.add_coin(core::coin::Outpoint(w_coin, 0), core::coin::Coin(6'000, {}, 1, false));
+        MutableTransaction W = spend(w_coin, 0, 5'500);
+        CHECK(pool.add_tx(U, &utxo));
+        CHECK(pool.add_tx(UC, &utxo));
+        CHECK(pool.add_tx(V, &utxo));
+        CHECK(pool.add_tx(W, &utxo));
+        const uint256 u_id = compute_txid(U), uc_id = compute_txid(UC);
+        const uint256 v_id = compute_txid(V), w_id = compute_txid(W);
+        CHECK(pool.get_entry(uc_id) && pool.get_entry(uc_id)->fee_known);
+        CHECK(pool.unpriced_count() == 2);
+
+        now += 10 * 60;
+        const uint256 v_coin = coin_hash(0x81, 0);
+        utxo.add_coin(core::coin::Outpoint(v_coin, 0), core::coin::Coin(5'200, {}, 1, false));
+        CHECK(pool.recompute_unknown_fees(&utxo) == 1);   // V; U's input is still unknown
+        CHECK(pool.unpriced_count() == 1);
+
+        now += 10 * 60;                                    // U is unpriced 20 min
+        CHECK(pool.expire_unpriced() == 2);                // U and UC
+        CHECK(!pool.contains(u_id));
+        CHECK(!pool.contains(uc_id));
+        CHECK(pool.contains(v_id) && pool.get_entry(v_id)->fee_known);
+        CHECK(pool.contains(w_id));
+        CHECK(pool.unpriced_count() == 0);
+        CHECK(pool.unpriced_expired() == 1);
+        PoolCounts c = counts(pool);
+        CHECK(c.index_nodes == c.priced && c.priced == 2);
+        CHECK(c.counter_bytes == c.entry_bytes);
+
+        if (failures == at_start)
+            std::cout << "[case 8] unpriced entries expire with their descendants: ok\n";
+    }
+
+    // ---- 9) At the size cap the oldest unpriced entry goes first ----------
+    {
+        const int at_start = failures;
+        MutableTransaction A = spend(coin_hash(0x90, 0), 0, 1'000);
+        MutableTransaction Un = spend(coin_hash(0x91, 0), 0, 1'000);
+        MutableTransaction B = spend(coin_hash(0x92, 0), 0, 1'000);
+        MutableTransaction Cn = spend(coin_hash(0x93, 0), 0, 1'000);
+        const size_t sz = compute_tx_byte_size(A);
+        CHECK(sz == compute_tx_byte_size(Un) && sz == compute_tx_byte_size(Cn));
+
+        Mempool pool(BCH_LIMITS, /*max_bytes=*/3 * sz);
+        time_t now = 3'000'000;
+        pool.set_clock([&now] { return now; });
+        CHECK(pool.add_tx_with_known_fee(A, 100));  // oldest, priced
+        ++now;
+        CHECK(pool.add_tx(Un));                     // unpriced
+        ++now;
+        CHECK(pool.add_tx_with_known_fee(B, 100));
+        ++now;
+        CHECK(pool.size() == 3);
+        CHECK(pool.add_tx_with_known_fee(Cn, 100)); // needs room
+        CHECK(pool.contains(compute_txid(A)));
+        CHECK(!pool.contains(compute_txid(Un)));
+        CHECK(pool.contains(compute_txid(B)));
+        CHECK(pool.contains(compute_txid(Cn)));
+        CHECK(pool.unpriced_evicted() == 1);
+        PoolCounts c = counts(pool);
+        CHECK(c.index_nodes == c.priced && c.priced == 3);
+        CHECK(c.counter_bytes == c.entry_bytes);
+
+        if (failures == at_start)
+            std::cout << "[case 9] the size cap takes unpriced entries first: ok\n";
+    }
+
+    // ---- 10) The post-block hook runs the 14-day expiry -------------------
+    {
+        const int at_start = failures;
+        const uint32_t h10 = 800201;
+        BlockType blk = make_block(/*nonce=*/10);
+        blk.m_txs.push_back(coinbase(5'000'000'000LL + 10));
+        HeaderChain chain10 = chain_at(blk, h10);
+        CHECK(chain10.init());
+
+        core::coin::UTXOViewCache utxo(nullptr);
+        const uint256 e_coin = coin_hash(0xa0, 0), f_coin = coin_hash(0xa1, 0);
+        utxo.add_coin(core::coin::Outpoint(e_coin, 0), core::coin::Coin(10'000, {}, 1, false));
+        utxo.add_coin(core::coin::Outpoint(f_coin, 0), core::coin::Coin(10'000, {}, 1, false));
+
+        Mempool pool;
+        const time_t t0 = 4'000'000;
+        time_t now = t0;
+        pool.set_clock([&now] { return now; });
+        pool.set_utxo(&utxo);
+
+        MutableTransaction Ax = spend(e_coin, 0, 9'000);                // old
+        MutableTransaction Bx = spend(compute_txid(Ax), 0, 8'500);      // its child, newer
+        MutableTransaction Cx = spend(f_coin, 0, 9'000);                // unrelated, newer
+        CHECK(pool.add_tx(Ax, &utxo));
+        now = t0 + 13 * 24 * 3600;
+        CHECK(pool.add_tx(Bx, &utxo));
+        CHECK(pool.add_tx(Cx, &utxo));
+        CHECK(pool.size() == 3);
+
+        now = t0 + Mempool::DEFAULT_EXPIRY_SECS + 1;
+        BlockConnector conn(chain10, pool);
+        conn.set_utxo(&utxo);
+        conn.on_full_block(blk);
+
+        CHECK(!pool.contains(compute_txid(Ax)));
+        CHECK(!pool.contains(compute_txid(Bx)));   // went with its parent
+        CHECK(pool.contains(compute_txid(Cx)));
+        PoolCounts c = counts(pool);
+        CHECK(c.index_nodes == c.priced && c.priced == 1);
+        CHECK(c.counter_bytes == c.entry_bytes);
+
+        if (failures == at_start)
+            std::cout << "[case 10] the post-block hook runs the 14-day expiry: ok\n";
     }
 
     if (failures == 0) {

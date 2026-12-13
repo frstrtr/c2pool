@@ -41,7 +41,8 @@
 //   4. MEMPOOL RECONCILIATION to the new tip: set_tip_height + remove_for_block
 //      (Phases 1-3, txid/outpoint) then, with a view, revalidate_inputs
 //      (Phase 4) sweeps anything the connect left unspendable, and
-//      recompute_unknown_fees prices what the new tip makes priceable.
+//      recompute_unknown_fees prices what the new tip makes priceable. Then
+//      the 14-day expiry and the unpriced expiry, each with descendants.
 //
 // THREADING: single-threaded use from the daemon's block-processing context.
 //
@@ -158,12 +159,18 @@ public:
             // known.
             resolved = m_pool.recompute_unknown_fees(m_utxo);
         }
+        // Entries past the expiry (14 days) and unpriced ones past
+        // kUnpricedExpirySecs, each with its in-pool descendants.
+        const size_t expired = m_pool.evict_expired();
+        const size_t unpriced_expired = m_pool.expire_unpriced();
 
         LOG_DEBUG_COIND << "[EMB-BCH] block-connect: tip=" << hash.GetHex().substr(0, 16)
                         << "... height=" << tip->height
                         << " mempool reconciled (size=" << m_pool.size()
                         << " phase4_evicted=" << evicted
                         << " resolved_fees=" << resolved
+                        << " expired=" << expired
+                        << " unpriced_expired=" << unpriced_expired
                         << " undo_depth=" << m_undo_stack.size() << ")";
     }
 
