@@ -1282,8 +1282,10 @@ public:
                         // We only mark as orphan if fee computation would fail.
                         if (entry.fee_known) {
                             // Fee was known → inputs were valid before this block.
-                            // Re-check by attempting fee recompute next cycle.
-                            entry.fee_known = false;
+                            // Re-check by attempting fee recompute next cycle;
+                            // unprice_locked takes it out of the feerate index
+                            // too (a direct write left the index node behind).
+                            unprice_locked(txid);
                         }
                     }
                 }
@@ -1362,6 +1364,21 @@ public:
                 sum += entry.fee;
         }
         return sum;
+    }
+
+    /// Nodes in the feerate index: one per priced entry (priced_count()).
+    size_t feerate_index_size() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_feerate_index.size();
+    }
+
+    /// Entries whose fee is known.
+    size_t priced_count() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        size_t n = 0;
+        for (const auto& [txid, entry] : m_pool)
+            n += entry.fee_known ? 1 : 0;
+        return n;
     }
 
     /// Header hash of the last block remove_for_block() ran for (null = none).
