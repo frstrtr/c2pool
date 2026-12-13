@@ -57,7 +57,7 @@ static constexpr core::coin::ChainLimits BCH_LIMITS = {2'100'000'000'000'000LL, 
 /// Unpriced entries (an input in neither the UTXO view nor the pool, so no
 /// fee) are bounded as BCHN bounds its orphans: at most kMaxUnpricedTxs
 /// (DEFAULT_MAX_ORPHAN_TRANSACTIONS), a random one evicted past it
-/// (LimitOrphanTxSize), and each dropped kUnpricedExpirySecs after it became
+/// (LimitOrphans), and each dropped kUnpricedExpirySecs after it became
 /// unpriced (ORPHAN_TX_EXPIRE_TIME), with its in-pool descendants. A template
 /// never selects one: get_sorted_txs_with_fees walks the feerate index, which
 /// holds priced entries only, and leaves out a child whose parent it left out.
@@ -171,34 +171,6 @@ public:
         // Compute fee from UTXO + mempool parent lookups
         compute_fee_locked(entry, utxo);
 
-        // Its in-pool parents now: an eviction below may take one.
-        std::vector<uint256> parents;
-        for (const auto& vin : entry.tx.vin)
-            if (m_pool.count(vin.prevout.hash))
-                parents.push_back(vin.prevout.hash);
-
-        size_t evicted = 0;
-        // An unpriced tx past kMaxUnpricedTxs: a random unpriced entry goes
-        // (with its in-pool descendants).
-        if (!entry.fee_known) {
-            while (m_unpriced.size() >= kMaxUnpricedTxs)
-                evicted += evict_random_unpriced_locked();
-        }
-        // Enforce size cap: unpriced entries go first, then the oldest.
-        while (m_total_bytes + entry.byte_size > m_max_bytes && !m_time_index.empty())
-            evicted += evict_for_room_locked();
-        // An eviction took one of its in-pool parents: it is refused, as it
-        // would have gone with them.
-        if (evicted > 0) {
-            for (const auto& p : parents) {
-                if (!m_pool.count(p)) {
-                    LOG_DEBUG_COIND << "[EMB-BCH] Mempool: refused " << txid.GetHex().substr(0, 16)
-                                    << " (an in-pool parent was evicted)";
-                    return false;
-                }
-            }
-        }
-
         m_pool[txid] = std::move(entry);
         auto& stored = m_pool[txid];
         m_time_index.emplace(stored.time_added, txid);
@@ -214,6 +186,18 @@ public:
             index_locked(txid, stored);
         else
             mark_unpriced_locked(txid, stored, now);
+        const uint32_t stored_size = stored.byte_size;
+        const bool stored_priced = stored.fee_known;
+        const uint64_t stored_fee = stored.fee;
+
+        // The bounds, after the add (BCHN LimitOrphans, TrimToSize): the
+        // new tx, or a parent it would go with, may be the one that goes.
+        const size_t evicted = trim_locked();
+        if (!m_pool.count(txid)) {
+            LOG_DEBUG_COIND << "[EMB-BCH] Mempool: refused " << txid.GetHex().substr(0, 16)
+                            << " (it went in the trim: mempool full)";
+            return false;
+        }
 
         // Periodic mempool stats (every 100 txs)
         if (m_pool.size() % 100 == 0 || m_pool.size() <= 5) {
@@ -221,8 +205,8 @@ public:
                      << " bytes=" << m_total_bytes << "/" << m_max_bytes
                      << " unpriced=" << m_unpriced.size()
                      << " txid=" << txid.GetHex().substr(0, 16)
-                     << " sz=" << stored.byte_size
-                     << " fee=" << (stored.fee_known ? std::to_string(stored.fee) : "?")
+                     << " sz=" << stored_size
+                     << " fee=" << (stored_priced ? std::to_string(stored_fee) : "?")
                      << (evicted > 0 ? " evict=" + std::to_string(evicted) : "");
         }
         return true;
@@ -249,9 +233,6 @@ public:
         entry.time_added = now;
         entry.fee        = fee;
         entry.fee_known  = true;
-        // Size cap: unpriced entries go first, then the oldest.
-        while (m_total_bytes + entry.byte_size > m_max_bytes && !m_time_index.empty())
-            evict_for_room_locked();
         m_pool[txid] = std::move(entry);
         auto& stored = m_pool[txid];
         m_time_index.emplace(stored.time_added, txid);
@@ -260,7 +241,8 @@ public:
             m_spent_outputs[std::make_pair(vin.prevout.hash, vin.prevout.index)] = txid;
         }
         index_locked(txid, stored);
-        return true;
+        trim_locked();
+        return m_pool.count(txid) > 0;
     }
 
     /// Remove a single transaction by txid.
@@ -966,15 +948,30 @@ private:
         m_unpriced_evicted.fetch_add(1, std::memory_order_relaxed);
         return remove_unpriced_locked(*it);
     }
-    /// Room for one more under the size cap: the oldest unpriced entry first
-    /// (with its descendants), else the oldest entry.
+    /// One eviction for the size cap: the oldest unpriced entry first; once
+    /// none is left, the priced entry with the lowest feerate (the last node
+    /// of the index). Each goes with its in-pool descendants.
     size_t evict_for_room_locked() {
         if (!m_unpriced.empty()) {
             m_unpriced_evicted.fetch_add(1, std::memory_order_relaxed);
             return remove_unpriced_locked(*m_unpriced.begin());
         }
+        if (!m_feerate_index.empty())
+            return remove_with_descendants_locked({std::prev(m_feerate_index.end())->second});
+        // Not reached: every entry is priced (indexed) or unpriced (in the set).
         evict_one_locked(m_time_index.begin()->second);
         return 1;
+    }
+    /// The bounds after an add: past kMaxUnpricedTxs a random unpriced entry
+    /// goes; past the size cap, evict_for_room_locked evicts. The count
+    /// removed.
+    size_t trim_locked() {
+        size_t n = 0;
+        while (m_unpriced.size() > kMaxUnpricedTxs)
+            n += evict_random_unpriced_locked();
+        while (m_total_bytes > m_max_bytes && !m_time_index.empty())
+            n += evict_for_room_locked();
+        return n;
     }
 
     void evict_one_locked(const uint256& txid) {

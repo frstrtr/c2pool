@@ -30,7 +30,10 @@
 //      picked one (default random) goes; priced entries do not count.
 //   8. UNPRICED EXPIRY: an entry unpriced for kUnpricedExpirySecs goes with
 //      its in-pool descendants; one priced in time stays.
-//   9. AT THE SIZE CAP the oldest unpriced entry goes first, not the oldest.
+//   9. AT THE SIZE CAP (checked after the add) the oldest unpriced entry goes
+//      first; with none left, the priced entry with the lowest feerate, with
+//      its in-pool descendants. The new tx may be the one that goes: then
+//      add_tx returns false.
 //  10. THE POST-BLOCK HOOK runs the 14-day expiry, with descendants.
 //
 // Build posture matches the ABLA seam tests: header-only over coin/*.hpp +
@@ -448,10 +451,11 @@ int main() {
         CHECK(pool.add_tx_with_known_fee(spend(coin_hash(0x72, 0), 0, 1'000), 100));
         CHECK(pool.unpriced_count() == kMaxUnpricedTxs);
 
-        // One more unpriced: the picked one (the 8th oldest) goes.
+        // One more unpriced: the picked one (the 8th oldest) goes. The pick
+        // runs after the add, over all of them, the new one included.
         MutableTransaction extra = spend(coin_hash(0x71, 0), 0, 1'000);
         CHECK(pool.add_tx(extra));
-        CHECK(pick_arg == kMaxUnpricedTxs);
+        CHECK(pick_arg == kMaxUnpricedTxs + 1);
         CHECK(!pool.contains(ids[7]));
         CHECK(pool.contains(ids[0]));
         CHECK(pool.contains(compute_txid(extra)));
@@ -543,8 +547,52 @@ int main() {
         CHECK(c.index_nodes == c.priced && c.priced == 3);
         CHECK(c.counter_bytes == c.entry_bytes);
 
+        // With no unpriced entry left, the lowest feerate goes, with its
+        // in-pool descendants; not the oldest.
+        {
+            MutableTransaction L  = spend(coin_hash(0x94, 0), 0, 1'000);
+            MutableTransaction D  = spend(coin_hash(0x95, 0), 0, 1'000);
+            MutableTransaction E  = spend(coin_hash(0x96, 0), 0, 1'000);
+            Mempool p2(BCH_LIMITS, /*max_bytes=*/4 * sz);
+            core::coin::UTXOViewCache u2(nullptr);
+            CHECK(p2.add_tx_with_known_fee(A, 300));    // oldest
+            CHECK(p2.add_tx_with_known_fee(L, 50));     // lowest feerate
+            // (an empty view: LC is priced through its pooled parent L)
+            MutableTransaction LC = spend(compute_txid(L), 0, 940);   // L's child, fee 60
+            CHECK(p2.add_tx(LC, &u2));
+            CHECK(p2.get_entry(compute_txid(LC)) && p2.get_entry(compute_txid(LC))->fee_known);
+            CHECK(p2.add_tx_with_known_fee(D, 200));
+            CHECK(p2.size() == 4);
+            CHECK(p2.add_tx_with_known_fee(E, 150));
+            CHECK(p2.contains(compute_txid(A)));
+            CHECK(!p2.contains(compute_txid(L)));
+            CHECK(!p2.contains(compute_txid(LC)));
+            CHECK(p2.contains(compute_txid(D)));
+            CHECK(p2.contains(compute_txid(E)));
+            PoolCounts c2 = counts(p2);
+            CHECK(c2.index_nodes == c2.priced && c2.priced == 3);
+            CHECK(c2.counter_bytes == c2.entry_bytes);
+
+            // A new tx below every feerate in a full pool is the one that goes.
+            MutableTransaction F = spend(coin_hash(0x98, 0), 0, 1'000);
+            CHECK(p2.add_tx_with_known_fee(F, 400));    // 4 entries: full
+            MutableTransaction Lo = spend(coin_hash(0x99, 0), 0, 1'000);
+            CHECK(!p2.add_tx_with_known_fee(Lo, 10));
+            CHECK(!p2.contains(compute_txid(Lo)));
+            CHECK(p2.size() == 4);
+
+            // So is a new unpriced tx when no unpriced entry is left to go.
+            MutableTransaction Un2 = spend(coin_hash(0x9a, 0), 0, 1'000);
+            CHECK(!p2.add_tx(Un2));
+            CHECK(!p2.contains(compute_txid(Un2)));
+            CHECK(p2.size() == 4);
+            CHECK(p2.unpriced_count() == 0);
+            PoolCounts c3 = counts(p2);
+            CHECK(c3.index_nodes == c3.priced && c3.priced == 4);
+        }
+
         if (failures == at_start)
-            std::cout << "[case 9] the size cap takes unpriced entries first: ok\n";
+            std::cout << "[case 9] the size cap takes unpriced entries first, then the lowest feerate: ok\n";
     }
 
     // ---- 10) The post-block hook runs the 14-day expiry -------------------
