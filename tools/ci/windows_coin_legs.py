@@ -17,27 +17,32 @@ Rules, per changed path (classify() below):
   3. Under src/: a file that is not C/C++/assembly source or a CMake file, a
      test source (a tests?/ directory, src/c2pool/*_kat*, test_*.cpp): none.
   4. Coin paths (COIN_ROWS): src/impl/<coin>/, src/c2pool/main_<coin>*,
-     src/c2pool/<coin>_*: that coin. The LTC family (src/impl/ltc, doge, nmc,
-     bitcoin_family; src/c2pool/ltc/) selects ltc: c2pool-ltc compiles all of
-     it, and the other binaries that link those libraries compile the same
-     translation units with the same flags.
+     src/c2pool/<coin>_*: that coin. The LTC family (src/impl/ltc, doge, nmc;
+     src/c2pool/ltc/) selects ltc: c2pool-ltc compiles all of it, and the
+     other binaries that link those libraries compile the same translation
+     units with the same flags. src/impl/bitcoin_family is shared code (the
+     btc, ltc, dgb and dash sources include it): every coin.
   5. CMake files of test, v37 and XMR targets (they only change the configure
      step every leg runs): ltc. Their other files: none.
   6. Anything else under src/ (core, pool, sharechain, btclibs, the shared
      src/c2pool code and CMakeLists.txt): every coin.
   7. Anything else (docs, web-static, ui, scripts, tests/, other workflows):
      none.
-Then the include closure: a changed path that a coin's own sources
-(main_<coin>.cpp and the non-test sources under its src/impl directories)
-#include, directly or through other headers, also selects that coin. This is
-how a cross-coin include (main_ltc.cpp includes src/impl/dgb headers) is
-followed without a rule for it.
+A pull request builds only the coins these rules select: a change under one
+coin's paths builds that coin, and a change to shared core, build or CMake
+inputs builds every coin. A cross-coin include (main_ltc.cpp includes
+src/impl/dgb headers) is not followed on pull requests; the nightly and
+release Windows builds compile every coin and catch it there.
+
+--include-closure also selects, for a changed path, every coin whose own
+sources (main_<coin>.cpp and the non-test sources under its src/impl
+directories) #include it, directly or through other headers.
 
 --ltc-covered drops ltc: build.yml's windows job builds the `c2pool` target
 (main_ltc.cpp, the c2pool-ltc link set) in the same run.
 
-Fail-open: if the diff cannot be read, is empty, or the closure scan fails,
-every coin is printed.
+Fail-open: if the diff cannot be read, is empty, or the closure scan (with
+--include-closure) fails, every coin is printed.
 """
 import argparse
 import json
@@ -65,8 +70,9 @@ COIN_ROWS = [
     (re.compile(r"^src/impl/bip110/|^src/c2pool/(main_bip110|bip110_)[^/]*$"), ("bip110",)),
     (re.compile(r"^src/impl/dgb/|^src/c2pool/(main_dgb|dgb_)[^/]*$"), ("dgb",)),
     (re.compile(r"^src/impl/btc/|^src/c2pool/(main_btc|btc_)[^/]*$"), ("btc",)),
-    (re.compile(r"^src/impl/(ltc|doge|nmc|bitcoin_family)/"
+    (re.compile(r"^src/impl/(ltc|doge|nmc)/"
                 r"|^src/c2pool/(main_ltc|ltc_)[^/]*$|^src/c2pool/ltc/"), ("ltc",)),
+    (re.compile(r"^src/impl/bitcoin_family/"), COINS),
 ]
 
 # A coin's own sources: the include-closure seeds.
@@ -149,8 +155,9 @@ def changed_files(base):
     return [line for line in out.splitlines() if line]
 
 
-def select(files):
-    closures = {c: include_closure(own_sources(OWN[c])) for c in COINS}
+def select(files, closure=False):
+    closures = ({c: include_closure(own_sources(OWN[c])) for c in COINS}
+                if closure else {c: set() for c in COINS})
     selected = set()
     for f in files:
         coins = set(classify(f))
@@ -168,12 +175,14 @@ def main():
     src.add_argument("--stdin", action="store_true", help="read changed paths from stdin")
     ap.add_argument("--ltc-covered", action="store_true",
                     help="the windows job builds the c2pool target in this run")
+    ap.add_argument("--include-closure", action="store_true",
+                    help="also select coins whose own sources #include a changed path")
     args = ap.parse_args()
     try:
         files = (sys.stdin.read().split() if args.stdin else changed_files(args.base))
         if not files:
             raise RuntimeError("no changed files")
-        selected = select(files)
+        selected = select(files, closure=args.include_closure)
     except Exception as exc:  # fail-open: build every coin
         print("::warning title=Windows coin legs::%s; building every coin" % exc,
               file=sys.stderr)
