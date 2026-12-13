@@ -377,13 +377,13 @@ TEST(DashV36LiveVariant, MixedTypeChainImpossibleOnBothProfiles)
     c36ok.m_desired_version = 36;
     EXPECT_NO_THROW(dash::verify_version_transition(c36ok, ch, CL));
     EXPECT_NO_THROW(dash::admit_chain_relative(c36ok, ch, CL));
-    // ...while the v16 overload gates the SAME vote shape (a 36 vote on a 16
-    // parent) behind the successor-history rule: the public path is unchanged.
+    // The v16 overload applies the same rule: a DashShare with desired_version
+    // 36 on a DashShare parent is admitted.
     dash::DashShare up;
     up.m_prev_hash = tag_hash(2);
     up.m_desired_version = 36;
-    EXPECT_EQ(invalid_arg_text([&] { dash::verify_version_transition(up, ch, CL); }),
-              "version switch without enough history");
+    EXPECT_NO_THROW(dash::verify_version_transition(up, ch, CL));
+    EXPECT_NO_THROW(dash::admit_chain_relative(up, ch, CL));
     // v16 on v16 (the public chain): admitted.
     dash::DashShare c16ok;
     c16ok.m_prev_hash = tag_hash(2);

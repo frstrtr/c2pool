@@ -52,6 +52,9 @@
 #include <core/web_server.hpp>
 
 #include "stratum_port_http_test_util.hpp"
+#ifdef __linux__
+#include "fd_squeeze.hpp"
+#endif
 
 #ifdef C2POOL_STRATUM_TLS
 #include <boost/asio/ssl.hpp>
@@ -1813,5 +1816,46 @@ TEST(StratumTlsRate, NoEvictionWhileDraining)
     ASSERT_TRUE(c.connect(node.tls_port)) << c.error();
     EXPECT_EQ(node.stratum->get_tls_handshake_evictions(), 1u);
 }
+
+#ifdef __linux__
+// The TLS listener out of descriptors (see accept_emfile_test.cpp): with the
+// process at its fd limit a waiting connection fails accept() with EMFILE;
+// the loop retries after a back-off (a handful of tries, not a spin) and
+// accepts once descriptors are free.
+TEST(StratumTlsAccept, BacksOffOnEmfileAndAcceptsOnceDescriptorsFree)
+{
+    TempDir dir;
+    const auto a = make_cert(dir.path, "localhost", 1);
+    TlsNode node;
+    ASSERT_TRUE(node.start(a));
+    const auto& backoff = node.stratum->tls_accept_backoff();
+    auto wait_for = [](const std::function<bool()>& pred, std::chrono::milliseconds limit) {
+        const auto end = std::chrono::steady_clock::now() + limit;
+        while (std::chrono::steady_clock::now() < end) {
+            if (pred()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return pred();
+    };
+    boost::asio::io_context cio;
+    boost::asio::ip::tcp::socket client(cio);
+    client.open(boost::asio::ip::tcp::v4());
+    {
+        FdSqueeze sq;
+        ASSERT_TRUE(sq.ok) << "could not hold the process at its descriptor limit";
+        boost::system::error_code ec;
+        client.connect(boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), node.tls_port), ec);
+        ASSERT_FALSE(ec) << ec.message();
+        ASSERT_TRUE(wait_for([&] { return backoff.failures() >= 2; }, std::chrono::milliseconds(3000)))
+            << "the TLS accept never failed";
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        EXPECT_LE(backoff.failures(), 12u) << "the TLS accept loop spins on EMFILE";
+        EXPECT_EQ(backoff.accepted(), 0u);
+        sq.release(32);
+        EXPECT_TRUE(wait_for([&] { return backoff.accepted() >= 1; }, std::chrono::milliseconds(3000)))
+            << "no TLS accept once descriptors were free";
+    }
+}
+#endif  // __linux__
 
 #endif  // C2POOL_STRATUM_TLS

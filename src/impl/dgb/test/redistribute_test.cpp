@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -225,25 +226,11 @@ TEST(DgbRedistribute, FeeIdentityPlumbedFromNodeOwnerAddressMintsOperatorScript)
     dgb::ShareTracker tracker;   // empty
     uint256 best;                // null
 
-    // Reproduce main_dgb.cpp's fallback-payout closure: pick() -> script bytes
-    // (RAW 20-byte / script-order path, NOT uint160::GetHex which reverses).
+    // main_dgb.cpp's fallback-payout closure: pick() -> script bytes
+    // (redistribute_script_of: the RAW 20-byte / script-order path, NOT
+    // uint160::GetHex which reverses; a null pick: the empty script).
     auto fallback_script = [&]() -> std::vector<unsigned char> {
-        dgb::RedistributeResult rr = r.pick(tracker, best);
-        if (rr.pubkey_hash.IsNull()) return {};    // the master no-op
-        unsigned char hb[20];
-        std::memcpy(hb, rr.pubkey_hash.data(), 20);
-        std::vector<unsigned char> sp;
-        if (rr.pubkey_type == 2) {                 // P2SH:  a9 14 <h160> 87
-            sp = {0xa9, 0x14};
-            sp.insert(sp.end(), hb, hb + 20);
-            sp.push_back(0x87);
-        } else {                                   // P2PKH: 76 a9 14 <h160> 88 ac
-            sp = {0x76, 0xa9, 0x14};
-            sp.insert(sp.end(), hb, hb + 20);
-            sp.push_back(0x88);
-            sp.push_back(0xac);
-        }
-        return sp;
+        return dgb::redistribute_script_of(r.pick(tracker, best));
     };
 
     // RED baseline (no operator identity, exactly master's shipped fee arm):
@@ -354,12 +341,36 @@ TEST(DgbRedistribute, Issue1312ForeignOrWitnessAddressNeverArms)
     for (const char* addr : {
              "LKKHMBjCU89fyFNgSRprDoD8Jb25N8uWvd",              // LTC P2PKH 0x30
              "16L5yRNPTuciSgXGHqYwn9N6NeoKqopAu",               // BTC P2PKH 0x00
-             "ltc1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5dyg36p",     // LTC P2WPKH
-             "dgb1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc57rkd6l"}) {  // own P2WPKH: no (h160,type) form
+             "ltc1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5dyg36p"}) {  // LTC P2WPKH
         auto rr = arm_fee(addr, mainnet, armed);
         EXPECT_FALSE(armed) << addr;
         EXPECT_TRUE(rr.pubkey_hash.IsNull()) << addr;
     }
+    // An own P2WSH / P2TR address: no 20-byte form.
+    std::vector<unsigned char> wsh{0x00, 0x20}, tr{0x51, 0x20};
+    wsh.insert(wsh.end(), 32, 0x5a);
+    tr.insert(tr.end(), 32, 0x5a);
+    for (const auto& spk : {wsh, tr}) {
+        const std::string addr = core::script_to_address(spk, "dgb", 0x1e, 0x3f);
+        ASSERT_FALSE(addr.empty());
+        auto rr = arm_fee(addr, mainnet, armed);
+        EXPECT_FALSE(armed) << addr;
+        EXPECT_TRUE(rr.pubkey_hash.IsNull()) << addr;
+    }
+}
+
+// An own P2WPKH owner (dgb1q, 20-byte) arms the fee identity as P2WPKH
+// (type 1), paid back as its own 0014 script, never a P2PKH of its hash.
+TEST(DgbRedistribute, AnOwnP2wpkhAddressArmsAsP2wpkh)
+{
+    bool armed = false;
+    auto rr = arm_fee("dgb1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc57rkd6l", dgb::address_acceptance(false, false), armed);
+    ASSERT_TRUE(armed);
+    EXPECT_EQ(rr.pubkey_type, 1);
+    EXPECT_EQ(std::memcmp(rr.pubkey_hash.data(), kH160, 20), 0);
+    std::vector<unsigned char> want{0x00, 0x14};
+    want.insert(want.end(), kH160, kH160 + 20);
+    EXPECT_EQ(dgb::redistribute_script_of(rr), want);
 }
 
 // --redistribute split, the default on DGB as on LTC and DASH, is decided
@@ -383,6 +394,184 @@ TEST(DgbRedistribute, ASplitSpecBindsNoPolicyAndIsNeverReadAsPplns)
     EXPECT_FALSE(dgb::binds_redistributor("")) << "no --redistribute: no policy, as before";
     // What binding "split" would have done (the trap): an unknown mode is pplns.
     EXPECT_EQ(dgb::parse_single_mode("split"), dgb::RedistributeMode::PPLNS);
+}
+
+// A split spec on a node with no usable owner falls back to its other
+// terms, else pplns (#2347, as LTC and DASH).
+TEST(DgbRedistribute, ASplitSpecWithoutAnOwnerFallsBackToItsOtherTermsElsePplns)
+{
+    EXPECT_EQ(dgb::spec_without_split("split"), "pplns");
+    EXPECT_EQ(dgb::spec_without_split("split:100"), "pplns");
+    EXPECT_EQ(dgb::spec_without_split("split:50,boost:50"), "boost:50");
+    EXPECT_EQ(dgb::spec_without_split("boost:70,split:30,donate:20"), "boost:70,donate:20");
+    EXPECT_EQ(dgb::spec_without_split("boost:70, split:30"), "boost:70");
+    for (const char* spec : {"split", "split:50,boost:50"})
+        EXPECT_TRUE(dgb::binds_redistributor(dgb::spec_without_split(spec))) << spec;
+    // A fee term picks the owner's identity, which such a node lacks.
+    EXPECT_EQ(dgb::spec_without_split("split:50,fee:50"), "pplns");
+    EXPECT_EQ(dgb::spec_without_split("fee:30, split:40, donate:30"), "donate:30");
+    EXPECT_EQ(dgb::spec_without_split(" split:50, boost:50 "), "boost:50");
+}
+
+// A spec's tokens are read without their blanks: " boost:70" is boost, not
+// pplns (parse_single_mode's fallback for an unknown mode).
+TEST(DgbRedistribute, SpecTokensAreTrimmed)
+{
+    const auto w = dgb::parse_redistribute_spec(" boost:70 , donate : 30");
+    ASSERT_EQ(w.size(), 2u);
+    EXPECT_EQ(w[0].mode, dgb::RedistributeMode::BOOST);
+    EXPECT_EQ(w[0].weight, 70u);
+    EXPECT_EQ(w[1].mode, dgb::RedistributeMode::DONATE);
+    EXPECT_EQ(w[1].weight, 30u);
+    EXPECT_EQ(dgb::parse_redistribute_spec(" fee ")[0].mode, dgb::RedistributeMode::FEE);
+    EXPECT_TRUE(dgb::spec_names_split(" split :50"));
+}
+
+// The script a pick pays is the shape it was read from: P2PKH (0), P2WPKH
+// (1), P2SH (2), each of its own 20 bytes; any other shape is no pick, any
+// other type or a null hash no script.
+TEST(DgbRedistribute, APickPaysTheShapeItWasReadFrom)
+{
+    std::vector<unsigned char> pkh{0x76, 0xa9, 0x14}, wpkh{0x00, 0x14}, sh{0xa9, 0x14};
+    pkh.insert(pkh.end(), kH160, kH160 + 20);
+    pkh.insert(pkh.end(), {0x88, 0xac});
+    wpkh.insert(wpkh.end(), kH160, kH160 + 20);
+    sh.insert(sh.end(), kH160, kH160 + 20);
+    sh.push_back(0x87);
+    uint8_t type = 0;
+    for (const auto& spk : {pkh, wpkh, sh}) {
+        const auto p = dgb::redistribute_pick_of(spk);
+        ASSERT_TRUE(p.has_value());
+        EXPECT_EQ(p->pubkey_type, type) << int(type);
+        EXPECT_EQ(std::memcmp(p->pubkey_hash.data(), kH160, 20), 0);
+        EXPECT_EQ(dgb::redistribute_script_of(*p), spk) << int(type);
+        ++type;
+    }
+    std::vector<unsigned char> wsh{0x00, 0x20};
+    wsh.insert(wsh.end(), 32, 0x5a);
+    std::vector<unsigned char> mangle(sh.begin(), sh.end() - 1);   // a914<20>, no 87
+    std::vector<unsigned char> zero{0x76, 0xa9, 0x14};
+    zero.insert(zero.end(), 20, 0x00);
+    zero.insert(zero.end(), {0x88, 0xac});   // a valid shape, the zero key: never paid
+    for (const auto& spk : {wsh, mangle, zero, std::vector<unsigned char>{}})
+        EXPECT_FALSE(dgb::redistribute_pick_of(spk).has_value());
+    dgb::RedistributeResult odd = *dgb::redistribute_pick_of(pkh);
+    odd.pubkey_type = 3;
+    EXPECT_TRUE(dgb::redistribute_script_of(odd).empty());
+    EXPECT_TRUE(dgb::redistribute_script_of(dgb::RedistributeResult{}).empty());
+}
+
+uint256 add_v35_share(dgb::ShareTracker& t, int n, const uint256& prev, const std::string& addr)
+{
+    auto* s = new dgb::PaddingBugfixShare();
+    uint256 h;
+    h.SetHex(std::to_string(7300000 + n));
+    s->m_hash = h;
+    s->m_prev_hash = prev;
+    s->m_bits = 0x1e0fffff;
+    s->m_max_bits = 0x1e0fffff;
+    s->m_timestamp = 1790000000u + 15u * static_cast<uint32_t>(n);
+    s->m_absheight = static_cast<uint32_t>(n);
+    s->m_desired_version = 35;
+    s->m_address.m_data.assign(addr.begin(), addr.end());
+    dgb::ShareType st;
+    st = s;
+    t.add(st);
+    return h;
+}
+
+// A V35 window of D, S and dgb1q recipients (a V35 share carries its address
+// string, no pubkey type): each pplns pick pays the recipient's own script
+// (a P2SH as P2SH, a P2WPKH as P2WPKH, as python's _get_pplns_entries types
+// it from the address), never a P2PKH of an "a914..." or of a witness
+// program. A P2WSH share in the window is never picked.
+TEST(DgbRedistribute, TheV35WindowPaysEachRecipientItsOwnScript)
+{
+    auto spk = [](std::initializer_list<unsigned char> head, unsigned char fill, size_t n,
+                  std::initializer_list<unsigned char> tail) {
+        std::vector<unsigned char> s(head);
+        s.insert(s.end(), n, fill);
+        s.insert(s.end(), tail);
+        return s;
+    };
+    const auto pkh = spk({0x76, 0xa9, 0x14}, 0x41, 20, {0x88, 0xac});
+    const auto sh = spk({0xa9, 0x14}, 0x42, 20, {0x87});
+    const auto wpkh = spk({0x00, 0x14}, 0x43, 20, {});
+    const auto wsh = spk({0x00, 0x20}, 0x44, 32, {});
+    dgb::ShareTracker t;
+    uint256 prev;
+    int n = 0;
+    for (int round = 0; round < 3; ++round)
+        for (const auto* s : {&pkh, &sh, &wpkh, &wsh}) {
+            const std::string addr = core::script_to_address(*s, "dgb", 0x1e, 0x3f);
+            ASSERT_FALSE(addr.empty());
+            prev = add_v35_share(t, n++, prev, addr);
+        }
+    dgb::Redistributor r;
+    r.set_mode(dgb::RedistributeMode::PPLNS);
+    std::set<std::vector<unsigned char>> paid;
+    for (int i = 0; i < 400; ++i) {
+        const auto res = r.pick(t, prev);
+        ASSERT_FALSE(res.pubkey_hash.IsNull());
+        paid.insert(dgb::redistribute_script_of(res));
+    }
+    EXPECT_EQ(paid, (std::set<std::vector<unsigned char>>{pkh, sh, wpkh}));
+}
+
+// No pick pays the donation, as LTC (main_ltc.cpp pick_locked): the script
+// python p2pool-dgb pays the donation weight to for the share version. V35:
+// the P2PKH of the forrestv DONATION_SCRIPT key, whose weight is merged into
+// that P2PK output (v35_donation_address, pplns_payout_split.hpp); V36: the
+// COMBINED_DONATION_SCRIPT P2SH. Fee without an owner, pplns on an empty
+// window without one, donate, and a pick of a type no share carries all pay
+// it; a rolled term never passes its turn to another.
+TEST(DgbRedistribute, ANoPickPaysTheDonationAsLtc)
+{
+    const auto& p2pk = dgb::PoolConfig::DONATION_SCRIPT;
+    const std::vector<unsigned char> p2pk_v(p2pk.begin(), p2pk.end());
+    const auto v35 = dgb::donation_pick_for(35);
+    EXPECT_EQ(v35.pubkey_type, 0);
+    const auto v35_script = dgb::redistribute_script_of(v35);
+    ASSERT_EQ(v35_script.size(), 25u);
+    const auto net = dgb::v35_address_net(false);
+    EXPECT_EQ(dgb::v35_script_to_address(v35_script, net), dgb::v35_donation_address(p2pk_v, net))
+        << "the V35 donation pick is not the address python merges into DONATION_SCRIPT";
+    const std::vector<unsigned char> combined(dgb::PoolConfig::COMBINED_DONATION_SCRIPT.begin(),
+                                              dgb::PoolConfig::COMBINED_DONATION_SCRIPT.end());
+    EXPECT_EQ(dgb::redistribute_script_of(dgb::donation_pick_for(36)), combined);
+
+    dgb::ShareTracker t;   // empty: the tip's version is V35's
+    uint256 best;
+    for (const char* spec : {"pplns", "boost", "fee", "donate", "fee:50,donate:50", "fee:50,pplns:50"}) {
+        dgb::Redistributor r;
+        r.set_hybrid_weights(dgb::parse_redistribute_spec(spec));
+        for (int i = 0; i < 20; ++i)
+            EXPECT_EQ(dgb::redistribute_payout_script(r, t, best), v35_script) << spec;
+    }
+    uint160 op;
+    std::memset(op.data(), 0xAA, 20);
+    {
+        dgb::Redistributor r;
+        r.set_mode(dgb::RedistributeMode::FEE);
+        r.set_operator_identity(op, 3);   // a type no share carries
+        EXPECT_EQ(dgb::redistribute_payout_script(r, t, best), v35_script);
+        r.set_operator_identity(op, 0);
+        std::vector<unsigned char> owner{0x76, 0xa9, 0x14};
+        owner.insert(owner.end(), 20, 0xAA);
+        owner.insert(owner.end(), {0x88, 0xac});
+        EXPECT_EQ(dgb::redistribute_payout_script(r, t, best), owner) << "fee with an owner pays the owner";
+    }
+    dgb::Redistributor fee_only;
+    fee_only.set_hybrid_weights(dgb::parse_redistribute_spec("fee:60,donate:40"));
+    EXPECT_FALSE(fee_only.pays_besides_donation());
+    fee_only.set_operator_identity(op, 0);
+    EXPECT_TRUE(fee_only.pays_besides_donation());
+    dgb::Redistributor pplns;
+    pplns.set_mode(dgb::RedistributeMode::PPLNS);
+    EXPECT_TRUE(pplns.pays_besides_donation());
+    EXPECT_TRUE(pplns.picks_the_window());
+    EXPECT_FALSE(pplns.has_operator_identity());
+    EXPECT_TRUE(pplns.pick(t, best).pubkey_hash.IsNull()) << "the rolled term's own pick: none";
 }
 
 } // namespace

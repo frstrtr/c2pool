@@ -16,6 +16,8 @@ Original forum thread: <https://bitcointalk.org/index.php?topic=18313>
 
 ## Latest releases
 
+- **[v0.2.12.19](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.19)** — All coins: a stratum login whose payout address (or a merged-chain address) pays a key whose private key is public, or the all-zero hash, is refused; the JSON-RPC methods getwork, submitwork, getblocktemplate, getblockcandidate, submitblock, mining.submit and setmessageblob answer direct local clients only (remote miners use stratum). Embedded header chains (BTC, BIP110, NMC, BCH, LTC, DOGE, DASH) store a header only if its chain has at least the tip's total work less the work of 144 of the tip's blocks; BCH, LTC, DOGE and DASH also store a header only if its time is later than the median time past and at most 7200 s ahead of the clock (BTC: both rules; BIP110: the 7200 s rule). LTC + DOGE: a relayed transaction joins a template only after Core's CheckTransaction and its script checks pass; LTC with no daemon RPC: `submitblock` checks the block's proof of work before it records or relays it. DASH: verified InstantSend locks are kept until the confirming block is ChainLocked. BIP110: a v2 header whose flags set bit 4 has the block time nTime + time_offset. DGB: share versions 35 (36 with `--v36-ratchet`). LTC, BTC, BCH, DGB, BIP110: one share-chain link per peer node; BTC + BIP110: up to 20 coin peers, one outbound per network group (BTC: without `--bitcoind`).
+- **[v0.2.12.18](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.18)** — All coins: stratum logins parse as in p2pool; an optional TLS stratum port (`--stratum-tls`, Linux packages); faster SHA-256 on x86-64 Linux and macOS where the CPU supports it. LTC + DASH: work with no usable payout address pays 50% node owner / 50% donation by default (`--redistribute split`; `--redistribute pplns` keeps the PPLNS spread). DASH: a node that runs with `--coin-rpc` must be on this release or later before Dash Core v24 activates. DGB: shares match the python DigiByte (Scrypt) P2Pool network; BCH: shares follow the BCH P2Pool network, and a won block with transactions carries the right merkle root; upgrade every DGB node together, and every BCH node together. BTC + BIP110: up to 8 coin peers (BTC: without `--bitcoind`).
 - **[v0.2.12.16](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.16)** — BTC + BIP110: header requests carry a full block locator, and header sync recovers when the peer stops relaying blocks (BTC: without `--bitcoind`). Dashboard: the BTC coin-peer card shows the connected peer and the other public candidates; a found block with no known miner (LTC, DOGE, BTC, Dash) shows under the donation address; a multi-pool deployment can list its stratum endpoints by region.
 - **[v0.2.12.15](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.15)** — LTC/DOGE miner page: the merged-mining panel lists the miner's merged blocks, and LTC blocks recorded before v0.2.12.7 count for their miner. BTC: found blocks are kept across restarts, and `--import-found-blocks` as on LTC. DASH: previous-cycle InstantSend locks keep verifying through a reorg.
 - **[v0.2.12.14](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.14)** — All coins: the read-only web API can also answer on the stratum port (`--stratum-http`, off by default), and the web port answers `HEAD`. Dashboard: local hashrate counts only sessions that are currently submitting. DASH: the superblock payment total is checked against the budget at every step.
@@ -48,10 +50,12 @@ c2pool-dash builds valid Dash mainnet blocks from embedded coin-state. The
 deterministic masternode list, LLMQ quorums, ChainLocks and the DIP-4 coinbase
 are reconstructed inside c2pool. No Dash Core node is required on the serve path.
 Dash Core 24 (hard fork) is supported from v0.2.11.1: the v24 rules are built
-into the node, so a daemon-less pool has no dashd to upgrade. v24 signalling
-started at block 2,576,448 (2026-11-22): the earliest lock-in is block 2,580,480
-and the earliest activation block 2,584,512 (around 2026-12-07). c2pool is
-compatible with Dash Core 24.0.2 peers.
+into the node, so a daemon-less pool has no dashd to upgrade. A node that runs
+with `--coin-rpc` must be on v0.2.12.18 or later before v24 activates. v24
+signalling started at block 2,576,448: the first window did not lock in, so the
+earliest lock-in is block 2,584,512 and the earliest activation block 2,588,544;
+the date depends on miner signalling. c2pool is compatible with Dash Core 24.0.2
+peers.
 Blocks built this way have been accepted on Dash mainnet, including the pool
 development-fee split. A bare `c2pool-dash --run` is daemonless: with no
 `--coin-rpc` given, every embedded serving lever defaults ON
@@ -358,6 +362,8 @@ party is represented as endorsing, maintaining, or being involved in c2pool.
 c2pool is an independent C++ implementation of the P2Pool sharechain concept originally created by Forrest Voight (forrestv, <https://github.com/forrestv/p2pool>).
 
 Development is supported by Anthropic's [Claude for Open Source](https://claude.com/contact-sales/claude-for-oss) program (2026). The design, the consensus rules, and responsibility for every byte shipped remain with the maintainers.
+
+Found by the c2pool project: an overflow in Dash Core's superblock payment check (IsSuperblockValid), reported privately to security@dash.org on 2026-11-23 and fixed upstream in [dashpay/dash#8229](https://github.com/dashpay/dash/pull/8229) (c2pool's own fix: [#2312](https://github.com/frstrtr/c2pool/pull/2312)).
 
 > **LTC + DOGE twin block found by c2pool** (2026-12-03 01:04:24 UTC) LTC [#3223422](https://blockchair.com/litecoin/block/3223422) + DOGE [#6482529](https://blockchair.com/dogecoin/block/6482529) — one proof of work, 6.257 LTC + 10,033 DOGE, found by a public c2pool node at 84% of the expected effort (pool at about 187 GH/s). Both blocks are confirmed.
 >
@@ -1130,6 +1136,8 @@ use `auto`; keep `--stratum-http=false` (the default). The startup log says whic
 `stratum HTTP: ON (web bound to 0.0.0.0)` or
 `stratum HTTP: OFF (web bound to 10.8.0.1, stratum to 0.0.0.0)`.
 
+**Direct local requests.** A direct local request comes from a loopback address (IPv4-mapped included) and carries none of the headers `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Via`; a request on the stratum port is never one. Local-only routes (`/api/explorer/*`, `/api/config*`, `/api/admin/*`, `/api/tx-inject*`, ..., the JSON-RPC methods that answer direct local clients only, and `/control/*`, `/web/log`, `/logs/export` when no auth token is set) answer only direct local requests, and some other routes give more detail to them. A reverse proxy on the same host must add one of those headers (Caddy `reverse_proxy` adds `X-Forwarded-For` by default; nginx needs `proxy_set_header X-Forwarded-For $remote_addr;`, HAProxy `option forwardfor`), or must not pass those routes. A TCP-level forwarder on the same host (socat, stunnel, `ssh -L`, nginx `stream`, HAProxy `mode tcp`) makes every request it forwards a direct local request.
+
 **TLS stratum (`stratum+ssl://`).** On a plain stratum connection a miner
 cannot tell who sends it work: anything on the path (a hijacked route or DNS
 name, a middlebox) can pose as the pool and take the hashrate. Firmware that
@@ -1376,8 +1384,9 @@ legacy YAML key set.
 | -- | `address_explorer_prefix` | Blockchair | Custom address explorer URL prefix |
 | -- | `block_explorer_prefix` | Blockchair | Custom block explorer URL prefix |
 | -- | `tx_explorer_prefix` | Blockchair | Custom tx explorer URL prefix |
-| -- | `explorer` | false | Enable lite block explorer (stores recent blocks + REST API) |
-| -- | `explorer_url` | -- | Explorer URL injected into dashboard nav (e.g. `http://localhost:9090`) |
+| `--explorer` / `--no-explorer` | `explorer` | true | Lite block explorer: `/api/explorer` (direct local requests only) + recent-block store (`explorer: false` or `--no-explorer` turns it off; the command line wins); TOML `web.explorer` |
+| -- | `explorer_host` | 127.0.0.1 | `start.sh` / `start.bat`: the address `explorer.py` binds for c2pool-ltc (`0.0.0.0` = every interface). While it is `127.x`, `localhost` or `::1`, the dashboard shows its Explorer link to a visitor on the node's host only |
+| -- | `explorer_url` | -- | Explorer URL injected into dashboard nav (e.g. `http://localhost:9090`); set, it is shown to every visitor |
 | -- | `explorer_depth_ltc` | 288 | LTC blocks to keep in explorer store |
 | -- | `explorer_depth_doge` | 1440 | DOGE blocks to keep in explorer store |
 | `--coinbase-text` | `coinbase_text` | see below | Custom coinbase scriptSig text |
@@ -1489,6 +1498,7 @@ Only the daemonless trust anchor applies to a daemonless node — see
 | `--coin-p2p-connect H:P` (repeatable) | — | Pin explicit DASH coin-network peers (port 9999). |
 | `--coin-p2p-discover` | off | Seed-based (dnsseed.dash.org + fixed), scored, group-diverse coin-peer discovery — the network-standalone arm. Pinned peers are kept alongside. |
 | `--coin-p2p-peers N` | 8 (cap 16) | Concurrent coin-network peers held. An evidence knob: `qfcommit`/`clsig` are announced once, so more peers = lower miss probability. |
+| `--coin-p2p-tip-body-fanout N` | 3 (0 = off, max 8) | The body of a new tip block is also requested (`getdata` block) from up to N peers besides the announcer, at once, in parallel with the compact-block request; the first complete body that binds to its header is used, later copies are dropped. Peers that announced the block go first, then the fastest tip-body deliverers. |
 | `--coin-p2p-magic HEX` | mainnet `bf0c6bbd` | Wire-magic override (testnet `cee2caff`, regtest `fcc1b7dc`). |
 | `--embedded-fresh-datum-race[=false]`, `--embedded-fresh-datum-race-k N` (2) | off (`fresh_datum_race.hpp`: `static bool f = false`; the catalog help string says "default ON" — the code is authoritative) | Race the freshest `getmnlistd` to K distinct netgroups; fold the first self-checked reply. |
 | `--embedded-getmnlistd-tracker[=false]` | off (`getmnlistd_tracker.hpp`: `static bool f = false`; same catalog/code mismatch) | Fixed 10 s per-slot re-ask tracker for the MnListDiff class. |
@@ -1563,7 +1573,7 @@ dashd-attached default OFF)
 | `--dashboard-dir PATH` | `web-static` | Static dashboard root. |
 | `--analytics-id ID` | off | GA4 page views after the visitor accepts the consent bar, addresses and query strings stripped ([Google Analytics tag](#google-analytics-tag)); settings key `web.analytics_id`. |
 | `--external-ip ADDR` (aliases `--stratum-advertise`, `--public-host`) | auto-detect | Miner-facing host shown in the dashboard Stratum URL (NAT). |
-| `--explorer` / `--no-explorer` | on | Loopback-only `/api/explorer` surface + raw-block retention. |
+| `--explorer` / `--no-explorer` | on | `/api/explorer` surface (direct local requests only) + raw-block retention. |
 | `--give-author PCT` (alias `--dev-donation`) | 0.1 | Author donation percent. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent. |
 | `--node-owner-address ADDR` | — | Fee destination. |
@@ -1609,6 +1619,7 @@ usage and exits 1.
 | `--stratum [HOST:]PORT` | off | Stratum listener. |
 | `--http [HOST:]PORT` | off | Operator dashboard (`web-static` relative to the working directory; parser only — not in the `--help` text). |
 | `--analytics-id ID` | off | GA4 page views of the `--http` pages after the visitor accepts the consent bar, addresses and query strings stripped ([Google Analytics tag](#google-analytics-tag)); settings key `web.analytics_id`. |
+| `--explorer` / `--no-explorer` | on | With `--http`: `/api/explorer` for `explorer/explorer.py --coin btc --c2pool`, answering direct local requests only, plus the block bodies within 288 heights of the header tip, kept for its `getblock`; settings key `web.explorer`. |
 | `--coin-rpc HOST:PORT` | — | `submitblock` RPC backup endpoint (no secret on argv). |
 | `--coin-rpc-auth PATH` | `~/.bitcoin/bitcoin.conf` | `rpcuser`/`rpcpassword` file for the backup. Omit both to run daemonless. |
 | `--merged SYMBOL:CHAIN_ID:HOST:PORT:USER:PASS[:P2P_PORT]` (repeatable) | — | Embedded merged-mined aux chain (NMC under BTC). |
@@ -1656,7 +1667,8 @@ destination.
 | `--give-author PCT` (alias `--dev-donation`) | 0.1 | Author donation percent. |
 | `--merged SYMBOL:CHAIN_ID[:HOST:PORT:USER:PASS[:P2P_PORT]]` (repeatable) | — | Embedded DOGE aux backend (`-DAUX_DOGE` build; DOGE chain_id 98, P2P 22556). |
 | `--doge-p2p-address HOST`, `--doge-p2p-port PORT`, `--embedded-doge` | — | DOGE peer overrides; `--embedded-doge` forces the embedded path. |
-| `--embedded-serve-mempool-txs[=true\|=false]` | posture default | Arm / opt out of the embedded UTXO fee-proof lane. CLI wins over the settings file. |
+| `--embedded-serve-mempool-txs[=true\|=false]` | on | Arm / opt out of the embedded UTXO fee-proof lane (S1): a fee-bearing advisory template. It does not put mempool txs in the stratum jobs. CLI wins over the settings file. |
+| `--embedded-serve-mempool-body[=true\|=false]` | off | S2: the stratum jobs carry the fee-proven mempool body (settings key `embedded.serve_mempool_body`). Needs the fee-proof lane; only an explicit `true` arms it. No tx is served until the announce quorum is wired (every tx is refused). CLI wins over the settings file. |
 
 ### c2pool-bch — Bitcoin Cash (SHA256d)
 
@@ -1688,6 +1700,7 @@ loop. Unknown argument → `unknown argument: …`, exit 1. The pool mode is
 | `--analytics-id ID` | off | GA4 page views of the `--http` pages after the visitor accepts the consent bar, addresses and query strings stripped ([Google Analytics tag](#google-analytics-tag)); settings key `web.analytics_id`. |
 | `--rpc-conf PATH` | — | BCHN `bitcoin.conf` for the external-RPC fallback (`rpcuser`/`rpcpassword`; endpoint is `127.0.0.1:<rpcport>`). |
 | `--coin-p2p-discover` | off | Daemonless coin-peer discovery (CoinAddrMan); no `--peer` needed. |
+| `--explorer` / `--no-explorer` | on | With `--http`: `/api/explorer` for `explorer/explorer.py --coin bch --c2pool`, answering direct local requests only, plus the bodies of the last 288 best-chain blocks, kept in `<chain state>/explorer_blocks` for its `getblock`; settings key `web.explorer`. |
 | `--sharechain-addnode HOST:PORT` (repeatable) | public defaults | Pin sharechain peers (`92.53.224.27:9349` is the live public BCH sharechain seed named in the source). |
 | `--give-author PCT` (alias `--dev-donation`) | 0.1 | Author donation percent. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent; needs `--node-owner-address`. |
@@ -1725,7 +1738,7 @@ cd /opt/c2pool-bip110 && ./c2pool-bip110 --run --coin-p2p-discover \
 | `--serve-mempool-txs` / `--no-serve-mempool-txs` | on | Include real network txs in served templates (M3 good-citizen); the `--no-` form is the coinbase-only escape hatch. |
 | `--bip110-sharechain` | off | Arm the M3 sharechain mint on `:9337` and dial the federation sharechain. First outbound is irreversible (params-freeze checkpoint). Absent → M2 header-follower only. |
 | `--sharechain-addnode HOST:PORT` (repeatable) | beacon list | Override the default sharechain bootstrap beacons. |
-| `--explorer` / `--no-explorer` | on | Loopback-only `/api/explorer` + raw-block retention. |
+| `--explorer` / `--no-explorer` | on | `/api/explorer` (direct local requests only) + raw-block retention. |
 | `--node-owner-address ADDR` (alias `--donation`) | — | Node-owner fee destination and subsidy fallback when a miner's username has no resolvable address. |
 | `--give-author PCT` (alias `--dev-donation`) | 0.1 (catalog `money.give_author_pct`) | Author donation percent. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent. |
@@ -1843,9 +1856,9 @@ node's own finds, so the flag is needed once.
 | `/current_merged_payouts` | Current merged mining payouts |
 | `/recent_merged_blocks` | Recent merged-mined blocks |
 | `/broadcaster_status` | Parent chain broadcaster status |
-| `/api/explorer/getblockchaininfo` | Chain info (loopback-only, requires `explorer: true`) |
-| `/api/explorer/getblockhash` | Block hash by height (loopback-only) |
-| `/api/explorer/getblock` | Full block JSON by hash or height (loopback-only) |
+| `/api/explorer/getblockchaininfo` | Chain info (direct local requests only; off with `explorer: false` / `--no-explorer`) |
+| `/api/explorer/getblockhash` | Block hash by height (direct local requests only) |
+| `/api/explorer/getblock` | Full block JSON by hash or height (direct local requests only) |
 
 See [docs/DASHBOARD_INTEGRATION.md](docs/DASHBOARD_INTEGRATION.md) for the
 complete REST API reference and dashboard/explorer integration guide (and
@@ -1860,9 +1873,11 @@ xdg-open http://localhost:8080/
 **Lite block explorer** — bundled Python app in `explorer/` for browsing recent blocks:
 
 ```yaml
-# Enable in config to store blocks + serve REST API
-explorer: true
+# On by default (stores recent blocks + serves the REST API); "explorer: false" turns it off
+# (without a YAML config: web.explorer = false in the TOML settings file)
 explorer_url: "http://localhost:9090"
+# start.sh / start.bat bind explorer.py to 127.0.0.1; name another address to open it
+# explorer_host: 0.0.0.0
 ```
 
 ```bash

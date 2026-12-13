@@ -198,13 +198,14 @@ TEST(BtcAuxDonation, ProviderPassesTheAccessor)
     const std::string src = read_file(BTC_MAIN_SRC);
     ASSERT_FALSE(src.empty()) << "main_btc.cpp not found";
     const auto begin = src.find("Merged-mining (NMC AuxPoW) payout provider");
-    const auto end = src.find("mm_manager->set_on_work_changed(", begin);
+    const auto end = src.find("[BTC-MM] payout provider + work-change hook wired", begin);
     ASSERT_NE(begin, std::string::npos);
     ASSERT_NE(end, std::string::npos);
     const std::string region = src.substr(begin, end - begin);
-    // The provider is btc::nmc_merged_payouts (impl/btc/coin/nmc_payouts.hpp),
-    // which splits with merged_donation_script(); AuxPre36ParentKey drives it.
-    EXPECT_NE(region.find("btc::nmc_merged_payouts("), std::string::npos);
+    // The provider is btc::wire_nmc_merged_payouts (impl/btc/coin/
+    // nmc_payouts.hpp), which splits with merged_donation_script();
+    // AuxPre36ParentKey drives it on a real manager.
+    EXPECT_NE(region.find("btc::wire_nmc_merged_payouts("), std::string::npos);
     EXPECT_EQ(region.find("get_donation_script("), std::string::npos)
         << "the BTC share donation never reaches the aux split";
     EXPECT_EQ(region.find("COMBINED_DONATION_SCRIPT"), std::string::npos);

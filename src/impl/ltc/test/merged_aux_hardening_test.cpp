@@ -19,6 +19,10 @@
 //    the daemon answering; each chain's own block size limit; one slow or
 //    throwing backend neither delays nor aborts the others' submits.
 //  - the chain merkle tree is capped (a colliding chain id is refused).
+//  - stratum (#2250): the stale_info byte ref_hash_fn chose for a job is
+//    frozen with the job and handed back at its submit, whatever the work
+//    source would choose by then; it does not mark the job's pseudoshares
+//    dead.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
@@ -2239,6 +2243,11 @@ struct RecordingWorkSource : core::stratum::IWorkSource {
     std::vector<std::vector<unsigned char>> submit_payouts;
     std::vector<uint32_t> submit_share_bits;   // the share bits each submit was handed
     std::vector<std::optional<uint16_t>> submit_donations;   // the share donation each submit was handed
+    // #2250: the stale_info byte each job's ref_hash commits to (set between
+    // jobs, read on the io thread), and the two copies each submit was handed.
+    std::atomic<uint8_t> frozen_stale_info{0};
+    std::vector<int> submit_stale_infos;          // job->stale_info (ShareCreationParams.stale_info)
+    std::vector<int> submit_frozen_stale_infos;   // job->frozen_ref.stale_info
     // Node-fee and share-target knobs (set before a connection): every job
     // the operator's (decide_job_payout), the live share bits
     // (get_share_bits: the last job built), the jobs' frozen share bits, the
@@ -2294,6 +2303,7 @@ struct RecordingWorkSource : core::stratum::IWorkSource {
         r.coinb1 = "01000000";
         r.coinb2 = "00000000";
         r.snapshot.frozen_ref.bits = frozen_bits;
+        r.snapshot.frozen_ref.stale_info = frozen_stale_info.load();
         return r;
     }
     mutable std::vector<std::optional<uint16_t>> build_donations;   // build_connection_coinbase_for
@@ -2329,6 +2339,8 @@ struct RecordingWorkSource : core::stratum::IWorkSource {
         submit_payouts.push_back(job && job->has_payout ? job->payout_script : std::vector<unsigned char>{0xff});
         submit_share_bits.push_back(job ? job->share_bits : 0);
         submit_donations.push_back(job ? job->share_donation : std::nullopt);
+        submit_stale_infos.push_back(job ? job->stale_info : -1);
+        submit_frozen_stale_infos.push_back(job ? job->frozen_ref.stale_info : -1);
         return {{"result", true}};
     }
     uint32_t get_share_bits() const override { return live_bits; }
@@ -2571,6 +2583,54 @@ TEST(MergedAuxStratumSession, SubmitCarriesWhatTheJobCommittedTo)
             << "the job committed to the LTC key's DOGE script";
         EXPECT_EQ(rig.ws->submit_payouts[0], core::address_to_script(ltc));
     }
+}
+
+// #2250: a share's stale_info is part of its ref_hash, so it is chosen when
+// the job is built (p2pool get_work) and the share made from the job carries
+// that byte, not the one the work source would choose at submit time. Two
+// connections get jobs built while the work source announces 253 and 254;
+// both are submitted after it went back to 0. The job's byte is not the
+// pseudoshare's dead flag (the miner's work is on time).
+TEST(MergedAuxStratumSession, SubmitCarriesTheStaleInfoItsJobCommittedTo)
+{
+    using namespace std::chrono_literals;
+    const std::string ltc = b58(48, 0x01);
+    SessionRig rig({98});
+    rig.ws->frozen_stale_info = 253;
+    LineClient c1(rig.port);
+    ASSERT_GE(c1.fd, 0);
+    rig.step(c1, 1, "mining.subscribe", nlohmann::json::array());
+    ASSERT_TRUE(rig.step(c1, 2, "mining.authorize", {ltc, "x"}));
+    ASSERT_TRUE(c1.wait_new_job(""));
+    rig.ws->frozen_stale_info = 254;
+    LineClient c2(rig.port);
+    ASSERT_GE(c2.fd, 0);
+    rig.step(c2, 1, "mining.subscribe", nlohmann::json::array());
+    ASSERT_TRUE(rig.step(c2, 2, "mining.authorize", {ltc + ".rig2", "x"}));
+    ASSERT_TRUE(c2.wait_new_job(""));
+    rig.ws->frozen_stale_info = 0;
+
+    const auto nsub = [&rig] {
+        std::lock_guard<std::mutex> l(rig.ws->mu);
+        return rig.ws->submits.size();
+    };
+    c1.send({{"id", 3}, {"method", "mining.submit"}, {"params", {"w", c1.last_job, "00000000", "6ae2a090", "00000000"}}});
+    c1.wait_id(3);
+    for (int i = 0; i < 100 && nsub() < 1; ++i) std::this_thread::sleep_for(5ms);
+    c2.send({{"id", 3}, {"method", "mining.submit"}, {"params", {"w", c2.last_job, "00000000", "6ae2a090", "00000000"}}});
+    c2.wait_id(3);
+    for (int i = 0; i < 100 && nsub() < 2; ++i) std::this_thread::sleep_for(5ms);
+    {
+        std::lock_guard<std::mutex> l(rig.ws->mu);
+        ASSERT_EQ(rig.ws->submits.size(), 2u);
+        EXPECT_EQ(rig.ws->submit_stale_infos, (std::vector<int>{253, 254}))
+            << "each share carries the byte its job's ref_hash committed to";
+        EXPECT_EQ(rig.ws->submit_frozen_stale_infos, (std::vector<int>{253, 254}));
+    }
+    const auto [rates, dead] = rig.srv->get_local_rates();
+    EXPECT_FALSE(rates.empty()) << "the submits were recorded as pseudoshares";
+    for (const auto& [user, r] : dead)
+        EXPECT_EQ(r, 0.0) << user << ": a job announcing a stale event made its pseudoshares dead";
 }
 
 // p2pool-merged-v36 at the LTC stratum: a '|', ';' or ' ' after a worker

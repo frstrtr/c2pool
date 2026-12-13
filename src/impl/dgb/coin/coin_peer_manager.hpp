@@ -33,6 +33,7 @@
 ///
 /// Header-only to match the sibling dgb coin leaves (coin/*.hpp).
 
+#include <core/http_get_bounded.hpp>
 #include <string>
 #include <map>
 #include <set>
@@ -389,18 +390,23 @@ public:
     /// Returns up to max_connections_per_cycle validated PeerEndpoints sorted
     /// by score, excluding already-connected, backed-off, and invalid peers.
     /// Enforces network group diversity: max 2 connections per /16 group.
+    /// `depth` > 0: up to `depth` of them instead, whatever the per-cycle and
+    /// connection limits, for a caller that picks among them (the coin peer
+    /// pool: one slot per network group) and dials only what it needs.
     std::vector<PeerEndpoint> get_peers_to_connect(
-        const std::set<std::string>& connected_keys) const
+        const std::set<std::string>& connected_keys, int depth = 0) const
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         int pending = static_cast<int>(connected_keys.size());
-        if (pending >= m_config.max_peers) return {};
-
-        // Count how many more we can connect
-        int budget = std::min(
-            m_config.max_connections_per_cycle,
-            std::min(m_config.max_concurrent_connections,
-                     m_config.max_peers - pending));
+        int budget = depth;
+        if (depth <= 0) {
+            if (pending >= m_config.max_peers) return {};
+            // Count how many more we can connect
+            budget = std::min(
+                m_config.max_connections_per_cycle,
+                std::min(m_config.max_concurrent_connections,
+                         m_config.max_peers - pending));
+        }
         if (budget <= 0) return {};
 
         // Build group count of already-connected peers
@@ -1375,30 +1381,17 @@ private:
     {
         std::vector<NetService> result;
         try {
-            boost::asio::io_context tmp_ioc;
-            boost::asio::ip::tcp::resolver resolver(tmp_ioc);
-            auto endpoints = resolver.resolve(host, std::to_string(port));
-
-            boost::asio::ip::tcp::socket sock(tmp_ioc);
-            boost::asio::connect(sock, endpoints);
-
-            // Send HTTP GET
             std::string request =
                 "GET /api/coin_peers HTTP/1.0\r\n"
                 "Host: " + host + "\r\n"
                 "User-Agent: c2pool/0.1\r\n"
                 "Connection: close\r\n\r\n";
-            boost::asio::write(sock, boost::asio::buffer(request));
-
-            // Read response
-            std::string response;
-            boost::system::error_code ec;
-            char buf[4096];
-            while (true) {
-                size_t n = sock.read_some(boost::asio::buffer(buf), ec);
-                if (n > 0) response.append(buf, n);
-                if (ec) break;
-            }
+            // Bounded: a response over core::kHttpGetMaxBytes or not complete by
+            // core::kHttpGetDeadline is dropped.
+            const auto fetched = core::http_get_bounded(host, port, request);
+            if (!fetched.ok)
+                return result;
+            const std::string& response = fetched.response;
 
             // Parse: skip HTTP headers, find JSON body
             auto body_pos = response.find("\r\n\r\n");

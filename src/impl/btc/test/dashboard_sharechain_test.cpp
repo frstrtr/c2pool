@@ -305,9 +305,19 @@ TEST(BtcDashboardSharechain, WindowRefreshesOnBestShareChange)
     const std::string between = src.substr(window, tip - window);
     EXPECT_NE(between.find("mi->mark_last_cache_tip_driven();"), std::string::npos)
         << "the window cache is tip-driven";
-    EXPECT_NE(between.find("set_on_best_share_changed([mi]() { mi->refresh_tip_sensitive_caches(); });"),
-              std::string::npos)
-        << "a best-share change refreshes the tip-driven caches";
+    // The node's hook is the dashboard refresh, with --merged NMC chained to
+    // the NMC re-split (btc::with_nmc_resplit).
+    const auto hook = between.find("p2p_node_raw->set_on_best_share_changed(btc::with_nmc_resplit(");
+    EXPECT_NE(hook, std::string::npos) << "a best-share change refreshes the tip-driven caches";
+    if (hook != std::string::npos) {
+        const auto args_end = between.find("));", hook);   // the end of with_nmc_resplit(...)
+        ASSERT_NE(args_end, std::string::npos);
+        const std::string args = between.substr(hook, args_end - hook);
+        EXPECT_NE(args.find("[mi]() { mi->refresh_tip_sensitive_caches(); }"), std::string::npos)
+            << "the hook runs the tip-driven refresh";
+        EXPECT_NE(args.find("mm_manager.get()"), std::string::npos)
+            << "and marks the NMC split dirty when merged mining is on";
+    }
     const auto unbind = src.find("p2p_node->set_on_best_share_changed(nullptr);");
     const auto reset  = src.find("p2p_node.reset();");
     ASSERT_NE(unbind, std::string::npos);

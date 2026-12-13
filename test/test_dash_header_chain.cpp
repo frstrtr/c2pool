@@ -294,10 +294,18 @@ struct MinedChain {
     uint32_t tip_time{0};
 };
 
+// The clock the stores below read for the two-hour future limit: the chains
+// here are timed up to a little after 1'800'000'000.
+constexpr int64_t kTestClock = 1'800'000'000;
+void set_test_clock(HeaderChain& hc, int64_t now = kTestClock) {
+    hc.set_clock([now] { return now; });
+}
+
 MinedChain build_mined_chain(uint32_t count, uint32_t tip_time) {
     MinedChain mc;
     mc.params = make_easy_test_params();
     mc.hc = std::make_unique<HeaderChain>(mc.params, /*db_path=*/"");
+    set_test_clock(*mc.hc, std::max<int64_t>(kTestClock, tip_time));
     EXPECT_TRUE(mc.hc->init());
     mc.hashes.push_back(mc.params.genesis_hash);
     const uint32_t bits = mc.params.pow_limit.GetCompact();
@@ -630,6 +638,7 @@ TEST(DashChainRpc, ChainQueryRefusesMethodsTheHeaderChainDoesNotOwn) {
 TEST(DashHeaderChainDiag, BackfillProgressBaselinesThenReports) {
     auto params = make_easy_test_params();
     HeaderChain hc(params, /*db_path=*/"");
+    set_test_clock(hc, kTestClock + 3600);
     ASSERT_TRUE(hc.init());
     hc.set_peer_tip_height(100);
     // Tight throttle so the KAT need not mine 2000 headers to prove the line.
@@ -974,6 +983,7 @@ TEST(DashHeaderChain, ExpectedBitsAfterSkipsWindowsWithTheSyntheticAnchor)
     cp.hash.SetHex("00000000000000000000000000000000000000000000000000000000000000cc");
     params.fast_start_checkpoint = cp;
     HeaderChain hc(params, /*db_path=*/"");
+    set_test_clock(hc);
     ASSERT_TRUE(hc.init());
     ASSERT_EQ(hc.height(), 1000u);
     std::vector<uint256> hashes{cp.hash};
@@ -1011,6 +1021,7 @@ TEST(DashHeaderChain, GenesisHeaderDoesNotMoveAnAnchoredTip)
     cp.hash.SetHex("00000000000000000000000000000000000000000000000000000000000000cc");
     params.fast_start_checkpoint = cp;
     HeaderChain hc(params, /*db_path=*/"");
+    set_test_clock(hc);
     ASSERT_TRUE(hc.init());
     std::vector<uint256> hashes{cp.hash};
     uint32_t t = 1'800'000'000u;
@@ -1151,6 +1162,7 @@ TEST(DashHeaderChainMtp, WindowWithTheSyntheticAnchorIsUnknown)
     cp.hash.SetHex("00000000000000000000000000000000000000000000000000000000000000cc");
     params.fast_start_checkpoint = cp;
     HeaderChain hc(params, /*db_path=*/"");
+    set_test_clock(hc);
     ASSERT_TRUE(hc.init());
     std::vector<uint256> hashes{cp.hash};
     uint32_t t = 1'800'000'000u;
@@ -1174,13 +1186,15 @@ TEST(DashHeaderChainMtp, MedianOfUnorderedTimestamps)
 {
     auto params = make_easy_test_params();
     HeaderChain hc(params, /*db_path=*/"");
+    set_test_clock(hc);
     ASSERT_TRUE(hc.init());
     std::vector<uint256> hashes{params.genesis_hash};
     std::vector<uint32_t> times{0};
     const uint32_t base = 1'800'000'000u;
     for (uint32_t h = 1; h <= 15; ++h) {
-        // Up 600 s, then back 300 s: never below the previous window's median.
-        const uint32_t t = base + h * 150u + ((h % 2) ? 300u : 0u);
+        // Up 450 s, then back 150 s: each time above the median time past of
+        // its parent (at height 2 that median is height 1's time).
+        const uint32_t t = base + h * 150u + ((h % 2) ? 0u : 300u);
         auto hdr = mine_header(hashes.back(), t, params.pow_limit.GetCompact(), params.pow_limit);
         ASSERT_TRUE(hc.add_header(hdr)) << "header " << h;
         hashes.push_back(x11_hash(hdr));
@@ -1778,6 +1792,8 @@ struct ForkRig {
     explicit ForkRig(uint32_t n) {
         hc = std::make_unique<HeaderChain>(params, /*db_path=*/"");
         EXPECT_TRUE(hc->init());
+        // Rig header times start at 1'800'000'000, ahead of the wall clock: read a fixed clock past every rig time.
+        set_test_clock(*hc, 4'000'000'000);
         bits = params.pow_limit.GetCompact();
         a.push_back(params.genesis_hash);
         for (uint32_t i = 0; i < n; ++i) {

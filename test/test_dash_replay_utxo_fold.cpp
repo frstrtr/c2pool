@@ -41,8 +41,10 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <span>
+#include <sstream>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -585,7 +587,7 @@ TEST(ReplayUtxoFoldTest, DisconnectTipRestoresIdenticalSet)
         << fold.refusal();
     EXPECT_FALSE(fold.have_coin({cb1_id, 0}));
 
-    ASSERT_TRUE(fold.disconnect_tip(blk3)) << fold.refusal();
+    ASSERT_TRUE(fold.disconnect_tip(blk3, fake_block_hash(3))) << fold.refusal();
     EXPECT_EQ(fold.best_height(), 2u);
     EXPECT_EQ(fold.best_hash().GetHex(), fake_block_hash(2).GetHex());
     EXPECT_TRUE(fold.have_coin({cb1_id, 0}))
@@ -640,7 +642,7 @@ TEST(ReplayUtxoFoldTest, DisconnectTipDropsIntraBlockSpentOutput)
     EXPECT_FALSE(fold.have_coin({a_id, 0})) << "a0 is spent inside h=3";
     EXPECT_TRUE(fold.have_coin({b_id, 0}));
 
-    ASSERT_TRUE(fold.disconnect_tip(blk3)) << fold.refusal();
+    ASSERT_TRUE(fold.disconnect_tip(blk3, fake_block_hash(3))) << fold.refusal();
     EXPECT_EQ(fold.best_height(), 2u);
     EXPECT_TRUE(fold.have_coin({x_id, 0}))
         << "the coin h=3 spent from an earlier block is restored";
@@ -692,7 +694,7 @@ TEST(ReplayUtxoFoldTest, DisconnectTipDropsDeepAndFanInIntraBlockOutputs)
     ASSERT_TRUE(fold.on_replay_block(3, fake_block_hash(3), blk3)) << fold.refusal();
     EXPECT_TRUE(fold.have_coin({c_id, 0}));
 
-    ASSERT_TRUE(fold.disconnect_tip(blk3)) << fold.refusal();
+    ASSERT_TRUE(fold.disconnect_tip(blk3, fake_block_hash(3))) << fold.refusal();
     EXPECT_TRUE(fold.have_coin({x_id, 0}));
     for (const auto& op : std::vector<::core::coin::Outpoint>{
              {a_id, 0}, {a_id, 1}, {b_id, 0}, {c_id, 0}, {dash_txid(cb3), 0}})
@@ -747,19 +749,106 @@ TEST(ReplayUtxoFoldTest, DisconnectTipRefusesMismatchedBodyWithoutWriting)
     };
 
     // A tx missing from the body.
-    EXPECT_FALSE(fold.disconnect_tip(make_block({cb3, tx_a})));
+    EXPECT_FALSE(fold.disconnect_tip(make_block({cb3, tx_a}), fake_block_hash(3)));
+    EXPECT_NE(fold.refusal().find("replay-utxo-disconnect-undo-tx-count-mismatch"),
+              std::string::npos) << fold.refusal();
     expect_untouched("short body");
 
     // Same shape, different last tx: spends y (cb2:0) instead of a0.
     auto tx_b_other = make_spend({{y_id, 0}}, {{4000, p2pkh(0xB0)}});
-    EXPECT_FALSE(fold.disconnect_tip(make_block({cb3, tx_a, tx_b_other})));
+    EXPECT_FALSE(fold.disconnect_tip(make_block({cb3, tx_a, tx_b_other}),
+                                     fake_block_hash(3)));
+    EXPECT_NE(fold.refusal().find("replay-utxo-disconnect-added-mismatch"),
+              std::string::npos) << fold.refusal();
     expect_untouched("same-shape body");
 
+    // The right body under a hash that is not the tip's.
+    EXPECT_FALSE(fold.disconnect_tip(blk3, fake_block_hash(99)));
+    EXPECT_NE(fold.refusal().find("replay-utxo-disconnect-not-tip"),
+              std::string::npos) << fold.refusal();
+    expect_untouched("wrong tip hash");
+
+    // Same tx count, but the last tx has two inputs where the undo
+    // record holds one.
+    auto tx_b_two_in = make_spend({{a_id, 0}, {y_id, 0}}, {{4000, p2pkh(0xB0)}});
+    EXPECT_FALSE(fold.disconnect_tip(make_block({cb3, tx_a, tx_b_two_in}),
+                                     fake_block_hash(3)));
+    EXPECT_NE(fold.refusal().find("replay-utxo-disconnect-vin-count-mismatch"),
+              std::string::npos) << fold.refusal();
+    expect_untouched("vin-count body");
+
+    // Same tx count and vin counts, but the last tx's only output is
+    // unspendable: the body adds fewer spendable outputs than the undo
+    // record removes.
+    auto tx_b_burn = make_spend({{a_id, 0}}, {{0, {0x6a}}});
+    EXPECT_FALSE(fold.disconnect_tip(make_block({cb3, tx_a, tx_b_burn}),
+                                     fake_block_hash(3)));
+    EXPECT_NE(fold.refusal().find("replay-utxo-disconnect-added-count-mismatch"),
+              std::string::npos) << fold.refusal();
+    expect_untouched("burn-output body");
+
     // The right body still undoes h=3 exactly.
-    ASSERT_TRUE(fold.disconnect_tip(blk3)) << fold.refusal();
+    ASSERT_TRUE(fold.disconnect_tip(blk3, fake_block_hash(3))) << fold.refusal();
     auto after = fold.hash_serialized_2();
     ASSERT_TRUE(after.has_value());
     EXPECT_EQ(after->hash.GetHex(), at_h2->hash.GetHex());
+}
+
+// Disconnect walks the same output-skip rule as connect. h=3 mixes OP_RETURN
+// outputs between spendable ones, a zero-value spendable output, an output
+// whose script is over 10000 bytes, an empty-vin special tx with outputs
+// (type 9), an empty-vin special tx with no outputs (type 6), and a tx whose
+// only output is OP_RETURN. The undo must leave exactly the h=2 set, and the
+// block must fold again.
+TEST(ReplayUtxoFoldTest, DisconnectTipSkipsUnspendableOutputsLikeConnect)
+{
+    TmpDir tmp;
+    ReplayUtxoFoldOptions opts;
+    opts.flush_interval = 1;
+    ReplayUtxoFold fold(opts);
+    ASSERT_TRUE(fold.open(tmp.sub("db")));
+    const std::vector<uint8_t> op_return = {0x6a, 0x01, 0x00};
+
+    auto cb1 = make_coinbase(1, {{5000, p2pkh(0x11)}});
+    const uint256 x_id = dash_txid(cb1);
+    ASSERT_TRUE(fold.on_replay_block(1, fake_block_hash(1), make_block({cb1})));
+    auto cb2 = make_coinbase(2, {{5000, p2pkh(0x22)}});
+    const uint256 y_id = dash_txid(cb2);
+    ASSERT_TRUE(fold.on_replay_block(2, fake_block_hash(2), make_block({cb2})));
+    auto before = fold.hash_serialized_2();
+    ASSERT_TRUE(before.has_value());
+
+    auto cb3 = make_coinbase(3, {{5000, p2pkh(0x33)}, {0, op_return}, {0, p2pkh(0x34)}});
+    MutableTransaction unlock = make_spend({}, {{0, op_return}, {700, p2pkh(0x99)}});
+    unlock.type = 9;
+    unlock.extra_payload = {0x01, 0x02, 0x03};
+    MutableTransaction qc = make_spend({}, {});
+    qc.type = 6;
+    qc.extra_payload = {0x06, 0x06};
+    auto burn = make_spend({{x_id, 0}}, {{0, op_return}});
+    const std::vector<uint8_t> oversize(10001, 0x51);  // IsUnspendable: size > 10000
+    auto mixed = make_spend({{y_id, 0}},
+                            {{0, op_return}, {100, p2pkh(0x41)}, {0, op_return}, {200, p2pkh(0x42)},
+                             {300, oversize}});
+    auto blk3 = make_block({cb3, unlock, qc, burn, mixed});
+    ASSERT_TRUE(fold.on_replay_block(3, fake_block_hash(3), blk3)) << fold.refusal();
+    EXPECT_TRUE(fold.have_coin({dash_txid(cb3), 2})) << "zero-value spendable output folds";
+    EXPECT_FALSE(fold.have_coin({dash_txid(cb3), 1})) << "OP_RETURN never folds";
+    EXPECT_TRUE(fold.have_coin({dash_txid(unlock), 1}));
+    EXPECT_TRUE(fold.have_coin({dash_txid(mixed), 3}));
+    EXPECT_FALSE(fold.have_coin({dash_txid(mixed), 4})) << "a script over 10000 bytes never folds";
+
+    ASSERT_TRUE(fold.disconnect_tip(blk3, fake_block_hash(3))) << fold.refusal();
+    EXPECT_TRUE(fold.have_coin({x_id, 0}));
+    EXPECT_TRUE(fold.have_coin({y_id, 0}));
+    for (const auto& op : std::vector<::core::coin::Outpoint>{
+             {dash_txid(cb3), 0}, {dash_txid(cb3), 2}, {dash_txid(unlock), 1},
+             {dash_txid(mixed), 1}, {dash_txid(mixed), 3}})
+        EXPECT_FALSE(fold.have_coin(op)) << op.txid.GetHex().substr(0, 16) << ":" << op.index;
+    auto after = fold.hash_serialized_2();
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->hash.GetHex(), before->hash.GetHex());
+    ASSERT_TRUE(fold.on_replay_block(3, fake_block_hash(3), blk3)) << fold.refusal();
 }
 
 TEST(ReplayUtxoFoldTest, EmptyVinSpecialTxShapeFoldsOutputsOnly)
@@ -1008,6 +1097,563 @@ TEST(FoldLiveController, ReorgUndoLeavesNoIntraBlockOutput)
         << "a0 existed only inside the orphaned block";
     EXPECT_FALSE(fold->get_coin(::core::coin::Outpoint(B, 0), c));
     EXPECT_FALSE(ctl.reorg_stranded());
+}
+
+// Live-controller blocks need distinct header identities: the controller keys
+// a body by the X11 hash of its header, and make_block leaves the header
+// default (every such block would share one identity).
+uint256 header_identity(const BlockType& b)
+{
+    auto packed = ::pack(static_cast<const dash::coin::BlockHeaderType&>(b));
+    return ::dash::crypto::hash_x11(packed.get_span());
+}
+
+BlockType make_linked_block(std::vector<MutableTransaction> txs, const uint256& prev,
+                            uint32_t nonce)
+{
+    BlockType b = make_block(std::move(txs));
+    b.m_previous_block = prev;
+    b.m_nonce = nonce;
+    return b;
+}
+
+// A different block redelivered at the fold-tip height is acked by the fold
+// and does not replace the retained body: a later reorg undoes the block the
+// fold connected.
+TEST(FoldLiveController, RedeliveredDifferentTipBodyKeepsRetainedBody)
+{
+    TmpDir dir;
+    auto fold = std::make_shared<ReplayUtxoFold>();
+    ASSERT_TRUE(fold->open(dir.sub("db")));
+    auto cb1 = make_coinbase(1, {{100000, p2pkh(0xAA)}});
+    const uint256 A = dash_txid(cb1);
+    ASSERT_TRUE(fold->on_replay_block(1, fake_block_hash(1), make_block({cb1})));
+
+    FoldLiveController ctl(fold);
+    auto x = make_linked_block({make_coinbase(2, {{1, p2pkh(0xB1)}}),
+                                make_spend({{A, 0}}, {{90000, p2pkh(0xC1)}})},
+                               fake_block_hash(1), 1);
+    auto y = make_linked_block({make_coinbase(2, {{1, p2pkh(0xB2)}})},
+                               fake_block_hash(1), 2);
+    ASSERT_TRUE(ctl.on_block_connected(x, 2));
+    EXPECT_EQ(fold->best_hash().GetHex(), header_identity(x).GetHex());
+    EXPECT_TRUE(ctl.on_block_connected(y, 2)) << "same height: acked as redelivery";
+    EXPECT_EQ(fold->best_hash().GetHex(), header_identity(x).GetHex());
+
+    auto canonical = [&](uint32_t h) -> std::optional<uint256> {
+        if (h == 1) return fake_block_hash(1);
+        if (h == 2) return header_identity(y);
+        return std::nullopt;
+    };
+    EXPECT_TRUE(ctl.handle_reorg(canonical));
+    EXPECT_FALSE(ctl.reorg_stranded());
+    // x is undone with x's own body; y, cached when it was redelivered, is
+    // now the served block at h2 and rolls forward.
+    EXPECT_EQ(fold->best_height(), 2u);
+    EXPECT_EQ(fold->best_hash().GetHex(), header_identity(y).GetHex());
+    ::core::coin::Coin c;
+    EXPECT_TRUE(fold->get_coin(::core::coin::Outpoint(A, 0), c))
+        << "x's spend of A is undone; y does not spend A";
+}
+
+// A side-branch sibling of the next block arrives before the main block. The
+// fold folds only the served chain's block at each height: the sibling is not
+// folded, the main block folds, and the next main block links onto it.
+TEST(FoldLiveController, SideBranchSiblingIsNotFolded)
+{
+    TmpDir dir;
+    ReplayUtxoFoldOptions opts;
+    opts.check_prev_linkage = true;   // as main_dash constructs the live fold
+    auto fold = std::make_shared<ReplayUtxoFold>(opts);
+    ASSERT_TRUE(fold->open(dir.sub("db")));
+    auto cb1 = make_coinbase(1, {{100000, p2pkh(0xAA)}});
+    const uint256 A = dash_txid(cb1);
+    ASSERT_TRUE(fold->on_replay_block(1, fake_block_hash(1), make_block({cb1})));
+
+    auto main2 = make_linked_block({make_coinbase(2, {{1, p2pkh(0xB1)}}),
+                                    make_spend({{A, 0}}, {{90000, p2pkh(0xC1)}})},
+                                   fake_block_hash(1), 1);
+    auto side2 = make_linked_block({make_coinbase(2, {{1, p2pkh(0xB2)}})},
+                                   fake_block_hash(1), 2);
+    auto main3 = make_linked_block({make_coinbase(3, {{1, p2pkh(0xB3)}})},
+                                   header_identity(main2), 3);
+    const uint256 main2_spend = dash_txid(main2.m_txs[1]);
+
+    FoldLiveController ctl(fold);
+    ctl.set_canonical_hash_fn([&](uint32_t h) -> std::optional<uint256> {
+        if (h == 1) return fake_block_hash(1);
+        if (h == 2) return header_identity(main2);
+        if (h == 3) return header_identity(main3);
+        return std::nullopt;
+    });
+
+    EXPECT_FALSE(ctl.on_block_connected(side2, 2)) << "side-branch body is not folded";
+    EXPECT_EQ(fold->best_height(), 1u);
+    EXPECT_EQ(ctl.gate_drops(), 1u);
+    ASSERT_TRUE(ctl.on_block_connected(main2, 2)) << fold->refusal();
+    ASSERT_TRUE(ctl.on_block_connected(main3, 3)) << fold->refusal();
+    EXPECT_EQ(fold->best_height(), 3u);
+    EXPECT_EQ(fold->best_hash().GetHex(), header_identity(main3).GetHex());
+    ::core::coin::Coin c;
+    EXPECT_FALSE(fold->get_coin(::core::coin::Outpoint(A, 0), c)) << "main2 spent A";
+    EXPECT_TRUE(fold->get_coin(::core::coin::Outpoint(main2_spend, 0), c));
+    EXPECT_FALSE(fold->get_coin(::core::coin::Outpoint(dash_txid(side2.m_txs[0]), 0), c))
+        << "nothing from the side branch";
+}
+
+// The gate also declines a body at a height the header chain does not index
+// (hash lookup returns nullopt), and with the gate off the live fold's
+// prev-hash linkage still refuses a block that does not extend the fold tip.
+TEST(FoldLiveController, GateDeclinesUnindexedHeightAndLinkageRefusesOffTipBlock)
+{
+    TmpDir dir;
+    ReplayUtxoFoldOptions opts;
+    opts.check_prev_linkage = true;
+    auto fold = std::make_shared<ReplayUtxoFold>(opts);
+    ASSERT_TRUE(fold->open(dir.sub("db")));
+    auto cb1 = make_coinbase(1, {{100000, p2pkh(0xAA)}});
+    ASSERT_TRUE(fold->on_replay_block(1, fake_block_hash(1), make_block({cb1})));
+    auto main2 = make_linked_block({make_coinbase(2, {{1, p2pkh(0xB1)}})},
+                                   fake_block_hash(1), 1);
+    auto side2 = make_linked_block({make_coinbase(2, {{1, p2pkh(0xB2)}})},
+                                   fake_block_hash(1), 2);
+    auto main3 = make_linked_block({make_coinbase(3, {{1, p2pkh(0xB3)}})},
+                                   header_identity(main2), 3);
+
+    {   // Gate on, nothing indexed at h=2 yet.
+        FoldLiveController ctl(fold);
+        ctl.set_canonical_hash_fn([](uint32_t h) -> std::optional<uint256> {
+            if (h == 1) return fake_block_hash(1);
+            return std::nullopt;
+        });
+        EXPECT_FALSE(ctl.on_block_connected(main2, 2));
+        EXPECT_EQ(ctl.gate_drops(), 1u);
+        EXPECT_EQ(fold->best_height(), 1u);
+        const auto st = ctl.stats();
+        EXPECT_EQ(st.gate_drops, 1u);
+        EXPECT_EQ(st.last_drop_height, 2u);
+        EXPECT_EQ(st.refusals, 0u) << "a gate drop is not a fold refusal";
+        EXPECT_EQ(st.best_height, 1u);
+    }
+    {   // Gate off: the sibling folds, and linkage then refuses main3.
+        FoldLiveController ctl(fold);
+        ASSERT_TRUE(ctl.on_block_connected(side2, 2)) << fold->refusal();
+        EXPECT_FALSE(ctl.on_block_connected(main3, 3));
+        EXPECT_NE(fold->refusal().find("replay-utxo-prev-mismatch"), std::string::npos)
+            << fold->refusal();
+        EXPECT_EQ(fold->best_height(), 2u) << "never folded onto the other branch";
+        const auto st = ctl.stats();
+        EXPECT_EQ(st.refusals, 1u) << "the refused body is counted";
+        EXPECT_NE(st.last_refusal.find("replay-utxo-prev-mismatch"), std::string::npos)
+            << "stats name the fold's refusal: " << st.last_refusal;
+        EXPECT_EQ(st.gate_drops, 0u);
+        EXPECT_EQ(st.best_height, 2u);
+    }
+}
+
+// The roll-forward cache. Shared fixture: h1 = coin A; on the served chain a2
+// spends A and a3 extends a2; b2 is a competing sibling of a2.
+struct RollForwardRig {
+    TmpDir dir;
+    ReplayUtxoFoldOptions opts;
+    std::shared_ptr<ReplayUtxoFold> fold;
+    BlockType blk1, a2, b2, a3;
+    uint256 A;
+    std::map<uint32_t, uint256> chain;
+    FoldLiveController::HashAtFn canon;
+
+    explicit RollForwardRig(uint32_t undo_window = REPLAY_UTXO_UNDO_WINDOW,
+                            bool linkage = true) {
+        opts.check_prev_linkage = linkage;
+        opts.undo_window = undo_window;
+        fold = std::make_shared<ReplayUtxoFold>(opts);
+        EXPECT_TRUE(fold->open(dir.sub("db")));
+        auto cb1 = make_coinbase(1, {{100000, p2pkh(0xAA)}});
+        A = dash_txid(cb1);
+        blk1 = make_block({cb1});
+        EXPECT_TRUE(fold->on_replay_block(1, fake_block_hash(1), blk1));
+        a2 = make_linked_block({make_coinbase(2, {{1, p2pkh(0xA2)}}),
+                                make_spend({{A, 0}}, {{90000, p2pkh(0xC2)}})},
+                               fake_block_hash(1), 1);
+        b2 = make_linked_block({make_coinbase(2, {{1, p2pkh(0xB2)}})}, fake_block_hash(1), 2);
+        a3 = make_linked_block({make_coinbase(3, {{1, p2pkh(0xA3)}})}, header_identity(a2), 3);
+        chain[1] = fake_block_hash(1);
+        chain[2] = header_identity(a2);
+        canon = [this](uint32_t h) -> std::optional<uint256> {
+            auto it = chain.find(h);
+            if (it == chain.end()) return std::nullopt;
+            return it->second;
+        };
+    }
+};
+
+// A reorg to a sibling and back: reorg to b2, then back to the a2 chain.
+// a2 was delivered before the first reorg and is never delivered again; the
+// cache folds it after the second reorg, and a3 then links on. The final coin
+// set equals a straight a-chain fold. Without the cache the fold stops at h1
+// and refuses a3 as a gap until a restart.
+TEST(FoldLiveController, FlipAndBackRollsForwardWithoutRestart)
+{
+    RollForwardRig r;
+    FoldLiveController ctl(r.fold);
+    ctl.set_canonical_hash_fn(r.canon);
+    ASSERT_TRUE(ctl.on_block_connected(r.a2, 2));
+
+    r.chain[2] = header_identity(r.b2);                  // reorg #1
+    EXPECT_TRUE(ctl.handle_reorg(r.canon));
+    EXPECT_EQ(r.fold->best_height(), 1u);
+    ASSERT_TRUE(ctl.on_block_connected(r.b2, 2));
+    EXPECT_EQ(r.fold->best_hash().GetHex(), header_identity(r.b2).GetHex());
+
+    r.chain[2] = header_identity(r.a2);                  // reorg #2, back
+    r.chain[3] = header_identity(r.a3);
+    EXPECT_TRUE(ctl.handle_reorg(r.canon));
+    EXPECT_EQ(r.fold->best_height(), 2u) << "a2 rolled forward from the cache";
+    ASSERT_TRUE(ctl.on_block_connected(r.a3, 3)) << r.fold->refusal();
+    EXPECT_EQ(r.fold->best_height(), 3u);
+    EXPECT_FALSE(ctl.reorg_stranded());
+
+    TmpDir ref_dir;
+    ReplayUtxoFold ref(r.opts);
+    ASSERT_TRUE(ref.open(ref_dir.sub("db")));
+    ASSERT_TRUE(ref.on_replay_block(1, fake_block_hash(1), r.blk1));
+    ASSERT_TRUE(ref.on_replay_block(2, header_identity(r.a2), r.a2));
+    ASSERT_TRUE(ref.on_replay_block(3, header_identity(r.a3), r.a3));
+    auto got = r.fold->hash_serialized_2();
+    auto want = ref.hash_serialized_2();
+    ASSERT_TRUE(got.has_value());
+    ASSERT_TRUE(want.has_value());
+    EXPECT_EQ(got->hash.GetHex(), want->hash.GetHex())
+        << "flip-and-back must end on exactly the straight a-chain set";
+}
+
+// a3 arrives before a2: refused as a gap and cached; a2 folds and a3 drains.
+TEST(FoldLiveController, OutOfOrderBodiesDrainInOrder)
+{
+    RollForwardRig r;
+    r.chain[3] = header_identity(r.a3);
+    FoldLiveController ctl(r.fold);
+    ctl.set_canonical_hash_fn(r.canon);
+    EXPECT_FALSE(ctl.on_block_connected(r.a3, 3)) << "gap: parent not folded yet";
+    EXPECT_EQ(r.fold->best_height(), 1u);
+    ASSERT_TRUE(ctl.on_block_connected(r.a2, 2)) << r.fold->refusal();
+    EXPECT_EQ(r.fold->best_height(), 3u) << "a3 drained from the cache after a2";
+    EXPECT_EQ(r.fold->best_hash().GetHex(), header_identity(r.a3).GetHex());
+}
+
+// A cached side-branch body is never folded unless the served chain names it.
+TEST(FoldLiveController, DrainNeverFoldsAnUnservedCachedBody)
+{
+    RollForwardRig r;
+    r.chain[3] = header_identity(r.a3);
+    auto s3 = make_linked_block({make_coinbase(3, {{1, p2pkh(0x53)}})},
+                                header_identity(r.a2), 33);
+    FoldLiveController ctl(r.fold);
+    ctl.set_canonical_hash_fn(r.canon);
+    EXPECT_FALSE(ctl.on_block_connected(s3, 3)) << "not the served block at h3";
+    ASSERT_TRUE(ctl.on_block_connected(r.a2, 2));
+    EXPECT_EQ(r.fold->best_height(), 2u) << "s3 is cached but not served";
+    ASSERT_TRUE(ctl.on_block_connected(r.a3, 3));
+    EXPECT_EQ(r.fold->best_hash().GetHex(), header_identity(r.a3).GetHex());
+    ::core::coin::Coin c;
+    EXPECT_FALSE(r.fold->get_coin(::core::coin::Outpoint(dash_txid(s3.m_txs[0]), 0), c));
+}
+
+// The cache is bounded by the undo window. Above the fold tip the heights
+// farthest away go first, so the bodies right after the tip stay.
+TEST(FoldLiveController, RollForwardCacheIsBounded)
+{
+    RollForwardRig r(/*undo_window=*/4);
+    FoldLiveController ctl(r.fold);
+    ctl.set_canonical_hash_fn(r.canon);   // nothing indexed above h2
+    for (uint32_t h = 3; h <= 12; ++h) {
+        auto side = make_linked_block({make_coinbase(h, {{1, p2pkh(0x50)}})},
+                                      fake_block_hash(900 + h), h);
+        EXPECT_FALSE(ctl.on_block_connected(side, h));
+    }
+    EXPECT_EQ(ctl.pending_bodies(), 4u);
+    for (uint32_t h = 3; h <= 6; ++h)
+        EXPECT_TRUE(ctl.pending_at(h)) << "near the fold tip, kept: h=" << h;
+    for (uint32_t h = 7; h <= 12; ++h)
+        EXPECT_FALSE(ctl.pending_at(h)) << "far above the tip, evicted: h=" << h;
+}
+
+// a2 arrives while h2 is not yet served (declined, cached). The served chain
+// then names a2 and a3, but no handle_reorg reaches the controller (a reorg
+// can arrive inside one header batch). a3 is refused as a gap; the drain that
+// runs after the refusal folds the cached a2, then a3.
+TEST(FoldLiveController, DrainAfterARefusedBodyFoldsANowServedParent)
+{
+    RollForwardRig r;
+    r.chain.erase(2);
+    FoldLiveController ctl(r.fold);
+    ctl.set_canonical_hash_fn(r.canon);
+    EXPECT_FALSE(ctl.on_block_connected(r.a2, 2)) << "h2 not served yet";
+    EXPECT_EQ(r.fold->best_height(), 1u);
+    r.chain[2] = header_identity(r.a2);
+    r.chain[3] = header_identity(r.a3);
+    EXPECT_FALSE(ctl.on_block_connected(r.a3, 3)) << "gap at the moment it arrives";
+    EXPECT_EQ(r.fold->best_height(), 3u) << "a2 then a3 drained from the cache";
+}
+
+// The same, triggered by a body the gate declines rather than one the fold
+// refuses: the drain after the decline folds the now-served cached a2.
+TEST(FoldLiveController, DrainAfterADeclinedBodyFoldsANowServedParent)
+{
+    RollForwardRig r;
+    r.chain.erase(2);
+    FoldLiveController ctl(r.fold);
+    ctl.set_canonical_hash_fn(r.canon);
+    EXPECT_FALSE(ctl.on_block_connected(r.a2, 2));
+    r.chain[2] = header_identity(r.a2);
+    auto s2 = make_linked_block({make_coinbase(2, {{1, p2pkh(0x52)}})}, fake_block_hash(1), 52);
+    EXPECT_FALSE(ctl.on_block_connected(s2, 2)) << "a side body: declined";
+    EXPECT_EQ(r.fold->best_height(), 2u) << "the drain after the decline folded a2";
+    EXPECT_EQ(r.fold->best_hash().GetHex(), header_identity(r.a2).GetHex());
+}
+
+// Two blocks deep: a2 a3 -> b2 b3 -> back to a2 a3 a4. Both a-bodies go back
+// to the cache on the first reorg and both drain on the second.
+TEST(FoldLiveController, DeepFlipAndBackRollsForwardWithoutRestart)
+{
+    RollForwardRig r;
+    auto b3 = make_linked_block({make_coinbase(3, {{1, p2pkh(0xB3)}})}, header_identity(r.b2), 3);
+    auto a4 = make_linked_block({make_coinbase(4, {{1, p2pkh(0xA4)}})}, header_identity(r.a3), 4);
+    r.chain[3] = header_identity(r.a3);
+    FoldLiveController ctl(r.fold);
+    ctl.set_canonical_hash_fn(r.canon);
+    ASSERT_TRUE(ctl.on_block_connected(r.a2, 2));
+    ASSERT_TRUE(ctl.on_block_connected(r.a3, 3));
+
+    r.chain[2] = header_identity(r.b2);
+    r.chain[3] = header_identity(b3);
+    EXPECT_TRUE(ctl.handle_reorg(r.canon));
+    ASSERT_TRUE(ctl.on_block_connected(r.b2, 2));
+    ASSERT_TRUE(ctl.on_block_connected(b3, 3));
+    EXPECT_EQ(r.fold->best_hash().GetHex(), header_identity(b3).GetHex());
+
+    r.chain[2] = header_identity(r.a2);
+    r.chain[3] = header_identity(r.a3);
+    r.chain[4] = header_identity(a4);
+    EXPECT_TRUE(ctl.handle_reorg(r.canon));
+    EXPECT_EQ(r.fold->best_height(), 3u) << "a2 and a3 drained from the cache";
+    ASSERT_TRUE(ctl.on_block_connected(a4, 4)) << r.fold->refusal();
+    EXPECT_EQ(r.fold->best_height(), 4u);
+
+    TmpDir ref_dir;
+    ReplayUtxoFold ref(r.opts);
+    ASSERT_TRUE(ref.open(ref_dir.sub("db")));
+    ASSERT_TRUE(ref.on_replay_block(1, fake_block_hash(1), r.blk1));
+    ASSERT_TRUE(ref.on_replay_block(2, header_identity(r.a2), r.a2));
+    ASSERT_TRUE(ref.on_replay_block(3, header_identity(r.a3), r.a3));
+    ASSERT_TRUE(ref.on_replay_block(4, header_identity(a4), a4));
+    auto got = r.fold->hash_serialized_2();
+    auto want = ref.hash_serialized_2();
+    ASSERT_TRUE(got.has_value());
+    ASSERT_TRUE(want.has_value());
+    EXPECT_EQ(got->hash.GetHex(), want->hash.GetHex());
+}
+
+// A body already folded and delivered again (full_block fires on every body
+// that binds) is not cached a second time.
+TEST(FoldLiveController, RedeliveredFoldedBodyIsNotCachedAgain)
+{
+    RollForwardRig r;
+    r.chain[3] = header_identity(r.a3);
+    FoldLiveController ctl(r.fold);
+    ctl.set_canonical_hash_fn(r.canon);
+    ASSERT_TRUE(ctl.on_block_connected(r.a2, 2));
+    ASSERT_TRUE(ctl.on_block_connected(r.a3, 3));
+    EXPECT_EQ(ctl.pending_bodies(), 0u);
+    EXPECT_TRUE(ctl.on_block_connected(r.a2, 2)) << "idempotent ack";
+    EXPECT_EQ(ctl.pending_bodies(), 0u) << "already in the undo ring";
+}
+
+// With the fold tip past the window, a cached body at a height no reorg can
+// reach any more is dropped before the far-above-tip ones.
+TEST(FoldLiveController, RollForwardCacheDropsUnreachableHeightsFirst)
+{
+    RollForwardRig r(/*undo_window=*/4);
+    FoldLiveController ctl(r.fold);
+    ctl.set_canonical_hash_fn(r.canon);
+    auto s2 = make_linked_block({make_coinbase(2, {{1, p2pkh(0x52)}})}, fake_block_hash(1), 52);
+    EXPECT_FALSE(ctl.on_block_connected(s2, 2));
+    r.chain[3] = header_identity(r.a3);
+    ASSERT_TRUE(ctl.on_block_connected(r.a2, 2));
+    ASSERT_TRUE(ctl.on_block_connected(r.a3, 3));
+    uint256 prev = header_identity(r.a3);
+    for (uint32_t h = 4; h <= 7; ++h) {
+        auto b = make_linked_block({make_coinbase(h, {{1, p2pkh(0xD0 + h)}})}, prev, 100 + h);
+        prev = header_identity(b);
+        r.chain[h] = prev;
+        ASSERT_TRUE(ctl.on_block_connected(b, h)) << r.fold->refusal();
+    }
+    EXPECT_EQ(r.fold->best_height(), 7u);
+    EXPECT_TRUE(ctl.pending_at(2)) << "no eviction forced yet";
+    for (uint32_t h = 9; h <= 12; ++h) {
+        auto side = make_linked_block({make_coinbase(h, {{1, p2pkh(0x50)}})},
+                                      fake_block_hash(900 + h), h);
+        EXPECT_FALSE(ctl.on_block_connected(side, h));
+    }
+    EXPECT_EQ(ctl.pending_bodies(), 4u);
+    EXPECT_FALSE(ctl.pending_at(2)) << "h2 <= tip - window: unreachable, dropped first";
+    EXPECT_TRUE(ctl.pending_at(12)) << "kept: the unreachable body went instead";
+}
+
+// The tip body is evicted from a full cache on arrival, is folded anyway, and
+// is still kept as the undo body, so a later reorg undoes it.
+TEST(FoldLiveController, TipBodyEvictedOnArrivalIsStillRetainedForUndo)
+{
+    RollForwardRig r(/*undo_window=*/2);
+    FoldLiveController ctl(r.fold);
+    ctl.set_canonical_hash_fn(r.canon);
+    r.chain.erase(2);                                         // h2 not served yet
+    for (uint32_t nonce : {71u, 72u}) {                      // two unserved h2 siblings
+        auto side2 = make_linked_block({make_coinbase(2, {{1, p2pkh(0x71)}})},
+                                       fake_block_hash(1), nonce);
+        EXPECT_FALSE(ctl.on_block_connected(side2, 2));
+    }
+    EXPECT_EQ(ctl.pending_bodies(), 2u);
+    r.chain[2] = header_identity(r.a2);
+    // a2 joins the full h2 level, the only level above the tip: the whole level
+    // is evicted on arrival, a2 included, and a2 is folded anyway.
+    ASSERT_TRUE(ctl.on_block_connected(r.a2, 2)) << r.fold->refusal();
+    EXPECT_FALSE(ctl.pending_at(2)) << "a2's level was evicted on arrival";
+    EXPECT_EQ(r.fold->best_height(), 2u);
+    r.chain[2] = fake_block_hash(0xBEEF);
+    EXPECT_TRUE(ctl.handle_reorg(r.canon));
+    EXPECT_FALSE(ctl.reorg_stranded()) << "a2 was still retained for undo";
+    EXPECT_EQ(r.fold->best_height(), 1u);
+    ::core::coin::Coin c;
+    EXPECT_TRUE(r.fold->get_coin(::core::coin::Outpoint(r.A, 0), c));
+}
+
+// Without a served-chain function nothing drains: a parent link alone cannot
+// tell the served chain from a body a reorg just moved back. a2 is folded,
+// a reorg to b2 moves it back into the cache, and b3 then arrives: the
+// orphaned a2 still links onto h1 but must not be folded.
+TEST(FoldLiveController, NoDrainWithoutAServedChainFunction)
+{
+    RollForwardRig r;
+    auto b3 = make_linked_block({make_coinbase(3, {{1, p2pkh(0xB3)}})}, header_identity(r.b2), 3);
+    FoldLiveController ctl(r.fold);                        // no served-chain fn
+    ASSERT_TRUE(ctl.on_block_connected(r.a2, 2));
+    r.chain[2] = header_identity(r.b2);
+    EXPECT_TRUE(ctl.handle_reorg(r.canon));
+    EXPECT_EQ(r.fold->best_height(), 1u);
+    EXPECT_FALSE(ctl.on_block_connected(b3, 3)) << "gap: b2 not here yet";
+    EXPECT_EQ(r.fold->best_height(), 1u) << "the moved-back a2 must not fold";
+    ::core::coin::Coin c;
+    EXPECT_TRUE(r.fold->get_coin(::core::coin::Outpoint(r.A, 0), c)) << "A unspent";
+}
+
+// Every drain step is gated, not only the first: a2 (served) and s3 (not
+// served, but linking onto a2) are both cached; the drain folds a2 and stops.
+TEST(FoldLiveController, EveryDrainStepIsGatedByTheServedChain)
+{
+    RollForwardRig r;
+    r.chain.erase(2);
+    auto s3 = make_linked_block({make_coinbase(3, {{1, p2pkh(0x53)}})},
+                                header_identity(r.a2), 33);
+    FoldLiveController ctl(r.fold);
+    ctl.set_canonical_hash_fn(r.canon);
+    EXPECT_FALSE(ctl.on_block_connected(r.a2, 2)) << "h2 not served yet";
+    EXPECT_FALSE(ctl.on_block_connected(s3, 3)) << "h3 not served yet";
+    r.chain[2] = header_identity(r.a2);
+    r.chain[3] = header_identity(r.a3);
+    auto x9 = make_linked_block({make_coinbase(9, {{1, p2pkh(0x99)}})}, fake_block_hash(909), 9);
+    EXPECT_FALSE(ctl.on_block_connected(x9, 9)) << "any body triggers the drain";
+    EXPECT_EQ(r.fold->best_height(), 2u) << "a2 drained; s3 is not the served h3";
+    ::core::coin::Coin c;
+    EXPECT_FALSE(r.fold->get_coin(::core::coin::Outpoint(dash_txid(s3.m_txs[0]), 0), c));
+}
+
+// The drain checks the parent link itself: with the fold's own linkage check
+// off, a served-chain body whose parent is not the fold tip is still not
+// folded.
+TEST(FoldLiveController, DrainChecksTheParentLinkEvenWithFoldLinkageOff)
+{
+    RollForwardRig r(REPLAY_UTXO_UNDO_WINDOW, /*linkage=*/false);
+    auto z2 = make_linked_block({make_coinbase(2, {{1, p2pkh(0x22)}})}, fake_block_hash(77), 22);
+    r.chain.erase(2);
+    FoldLiveController ctl(r.fold);
+    ctl.set_canonical_hash_fn(r.canon);
+    EXPECT_FALSE(ctl.on_block_connected(z2, 2)) << "h2 not served yet";
+    r.chain[2] = header_identity(z2);
+    auto x9 = make_linked_block({make_coinbase(9, {{1, p2pkh(0x99)}})}, fake_block_hash(909), 9);
+    EXPECT_FALSE(ctl.on_block_connected(x9, 9));
+    EXPECT_EQ(r.fold->best_height(), 1u) << "z2 does not link onto the fold tip";
+}
+
+// Forward progress first: a full cache of unserved bodies at the fold tip's
+// height must not push out the body right after the tip.
+TEST(FoldLiveController, EvictionKeepsTheBodiesAfterTheTip)
+{
+    RollForwardRig r(/*undo_window=*/4);
+    r.chain[3] = header_identity(r.a3);
+    FoldLiveController ctl(r.fold);
+    ctl.set_canonical_hash_fn(r.canon);
+    for (uint32_t nonce = 1; nonce <= 4; ++nonce) {        // four unserved h1 bodies
+        auto side1 = make_linked_block({make_coinbase(1, {{1, p2pkh(0x61)}})},
+                                       fake_block_hash(0), 60 + nonce);
+        EXPECT_FALSE(ctl.on_block_connected(side1, 1));
+    }
+    EXPECT_EQ(ctl.pending_bodies(), 4u);
+    EXPECT_FALSE(ctl.on_block_connected(r.a3, 3)) << "gap: a2 not here yet";
+    EXPECT_TRUE(ctl.pending_at(3)) << "a3 kept; the at-tip level went instead";
+    EXPECT_FALSE(ctl.pending_at(1));
+    ASSERT_TRUE(ctl.on_block_connected(r.a2, 2)) << r.fold->refusal();
+    EXPECT_EQ(r.fold->best_height(), 3u) << "a3 drained after a2";
+}
+
+// main_dash builds the live fold with prev-hash linkage on and hands its
+// controller the served-chain hash function.
+TEST(FoldLiveController, MainWiresLinkageAndServedChainGate)
+{
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream buf;
+    buf << in.rdbuf();
+    // Strip /* */ blocks, then // line comments, so commented-out wiring
+    // never satisfies the pin.
+    std::string src = buf.str(), nob;
+    for (std::size_t i = 0; i < src.size();) {
+        if (src.compare(i, 2, "/*") == 0) {
+            const auto e = src.find("*/", i + 2);
+            i = (e == std::string::npos) ? src.size() : e + 2;
+            continue;
+        }
+        nob += src[i++];
+    }
+    std::string code;
+    std::istringstream lines(nob);
+    for (std::string line; std::getline(lines, line);) {
+        const auto c = line.find("//");
+        code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    const auto ctor = code.find("fold_live = std::make_shared<dash::coin::replay::ReplayUtxoFold>(");
+    ASSERT_NE(ctor, std::string::npos);
+    const auto opts_set = code.rfind("live_opts.check_prev_linkage = true;", ctor);
+    ASSERT_NE(opts_set, std::string::npos) << "live fold built without prev linkage";
+    EXPECT_LT(ctor - opts_set, 400u);
+    EXPECT_EQ(code.substr(opts_set, ctor - opts_set).find("check_prev_linkage = false"),
+              std::string::npos) << "prev linkage switched off again before the constructor";
+    const std::string want_ctor =
+        "fold_live = std::make_shared<dash::coin::replay::ReplayUtxoFold>(live_opts)";
+    EXPECT_EQ(code.compare(ctor, want_ctor.size(), want_ctor), 0)
+        << code.substr(ctor, want_ctor.size() + 8);
+    // The gate is set inside the live-feed wiring block, before the
+    // block_connected subscription that feeds the controller.
+    const auto wire = code.find("if (fold_live_ctl) {");
+    ASSERT_NE(wire, std::string::npos);
+    const auto ctl_bind = code.find("auto ctl = fold_live_ctl;", wire);
+    ASSERT_NE(ctl_bind, std::string::npos);
+    EXPECT_LT(ctl_bind - wire, 80u) << "the wiring block binds the controller first";
+    const auto gate = code.find("ctl->set_canonical_hash_fn(hash_at);", wire);
+    const auto sub = code.find("coin_state.block_connected.subscribe(", wire);
+    ASSERT_NE(gate, std::string::npos) << "live controller not given the served-chain hash function";
+    ASSERT_NE(sub, std::string::npos);
+    EXPECT_LT(gate, sub) << "gate must be set before the feed subscription";
 }
 
 // UNDO fail-closed: a reorg deeper than the retained body window cannot roll

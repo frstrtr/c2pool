@@ -33,6 +33,7 @@
 #include <impl/dash/coin/governance_store.hpp>   // GovernanceStore (daemonless superblock)
 #include <impl/dash/coin/govsync_status.hpp>     // GovSyncStatus (R5 completeness determination)
 #include <impl/dash/coin/governance_object.hpp>  // parse_superblock_trigger, govvote_signature_hash
+#include <impl/dash/coin/trigger_rate_check.hpp> // TriggerRateLimiter (per-masternode trigger rate)
 #include <impl/dash/coin/superblock.hpp>         // resolve_superblock_payments (tri-state verdict, R6/C5 cross-check)
 #include <impl/dash/coin/deployment_status.hpp>  // V24State (R6 v24-strict payment matching)
 #include <impl/dash/coin/vendor/masternode_payments.hpp> // C5: GetBlockTxOutsForPayee (MN-derived block value)
@@ -44,10 +45,14 @@
 #include <impl/dash/coin/vendor/smldiff.hpp>     // vendor::CSimplifiedMNListDiff + apply_diff
 #include <impl/dash/coin/vendor/quorum_tail.hpp> // vendor::parse_quorum_tail
 #include <impl/dash/coin/vendor/cbtx.hpp>        // vendor::parse_cbtx (bestCL*/creditPool seed)
+#include <impl/dash/coin/tip_sml_auth.hpp>       // tip diff cbTx proof + SmlAuthMode + TipHeaderLookup
+#include <impl/dash/coin/tip_mnlist_ask_book.hpp> // TipDiffContext (solicited / unsolicited)
+#include <impl/dash/coin/quorum_root.hpp>        // compute_merkle_root_quorums (tip diff root check)
 #include <impl/dash/coin/credit_pool.hpp>        // CreditPool (independent per-block accrual, E2)
 #include <impl/dash/coin/subsidy.hpp>            // compute_dash_platform_reward_post_v20_mn_rr
 #include <impl/dash/coin/block_producer.hpp>     // block_body_binds_to_header (E2 finding A body↔header bind)
 #include <impl/dash/coin/islock_verify.hpp>      // IslockVerifyResult (isdlock verifier seam)
+#include <impl/dash/coin/islock_persist.hpp>     // IslockFile, plan_islock_restore (lock file)
 #include <impl/dash/crypto/hash_x11.hpp>         // dash::crypto::hash_x11 (block identity for the seed)
 
 #include <core/uint256.hpp>
@@ -57,8 +62,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstdint>
 #include <ctime>
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <iterator>
@@ -182,10 +189,15 @@ public:
     /// `min_quorum` is chainparams nGovernanceMinQuorum for the funding
     /// threshold (DASH_GOV_MIN_QUORUM_MAINNET / _TESTNET). Until this is set,
     /// min_quorum stays 0 => governance_funding_threshold() yields 0 => the
-    /// tally can never trigger (fail closed).
-    void set_gov_params(bool testnet, int min_quorum) {
+    /// tally can never trigger (fail closed). `testnet` / `regtest` also select
+    /// the network's superblock start block and cycle for trigger height
+    /// admission (dash_superblock_start_block / dash_superblock_cycle; DASH
+    /// rides the testnet identity for --regtest, so regtest is passed apart).
+    void set_gov_params(bool testnet, int min_quorum, bool regtest = false) {
         m_gov_testnet = testnet;
         m_gov_min_quorum = min_quorum;
+        m_gov_sb_start_block = dash_superblock_start_block(testnet, regtest);
+        m_gov_sb_cycle = dash_superblock_cycle(testnet, regtest);
         reseed_funding_threshold();
     }
 
@@ -321,9 +333,10 @@ public:
     // Models dashcore CMasternodeSync's governance-phase completion (peer
     // coverage + time-quiescence) — the "is governance synced" gate the
     // NodeCoinState superblock guard consults via set_superblock_sync_complete_fn.
-    // Fed from the SAME reception path as the GovernanceStore (on_govobject /
-    // on_govvote re-arm quiescence) plus note_govsync_requested from the govsync
-    // send site. gov_sync_complete() is the production predicate main_dash wires.
+    // Fed from the SAME reception path as the GovernanceStore (a trigger stored
+    // or a vote the store kept re-arms quiescence) plus note_govsync_requested
+    // from the govsync send site and the first note_govsync_answered after
+    // it. gov_sync_complete() is the production predicate main_dash wires.
 
     /// Completeness tunables (main_dash sets these from the deployment; a
     /// single-peer deployment leaves min_peers unmet => permanently INCOMPLETE
@@ -434,6 +447,7 @@ public:
         std::vector<uint8_t> vch_sig;
         uint256              sig_hash;           // govobject_signature_hash
         std::string          peer_key;           // delivering session
+        int64_t              time{0};            // nTime: creation time (trigger rate check)
     };
     void set_object_verifier(std::function<GovSigCheck(const GovObjectContext&)> fn) {
         m_object_check = std::move(fn);
@@ -456,11 +470,10 @@ public:
         // An object we already processed (stored, history, proposal, rejected)
         // is not news: it must not re-arm R5 quiescence (MED-3).
         if (m_objects_seen.count(o.object_hash)) return;
-        // R5: ANY NEW object arrival (trigger, proposal, or malformed) proves
-        // the peer is still streaming its set — re-arm the quiescence window
-        // BEFORE the type filter, so a stream of proposals still keeps us
-        // "mid-sync".
-        m_gov_sync_status.note_object_arrival(m_now_fn());
+        // R5: a NEW object is counted here; quiescence re-arms only once a
+        // trigger is verified and stored (admit_verified_trigger), as dashcore
+        // bumps only for an object it accepted (governance.cpp:372).
+        m_gov_sync_status.note_object_arrival();
         if (o.object_type == GOVERNANCE_OBJECT_PROPOSAL) {
             note_object_seen(o.object_hash);
             note_proposal(o.object_hash);
@@ -507,9 +520,10 @@ public:
             ++m_gov_votes_memo_hits;
             return;
         }
-        // R5: ANY NEW vote arrival re-arms the quiescence window (mid-sync
-        // signal), BEFORE the signal/outcome/known-trigger filters below.
-        m_gov_sync_status.note_vote_arrival(m_now_fn());
+        // R5: a NEW vote is counted here; quiescence re-arms only once it is
+        // verified and kept by the store (tally_vote), as dashcore bumps only
+        // after a successful ProcessVote (net_governance.cpp:246).
+        m_gov_sync_status.note_vote_arrival();
         if (v.signal != VOTE_SIGNAL_FUNDING) {                  // only the superblock tally axis
             note_vote_seen(v.vote_id);
             return;
@@ -540,6 +554,11 @@ public:
     /// Observability (EMBED-STATUS / tests).
     uint64_t gov_triggers_seen() const      { return m_gov_triggers_seen; }
     uint64_t gov_triggers_rejected() const  { return m_gov_triggers_rejected; }
+    /// Triggers not admitted for their event height (admit_trigger_height).
+    uint64_t gov_triggers_height_refused() const { return m_gov_triggers_height_refused; }
+    /// Triggers not admitted by the per-masternode rate check (admit_trigger_rate).
+    uint64_t gov_triggers_rate_refused() const { return m_gov_triggers_rate_refused; }
+    const TriggerRateLimiter& gov_trigger_rate() const { return m_trigger_rate; }
     uint64_t gov_votes_memo_hits() const    { return m_gov_votes_memo_hits; }
     uint64_t gov_orphans_dropped() const    { return m_orphan_dropped; }
     uint64_t gov_c5_unverified() const      { return m_c5_unverified; }
@@ -790,6 +809,155 @@ public:
             diag::mn_source_from_name(m_mn_source));
     }
 
+    // ── Tip mnlistdiff authentication (tip_sml_auth.hpp) ──────────────────
+
+    /// The best-chain header lookup a tip diff's cbTx is proven against.
+    /// Must return Held with the header's merkle root ONLY when `block_hash`
+    /// is the best-chain header at `height`; NotYetHeld when the best-chain
+    /// header height is below `height`; NotOnBestChain otherwise. Unset (KAT
+    /// and RPC postures): on_mnlistdiff behaves as it did before this hook.
+    void set_tip_header_root_fn(TipHeaderLookupFn fn) {
+        m_tip_header_root_fn = std::move(fn);
+    }
+
+    /// The hash of the best-chain header tip (main_dash: HeaderChain::tip()).
+    /// The NotNewer rule reads it where it lifts the rule only for a diff we
+    /// asked for whose target is that tip (see tip_diff_not_newer). Unset, or
+    /// a null hash returned: no diff counts as a diff for the header tip, so
+    /// nothing is lifted there.
+    void set_best_header_tip_fn(std::function<uint256()> fn) {
+        m_best_header_tip_fn = std::move(fn);
+    }
+
+    /// Strict (default) or Shadow — see on_mnlistdiff and tip_sml_auth.hpp.
+    void set_sml_auth_mode(SmlAuthMode mode) { m_sml_auth_mode = mode; }
+    SmlAuthMode sml_auth_mode() const { return m_sml_auth_mode; }
+
+    /// True when tip diffs are applied only after the Strict checks pass
+    /// (lookup wired and mode Strict). main_dash reads it so the request
+    /// tracker follows applied state only.
+    bool sml_auth_strict_active() const {
+        return static_cast<bool>(m_tip_header_root_fn)
+               && m_sml_auth_mode == SmlAuthMode::Strict;
+    }
+
+    /// Source of the context of the diff being handled: the peer that sent
+    /// it and whether we asked that peer for that target (main_dash points
+    /// this at CoinClient::current_tip_diff_context). Unset: every diff is
+    /// treated as solicited.
+    void set_tip_diff_context_fn(std::function<TipDiffContext()> fn) {
+        m_tip_diff_context_fn = std::move(fn);
+    }
+
+    /// The re-ask after a solicited tip diff refusal (refuse_tip_diff), with
+    /// the key of the peer whose reply was refused. main_dash points this at
+    /// CoinClient::send_getmnlistd_reask_refused, which strikes that peer.
+    /// Unset: the refusal re-ask goes to m_on_sml_rerequest (no peer key).
+    void set_on_tip_refusal_reask(
+        std::function<void(const uint256& base, const uint256& target,
+                           const std::string& refused_peer)> fn) {
+        m_on_tip_refusal_reask = std::move(fn);
+    }
+
+    /// A parked diff older than this is dropped by on_header_tip_changed.
+    static constexpr int64_t kParkedTipDiffMaxAgeSec = 600;
+    /// Solicited re-asks per header tip (the re-ask budget). The re-ask that
+    /// uses the last of it also asks once for a full list, unless it is
+    /// itself a full list ask for a held block off the best chain. Refilled
+    /// by every on_header_tip_changed() and by every applied diff that moves
+    /// the SML to another block (a diff for the held block is a no-op and
+    /// does not).
+    static constexpr uint32_t kTipDiffRefusalsBeforeResync = 3;
+
+    /// Counters of the tip diff checks. Strict counters move only in Strict
+    /// mode, shadow_* only in Shadow mode, asks_* in any mode.
+    struct TipDiffAuthCounters {
+        // Strict.
+        uint64_t proven{0};                       // cbTx proven against a held best-chain header
+        uint64_t refused_unproven{0};             // cbTx shape or merkle proof failed
+        uint64_t refused_not_on_best_chain{0};    // block is not the best-chain header at its height
+        uint64_t refused_mn_root{0};              // rebuilt SML root != cbTx.merkleRootMNList
+        uint64_t refused_quorum_root{0};          // rebuilt quorum root != cbTx.merkleRootQuorums
+        uint64_t refused_tail{0};                 // quorum tail does not parse
+        uint64_t refused_not_newer{0};            // proven height <= held height, or held height unknown (tip_diff_not_newer)
+        uint64_t refused_unsolicited{0};          // refusals (any reason) of diffs we did not ask for
+        uint64_t parked{0};                       // solicited diffs parked (header not held yet)
+        uint64_t park_superseded{0};              // an unexpired parked diff replaced by one at the same or a higher height
+        uint64_t park_declined_lower{0};          // solicited diffs not parked: below the unexpired parked diff
+        uint64_t park_retries{0};                 // parked diffs retried on a header tip change
+        uint64_t parked_expired{0};               // parked diffs dropped for age (on retry, or when a new diff takes the slot)
+        uint64_t dropped_unsolicited_not_held{0}; // unsolicited diffs whose header is not held yet
+        uint64_t solicited_rerequests{0};         // re-asks after a solicited refusal (budgeted)
+        uint64_t refusal_full_resyncs{0};         // full resyncs when the re-ask budget runs out
+        uint64_t refused_no_budget{0};            // solicited refusals with the budget at 0 (no re-ask)
+        uint64_t noop_target_held{0};             // proven diffs for the block the SML is current at, any base (no-op)
+        uint64_t copies{0};                       // diffs rebuilt on copies of the SML and the quorum set
+        // Tip asks (next_tip_ask and the re-asks), any mode.
+        uint64_t asks_skipped_above_tip{0};       // not sent: the held block is above the header tip
+        uint64_t asks_full_off_best_chain{0};     // full list asked: the held block is off the best chain
+        uint64_t asks_full_held_back{0};          // not sent: such a full list ask is still outstanding
+        // Shadow.
+        uint64_t shadow_checked{0};
+        uint64_t shadow_would_refuse_proof{0};
+        uint64_t shadow_would_park{0};
+        uint64_t shadow_would_refuse_not_best{0};
+        uint64_t shadow_would_refuse_not_newer{0};
+        uint64_t shadow_mn_root_mismatch{0};
+        uint64_t shadow_quorum_root_mismatch{0};
+        uint64_t shadow_unsolicited{0};
+    };
+    const TipDiffAuthCounters& tip_diff_auth_counters() const { return m_tip_auth; }
+
+    /// Solicited re-asks left for the current header tip (0..K), and whether
+    /// its one full resync was used.
+    uint32_t tip_reask_budget() const { return m_tip_reask_budget; }
+    bool     tip_resync_spent() const { return m_tip_resync_spent; }
+
+    /// A full list asked because the held block is off the best chain is
+    /// outstanding for this long, or until a diff moves the SML to another
+    /// block. While it is, next_tip_ask() sends nothing, and a timeout re-ask
+    /// is sent only for the target of that ask. A clock that reads earlier
+    /// than the start of the hold (stepped back) ends it.
+    static constexpr int64_t kTipFullAskHoldSec = 30;
+
+    /// The rule for the base of a tip getmnlistd (tip_sml_auth.hpp
+    /// plan_tip_ask) on the state held now. Reads only.
+    ///   * nothing held: Full (ZERO base), the cold path;
+    ///   * the held block is above the header tip (the lookup of the held
+    ///     block at the held height returns NotYetHeld): Skip;
+    ///   * another header is at the held height (NotOnBestChain): Full;
+    ///   * the held block is the best-chain header at its height, or the
+    ///     lookup is unset, or the held height is not paired: Incremental
+    ///     from the held block.
+    TipAskPlan plan_tip_ask() const {
+        return dash::coin::plan_tip_ask(m_state.sml_current_hash(), held_block_status());
+    }
+
+    /// The plan for the getmnlistd main_dash sends at a handshake and on a
+    /// header tip change, for the target `tip`; the caller sends
+    /// getmnlistd(plan.base, tip) unless the plan is Skip: to the primary
+    /// and, for an Incremental plan on a header tip change at the live tip,
+    /// to a second peer (send_getmnlistd_second sends nothing for the ZERO
+    /// base of a Full plan, so a Full ask goes to the primary only). It is
+    /// plan_tip_ask() with one bound: a Full plan for a held block off the
+    /// best chain is returned once and then turns into Skip while that ask
+    /// is outstanding (kTipFullAskHoldSec).
+    TipAskPlan next_tip_ask(const uint256& tip) {
+        return take_tip_ask(TipAskPath::Tip, tip);
+    }
+
+    /// Whether a full list ask for a held block off the best chain is
+    /// outstanding.
+    bool tip_full_ask_outstanding() const {
+        return tip_full_ask_outstanding_at(m_now_fn());
+    }
+
+    /// Whether a diff is parked waiting for its header, and at which height.
+    bool has_parked_tip_diff() const { return m_parked_tip_diff.has_value(); }
+    uint32_t parked_tip_diff_height() const {
+        return m_parked_tip_diff ? m_parked_tip_diff->height : 0;
+    }
+
     /// Reception path (mnlistdiff, SML axis — DAEMONLESS CCbTx source): apply a
     /// raw deterministic-MN-list diff off the live coin-P2P feed. This is the
     /// consensus-commitment counterpart to on_mn_list_update (which drives the
@@ -805,8 +973,83 @@ public:
     /// next block's connect. Whether requesting mnlistdiff(base, TIP) leaves the
     /// SML at exactly the state dashd commits for TIP+1 is the #1 item the live
     /// byte-parity KAT against a running dashd must confirm; do not assume.
+    ///
+    /// TIP DIFF AUTHENTICATION (tip_sml_auth.hpp). With the header lookup
+    /// unset (set_tip_header_root_fn) the diff is handled as it always was.
+    /// With it set:
+    ///   * Strict (default): the cbTx is proven against the best-chain header
+    ///     at its own height before anything changes; the diff is applied to
+    ///     copies of the SML and quorum set, and the copies replace the live
+    ///     state only when their roots equal the cbTx roots. A diff whose
+    ///     header is not held yet is parked (solicited only) and retried by
+    ///     on_header_tip_changed(). A refused diff changes no state; only a
+    ///     solicited refusal asks again (see refuse_tip_diff).
+    ///   * Shadow: the diff is handled as without the lookup; every check runs
+    ///     on copies beside it and is counted (shadow_check_tip_diff).
     void on_mnlistdiff(const vendor::CSimplifiedMNListDiff& diff) {
         check_tip_body_overdue();
+        // Unset context source = every diff counts as solicited.
+        TipDiffContext ctx{std::string(), true};
+        if (m_tip_header_root_fn && m_tip_diff_context_fn)
+            ctx = m_tip_diff_context_fn();
+        // Shadow: whether the diff passed every Strict proof check (cbTx
+        // proven against the best-chain header, rebuilt roots equal to the
+        // cbTx roots). Read only by the ZERO-base height test below.
+        bool shadow_proven = false;
+        if (m_tip_header_root_fn && m_sml_auth_mode == SmlAuthMode::Shadow)
+            shadow_proven = shadow_check_tip_diff(diff, ctx);
+        apply_tip_mnlistdiff(diff, ctx, std::nullopt, shadow_proven);
+    }
+
+    /// The best-chain header tip moved. Every call first refills the solicited
+    /// re-ask budget (kTipDiffRefusalsBeforeResync re-asks + one full resync
+    /// per header tip). Then a diff parked because its header was not held
+    /// yet is retried through the same checks: Held -> the full path;
+    /// NotOnBestChain -> refused like any other; still NotYetHeld -> parked
+    /// again with its original time. A parked diff older than
+    /// kParkedTipDiffMaxAgeSec is dropped without being applied. main_dash
+    /// calls this from the header-chain tip-changed callback.
+    void on_header_tip_changed() {
+        refill_tip_reask_budget();   // every header tip change, parked diff or not
+        if (!m_parked_tip_diff) return;
+        const int64_t now = m_now_fn();
+        if (now - m_parked_tip_diff->parked_at > kParkedTipDiffMaxAgeSec) {
+            ++m_tip_auth.parked_expired;
+            LOG_INFO << "[SML] parked tip diff dropped: older than "
+                     << kParkedTipDiffMaxAgeSec << " s (h="
+                     << m_parked_tip_diff->height << " ..."
+                     << discriminating_hash_tail(m_parked_tip_diff->diff.blockHash)
+                     << ")";
+            m_parked_tip_diff.reset();
+            return;
+        }
+        if (!sml_auth_strict_active()) {   // mode or lookup changed since parking
+            m_parked_tip_diff.reset();
+            return;
+        }
+        ParkedTipDiff p = std::move(*m_parked_tip_diff);
+        m_parked_tip_diff.reset();
+        ++m_tip_auth.park_retries;
+        apply_tip_mnlistdiff(p.diff, p.ctx, p.parked_at);
+    }
+
+private:
+    /// The tip diff path. `parked_at` is set when the diff comes out of the
+    /// park slot (its original park time). `shadow_proven` is the result of
+    /// shadow_check_tip_diff for this diff (Shadow only; false otherwise).
+    void apply_tip_mnlistdiff(const vendor::CSimplifiedMNListDiff& diff,
+                              const TipDiffContext& ctx,
+                              std::optional<int64_t> parked_at,
+                              bool shadow_proven = false) {
+        // Strict: prove the cbTx against the best-chain header at its own
+        // height before any state is read for change. nullopt = parked,
+        // dropped or refused (already counted and logged).
+        const bool strict = sml_auth_strict_active();
+        std::optional<vendor::CCbTx> proven;
+        if (strict) {
+            proven = prove_tip_cbtx(diff, ctx, parked_at);
+            if (!proven) return;
+        }
         // E2 credit-pool persist locals: set when the diff's cbTx re-anchors the
         // pool, flushed (aligned with the SML persist) at the bottom so a restart
         // resumes the credit pool at the SAME tip as SMLDb/QuorumDb.
@@ -824,7 +1067,14 @@ public:
         // base): only a full snapshot re-seeds us, so a skipped-delta wipe cannot
         // be papered over by a later clean incremental. Reject + keep prior state.
         const uint256 have_at = m_state.sml_current_hash();
-        if (!diff.baseBlockHash.IsNull() && diff.baseBlockHash != have_at) {
+        // Strict: a proven diff for the block the SML is already current at
+        // is the no-op below whatever its base (ZERO, have_at or another
+        // block): nothing is applied, persisted or notified, and the re-ask
+        // budget is not refilled.
+        const bool strict_target_held =
+            strict && !have_at.IsNull() && diff.blockHash == have_at;
+        if (strict_target_held
+            || (!diff.baseBlockHash.IsNull() && diff.baseBlockHash != have_at)) {
             // ── TARGET-ALREADY-HELD CARVE-OUT (reseed-wedge, soak-found) ──
             // A getmnlistd(base=B, target=T) reply that lands AFTER the SML
             // already advanced to T (a raced/duplicate reply: another diff
@@ -859,6 +1109,7 @@ public:
             // DOWN until the authoritative on_mn_list_update lands — the
             // carve-out unwedges the latch, it cannot mint a guessed payee.
             if (diff.blockHash == have_at) {
+                if (strict) ++m_tip_auth.noop_target_held;
                 if (m_mn_needs_reseed) {
                     m_mn_needs_reseed = false;
                     m_state.set_mn_needs_reseed(false);
@@ -894,6 +1145,29 @@ public:
             return;
         }
 
+        // Strict, NotNewer: while the block the SML is current at is still
+        // the best-chain header at the held height, a proven diff whose cbTx
+        // height is not above the held height is refused (counted and
+        // logged; no re-ask, no strike, no park), any base. It runs before
+        // the quorum tail and before any copy, so the only diffs rebuilt on
+        // copies are above the held height. When another header is the
+        // best-chain header at the held height the rule does not apply: the
+        // proven diff from the held base, or a ZERO-base snapshot, goes
+        // through the remaining checks. When the best chain does not reach
+        // the held height (a switch to a lower tip, or a warm restart before
+        // the headers catch up), or the held height is unknown (a warm
+        // restore with height 0), only a diff we asked for whose target is
+        // the best-chain header tip is exempt; every other diff is refused
+        // (see tip_diff_not_newer).
+        if (strict && tip_diff_not_newer(*proven, have_at, ctx.solicited, diff.blockHash)) {
+            refuse_tip_diff(diff, ctx, TipRefusal::NotNewer,
+                            "h=" + std::to_string(proven->nHeight)
+                                + (m_sml_height_paired
+                                       ? " <= held h=" + std::to_string(m_sml_current_height)
+                                       : std::string(", held height unknown")));
+            return;
+        }
+
         // #814 review R1 hardening (BLOCK-LOSING without it): a ZERO-base diff
         // REPLACES the whole SML/quorum/credit-pool state — so while we HOLD
         // state, only a genuine FORWARD tip-resync may do that. A stale
@@ -907,7 +1181,11 @@ public:
         // we hold state is equally rejected (cannot prove freshness = fail
         // closed). Cold (have_at ZERO — first sync or post-reorg/heal wipe)
         // stays permissive: that IS the resync this guard must not block.
-        if (diff.baseBlockHash.IsNull() && !have_at.IsNull()) {
+        //
+        // Strict uses the NotNewer rule above instead, which has the
+        // best-chain condition; this check runs in Shadow and with the lookup
+        // unset.
+        if (diff.baseBlockHash.IsNull() && !have_at.IsNull() && !strict) {
             std::optional<uint32_t> snap_h;
             if (diff.cbTx.type == 5 && !diff.cbTx.extra_payload.empty()) {
                 vendor::CCbTx probe;
@@ -915,7 +1193,18 @@ public:
                     && probe.nHeight > 0)
                     snap_h = static_cast<uint32_t>(probe.nHeight);
             }
-            if (!snap_h || *snap_h <= m_sml_current_height) {
+            // Shadow, held block off the best chain: the full list asked
+            // for it (plan_tip_ask) is at a height that may be at or below
+            // the held height. The height test is skipped only when both
+            // hold: another header is at the held height (NotOnBestChain),
+            // and this snapshot passed every Strict proof check in
+            // shadow_check_tip_diff. In every other case (the held block on
+            // the best chain, above the header tip, the lookup unset, or a
+            // snapshot that is not proven) the test runs as before.
+            const bool held_off_chain =
+                held_block_status() == TipHeaderLookup::Status::NotOnBestChain;
+            const bool heal_off_chain = held_off_chain && shadow_proven;
+            if (!snap_h || (!heal_off_chain && *snap_h <= m_sml_current_height)) {
                 LOG_WARNING << "[SML] REJECT ZERO-base snapshot @ "
                             << diff.blockHash.GetHex().substr(0, 16)
                             << " (h=" << (snap_h ? static_cast<int64_t>(*snap_h) : -1)
@@ -938,6 +1227,15 @@ public:
         // this diff's SML — we are discarding it and re-syncing from zero.
         vendor::QuorumTail qt;
         if (!vendor::parse_quorum_tail(diff.quorum_tail, qt)) {
+            if (strict) {
+                // Strict: a tail that does not parse is a refusal like any
+                // other. Nothing was applied, so there is nothing to wipe:
+                // the held state stays as it is (refuse_tip_diff decides
+                // whether to ask again).
+                refuse_tip_diff(diff, ctx, TipRefusal::Tail,
+                                "quorum tail does not parse");
+                return;
+            }
             LOG_WARNING << "[SML] quorum tail parse FAILED (wire-format drift?) "
                            "— wiping SML/quorum state + forcing full re-sync (H-1)";
             m_state.set_quorum_healthy(false);
@@ -946,39 +1244,55 @@ public:
             return;
         }
 
-        // A ZERO-base diff is a FULL snapshot: it must REPLACE the state, not
-        // be upserted onto it — an MN deregistered between our held state and
-        // the snapshot would otherwise linger as a ghost entry (wrong
-        // merkleRootMNList on the next template). Cold/post-wipe states are
-        // empty so this is a no-op there; it only matters for the (now
-        // R1-guarded) forward full-resync over held state.
-        if (diff.baseBlockHash.IsNull()) {
-            m_state.sml().mnList.clear();
-            // Keeps the retained (recently rotated-out) quorums for isdlock
-            // pass 2: any ZERO-base snapshot (after a reorg wipe or a forward
-            // full resync over held state) must not empty them.
-            m_state.qmgr().clear_for_reorg();
+        vendor::ApplyDiffResult sml_r;
+        size_t q_added = 0;
+        size_t q_deleted = 0;
+        if (strict) {
+            // Strict: apply to copies, compare the recomputed roots with the
+            // proven cbTx, and move the copies in only when they match. On a
+            // mismatch nothing has changed (refused and counted inside).
+            if (!apply_proven_tip_diff(diff, qt, *proven, ctx,
+                                       sml_r, q_added, q_deleted))
+                return;
+        } else {
+            // A ZERO-base diff is a FULL snapshot: it must REPLACE the state, not
+            // be upserted onto it — an MN deregistered between our held state and
+            // the snapshot would otherwise linger as a ghost entry (wrong
+            // merkleRootMNList on the next template). Cold/post-wipe states are
+            // empty so this is a no-op there; it only matters for the (now
+            // R1-guarded) forward full-resync over held state.
+            if (diff.baseBlockHash.IsNull()) {
+                m_state.sml().mnList.clear();
+                // Keeps the retained (recently rotated-out) quorums for isdlock
+                // pass 2: any ZERO-base snapshot (after a branch-switch wipe or a forward
+                // full resync over held state) must not empty them.
+                m_state.qmgr().clear_for_reorg();
+            }
+
+            // 1) SML (merkleRootMNList). apply_diff erases deletedMNs, upserts
+            //    diff.mnList, and re-sorts by proRegTxHash (memcmp order — the
+            //    Bug-A-critical ordering, already pinned by test_dash_simplifiedmns).
+            sml_r = vendor::apply_diff(m_state.sml(), diff);
+            // F2: the list has just advanced to diff.blockHash UNCONDITIONALLY,
+            // but m_sml_current_height advances only if this diff's cbTx parses as
+            // a type-5 CCbTx with nHeight > 0 (below). An unparseable cbTx is NOT a
+            // rejection — the diff still applies — so the pair (list, height) can
+            // silently desynchronise, leaving a consumer folding a list that
+            // describes H2 at cursor H1. Break the pairing here and let the height branch below
+            // re-establish it; consumers that need the two to agree read
+            // sml_height_paired() and treat "unpaired" as "no height at all".
+            m_sml_height_paired = false;
+
+            // 2) Quorum set (merkleRootQuorums) — tail already parsed clean above.
+            auto qr = m_state.qmgr().apply(qt);
+            q_added = qr.added_or_updated;
+            q_deleted = qr.deleted;
         }
-
-        // 1) SML (merkleRootMNList). apply_diff erases deletedMNs, upserts
-        //    diff.mnList, and re-sorts by proRegTxHash (memcmp order — the
-        //    Bug-A-critical ordering, already pinned by test_dash_simplifiedmns).
-        auto sml_r = vendor::apply_diff(m_state.sml(), diff);
-        // F2: the list has just advanced to diff.blockHash UNCONDITIONALLY,
-        // but m_sml_current_height advances only if this diff's cbTx parses as
-        // a type-5 CCbTx with nHeight > 0 (below). An unparseable cbTx is NOT a
-        // rejection — the diff still applies — so the pair (list, height) can
-        // silently desynchronise, leaving a consumer folding a list that
-        // describes H2 at cursor H1. A peer can trigger that deliberately and
-        // choose H1. Break the pairing here and let the height branch below
-        // re-establish it; consumers that need the two to agree read
-        // sml_height_paired() and treat "unpaired" as "no height at all".
-        m_sml_height_paired = false;
-
-        // 2) Quorum set (merkleRootQuorums) — tail already parsed clean above.
-        auto qr = m_state.qmgr().apply(qt);
-        const size_t q_added = qr.added_or_updated;
-        const size_t q_deleted = qr.deleted;
+        // A diff that moved the SML to another block refills the solicited
+        // re-ask budget. In Strict a diff for the held block never gets
+        // here (the no-op above).
+        if (diff.blockHash != have_at) refill_tip_reask_budget();
+        if (diff.blockHash != have_at) m_tip_full_ask_at.reset();   // that ask is answered
         m_state.set_quorum_healthy(true);
 
         // 2b) qc-plan-underivable tee: newQuorums are COMPLETE DIP-4
@@ -1161,6 +1475,566 @@ public:
         notify_state_dirty();
     }
 
+    // ── Tip mnlistdiff authentication helpers ─────────────────────────────
+
+    enum class TipRefusal : uint8_t { Unproven, NotOnBestChain, MnRoot, QuorumRoot, Tail, NotNewer };
+
+    static const char* tip_refusal_name(TipRefusal r) {
+        switch (r) {
+        case TipRefusal::Unproven:       return "cbTx not proven";
+        case TipRefusal::NotOnBestChain: return "not on the best chain";
+        case TipRefusal::MnRoot:         return "merkleRootMNList mismatch";
+        case TipRefusal::QuorumRoot:     return "merkleRootQuorums mismatch";
+        case TipRefusal::Tail:           return "quorum tail";
+        case TipRefusal::NotNewer:       return "not above the held height";
+        }
+        return "unknown";
+    }
+
+    struct ParkedTipDiff {
+        vendor::CSimplifiedMNListDiff diff;
+        TipDiffContext                ctx;
+        uint32_t                      height{0};
+        int64_t                       parked_at{0};
+    };
+
+    /// Log rate limit for the tip diff lines: at most one line per `every`
+    /// seconds per slot; the lines held back are counted and reported on the
+    /// next line written for that slot.
+    struct TipLogGate {
+        std::optional<int64_t> last;
+        uint64_t held_back{0};
+        bool due(int64_t now, int64_t every) {
+            if (last && now - *last < every) { ++held_back; return false; }
+            last = now;
+            return true;
+        }
+    };
+    enum TipLogSlot : size_t {
+        kTipLogUnproven, kTipLogNotBest, kTipLogMnRoot, kTipLogQuorumRoot,
+        kTipLogTail, kTipLogNotNewer, kTipLogPark, kTipLogUnsolicitedNotHeld,
+        kTipLogShadowInfo, kTipLogShadowWarn, kTipLogFullAsk, kTipLogSlots
+    };
+    static constexpr int64_t kTipLogEverySec       = 10;
+    static constexpr int64_t kTipLogShadowWarnSec  = 1;
+    static constexpr uint64_t kTipShadowSummaryEvery = 100;
+
+    static TipLogSlot tip_log_slot(TipRefusal r) {
+        switch (r) {
+        case TipRefusal::Unproven:       return kTipLogUnproven;
+        case TipRefusal::NotOnBestChain: return kTipLogNotBest;
+        case TipRefusal::MnRoot:         return kTipLogMnRoot;
+        case TipRefusal::QuorumRoot:     return kTipLogQuorumRoot;
+        case TipRefusal::Tail:           return kTipLogTail;
+        case TipRefusal::NotNewer:       return kTipLogNotNewer;
+        }
+        return kTipLogUnproven;
+    }
+    bool tip_log_due(TipLogSlot slot, int64_t now, int64_t every = kTipLogEverySec) {
+        return m_tip_log[slot].due(now, every);
+    }
+    std::string tip_log_held_back(TipLogSlot slot) {
+        const uint64_t n = m_tip_log[slot].held_back;
+        m_tip_log[slot].held_back = 0;
+        return n ? " (+" + std::to_string(n) + " similar held back)" : std::string();
+    }
+
+    /// True when `target` is the best-chain header tip. False when the tip
+    /// source is unset or returns a null hash.
+    bool tip_diff_is_for_header_tip(const uint256& target) const {
+        if (!m_best_header_tip_fn) return false;
+        const uint256 tip = m_best_header_tip_fn();
+        return !tip.IsNull() && target == tip;
+    }
+
+    /// The NotNewer rule. `target` is the diff's blockHash. False (no
+    /// refusal) when nothing is held (have_at null) or the lookup is unset.
+    /// Otherwise:
+    ///   * The held height is unpaired (something is held but its height is
+    ///     unknown: a warm restore with height 0): there is no height to
+    ///     compare with. Refused, whatever the proven height, unless the diff
+    ///     is one we asked for and its target is the best-chain header tip.
+    ///   * The proven cbTx height is above the held height: not refused.
+    ///   * Else the lookup of the held block at the held height (the same
+    ///     lookup as the proof) decides:
+    ///       - Held: the held block is the best-chain header there. Refused,
+    ///         solicited or not.
+    ///       - NotOnBestChain: another header is there; the held block is off
+    ///         the best chain. Not refused.
+    ///       - NotYetHeld: the best chain does not reach the held height (a
+    ///         header switch to a lower tip, or a warm restart before the
+    ///         headers catch up). Refused unless the diff is one we asked for
+    ///         and its target is the best-chain header tip.
+    bool tip_diff_not_newer(const vendor::CCbTx& proven, const uint256& have_at,
+                            bool solicited, const uint256& target) const {
+        if (have_at.IsNull() || !m_tip_header_root_fn) return false;
+        const bool asked_for_tip = solicited && tip_diff_is_for_header_tip(target);
+        if (!m_sml_height_paired) return !asked_for_tip;
+        if (static_cast<uint32_t>(proven.nHeight) > m_sml_current_height) return false;
+        switch (m_tip_header_root_fn(have_at, m_sml_current_height).status) {
+        case TipHeaderLookup::Status::Held:
+            return true;
+        case TipHeaderLookup::Status::NotOnBestChain:
+            return false;
+        case TipHeaderLookup::Status::NotYetHeld:
+            return !asked_for_tip;
+        }
+        return true;
+    }
+
+    /// Strict, step 1: the cbTx shape, the best-chain header at the cbTx's
+    /// own height, and the merkle path into that header. Returns the proven
+    /// CCbTx, or nullopt when the diff was parked, dropped or refused.
+    std::optional<vendor::CCbTx> prove_tip_cbtx(const vendor::CSimplifiedMNListDiff& diff,
+                                                const TipDiffContext& ctx,
+                                                std::optional<int64_t> parked_at) {
+        vendor::CCbTx cbtx;
+        const CbTxProof shape = read_tip_cbtx(diff, cbtx);
+        if (shape != CbTxProof::Proven) {
+            refuse_tip_diff(diff, ctx, TipRefusal::Unproven, cbtx_proof_name(shape));
+            return std::nullopt;
+        }
+        const uint32_t h = static_cast<uint32_t>(cbtx.nHeight);
+        const TipHeaderLookup look = m_tip_header_root_fn(diff.blockHash, h);
+        switch (look.status) {
+        case TipHeaderLookup::Status::NotYetHeld:
+            park_tip_diff(diff, ctx, h, parked_at);
+            return std::nullopt;
+        case TipHeaderLookup::Status::NotOnBestChain:
+            refuse_tip_diff(diff, ctx, TipRefusal::NotOnBestChain,
+                            "the best-chain header at h=" + std::to_string(h)
+                                + " has another hash");
+            return std::nullopt;
+        case TipHeaderLookup::Status::Held:
+            break;
+        }
+        const CbTxProof path = prove_cbtx_merkle_path(diff, look.merkle_root);
+        if (path != CbTxProof::Proven) {
+            refuse_tip_diff(diff, ctx, TipRefusal::Unproven,
+                            std::string(cbtx_proof_name(path)) + " at h="
+                                + std::to_string(h));
+            return std::nullopt;
+        }
+        ++m_tip_auth.proven;
+        return cbtx;
+    }
+
+    /// Strict: the diff's header is not held yet. A solicited diff takes the
+    /// one park slot, which holds the highest-height parked diff (an expired
+    /// slot is free); an unsolicited one is dropped. No state changes and no
+    /// refusal is counted either way. Slot counters: an expired diff that
+    /// leaves the slot -> parked_expired; an unexpired parked diff replaced
+    /// -> park_superseded; an arriving diff below it -> park_declined_lower.
+    /// A retried diff parked again keeps its first time (parked_at), so the
+    /// age limit counts from the first park.
+    void park_tip_diff(const vendor::CSimplifiedMNListDiff& diff,
+                       const TipDiffContext& ctx, uint32_t h,
+                       std::optional<int64_t> parked_at) {
+        const int64_t now = m_now_fn();
+        if (!ctx.solicited) {
+            ++m_tip_auth.dropped_unsolicited_not_held;
+            if (tip_log_due(kTipLogUnsolicitedNotHeld, now))
+                LOG_INFO << "[SML] tip diff dropped: header h=" << h
+                         << " not held yet and the diff was not asked for (..."
+                         << discriminating_hash_tail(diff.blockHash) << " peer="
+                         << (ctx.peer_key.empty() ? std::string("?") : ctx.peer_key)
+                         << ")" << tip_log_held_back(kTipLogUnsolicitedNotHeld);
+            return;
+        }
+        if (m_parked_tip_diff && !parked_at) {
+            const bool slot_expired =
+                now - m_parked_tip_diff->parked_at > kParkedTipDiffMaxAgeSec;
+            if (slot_expired) {
+                ++m_tip_auth.parked_expired;   // the expired diff leaves the slot
+            } else if (h < m_parked_tip_diff->height) {
+                ++m_tip_auth.park_declined_lower;
+                if (tip_log_due(kTipLogPark, now))
+                    LOG_INFO << "[SML] tip diff not parked: h=" << h
+                             << " is below the parked h=" << m_parked_tip_diff->height
+                             << tip_log_held_back(kTipLogPark);
+                return;
+            } else {
+                ++m_tip_auth.park_superseded;
+            }
+        }
+        m_parked_tip_diff = ParkedTipDiff{diff, ctx, h, parked_at.value_or(now)};
+        if (!parked_at) ++m_tip_auth.parked;
+        if (tip_log_due(kTipLogPark, now))
+            LOG_INFO << "[SML] tip diff parked: header h=" << h << " (..."
+                     << discriminating_hash_tail(diff.blockHash)
+                     << ") not held yet; retried on the next header tip change"
+                     << tip_log_held_back(kTipLogPark);
+    }
+
+    /// Strict, step 2: apply the diff to COPIES of the SML and quorum set
+    /// (the same ZERO-base replacement as the in-place path), require the
+    /// rebuilt SML root == cbTx.merkleRootMNList and, for a cbTx of version
+    /// >= VERSION_MERKLE_ROOT_QUORUMS, the rebuilt quorum root ==
+    /// cbTx.merkleRootQuorums. Only then move the copies into the live state
+    /// through the non-const accessors (root-memo epoch bump, as in place).
+    /// Returns false (refused, nothing changed) on a mismatch.
+    bool apply_proven_tip_diff(const vendor::CSimplifiedMNListDiff& diff,
+                               const vendor::QuorumTail& qt,
+                               const vendor::CCbTx& cbtx,
+                               const TipDiffContext& ctx,
+                               vendor::ApplyDiffResult& sml_r,
+                               size_t& q_added, size_t& q_deleted) {
+        ++m_tip_auth.copies;
+        const NodeCoinState& cst = m_state;   // const view: no epoch bump while checking
+        vendor::CSimplifiedMNList sml_next = cst.sml();
+        QuorumManager             qmgr_next = cst.qmgr();
+        if (diff.baseBlockHash.IsNull()) {
+            sml_next.mnList.clear();          // ZERO base: the snapshot replaces the list
+            qmgr_next.clear_for_reorg();      // and the active quorums; retained ones stay
+        }
+        const vendor::ApplyDiffResult sr = vendor::apply_diff(sml_next, diff);
+        const QuorumManager::ApplyResult qr = qmgr_next.apply(qt);
+
+        const uint256 mn_root = sml_next.CalcMerkleRoot();
+        if (mn_root != cbtx.merkleRootMNList) {
+            refuse_tip_diff(diff, ctx, TipRefusal::MnRoot,
+                            "rebuilt " + mn_root.GetHex().substr(0, 16)
+                                + " != cbTx " + cbtx.merkleRootMNList.GetHex().substr(0, 16)
+                                + " at h=" + std::to_string(cbtx.nHeight));
+            return false;
+        }
+        if (cbtx.nVersion >= vendor::CCbTx::VERSION_MERKLE_ROOT_QUORUMS) {
+            const uint256 q_root = compute_merkle_root_quorums(qmgr_next);
+            if (q_root != cbtx.merkleRootQuorums) {
+                refuse_tip_diff(diff, ctx, TipRefusal::QuorumRoot,
+                                "rebuilt " + q_root.GetHex().substr(0, 16)
+                                    + " != cbTx " + cbtx.merkleRootQuorums.GetHex().substr(0, 16)
+                                    + " at h=" + std::to_string(cbtx.nHeight));
+                return false;
+            }
+        }
+
+        m_state.sml() = std::move(sml_next);
+        // F2 (as in place): the pairing is re-established by the cbTx seed.
+        m_sml_height_paired = false;
+        m_state.qmgr() = std::move(qmgr_next);
+        sml_r     = sr;
+        q_added   = qr.added_or_updated;
+        q_deleted = qr.deleted;
+        return true;
+    }
+
+    /// Strict refusal. Counted per reason and logged (rate-limited). It never
+    /// changes SML, quorum, credit-pool, bestCL or currency state, and never
+    /// marks the target as held: an honest reply that arrives later for the
+    /// same target is applied.
+    ///   * unsolicited: also counted in refused_unsolicited; nothing else (no
+    ///     re-ask, no full resync, no wipe, no tracker change);
+    ///   * NotOnBestChain (solicited or not): counted and logged only. Its
+    ///     target is not on our best chain, and the header-tip path already
+    ///     asks for the new tip when our header chain moves. It does not use
+    ///     the re-ask budget;
+    ///   * NotNewer (solicited or not): counted and logged only; no re-ask,
+    ///     no strike, no park, no budget;
+    ///   * solicited, any other reason: while the re-ask budget is above 0,
+    ///     take one from it and re-ask the same target, naming the peer whose
+    ///     reply was refused (main_dash strikes that peer and rotates the
+    ///     carrier); the re-ask that takes it to 0 also asks once for a full
+    ///     list (the full resync, to the header tip), except when that re-ask
+    ///     is itself a full list ask for a held block off the best chain.
+    ///     With nothing held (the cold path) the full resync is asked as
+    ///     before. With the budget at 0: counted in refused_no_budget only.
+    /// The budget is per header tip, whatever the targets: at most
+    /// kTipDiffRefusalsBeforeResync re-asks and one full resync between two
+    /// refills (on_header_tip_changed, an applied diff that moves the SML to
+    /// another block).
+    void refuse_tip_diff(const vendor::CSimplifiedMNListDiff& diff,
+                         const TipDiffContext& ctx, TipRefusal why,
+                         const std::string& detail) {
+        switch (why) {
+        case TipRefusal::Unproven:       ++m_tip_auth.refused_unproven; break;
+        case TipRefusal::NotOnBestChain: ++m_tip_auth.refused_not_on_best_chain; break;
+        case TipRefusal::MnRoot:         ++m_tip_auth.refused_mn_root; break;
+        case TipRefusal::QuorumRoot:     ++m_tip_auth.refused_quorum_root; break;
+        case TipRefusal::Tail:           ++m_tip_auth.refused_tail; break;
+        case TipRefusal::NotNewer:       ++m_tip_auth.refused_not_newer; break;
+        }
+        if (!ctx.solicited) ++m_tip_auth.refused_unsolicited;
+        const TipLogSlot slot = tip_log_slot(why);
+        if (tip_log_due(slot, m_now_fn()))
+            LOG_WARNING << "[SML] tip diff refused: " << tip_refusal_name(why)
+                        << " (" << detail << ") block ..."
+                        << discriminating_hash_tail(diff.blockHash) << " base ..."
+                        << discriminating_hash_tail(diff.baseBlockHash) << " peer="
+                        << (ctx.peer_key.empty() ? std::string("?") : ctx.peer_key)
+                        << " solicited=" << (ctx.solicited ? 1 : 0)
+                        << tip_log_held_back(slot);
+        if (!ctx.solicited) return;
+        if (why == TipRefusal::NotOnBestChain) return;
+        if (why == TipRefusal::NotNewer) return;
+        if (m_tip_reask_budget == 0) {
+            ++m_tip_auth.refused_no_budget;
+            return;
+        }
+
+        // main_dash routes this to CoinClient::send_getmnlistd_reask_refused,
+        // which strikes the peer whose reply was refused (ctx.peer_key) as a
+        // non-server, not m_last_stateful_peer; with the budget that is at
+        // most kTipDiffRefusalsBeforeResync strikes per header tip.
+        // The base follows plan_tip_ask. With the held block above the header
+        // tip nothing is sent and nothing is taken from the budget.
+        const TipAskPlan::Kind asked = send_tip_reask(diff.blockHash, &ctx.peer_key);
+        if (asked == TipAskPlan::Kind::Skip) return;
+        --m_tip_reask_budget;
+        ++m_tip_auth.solicited_rerequests;
+        if (m_tip_reask_budget == 0 && !m_tip_resync_spent) {
+            m_tip_resync_spent = true;
+            // A held block off the best chain: the re-ask just sent is
+            // already a full list ask (ZERO base), so no second one beside
+            // it. With nothing held the plan is Full too (the cold path);
+            // the full resync is then asked as before (it targets the header
+            // tip, the re-ask the refused block).
+            if (asked == TipAskPlan::Kind::Full && !m_state.sml_current_hash().IsNull()) return;
+            ++m_tip_auth.refusal_full_resyncs;
+            LOG_WARNING << "[SML] tip diff re-ask budget used ("
+                        << kTipDiffRefusalsBeforeResync
+                        << " solicited refusals this header tip, last ..."
+                        << discriminating_hash_tail(diff.blockHash)
+                        << ") -> asking once for a full list";
+            if (m_on_full_resync) m_on_full_resync();
+        }
+    }
+
+    /// The hold lasts kTipFullAskHoldSec from its start. A clock that reads
+    /// earlier than the start (stepped back) ends it.
+    bool tip_full_ask_outstanding_at(int64_t now) const {
+        return m_tip_full_ask_at && now >= *m_tip_full_ask_at
+               && now - *m_tip_full_ask_at < kTipFullAskHoldSec;
+    }
+
+    /// The lookup of the held block at the held height; nullopt when nothing
+    /// is held, the lookup is unset or the held height is not paired.
+    std::optional<TipHeaderLookup::Status> held_block_status() const {
+        const uint256& held = m_state.sml_current_hash();
+        if (held.IsNull() || !m_tip_header_root_fn || !m_sml_height_paired)
+            return std::nullopt;
+        return m_tip_header_root_fn(held, m_sml_current_height).status;
+    }
+
+    /// Where a tip ask comes from.
+    enum class TipAskPath : uint8_t {
+        Tip,            // handshake or header tip change (next_tip_ask)
+        RefusalReask,   // the re-ask after a refused solicited reply
+        TimeoutReask,   // the SmlResyncWatchdog re-ask
+    };
+
+    /// plan_tip_ask() with the counters and the bound on the full list asked
+    /// for a held block off the best chain. While such an ask is outstanding
+    /// (asked less than kTipFullAskHoldSec ago, the SML not moved since):
+    ///   * Tip: Skip, whatever the target;
+    ///   * TimeoutReask: Skip for another target; for the target of the
+    ///     outstanding ask the Full plan is returned (the reply may be lost)
+    ///     and the hold is left as it is, so repeats do not extend it;
+    ///   * RefusalReask: not held back (the re-ask budget bounds it); the
+    ///     outstanding ask was answered, so the hold restarts with this one.
+    /// With no such ask outstanding, a Full plan on any path starts the hold
+    /// for its target.
+    TipAskPlan take_tip_ask(TipAskPath path, const uint256& target) {
+        TipAskPlan plan = plan_tip_ask();
+        switch (plan.kind) {
+        case TipAskPlan::Kind::Skip:
+            ++m_tip_auth.asks_skipped_above_tip;
+            break;
+        case TipAskPlan::Kind::Incremental:
+            break;
+        case TipAskPlan::Kind::Full: {
+            if (m_state.sml_current_hash().IsNull()) break;   // cold path: as before
+            const int64_t now = m_now_fn();
+            const bool live = tip_full_ask_outstanding_at(now);
+            const bool same_target = live && target == m_tip_full_ask_target;
+            bool held_back = false;
+            switch (path) {
+            case TipAskPath::Tip:          held_back = live; break;
+            case TipAskPath::TimeoutReask: held_back = live && !same_target; break;
+            case TipAskPath::RefusalReask: break;
+            }
+            if (held_back) {
+                ++m_tip_auth.asks_full_held_back;
+                plan.kind = TipAskPlan::Kind::Skip;
+                break;
+            }
+            const bool repeat = path == TipAskPath::TimeoutReask && same_target;
+            if (!repeat) {
+                m_tip_full_ask_at     = now;
+                m_tip_full_ask_target = target;
+            }
+            ++m_tip_auth.asks_full_off_best_chain;
+            if (tip_log_due(kTipLogFullAsk, now))
+                LOG_WARNING << "[SML] the held block ..."
+                            << discriminating_hash_tail(m_state.sml_current_hash())
+                            << " h=" << m_sml_current_height
+                            << " is not the best-chain header at its height -> asking"
+                               " for the full list (ZERO base) at ..."
+                            << discriminating_hash_tail(target)
+                            << (path == TipAskPath::Tip ? "" : " [re-ask]")
+                            << tip_log_held_back(kTipLogFullAsk);
+            break;
+        }
+        }
+        return plan;
+    }
+
+    /// The one place a tip re-ask leaves the maintainer: the refusal re-ask
+    /// (`refused_peer` set) and the SmlResyncWatchdog timeout re-ask
+    /// (`refused_peer` null). The base comes from the plan, never from the
+    /// held block directly. Returns the kind of the plan; Skip means nothing
+    /// was sent.
+    TipAskPlan::Kind send_tip_reask(const uint256& target, const std::string* refused_peer) {
+        const TipAskPlan plan = take_tip_ask(
+            refused_peer ? TipAskPath::RefusalReask : TipAskPath::TimeoutReask, target);
+        if (plan.kind == TipAskPlan::Kind::Skip) return plan.kind;
+        if (refused_peer && m_on_tip_refusal_reask)
+            m_on_tip_refusal_reask(plan.base, target, *refused_peer);
+        else if (m_on_sml_rerequest)
+            m_on_sml_rerequest(plan.base, target);
+        return plan.kind;
+    }
+
+    /// Back to kTipDiffRefusalsBeforeResync re-asks and an unused full resync.
+    void refill_tip_reask_budget() {
+        m_tip_reask_budget = kTipDiffRefusalsBeforeResync;
+        m_tip_resync_spent = false;
+    }
+
+    /// Shadow: run every Strict check on the side and count the results; the
+    /// caller then handles the diff exactly as without the lookup. Roots are
+    /// computed on copies, and only when the diff applies to the state held
+    /// (ZERO base, or base == the block the SML is current at) and its tail
+    /// parses; otherwise they read "na". One INFO line per 10 s, a WARNING
+    /// (at most one per second) for any proof=fail / mn=ne / q=ne, and a
+    /// summary every kTipShadowSummaryEvery diffs.
+    /// Returns true only when the diff passed every Strict proof check: the
+    /// cbTx proven against the best-chain header at its height, the roots
+    /// rebuilt on the copies, and each rebuilt root equal to the cbTx root.
+    bool shadow_check_tip_diff(const vendor::CSimplifiedMNListDiff& diff,
+                               const TipDiffContext& ctx) {
+        ++m_tip_auth.shadow_checked;
+        if (!ctx.solicited) ++m_tip_auth.shadow_unsolicited;
+
+        vendor::CCbTx cbtx;
+        const bool have_cbtx = read_tip_cbtx(diff, cbtx) == CbTxProof::Proven;
+        const char* proof = "fail";
+        bool proof_failed = true;
+        bool proof_ok = false;
+        if (!have_cbtx) {
+            ++m_tip_auth.shadow_would_refuse_proof;
+        } else {
+            const TipHeaderLookup look = m_tip_header_root_fn(
+                diff.blockHash, static_cast<uint32_t>(cbtx.nHeight));
+            switch (look.status) {
+            case TipHeaderLookup::Status::NotYetHeld:
+                proof = "park";
+                proof_failed = false;
+                if (ctx.solicited) ++m_tip_auth.shadow_would_park;
+                break;
+            case TipHeaderLookup::Status::NotOnBestChain:
+                proof = "notbest";
+                proof_failed = false;
+                ++m_tip_auth.shadow_would_refuse_not_best;
+                break;
+            case TipHeaderLookup::Status::Held:
+                if (prove_cbtx_merkle_path(diff, look.merkle_root) == CbTxProof::Proven) {
+                    proof = "ok";
+                    proof_failed = false;
+                    proof_ok = true;
+                } else {
+                    ++m_tip_auth.shadow_would_refuse_proof;
+                }
+                break;
+            }
+        }
+
+        const char* mn = "na";
+        const char* q  = "na";
+        bool mn_ne = false;
+        bool q_ne  = false;
+        bool roots_rebuilt = false;
+        uint256 mn_root, q_root;
+        vendor::QuorumTail qt;
+        const uint256& have_at = m_state.sml_current_hash();
+        // Strict's NotNewer rule (a diff for the held block excluded, as
+        // Strict's no-op), counted only: the diff is still handled as without
+        // the lookup.
+        const bool would_not_newer = proof_ok && diff.blockHash != have_at
+                                     && tip_diff_not_newer(cbtx, have_at, ctx.solicited, diff.blockHash);
+        if (would_not_newer) ++m_tip_auth.shadow_would_refuse_not_newer;
+        if (have_cbtx
+            && (diff.baseBlockHash.IsNull() || diff.baseBlockHash == have_at)
+            && vendor::parse_quorum_tail(diff.quorum_tail, qt)) {
+            const NodeCoinState& cst = m_state;   // const view: no epoch bump
+            vendor::CSimplifiedMNList sml_next = cst.sml();
+            QuorumManager             qmgr_next = cst.qmgr();
+            if (diff.baseBlockHash.IsNull()) {
+                sml_next.mnList.clear();
+                qmgr_next.clear_for_reorg();
+            }
+            vendor::apply_diff(sml_next, diff);
+            qmgr_next.apply(qt);
+            roots_rebuilt = true;
+            mn_root = sml_next.CalcMerkleRoot();
+            if (mn_root == cbtx.merkleRootMNList) {
+                mn = "eq";
+            } else {
+                mn = "ne";
+                mn_ne = true;
+                ++m_tip_auth.shadow_mn_root_mismatch;
+            }
+            if (cbtx.nVersion >= vendor::CCbTx::VERSION_MERKLE_ROOT_QUORUMS) {
+                q_root = compute_merkle_root_quorums(qmgr_next);
+                if (q_root == cbtx.merkleRootQuorums) {
+                    q = "eq";
+                } else {
+                    q = "ne";
+                    q_ne = true;
+                    ++m_tip_auth.shadow_quorum_root_mismatch;
+                }
+            }
+        }
+
+        const std::string text =
+            std::string("[SML-AUTH] shadow h=")
+            + std::to_string(have_cbtx ? static_cast<int64_t>(cbtx.nHeight) : -1)
+            + " proof=" + proof + " mn=" + mn + " q=" + q
+            + " solicited=" + (ctx.solicited ? "1" : "0")
+            + (would_not_newer ? " newer=no" : "");
+        const int64_t now = m_now_fn();
+        if (proof_failed || mn_ne || q_ne) {
+            if (tip_log_due(kTipLogShadowWarn, now, kTipLogShadowWarnSec)) {
+                std::string roots;
+                if (mn_ne)
+                    roots += " mn_rebuilt=" + mn_root.GetHex().substr(0, 16)
+                             + " mn_cbtx=" + cbtx.merkleRootMNList.GetHex().substr(0, 16);
+                if (q_ne)
+                    roots += " q_rebuilt=" + q_root.GetHex().substr(0, 16)
+                             + " q_cbtx=" + cbtx.merkleRootQuorums.GetHex().substr(0, 16);
+                LOG_WARNING << text << roots << " block ..."
+                            << discriminating_hash_tail(diff.blockHash) << " peer="
+                            << (ctx.peer_key.empty() ? std::string("?") : ctx.peer_key)
+                            << tip_log_held_back(kTipLogShadowWarn);
+            }
+        } else if (tip_log_due(kTipLogShadowInfo, now)) {
+            LOG_INFO << text << tip_log_held_back(kTipLogShadowInfo);
+        }
+        if (m_tip_auth.shadow_checked % kTipShadowSummaryEvery == 0) {
+            const auto& c = m_tip_auth;
+            LOG_INFO << "[SML-AUTH] shadow summary: checked=" << c.shadow_checked
+                     << " would_refuse_proof=" << c.shadow_would_refuse_proof
+                     << " would_park=" << c.shadow_would_park
+                     << " would_refuse_not_best=" << c.shadow_would_refuse_not_best
+                     << " would_refuse_not_newer=" << c.shadow_would_refuse_not_newer
+                     << " mn_root_mismatch=" << c.shadow_mn_root_mismatch
+                     << " quorum_root_mismatch=" << c.shadow_quorum_root_mismatch
+                     << " unsolicited=" << c.shadow_unsolicited;
+        }
+        return proof_ok && roots_rebuilt && !mn_ne && !q_ne;
+    }
+
+public:
     /// Verifier seam for live ChainLock adoption: BLS-verifies a clsig's
     /// recovered threshold signature against the quorum that dashcore's
     /// SelectQuorumForSigning says must have signed it. Installed by main_dash
@@ -1223,6 +2097,9 @@ public:
             m_last_verified_cl = ChainPos{static_cast<uint32_t>(height), block_hash};
             prune_locks_at_verified_chainlock();
         }
+        // A verified ChainLock since start: the lock stores are live again, so
+        // the lock file may be written (islock_file_writable).
+        m_islock_file_writable = true;
         // A fresher bestCL* changes the next template's committed CCbTx —
         // re-issue work so the served template carries the new ChainLock.
         if (adopt) notify_state_dirty();
@@ -1280,7 +2157,11 @@ public:
     /// behaviour). A lock adopted for the first time whose tx is neither in
     /// the pool nor in a block on record asks peers for the tx (the
     /// on_locked_tx_missing sink), `from_peer` (the peer that delivered the
-    /// lock) first (net_instantsend.cpp:396-399, :429).
+    /// lock) first (net_instantsend.cpp:396-399, :429), unless `ask_for_tx`
+    /// is false: a lock the coin-P2P lock drain asked for
+    /// (IsdLockEvent::from_drain) arms the outpoint exclusion only; its tx is
+    /// not fetched, also not when a block holding it later leaves the active
+    /// chain, so the pool stays fed by relay.
     ///
     /// A lock that passes Dash Core's pre-signature checks but names a
     /// signing quorum we do not hold (QuorumNotHeld: an older cycle, or the
@@ -1293,11 +2174,259 @@ public:
     void on_new_isdlock(const std::vector<std::pair<uint256, uint32_t>>& inputs,
                         const uint256& txid, const uint256& cycle_hash,
                         const std::array<uint8_t, 96>& sig,
-                        const std::string& from_peer = {}) {
-        if (!m_islock_verify) return;                     // no verifier => fail closed
+                        const std::string& from_peer = {},
+                        bool ask_for_tx = true) {
+        adopt_isdlock(inputs, txid, cycle_hash, sig, from_peer, ask_for_tx, nullptr);
+    }
+
+    // ── Lock file: the locks held before a start (islock_persist.hpp) ────
+    /// The outpoints the locks read back at a start may claim in all: half
+    /// the exclusion-only sub-cap (Mempool::MAX_UNVERIFIABLE_LOCK_OUTPOINTS),
+    /// so the read-back alone never reaches it and live traffic keeps the
+    /// other half. The writer saves the same selection. A saved lock counts
+    /// at least one outpoint, so a file holds at most this many locks.
+    static constexpr size_t kRestoreOutpointBudget = Mempool::MAX_UNVERIFIABLE_LOCK_OUTPOINTS / 2;
+    static_assert(islock_file::kMaxLocks == kRestoreOutpointBudget,
+                  "a lock file holds at most as many locks as the read-back budget has outpoints");
+    /// How long the read-back waits for the lock checker before it verifies
+    /// in any case (the same bound as the coin-P2P lock drain's), from the
+    /// first verify_restored_islocks call (the first tick of the running
+    /// node), on the steady clock: a step of the wall clock neither cuts
+    /// nor stretches it.
+    static constexpr int64_t kRestoreReadyWaitSecs = 600;
+
+    /// What restore_islocks and verify_restored_islocks did.
+    struct IslockRestore {
+        size_t read{0};               // locks in the file
+        size_t confirmed{0};          // left: tx in a block at or below the saved ChainLock
+        size_t conflicting{0};        // left: an input spent by another tx there
+        size_t chained{0};            // left: built on a conflicting lock
+        size_t positions_cleared{0};  // positions naming a block the header chain does not hold
+        size_t over_budget{0};        // left: past kRestoreOutpointBudget
+        size_t held{0};               // held exclusion-only after the first step
+        size_t not_held{0};           // not held then (refused, or released below)
+        size_t released{0};           // released meanwhile: past UNVERIFIABLE_LOCK_KEEP_SECS, or the sub-cap
+        size_t verified{0};           // verified again: in the verified store
+        size_t kept{0};               // signing quorum not held: stays exclusion-only
+        size_t refused{0};            // refused by the verifier: its outpoints released
+        size_t gone{0};               // not verified: its hold left while it waited (a ChainLock,
+                                      // the expiry, the sub-cap), or a live copy took its place
+                                      // (a hold with another mark time or adoption order)
+        bool   no_verifier{false};    // nothing read back: no verifier installed
+        std::optional<uint32_t> chainlock_height;   // the saved ChainLock, on the active chain
+    };
+
+    /// Read back saved locks, first step (islock_persist.hpp, load rules), at
+    /// start, before the first peer message. No signature is checked here:
+    ///   * the ones a ChainLock on the active chain ended leave, positions the
+    ///     header chain does not hold are cleared, and the locks taken claim
+    ///     at most kRestoreOutpointBudget outpoints (plan_islock_restore);
+    ///   * the saved ChainLock, when the header chain holds its block, is
+    ///     used for these drops and saved again; it is not taken as a
+    ///     verified ChainLock (its signature is not in the file);
+    ///   * each lock is held EXCLUSION-ONLY at once, through the live relay
+    ///     lane and Mempool::keep_unverifiable_islock (a saved exclusion-only
+    ///     lock claims every outpoint it claimed and keeps its mark time,
+    ///     never later than `now`), with its positions: the outpoint guard
+    ///     of template selection keeps another spend of its outpoints out of
+    ///     templates, and it has no verified effect yet. The sub-cap release
+    ///     passes it over until its slice has run (the expiry does not);
+    ///   * then it waits for verify_restored_islocks. No tx is ever asked
+    ///     for.
+    /// The lock file is not written again until that verification has run or
+    /// a verified ChainLock came (islock_file_writable; cleared before the
+    /// first lock is held). The feed-liveness tick is left as it was. No
+    /// verifier: nothing is read back.
+    IslockRestore restore_islocks(const IslockFile& f, int64_t now = std::time(nullptr)) {
+        IslockRestore r;
+        r.read = f.locks.size();
+        if (!m_islock_verify) {
+            r.no_verifier = true;
+            m_islock_restore = r;
+            return r;
+        }
+        IslockRestorePlan plan = plan_islock_restore(f.locks, f.chainlock, m_chain_hash_at_height_fn,
+                                                     now, kRestoreOutpointBudget);
+        r.chainlock_height  = plan.chainlock_height;
+        r.confirmed         = plan.confirmed;
+        r.conflicting       = plan.conflicting;
+        r.chained           = plan.chained;
+        r.positions_cleared = plan.positions_cleared;
+        r.over_budget       = plan.over_budget;
+        if (plan.chainlock_height) {
+            m_saved_cl = *f.chainlock;
+        }
+        if (!plan.keep.empty()) m_islock_file_writable = false;
+        m_restore_wait_from.reset();
+        Mempool& mp = m_state.mempool();
+        const time_t feed = mp.islock_feed_seen_at();
+        for (auto& l : plan.keep) {
+            const auto& claims = islock_record_claims(l);
+            const int64_t mark = l.exclusion_only ? l.marked_at : now;
+            on_islock(l.txid, claims);
+            const auto k = mp.keep_unverifiable_islock(l.txid, claims, mark);
+            r.released += k.released;
+            std::optional<Mempool::UnverifiableHold> hold;
+            if (k.kept) {
+                mp.restore_lock_positions(l.txid, l.mined, l.conflict);
+                mp.remember_islock_proof(l.txid, {l.inputs, l.cycle_hash, l.sig});
+                mp.pin_restored_islock(l.txid);
+                hold = mp.unverifiable_islock_hold(l.txid);
+            }
+            m_restore_queue.push_back(RestoreItem{std::move(l), hold});
+        }
+        mp.set_islock_feed_seen_at(feed);
+        r.released += mp.expire_unverifiable_islocks(now);
+        for (const auto& it : m_restore_queue) {
+            if (holds_restored(mp, it)) ++r.held;
+            else ++r.not_held;
+        }
+        m_islock_restore = r;
+        return r;
+    }
+
+    /// Read back saved locks, second step: verify up to `max_n` of the locks
+    /// restore_islocks queued, for at most `budget` of this thread, through
+    /// the live path (the on_new_isdlock decision, without its per-lock log
+    /// lines and without any ask for the tx: the lock records it never asks;
+    /// with the verified-lock callback), once `checker_ready`
+    /// (islock_verify.hpp islock_checker_ready) or once
+    /// kRestoreReadyWaitSecs have passed from the first call's `now` to this
+    /// call's (steady clock):
+    ///   * a lock whose exclusion-only hold left while it waited (a ChainLock
+    ///     pruned it, the expiry or the sub-cap released it, or a live copy
+    ///     took its place) is passed over: the hold must be the one
+    ///     restore_islocks made, with the same mark time and adoption order;
+    ///   * Verified: into the verified store, with each saved position the
+    ///     header chain still holds;
+    ///   * signing quorum not held: stays exclusion-only, claiming the
+    ///     outpoints the read-back budget counted (islock_record_claims);
+    ///   * refused: the outpoints the refused copy names leave its hold (the
+    ///     others its copies claimed stay until the hold's mark expires).
+    /// Either way the sub-cap release no longer passes its hold over. Runs
+    /// on the io thread in slices after start. Returns the locks still
+    /// queued; once none is left the lock file may be written again. The
+    /// feed-liveness tick is left as it was.
+    size_t verify_restored_islocks(size_t max_n, bool checker_ready,
+                                   std::chrono::steady_clock::time_point now,
+                                   std::chrono::milliseconds budget = std::chrono::milliseconds(100)) {
+        if (m_restore_queue.empty() || !m_islock_verify) return m_restore_queue.size();
+        if (!m_restore_wait_from) m_restore_wait_from = now;
+        if (!checker_ready
+            && now - *m_restore_wait_from < std::chrono::seconds(kRestoreReadyWaitSecs))
+            return m_restore_queue.size();
+        Mempool& mp = m_state.mempool();
+        const time_t feed = mp.islock_feed_seen_at();
+        const auto deadline = std::chrono::steady_clock::now() + budget;
+        for (size_t n = 0; n < max_n && !m_restore_queue.empty(); ++n) {
+            if (n > 0 && std::chrono::steady_clock::now() >= deadline) break;
+            RestoreItem it = std::move(m_restore_queue.front());
+            m_restore_queue.pop_front();
+            const IslockRecord& l = it.lock;
+            if (!holds_restored(mp, it)) {
+                ++m_islock_restore.gone;
+                mp.unpin_restored_islock(l.txid);
+                continue;
+            }
+            const RestoreMode mode{};
+            const IsdlockAdoption verdict =
+                adopt_isdlock(l.inputs, l.txid, l.cycle_hash, l.sig, {}, /*ask_for_tx=*/false, &mode);
+            mp.unpin_restored_islock(l.txid);
+            switch (verdict) {
+            case IsdlockAdoption::Verified:
+                ++m_islock_restore.verified;
+                mp.restore_lock_positions(l.txid, held_on_chain(l.mined), held_on_chain(l.conflict));
+                break;
+            case IsdlockAdoption::Kept:
+                ++m_islock_restore.kept;
+                break;
+            default:
+                ++m_islock_restore.refused;
+                mp.release_refused_restored_islock(l.txid, l.inputs);
+                break;
+            }
+        }
+        mp.set_islock_feed_seen_at(feed);
+        if (m_restore_queue.empty()) {
+            m_islock_file_writable = true;
+            LOG_INFO << "[ISLOCK] read-back locks verified again: verified="
+                     << m_islock_restore.verified << " kept exclusion-only="
+                     << m_islock_restore.kept << " refused=" << m_islock_restore.refused
+                     << " gone meanwhile=" << m_islock_restore.gone;
+        }
+        return m_restore_queue.size();
+    }
+
+    size_t restored_islocks_pending() const { return m_restore_queue.size(); }
+    const IslockRestore& islock_restore_stats() const { return m_islock_restore; }
+    /// The lock file may be written: no locks were read back, or they have
+    /// all been verified again, or a verified ChainLock came since start.
+    bool islock_file_writable() const { return m_islock_file_writable; }
+    /// The last verified ChainLock (a live one; never the lock file's).
+    std::optional<ChainPos> last_verified_chainlock() const { return m_last_verified_cl; }
+
+    /// The lock file's content now: the held locks with the isdlocks they
+    /// came from (Mempool::islock_records), the ones a read-back would take
+    /// (select_islock_budget, kRestoreOutpointBudget), and the last verified
+    /// ChainLock (or the one read back from the file, while it is higher).
+    /// The save time is set by the writer (IslockFileSaver).
+    IslockFile islock_file_snapshot() {
+        IslockFile f;
+        f.chainlock = m_last_verified_cl;
+        if (m_saved_cl && (!f.chainlock || m_saved_cl->height > f.chainlock->height))
+            f.chainlock = m_saved_cl;
+        f.locks = select_islock_budget(m_state.mempool().islock_records(), kRestoreOutpointBudget);
+        return f;
+    }
+
+private:
+    /// `p` when the header chain holds that block at that height.
+    std::optional<ChainPos> held_on_chain(const std::optional<ChainPos>& p) const {
+        if (!p || !m_chain_hash_at_height_fn) return std::nullopt;
+        const auto h = m_chain_hash_at_height_fn(p->height);
+        if (!h || *h != p->hash) return std::nullopt;
+        return p;
+    }
+    /// How adopt_isdlock ended.
+    enum class IsdlockAdoption : uint8_t { NoVerifier, Verified, Kept, Refused };
+    /// A lock read back by verify_restored_islocks: no line per lock, and
+    /// with "signing quorum not held" its pinned hold stays as it is.
+    struct RestoreMode {};
+    /// A read-back lock waiting for verify_restored_islocks, with the hold
+    /// restore_islocks made for it (nullopt: none was made).
+    struct RestoreItem {
+        IslockRecord                            lock;
+        std::optional<Mempool::UnverifiableHold> hold;
+    };
+    /// The hold restore_islocks made for `it` is still there: the same mark
+    /// time and adoption order (a hold that left and came back is another).
+    static bool holds_restored(const Mempool& mp, const RestoreItem& it) {
+        return it.hold && mp.unverifiable_islock_hold(it.lock.txid) == it.hold;
+    }
+
+    /// The on_new_isdlock decision (see there). `restore`: a read-back lock.
+    IsdlockAdoption adopt_isdlock(const std::vector<std::pair<uint256, uint32_t>>& inputs,
+                                  const uint256& txid, const uint256& cycle_hash,
+                                  const std::array<uint8_t, 96>& sig,
+                                  const std::string& from_peer, bool ask_for_tx,
+                                  const RestoreMode* restore) {
+        if (!m_islock_verify) return IsdlockAdoption::NoVerifier;   // no verifier => fail closed
         const IslockVerifyResult verdict = m_islock_verify(inputs, txid, cycle_hash, sig);
         if (verdict == IslockVerifyResult::QuorumNotHeld) {
+            if (restore) {
+                // A read-back lock is verified only while the hold
+                // restore_islocks made for it is there, and that hold stays
+                // pinned until after the verdict: it is kept as it is.
+                assert(m_state.mempool().restored_islock_pinned(txid));
+                return IsdlockAdoption::Kept;
+            }
+            const bool held_before = m_state.mempool().unverifiable_islock_kept(txid);
             const auto k = m_state.mempool().keep_unverifiable_islock(txid, inputs);
+            // The isdlock of a new exclusion-only hold is kept for the lock
+            // file; a hold keeps its first one (a copy over the sub-cap, which
+            // claims nothing, is kept only for a hold already there).
+            if (k.kept && !held_before)
+                m_state.mempool().remember_islock_proof(txid, {inputs, cycle_hash, sig});
             const std::string head = "[ISLOCK] unverifiable isdlock txid="
                 + txid.GetHex().substr(0, 16) + "... cycle=" + cycle_hash.GetHex().substr(0, 16)
                 + "... (signing quorum not held) -- ";
@@ -1321,7 +2450,7 @@ public:
                             << " g4_cleared=" << k.revoked.g4_cleared
                             << " g4_restored=" << k.revoked.g4_restored << ")";
             }
-            return;
+            return k.kept ? IsdlockAdoption::Kept : IsdlockAdoption::Refused;
         }
         if (verdict != IslockVerifyResult::Verified) {
             // The relay lane (on_islock) has already applied this lock,
@@ -1331,17 +2460,19 @@ public:
             // feed-liveness tick stays.
             const auto rv = m_state.mempool().revoke_unverified_islock(
                 txid, inputs, verdict == IslockVerifyResult::BadSignature);
+            if (restore) return IsdlockAdoption::Refused;
             LOG_WARNING << "[ISLOCK] rejected unverified isdlock txid="
                         << txid.GetHex().substr(0, 16) << "... cycle="
                         << cycle_hash.GetHex().substr(0, 16) << "... -- relay-lane"
                         << " effects revoked (hold_restored=" << rv.hold_restored
                         << " g4_cleared=" << rv.g4_cleared
                         << " g4_restored=" << rv.g4_restored << ")";
-            return;
+            return IsdlockAdoption::Refused;
         }
-        const auto add = m_state.mempool().add_verified_islock(txid, inputs);
+        const auto add = m_state.mempool().add_verified_islock(txid, inputs, ask_for_tx);
         if (add.refused) {
             const auto rv = m_state.mempool().revoke_unverified_islock(txid, inputs);
+            if (restore) return IsdlockAdoption::Refused;
             LOG_WARNING << "[ISLOCK] refused verified isdlock txid="
                         << txid.GetHex().substr(0, 16) << "...: input "
                         << add.outpoint.first.GetHex().substr(0, 16) << ":"
@@ -1352,16 +2483,34 @@ public:
                         << " effects revoked (hold_restored=" << rv.hold_restored
                         << " g4_cleared=" << rv.g4_cleared
                         << " g4_restored=" << rv.g4_restored << ")";
-            return;
+            return IsdlockAdoption::Refused;
         }
+        m_state.mempool().remember_islock_proof(txid, {inputs, cycle_hash, sig});
+        // A template served before the lock arrived may spend one of its
+        // outpoints; a read-back lock too.
+        if (m_on_verified_islock) m_on_verified_islock(txid, inputs);
+        if (restore) return IsdlockAdoption::Verified;
         LOG_INFO << "[ISLOCK] adopted VERIFIED isdlock txid="
                  << txid.GetHex().substr(0, 16) << "... inputs="
                  << inputs.size()
-                 << (add.tx_missing ? " (tx not held: asking peers)" : "");
-        if (m_on_verified_islock) m_on_verified_islock(txid, inputs);
-        if (add.tx_missing && m_on_locked_tx_missing)
+                 << (add.tx_missing ? (ask_for_tx ? " (tx not held: asking peers)"
+                                                  : " (tx not held; drained: not asked for)")
+                                    : "");
+        if (ask_for_tx && add.tx_missing && m_on_locked_tx_missing)
             m_on_locked_tx_missing(txid, from_peer, /*after_clear=*/false);
+        return IsdlockAdoption::Verified;
     }
+
+    std::deque<RestoreItem> m_restore_queue;   // read-back locks to verify again
+    IslockRestore           m_islock_restore;
+    // From the first verify_restored_islocks call after a read-back.
+    std::optional<std::chrono::steady_clock::time_point> m_restore_wait_from;
+    // The lock file's ChainLock, when the header chain holds its block: saved
+    // again, never taken as a verified one.
+    std::optional<ChainPos> m_saved_cl;
+    bool                    m_islock_file_writable{true};
+
+public:
 
     /// Re-request sink: the tx of a VERIFIED lock is neither in the pool nor
     /// in a block on record (a lock adopted before its tx arrived, or its
@@ -2364,6 +3513,9 @@ public:
     /// height from SMLDb; without this the height stayed 0 while have_sml()
     /// was true, so every freshness check keyed on it silently passed. Mirrors
     /// restore_credit_pool(), which already exists for the same reason.
+    /// h == 0 leaves the height unpaired: with an SML held, the NotNewer rule
+    /// then refuses every tip diff except one we asked for whose target is
+    /// the best-chain header tip (tip_diff_not_newer).
     void restore_sml_height(uint32_t h)
     {
         m_sml_current_height = h;
@@ -2518,6 +3670,21 @@ public:
         std::function<void(const uint256& base, const uint256& target)> fn) {
         m_on_sml_rerequest = std::move(fn);
     }
+
+    /// Wall-clock tick (main_dash calls it once a second on the io thread).
+    ///
+    /// The SML re-request (m_sml_resync, min_quiet 4 s) and the 30 s
+    /// doomed-tip demote are both decided inside check_tip_body_overdue(),
+    /// and before this tick that function ran only on maintainer EVENTS:
+    /// on_new_tip, on_mnlistdiff and on_mempool_tx. When the mempool is quiet
+    /// there are no events, so a tip-change getmnlistd that got no reply was
+    /// re-asked only when the next tx happened to arrive. On mainnet
+    /// 2026-12-07 that took 27-48 s, the rigs kept hashing on the old tip the
+    /// whole time, and a block found 21 s after the other block's ChainLock
+    /// was orphaned (h=2584571). The tick lets the configured 4 s re-ask fire
+    /// at 4 s. It changes WHEN the existing checks run, not what they decide:
+    /// the watchdog is time-based, so extra calls never add requests.
+    void on_clock_tick() { check_tip_body_overdue(); }
 
     /// Wire the credit-pool PERSISTENCE sink (main_dash points this at
     /// CreditPoolDb::write_state). Invoked from on_mnlistdiff after an accepted
@@ -2814,6 +3981,8 @@ private:
         }
         std::string plain(o.vch_data.begin(), o.vch_data.end());
         auto trig = parse_superblock_trigger(plain, o.object_hash, m_gov_testnet);
+        if (chk == GovSigCheck::Valid && !admit_trigger_rate(o)) return;
+        if (trig && !admit_trigger_height(o, trig->event_block_height)) return;
         if (chk == GovSigCheck::CannotVerify) {
             const int32_t eh = trig ? trig->event_block_height : 0;
             if (trig && is_history_height(eh)) {           // cannot matter any more
@@ -2832,6 +4001,76 @@ private:
         }
         drop_pending_object(o.object_hash);
         admit_verified_trigger(o, trig);
+    }
+
+    /// Trigger height admission (Dash Core v24.0.6 governance/superblock.cpp):
+    /// dashd never stores a trigger whose event height is not a valid
+    /// superblock height (IsValidBlockHeight, :122-127, checked by the
+    /// CSuperblock constructor at :96-98) or lies more than two cycles ahead
+    /// of its tip (IsExpired, :370-373, applied by AddTrigger at :479 with the
+    /// tip height). Such a trigger is dropped whatever its signature status:
+    /// never stored, held or recorded. An invalid height is final (remembered
+    /// as processed); an ahead-of-tip one is checked again when it is
+    /// delivered again after the tip has moved. The tip is the last serve tip
+    /// height, kept while the serve tip is demoted or invalidated; only before
+    /// the first serve tip is the ahead-of-tip rule not evaluated. Counted in
+    /// gov_triggers_height_refused(). Returns false when dropped.
+    bool admit_trigger_height(const GovObjectContext& o, int32_t h) {
+        const bool valid = is_valid_superblock_height(h, m_gov_sb_start_block, m_gov_sb_cycle);
+        // m_prev_height is 0 only before the first serve tip.
+        const bool ahead = m_prev_height != 0 && superblock_trigger_too_far_ahead(h, m_prev_height, m_gov_sb_cycle);
+        if (valid && !ahead) return true;
+        ++m_gov_triggers_height_refused;
+        if (!valid) note_object_seen(o.object_hash);
+        // As for an invalid signature: a masternode YES already buffered for
+        // this object keeps the unfunded verdict unprovable.
+        if (has_orphan_yes(o.object_hash))
+            m_gov_store.note_outstanding(o.object_hash, GovOutstandingKind::OrphanYesVote, 0);
+        else
+            m_gov_store.clear_outstanding(o.object_hash);   // a held record is dropped too
+        drop_pending_object(o.object_hash);                 // never held
+        LOG_INFO << "[GOVSYNC] trigger " << o.object_hash.GetHex().substr(0, 16)
+                 << " for h=" << h << " NOT ADMITTED: "
+                 << (valid ? "more than two superblock cycles ahead of the last tip h=" +
+                                 std::to_string(m_prev_height)
+                           : std::string("not a superblock height"))
+                 << " (dashd parity) — not stored";
+        return false;
+    }
+
+    /// Per-masternode trigger rate check (trigger_rate_check.hpp; Dash Core
+    /// v24.0.6 MasternodeRateCheck / MasternodeRateUpdate) for a trigger whose
+    /// masternode signature verified. It runs before the event height and
+    /// store rules, so a trigger those rules then refuse still counts. A
+    /// trigger already counted is not checked or counted again (dashd
+    /// processes each object once). A trigger whose signature cannot be
+    /// checked yet is not counted; it is checked when it verifies. A refused
+    /// trigger is dropped: never stored, held or recorded. It is not
+    /// remembered as processed, so a later delivery is checked again (dashd
+    /// does not mark it erased either). Counted in gov_triggers_rate_refused().
+    /// Returns false when dropped.
+    bool admit_trigger_rate(const GovObjectContext& o) {
+        if (m_trigger_rate.counted(o.object_hash)) return true;
+        const TriggerRateLimiter::Key mn{o.mn_outpoint_hash, o.mn_outpoint_index};
+        const auto v = m_trigger_rate.check(mn, o.time, m_now_fn(),
+                                            superblock_cycle_seconds(m_gov_sb_cycle));
+        if (v == TriggerRateVerdict::Ok) {
+            m_trigger_rate.note(mn, o.time, o.object_hash);
+            return true;
+        }
+        ++m_gov_triggers_rate_refused;
+        // As for an invalid signature: a masternode YES already buffered for
+        // this object keeps the unfunded verdict unprovable.
+        if (has_orphan_yes(o.object_hash))
+            m_gov_store.note_outstanding(o.object_hash, GovOutstandingKind::OrphanYesVote, 0);
+        else
+            m_gov_store.clear_outstanding(o.object_hash);   // a held record is dropped too
+        drop_pending_object(o.object_hash);                 // never held
+        LOG_INFO << "[GOVSYNC] trigger " << o.object_hash.GetHex().substr(0, 16)
+                 << " from masternode " << o.mn_outpoint_hash.GetHex().substr(0, 16) << "-"
+                 << o.mn_outpoint_index << " NOT ADMITTED: " << trigger_rate_verdict_name(v)
+                 << " (dashd parity) — not stored";
+        return false;
     }
 
     void admit_verified_trigger(const GovObjectContext& o,
@@ -2869,6 +4108,7 @@ private:
         }
         m_gov_store.clear_outstanding(o.object_hash);
         note_object_seen(o.object_hash);
+        m_gov_sync_status.note_accepted(m_now_fn());   // R5: accepted => re-arm
         LOG_INFO << "[GOVSYNC] trigger " << o.object_hash.GetHex().substr(0, 16)
                  << " (signature verified) for superblock h="
                  << trig->event_block_height << " with "
@@ -2888,7 +4128,11 @@ private:
     void tally_vote(const GovVoteContext& v, const std::string& key) {
         switch (check_vote(v)) {
             case GovSigCheck::Valid:
-                m_gov_store.add_verified_funding_vote(v.parent_hash, key, v.outcome, v.time);
+                // Re-arm only when the store kept the vote: an older vote, or
+                // a same-time lower outcome, from the same masternode is
+                // dropped (ProcessVote returns false, nothing is bumped).
+                if (m_gov_store.add_verified_funding_vote(v.parent_hash, key, v.outcome, v.time))
+                    m_gov_sync_status.note_accepted(m_now_fn());
                 note_vote_seen(v.vote_id);
                 return;
             case GovSigCheck::CannotVerify:
@@ -3553,8 +4797,8 @@ private:
     /// old-tip work — past the propagation window that work is knowingly
     /// doomed, and refusing (dashd fallback / not-populated) is the safe
     /// state. Promotion re-arms the serve tip when the inputs finally land.
-    /// The maintainer owns no timer, so this is checked opportunistically on
-    /// every maintainer event (mempool relay being the high-cadence clock).
+    /// The maintainer owns no timer: this runs on every maintainer event and
+    /// on main_dash's 1 s on_clock_tick(), so a quiet mempool cannot delay it.
     void check_tip_body_overdue() {
         if (!m_body_first_serve_tip || !m_tip_body_pending) return;
 
@@ -3573,25 +4817,34 @@ private:
         // Bounded by SmlResyncWatchdog (min_quiet ~4 s « the 30 s demote, so it
         // fires inside the silent window; geometric backoff; hard cap, after
         // which the demote takes over exactly as today). Target is the HEADER
-        // tip, base is where the SML actually is — byte-identical to the
-        // getmnlistd main_dash's tip-change path already sends, so the base-
-        // continuity guard accepts the reply. (Deliberately the header tip, not
-        // the serve tip m_prev_hash: we are DRIVING the SML forward to enable
-        // promotion, not gating the current serve — the two diverge during a
-        // body-pending window and only the header tip converges the conjunct.)
+        // tip; the base is NOT req->base (where the SML is) but the plan's,
+        // through send_tip_reask, the same rule as the getmnlistd main_dash's
+        // tip-change path sends: the held block while it is the best-chain
+        // header at its height (so the base-continuity guard accepts the
+        // reply), ZERO while another header is there, no re-ask while the
+        // held block is above the header tip. (Deliberately the header tip,
+        // not the serve tip m_prev_hash: we are DRIVING the SML forward to
+        // enable promotion, not gating the current serve — the two diverge
+        // during a body-pending window and only the header tip converges the
+        // conjunct.) A re-ask the plan turns into Skip, or that a full list
+        // ask hold holds back, still counts as an attempt of the watchdog.
         if (m_on_sml_rerequest && m_have_hdr_tip
             && !m_state.sml_current_hash().IsNull()
             && m_state.sml_current_hash() != m_hdr_prev_hash) {
             if (auto req = m_sml_resync.observe(m_hdr_prev_hash,
                                                 m_state.sml_current_hash(),
                                                 m_now_fn())) {
-                LOG_WARNING << "[EMB-DASH] SML behind tip h=" << m_hdr_prev_height
-                            << " (currency ..."
-                            << discriminating_hash_tail(m_state.sml_current_hash())
-                            << " != tip ..." << discriminating_hash_tail(m_hdr_prev_hash)
-                            << ") — re-requesting getmnlistd (attempt "
-                            << req->attempt << ") before the doomed-tip demote";
-                m_on_sml_rerequest(req->base, req->target);
+                // The base follows plan_tip_ask (send_tip_reask): the held
+                // block when it is the best-chain header at its height, ZERO
+                // when another header is there, and no re-ask at all while
+                // the held block is above the header tip.
+                if (send_tip_reask(req->target, nullptr) != TipAskPlan::Kind::Skip)
+                    LOG_WARNING << "[EMB-DASH] SML behind tip h=" << m_hdr_prev_height
+                                << " (currency ..."
+                                << discriminating_hash_tail(m_state.sml_current_hash())
+                                << " != tip ..." << discriminating_hash_tail(m_hdr_prev_hash)
+                                << ") — re-requesting getmnlistd (attempt "
+                                << req->attempt << ") before the doomed-tip demote";
             }
         }
 
@@ -3692,6 +4945,8 @@ private:
     // C3 trigger-object signature seam (unset = CannotVerify = never stored).
     std::function<GovSigCheck(const GovObjectContext&)> m_object_check;
     bool m_gov_testnet{false};       // chain-strict trigger address decode
+    int  m_gov_sb_start_block{DASH_SUPERBLOCK_START_MAINNET};  // trigger height admission
+    int  m_gov_sb_cycle{DASH_SUPERBLOCK_CYCLE_MAINNET};        // trigger height admission
     int  m_gov_min_quorum{0};        // chainparams nGovernanceMinQuorum (0 = unset => fail closed)
     bool m_gov_desync_latched{false};// R6/C5: proven-wrong governance view => never serve
     std::string m_gov_desync_reason; // why the latch fired
@@ -3727,6 +4982,9 @@ private:
     std::deque<uint256> m_proposal_order;
     uint64_t m_gov_triggers_seen{0};
     uint64_t m_gov_triggers_rejected{0};
+    uint64_t m_gov_triggers_height_refused{0};
+    uint64_t m_gov_triggers_rate_refused{0};
+    TriggerRateLimiter m_trigger_rate;       // per-masternode trigger rate (admit_trigger_rate)
     std::function<void()> m_on_state_dirty;  // SML/bestCL/reorg -> re-issue work
     std::function<void()> m_on_mn_reseed;    // payee desync -> authoritative protx re-seed
     ReseedReason m_last_reseed_reason{ReseedReason::None};   // F2: why the last ask fired
@@ -3867,6 +5125,21 @@ private:
     uint64_t m_block_buffer_inserts{0};
     uint64_t m_block_buffer_evictions{0};
     std::function<std::optional<uint256>(uint32_t)> m_chain_hash_at_height_fn;
+
+    // Tip mnlistdiff authentication (set_tip_header_root_fn / on_mnlistdiff).
+    TipHeaderLookupFn               m_tip_header_root_fn;   // unset = as before the hook
+    std::function<uint256()>        m_best_header_tip_fn;   // unset = no diff is for the header tip
+    SmlAuthMode                     m_sml_auth_mode{SmlAuthMode::Strict};
+    std::function<TipDiffContext()> m_tip_diff_context_fn;  // unset = solicited
+    TipDiffAuthCounters             m_tip_auth;
+    std::optional<ParkedTipDiff>    m_parked_tip_diff;      // one slot, highest height
+    uint32_t                        m_tip_reask_budget{kTipDiffRefusalsBeforeResync}; // re-asks left this header tip
+    bool                            m_tip_resync_spent{false};  // this header tip's full resync was used
+    std::function<void(const uint256&, const uint256&, const std::string&)>
+                                    m_on_tip_refusal_reask;     // refusal re-ask with the refused peer
+    std::array<TipLogGate, kTipLogSlots> m_tip_log{};
+    std::optional<int64_t>          m_tip_full_ask_at;          // when the hold of the full list ask for a held block off the best chain started
+    uint256                         m_tip_full_ask_target;      // the target of that ask
 };
 
 } // namespace coin

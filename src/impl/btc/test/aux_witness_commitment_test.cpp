@@ -368,3 +368,25 @@ TEST(AuxWitnessCommitment, EmbeddedNmcTemplateWithWitnessTxCommits)
               std::vector<unsigned char>(expect.data(), expect.data() + 32));
     EXPECT_NE(hex_of(c), kEmptyCommitment);
 }
+
+TEST(AuxWitnessCommitment, WtxidFromDataWhenHashAbsent)
+{
+    // A template transaction with witness data and no "hash": its wtxid is
+    // SHA256d of "data" (the witness serialization), not its txid.
+    const auto tx = witness_tx(9);
+    nlohmann::json entry = tmpl_entry(tx);
+    entry.erase("hash");
+    const nlohmann::json tmpl = {{"rules", nlohmann::json::array({"segwit"})},
+                                 {"transactions", nlohmann::json::array({entry})}};
+    const auto c = MergedMiningManager::aux_witness_commitment(1, tmpl);
+    ASSERT_EQ(c.size(), 38u);
+    auto ref = [](const uint256& leaf) {
+        const uint256 root = ref_root({uint256(), leaf});
+        std::vector<unsigned char> pre(root.data(), root.data() + 32);
+        pre.insert(pre.end(), 32, 0x00);
+        const uint256 h = Hash(std::span<const unsigned char>(pre.data(), pre.size()));
+        return std::vector<unsigned char>(h.data(), h.data() + 32);
+    };
+    EXPECT_EQ(std::vector<unsigned char>(c.begin() + 6, c.end()), ref(wtxid_of(tx)));
+    EXPECT_NE(std::vector<unsigned char>(c.begin() + 6, c.end()), ref(txid_of(tx)));
+}

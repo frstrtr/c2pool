@@ -947,6 +947,9 @@ public:
     // The window is the one an offered block on that branch is judged with; the
     // seed is resolved on the anchor's branch. The rules version never drops
     // below the tip's. false + why = cannot judge it now (never a fault).
+    // The seed is the row at the seed height on the anchor's branch, or the
+    // best chain's id for that height from a best-chain row above it; a seed
+    // height above the anchor answers false.
     bool context_target(const Hash& anchor_id,
                         const std::vector<std::pair<std::uint64_t, U128>>& above,
                         std::uint8_t major_version, U128& difficulty, Hash& seed,
@@ -977,9 +980,11 @@ public:
             }
             difficulty = dw.next_difficulty(rules);
         }
-        const std::optional<Hash> s = seed_on_branch_(rx_seedheight(height), anchor_id);
+        const std::uint64_t seed_h = rx_seedheight(height);
+        const std::optional<Hash> s = seed_on_own_branch_(seed_h, anchor_id);
         if (!s) {
-            why = "the RandomX seed block for that height is not held";
+            why = seed_h > anchor_h ? "the RandomX seed height is above the anchor block"
+                                    : "the RandomX seed block for that height is not held";
             return false;
         }
         seed = *s;
@@ -2862,6 +2867,32 @@ private:
         if (const RowRecord* r = rows_.by_id(cursor)) {
             if (r->row.height == epoch_height) return r->row.id;
         }
+        return rows_.id_at_epoch_height(epoch_height);
+    }
+
+    // The seed id at an epoch height from the rows of the branch ending at
+    // `branch_tip` alone. The walk goes down from `branch_tip` by parent links,
+    // at most SEEDHASH_EPOCH_BLOCKS + SEEDHASH_EPOCH_LAG of them, reading at
+    // each id the alternative block, else the best-chain row. A row at the
+    // epoch height answers its own id; a best-chain row above it answers the
+    // best chain's id for that height (none held: none). A row below the epoch
+    // height, an unresolved alternative block, an id in neither store and a
+    // walk past the link bound answer none.
+    std::optional<Hash> seed_on_own_branch_(std::uint64_t epoch_height,
+                                            const Hash& branch_tip) const {
+        Hash        cursor = branch_tip;
+        std::size_t guard  = 0;
+        while (const AltBlock* b = alt_.find(cursor)) {
+            if (!b->resolved) return std::nullopt;
+            if (b->height == epoch_height) return b->id;
+            if (b->height < epoch_height) return std::nullopt;
+            cursor = b->prev_id;
+            if (++guard > SEEDHASH_EPOCH_BLOCKS + SEEDHASH_EPOCH_LAG) return std::nullopt;
+        }
+        const RowRecord* r = rows_.by_id(cursor);
+        if (r == nullptr) return std::nullopt;
+        if (r->row.height == epoch_height) return r->row.id;
+        if (r->row.height < epoch_height) return std::nullopt;
         return rows_.id_at_epoch_height(epoch_height);
     }
 

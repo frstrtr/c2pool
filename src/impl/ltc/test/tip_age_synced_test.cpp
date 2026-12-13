@@ -58,6 +58,8 @@ struct LtcTipAt {
 
     explicit LtcTipAt(uint32_t time)
     {
+        // The chain takes a header up to 2 h ahead of its clock; is_synced reads the wall clock.
+        chain.set_clock([] { return static_cast<int64_t>(std::time(nullptr)) + 4 * 3600; });
         EXPECT_TRUE(chain.init());
         const auto g = ltc_test::easy_testnet_genesis();
         EXPECT_TRUE(chain.add_header(g));

@@ -702,6 +702,14 @@ public:
         std::atomic<uint64_t> script_peers_dropped{0};   // senders dropped for a mandatory failure
         std::atomic<uint64_t> template_unverified_left_out{0}; // txs selections left out: scripts not passed under the block's flags
         std::atomic<uint64_t> template_scripts_unset{0}; // selections that took no tx: script checks required, not set
+        // The last selection's priced txs no block on this view can carry yet
+        // (SelectionLeftOut): txs, wire bytes, fees.
+        std::atomic<uint64_t> left_parent_txs{0}, left_parent_bytes{0}, left_parent_fee{0};
+        std::atomic<uint64_t> left_coin_txs{0}, left_coin_bytes{0}, left_coin_fee{0};
+        std::atomic<uint64_t> left_relay_txs{0}, left_relay_bytes{0}, left_relay_fee{0};
+        std::atomic<uint64_t> left_script_txs{0}, left_script_bytes{0}, left_script_fee{0};
+        std::atomic<bool>     left_scanned{false}, left_capped{false};
+        std::atomic<uint64_t> left_coin_lookups{0};
     };
 
     /// Orphan set bounds (Dogecoin Core 1.14 net_processing.cpp / net_processing.h).
@@ -1022,7 +1030,9 @@ public:
     ///  "template_sigop_skipped", "template_sigop_cost", "template_bip68_skipped",
     ///  "sigop_limit", "orphans",
     ///  "orphans_promoted", "orphans_dropped", "admitted_unpriced",
-    ///  "still_unknown"}
+    ///  "still_unknown", "template_left_out": {"parent_unselected",
+    ///  "coin_absent", "relay_waiting", "scripts_pending"}: {"txs", "bytes",
+    ///  "fee_sat"} of the last selection}
     nlohmann::json reject_stats_json() const {
         nlohmann::json rejected = nlohmann::json::object();
         for (int c = 0; c < Reject::count; ++c)
@@ -1066,6 +1076,26 @@ public:
             {"script_peers_dropped", m_stats.script_peers_dropped.load(std::memory_order_relaxed)},
             {"template_unverified_left_out", m_stats.template_unverified_left_out.load(std::memory_order_relaxed)},
             {"template_scripts_unset", m_stats.template_scripts_unset.load(std::memory_order_relaxed)},
+            {"template_left_out", {
+                {"parent_unselected", {
+                    {"txs", m_stats.left_parent_txs.load(std::memory_order_relaxed)},
+                    {"bytes", m_stats.left_parent_bytes.load(std::memory_order_relaxed)},
+                    {"fee_sat", m_stats.left_parent_fee.load(std::memory_order_relaxed)}}},
+                {"coin_absent", {
+                    {"txs", m_stats.left_coin_txs.load(std::memory_order_relaxed)},
+                    {"bytes", m_stats.left_coin_bytes.load(std::memory_order_relaxed)},
+                    {"fee_sat", m_stats.left_coin_fee.load(std::memory_order_relaxed)}}},
+                {"relay_waiting", {
+                    {"txs", m_stats.left_relay_txs.load(std::memory_order_relaxed)},
+                    {"bytes", m_stats.left_relay_bytes.load(std::memory_order_relaxed)},
+                    {"fee_sat", m_stats.left_relay_fee.load(std::memory_order_relaxed)}}},
+                {"scripts_pending", {
+                    {"txs", m_stats.left_script_txs.load(std::memory_order_relaxed)},
+                    {"bytes", m_stats.left_script_bytes.load(std::memory_order_relaxed)},
+                    {"fee_sat", m_stats.left_script_fee.load(std::memory_order_relaxed)}}},
+                {"scanned", m_stats.left_scanned.load(std::memory_order_relaxed)},
+                {"coin_lookups", m_stats.left_coin_lookups.load(std::memory_order_relaxed)},
+                {"capped", m_stats.left_capped.load(std::memory_order_relaxed)}}},
         };
     }
 
@@ -1302,14 +1332,17 @@ public:
         return m_pool.size();
     }
 
+    /// Base (no-witness) bytes of every entry: the unit of the pool's size
+    /// cap. Not comparable with priced_bytes() (wire bytes).
     size_t byte_size() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_total_bytes;
     }
 
-    /// Wire bytes of the priced (fee_known) transactions: what a selection
-    /// can take, as TemplateBuilder counts a selected tx (base + witness).
-    /// An unpriced (quarantined) tx enters no template.
+    /// Wire bytes (base + witness) of the priced (fee_known) transactions:
+    /// what a selection can take, in the unit TemplateBuilder counts a
+    /// selected tx. An unpriced (quarantined) tx enters no template. Not the
+    /// unit of byte_size(), which sums base sizes only (the pool's cap).
     uint64_t priced_bytes() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         uint64_t sum = 0;
@@ -1419,6 +1452,42 @@ public:
     /// outpoints it spends (no selected tx spends one again: the HogEx's own
     /// inputs) and the txids it carries (never selected again; a pool tx
     /// that spends one of their outputs may follow them).
+    /// Priced txs a selection left out because no block on this view can
+    /// carry them yet (UNDERFILL split): `relay_waiting`, its senders do not
+    /// qualify yet (enable_relay_quorum); `scripts_pending`, its scripts have
+    /// not passed under the flags of the block being built (set_script_flags,
+    /// or every priced tx while require_script_flags holds and none are set);
+    /// `parent_unselected`, an input's parent is in the pool but not in the
+    /// template (an unpriced parent, or one left out itself); `coin_absent`,
+    /// an input in neither the pool nor the view (nor the template's seed).
+    /// A tx counts in the first of these that applies. Counted after the
+    /// selection; the selection is unchanged.
+    struct LeftOut {
+        uint64_t txs{0};
+        uint64_t bytes{0};   // wire bytes (base + witness), as priced_bytes counts them
+        uint64_t fee{0};
+    };
+    struct SelectionLeftOut {
+        LeftOut parent_unselected;
+        LeftOut coin_absent;
+        LeftOut relay_waiting;
+        LeftOut scripts_pending;
+        // The split is scanned only for a selection the UNDERFILL guard could
+        // warn on (under LEFT_OUT_SCAN_BELOW_BYTES); a full block skips it.
+        bool scanned{false};
+        // View lookups the scan made (each may read LevelDB on a cache miss):
+        // at most LEFT_OUT_MAX_COIN_LOOKUPS. Past the cap a tx is checked for
+        // an unselected parent only, and `capped` is set.
+        uint64_t coin_lookups{0};
+        bool capped{false};
+    };
+    // The left-out split's only reader is the UNDERFILL guard, which warns on
+    // a near-empty template only (TemplateBuilder::UNDERFILL_MIN_FILL_BYTES,
+    // static_asserted equal there). A selection at or over this many wire
+    // bytes is not scanned: master skipped those txs once the block was full.
+    static constexpr uint64_t LEFT_OUT_SCAN_BELOW_BYTES = 50'000;
+    static constexpr uint64_t LEFT_OUT_MAX_COIN_LOOKUPS = 2'048;
+
     struct SelectionSeed {
         std::set<std::pair<uint256, uint32_t>> consumed;
         std::set<uint256> in_template;
@@ -1487,10 +1556,13 @@ public:
     /// (SelectionSeed: at least the HogEx's inputs); those txs are not in the
     /// result, nor in total_fees. A HogAddr coin is never spent by a
     /// selected tx.
+    /// With `left_out` it also receives the selection's SelectionLeftOut (the
+    /// stats keep the last one).
     std::pair<std::vector<SelectedTx>, uint64_t>
     get_sorted_txs_with_fees(uint32_t max_weight,
                              std::optional<LockTimeCutoff> final_at = std::nullopt,
-                             const SelectionSeed* seed = nullptr) const {
+                             const SelectionSeed* seed = nullptr,
+                             SelectionLeftOut* left_out = nullptr) const {
         std::lock_guard<std::mutex> lock(m_mutex);
 
         std::vector<SelectedTx> result;
@@ -1512,6 +1584,13 @@ public:
                           << "] Mempool: script checks are required and not set"
                           << " (set_script_flags): its templates carry no transactions";
             }
+            // Every priced tx waits for its scripts (the UNDERFILL split).
+            SelectionLeftOut lo;
+            lo.scanned = true;
+            for (const auto& [txid, entry] : m_pool)
+                if (entry.fee_known)
+                    count_left_out(lo.scripts_pending, entry);
+            publish_left_out(lo, left_out);
             return {std::move(result), total_fees};
         }
         std::set<uint256> selected;
@@ -1528,6 +1607,7 @@ public:
         }
         const int64_t sigop_limit = m_sigop_rules.max_block_cost;
         std::set<uint256> sigop_left_out;  // txs the sigop limit kept out of this selection
+        uint64_t selected_wire_bytes = 0;   // base + witness of the txs this selection takes
 
         // The template's block for BIP68, its median times past looked up
         // once per height.
@@ -1573,11 +1653,13 @@ public:
         // Relay eligibility (enable_relay_quorum): a tx whose senders do not
         // qualify is kept out, judged by the stored copy's wtxid; its
         // descendants wait (parents before children below).
+        std::set<uint256> relay_held, scripts_held;   // the UNDERFILL split's first buckets
         if (m_relay_quorum_on.load()) {
             uint64_t ineligible = 0;
             for (const auto& [txid, entry] : m_pool)
                 if (!barred.count(txid) && !m_relay_quorum.eligible(entry.wtxid)) {
                     barred.insert(txid);
+                    relay_held.insert(txid);
                     ++ineligible;
                 }
             if (ineligible)
@@ -1592,6 +1674,7 @@ public:
             for (const auto& [txid, entry] : m_pool)
                 if (!barred.count(txid) && (!entry.scripts_ok || (entry.verified_flags & need) != need)) {
                     barred.insert(txid);
+                    scripts_held.insert(txid);
                     ++unverified;
                 }
             if (unverified)
@@ -1684,6 +1767,7 @@ public:
                 sigop_left_out.erase(entry.txid);
                 total_weight += entry.weight;
                 total_fees += entry.fee;
+                selected_wire_bytes += uint64_t{entry.base_size} + entry.witness_size;
                 result.push_back({entry.tx, entry.fee, true});
                 selected.insert(entry.txid);
                 for (const auto& vin : entry.tx.vin)
@@ -1697,7 +1781,87 @@ public:
             m_stats.template_bip68_skipped.fetch_add(bip68_left_out.size(), std::memory_order_relaxed);
         m_stats.template_sigop_cost.store(sigop_used, std::memory_order_relaxed);
 
+        // UNDERFILL split: priced txs this selection left out, by why it
+        // cannot take them here (counted, not selected differently):
+        //   relay_waiting / scripts_pending: the pool's own gates above held
+        //     the tx itself (its senders, its scripts);
+        //   parent_unselected: an input from a pool tx the selection did not
+        //     take: an unpriced parent, or a priced parent itself left out
+        //     (weight, sigops, BIP68, finality);
+        //   coin_absent: a confirmed input the view does not hold.
+        // Scanned only when the selection is under LEFT_OUT_SCAN_BELOW_BYTES
+        // (the guard reads it only then), with at most
+        // LEFT_OUT_MAX_COIN_LOOKUPS view lookups: this runs under the pool
+        // mutex on every rebuild.
+        SelectionLeftOut lo;
+        if (selected_wire_bytes < LEFT_OUT_SCAN_BELOW_BYTES) {
+            lo.scanned = true;
+            for (const auto& [txid, entry] : m_pool) {
+                if (!entry.fee_known || selected.count(txid))
+                    continue;
+                if (relay_held.count(txid)) {
+                    count_left_out(lo.relay_waiting, entry);
+                    continue;
+                }
+                if (scripts_held.count(txid)) {
+                    count_left_out(lo.scripts_pending, entry);
+                    continue;
+                }
+                bool parent_out = false, coin_out = false;
+                for (const auto& vin : entry.tx.vin) {
+                    auto parent = m_pool.find(vin.prevout.hash);
+                    if (parent != m_pool.end() && vin.prevout.index < parent->second.tx.vout.size()) {
+                        if (!selected.count(vin.prevout.hash)) {
+                            parent_out = true;   // the first bucket: decided
+                            break;
+                        }
+                    } else if (!coin_out && !selected.count(vin.prevout.hash)) {
+                        if (lo.coin_lookups >= LEFT_OUT_MAX_COIN_LOOKUPS) {
+                            lo.capped = true;
+                            continue;
+                        }
+                        ++lo.coin_lookups;
+                        core::coin::Coin coin;
+                        if (!utxo->get_coin(core::coin::Outpoint(vin.prevout.hash, vin.prevout.index), coin))
+                            coin_out = true;
+                    }
+                }
+                LeftOut* bucket = parent_out ? &lo.parent_unselected : coin_out ? &lo.coin_absent : nullptr;
+                if (bucket)
+                    count_left_out(*bucket, entry);
+            }
+        }
+        publish_left_out(lo, left_out);
+
         return {std::move(result), total_fees};
+    }
+
+    /// One priced tx into a bucket of the UNDERFILL split.
+    static void count_left_out(LeftOut& bucket, const MempoolEntry& entry) {
+        ++bucket.txs;
+        bucket.bytes += uint64_t{entry.base_size} + entry.witness_size;
+        bucket.fee += entry.fee;
+    }
+
+    /// The split of the last selection: into the stats, and to `out` if given.
+    void publish_left_out(const SelectionLeftOut& lo, SelectionLeftOut* out) const {
+        m_stats.left_parent_txs.store(lo.parent_unselected.txs, std::memory_order_relaxed);
+        m_stats.left_parent_bytes.store(lo.parent_unselected.bytes, std::memory_order_relaxed);
+        m_stats.left_parent_fee.store(lo.parent_unselected.fee, std::memory_order_relaxed);
+        m_stats.left_coin_txs.store(lo.coin_absent.txs, std::memory_order_relaxed);
+        m_stats.left_coin_bytes.store(lo.coin_absent.bytes, std::memory_order_relaxed);
+        m_stats.left_coin_fee.store(lo.coin_absent.fee, std::memory_order_relaxed);
+        m_stats.left_relay_txs.store(lo.relay_waiting.txs, std::memory_order_relaxed);
+        m_stats.left_relay_bytes.store(lo.relay_waiting.bytes, std::memory_order_relaxed);
+        m_stats.left_relay_fee.store(lo.relay_waiting.fee, std::memory_order_relaxed);
+        m_stats.left_script_txs.store(lo.scripts_pending.txs, std::memory_order_relaxed);
+        m_stats.left_script_bytes.store(lo.scripts_pending.bytes, std::memory_order_relaxed);
+        m_stats.left_script_fee.store(lo.scripts_pending.fee, std::memory_order_relaxed);
+        m_stats.left_scanned.store(lo.scanned, std::memory_order_relaxed);
+        m_stats.left_coin_lookups.store(lo.coin_lookups, std::memory_order_relaxed);
+        m_stats.left_capped.store(lo.capped, std::memory_order_relaxed);
+        if (out)
+            *out = lo;
     }
 
     /// The selection without a finality cutoff, from `seed`.

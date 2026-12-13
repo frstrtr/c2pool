@@ -92,6 +92,12 @@ public:
     RatchetState state() const { return state_; }
     int64_t target_version() const { return target_version_; }
     int64_t base_version() const { return base_version_; }
+    /// Read-only views of the ACTIVATED count get_share_version keeps
+    /// (p2pool data.py:3267-3270): the shares counted toward CONFIRMED, and
+    /// the chain depth of the last call that counted (0: none since the
+    /// activation or the load).
+    int32_t confirm_count() const { return confirm_count_; }
+    int32_t last_seen_height() const { return last_seen_height_; }
 
     /// Determine which share version to produce based on network state.
     /// Returns (share_version, desired_version_to_vote).

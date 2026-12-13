@@ -127,9 +127,10 @@ static void n3_seeds(Checker& C, Rig& rig) {
       "N1 two nodes draw different non-zero random 64-bit nonces");
 }
 
+// A port free on every local address (the nodes below listen on 0.0.0.0:P or 127.0.0.1:P).
 static u16 free_port() {
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = 0;
+    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY); a.sin_port = 0;
     ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a);
     socklen_t l = sizeof a; ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &l); ::close(fd);
     return ntohs(a.sin_port);
@@ -322,27 +323,50 @@ static void n5_dup(Checker& C, Rig& rig) {
     C(agree, "N5 cross pair: both ends close the link dialed by the HIGHER nonce, in any arrival order; same dialer: only it closes");
 }
 
-// A manual node (no threads) on `clk`: listens on 0.0.0.0:P, --relay-peer = 127.0.1.1:P (itself).
-static std::unique_ptr<RNode> self_alias_node(Rig& rig, const char* name, u16 P, const StepClock& clk, HelloGate& g) {
-    pb::PathbRelayOptions o = nopts("0.0.0.0", {{"127.0.1.1", P}});
-    o.listen_port = P;
-    o.threads = false;
-    auto A = rig.make(name, o, false, false, clk.clock());
-    A->links.set_tap([&g](u64, const std::vector<u8>& f) { g.tap(f); });
+// A manual node (no threads) on `clk`, started: listens on 0.0.0.0:P, --relay-peer = 127.0.1.1:P (itself).
+// P is a free_port(); a port taken by another socket before the listen is replaced by a fresh one (at most 8 ports).
+// started false: no port was listened on (the node is returned unstarted).
+static std::unique_ptr<RNode> self_alias_node(Rig& rig, const char* name, u16& P, const StepClock& clk, HelloGate& g,
+                                              bool& started) {
+    std::unique_ptr<RNode> A;
+    started = false;
+    for (int i = 0; i < 8 && !started; ++i) {
+        P = free_port();
+        pb::PathbRelayOptions o = nopts("0.0.0.0", {{"127.0.1.1", P}});
+        o.listen_port = P;
+        o.threads = false;
+        A = rig.make(name, o, false, false, clk.clock());
+        A->links.set_tap([&g](u64, const std::vector<u8>& f) { g.tap(f); });
+        std::string why;
+        started = A->start(why);
+        if (!started) std::printf("    %s: %s (port %u)\n", name, why.c_str(), static_cast<unsigned>(P));
+    }
     return A;
 }
 // One tick dials the alias; both HELLOs are sent and reach the relay node, where each waits on the owner queue
-// (not pumped). out / in: the dialed and the accepted link.
+// (not pumped). out / in: the dialed and the accepted link. A step not reached prints the node's state.
 static bool self_pair(RNode& A, HelloGate& g, u64& out, u64& in) {
+    const auto state = [&](const char* step) {
+        std::printf("    %s: %s not reached: links=%zu hello_sent=%llu hellos_held=%d hellos_queued=%llu dials=%llu "
+                    "dial_fail=%llu ids=", A.name.c_str(), step, A.links.net().n_peers(),
+                    (unsigned long long)A.st().hello_sent.load(), g.count(),
+                    (unsigned long long)A.links.handled(pb::kOpFbHello), (unsigned long long)A.st().dials.load(),
+                    (unsigned long long)A.st().dial_fail.load());
+        for (u64 id : A.links.net().peer_ids())
+            std::printf("%llu%s ", (unsigned long long)id, A.links.net().is_inbound(id) ? "in" : "out");
+        std::printf("\n");
+        A.dump_logs();
+        return false;
+    };
     A.r().tick();
-    if (!wait_until([&] { return A.links.net().n_peers() == 2; }, 8000ms, 5ms)) return false;
-    if (!wait_until([&] { A.r().pump(); return A.st().hello_sent.load() == 2; }, 8000ms, 5ms)) return false;
-    if (!wait_until([&] { return g.count() == 2; }, 8000ms, 5ms)) return false;
+    if (!wait_until([&] { return A.links.net().n_peers() == 2; }, 8000ms, 5ms)) return state("two links");
+    if (!wait_until([&] { A.r().pump(); return A.st().hello_sent.load() == 2; }, 8000ms, 5ms)) return state("two HELLOs sent");
+    if (!wait_until([&] { return g.count() == 2; }, 8000ms, 5ms)) return state("two HELLOs read");
     g.release();
-    if (!wait_until([&] { return A.links.handled(pb::kOpFbHello) == 2; }, 8000ms, 5ms)) return false;
+    if (!wait_until([&] { return A.links.handled(pb::kOpFbHello) == 2; }, 8000ms, 5ms)) return state("two HELLOs queued");
     out = in = 0;
     for (u64 id : A.links.net().peer_ids()) (A.links.net().is_inbound(id) ? in : out) = id;
-    return out != 0 && in != 0 && A.st().dials.load() == 1;
+    return (out != 0 && in != 0 && A.st().dials.load() == 1) || state("one dialed and one accepted link, one dial");
 }
 
 static void n6_release(Checker& C, Rig& rig) {
@@ -350,11 +374,12 @@ static void n6_release(Checker& C, Rig& rig) {
     {   // A: the dialed link leaves the link table and its peer entry (hello_timeout_ms 3000); its down event is held
         StepClock clk;
         HelloGate g;
-        const u16 P = free_port();
-        auto A = self_alias_node(rig, "N6A", P, clk, g);
+        u16 P = 0;
+        bool started = false;
+        auto A = self_alias_node(rig, "N6A", P, clk, g, started);
         GateOpener go{g};
         u64 out = 0, in = 0;
-        C(A->start() && self_pair(*A, g, out, in), "N6 A: one dial of the alias, both HELLOs queued on the relay node");
+        C(started && self_pair(*A, g, out, in), "N6 A: one dial of the alias, both HELLOs queued on the relay node");
         A->links.hold_downs();
         A->r().drop_peer(in);
         const bool gone = wait_until([&] { return A->links.held_downs() == 2 && !A->links.has_peer(out); }, 8000ms, 5ms);
@@ -376,11 +401,12 @@ static void n6_release(Checker& C, Rig& rig) {
     {   // B: both down events run before the queued HELLOs
         StepClock clk;
         HelloGate g;
-        const u16 P = free_port();
-        auto A = self_alias_node(rig, "N6B", P, clk, g);
+        u16 P = 0;
+        bool started = false;
+        auto A = self_alias_node(rig, "N6B", P, clk, g, started);
         GateOpener go{g};
         u64 out = 0, in = 0;
-        C(A->start() && self_pair(*A, g, out, in), "N6 B: one dial of the alias, both HELLOs queued on the relay node");
+        C(started && self_pair(*A, g, out, in), "N6 B: one dial of the alias, both HELLOs queued on the relay node");
         A->r().drop_peer(in);
         const bool down = wait_until([&] { return A->links.downs() == 2; }, 8000ms, 5ms);
         const u64 stale0 = A->st().stale_events.load();

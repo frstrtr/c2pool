@@ -371,9 +371,16 @@ TEST(DashPreanchorHeaderBackfill, UnheldAnchorInstallsNothing)
 TEST(DashPreanchorHeaderBackfill, ReinstallReindexesHeldHeadersAfterARebuild)
 {
     SynthChain c = build_chain(2513000, 3);
+    // The anchor is the store's fast-start checkpoint, as on mainnet: there a
+    // header on the anchor takes the near-anchor bound, where a lone synthetic
+    // root without one leaves its DGW window not held (refused).
+    DashChainParams::Checkpoint cp{};
+    cp.height = c.anchor_height;
+    cp.hash   = c.anchor_hash;
+    c.params.fast_start_checkpoint = cp;
     HeaderChain hc(c.params);
     ASSERT_TRUE(hc.init());
-    hc.set_dynamic_checkpoint(c.anchor_height, c.anchor_hash);
+    ASSERT_EQ(hc.height(), c.anchor_height);
     ASSERT_EQ(hc.install_preanchor_span(c.anchor_hash, c.batch), c.below.size());
     for (const auto& [h, id] : c.below) {
         auto e = hc.get_header_by_height(h);

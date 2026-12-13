@@ -484,7 +484,7 @@ TEST(DgbStratumWonBlock, MainDgbWiresBothArmsThatWay)
     // submitblock's thread, after coin_node and coin_p2p (so it goes first),
     // before the sharechain arm takes it; runs a job only with an RPC.
     const auto node = m.find("dgb::coin::CoinNode coin_node(");
-    const auto p2p = m.find("std::shared_ptr<dgb::coin::p2p::NodeP2P<dgb::Config>> coin_p2p;");
+    const auto p2p = m.find("std::unique_ptr<dgb::coin::CoinPool<dgb::Config>> coin_p2p;");
     const auto pool = m.find("auto won_block_rpc = std::make_shared<dgb::coin::WonBlockRpcThread>();");
     const auto share_arm = m.find("auto dgb_on_block_found = dgb::coin::make_on_block_found(");
     ASSERT_NE(node, std::string::npos);

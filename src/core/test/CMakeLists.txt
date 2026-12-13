@@ -26,6 +26,12 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # vector, UB). IPv4 loopback only, so it runs where the DualFamilyDial
     # cases that reached it skip. FOLDED into the EXISTING core_test target.
     #
+    # socket_payload_growth_test.cpp: core::Socket's inbound payload buffer
+    # grows with the bytes received (PAYLOAD_READ_CHUNK pieces), messages are
+    # delivered byte-identical across chunk boundaries, checksum and cap errors
+    # are unchanged, and a core::Factory gives its sockets its per-socket cap.
+    # IPv4 loopback only. FOLDED into the EXISTING core_test target.
+    #
     # socket_write_queue_test.cpp: the core::Socket OUTBOUND WRITE QUEUE (#863).
     # Drives a real loopback TCP pair with a small send buffer and submits
     # overlapping composed writes from off-io threads; without the queue those
@@ -89,14 +95,14 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # tolerance. Same fold-into-core_test reasoning as every TU here (a new
     # add_executable is the #769 "Not Run" trap).
     # web_server_frozen_pool_rate_guard_test.cpp: the frozen-estimator
-    # graph-store guard (dash.voidbind.com 48.96 TH/s rectangle). Pins the
+    # graph-store guard (a 48.96 TH/s rectangle in a stored graph). Pins the
     # ingest cap (a bit-identical nonzero pool rate is recorded for at most
     # kMaxIdenticalPoolRateRun samples, then honest-absent 0), verbatim
     # recording of a live/varying estimator, and the load-time purge of
     # pre-guard plateau runs plus their derived desired_versions. Same
     # fold-into-core_test reasoning as every TU here.
     # web_server_daemonless_graph_feed_test.cpp: the daemonless graph-store feed
-    # fix (dash.voidbind.com ~6 days of all-zero /web/graph_data). Pins that
+    # fix (~6 days of an all-zero /web/graph_data). Pins that
     # network_difficulty is fed (not fabricated) — honest-absent 0 before the
     # embedded header follower feeds it, verbatim once fed — and that
     # unique_miner_count falls back to the pool-wide sharechain payout-address
@@ -146,8 +152,8 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # the node's fd plan): a connection beyond it closed at once, a slot freed
     # when its connection ends. Same fold-into-core_test reasoning.
     # web_server_ip_mask_test.cpp: issue #1985 miner/peer IP masking for web
-    # viewers that are not direct local (/stratum_stats, peer views,
-    # /ban_stats). Same fold-into-core_test reasoning as every TU here.
+    # viewers that are not direct local (/stratum_stats, peer views). Same
+    # fold-into-core_test reasoning as every TU here.
     # web_server_mweb_hogex_test.cpp: the LTC MWEB release-gate KAT. A found
     # block reaches submitblock and the P2P relay as ... | HogEx | 01 mweb;
     # mweb without a trailing HogEx, or a HogEx without mweb, never reaches
@@ -228,6 +234,16 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # keeps its last job (one pending retry, bounded); a work source with the
     # PPLNS at hand is unchanged. Same fold-into-core_test reasoning as every
     # TU here.
+    # web_server_job_pair_test.cpp: one share-version pair per job
+    # (set_pair_hooks): the job's split, V35 finder fee and ref_hash use the
+    # pair taken once at the start of the build; no pair holds the job; a
+    # cached split is reused only for its own pair (job decision, write
+    # guard, refresh_work's busy reuse); refresh_work writes the donation
+    # script and cached version; a partial hook set holds every job. Same
+    # fold-into-core_test reasoning as every TU here.
+    # web_server_job_build_unchanged_test.cpp: without the pair hooks a job's
+    # coinbase and ref_hash inputs are byte-for-byte those recorded from the
+    # same calls before the pair hooks existed. Same folding rule.
     # web_server_rpc_refresh_test.cpp: the coin daemon's template refresh
     # over RPC (one-shot fetch + the --no-embedded getblocktemplate poll) is
     # armed for a coin node attached after start() (c2pool-ltc starts its web
@@ -242,6 +258,16 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # coinbase value, bits and donation it was computed for (also with a
     # refresher racing four job builders). Same fold-into-core_test reasoning
     # as every TU here.
+    # web_server_pplns_miner_status_test.cpp: GET /pplns/miner/<addr> is 200
+    # for a miner in the window, 404 for an unknown well-formed address, 400
+    # for a malformed one ({"error":"invalid_address"}); /miner_thresholds carries
+    # min_payout / block_subsidy on every coin with the *_ltc keys as equal
+    # aliases (#2065). Same fold-into-core_test reasoning as every TU here.
+    # dash_pplns_hashrate_crosscheck_test.cpp: a synthetic DASH window, one
+    # miner: the /pplns/miner hashrate (ring fed by verified-share targets and
+    # the DASH stratum sink) is within 15 % of the stratum rate (d x 2^32 per
+    # accepted submission) over the same 120 s (#2065 item 2). Same
+    # fold-into-core_test reasoning as every TU here.
     # web_server_redistribute_type_test.cpp: a share's payout replaced by
     # --redistribute (Case 3) or the node fee draw keeps its recipient's own
     # script type (P2SH as P2SH, P2WPKH as P2WPKH; never a script hash as
@@ -303,6 +329,8 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # sigop_cost_test.cpp: core/coin/sigop_cost.hpp on the scriptSig shapes
     # Core's GetSigOpCount(scriptSig) / CountWitnessSigOps read (the last
     # push of a push-only scriptSig; 0 when it does not parse). Same folding.
+    # header_work_floor_test.cpp: core/coin/header_work_floor.hpp, the total work
+    # a chain of headers from a coin peer needs before it is stored. Same folding.
     # package_limits_test.cpp: core/coin/package_limits.hpp, Core's mempool
     # package limits over a toy pool in any arrival order (BIP110's admission
     # KAT set), the walk bound under a pool's resource limits, NO_LIMITS.
@@ -365,12 +393,22 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # authorize only, armed again by a refused re-authorize, the same
     # deadline at a connection cap), and its suppressed-job retries end with
     # it. Same fold-into-core_test reasoning as every TU here.
+    # log_text_test.cpp: core::log_text, and through a real StratumServer a
+    # login with a control byte refused with 24, a submit field with one
+    # refused with 20, each refusal logged on one line. Same
+    # fold-into-core_test reasoning as every TU here.
     # stratum_handshake_deadline_test.cpp: core::stratum::HandshakeDeadline,
     # the session's authorize deadline: a timer wait armed before a disarm or
     # a re-arm does nothing; passed() for a pending deadline that is due. Same
     # fold-into-core_test reasoning as every TU here.
+    # dash_stratum_best_share_feed_test.cpp: the DASH stratum submit feed
+    # (impl/dash/dashboard_best_share.hpp, header-only over core) raises the
+    # Best Share legs only; the per-miner hashrate ring keeps the share-target
+    # rate. Same fold-into-core_test reasoning as every TU here.
     add_executable(core_test
+        http_get_bounded_test.cpp
         accepted_payout_script_test.cpp
+        segwit_checksum_test.cpp
         peer_link_rule_test.cpp
         address_encoder_test.cpp
         stratum_submit_frozen_ref_test.cpp
@@ -379,6 +417,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         stratum_suppressed_job_test.cpp
         stratum_handshake_deadline_test.cpp
         stratum_empty_login_refusal_test.cpp
+        log_text_test.cpp
         stratum_duplicate_submit_test.cpp
         stratum_start_difficulty_test.cpp
         addr_store_save_test.cpp
@@ -395,6 +434,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         coin_compressor_test.cpp
         coin_registry_symbol_test.cpp
         core_merkle_branches_test.cpp
+        dash_stratum_best_share_feed_test.cpp
         dashboard_hook_wiring_test.cpp
         dual_family_dial_test.cpp
         events_test.cpp
@@ -406,6 +446,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         found_block_submit_test.cpp
         graph_history_test.cpp
         hashrate_vardiff_test.cpp
+        header_work_floor_test.cpp
         host_port_test.cpp
         inject_ledger_obs_test.cpp
         inject_status_test.cpp
@@ -428,12 +469,18 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         random_choice_guard_test.cpp
         random_uniform_test.cpp
         reloaded_block_flag_test.cpp
+        round_split_test.cpp
         sha256_dispatch_test.cpp
         sharechain_height_index_test.cpp
+        sharechain_window_cache_test.cpp
         sigop_cost_test.cpp
         socket_write_queue_test.cpp
+        accept_backoff_test.cpp
+        accept_emfile_test.cpp
+        block_relays_test.cpp
         tx_finality_test.cpp
         socket_read_empty_prefix_test.cpp
+        socket_payload_growth_test.cpp
         stratum_port_http_test.cpp
         stratum_port_http_wire_test.cpp
         stratum_refusal_log_test.cpp
@@ -447,6 +494,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         utxo_set_hash_test.cpp
         utxo_stats_test.cpp
         utxo_snapshot_test.cpp
+        utxo_raw_block_prune_test.cpp
         utxo_tools_test.cpp
         view_block_hashes_test.cpp
         version_gate_test.cpp
@@ -462,7 +510,9 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         web_server_frozen_pool_rate_guard_test.cpp
         web_server_http_cap_test.cpp
         web_server_ip_mask_test.cpp
+        web_server_job_build_unchanged_test.cpp
         web_server_job_held_test.cpp
+        web_server_job_pair_test.cpp
         web_server_local_hashps_test.cpp
         web_server_local_only_test.cpp
         web_server_local_share_hash_rates_test.cpp
@@ -473,6 +523,8 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         web_server_merged_payout_source_test.cpp
         web_server_mweb_hogex_test.cpp
         web_server_pplns_no_burn_test.cpp
+        web_server_pplns_miner_status_test.cpp
+        dash_pplns_hashrate_crosscheck_test.cpp
         web_server_redistribute_type_test.cpp
         web_server_relay_block_test.cpp
         web_server_rpc_refresh_test.cpp
@@ -492,6 +544,19 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     include_directories(${gtest_SOURCE_DIR}/include ${gtest_SOURCE_DIR})
     # add_test(NAME pack_test COMMAND pack_test)
     gtest_add_tests(core_test "" AUTO)
+
+    # A peer-supplied string (version subversion, reject message/reason, alert
+    # signature, wire command name, the text of an exception caught around a
+    # message parse) is logged through core::log_text() everywhere in
+    # src/core, src/impl and src/pool: tools/ci/check_log_one_line.py scans
+    # the sources (its own selftest first). Script-based add_test => no build
+    # target, so it stays off the build.yml --target allowlist (#143).
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME log_one_line_source_scan
+                 COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tools/ci/check_log_one_line.py)
+        set_tests_properties(log_one_line_source_scan PROPERTIES TIMEOUT 120 LABELS "core;logging;python")
+    endif()
 else()
     message(STATUS "Skipping core tests - GTest not found")
 endif()

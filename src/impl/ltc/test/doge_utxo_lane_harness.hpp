@@ -436,6 +436,8 @@ struct DogeTip {
         : body(tip)
     {
         chain.set_require_auxpow_proof(false);  // the lane tests drive UTXO ordering, not AuxPoW
+        // A tip may be dated hours ahead of the wall clock (the tip-age tests).
+        chain.set_clock([] { return static_cast<int64_t>(std::time(nullptr)) + 4 * 3600; });
         chain.set_dynamic_checkpoint(height - 1, tip.m_previous_block);
         EXPECT_TRUE(chain.add_header(static_cast<const BlockHeaderType&>(tip)));
         EXPECT_EQ(chain.height(), height);

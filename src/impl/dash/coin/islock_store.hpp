@@ -109,6 +109,9 @@ public:
         std::optional<ChainPos> mined;      ///< a block holding the locked tx
         std::optional<ChainPos> conflict;   ///< a block spending an input with another tx
         uint64_t                seq{0};     ///< adoption order
+        /// Its tx may be asked of peers when it is missing; false for a lock
+        /// that only guards its outpoints (a drained one).
+        bool                    ask_for_tx{true};
         bool awaiting_chainlock() const { return mined.has_value() || conflict.has_value(); }
         /// The lowest height among its positions (awaiting_chainlock() only).
         uint32_t position_height() const
@@ -139,6 +142,19 @@ public:
         return m_locks.count(txid) > 0 && m_excl_marked.count(txid) == 0;
     }
     bool   exclusion_only(const uint256& txid) const { return m_excl_marked.count(txid) > 0; }
+    /// When the exclusion-only lock `txid` was marked; nullopt when it is not one.
+    std::optional<int64_t> exclusion_marked_at(const uint256& txid) const
+    {
+        const auto it = m_excl_marked.find(txid);
+        if (it == m_excl_marked.end()) return std::nullopt;
+        return it->second;
+    }
+    /// Visit every lock: f(txid, lock).
+    template <typename F>
+    void for_each(F&& f) const
+    {
+        for (const auto& [txid, l] : m_locks) f(txid, l);
+    }
     size_t exclusion_only_count()              const { return m_excl_marked.size(); }
     /// Outpoints the exclusion-only locks claim, in all.
     size_t exclusion_only_outpoints()          const { return m_excl_inputs; }
@@ -148,6 +164,38 @@ public:
         if (m_excl_order.empty()) return std::nullopt;
         const ExclKey& k = *m_excl_order.begin();
         return ExclusionOnly{std::get<2>(k), std::get<0>(k)};
+    }
+    /// The exclusion-only lock marked first among those not pinned
+    /// (pin_exclusion_only; ties by adoption order).
+    std::optional<ExclusionOnly> oldest_unpinned_exclusion_only() const
+    {
+        if (m_excl_unpinned.empty()) return std::nullopt;
+        const ExclKey& k = *m_excl_unpinned.begin();
+        return ExclusionOnly{std::get<2>(k), std::get<0>(k)};
+    }
+    /// The exclusion-only lock `txid` is pinned.
+    bool pinned(const uint256& txid) const
+    {
+        const auto it = m_excl_marked.find(txid);
+        const auto lit = m_locks.find(txid);
+        if (it == m_excl_marked.end() || lit == m_locks.end()) return false;
+        return m_excl_unpinned.count(ExclKey{it->second, lit->second.seq, txid}) == 0;
+    }
+    /// Locks that left the store, in all (erase, clear).
+    uint64_t erased() const { return m_erased; }
+    /// Pin the exclusion-only lock `txid` (true) or unpin it (false): a
+    /// pinned one is passed over by oldest_unpinned_exclusion_only. The pin
+    /// belongs to this hold: it leaves with it, and a later hold of the txid
+    /// starts unpinned. Returns false when `txid` is not exclusion-only.
+    bool pin_exclusion_only(const uint256& txid, bool pin)
+    {
+        const auto it = m_excl_marked.find(txid);
+        const auto lit = m_locks.find(txid);
+        if (it == m_excl_marked.end() || lit == m_locks.end()) return false;
+        const ExclKey key{it->second, lit->second.seq, txid};
+        if (pin) m_excl_unpinned.erase(key);
+        else     m_excl_unpinned.insert(key);
+        return true;
     }
     const Lock* find(const uint256& txid) const
     {
@@ -265,6 +313,7 @@ public:
         unmark_exclusion_only(txid, l);
         unorder(txid, l);
         m_locks.erase(it);
+        ++m_erased;
         return true;
     }
 
@@ -277,8 +326,15 @@ public:
         if (lit == m_locks.end()) return false;
         if (!m_excl_marked.emplace(txid, at).second) return false;
         m_excl_order.emplace(at, lit->second.seq, txid);
+        m_excl_unpinned.emplace(at, lit->second.seq, txid);
         m_excl_inputs += lit->second.inputs.size();
         return true;
+    }
+
+    /// Whether the tx of lock `txid` may be asked of peers when missing.
+    void set_ask_for_tx(const uint256& txid, bool ask)
+    {
+        if (const auto it = m_locks.find(txid); it != m_locks.end()) it->second.ask_for_tx = ask;
     }
 
     /// Lock `txid` again (a verified copy of an exclusion-only lock).
@@ -374,6 +430,7 @@ public:
 
     void clear()
     {
+        ++m_erased;
         m_locks.clear();
         m_by_outpoint.clear();
         m_by_block.clear();
@@ -381,6 +438,7 @@ public:
         m_unconfirmed.clear();
         m_excl_marked.clear();
         m_excl_order.clear();
+        m_excl_unpinned.clear();
         m_excl_inputs = 0;
         m_contested.clear();
         m_bytes = 0;
@@ -435,6 +493,7 @@ private:
         const auto it = m_excl_marked.find(txid);
         if (it == m_excl_marked.end()) return false;
         m_excl_order.erase(ExclKey{it->second, l.seq, txid});
+        m_excl_unpinned.erase(ExclKey{it->second, l.seq, txid});
         m_excl_inputs -= std::min(m_excl_inputs, l.inputs.size());
         m_excl_marked.erase(it);
         return true;
@@ -483,9 +542,11 @@ private:
     std::set<std::pair<uint64_t, uint256>>  m_unconfirmed;   // (seq, txid): no position
     std::map<uint256, int64_t>              m_excl_marked;   // exclusion-only locks: txid -> marked at
     std::set<ExclKey>                       m_excl_order;    // the same, oldest mark first
+    std::set<ExclKey>                       m_excl_unpinned; // the same, less the pinned ones
     size_t                                  m_excl_inputs{0};
     std::map<Outpoint, std::set<uint256>>   m_contested;     // contested outpoint -> co-claimants
     uint64_t                                m_next_seq{0};
+    uint64_t                                m_erased{0};
     uint64_t                                m_input_steps{0};
     size_t                                  m_bytes{0};
 };

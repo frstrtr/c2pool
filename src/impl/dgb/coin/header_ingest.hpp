@@ -46,6 +46,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -312,6 +313,49 @@ struct HeaderIngestState {
         unconnecting_msgs = 0;
         drop_pending = false;
     }
+
+    // Several coin peers at once (the coin peer pool,
+    // HeaderIngestOptions::peer): the score above is the peer's whose
+    // headers are read (peer); the others' are kept aside, each its own (at
+    // most kScoresCap of them).
+    static constexpr std::size_t kScoresCap = 256;
+    struct Score {
+        int misbehavior = 0;
+        int unconnecting_msgs = 0;
+        bool drop_pending = false;
+    };
+    std::string peer;
+    std::map<std::string, Score> scores;
+
+    // The headers read next are `key`'s: its own score.
+    void use_peer(const std::string& key)
+    {
+        if (key == peer)
+            return;
+        if (misbehavior != 0 || unconnecting_msgs != 0 || drop_pending) {
+            if (scores.size() >= kScoresCap && !scores.count(peer))
+                scores.erase(scores.begin());
+            scores[peer] = Score{misbehavior, unconnecting_msgs, drop_pending};
+        } else {
+            scores.erase(peer);
+        }
+        const auto it = scores.find(key);
+        const Score next = it == scores.end() ? Score{} : it->second;
+        if (it != scores.end())
+            scores.erase(it);
+        misbehavior = next.misbehavior;
+        unconnecting_msgs = next.unconnecting_msgs;
+        drop_pending = next.drop_pending;
+        peer = key;
+    }
+
+    // `key` is gone (or kept after misbehaving): its score starts again.
+    void forget(const std::string& key)
+    {
+        scores.erase(key);
+        if (key == peer)
+            new_peer();
+    }
 };
 
 // The misbehaviour points a header refusal costs the peer that sent it,
@@ -368,6 +412,10 @@ struct HeaderIngestOptions {
     // connection_generation): a message under a new one starts a new score
     // (and ends a pending drop: the dropped peer is gone).
     std::function<uint64_t()> connection_generation;
+    // The coin peer the headers come from (the coin peer pool's key): each
+    // peer has its own score (HeaderIngestState::use_peer); on_misbehaving
+    // is for state->peer.
+    std::function<std::string()> peer;
 };
 
 // Subscribe `chain` to `node.new_headers`. Returns the subscription handle so
@@ -426,6 +474,8 @@ wire_header_ingest(::dgb::interfaces::Node& node, HeaderChain& chain, HeaderInge
                 }
                 return punish(points, std::string(header_refusal_name(why)) + " at " + std::to_string(height));
             };
+            if (opts.peer)
+                state->use_peer(opts.peer());
             if (opts.connection_generation) {
                 const uint64_t gen = opts.connection_generation();
                 if (gen != state->generation) {

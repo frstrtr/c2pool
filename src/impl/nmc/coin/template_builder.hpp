@@ -59,12 +59,13 @@ namespace coin {
 /// Subsidy drops to 0 after 64 halvings (never in practice).
 /// Reference: ref/namecoin / Bitcoin validation.cpp GetBlockSubsidy() -
 /// Namecoin inherits Bitcoin's GetBlockSubsidy verbatim.
-inline uint64_t get_block_subsidy(uint32_t height) {
+/// `halving_interval`: consensus.nSubsidyHalvingInterval (210000; 150 on
+/// regtest, NMCChainParams::subsidy_halving_interval).
+inline uint64_t get_block_subsidy(uint32_t height, uint32_t halving_interval = 210'000u) {
     static constexpr uint64_t COIN            = 100'000'000ULL;   // satoshis per NMC
     static constexpr uint64_t INITIAL_SUBSIDY = 50ULL * COIN;     // 50 NMC
-    static constexpr uint32_t HALVING_INTERVAL = 210'000u;
 
-    int halvings = static_cast<int>(height / HALVING_INTERVAL);
+    int halvings = static_cast<int>(height / halving_interval);
     if (halvings >= 64) return 0;
     return INITIAL_SUBSIDY >> halvings;
 }
@@ -259,7 +260,7 @@ public:
         const uint32_t block_version = version_for_chain(chain.params().aux_chain_id);
 
         // Subsidy
-        uint64_t subsidy = get_block_subsidy(next_h);
+        uint64_t subsidy = get_block_subsidy(next_h, chain.params().subsidy_halving_interval);
 
         // Transactions from mempool (fee-sorted when UTXO available)
         auto [selected_txs, total_fees] =

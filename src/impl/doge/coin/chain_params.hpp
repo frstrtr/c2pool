@@ -51,6 +51,9 @@ struct DOGEChainParams
     uint256 pow_limit;
     uint256 genesis_hash;
     bool allow_min_difficulty{false};
+    // Total work from genesis a synced chain has at least (the value Dogecoin
+    // Core v1.14.9 pins); 0: none pinned.
+    uint256 min_chain_work;
 
     // ─── Checkpoint (optional) ────────────────────────────────────────
     struct Checkpoint { uint32_t height{0}; uint256 hash; };
@@ -66,6 +69,7 @@ struct DOGEChainParams
         p.simplified_rewards_height = 145000;
         p.auxpow_height = 371337;
         p.strict_chain_id = true;
+        p.min_chain_work.SetHex("000000000000000000000000000000000000000000000e993d2aa86cf246a49b");
         p.allow_min_difficulty = false;
         return p;
     }
@@ -78,6 +82,7 @@ struct DOGEChainParams
         p.simplified_rewards_height = 145000;
         p.auxpow_height = 158100;
         p.strict_chain_id = false;
+        p.min_chain_work.SetHex("00000000000000000000000000000000000000000000000000540f2f62ff9a26");
         p.allow_min_difficulty = true;
         return p;
     }

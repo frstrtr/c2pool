@@ -18,6 +18,7 @@
 
 #include "asert.hpp"            // BCH ASERT (aserti3-2d) difficulty — s18a
 #include "block.hpp"
+#include <core/coin/header_work_floor.hpp>   // the work a chain of headers needs to be stored
 #include <core/coin/utxo.hpp>  // DEFAULT_MAX_TIP_AGE
 
 #include <core/uint256.hpp>
@@ -509,7 +510,9 @@ public:
         PendingTipChange ptc;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            bool ok = add_header_internal(header);
+            const std::vector<BlockHeaderType> one{header};
+            core::coin::HeaderBatchWork<std::vector<BlockHeaderType>> work(one, work_floor_internal());
+            bool ok = enough_work_internal(work, one, 0) && add_header_internal(header);
             if (ok) {
                 persist_tip();
                 LOG_INFO << "[EMB-BCH] Single header accepted: height=" << m_tip_height
@@ -614,16 +617,24 @@ public:
     /// Add a batch of headers (from a `headers` P2P message).
     /// Returns the number of new headers accepted.
     /// Processes in sub-batches of 500 so the mutex is released between them.
+    /// A header whose chain has too little work is not stored
+    /// (core/coin/header_work_floor.hpp): no penalty.
     int add_headers(const std::vector<BlockHeaderType>& headers) {
         constexpr size_t BATCH_SIZE = 500;
         int accepted = 0;
         PendingTipChange last_ptc;
+        uint256 floor;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            floor = work_floor_internal();
+        }
+        core::coin::HeaderBatchWork<std::vector<BlockHeaderType>> work(headers, floor);
         for (size_t offset = 0; offset < headers.size(); offset += BATCH_SIZE) {
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 size_t end = std::min(offset + BATCH_SIZE, headers.size());
                 for (size_t i = offset; i < end; ++i) {
-                    if (add_header_internal(headers[i]))
+                    if (enough_work_internal(work, headers, i) && add_header_internal(headers[i]))
                         ++accepted;
                 }
                 // Capture any pending tip change from this batch
@@ -637,6 +648,9 @@ public:
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
+        if (work.refused() > 0)
+            LOG_DEBUG_COIND << "[EMB-BCH] " << work.refused()
+                            << " chain(s) of headers with too little work not stored";
         if (accepted > 0) {
             std::lock_guard<std::mutex> lock(m_mutex);
             persist_tip();
@@ -927,6 +941,40 @@ private:
             tip.height, tip.header.m_timestamp, header.m_timestamp, m_params);
 
         return header.m_bits == expected_bits;
+    }
+
+    /// The total work a chain of headers needs to be stored, from the best
+    /// chain's work and its tip's (no minimum work of its own: the mainnet
+    /// chain is rooted at a recent anchor with its real total work). 0 (no
+    /// floor) without a tip, and where min-difficulty blocks are allowed: the
+    /// tip's own proof, and with it the buffer, can be tiny there.
+    uint256 work_floor_internal() const {
+        if (m_params.allow_min_difficulty) return uint256::ZERO;
+        const auto tip = m_tip.IsNull() ? std::nullopt : lookup_header_internal(m_tip);
+        if (!tip) return uint256::ZERO;
+        return core::coin::header_work_floor(tip->chain_work,
+                                             get_block_proof(tip->header.m_bits, m_params.pow_limit),
+                                             uint256::ZERO);
+    }
+
+    /// headers[i] may go on to the header checks: it is stored already, its
+    /// parent is not stored (those checks refuse it), or its chain has the
+    /// work `work` asks for.
+    template <typename Headers>
+    bool enough_work_internal(core::coin::HeaderBatchWork<Headers>& work, const Headers& headers, std::size_t i) const {
+        const BlockHeaderType& h = headers[i];
+        if (h.m_previous_block.IsNull() || has_header_internal(block_hash(h)))
+            return true;
+        const auto prev = lookup_header_internal(h.m_previous_block);
+        if (!prev)
+            return true;
+        return work.allows(
+            i, prev->chain_work,
+            [](const BlockHeaderType& x) { return block_hash(x); },
+            [this](const BlockHeaderType& x) { return get_block_proof(x.m_bits, m_params.pow_limit); },
+            [this, &headers](std::size_t k) {
+                return check_pow(block_hash(headers[k]), headers[k].m_bits, m_params.pow_limit);
+            });
     }
 
     /// MTP of `tip` (BCHN GetMedianTimePast): the median timestamp of `tip`

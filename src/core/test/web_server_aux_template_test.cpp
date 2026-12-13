@@ -142,5 +142,9 @@ TEST(WebServerAuxTemplate, GetblocktemplateChainDogeReturnsTheDogeTemplate)
     EXPECT_TRUE(r.contains("error")) << "local-only";
     EXPECT_FALSE(r.contains("result"));
     r = rpc(mi, "[]");
-    EXPECT_EQ(r["result"]["previousblockhash"], kLtcPrev) << "the LTC call is unchanged";
+    EXPECT_TRUE(r.contains("error")) << "the node's own template: direct local clients only too";
+    MiningInterface::t_direct_local_request = true;
+    r = rpc(mi, "[]");
+    EXPECT_EQ(r["result"]["previousblockhash"], kLtcPrev);
+    MiningInterface::t_direct_local_request = false;
 }

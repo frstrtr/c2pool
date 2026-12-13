@@ -209,7 +209,8 @@ add_test(NAME bip110_inbound_listener_kat COMMAND bip110_inbound_listener_kat)
 add_executable(bip110_coin_reachability_kat
     test/bip110_coin_reachability_kat.cpp
 )
-target_compile_definitions(bip110_coin_reachability_kat PRIVATE __C2POOL_COIN_BIP110__=1)
+target_compile_definitions(bip110_coin_reachability_kat PRIVATE __C2POOL_COIN_BIP110__=1
+    BIP110_MAIN_SRC="${CMAKE_SOURCE_DIR}/src/c2pool/main_bip110.cpp")   # t8: --offline wiring
 target_link_libraries(bip110_coin_reachability_kat
     bip110_coin
     c2pool_payout

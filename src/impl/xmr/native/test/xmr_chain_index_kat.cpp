@@ -1033,6 +1033,89 @@ static void test_reorg_rollback_is_exact() {
     checkf(faulted, "rollback: the peer that proposed an invalid branch was not faulted");
 }
 
+// context_target's seed around an epoch height, on real rows. The best chain
+// ends three rows above the epoch height inside the recorded range, so every
+// branch built below stays an alternative. Each case asks for the block 65
+// above that epoch height, whose seed height it is, with the recorded headers
+// above its anchor as the steps.
+static void test_context_target_seed() {
+    const std::uint64_t e1     = rx_seedheight(G::TEST_LAST);     // the epoch height inside the range
+    const std::uint64_t judged = e1 + SEEDHASH_EPOCH_LAG + 1;      // the judged height
+    Fixture f(e1 - G::TEST_FIRST + 4);                             // rows up to e1 + 3
+    ChainIndex& idx = *f.idx;
+    const auto row_at = [&](std::uint64_t h) { return f.main_ids[static_cast<std::size_t>(h - G::TEST_FIRST)]; };
+    checkf(e1 > G::TEST_FIRST + 2 && rx_seedheight(judged) == e1 && idx.tip() && idx.tip()->height == e1 + 3
+               && idx.tip()->id == row_at(e1 + 3),
+           "ctx seed: fixture: the best chain does not end three rows above the epoch height");
+
+    // An alternative block at `h` on `prev`, held verified.
+    const std::uint64_t reward = idx.view().state().expected_base_reward();
+    const auto alt_on = [&](const Hash& prev, std::uint64_t h, std::uint8_t salt) {
+        const BlockEntry e = f.sibling(prev, h, salt, reward);
+        const Hash id = id_of(e);
+        const OfferResult r = idx.offer_block(&f.peer_, e, false);
+        checkf(r.outcome == OfferOutcome::StoredAsAlt && idx.holds_verified(id) && !idx.is_on_best_chain(id),
+               "ctx seed: fixture: the branch block at %llu was %s",
+               static_cast<unsigned long long>(h), to_string(r.outcome));
+        return id;
+    };
+
+    // context_target at `anchor` (height `a`); the steps are the recorded
+    // headers from a + 1 up to the judged block's parent.
+    struct Answer {
+        bool          ok     = false;
+        std::size_t   steps  = 0;
+        std::uint64_t height = 0;
+        Hash          seed{};
+        std::string   why;
+    };
+    const auto ask = [&](const Hash& anchor, std::uint64_t a) {
+        std::vector<std::pair<std::uint64_t, U128>> steps;
+        for (std::uint64_t h = a + 1; h < judged; ++h) {
+            const G::GoldenHeader& r = header_at(h);
+            steps.push_back({r.timestamp, u128_of(r.difficulty_lo, r.difficulty_hi)});
+        }
+        Answer out;
+        U128   d{};
+        out.steps = steps.size();
+        out.ok = idx.context_target(anchor, steps, header_at(judged).major_version, d, out.seed, out.height,
+                                    out.why);
+        return out;
+    };
+    const std::string above = "the RandomX seed height is above the anchor block";
+
+    {   // a best-chain anchor below the tip, one below the epoch height; the row at the epoch height is above it
+        const Answer a = ask(row_at(e1 - 1), e1 - 1);
+        checkf(a.steps == 65 && !a.ok && a.why == above,
+               "ctx seed: a best-chain anchor one below the epoch height answered %d \"%s\" (%zu steps)",
+               a.ok ? 1 : 0, a.why.c_str(), a.steps);
+    }
+    {   // an alternative anchor one below the epoch height, on the row two below it
+        const Hash b = alt_on(row_at(e1 - 2), e1 - 1, 61);
+        const Answer a = ask(b, e1 - 1);
+        checkf(a.steps == 65 && !a.ok && a.why == above,
+               "ctx seed: an alternative anchor one below the epoch height answered %d \"%s\" (%zu steps)",
+               a.ok ? 1 : 0, a.why.c_str(), a.steps);
+    }
+    {   // an alternative branch with its own block at the epoch height (on the row one below it); the anchor its top
+        const Hash b0 = alt_on(row_at(e1 - 1), e1, 62);
+        const Hash b1 = alt_on(b0, e1 + 1, 63);
+        const Answer a = ask(b1, e1 + 1);
+        checkf(a.steps == 63 && a.ok && a.height == judged && a.seed == b0 && a.seed != row_at(e1),
+               "ctx seed: an alternative branch with its own block at the epoch height did not answer that block "
+               "(%d \"%s\", %zu steps)",
+               a.ok ? 1 : 0, a.why.c_str(), a.steps);
+    }
+    {   // an alternative anchor above the epoch height, on the row one above it
+        const Hash b = alt_on(row_at(e1 + 1), e1 + 2, 64);
+        const Answer a = ask(b, e1 + 2);
+        checkf(a.steps == 62 && a.ok && a.height == judged && a.seed == row_at(e1),
+               "ctx seed: an alternative anchor above the epoch height did not answer the best chain's row at it "
+               "(%d \"%s\", %zu steps)",
+               a.ok ? 1 : 0, a.why.c_str(), a.steps);
+    }
+}
+
 static void test_bad_pow_is_banned() {
     ScriptedPowSource pow;
     ChainIndexOptions o;
@@ -1722,6 +1805,7 @@ int main() {
     test_reorg_equal_work_and_prefer_own();
     test_reorg_refusals();
     test_reorg_rollback_is_exact();
+    test_context_target_seed();
     test_bad_pow_is_banned();
     test_burial();
     test_snapshot();

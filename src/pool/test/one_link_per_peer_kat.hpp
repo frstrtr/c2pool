@@ -1052,17 +1052,20 @@ Report run()
 }
 
 // The dial loop consults the rule before it dials (source-structural: the
-// loop runs on a timer against the address store).
-inline Report check_dial_loop_source(const std::string& coin, const std::string& src)
+// loop runs on a timer against the address store). `loop_head` and `addr` are
+// the loop's own text, for a coin whose loop is written differently.
+inline Report check_dial_loop_source(const std::string& coin, const std::string& src,
+                                     const std::string& loop_head = "for (auto& ap : good_peers)",
+                                     const std::string& addr = "ap.addr")
 {
     Report r;
-    const auto dial = src.find("LOG_INFO << \"[Pool] Dialing outbound peer \" << ap.addr.to_string();");
+    const auto dial = src.find("LOG_INFO << \"[Pool] Dialing outbound peer \" << " + addr + ".to_string();");
     r.check(dial != std::string::npos, coin + ": dial loop found");
     if (dial == std::string::npos)
         return r;
-    const auto loop = src.rfind("for (auto& ap : good_peers)", dial);
+    const auto loop = src.rfind(loop_head, dial);
     const auto held = src.rfind(
-        "if (::pool::link::dial_held(m_link_records, m_peers, ap.addr, std::time(nullptr)))", dial);
+        "if (::pool::link::dial_held(m_link_records, m_peers, " + addr + ", std::time(nullptr)))", dial);
     r.check(loop != std::string::npos && held != std::string::npos && held > loop,
             coin + ": the dial loop skips a held address before it dials");
     return r;

@@ -38,8 +38,10 @@ namespace coin {
 struct BlockBroadcast {
     bool        p2p_sent     = false; // submit_block_p2p_raw issued (sink present, no throw)
     bool        rpc_ok       = false; // submitblock returned ok OR duplicate
+    bool        rpc_dispatched = false; // pool mode: submitblock running on its own worker
+    size_t      p2p_peers    = 0;     // pool mode: peers the block was written to
     const char* landed_first = "none"; // "p2p" | "rpc" | "none"
-    bool any() const { return p2p_sent || rpc_ok; }
+    bool any() const { return p2p_sent || rpc_ok || rpc_dispatched; }
 };
 
 /// Fire a won block down BOTH paths with each leg independently guarded.

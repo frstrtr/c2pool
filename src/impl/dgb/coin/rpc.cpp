@@ -596,6 +596,11 @@ nlohmann::json NodeRPC::getnetworkinfo()
 	return CallAPIMethod("getnetworkinfo");
 }
 
+nlohmann::json NodeRPC::getpeerinfo()
+{
+	return CallAPIMethod("getpeerinfo");
+}
+
 nlohmann::json NodeRPC::getblockchaininfo()
 {
 	return CallAPIMethod("getblockchaininfo");

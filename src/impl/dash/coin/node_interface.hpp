@@ -179,6 +179,9 @@ struct Node
         std::array<uint8_t, 96>                       sig{};
         uint256                                       inv_hash;    // SerializeHash(payload), diag only
         std::string                                   peer;        // the peer that delivered it ("" = unknown)
+        // Asked for by the lock drain (CoinClient LOCK DRAIN): its tx is not
+        // asked for (CoinStateMaintainer::on_new_isdlock `ask_for_tx`).
+        bool                                          from_drain{false};
     };
     Event<IsdLockEvent> new_isdlock;
 
@@ -249,6 +252,7 @@ struct Node
         std::vector<uint8_t> vch_sig;
         uint256              sig_hash;      // govobject_signature_hash
         std::string          peer_key;      // session that delivered it
+        int64_t              time{0};       // nTime: creation time (trigger rate check)
     };
     Event<GovObjectRecord> new_govobject;
 

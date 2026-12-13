@@ -12,10 +12,11 @@
 #include <pool/node.hpp>
 #include <pool/sharechain_node.hpp>
 #include <pool/protocol.hpp>
+#include <pool/share_download.hpp>
 #include <core/message.hpp>
+#include <core/log_text.hpp>
 #include <core/tx_advertiser.hpp>
 #include <core/reply_matcher.hpp>
-#include <core/known_txs_eviction.hpp>
 #include <sharechain/prepared_list.hpp>
 #include <c2pool/storage/sharechain_storage.hpp>
 
@@ -23,20 +24,91 @@
 
 #include <atomic>
 #include <chrono>
+#include <map>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <random>
 #include <thread>
 #include <set>
+#include <cstdint>
+#include <memory>
 #include <nlohmann/json.hpp>
 
 namespace bip110::pool
 {
 struct HandleSharesData;
-struct ShareReplyData
+
+/// The heap object a ShareType variant points at. The ingest path ties a
+/// share's received bytes (and, below, its ownership) to this POINTER, never
+/// to the hash: a duplicate carries the same hash as the share the chain
+/// already holds but is another allocation.
+inline const void* share_ptr_id(const ShareType& s)
+{
+    return s.invoke_const([](auto* p) { return static_cast<const void*>(p); });
+}
+
+/// Give up ownership of the pointee WITHOUT freeing it, once the sharechain
+/// holds it. Keeps the variant's alternative, nulls the pointer.
+inline void share_release(ShareType& s)
+{
+    s.invoke([&s](auto* p) {
+        using share_t = std::remove_pointer_t<decltype(p)>;
+        s = static_cast<share_t*>(nullptr);
+    });
+}
+
+/// Count of share objects freed because no owner took them. Read only by the
+/// ownership KAT (the sanitizer CI leg runs with leak detection off).
+inline std::atomic<std::uint64_t>& orphan_share_destroy_counter()
+{
+    static std::atomic<std::uint64_t> n{0};
+    return n;
+}
+
+/// Free a share this container still owns (the sharechain never took it).
+/// A released slot holds nullptr and is skipped.
+inline void destroy_orphan_share(ShareType& s)
+{
+    if (share_ptr_id(s) == nullptr) return;
+    s.destroy();
+    orphan_share_destroy_counter().fetch_add(1, std::memory_order_relaxed);
+}
+
+/// The shares of one sharereply, OWNED: ShareType holds a raw pointer
+/// (sharechain/share.hpp: `new` on load, freed only by destroy()), and the
+/// only other container that frees one is the sharechain. Whatever is still
+/// here at destruction is freed: a reply that came after its request timed
+/// out or was cancelled, or one nobody moved into a batch.
+struct OwnedShares
 {
     std::vector<ShareType> m_items;
     std::vector<chain::RawShare> m_raw_items;
+
+    OwnedShares() = default;
+    // Held through a shared_ptr only.
+    OwnedShares(const OwnedShares&) = delete;
+    OwnedShares& operator=(const OwnedShares&) = delete;
+    OwnedShares(OwnedShares&&) = delete;
+    OwnedShares& operator=(OwnedShares&&) = delete;
+    ~OwnedShares() { for (auto& s : m_items) destroy_orphan_share(s); }
+};
+
+/// The share getter's response type. The payload sits behind a shared_ptr:
+/// core/reply_matcher.hpp copies the response on its way to the callback, so
+/// an owning value type would free twice. A null m_owned is the empty
+/// response the matcher makes on timeout or cancel.
+struct ShareReplyData
+{
+    std::shared_ptr<OwnedShares> m_owned;
+
+    OwnedShares& owned()
+    {
+        if (!m_owned) m_owned = std::make_shared<OwnedShares>();
+        return *m_owned;
+    }
+    std::size_t size() const { return m_owned ? m_owned->m_items.size() : 0; }
+    bool empty() const { return size() == 0; }
 };
 
 class NodeImpl : public ::pool::SharechainNode<bip110::pool::Config, bip110::pool::ShareChain, bip110::pool::Peer>
@@ -57,26 +129,36 @@ protected:
     ShareTracker m_tracker;
     std::unique_ptr<c2pool::storage::SharechainStorage> m_storage;
 
+    // m_known_txs, m_known_txs_order and m_template_recent_sets belong to the
+    // IO thread (the thread running m_context) and take no lock. main_bip110
+    // builds this node and the StratumServer on one io_context run by one
+    // thread, so every access is on it: the protocol handlers (store_known_tx,
+    // find_known_tx), the mint's register_template_txs and broadcast_share
+    // (send_shares), advertise_known_txs and evict_known_txs_io_phase.
+    // register_template_txs posts its change to m_context when called from
+    // any other thread. m_verify_pool and m_think_pool never touch them.
+
     // Global pool of known transactions, populated by remember_tx and coin daemon.
     // Protocol handlers look up tx hashes here when processing shares.
     std::map<uint256, coin::Transaction> m_known_txs;
     // Insertion-order recency sidecar for m_known_txs. Recorded at each NEW
-    // remember_tx insert; consumed by prune_shares to evict OLDEST-first down to
+    // remember_tx insert; consumed by evict_known_txs_io_phase (once per
+    // clean_tracker cycle, IO thread) to evict OLDEST-first down to
     // m_max_known_txs instead of the old wholesale clear() (which dropped every
     // forwardable tx byte at once -> canonical "referenced unknown transaction"
     // disconnect). Tx-forwarding only; no consensus/mint state. See
-    // core::evict_known_txs_to_cap (core/known_txs_eviction.hpp).
+    // bip110::pool::enforce_known_txs_cap (pool/known_txs_retention.hpp).
     std::deque<uint256> m_known_txs_order;
 
     // F3 template-tx retention window (bip110::pool::retain_template_txs). Rolling
     // history of the last kTemplateRetainCap DISTINCT locally-minted templates'
     // tx-hash SETS; register_template_txs feeds each freshly-minted share's
     // template txs here so their bytes live in m_known_txs and every referenced
-    // new-tx stays forwardable (the F3 backable invariant). Guarded by
-    // m_tracker_mutex like m_known_txs. Template txs are lifecycle-owned by this
+    // new-tx stays forwardable (the F3 backable invariant). IO thread only,
+    // like m_known_txs. Template txs are lifecycle-owned by this
     // window (erased only when they fall out of every retained set) and are
-    // deliberately NOT enrolled in m_known_txs_order, so the global cap eviction
-    // and this window never fight over the same entries. Tx-forwarding only.
+    // NOT enrolled in m_known_txs_order; the cap eviction skips every tx the
+    // window holds, a peer-learned one included. Tx-forwarding only.
     std::deque<std::set<uint256>> m_template_recent_sets;
     static constexpr std::size_t kTemplateRetainCap = 8;
 
@@ -95,9 +177,25 @@ protected:
     //   Compute thread: unique_lock(m_tracker_mutex)     — exclusive, blocking
     //   IO thread reads: shared_lock(try_to_lock)        — non-blocking, skip if busy
     //   IO thread writes: unique_lock(try_to_lock)       — non-blocking, queue if busy
-    boost::asio::thread_pool m_think_pool{1};
+    // One compute thread: m_compute_thread_id / is_compute_thread() name THE
+    // thread that holds the exclusive lock. The think slot keeps one cycle in
+    // flight whatever the pool size; with one thread a freed slot would also
+    // gain nothing (a cycle queued behind a wedged one cannot start).
+    static constexpr std::size_t THINK_POOL_THREADS = 1;
+    static_assert(THINK_POOL_THREADS == 1,
+                  "m_think_pool must have exactly one thread: m_compute_thread_id / "
+                  "is_compute_thread() identify a single compute thread");
+    boost::asio::thread_pool m_think_pool{THINK_POOL_THREADS};
+    // The think slot: taken when a think()/clean cycle is dispatched, released
+    // by that cycle's IO-phase epilogue and by nothing else (think_gate.hpp).
     std::atomic<bool> m_think_running{false};
     std::atomic<bool> m_clean_running{false};
+    // A run_think() skipped because a cycle held m_think_running: the cycle's
+    // epilogue posts one run_think() for it (think_gate.hpp).
+    std::atomic<bool> m_rethink_pending{false};
+    // A clean_tracker() skipped because a think cycle held m_think_running:
+    // that cycle's epilogue runs one clean when it releases (think_gate.hpp).
+    std::atomic<bool> m_clean_owed{false};
     mutable std::shared_mutex m_tracker_mutex;
 
     // ── Lock-free stats snapshot ─────────────────────────────────────────
@@ -120,8 +218,10 @@ protected:
         // Lock-free best-share tip for the dashboard (set_best_share_hash_fn).
         // Published under the exclusive tracker lock, read off-lock by the web
         // thread — reading a plain uint256 is a benign torn-read at worst (no
-        // pointer deref), unlike best_share_hash()/advertised_best_share() which
-        // walk m_chain off-lock (the kr1z1s prune-vs-read UAF class).
+        // pointer deref). best_share_hash()/advertised_best_share() read the
+        // tracker itself, so they follow its reader discipline: the compute
+        // thread directly, any other thread under a shared try-lock, and the
+        // published best share while the lock is busy.
         uint256 best_share;
     };
     void publish_snapshot() {
@@ -160,11 +260,31 @@ protected:
             }
         } catch (...) { /* display-only; leave 0 on any transient */ }
 
-        std::lock_guard<std::mutex> lock(m_snapshot_mutex);
-        m_snapshot = s;
+        {
+            std::lock_guard<std::mutex> lock(m_snapshot_mutex);
+            m_snapshot = s;
+        }
+        // Still under the exclusive tracker lock, after the best-share
+        // decision: publish it for best_share_hash()'s busy fallback.
+        (void)best_share_hash_and_publish();
     }
+    /// Elect the best share; the caller holds m_tracker_mutex (either mode).
+    /// `is_verified` says whether it is a verified head.
+    uint256 best_share_hash_locked(bool& is_verified);
+    /// Elect and publish (m_published_best); the caller holds the lock.
+    uint256 best_share_hash_and_publish();
     mutable std::mutex m_snapshot_mutex;
     TrackerSnapshot m_snapshot;
+    // The last VERIFIED best share best_share_hash() elected under the tracker
+    // lock (the compute thread at each best-share decision, or a reader under
+    // the shared lock); null when the last answer was not a verified head.
+    // Guarded by m_snapshot_mutex.
+    uint256 m_published_best;
+    // m_peers is the IO thread's and not under the tracker lock; this mirror
+    // lets best_share_hash() on the compute thread ask "any peers?" without
+    // touching the map. Stored after every m_peers insert/erase (node.cpp),
+    // refuse_duplicate's erase (pool/peer_link_rule.hpp) included.
+    std::atomic<size_t> m_peer_count{0};
 
     // ── Lock-free peer-info snapshot (display-only) ──────────────────────
     // m_peers / m_outbound_addrs are IO-thread-owned with NO lock; the
@@ -176,7 +296,8 @@ protected:
     // (publish_peer_info_snapshot, at every peer add/remove + the think
     // IO-phase for uptime freshness) and get_peer_info_json returns this copy
     // lock-free — it NEVER touches the live maps. Guarded by the existing
-    // m_snapshot_mutex (held only for the swap; never nested with the tracker).
+    // m_snapshot_mutex (held only for the swap). It is a leaf: it may be taken
+    // under the tracker lock, and the tracker lock is never taken under it.
     nlohmann::json m_peer_info_snapshot = nlohmann::json::array();
 
     // Identity of the compute thread (m_think_pool's single thread).
@@ -193,29 +314,85 @@ protected:
     };
     std::vector<PendingShareBatch> m_pending_adds;
 
-    // ── think() watchdog + backpressure (V36 livelock defense-in-depth) ──
-    // If a think() cycle exceeds THINK_WATCHDOG_SECONDS the watchdog logs the
-    // compute-thread state (timing + backtrace dump), flags the cycle, and
-    // resets m_think_running so the pipeline recovers instead of wedging.
-    // Implemented as an atomic deadline checked by an IO-thread steady_timer:
-    // the watchdog NEVER touches m_tracker_mutex (would itself block on the
-    // stuck compute thread). MAX_PENDING_ADDS caps the deferred queue so a
-    // stuck/slow think() cannot grow memory without bound — over the cap new
-    // batches are dropped with a LOG_WARNING backpressure message.
+    // ── think()/clean watchdog + backpressure ────────────────────────────
+    // Reports a think()/clean cycle that holds the exclusive tracker lock for
+    // longer than m_think_watchdog_timeout. The io_context stays responsive
+    // while the compute thread spins under the lock (the IO thread only ever
+    // try_to_locks), so this keys on a compute-thread deadline: an atomic
+    // ns-deadline polled by an IO-thread steady_timer that NEVER touches
+    // m_tracker_mutex (it would block on the stuck compute thread).
+    //
+    // LOG-ONLY. On expiry it logs (with a backtrace on the first report of a
+    // cycle), counts the fire, and re-arms: a cycle that stays overdue is
+    // reported again every m_think_watchdog_timeout, with its time in flight.
+    // It never releases m_think_running. The slot is released by the cycle
+    // that owns it and by nothing else, and that alone keeps one cycle in
+    // flight: a slot freed under its owner has two owners, the returning
+    // cycle's release clears the newer cycle's slot, and its IO phase reads
+    // the tracker while the newer cycle writes it under the exclusive lock.
+    // THINK_POOL_THREADS == 1 is why freeing the slot would gain nothing (the
+    // newer cycle queues behind the wedged one); it is not what keeps the
+    // cycles apart.
+    // Requests made while a cycle is overdue are recorded (m_rethink_pending,
+    // m_clean_owed) and served when it releases.
+    //
+    // MAX_PENDING_ADDS caps the deferred queue so a stuck/slow think() cannot
+    // grow memory without bound — over the cap new batches are dropped with a
+    // LOG_WARNING backpressure message.
     static constexpr int THINK_WATCHDOG_SECONDS = 30;
     static constexpr size_t MAX_PENDING_ADDS = 256;
-    // Steady-clock time-point (ns since epoch) by which the in-flight think()
-    // cycle must complete. 0 == no cycle armed. Set on dispatch, cleared on
-    // completion; read by the watchdog timer on the IO thread.
+    // Steady-clock time-point (ns since epoch) by which the in-flight cycle
+    // is overdue. 0 == no cycle armed. Set on dispatch (and moved one period
+    // on at every report), cleared on completion; read by the watchdog timer
+    // on the IO thread.
     std::atomic<int64_t> m_think_deadline_ns{0};
-    // Generation counter: bumped each dispatch so a fired watchdog only acts
-    // on the cycle it was armed for (guards against late/duplicate fires).
+    // Counts arms: bumped once per arm_think_watchdog() (a dispatched
+    // think()/clean cycle, or one whose dispatch threw after the arm). The
+    // watchdog timer carries the value it was armed with, so a late fire
+    // never reports a newer cycle.
     std::atomic<uint64_t> m_think_generation{0};
-    // IO-thread timer that polls the deadline. Armed on run_think() dispatch.
+    // The overdue mark. A member so a test can shorten it; production keeps
+    // THINK_WATCHDOG_SECONDS.
+    std::chrono::milliseconds m_think_watchdog_timeout{
+        std::chrono::seconds(THINK_WATCHDOG_SECONDS)};
+    // How many overdue reports the watchdog made (one per timeout period of
+    // every overdue cycle).
+    std::atomic<uint64_t> m_think_watchdog_fired{0};
+    // IO-thread timer that polls the deadline. Armed on run_think() and
+    // clean_tracker() dispatch.
     std::unique_ptr<boost::asio::steady_timer> m_watchdog_timer;
     // Arm/disarm helpers (defined in node.cpp).
     void arm_think_watchdog();
     void disarm_think_watchdog();
+    // One timer wait of `wait` for cycle `gen`, dispatched at `started`;
+    // `report` is the number of overdue reports already made for it.
+    void wait_think_watchdog(uint64_t gen, std::chrono::steady_clock::time_point started,
+                             unsigned report, std::chrono::steady_clock::duration wait);
+
+    // ── cycle dispatch ────────────────────────────────────────────────────
+    // Owns a taken think slot (and m_clean_running for a clean) from the
+    // acquire until the cycle is posted to m_think_pool. A dispatch that
+    // throws in between (the watchdog arm, a std::function copy, the post)
+    // gives the flags back: nothing else releases them.
+    struct CycleDispatchGuard {
+        NodeImpl& node;
+        bool clean;
+        bool posted = false;
+        ~CycleDispatchGuard() { if (!posted) node.abandon_cycle_dispatch(clean); }
+    };
+    void abandon_cycle_dispatch(bool clean) noexcept;
+    // After a release, on the io thread: runs the clean that lost the slot
+    // (inline, so it takes the slot ahead of every queued run_think()), then
+    // posts a run_think() when `rethink`. A throw from the clean's dispatch
+    // does not cancel the think.
+    void serve_owed_cycles(bool rethink);
+    // Called on the io thread just before a cycle is posted to m_think_pool.
+    // A test subclass overrides it to make a dispatch throw.
+    virtual void before_cycle_dispatch(bool /*clean*/) {}
+    // Called on the compute thread, exclusive tracker lock held, right after
+    // a cycle's best-share decision (run_think; clean_tracker Step 1 and
+    // Step 4). A test subclass overrides it to hold a cycle under the lock.
+    virtual void after_best_decision() {}
 
     // Top-5 scored heads from last think() — used by clean_tracker()
     // to protect the best chains from head pruning (p2pool node.py:363).
@@ -238,7 +415,10 @@ protected:
 public:
     NodeImpl()
         : m_share_getter(nullptr,
-            [](uint256, peer_ptr, std::vector<uint256>, uint64_t, std::vector<uint256>){}) {}
+            [](uint256, peer_ptr, std::vector<uint256>, uint64_t, std::vector<uint256>){})
+    {
+        wire_chain_hooks();
+    }
 
     NodeImpl(boost::asio::io_context* ctx, config_t* config)
         : base_t(ctx, config),
@@ -273,21 +453,65 @@ public:
         std::string net_name = sharechain_net_name(config->m_regtest, config->m_testnet);
         m_storage = std::make_unique<c2pool::storage::SharechainStorage>(net_name);
         load_persisted_shares();
+        // The loaded chain's best share is the busy fallback until the first
+        // think() decides: a job built while that think holds the lock
+        // builds on it, not on zero.
+        (void)best_share_hash_and_publish();
 
-        // Wire up verified-hash persistence callback (p2pool known_verified pattern)
+        wire_chain_hooks();
+    }
+
+private:
+    /// The tracker and chain hooks, wired by BOTH constructors so the
+    /// default-constructed node of the KATs runs the same rules. Each runs
+    /// where the tracker is changed: under the exclusive tracker lock
+    /// (think() and clean_tracker() on the compute thread, phase 2 and the
+    /// local-share verify on the IO thread). The one reader of the two
+    /// raw-byte maps outside these, send_shares, holds the shared lock.
+    ///
+    /// The received bytes of a share live in m_raw_share_pending from the
+    /// moment the chain adopts it, and move to m_raw_share_cache, the bytes
+    /// send_shares relays, only once attempt_verify() accepts the share: that
+    /// is where the required share target is checked (share_check.hpp), so
+    /// a share that misses it never has relay bytes. Both maps are relay
+    /// bytes only: send_shares and the LevelDB persist fall back to
+    /// pack(share) on a miss.
+    void wire_chain_hooks()
+    {
+        // (a) Verified: promote the share's received bytes to the relay
+        // cache, then persist the flag (p2pool known_verified). Promotion
+        // comes first so it never depends on the LevelDB flush.
         m_tracker.m_on_share_verified = [this](const uint256& hash) {
+            auto it = m_raw_share_pending.find(hash);
+            if (it != m_raw_share_pending.end())
+            {
+                m_raw_share_cache[hash] = std::move(it->second);
+                m_raw_share_pending.erase(it);
+            }
             m_verified_flush_buf.push_back(hash);
             if (m_verified_flush_buf.size() >= 50)
                 flush_verified_to_leveldb();
         };
 
-        // Wire up share removal → LevelDB cleanup (p2pool main.py:269-270)
-        // Buffer removals; clean_tracker() flushes after drop-tails.
-        // Safe on crash: unflushed shares get pruned at next startup by load_persisted_shares().
+        // (b) Refused by attempt_verify(): its bytes are dropped. A later
+        // pass that accepts it relays pack(share).
+        m_tracker.m_on_share_verify_failed = [this](const uint256& hash) {
+            m_raw_share_pending.erase(hash);
+        };
+
+        // (c) Removed from the chain (pruned, a bad share, a dropped tail):
+        // buffer the LevelDB delete that clean_tracker() flushes after
+        // drop-tails (p2pool main.py:269-270; unflushed shares are pruned at
+        // the next startup by load_persisted_shares()), and drop the share's
+        // bytes from both maps, so neither outlives chain membership.
         m_tracker.chain.on_removed([this](const uint256& hash) {
             m_removal_flush_buf.push_back(hash);
+            m_raw_share_pending.erase(hash);
+            m_raw_share_cache.erase(hash);
         });
     }
+
+public:
 
     // INetwork: Pool node does not initiate disconnect — peer connections
     // manage their own lifecycle via close_connection()/error() below.
@@ -439,11 +663,10 @@ public:
 
     /// F3: retain a freshly-minted share's TEMPLATE tx set so every referenced
     /// new-tx is forwardable (remember_tx) and the share is backable. Called
-    /// from create_share_fn on the stratum thread; it hands us the template tx
-    /// set (GBT transactions[] json) and NOTHING else — ownership of m_known_txs
-    /// stays here, and this takes m_tracker_mutex internally (the heavy hex
-    /// decode happens BEFORE the lock). See DASH #828: unlocked cross-thread
-    /// reads of node-owned structures racing think() are a live crash class.
+    /// from create_share_fn (the stratum submit, on the IO thread) with the
+    /// template tx set (GBT transactions[] json) and NOTHING else. The hex
+    /// decode runs in the caller's thread; the change to m_known_txs runs on
+    /// the IO thread (inline there, else posted to m_context).
     void register_template_txs(const uint256& share_hash,
                                const nlohmann::json& template_txs);
 
@@ -488,16 +711,55 @@ public:
     void run_download_retries();
     void arm_download_retry_timer();
 
+    /// Whether the share chain holds `hash`, read under the tracker's reader
+    /// discipline: the compute thread directly, any other thread under a
+    /// shared try-lock (never a wait). nullopt while the lock is busy. The
+    /// caller must not hold m_tracker_mutex unless it is the compute thread.
+    std::optional<bool> chain_contains(const uint256& hash);
+
+    /// The tracker lock was busy for `hash`: count it, and queue the hash for
+    /// the 1 s retry timer through queue_download_retry(). IO thread.
+    void defer_tracker_busy(const uint256& hash);
+
+    /// Queue `hash` for the 1 s retry timer and arm it; both insert paths
+    /// (defer_tracker_busy, schedule_download_retry) come here. The retry set
+    /// holds at most kDownloadRetryPendingCap hashes in age order. A hash
+    /// already queued stays one entry and becomes the newest. At the cap a
+    /// new hash evicts the OLDEST entry, which is counted as dropped and asked
+    /// for again by think/clean's next desired list: a new hash is never
+    /// turned away, so a set full of stale hashes cannot keep out the tip a
+    /// peer names now. IO thread.
+    void queue_download_retry(const uint256& hash);
+
+    /// IO-thread counters (read on the IO thread): downloader steps deferred
+    /// because the tracker lock was busy, and the oldest hashes the full retry
+    /// set evicted to make room for a new one.
+    uint64_t download_busy_deferrals() const { return m_download_busy_deferrals; }
+    uint64_t download_retry_dropped() const { return m_download_retry_dropped; }
+
     /// Return the best VERIFIED share head for work/template selection, or
     /// uint256::ZERO when no verified chain exists yet and peers are connected
     /// (so work never builds on a MAX_TARGET head).  NOT for the wire advert —
     /// use advertised_best_share() there.
     uint256 best_share_hash();
+    /// The same under the caller's own read guard (a failed guard gets the
+    /// published best share, never a tracker read).
+    uint256 best_share_hash(const TrackerReadGuard& held);
+    /// The last VERIFIED best share elected under the tracker lock (null when
+    /// none): what best_share_hash() returns while the lock is busy.
+    uint256 published_best_share() const
+    {
+        std::lock_guard<std::mutex> lock(m_snapshot_mutex);
+        return m_published_best;
+    }
 
     /// Head advertised to peers (version handshake + re-advertisement ONLY).
     /// Returns our tallest RAW chain head so a connecting peer always learns we
     /// have a chain and pulls it; unlike best_share_hash() it does not collapse
     /// to ZERO once peers exist.  Root-2 genesis-null-advert fix.
+    /// Takes the tracker's shared lock without waiting (the caller must not
+    /// hold m_tracker_mutex unless it is the compute thread); while the lock
+    /// is busy it returns published_best_share().
     uint256 advertised_best_share();
 
     /// Load persisted shares from LevelDB storage into the tracker.
@@ -551,17 +813,10 @@ public:
     // coinbase, payee or won-block state is read or written here.
     void advertise_known_txs(peer_ptr only_peer = nullptr)
     {
-        // m_known_txs is mutated by the COMPUTE thread inside prune_shares()
-        // (core::evict_known_txs_to_cap) under the exclusive tracker lock. This
-        // runs on the IO thread, so take the same NON-BLOCKING shared lock the
-        // other IO-thread readers use (the #828 freed-memory GP-fault class)
-        // and simply skip if the compute thread is mid-cycle — the next sweep
-        // carries the identical delta 10s later.
+        // IO thread (its timer and the handshake): m_known_txs is this
+        // thread's, no lock.
         std::set<uint256> current;
         {
-            std::shared_lock<std::shared_mutex> lk(m_tracker_mutex, std::try_to_lock);
-            if (!lk.owns_lock())
-                return;
             for (const auto& entry : m_known_txs)
                 current.insert(entry.first);
         }
@@ -634,6 +889,19 @@ public:
     /// deferred destruction for verified cascade safety.
     /// Called from run_think() on the ioc thread.
     void prune_shares(const uint256& best_share);
+
+    /// Enforce m_max_known_txs on the m_known_txs tx-forward cache and publish
+    /// the /p2p_stats known_txs gauges. IO thread only; called once per
+    /// clean_tracker() cycle from its IO-phase post.
+    void evict_known_txs_io_phase();
+
+    /// Store a tx the node did not know (the remember_tx handler, IO thread),
+    /// recorded for oldest-first eviction. Returns false when it was known.
+    bool store_known_tx(const uint256& tx_hash, coin::Transaction tx);
+
+    /// A known tx's bytes, or nullptr. IO thread; valid until the next change
+    /// of m_known_txs.
+    const coin::Transaction* find_known_tx(const uint256& tx_hash) const;
 
     /// Run the share tracker think() cycle: verifies chains, scores heads,
     /// identifies bad peers, and requests needed shares.
@@ -746,13 +1014,25 @@ protected:
     // 1s timer drains a deduped set of hashes that returned an empty/timed-out
     // reply but are still below MAX_EMPTY_RETRIES, re-issuing download_shares
     // against a fresh random peer — the c2pool spelling of node.py's
-    // `sleep(1); continue`. All three are touched only on the IO thread (the
+    // `sleep(1); continue`. All of these are touched only on the IO thread (the
     // download_shares reply callback and the timer handler both run there), so
     // no additional locking is needed. m_download_retry_armed guards against
     // arming the single timer more than once while a wait is already pending.
-    std::set<uint256> m_download_retry_pending;
+    //
+    // The retry set in age order: m_download_retry_pending maps each queued
+    // hash to its sequence number, m_download_retry_age maps the number back
+    // to the hash (begin() is the oldest entry). queue_download_retry() keeps
+    // the two in step; a hash named again takes a new number.
+    std::map<uint256, uint64_t> m_download_retry_pending;   // hash -> seq
+    std::map<uint64_t, uint256> m_download_retry_age;       // seq -> hash, oldest first
+    uint64_t m_download_retry_seq = 0;
     std::unique_ptr<boost::asio::steady_timer> m_download_retry_timer;
     bool m_download_retry_armed = false;
+    // The retry set holds at most this many hashes; at the cap a new hash
+    // evicts the oldest entry (counted in m_download_retry_dropped).
+    static constexpr std::size_t kDownloadRetryPendingCap = 256;
+    uint64_t m_download_busy_deferrals = 0;   // IO thread
+    uint64_t m_download_retry_dropped = 0;    // IO thread
 
     // Track req_id → peer addr for selective cancellation on disconnect.
     // p2pool has per-peer get_shares (GenericDeferrer), so connectionLost calls
@@ -830,17 +1110,58 @@ protected:
     // during the empty window otherwise never see a best-change event).
     bool m_verified_was_empty = true;
 
-    // Cache of original raw serialized bytes keyed by share hash.
-    // Used for relay so we send the exact bytes we received, avoiding
-    // any round-trip serialization differences.
+    // Original raw serialized bytes keyed by share hash, relayed by
+    // send_shares so we send the exact bytes we received. Holds only shares
+    // the chain holds and attempt_verify() accepted (wire_chain_hooks()).
     std::unordered_map<uint256, chain::RawShare, ShareHasher> m_raw_share_cache;
+    // The received bytes of shares the chain adopted and attempt_verify() has
+    // not accepted yet. Filled by phase 2 for the adopted object only; left
+    // by promotion, a refusal or the share's removal (wire_chain_hooks()).
+    std::unordered_map<uint256, chain::RawShare, ShareHasher> m_raw_share_pending;
 };
 
+/// OWNING batch on the ingest path: protocol handler -> verify pool (phase 1)
+/// -> m_pending_adds -> phase 2. Like OwnedShares it frees every ShareType it
+/// still holds at destruction. Phase 2 releases (share_release) each object
+/// the sharechain ADOPTED, so the shares no owner took (phase-1 failures,
+/// duplicates, anything the topological build left out, a batch dropped at
+/// the m_pending_adds limit, a batch never drained) are freed here instead
+/// of being lost.
+///
+/// Move-only. The moves are written out so a moved-from batch holds no
+/// share: its destructor must not free what the target now owns.
 struct HandleSharesData
 {
     std::vector<ShareType> m_items;
     std::vector<chain::RawShare> m_raw_items; // original raw bytes, parallel with m_items
     std::map<uint256, std::vector<coin::MutableTransaction>> m_txs;
+
+    HandleSharesData() = default;
+    HandleSharesData(const HandleSharesData&) = delete;
+    HandleSharesData& operator=(const HandleSharesData&) = delete;
+
+    HandleSharesData(HandleSharesData&& o) noexcept
+        : m_items(std::move(o.m_items)),
+          m_raw_items(std::move(o.m_raw_items)),
+          m_txs(std::move(o.m_txs))
+    {
+        o.m_items.clear();
+    }
+
+    HandleSharesData& operator=(HandleSharesData&& o) noexcept
+    {
+        if (this != &o)
+        {
+            free_owned();
+            m_items     = std::move(o.m_items);
+            m_raw_items = std::move(o.m_raw_items);
+            m_txs       = std::move(o.m_txs);
+            o.m_items.clear();
+        }
+        return *this;
+    }
+
+    ~HandleSharesData() { free_owned(); }
 
     void add(const ShareType& share, std::vector<coin::MutableTransaction> txs)
     {
@@ -855,6 +1176,13 @@ struct HandleSharesData
         m_items.push_back(share);
         m_raw_items.push_back(raw);
         m_txs[share.hash()] = std::move(txs);
+    }
+
+private:
+    void free_owned()
+    {
+        for (auto& s : m_items) destroy_orphan_share(s);
+        m_items.clear();
     }
 };
 
@@ -928,7 +1256,7 @@ public:
             stats.count_in(rmsg->m_command);
             if (stats.trace_enabled.load(std::memory_order_relaxed))
                 LOG_DEBUG_POOL << "[p2p-msg] in "
-                               << std::string(core::obs::trim_command(rmsg->m_command))
+                               << core::log_text(core::obs::trim_command(rmsg->m_command))
                                << " <- " << service.to_string();
         }
 

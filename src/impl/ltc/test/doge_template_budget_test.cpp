@@ -24,6 +24,7 @@
 
 #include <core/coin/sigop_cost.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
@@ -62,6 +63,9 @@ struct DogeChain {
         root.SetHex("00000000000000000000000000000000000000000000000000000000000d0e01");
         chain.set_dynamic_checkpoint(root_height, root);
         chain.set_require_auxpow_proof(false);  // this test drives the sigop budget, not AuxPoW
+        // The headers may be ahead of this host's clock; the chain's clock is at the last one.
+        const uint32_t last = *std::max_element(timestamps.begin(), timestamps.end());
+        chain.set_clock([last] { return static_cast<int64_t>(last); });
         uint256 prev = root;
         for (size_t i = 0; i < timestamps.size(); ++i) {
             ltc::coin::BlockHeaderType h;

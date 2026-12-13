@@ -20,20 +20,22 @@ bool is_rebuild_cause(const std::string& c)
            c == cause::SpentShapedOutput || c == cause::SandboxTooManyInputs ||
            c == cause::SandboxTooManyOutputs || c == cause::SandboxScriptsigTooLarge ||
            c == cause::SandboxTotalScriptsigTooLarge || c == cause::SandboxTooManySigops ||
-           c == cause::ScriptInvalid;
+           c == cause::ScriptInvalid || c == cause::BadAssetLock;
 }
 
-// The node's own unreachable switch defaults.
-bool is_node_unknown_default(const std::string& c)
+// Names the node's submit route never answers: its own unreachable switch
+// defaults, and the retrack-only verdict.
+bool is_node_unreachable(const std::string& c)
 {
     return c == cause::GateUnknown || c == cause::PoolUnknown || c == cause::RateLimitedUnknown ||
-           c == cause::RateLimitedPeersUnknown || c == cause::SandboxUnknown;
+           c == cause::RateLimitedPeersUnknown || c == cause::SandboxUnknown || c == cause::PoolNotTracked;
 }
 
 const char* const kNodeCauses[] = {
     cause::Ok,
     cause::Disabled,
     cause::TypeUnsupported,
+    cause::PoolParentRefused,
     cause::Oversize,
     cause::ScriptCheckUnarmed,
     cause::AlreadyKnown,
@@ -45,11 +47,13 @@ const char* const kNodeCauses[] = {
     cause::FeeAboveMax,
     cause::ScriptInvalid,
     cause::SpentShapedOutput,
+    cause::BadAssetLock,
     cause::GateUnknown,
     cause::PoolDuplicate,
     cause::PoolFull,
     cause::PoolTotalBytes,
     cause::PoolOversize,
+    cause::PoolNotTracked,
     cause::PoolUnknown,
     cause::RateLimitedCount,
     cause::RateLimitedBytes,
@@ -103,7 +107,7 @@ Outcome classify_cause(const std::string& c, int http)
         c == cause::RateLimitedPeersBytes)
         return make(State::Ready, RetryClass::RateWindow, c,
                     "node rate budget spent (" + c + "); retry after the window", http);
-    if (c == cause::PoolFull || c == cause::PoolTotalBytes)
+    if (c == cause::PoolFull || c == cause::PoolTotalBytes || c == cause::PoolParentRefused)
         return make(State::Ready, RetryClass::PoolFull, c,
                     "node inject pool full (" + c + "): other injects occupy it; retry in 5 min", http);
     if (c == cause::ScriptCheckUnarmed)
@@ -125,9 +129,10 @@ Outcome classify_cause(const std::string& c, int http)
                     "zero-fee inject unless the manifest's fee_mode is relay). No re-sign is needed: if the fee is "
                     "intended, raise submit.max_fee and re-queue",
                     http);
-    if (is_node_unknown_default(c)) {
+    if (is_node_unreachable(c)) {
         Outcome o = make(State::BlockedNode, RetryClass::Operator, c,
-                         "node answered its own unreachable default '" + c + "' (a node bug); operator Retry only",
+                         "node answered '" + c + "', a name its submit route never answers (a node bug); "
+                         "operator Retry only",
                          http);
         o.alert = true;
         return o;

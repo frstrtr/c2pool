@@ -148,10 +148,10 @@ public:
     }
 
     /// Reorg support within the fold's undo window. Any failure disarms.
-    bool disconnect(const BlockType& tip_block)
+    bool disconnect(const BlockType& tip_block, const uint256& tip_hash)
     {
         std::lock_guard<std::mutex> lk(m_mutex);
-        if (!m_fold.disconnect_tip(tip_block))
+        if (!m_fold.disconnect_tip(tip_block, tip_hash))
             return fail_locked(m_fold.refusal());
         recompute_trust_locked();
         return true;

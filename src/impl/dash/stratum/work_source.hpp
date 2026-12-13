@@ -551,10 +551,11 @@ public:
     /// submitting miner (stratum username), the pow-hash and the job's block
     /// nbits (8-char BE hex, the header's nBits: the block target the hash was
     /// checked against). main_dash.cpp binds this to
-    /// MiningInterface::record_share_difficulty so the dashboard "Best Share"
-    /// card shows how close DASH solo shares got to net difficulty even when
-    /// no share ever mints onto the sharechain. Display only — never touches
-    /// share/target/payout logic. While unbound this is a no-op.
+    /// dash::dashboard::record_stratum_best_share (Best Share legs only) so the
+    /// dashboard "Best Share" card shows how close DASH solo shares got to net
+    /// difficulty even when no share ever mints onto the sharechain. Display
+    /// only — never touches share/target/payout logic. While unbound this is a
+    /// no-op.
     using ShareDifficultyFn =
         std::function<void(double difficulty, const std::string& miner,
                            const uint256& pow_hash, const std::string& nbits_hex)>;
@@ -578,6 +579,17 @@ public:
                            const std::string& miner, bool reached_network,
                            uint64_t subsidy)>;
     void set_on_found_block_fn(FoundBlockFn fn);
+
+    /// Called once per template re-source, on every exit of
+    /// resource_template_now (a sourcing exception and a re-source with no arm
+    /// armed included), with the final facts: whether the embedded arm sourced
+    /// `work` after the GBT-xcheck swap, and whether `work` is not mineable
+    /// (zero bits or null prev-block). main_dash.cpp binds this to
+    /// MiningInterface::set_served_arm through dash::publish_served_arm.
+    /// Display only and invoked under its own short leaf mutex, so the callee
+    /// must not block or take another lock. While unbound this is a no-op.
+    using ServedArmFn = std::function<void(bool embedded_arm_selected, bool no_work)>;
+    void set_on_served_arm_fn(ServedArmFn fn);
 
     /// Wire the CUMULATIVE cross-restart serve-gate ledger to its persisted
     /// backing file (<data-dir>/<net_subdir>/serve_gate_ledger.json). Loads any
@@ -863,6 +875,16 @@ public:
     void set_refresh_executor(std::function<void(std::function<void()>)> fn)
     { refresh_executor_ = std::move(fn); }
 
+    /// Diagnostics hook: called once per template tip (previous-block hash)
+    /// at the moment a template on it is first handed to a miner, with the
+    /// template height, that hash and the monotonic ms (diag::steady_now_ms)
+    /// of the serve. main_dash forwards it to the coin-P2P client's
+    /// tip-body latency line. Set once before serving; observation only.
+    using TipTemplateServedFn =
+        std::function<void(uint32_t height, const uint256& prev_hash, int64_t served_ms)>;
+    void set_on_tip_template_served(TipTemplateServedFn fn)
+    { on_tip_template_served_ = std::move(fn); }
+
     /// DEFECT-3 operator surface: WHY the embedded arm is not serving, in the
     /// shape the per-coin /api/node_topology entry publishes (no_work_reason +
     /// its measured value and threshold). Sourced from the SAME DeclineReport
@@ -966,6 +988,9 @@ private:
     /// addition to the serve path and it strictly adds observation — it cannot
     /// change which template is chosen or a single byte of it.
     void note_served_height(uint32_t h) const;
+    /// set_on_tip_template_served: report `wd` when it is the first template
+    /// served on its previous-block hash.
+    void note_tip_template_served(const coin::DashWorkData& wd) const;
 
     // External dependencies (non-owning references) -- see Lifetime note.
     const coin::NodeCoinState&  coin_state_;    ///< embedded work arm (populated -> Embedded)
@@ -1068,6 +1093,11 @@ private:
     // block stays atomic: 0=none 1=rpc 2=peer 3=hdr 4=other (serve_src_name).
     mutable std::atomic<uint32_t> last_served_height_{0};
     mutable std::atomic<int64_t>  last_served_at_ms_{0};
+    // set_on_tip_template_served: the last template tip reported (one call
+    // per tip). Guarded by its own mutex; never held across the callback.
+    TipTemplateServedFn on_tip_template_served_;
+    mutable std::mutex  tip_template_served_mutex_;
+    mutable uint256     tip_template_served_prev_;
     mutable std::atomic<uint32_t> observed_height_{0};
     mutable std::atomic<int64_t>  observed_at_ms_{0};
     mutable std::atomic<int>      observed_src_{0};
@@ -1103,6 +1133,8 @@ private:
     // Found-block reporter (dashboard recent-blocks card). Empty until wired.
     mutable std::mutex          found_block_mutex_;
     FoundBlockFn                on_found_block_fn_;
+    mutable std::mutex          served_arm_mutex_;
+    ServedArmFn                 on_served_arm_fn_;
 
     // Sharechain mint dispatch (stage 4d). Empty until wired.
     mutable std::mutex          mint_share_mutex_;
