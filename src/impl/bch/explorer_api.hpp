@@ -350,6 +350,7 @@ inline nlohmann::json mempoolinfo(const coin::Mempool& mp, time_t now)
         {"total_fees", snap.total_fees},
         {"fee_known_count", snap.fee_known_count},
         {"fee_unknown_count", snap.tx_count - snap.fee_known_count},
+        {"feerate_index_nodes", snap.feerate_index_nodes},
         {"min_feerate", snap.min_feerate},
         {"max_feerate", snap.max_feerate},
         {"median_feerate", snap.median_feerate},

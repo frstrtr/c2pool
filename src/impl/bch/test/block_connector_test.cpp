@@ -16,6 +16,16 @@
 //      WOULD be removed if it were the tip (its txs aren't confirmed for us).
 //   3. IDEMPOTENT RE-CONNECT -- replaying the tip block is a clean no-op
 //      (nothing left to remove; survivor still present).
+//   4. CONFLICT BLOCKS, run in the post-block hook's order (UTXO connect,
+//      remove_for_block, revalidate_inputs, recompute_unknown_fees): a
+//      conflict-removed tx takes its in-pool descendants with it, priced or
+//      not; spenders of confirmed coins keep their fees and stay selected,
+//      also in a template built between the steps; the feerate index holds
+//      one node per priced entry after every step; the byte counter equals the
+//      sum over the entries; draining the pool leaves no index node.
+//   5. RE-CONNECT PRICES: a pooled child admitted fee-unknown is priced by
+//      the block that confirms its parent (connector wires recompute).
+//   6. RE-PRICING a priced entry keeps one index node.
 //
 // Build posture matches the ABLA seam tests: header-only over coin/*.hpp +
 // <core/*>, plus coin/transaction.cpp for the MutableTransaction ctors. impl_bch
@@ -24,7 +34,12 @@
 // ---------------------------------------------------------------------------
 
 #include <cstdint>
+#include <cstdio>
 #include <iostream>
+#include <set>
+#include <vector>
+
+#include <core/coin/utxo_view_cache.hpp>
 
 #include "../coin/block.hpp"
 #include "../coin/block_connector.hpp"
@@ -73,6 +88,84 @@ bch::coin::BlockType make_block(uint32_t nonce) {
 
 const char* OUTPOINT_A = "aa00000000000000000000000000000000000000000000000000000000000000";
 const char* OUTPOINT_C = "cc00000000000000000000000000000000000000000000000000000000000000";
+
+// A distinct hash per (tag, i): the confirmed coins the cases below spend.
+uint256 coin_hash(unsigned tag, unsigned i) {
+    char buf[65];
+    std::snprintf(buf, sizeof buf, "%02x%08x%054d", tag & 0xffu, i, 0);
+    uint256 h;
+    h.SetHex(buf);
+    return h;
+}
+
+bch::coin::MutableTransaction spend(const uint256& prev, uint32_t prev_index,
+                                    int64_t out_value) {
+    bch::coin::MutableTransaction tx;
+    bch::coin::TxIn in;
+    in.prevout.hash = prev;
+    in.prevout.index = prev_index;
+    in.sequence = 0xffffffff;
+    tx.vin.push_back(in);
+    bch::coin::TxOut out;
+    out.value = out_value;
+    tx.vout.push_back(out);
+    return tx;
+}
+
+// A coinbase: null prevout. `value` keeps each one's txid distinct.
+bch::coin::MutableTransaction coinbase(int64_t value) {
+    bch::coin::MutableTransaction tx;
+    bch::coin::TxIn in;
+    in.prevout.hash.SetNull();
+    in.prevout.index = 0xffffffff;
+    in.sequence = 0xffffffff;
+    tx.vin.push_back(in);
+    bch::coin::TxOut out;
+    out.value = value;
+    tx.vout.push_back(out);
+    return tx;
+}
+
+uint256 txid_fn(const bch::coin::MutableTransaction& tx) {
+    return bch::coin::compute_txid(tx);
+}
+
+struct PoolCounts {
+    size_t   entries{0};
+    size_t   priced{0};
+    size_t   index_nodes{0};
+    uint64_t entry_bytes{0};   // sum of byte_size over the entries
+    size_t   counter_bytes{0}; // the pool's own running byte counter
+};
+
+PoolCounts counts(const bch::coin::Mempool& pool) {
+    PoolCounts c;
+    const auto snap = pool.get_summary();
+    c.entries = snap.tx_count;
+    c.priced = snap.fee_known_count;
+    c.index_nodes = pool.feerate_index_size();
+    for (const auto& e : snap.entries)
+        c.entry_bytes += e.byte_size;
+    c.counter_bytes = pool.byte_size();
+    return c;
+}
+
+std::set<uint256> selected(const bch::coin::Mempool& pool, uint64_t& fees) {
+    auto [txs, total] = pool.get_sorted_txs_with_fees(100'000'000u);
+    std::set<uint256> ids;
+    for (const auto& s : txs)
+        ids.insert(bch::coin::compute_txid(s.tx));
+    fees = total;
+    return ids;
+}
+
+bch::coin::HeaderChain chain_at(const bch::coin::BlockType& tip_block, uint32_t h) {
+    using namespace bch::coin;
+    BCHChainParams params = BCHChainParams::mainnet();
+    params.fast_start_checkpoint = BCHChainParams::Checkpoint{
+        h, block_hash(static_cast<const BlockHeaderType&>(tip_block))};
+    return HeaderChain(params);
+}
 
 } // namespace
 
@@ -161,6 +254,169 @@ int main() {
         conn.on_full_block(tip_block); // again
         CHECK(pool.size() == 1);       // nothing left to remove
         CHECK(pool.contains(id_C));
+    }
+
+    // ---- 4) Conflict blocks in the post-block hook's order --------------
+    {
+        const int at_start = failures;
+        constexpr unsigned SPENDERS = 50;
+        constexpr unsigned ROUNDS = 10;
+
+        core::coin::UTXOViewCache utxo(nullptr);
+        Mempool pool;
+        pool.set_utxo(&utxo);
+
+        // 50 priced spenders of confirmed coins: none is related to a conflict.
+        std::set<uint256> spender_ids;
+        uint64_t spender_fees = 0;
+        for (unsigned i = 0; i < SPENDERS; ++i) {
+            const uint256 c = coin_hash(0x51, i);
+            utxo.add_coin(core::coin::Outpoint(c, 0),
+                          core::coin::Coin(10'000, {}, 1, false));
+            const int64_t fee = 100 + i;
+            MutableTransaction t = spend(c, 0, 10'000 - fee);
+            CHECK(pool.add_tx(t, &utxo));
+            spender_ids.insert(compute_txid(t));
+            spender_fees += static_cast<uint64_t>(fee);
+        }
+
+        for (unsigned r = 0; r < ROUNDS; ++r) {
+            const uint32_t height = H + 1 + r;
+            // A chain P -> C -> G on a confirmed coin Q. G arrives before C, so
+            // it is admitted fee-unknown (revalidate_inputs skips it); C is
+            // priced through its pooled parent.
+            const uint256 q = coin_hash(0x0e, r);
+            utxo.add_coin(core::coin::Outpoint(q, 0),
+                          core::coin::Coin(10'000, {}, 1, false));
+            MutableTransaction P = spend(q, 0, 9'000);
+            MutableTransaction C = spend(compute_txid(P), 0, 8'500);
+            MutableTransaction G = spend(compute_txid(C), 0, 8'000);
+            CHECK(pool.add_tx(P, &utxo));
+            CHECK(pool.add_tx(G, &utxo));
+            CHECK(pool.add_tx(C, &utxo));
+            const uint256 p_id = compute_txid(P);
+            const uint256 c_id = compute_txid(C);
+            const uint256 g_id = compute_txid(G);
+            CHECK(pool.get_entry(c_id) && pool.get_entry(c_id)->fee_known);
+            CHECK(pool.get_entry(g_id) && !pool.get_entry(g_id)->fee_known);
+
+            // A block whose X spends Q too: P goes as a conflict, and with it
+            // its descendants C and G.
+            BlockType blk = make_block(/*nonce=*/1000 + r);
+            blk.m_txs.push_back(coinbase(5'000'000'000LL + r));
+            blk.m_txs.push_back(spend(q, 0, 9'500));
+
+            // The hook's order: the UTXO view first, then the mempool steps.
+            utxo.connect_block(blk, height, &txid_fn);
+            pool.set_tip_height(height);
+
+            pool.remove_for_block(blk);
+            PoolCounts c1 = counts(pool);
+            CHECK(c1.index_nodes == c1.priced);
+            CHECK(c1.counter_bytes == c1.entry_bytes);
+            CHECK(!pool.contains(p_id));
+            CHECK(!pool.contains(c_id));
+            CHECK(!pool.contains(g_id));
+            // A template built here, before revalidate and recompute, still
+            // takes every spender of a confirmed coin.
+            uint64_t gap_fees = 0;
+            CHECK(selected(pool, gap_fees) == spender_ids);
+            CHECK(gap_fees == spender_fees);
+
+            pool.revalidate_inputs(&utxo);
+            PoolCounts c2 = counts(pool);
+            CHECK(c2.index_nodes == c2.priced);
+            CHECK(c2.counter_bytes == c2.entry_bytes);
+
+            pool.recompute_unknown_fees(&utxo);
+            PoolCounts c3 = counts(pool);
+            CHECK(c3.index_nodes == c3.priced);
+            CHECK(c3.counter_bytes == c3.entry_bytes);
+            if (c3.index_nodes != c3.priced || c3.entries != SPENDERS)
+                std::cerr << "  round " << r << ": " << c3.entries << " entries, "
+                          << c3.priced << " priced, " << c3.index_nodes
+                          << " index nodes\n";
+
+            CHECK(!pool.contains(c_id));
+            CHECK(!pool.contains(g_id));
+            CHECK(c3.entries == SPENDERS);
+            CHECK(c3.priced == SPENDERS);
+            uint64_t fees = 0;
+            CHECK(selected(pool, fees) == spender_ids);
+            CHECK(fees == spender_fees);
+        }
+
+        // Drain: every removal takes its node.
+        for (const auto& id : pool.all_txids())
+            pool.remove_tx(id);
+        PoolCounts d = counts(pool);
+        CHECK(d.entries == 0);
+        CHECK(d.index_nodes == 0);
+        CHECK(d.counter_bytes == 0);
+
+        if (failures == at_start)
+            std::cout << "[case 4] conflict blocks take the descendants and keep one index node per priced entry: ok\n";
+    }
+
+    // ---- 5) The block that confirms a parent prices its pooled child ------
+    {
+        const int at_start = failures;
+        const uint32_t h5 = 800101;
+        BlockType blk = make_block(/*nonce=*/5);
+        const uint256 k = coin_hash(0x0c, 5);
+        MutableTransaction P = spend(k, 0, 9'000);
+        blk.m_txs.push_back(coinbase(5'000'000'000LL));
+        blk.m_txs.push_back(P);
+
+        HeaderChain chain5 = chain_at(blk, h5);
+        CHECK(chain5.init());
+
+        core::coin::UTXOViewCache utxo(nullptr);
+        utxo.add_coin(core::coin::Outpoint(k, 0),
+                      core::coin::Coin(10'000, {}, 1, false));
+        Mempool pool;
+        pool.set_utxo(&utxo);
+
+        // The child arrives first: its parent is in neither the pool nor the
+        // view, so it is admitted fee-unknown.
+        MutableTransaction C = spend(compute_txid(P), 0, 8'800);
+        const uint256 c_id = compute_txid(C);
+        CHECK(pool.add_tx(C, &utxo));
+        CHECK(pool.get_entry(c_id) && !pool.get_entry(c_id)->fee_known);
+        CHECK(pool.feerate_index_size() == 0);
+
+        BlockConnector conn(chain5, pool);
+        conn.set_utxo(&utxo);
+        conn.on_full_block(blk);
+
+        auto e = pool.get_entry(c_id);
+        CHECK(e && e->fee_known);
+        CHECK(e && e->fee == 200);
+        CHECK(pool.feerate_index_size() == 1);
+        uint64_t fees = 0;
+        CHECK(selected(pool, fees) == std::set<uint256>{c_id});
+        CHECK(fees == 200);
+
+        if (failures == at_start)
+            std::cout << "[case 5] the parent's block prices the pooled child: ok\n";
+    }
+
+    // ---- 6) Re-pricing a priced entry keeps one node ----------------------
+    {
+        const int at_start = failures;
+        Mempool pool;
+        MutableTransaction t = spend(coin_hash(0x06, 1), 0, 1'000);
+        const uint256 id = compute_txid(t);
+        CHECK(pool.add_tx_with_known_fee(t, 300));
+        CHECK(pool.feerate_index_size() == 1);
+        pool.set_tx_fee(id, 400);
+        pool.set_tx_fee(id, 500);
+        CHECK(pool.feerate_index_size() == 1);
+        pool.remove_tx(id);
+        CHECK(pool.feerate_index_size() == 0);
+
+        if (failures == at_start)
+            std::cout << "[case 6] re-pricing keeps one index node: ok\n";
     }
 
     if (failures == 0) {

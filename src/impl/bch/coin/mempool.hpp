@@ -60,6 +60,10 @@ struct MempoolEntry {
     uint64_t fee{0};            // satoshi (computed from UTXO when available)
     bool     fee_known{false};  // true when fee was computed from UTXO lookups
     time_t   time_added{0};
+    /// Its feerate-index node, if it has one, and the key it went in under.
+    /// Kept apart from fee_known so the node can always be found and erased.
+    bool     indexed{false};
+    double   index_key{0.0};
 
     /// Feerate in sat/byte (BCH has no vsize — block budget is raw bytes).
     double feerate() const {
@@ -157,9 +161,7 @@ public:
         }
 
         // Add to feerate index if fee is known
-        if (stored.fee_known) {
-            m_feerate_index.emplace(stored.feerate(), txid);
-        }
+        index_locked(txid, stored);
 
         // Periodic mempool stats (every 100 txs)
         if (m_pool.size() % 100 == 0 || m_pool.size() <= 5) {
@@ -205,7 +207,7 @@ public:
         for (const auto& vin : stored.tx.vin) {
             m_spent_outputs[std::make_pair(vin.prevout.hash, vin.prevout.index)] = txid;
         }
-        m_feerate_index.emplace(stored.feerate(), txid);
+        index_locked(txid, stored);
         return true;
     }
 
@@ -222,7 +224,7 @@ public:
         if (it == m_pool.end()) return;
         it->second.fee = fee;
         it->second.fee_known = true;
-        m_feerate_index.emplace(it->second.feerate(), txid);
+        index_locked(txid, it->second);
     }
 
     /// Remove confirmed txs + double-spend conflicts from mempool.
@@ -244,6 +246,7 @@ public:
 
         // Phase 2: remove mempool txs that conflict with block txs
         // (spend the same input as a confirmed tx)
+        std::set<uint256> conflict_removed;
         for (const auto& mtx : block.m_txs) {
             for (const auto& vin : mtx.vin) {
                 auto key = std::make_pair(vin.prevout.hash, vin.prevout.index);
@@ -256,32 +259,43 @@ public:
                                  << conflict_txid.GetHex().substr(0, 16)
                                  << " (spends same input as confirmed tx)";
                         ++conflicts;
+                        conflict_removed.insert(conflict_txid);
                     }
                     remove_tx_locked(conflict_txid);
                 }
             }
         }
 
-        // Phase 3: quarantine orphaned children of conflict-removed txs.
-        // When a mempool tx is removed due to double-spend conflict (Phase 2),
-        // any child mempool tx that spends its outputs becomes orphaned.
-        // Reference: bitcoin-cash-node txmempool.cpp removeRecursive()
-        if (conflicts > 0) {
-            for (auto& [txid, entry] : m_pool) {
+        // Phase 3: the in-pool descendants of the txs Phase 2 removed spend an
+        // output that no longer exists, so they can never confirm on this
+        // chain: they go too, generation by generation.
+        // Reference: bitcoin-cash-node txmempool.cpp removeForBlock ->
+        // removeConflicts -> removeRecursive.
+        // A tx spending a confirmed coin is not a descendant: it keeps its fee
+        // and its index node. The scan reads every input of every entry, not
+        // m_spent_outputs, which keeps only one spender per outpoint.
+        size_t descendants = 0;
+        std::set<uint256> gone = std::move(conflict_removed);
+        while (!gone.empty()) {
+            std::set<uint256> next;
+            for (const auto& [txid, entry] : m_pool) {
                 for (const auto& vin : entry.tx.vin) {
-                    // If input references a tx no longer in mempool, the parent
-                    // may have been conflict-removed. Conservatively re-mark the
-                    // fee unknown so it is revalidated against the UTXO next cycle.
-                    if (!m_pool.count(vin.prevout.hash) && entry.fee_known) {
-                        entry.fee_known = false;
+                    if (gone.count(vin.prevout.hash)) {
+                        next.insert(txid);
+                        break;
                     }
                 }
             }
+            for (const auto& txid : next)
+                remove_tx_locked(txid);
+            descendants += next.size();
+            gone = std::move(next);
         }
 
         if (removed > 0 || conflicts > 0) {
             LOG_INFO << "[EMB-BCH] Mempool: block cleanup removed=" << removed
                      << " conflicts=" << conflicts
+                     << " descendants=" << descendants
                      << " remaining=" << m_pool.size();
         }
     }
@@ -331,6 +345,12 @@ public:
                 sum += entry.fee;
         }
         return sum;
+    }
+
+    /// Nodes in the feerate index: one per priced entry.
+    size_t feerate_index_size() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_feerate_index.size();
     }
 
     std::optional<MempoolEntry> get_entry(const uint256& txid) const {
@@ -494,7 +514,7 @@ public:
         for (auto& [txid, entry] : m_pool) {
             if (entry.fee_known) continue;
             if (compute_fee_locked(entry, utxo)) {
-                m_feerate_index.emplace(entry.feerate(), txid);
+                index_locked(txid, entry);
                 resolved_total_fee += entry.fee;
                 ++resolved;
             } else {
@@ -596,6 +616,7 @@ public:
         size_t   total_bytes{0};
         uint64_t total_fees{0};
         size_t   fee_known_count{0};
+        size_t   feerate_index_nodes{0};  // == fee_known_count (one node each)
         double   min_feerate{0};
         double   max_feerate{0};
         double   median_feerate{0};
@@ -611,6 +632,7 @@ public:
         MempoolSummary s;
         s.tx_count = m_pool.size();
         s.total_bytes = m_total_bytes;
+        s.feerate_index_nodes = m_feerate_index.size();
         s.entries.reserve(m_pool.size());
 
         std::vector<double> feerates;  // for median computation
@@ -767,18 +789,36 @@ private:
             }
         }
 
-        // Remove from feerate index
-        if (it->second.fee_known) {
-            auto fr_range = m_feerate_index.equal_range(it->second.feerate());
-            for (auto fi = fr_range.first; fi != fr_range.second; ++fi) {
-                if (fi->second == txid) {
-                    m_feerate_index.erase(fi);
-                    break;
-                }
-            }
-        }
+        // Remove from feerate index, whether or not the fee is still known
+        unindex_locked(txid, it->second);
 
         m_pool.erase(it);
+    }
+
+    /// Index a priced entry under its current feerate, replacing any node it
+    /// already has: at most one node per entry.
+    void index_locked(const uint256& txid, MempoolEntry& e) {
+        unindex_locked(txid, e);
+        if (!e.fee_known)
+            return;
+        e.index_key = e.feerate();
+        m_feerate_index.emplace(e.index_key, txid);
+        e.indexed = true;
+    }
+
+    /// Erase the entry's index node, if it has one, by the key it went in
+    /// under.
+    void unindex_locked(const uint256& txid, MempoolEntry& e) {
+        if (!e.indexed)
+            return;
+        auto fr_range = m_feerate_index.equal_range(e.index_key);
+        for (auto fi = fr_range.first; fi != fr_range.second; ++fi) {
+            if (fi->second == txid) {
+                m_feerate_index.erase(fi);
+                break;
+            }
+        }
+        e.indexed = false;
     }
 
     void evict_one_locked(const uint256& txid) {

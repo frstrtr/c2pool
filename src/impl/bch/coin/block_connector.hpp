@@ -40,7 +40,8 @@
 //
 //   4. MEMPOOL RECONCILIATION to the new tip: set_tip_height + remove_for_block
 //      (Phases 1-3, txid/outpoint) then, with a view, revalidate_inputs
-//      (Phase 4) sweeps anything the connect left unspendable.
+//      (Phase 4) sweeps anything the connect left unspendable, and
+//      recompute_unknown_fees prices what the new tip makes priceable.
 //
 // THREADING: single-threaded use from the daemon's block-processing context.
 //
@@ -149,13 +150,20 @@ public:
         m_pool.set_tip_height(tip->height);
         m_pool.remove_for_block(block);          // Phase 1 + 2 + 3 (txid/outpoint)
         int evicted = 0;
-        if (m_utxo)
+        int resolved = 0;
+        if (m_utxo) {
             evicted = m_pool.revalidate_inputs(m_utxo);  // Phase 4: real sweep
+            // Price again what the new tip can price: a child whose parent
+            // this block confirmed, or one admitted before its inputs were
+            // known.
+            resolved = m_pool.recompute_unknown_fees(m_utxo);
+        }
 
         LOG_DEBUG_COIND << "[EMB-BCH] block-connect: tip=" << hash.GetHex().substr(0, 16)
                         << "... height=" << tip->height
                         << " mempool reconciled (size=" << m_pool.size()
                         << " phase4_evicted=" << evicted
+                        << " resolved_fees=" << resolved
                         << " undo_depth=" << m_undo_stack.size() << ")";
     }
 
