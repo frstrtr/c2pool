@@ -3347,3 +3347,27 @@ TEST(DashMempoolLimitsWiring, MainDashRunsTheClassLimitsAndServesTheGauges) {
         << "the explorer mempool info must carry the limit gauges";
     EXPECT_NE(code.find("mp->limit_stats()"), std::string::npos);
 }
+
+// The explorer mempool info must serve the min relay fee and dust refusal
+// counts with the other limit gauges. Comments are stripped.
+TEST(DashMempoolLimitsWiring, MainDashServesTheMinFeeAndDustRefusals) {
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream buf;
+    buf << in.rdbuf();
+    std::string code;
+    std::istringstream lines(buf.str());
+    for (std::string line; std::getline(lines, line);) {
+        const auto c = line.find("//");
+        code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    const auto limits = code.find("{\"limits\", [&] {");
+    ASSERT_NE(limits, std::string::npos) << "the explorer limit gauges are gone";
+    const auto end = code.find("}()},", limits);
+    ASSERT_NE(end, std::string::npos);
+    const std::string block = code.substr(limits, end - limits);
+    EXPECT_NE(block.find("{\"refused_min_fee\", ls.refused_min_fee}"), std::string::npos)
+        << "the limit gauges must serve the min relay fee refusals";
+    EXPECT_NE(block.find("{\"refused_dust\", ls.refused_dust}"), std::string::npos)
+        << "the limit gauges must serve the dust refusals";
+}

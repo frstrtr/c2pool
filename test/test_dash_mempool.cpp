@@ -2647,3 +2647,35 @@ TEST(DashMempoolLimits, RefusedUnderTheSizeBoundIsKeptInTheRing)
     ASSERT_EQ(mp.extra_txn_snapshot().size(), 1u);
     EXPECT_EQ(mp.extra_txn_snapshot()[0].first, dash_txid(tx));
 }
+
+// A relayed tx refused by the min relay fee or by the dust rule is kept for
+// compact block reconstruction like every other refused relayed tx, and both
+// refusals are counted in the pool gauges.
+TEST(DashMempoolLimits, MinRelayFeeAndDustRefusalsAreKeptInTheRingAndCounted)
+{
+    UTXOViewCache utxo(nullptr);
+    Mempool mp; mp.set_utxo(&utxo);
+    mp.set_min_relay_tx_fee(Mempool::DEFAULT_MIN_RELAY_TX_FEE);
+    mp.set_dust_relay_fee(Mempool::DUST_RELAY_TX_FEE);
+
+    // Priced at 10 duff for ~60 bytes: below 1000 duff/kB.
+    utxo.add_coin(Outpoint(mint_hash(0x8711), 0), Coin(10'000, {}, 1, false));
+    const auto cheap = make_spend(mint_hash(0x8711), 0, 9'990, 0x8711);
+    EXPECT_FALSE(mp.add_tx(cheap));
+    // One output of 1 duff, below its dust threshold; its input is unknown,
+    // and the dust rule is checked before any input is read.
+    const auto dust = make_spend(mint_hash(0x8712), 0, 1, 0x8712);
+    EXPECT_FALSE(mp.add_tx(dust));
+    EXPECT_EQ(mp.size(), 0u);
+
+    const auto s = mp.limit_stats();
+    EXPECT_EQ(s.refused_min_fee, 1u);
+    EXPECT_EQ(s.refused_dust, 1u);
+    const auto ring = mp.extra_txn_snapshot();
+    ASSERT_EQ(ring.size(), 2u);
+    EXPECT_EQ(ring[0].first, dash_txid(cheap));
+    EXPECT_EQ(ring[1].first, dash_txid(dust));
+    const std::string line = mp.limit_stats_line();
+    EXPECT_NE(line.find("refused_min_fee=1"), std::string::npos) << line;
+    EXPECT_NE(line.find("refused_dust=1"), std::string::npos) << line;
+}

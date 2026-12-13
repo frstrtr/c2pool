@@ -3468,6 +3468,8 @@ public:
         uint64_t count_cap_evicted{0};
         uint64_t refused_tx_size{0};
         uint64_t refused_in_belowout{0};
+        uint64_t refused_min_fee{0};
+        uint64_t refused_dust{0};
         uint64_t cmpct_extra_hits{0};
         uint64_t expired_then_mined{0};
         size_t   extra_txn_held{0};
@@ -3487,6 +3489,8 @@ public:
         s.count_cap_evicted   = m_count_cap_evicted;
         s.refused_tx_size     = m_refused_tx_size;
         s.refused_in_belowout = m_refused_in_belowout;
+        s.refused_min_fee     = m_min_relay_fee_refusals;
+        s.refused_dust        = m_dust_refusals;
         s.cmpct_extra_hits    = m_cmpct_extra_hits.load(std::memory_order_relaxed);
         s.expired_then_mined  = m_expired_then_mined;
         s.extra_txn_held      = m_extra_txn.size();
@@ -3506,6 +3510,8 @@ public:
              + " count_cap_evicted=" + std::to_string(s.count_cap_evicted)
              + " refused(tx_size/in_belowout)=" + std::to_string(s.refused_tx_size)
              + "/" + std::to_string(s.refused_in_belowout)
+             + " refused_min_fee=" + std::to_string(s.refused_min_fee)
+             + " refused_dust=" + std::to_string(s.refused_dust)
              + " cmpct_extra_hits=" + std::to_string(s.cmpct_extra_hits)
              + " extra_ring=" + std::to_string(s.extra_txn_held)
              + " expired_then_mined=" + std::to_string(s.expired_then_mined)

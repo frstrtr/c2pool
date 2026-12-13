@@ -6494,6 +6494,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                     {"count_cap_evicted", ls.count_cap_evicted},
                                     {"refused_tx_size", ls.refused_tx_size},
                                     {"refused_in_belowout", ls.refused_in_belowout},
+                                    {"refused_min_fee", ls.refused_min_fee},
+                                    {"refused_dust", ls.refused_dust},
                                     {"cmpct_extra_hits", ls.cmpct_extra_hits},
                                     {"extra_txn_held", ls.extra_txn_held},
                                     {"expired_then_mined", ls.expired_then_mined}};
