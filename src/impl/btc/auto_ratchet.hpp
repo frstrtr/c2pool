@@ -30,15 +30,114 @@
 #include "config_pool.hpp"
 #include "share_tracker.hpp"
 #include <core/log.hpp>
+#include <core/netaddress.hpp>   // NetService (share peer_addr = reception origin)
 
 #include <nlohmann/json.hpp>
 #include <chrono>
 #include <cstdint>
 #include <fstream>
+#include <set>
 #include <string>
 
 namespace btc
 {
+
+// Distinct-origin precondition (#920; the LTC guard, #930 + #1362, with the
+// peer key DASH took in #2052). A 95% supermajority is necessary but not
+// sufficient to activate: the YES-votes in the window must trace to at least
+// MIN_DISTINCT_ORIGINS distinct origins. An origin is the self node (every
+// YES-vote this node minted is ONE origin) plus each distinct peer IP address
+// among the received YES-votes. A share restored from the database has no
+// stored origin and adds none.
+//
+// Without it, a node alone on its sharechain (a fresh chain, a testnet, a
+// partitioned segment, a node whose peers all dropped) is 100% of its own
+// window and activates V36 on a supermajority it authored itself; the same
+// holds when every YES-vote arrived from one peer. Counting self as one
+// origin and requiring >= 2 holds activation in both cases. A crossing
+// between two operators still activates: self + the other node = 2.
+//
+// The guard can only DELAY this node's own V36 mint. peer_addr is transient
+// reception metadata, never serialized into the share hash, and the accept
+// path keys V36 off each share's own version, not the ratchet state, so no
+// share's validity or work changes.
+//
+// SCOPE: origins are counted by reception IP address. The rule raises the
+// minimum from 1 origin to 2; it is not an identity check.
+inline constexpr int MIN_DISTINCT_ORIGINS = 2;
+
+// A peer origin counts only for a share stamped at or after live_since: this
+// process's start plus SHARE_TIMESTAMP_LEAD_S, the most a share's timestamp
+// may run ahead of the clock (share_check.hpp, "share timestamp is too far in
+// the future"). BTC stores only the shares it received (node.cpp
+// processing_shares), not the ones it minted, so after a restart this node's
+// own earlier shares come back from a peer and carry that peer's address.
+// Without this rule a node with one peer would count its own re-downloaded
+// YES-votes as a second origin. A share minted before the start, by anyone,
+// is stamped before live_since and adds no peer origin; the peer's shares
+// after that do. Self counts whatever the timestamp. (The DGB rule, #2614.)
+inline constexpr int64_t SHARE_TIMESTAMP_LEAD_S = 600;
+
+// The state-file field a build with this guard writes on every save
+// (MIN_DISTINCT_ORIGINS), the field DGB writes too. A file without it was
+// written before the guard: its ACTIVATED may have come from one origin, and
+// nothing after VOTING reads origins, so it would mature into CONFIRMED
+// without ever meeting the guard. Such a file loads ACTIVATED as VOTING, with
+// the activation fields and the count cleared (the ACTIVATED -> VOTING
+// transition get_share_version makes itself); the node activates again at the
+// first evaluation that sees two origins. CONFIRMED is kept: it is permanent,
+// and with a full window voting below the deactivation threshold it mints
+// the current version anyway. The load does not rewrite the file.
+inline constexpr const char* ORIGIN_GUARD_STATE_KEY = "min_distinct_origins";
+
+// live_since, kept monotone against a wall clock that is set forward after
+// the start (a host that boots with its clock behind and is corrected by NTP
+// later): the start as the wall clock now dates it (wall_now minus the steady
+// time since the start) plus the lead, or `current` when that is later. It
+// only moves later, so it can only delay an activation.
+inline int64_t advance_live_since(int64_t current, int64_t wall_now, int64_t steady_elapsed_s)
+{
+    const int64_t dated = wall_now - steady_elapsed_s + SHARE_TIMESTAMP_LEAD_S;
+    return dated > current ? dated : current;
+}
+
+// Self origin: minted here, peer_addr NetService{} or 0.0.0.0:0 (port 0, and
+// not the restored marker). A share received from a peer carries that
+// connection's remote endpoint, whose port is never 0.
+inline bool is_self_origin(const NetService& peer_addr)
+{
+    return peer_addr.port() == 0 && !(peer_addr == restored_share_origin());
+}
+
+// The distinct origins of a window's YES-votes. Self counts once; every other
+// origin is keyed by its IP address alone, so one peer seen on several ports
+// (a reconnect from a new ephemeral port) is one origin, and counts only for
+// a share stamped at or after live_since. A restored share adds no origin:
+// BTC restores only shares it received, so it may have come from any peer,
+// and counting it as self gave a node whose only YES-voter is one peer two
+// origins after a restart (the reloaded votes as self plus that peer's new
+// ones). DASH (#2052) and DGB (#2614) count a restored share as self.
+class YesVoteOrigins
+{
+public:
+    explicit YesVoteOrigins(int64_t live_since) : live_since_(live_since) {}
+
+    void add(const NetService& peer_addr, int64_t share_timestamp)
+    {
+        if (peer_addr == restored_share_origin())
+            return;
+        if (is_self_origin(peer_addr))
+            self_ = true;
+        else if (share_timestamp >= live_since_)
+            peer_ips_.insert(peer_addr.address());
+    }
+    int count() const { return static_cast<int>(peer_ips_.size()) + (self_ ? 1 : 0); }
+
+private:
+    int64_t live_since_;
+    bool self_ = false;
+    std::set<std::string> peer_ips_;
+};
 
 enum class RatchetState : uint8_t
 {
@@ -66,10 +165,15 @@ public:
     static constexpr int CONFIRMATION_MULTIPLIER = 2;  // confirm after 2x CHAIN_LENGTH
     static constexpr int SWITCH_THRESHOLD = 60;        // % required for format switch in validation
 
+    /// wall_clock: the wall-clock seconds the ratchet reads (null = the system
+    /// clock); tests set it to step the clock after the start.
     explicit AutoRatchet(const std::string& state_file_path = "",
-                         int64_t target_version = 36)
+                         int64_t target_version = 36,
+                         int64_t (*wall_clock)() = nullptr)
         : state_file_(state_file_path)
         , target_version_(target_version)
+        , wall_clock_(wall_clock ? wall_clock : &system_seconds)
+        , live_since_(wall_clock_() + SHARE_TIMESTAMP_LEAD_S)
     {
         load();
         // Before the first get_share_version: what the state mints.
@@ -82,6 +186,28 @@ public:
         return state_;
     }
     int64_t target_version() const { return target_version_; }
+
+    /// The heights counted toward confirmation, and the height of the
+    /// activation (0 when not activated).
+    int32_t confirm_count() const
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        return confirm_count_;
+    }
+    int32_t activated_height() const
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        return activated_height_;
+    }
+
+    /// The earliest share timestamp whose peer counts as a ratchet origin:
+    /// the start plus SHARE_TIMESTAMP_LEAD_S, moved later if the wall clock
+    /// was set forward since (advance_live_since).
+    int64_t live_since() const
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        return live_since_;
+    }
 
     /// The share version this node mints now, read without stepping the
     /// ratchet and safe from any thread: the version get_share_version last
@@ -162,14 +288,20 @@ private:
         int32_t target_votes = 0;   // shares voting desired_version >= target
         int32_t target_shares = 0;  // shares actually IN target format
         int32_t total = 0;
+        if (state_ == RatchetState::VOTING)   // the one state that reads origins
+            live_since_ = advance_live_since(live_since_, now_seconds(), steady_elapsed_seconds());
+        YesVoteOrigins yes_origins(live_since_); // #920: the origins of those YES-votes
 
         auto chain_view = tracker.chain.get_chain(best_share_hash, sample);
         for (auto [hash, data] : chain_view)
         {
             ++total;
             data.share.invoke([&](auto* obj) {
-                if (static_cast<int64_t>(obj->m_desired_version) >= target_version_)
+                if (static_cast<int64_t>(obj->m_desired_version) >= target_version_) {
                     ++target_votes;
+                    if (state_ == RatchetState::VOTING)   // read only there
+                        yes_origins.add(obj->peer_addr, static_cast<int64_t>(obj->m_timestamp));
+                }
                 if (static_cast<int64_t>(std::remove_pointer_t<decltype(obj)>::version) >= target_version_)
                     ++target_shares;
             });
@@ -234,12 +366,26 @@ private:
                 bool tail_ok = !(tail_target <
                                  (tail_total * uint32_t(SWITCH_THRESHOLD)) / uint32_t(100));
 
+                // #920: no activation on a supermajority whose YES-votes trace
+                // to a single origin (see MIN_DISTINCT_ORIGINS).
+                const int distinct_origins = yes_origins.count();
+
                 if (!tail_ok) {
                     static int tail_log = 0;
                     if (tail_log++ % 20 == 0)
                         LOG_INFO << "[AutoRatchet] VOTING: full window " << vote_pct
                                  << "% >= " << ACTIVATION_THRESHOLD << "% but oldest 10% work-weighted V"
                                  << target_version_ << " desire < " << SWITCH_THRESHOLD << "%) — waiting";
+                    // Don't transition yet
+                }
+                else if (distinct_origins < MIN_DISTINCT_ORIGINS) {
+                    static int origin_log = 0;
+                    if (origin_log++ % 20 == 0)
+                        LOG_INFO << "[AutoRatchet] VOTING: blocked-by=single-origin: full window "
+                                 << vote_pct << "% >= " << ACTIVATION_THRESHOLD << "% vote V"
+                                 << target_version_ << " but distinct_origins=" << distinct_origins
+                                 << " (need " << MIN_DISTINCT_ORIGINS << "; peer shares count from "
+                                 << live_since_ << ") — waiting";
                     // Don't transition yet
                 }
                 else
@@ -268,7 +414,7 @@ private:
                              << retroactive << " >= " << confirmation_window << ")";
                 }
                 save();
-                } // else (tail guard passed)
+                } // else (tail guard and origin guard passed)
             }
         }
         else if (state_ == RatchetState::ACTIVATED)
@@ -358,11 +504,20 @@ private:
     int64_t confirmed_at_ = 0;
     int32_t confirm_count_ = 0;
     int32_t last_seen_height_ = 0;
+    int64_t (*wall_clock_)();                        // now_seconds
+    int64_t live_since_;                             // guarded by mu_ after construction
+    std::chrono::steady_clock::time_point started_ = std::chrono::steady_clock::now();
 
-    static int64_t now_seconds()
+    static int64_t system_seconds()
     {
         return std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
+    }
+    int64_t now_seconds() const { return wall_clock_(); }
+    int64_t steady_elapsed_seconds() const
+    {
+        return std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - started_).count();
     }
 
     void load()
@@ -373,14 +528,32 @@ private:
             if (!f.is_open()) return;
             nlohmann::json j;
             f >> j;
-            std::string s = j.value("state", "voting");
-            if (s == "activated") state_ = RatchetState::ACTIVATED;
-            else if (s == "confirmed") state_ = RatchetState::CONFIRMED;
-            else state_ = RatchetState::VOTING;
-            activated_at_ = j.value("activated_at", int64_t(0));
-            activated_height_ = j.value("activated_height", int32_t(0));
-            confirmed_at_ = j.value("confirmed_at", int64_t(0));
-            confirm_count_ = j.value("confirm_count", int32_t(0));
+            // Every field is read before any is kept: a field that fails to
+            // read leaves the ratchet as constructed (VOTING).
+            const std::string s = j.value("state", "voting");
+            RatchetState state = RatchetState::VOTING;
+            if (s == "activated") state = RatchetState::ACTIVATED;
+            else if (s == "confirmed") state = RatchetState::CONFIRMED;
+            int64_t activated_at = j.value("activated_at", int64_t(0));
+            int32_t activated_height = j.value("activated_height", int32_t(0));
+            const int64_t confirmed_at = j.value("confirmed_at", int64_t(0));
+            int32_t confirm_count = j.value("confirm_count", int32_t(0));
+            const bool guarded = j.value(ORIGIN_GUARD_STATE_KEY, int64_t(0)) >= MIN_DISTINCT_ORIGINS;
+            if (state == RatchetState::ACTIVATED && !guarded) {
+                LOG_WARNING << "[AutoRatchet] state file written before the distinct-origin guard: "
+                            << "ACTIVATED loads as VOTING (activates again on "
+                            << MIN_DISTINCT_ORIGINS << " origins)";
+                state = RatchetState::VOTING;
+                activated_at = 0;
+                activated_height = 0;
+                confirm_count = 0;
+            }
+            state_ = state;
+            activated_at_ = activated_at;
+            activated_height_ = activated_height;
+            confirmed_at_ = confirmed_at;
+            confirm_count_ = confirm_count;
+            last_seen_height_ = 0;
             LOG_INFO << "[AutoRatchet] Loaded state: " << ratchet_state_str(state_)
                      << " (target=V" << target_version_
                      << " confirmed_at=" << confirmed_at_
@@ -405,6 +578,7 @@ private:
             j["confirmed_at"] = confirmed_at_;
             j["confirm_count"] = confirm_count_;
             j["target_version"] = target_version_;
+            j[ORIGIN_GUARD_STATE_KEY] = MIN_DISTINCT_ORIGINS;
 
             std::ofstream f(state_file_);
             f << j.dump(2);

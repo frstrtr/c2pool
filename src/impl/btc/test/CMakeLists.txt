@@ -3,6 +3,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # collision with src/impl/ltc/test (both subdirs build in the same tree).
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     add_executable(btc_share_test
+        auto_ratchet_origin_test.cpp
         auto_ratchet_sim_test.cpp
         aux_pre36_parent_key_test.cpp
         aux_witness_commitment_test.cpp
@@ -39,6 +40,11 @@ if (BUILD_TESTING AND GTest_FOUND)
         gentx_unpack_test.cpp
         header_source_step_test.cpp
         idle_progress_gate_test.cpp
+        ingest_ownership_test.cpp   # inbound share objects and wire bytes follow the sharechain
+        share_contents_end_test.cpp # load_share refuses bytes after the share (p2pool LateEnd)
+        io_tracker_reads_test.cpp
+        known_txs_cap_test.cpp
+        think_slot_test.cpp
         known_txs_retention_test.cpp
         legacy_addrme_self_probe_test.cpp
         listen_port_guard_test.cpp   # #925 (b): addrme only from a bound listener
@@ -49,6 +55,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         merged_spec_test.cpp
         nmc_aux_block_test.cpp
         nmc_regtest_e2e_test.cpp
+        ratchet_entry_test.cpp
         reconstruct_merkle_backstop_test.cpp
         reconstruct_test.cpp
         regtest_sharechain_isolation_test.cpp
@@ -88,6 +95,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         template_finality_test.cpp
         web_stratum_once_test.cpp
         won_share_dualpath_test.cpp
+        segwit_none_value_test.cpp
     )
     target_link_libraries(btc_share_test PRIVATE
         GTest::gtest_main GTest::gtest
@@ -96,7 +104,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # #1131 source-structural KAT: verified.remove(bad) must borrow (owns_data=false),
     # not own — folded into this EXISTING allowlisted target (no new executable).
     target_compile_definitions(btc_share_test PRIVATE
-        BTC_NODE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../node.cpp"   # one_link_per_peer_test.cpp
+        BTC_NODE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../node.cpp"   # one_link_per_peer_test.cpp, known_txs_cap_test.cpp
         BTC_SHARE_TRACKER_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../share_tracker.hpp")
     # found_block_bits_gate_test.cpp: its wiring checks read the shipped main_btc.cpp.
     # found_block_ledger_test.cpp: found_blocks_db across a restart, the

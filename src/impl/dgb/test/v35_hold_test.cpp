@@ -17,6 +17,8 @@
 #include <impl/dgb/share_check.hpp>
 #include <impl/dgb/share_tracker.hpp>
 
+#include "ratchet_test_node.hpp"
+
 #include <core/uint256.hpp>
 
 #include <gtest/gtest.h>
@@ -101,7 +103,7 @@ TEST(DgbV35Hold, FullWindowOfV36VotesStaysV35WhileTheRatchetIsOff)
     dgb::DgbVersionPolicy held(/*v36_ratchet=*/false, path);
     EXPECT_FALSE(held.ratchet_enabled());
     for (int i = 0; i < 3; ++i) {
-        const auto [mint, vote] = held.select(c.tracker, c.tip);
+        const auto [mint, vote] = dgb_test::step_with_best(held, c.tracker, c.tip);
         EXPECT_EQ(mint, 35) << "c2pool-dgb switched to V36 by itself";
         EXPECT_EQ(vote, 35) << "a held node votes as python does";
     }
@@ -112,7 +114,7 @@ TEST(DgbV35Hold, FullWindowOfV36VotesStaysV35WhileTheRatchetIsOff)
     std::remove(on_path.c_str());
     dgb::DgbVersionPolicy on(/*v36_ratchet=*/true, on_path);
     ASSERT_TRUE(on.ratchet_enabled());
-    const auto [mint, vote] = on.select(c.tracker, c.tip);
+    const auto [mint, vote] = dgb_test::step_with_best(on, c.tracker, c.tip);
     EXPECT_EQ(mint, 36);
     EXPECT_EQ(vote, 36);
     std::remove(on_path.c_str());
@@ -127,7 +129,7 @@ TEST(DgbV35Hold, PersistedRatchetStateIsIgnoredWhileOff)
 
     dgb::DgbVersionPolicy held(false, path);
     EXPECT_TRUE(held.stale_state_file_ignored());
-    const auto [mint, vote] = held.select(c.tracker, c.tip);
+    const auto [mint, vote] = dgb_test::step_with_best(held, c.tracker, c.tip);
     EXPECT_EQ(mint, 35) << "a persisted CONFIRMED state was honoured while the ratchet is off";
     EXPECT_EQ(vote, 35);
     EXPECT_EQ(read_all(path), before) << "the persisted state was rewritten";
@@ -135,7 +137,7 @@ TEST(DgbV35Hold, PersistedRatchetStateIsIgnoredWhileOff)
     // Opt-in honours it, as before.
     dgb::DgbVersionPolicy on(true, path);
     EXPECT_FALSE(on.stale_state_file_ignored());
-    const auto [m2, v2] = on.select(c.tracker, c.tip);
+    const auto [m2, v2] = dgb_test::step_with_best(on, c.tracker, c.tip);
     EXPECT_EQ(m2, 36);
     EXPECT_EQ(v2, 36);
     std::remove(path.c_str());
@@ -150,7 +152,7 @@ TEST(DgbV35Hold, MainDgbUsesThePolicy)
     ss << f.rdbuf();
     const std::string src = ss.str();
     EXPECT_NE(src.find("std::make_shared<dgb::DgbVersionPolicy>(v36_ratchet, ratchet_path)"), std::string::npos);
-    EXPECT_NE(src.find("dgb_versions->select(pplns_tracker, prev_share_hash)"), std::string::npos);
+    EXPECT_NE(src.find("dgb_versions->step_at_best(p2p_node, guard)"), std::string::npos);
     EXPECT_EQ(src.find("std::make_shared<dgb::AutoRatchet>("), std::string::npos)
         << "main_dgb builds a ratchet outside the policy";
     EXPECT_NE(src.find("\"--v36-ratchet\""), std::string::npos);

@@ -33,6 +33,7 @@
 #include <impl/dash/coin/governance_store.hpp>   // GovernanceStore (daemonless superblock)
 #include <impl/dash/coin/govsync_status.hpp>     // GovSyncStatus (R5 completeness determination)
 #include <impl/dash/coin/governance_object.hpp>  // parse_superblock_trigger, govvote_signature_hash
+#include <impl/dash/coin/trigger_rate_check.hpp> // TriggerRateLimiter (per-masternode trigger rate)
 #include <impl/dash/coin/superblock.hpp>         // resolve_superblock_payments (tri-state verdict, R6/C5 cross-check)
 #include <impl/dash/coin/deployment_status.hpp>  // V24State (R6 v24-strict payment matching)
 #include <impl/dash/coin/vendor/masternode_payments.hpp> // C5: GetBlockTxOutsForPayee (MN-derived block value)
@@ -188,10 +189,15 @@ public:
     /// `min_quorum` is chainparams nGovernanceMinQuorum for the funding
     /// threshold (DASH_GOV_MIN_QUORUM_MAINNET / _TESTNET). Until this is set,
     /// min_quorum stays 0 => governance_funding_threshold() yields 0 => the
-    /// tally can never trigger (fail closed).
-    void set_gov_params(bool testnet, int min_quorum) {
+    /// tally can never trigger (fail closed). `testnet` / `regtest` also select
+    /// the network's superblock start block and cycle for trigger height
+    /// admission (dash_superblock_start_block / dash_superblock_cycle; DASH
+    /// rides the testnet identity for --regtest, so regtest is passed apart).
+    void set_gov_params(bool testnet, int min_quorum, bool regtest = false) {
         m_gov_testnet = testnet;
         m_gov_min_quorum = min_quorum;
+        m_gov_sb_start_block = dash_superblock_start_block(testnet, regtest);
+        m_gov_sb_cycle = dash_superblock_cycle(testnet, regtest);
         reseed_funding_threshold();
     }
 
@@ -327,9 +333,10 @@ public:
     // Models dashcore CMasternodeSync's governance-phase completion (peer
     // coverage + time-quiescence) — the "is governance synced" gate the
     // NodeCoinState superblock guard consults via set_superblock_sync_complete_fn.
-    // Fed from the SAME reception path as the GovernanceStore (on_govobject /
-    // on_govvote re-arm quiescence) plus note_govsync_requested from the govsync
-    // send site. gov_sync_complete() is the production predicate main_dash wires.
+    // Fed from the SAME reception path as the GovernanceStore (a trigger stored
+    // or a vote the store kept re-arms quiescence) plus note_govsync_requested
+    // from the govsync send site and the first note_govsync_answered after
+    // it. gov_sync_complete() is the production predicate main_dash wires.
 
     /// Completeness tunables (main_dash sets these from the deployment; a
     /// single-peer deployment leaves min_peers unmet => permanently INCOMPLETE
@@ -440,6 +447,7 @@ public:
         std::vector<uint8_t> vch_sig;
         uint256              sig_hash;           // govobject_signature_hash
         std::string          peer_key;           // delivering session
+        int64_t              time{0};            // nTime: creation time (trigger rate check)
     };
     void set_object_verifier(std::function<GovSigCheck(const GovObjectContext&)> fn) {
         m_object_check = std::move(fn);
@@ -462,11 +470,10 @@ public:
         // An object we already processed (stored, history, proposal, rejected)
         // is not news: it must not re-arm R5 quiescence (MED-3).
         if (m_objects_seen.count(o.object_hash)) return;
-        // R5: ANY NEW object arrival (trigger, proposal, or malformed) proves
-        // the peer is still streaming its set — re-arm the quiescence window
-        // BEFORE the type filter, so a stream of proposals still keeps us
-        // "mid-sync".
-        m_gov_sync_status.note_object_arrival(m_now_fn());
+        // R5: a NEW object is counted here; quiescence re-arms only once a
+        // trigger is verified and stored (admit_verified_trigger), as dashcore
+        // bumps only for an object it accepted (governance.cpp:372).
+        m_gov_sync_status.note_object_arrival();
         if (o.object_type == GOVERNANCE_OBJECT_PROPOSAL) {
             note_object_seen(o.object_hash);
             note_proposal(o.object_hash);
@@ -513,9 +520,10 @@ public:
             ++m_gov_votes_memo_hits;
             return;
         }
-        // R5: ANY NEW vote arrival re-arms the quiescence window (mid-sync
-        // signal), BEFORE the signal/outcome/known-trigger filters below.
-        m_gov_sync_status.note_vote_arrival(m_now_fn());
+        // R5: a NEW vote is counted here; quiescence re-arms only once it is
+        // verified and kept by the store (tally_vote), as dashcore bumps only
+        // after a successful ProcessVote (net_governance.cpp:246).
+        m_gov_sync_status.note_vote_arrival();
         if (v.signal != VOTE_SIGNAL_FUNDING) {                  // only the superblock tally axis
             note_vote_seen(v.vote_id);
             return;
@@ -546,6 +554,11 @@ public:
     /// Observability (EMBED-STATUS / tests).
     uint64_t gov_triggers_seen() const      { return m_gov_triggers_seen; }
     uint64_t gov_triggers_rejected() const  { return m_gov_triggers_rejected; }
+    /// Triggers not admitted for their event height (admit_trigger_height).
+    uint64_t gov_triggers_height_refused() const { return m_gov_triggers_height_refused; }
+    /// Triggers not admitted by the per-masternode rate check (admit_trigger_rate).
+    uint64_t gov_triggers_rate_refused() const { return m_gov_triggers_rate_refused; }
+    const TriggerRateLimiter& gov_trigger_rate() const { return m_trigger_rate; }
     uint64_t gov_votes_memo_hits() const    { return m_gov_votes_memo_hits; }
     uint64_t gov_orphans_dropped() const    { return m_orphan_dropped; }
     uint64_t gov_c5_unverified() const      { return m_c5_unverified; }
@@ -3968,6 +3981,8 @@ private:
         }
         std::string plain(o.vch_data.begin(), o.vch_data.end());
         auto trig = parse_superblock_trigger(plain, o.object_hash, m_gov_testnet);
+        if (chk == GovSigCheck::Valid && !admit_trigger_rate(o)) return;
+        if (trig && !admit_trigger_height(o, trig->event_block_height)) return;
         if (chk == GovSigCheck::CannotVerify) {
             const int32_t eh = trig ? trig->event_block_height : 0;
             if (trig && is_history_height(eh)) {           // cannot matter any more
@@ -3986,6 +4001,76 @@ private:
         }
         drop_pending_object(o.object_hash);
         admit_verified_trigger(o, trig);
+    }
+
+    /// Trigger height admission (Dash Core v24.0.6 governance/superblock.cpp):
+    /// dashd never stores a trigger whose event height is not a valid
+    /// superblock height (IsValidBlockHeight, :122-127, checked by the
+    /// CSuperblock constructor at :96-98) or lies more than two cycles ahead
+    /// of its tip (IsExpired, :370-373, applied by AddTrigger at :479 with the
+    /// tip height). Such a trigger is dropped whatever its signature status:
+    /// never stored, held or recorded. An invalid height is final (remembered
+    /// as processed); an ahead-of-tip one is checked again when it is
+    /// delivered again after the tip has moved. The tip is the last serve tip
+    /// height, kept while the serve tip is demoted or invalidated; only before
+    /// the first serve tip is the ahead-of-tip rule not evaluated. Counted in
+    /// gov_triggers_height_refused(). Returns false when dropped.
+    bool admit_trigger_height(const GovObjectContext& o, int32_t h) {
+        const bool valid = is_valid_superblock_height(h, m_gov_sb_start_block, m_gov_sb_cycle);
+        // m_prev_height is 0 only before the first serve tip.
+        const bool ahead = m_prev_height != 0 && superblock_trigger_too_far_ahead(h, m_prev_height, m_gov_sb_cycle);
+        if (valid && !ahead) return true;
+        ++m_gov_triggers_height_refused;
+        if (!valid) note_object_seen(o.object_hash);
+        // As for an invalid signature: a masternode YES already buffered for
+        // this object keeps the unfunded verdict unprovable.
+        if (has_orphan_yes(o.object_hash))
+            m_gov_store.note_outstanding(o.object_hash, GovOutstandingKind::OrphanYesVote, 0);
+        else
+            m_gov_store.clear_outstanding(o.object_hash);   // a held record is dropped too
+        drop_pending_object(o.object_hash);                 // never held
+        LOG_INFO << "[GOVSYNC] trigger " << o.object_hash.GetHex().substr(0, 16)
+                 << " for h=" << h << " NOT ADMITTED: "
+                 << (valid ? "more than two superblock cycles ahead of the last tip h=" +
+                                 std::to_string(m_prev_height)
+                           : std::string("not a superblock height"))
+                 << " (dashd parity) — not stored";
+        return false;
+    }
+
+    /// Per-masternode trigger rate check (trigger_rate_check.hpp; Dash Core
+    /// v24.0.6 MasternodeRateCheck / MasternodeRateUpdate) for a trigger whose
+    /// masternode signature verified. It runs before the event height and
+    /// store rules, so a trigger those rules then refuse still counts. A
+    /// trigger already counted is not checked or counted again (dashd
+    /// processes each object once). A trigger whose signature cannot be
+    /// checked yet is not counted; it is checked when it verifies. A refused
+    /// trigger is dropped: never stored, held or recorded. It is not
+    /// remembered as processed, so a later delivery is checked again (dashd
+    /// does not mark it erased either). Counted in gov_triggers_rate_refused().
+    /// Returns false when dropped.
+    bool admit_trigger_rate(const GovObjectContext& o) {
+        if (m_trigger_rate.counted(o.object_hash)) return true;
+        const TriggerRateLimiter::Key mn{o.mn_outpoint_hash, o.mn_outpoint_index};
+        const auto v = m_trigger_rate.check(mn, o.time, m_now_fn(),
+                                            superblock_cycle_seconds(m_gov_sb_cycle));
+        if (v == TriggerRateVerdict::Ok) {
+            m_trigger_rate.note(mn, o.time, o.object_hash);
+            return true;
+        }
+        ++m_gov_triggers_rate_refused;
+        // As for an invalid signature: a masternode YES already buffered for
+        // this object keeps the unfunded verdict unprovable.
+        if (has_orphan_yes(o.object_hash))
+            m_gov_store.note_outstanding(o.object_hash, GovOutstandingKind::OrphanYesVote, 0);
+        else
+            m_gov_store.clear_outstanding(o.object_hash);   // a held record is dropped too
+        drop_pending_object(o.object_hash);                 // never held
+        LOG_INFO << "[GOVSYNC] trigger " << o.object_hash.GetHex().substr(0, 16)
+                 << " from masternode " << o.mn_outpoint_hash.GetHex().substr(0, 16) << "-"
+                 << o.mn_outpoint_index << " NOT ADMITTED: " << trigger_rate_verdict_name(v)
+                 << " (dashd parity) — not stored";
+        return false;
     }
 
     void admit_verified_trigger(const GovObjectContext& o,
@@ -4023,6 +4108,7 @@ private:
         }
         m_gov_store.clear_outstanding(o.object_hash);
         note_object_seen(o.object_hash);
+        m_gov_sync_status.note_accepted(m_now_fn());   // R5: accepted => re-arm
         LOG_INFO << "[GOVSYNC] trigger " << o.object_hash.GetHex().substr(0, 16)
                  << " (signature verified) for superblock h="
                  << trig->event_block_height << " with "
@@ -4042,7 +4128,11 @@ private:
     void tally_vote(const GovVoteContext& v, const std::string& key) {
         switch (check_vote(v)) {
             case GovSigCheck::Valid:
-                m_gov_store.add_verified_funding_vote(v.parent_hash, key, v.outcome, v.time);
+                // Re-arm only when the store kept the vote: an older vote, or
+                // a same-time lower outcome, from the same masternode is
+                // dropped (ProcessVote returns false, nothing is bumped).
+                if (m_gov_store.add_verified_funding_vote(v.parent_hash, key, v.outcome, v.time))
+                    m_gov_sync_status.note_accepted(m_now_fn());
                 note_vote_seen(v.vote_id);
                 return;
             case GovSigCheck::CannotVerify:
@@ -4855,6 +4945,8 @@ private:
     // C3 trigger-object signature seam (unset = CannotVerify = never stored).
     std::function<GovSigCheck(const GovObjectContext&)> m_object_check;
     bool m_gov_testnet{false};       // chain-strict trigger address decode
+    int  m_gov_sb_start_block{DASH_SUPERBLOCK_START_MAINNET};  // trigger height admission
+    int  m_gov_sb_cycle{DASH_SUPERBLOCK_CYCLE_MAINNET};        // trigger height admission
     int  m_gov_min_quorum{0};        // chainparams nGovernanceMinQuorum (0 = unset => fail closed)
     bool m_gov_desync_latched{false};// R6/C5: proven-wrong governance view => never serve
     std::string m_gov_desync_reason; // why the latch fired
@@ -4890,6 +4982,9 @@ private:
     std::deque<uint256> m_proposal_order;
     uint64_t m_gov_triggers_seen{0};
     uint64_t m_gov_triggers_rejected{0};
+    uint64_t m_gov_triggers_height_refused{0};
+    uint64_t m_gov_triggers_rate_refused{0};
+    TriggerRateLimiter m_trigger_rate;       // per-masternode trigger rate (admit_trigger_rate)
     std::function<void()> m_on_state_dirty;  // SML/bestCL/reorg -> re-issue work
     std::function<void()> m_on_mn_reseed;    // payee desync -> authoritative protx re-seed
     ReseedReason m_last_reseed_reason{ReseedReason::None};   // F2: why the last ask fired

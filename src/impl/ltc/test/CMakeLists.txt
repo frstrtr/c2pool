@@ -32,6 +32,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # existing allowlisted target (a standalone add_executable would be absent
     # from build.yml's --target list and silently Not-Run — the #769 trap).
     #
+    # ltc_explorer_setting_test.cpp: c2pool-ltc's explorer setting (default
+    # on; off by config or --no-explorer; the command line wins), the served
+    # window, explorer_host on this host, and main_ltc.cpp's wiring of each.
+    # Same folding rule: into the existing allowlisted target.
+    #
     # serve_marked_shares_test.cpp + own_share_reject_marks_test.cpp: getshares
     # replies are complete and contiguous even for shares pushed to a peer that
     # dropped right after (dba0be63d skipped them forever); the narrowed
@@ -42,7 +47,9 @@ if (BUILD_TESTING AND GTest_FOUND)
     # restart_reload_window_test.cpp: the 2026-11-13 restart stall — a restart
     # reloads the whole persisted window (the store's height index keeps every
     # share of a height; the loader reads the share records). REAL store and
-    # NodeImpl. Same folding rule: into the existing allowlisted target.
+    # NodeImpl. Also the startup seed: the REAL ltc::Node constructor publishes
+    # the reloaded verified best for a job built during the first think. Same
+    # folding rule: into the existing allowlisted target.
     #
     # parent_fetch_rotation_test.cpp: same incident — a parent is asked of every
     # connected peer, at once, before the pacer backs it off. REAL NodeImpl +
@@ -68,8 +75,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # allowlisted target.
     #
     # ingest_bounds_test.cpp + ingest_ownership_test.cpp: the LTC inbound-share
-    # memory bounds that replace the rss_limit_mb self-abort (contabo
-    # 2026-09-09..11). The first is KAT + source-structural (IngestBudget,
+    # memory bounds that replace the rss_limit_mb self-abort. The first is KAT + source-structural (IngestBudget,
     # ancestor-walk depth bound, per-peer remembered-tx cap, and the guards that
     # keep the cache eviction WIRED — its predecessor prune_shares had no call
     # site at all). The second drives a REAL ltc::NodeImpl through
@@ -665,6 +671,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         legacy_addrme_self_probe_test.cpp
         listen_port_guard_test.cpp
         local_share_block_hook_test.cpp
+        ltc_explorer_setting_test.cpp
         ltc_fd_plan_test.cpp
         ltc_full_view_prices_old_inputs_test.cpp
         ltc_gentx_golden_kat_test.cpp
@@ -702,6 +709,15 @@ if (BUILD_TESTING AND GTest_FOUND)
         peer_block_pow_carry_test.cpp
         per_peer_ingest_test.cpp
         pool_rate_head_select_test.cpp
+        # ratchet_recount_test.cpp: the AutoRatchet steps only at the node's
+        # best read under the tracker guard (ratchet_entry.hpp): a job's
+        # previous share is read for its timestamp only, a historical share
+        # is read and never stepped, a skipped sample is owed; the count in
+        # ACTIVATED equals the counting rule fed the samples taken (rising
+        # depth, prune plateau, sibling, revert, restart); one 3601 flag-day
+        # decision per job; source pins of the wiring; 0 reports under
+        # ThreadSanitizer with jobs, ticks, readers and the timer together.
+        ratchet_recount_test.cpp
         redistribute_script_type_test.cpp
         redistribute_split_test.cpp
         remembered_txs_cap_test.cpp
@@ -711,11 +727,13 @@ if (BUILD_TESTING AND GTest_FOUND)
         script_spend_fixtures.cpp
         script_vectors_test.cpp
         script_verify_api_test.cpp
+        segwit_none_value_test.cpp
         self_connection_ban_test.cpp
         one_link_per_peer_test.cpp
         serve_marked_shares_test.cpp
         bootstrap_hosts_test.cpp
         share_address_all_upper_test.cpp
+        share_contents_end_test.cpp
         share_fetch_failover_test.cpp
         share_message_unpack_bounds_test.cpp
         share_remove_owns_data_test.cpp
@@ -789,6 +807,19 @@ if (BUILD_TESTING)
     add_executable(ltc_g3a_populated_test g3a_populated_block_regtest_test.cpp)
     target_include_directories(ltc_g3a_populated_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/btclibs)
     add_test(NAME LtcG3aPopulated COMMAND ltc_g3a_populated_test)
+endif()
+
+if (BUILD_TESTING AND GTest_FOUND)
+    # mweb_zkp_kat_test.cpp: the vendored secp256k1-zkp
+    # (src/impl/ltc/third_party/secp256k1-zkp) verifies the bulletproofs of the
+    # MWEB outputs of mainnet block 3200603 with litecoind's verify call. Its own
+    # executable, listed in build.yml: it links ltc_secp256k1_zkp and nothing
+    # that links the system libsecp256k1 (see the library's CMakeLists.txt), so
+    # it cannot be folded into share_test.
+    add_executable(ltc_mweb_zkp_kat mweb_zkp_kat_test.cpp)
+    target_link_libraries(ltc_mweb_zkp_kat PRIVATE
+        ltc_secp256k1_zkp GTest::gtest_main GTest::gtest)
+    gtest_add_tests(ltc_mweb_zkp_kat "" AUTO)
 endif()
 
 # ─────────────────────────────────────────────────────────────────────────────

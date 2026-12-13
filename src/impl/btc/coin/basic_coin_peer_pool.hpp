@@ -92,6 +92,7 @@
 #include "header_source_step.hpp"
 
 #include <core/coin/tx_announce_quorum.hpp>
+#include <core/log_text.hpp>
 #include <core/hash.hpp>
 #include <core/log.hpp>
 #include <core/netaddress.hpp>
@@ -891,7 +892,7 @@ private:
                     report(m_host.connected, s.key);
                 }
                 LOG_INFO << m_tag << " coin peer pool: " << s.key << " handshaked (subver="
-                         << s.subver << " height=" << s.start_height << ")";
+                         << core::log_text(s.subver) << " height=" << s.start_height << ")";
                 fresh.push_back(s.key);
             }
             if (!hs && s.was_handshaked)

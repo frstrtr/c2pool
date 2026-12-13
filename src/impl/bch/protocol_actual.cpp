@@ -32,6 +32,7 @@
 #include "share.hpp"
 
 #include <core/uint256.hpp>
+#include <core/log_text.hpp>
 #include <core/random.hpp>
 #include <core/common.hpp>
 
@@ -50,8 +51,8 @@ void Actual::handle_message(std::unique_ptr<RawMessage> rmsg, peer_ptr peer)
         result = m_handler.parse(rmsg);
     } catch (const std::exception& ec)
     {
-        LOG_WARNING << "Failed to parse message '" << rmsg->m_command << "' from "
-                    << peer->addr().to_string() << ": " << ec.what();
+        LOG_WARNING << "Failed to parse message '" << core::log_text(rmsg->m_command) << "' from "
+                    << peer->addr().to_string() << ": " << core::log_text(ec.what(), 512);
         return;
     }
 
@@ -61,8 +62,8 @@ void Actual::handle_message(std::unique_ptr<RawMessage> rmsg, peer_ptr peer)
     }
     catch (const std::exception& ec)
     {
-        LOG_WARNING << "Handler error for '" << rmsg->m_command << "' from "
-                    << peer->addr().to_string() << ": " << ec.what();
+        LOG_WARNING << "Handler error for '" << core::log_text(rmsg->m_command) << "' from "
+                    << peer->addr().to_string() << ": " << core::log_text(ec.what(), 512);
         return;
     }
 }
@@ -237,15 +238,18 @@ void Actual::HANDLER(sharereply)
     bch::ShareReplyData result;
     if (msg->m_result == ShareReplyResult::good)
     {
-        result.m_items.reserve(msg->m_shares.size());
-        result.m_raw_items.reserve(msg->m_shares.size());
+        // OWNED from load on (node.hpp OwnedShares): a reply nobody takes
+        // frees its shares.
+        auto& owned = result.owned();
+        owned.m_items.reserve(msg->m_shares.size());
+        owned.m_raw_items.reserve(msg->m_shares.size());
         for (auto& rshare : msg->m_shares)
         {
             try
             {
                 auto share = bch::load_share(rshare, peer->addr());
-                result.m_items.push_back(share);
-                result.m_raw_items.push_back(rshare);
+                owned.m_items.push_back(share);
+                owned.m_raw_items.push_back(rshare);
             }
             catch(const std::exception& e)
             {

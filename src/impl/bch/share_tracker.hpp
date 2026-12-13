@@ -425,6 +425,9 @@ public:
     // there is no m_on_merged_block_check (present in btc for the DOGE aux leg).
     // Fired when a share passes verification (LevelDB known_verified persistence).
     std::function<void(const uint256&)> m_on_share_verified;
+    // Fired when verify_share() refuses a share (attempt_verify's catch): the
+    // node drops what it held for the share pending verification.
+    std::function<void(const uint256&)> m_on_share_verify_failed;
     // Fired when a verified share meets the BCH block target (found block).
     std::function<void(const uint256&)> m_on_block_found;
     // Fired for every verified share with its difficulty + miner script
@@ -522,6 +525,8 @@ public:
         }
         catch (const std::exception& e)
         {
+            if (m_on_share_verify_failed)
+                m_on_share_verify_failed(share_hash);
             // Counter for log throttling only — p2pool retries every think().
             auto& cnt = m_verify_fail_count[share_hash];
             ++cnt;

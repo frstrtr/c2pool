@@ -11,6 +11,7 @@
 
 #include <core/reloaded_block_flag.hpp>   // core::restore_block_flag (a reloaded share keeps its block flag)
 #include <core/common.hpp>
+#include <core/log_text.hpp>
 #include <core/hash.hpp>
 #include <core/known_txs_backing.hpp>
 #include <core/random.hpp>
@@ -402,7 +403,7 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
                  << " says protocol version is "
                  << msg->m_version
                  << ", client version "
-                 << msg->m_subversion;
+                 << core::log_text(msg->m_subversion);
 
         if (peer->m_other_version.has_value())
         {
@@ -1333,13 +1334,11 @@ std::vector<ltc::ShareType> NodeImpl::handle_get_share(std::vector<uint256> hash
     }
 
     // try_to_lock per the architectural rule (node.hpp:67) — IO thread MUST
-    // never block on m_tracker_mutex.  A blocking shared_lock here was the
-    // root cause of the periodic event-loop freeze + SIGABRT cycle on
-    // contabo (2026-04-12, -16, -19, -21, -25): when the compute thread
-    // held the exclusive lock for a long think+clean cycle on a wedged
-    // chain (~30+s), an incoming SHAREREQ on the IO thread would block
-    // here, the watchdog would fire after 30s of io_context unresponsive,
-    // and systemd would restart.
+    // never block on m_tracker_mutex. With a blocking shared_lock here, a
+    // compute thread holding the exclusive lock for a long think+clean
+    // cycle on a wedged chain (~30+ s) blocks an incoming SHAREREQ on the
+    // IO thread; the watchdog fires after 30 s of an unresponsive
+    // io_context and systemd restarts the node.
     //
     // Empty reply does NOT cause peer disconnect — p2pool's downloader
     // (node.py:120) picks a random peer per request and retries; an empty
@@ -2161,6 +2160,19 @@ void NodeImpl::readvertise_best_share()
     }
     LOG_INFO << "[readvertise] re-pushed " << to_send.size()
              << " head share(s) to " << m_peers.size() << " peer(s) (ROOT-2)";
+}
+
+void NodeImpl::push_best_to_peers()
+{
+    // The best-change push, ahead of the work refresh. Advertise-only: a
+    // failure is logged and the work refresh after it still runs.
+    if (m_peers.empty())
+        return;
+    try {
+        readvertise_best_share();
+    } catch (const std::exception& e) {
+        LOG_WARNING << "[readvertise] best-share push failed: " << e.what();
+    }
 }
 
 std::optional<bool> NodeImpl::io_chain_contains(const uint256& hash) const
@@ -3403,6 +3415,14 @@ void NodeImpl::run_think()
             // taken under the lock); the functions it calls read the chain
             // under their own try-locks.
             if (best_changed) {
+                // Peers first, then the miners' work. The oracle's broadcast
+                // is a best_share_var watcher registered at P2P start
+                // (p2pool node.py:240, main.py:376), ahead of the
+                // WorkerBridge's new_work_event trigger (work.py:1099,
+                // main.py:523): the new best share is queued to every peer
+                // before any job is rebuilt (written at once on a socket with
+                // nothing queued ahead of it).
+                push_best_to_peers();
                 LOG_INFO << "[ASYNC-THINK] IO-phase: best=" << m_best_share_hash.GetHex()
                          << " work refresh starting";
                 auto wr_t0 = std::chrono::steady_clock::now();
@@ -3420,13 +3440,11 @@ void NodeImpl::run_think()
             }
 
             // ROOT-2: re-advertise our head so a peer that handshook while our
-            // verified chain was empty can finally download it.  On best-change
-            // push immediately; additionally fire ONE delayed re-advert when the
-            // verified chain first becomes non-empty (covers peers that connected
-            // during the empty window and never see a best-change event).
-            if (best_changed && !m_peers.empty()) {
-                readvertise_best_share();
-            }
+            // verified chain was empty can finally download it.  A best change
+            // was pushed above, before the work refresh; additionally fire ONE
+            // delayed re-advert when the verified chain first becomes non-empty
+            // (covers peers that connected during the empty window and never
+            // see a best-change event).
             if (m_verified_was_empty && verified_counts && verified_counts->size > 0) {
                 m_verified_was_empty = false;
                 if (!m_readvert_timer)
@@ -4020,7 +4038,8 @@ void NodeImpl::clean_tracker()
       // Lock released — post work refresh + drain to IO thread.
       // Work refresh (1-5s) runs WITHOUT any lock so shared_lock readers
       // (handle_get_share, send_shares) are never blocked.
-      boost::asio::post(*m_context, [this, clean_best_changed]() {
+      const bool tails_dropped = pass_timing.removed > 0;
+      boost::asio::post(*m_context, [this, clean_best_changed, tails_dropped]() {
         // The flags are released after the try, on every path: nothing else
         // releases a posted cycle's flags.
         try {
@@ -4028,14 +4047,17 @@ void NodeImpl::clean_tracker()
             // Enforce the cache_max_* limits. This is the ONLY call site: the code
             // that used to do it (prune_shares) was never called at all.
             evict_caches_io_phase();
+            // Peers learn the new best share the way they do after a think
+            // (run_think's IO phase): re-push the head walk, before the work
+            // refresh (the oracle's order, see run_think).
+            if (clean_best_changed)
+                push_best_to_peers();
             if (clean_best_changed && m_on_best_share_changed) {
                 LOG_INFO << "[CLEAN] IO-phase: work refresh (best changed)";
                 m_on_best_share_changed();
+            } else if (tails_dropped && m_on_tails_dropped) {
+                m_on_tails_dropped();
             }
-            // Peers learn the new best share the way they do after a think
-            // (run_think's IO phase): re-push the head walk.
-            if (clean_best_changed && !m_peers.empty())
-                readvertise_best_share();
             drain_pending_adds();
         } catch (const std::exception& e) {
             LOG_ERROR << "[CLEAN] IO phase failed: " << e.what();

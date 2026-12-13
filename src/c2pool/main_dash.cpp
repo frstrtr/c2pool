@@ -156,6 +156,7 @@
 #include <core/uint256.hpp>                    // uint160 payout pubkey hash
 #include <core/target_utils.hpp>              // chain::target_to_difficulty (dashboard net-diff)
 #include <impl/dash/dashboard_found_block.hpp> // any-participant /recent_blocks feed (peer-found blocks)
+#include <impl/dash/dashboard_best_share.hpp>  // stratum submit feed -> Best Share legs only
 #include <impl/dash/dashboard_views.hpp>       // sharechain window / delta / share-detail read-models
 #include <impl/dash/dashboard_pplns.hpp>       // PPLNS payout read-model (pool-wide + per-share)
 
@@ -1843,6 +1844,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // copies it out before calling. Until it is bound the PPLNS view answers
     // an empty document — "no template yet", never a fabricated subsidy.
     auto dash_tmpl = std::make_shared<dash::dashboard::TemplateSource>();
+    // Local stratum worker logins for the sharechain window's `my_addresses`,
+    // bound the same way once DASHWorkSource exists. Unbound, the window lists
+    // only the node-owner address.
+    auto worker_logins = std::make_shared<dash::dashboard::WorkerLoginSource>();
     // LevelDB sharechain store under the SAME per-net subdir as the rest of
     // the node state (bucket-1 isolation), loading any persisted shares.
     p2p_node.init_storage(net_subdir);
@@ -2818,11 +2823,17 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 mi->set_current_payouts_fn(current_pplns);
 
                 mi->set_sharechain_window_fn(
-                    [node_ptr, view_ctx, current_pplns, mi]() -> nlohmann::json {
+                    [node_ptr, view_ctx, current_pplns, mi, worker_logins]() -> nlohmann::json {
                         auto cur = current_pplns();          // takes + releases the guard
+                        // The view context, with the worker list, is read
+                        // before the tracker guard is taken: the worker
+                        // registry takes its own lock.
+                        auto ctx = view_ctx();
+                        ctx.my_addresses = dash::dashboard::self_addresses(
+                            ctx.my_address, worker_logins->read(), ctx.testnet);
                         auto guard = node_ptr->read_tracker();
                         if (!guard) return nlohmann::json::object();
-                        auto w = dash::dashboard::build_window(*guard, view_ctx());
+                        auto w = dash::dashboard::build_window(*guard, ctx);
                         if (cur.is_object() && !cur.empty())
                             w["pplns_current"] = std::move(cur);
                         // Per-share PPLNS overlay for the sharechain-explorer
@@ -4916,6 +4927,14 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // non-fetching peek the block-value card already uses — it never triggers a
     // GBT fetch and never touches the coinbase the miners hash.
     dash_tmpl->bind([wsrc = work_source.get()]() { return wsrc->peek_template(); });
+    // The stratum logins (the address each worker authorized with) for the
+    // window's `my_addresses`: the same registry /local_stats reads.
+    worker_logins->bind([wsrc = work_source.get()]() {
+        std::vector<std::string> logins;
+        for (const auto& [session, worker] : wsrc->get_stratum_workers())
+            logins.push_back(worker.username);
+        return logins;
+    });
     // Reward-safety backstop: when a dashd fallback is ARMED, cross-check the
     // embedded creditPool against dashd's GBT before serving (catches any seed
     // pool bug the daemonless self-checks miss).
@@ -5152,20 +5171,21 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // ── REAL best-share feed for the dashboard "Best Share" card ──────
         // Every ACCEPTED stratum submit reports the actual PoW difficulty of
         // the found hash (target_to_difficulty(pow_hash)) + miner + pow-hash.
-        // record_share_difficulty tracks the pool-wide/session/round max WITH
-        // the hash + timestamp; /best_share + /local_stats render it. This is
-        // the ONLY Best Share feed on DASH: the tracker's verified-share
-        // m_on_share_difficulty hook (wired above) feeds the ring and share
-        // stats only (update_best=false). Display only; the callback touches
-        // no share/target/payout logic (consensus-neutral).
+        // It raises the pool-wide/session/round Best Share legs WITH the hash
+        // + timestamp; /best_share + /local_stats render it. This is the ONLY
+        // Best Share feed on DASH, and it feeds nothing else: the per-miner
+        // hashrate ring and share stats are fed by the tracker's
+        // verified-share m_on_share_difficulty hook (wired above) with the
+        // share TARGET difficulty (dashboard_best_share.hpp). Display only;
+        // the callback touches no share/target/payout logic.
         if (web_server) {
             core::WebServer* ws = web_server.get();
             work_source->set_on_share_difficulty_fn(
                 [ws](double diff, const std::string& miner, const uint256& pow_hash,
                      const std::string& nbits_hex) {
                     // The job's block bits: the target this hash was checked against.
-                    ws->get_mining_interface()->record_share_difficulty(
-                        diff, miner, pow_hash.GetHex(), /*update_best=*/true,
+                    dash::dashboard::record_stratum_best_share(
+                        *ws->get_mining_interface(), diff, miner, pow_hash,
                         core::MiningInterface::bits_hex_to_difficulty(nbits_hex));
                 });
 
@@ -7195,10 +7215,13 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // threshold itself re-derives from the weighted SML count on
                 // every accepted mnlistdiff (maintainer reseed — dashcore
                 // nAbsVoteReq = max(minQuorum, weighted/10)). Cross-checkable
-                // against dashd getgovernanceinfo.fundingthreshold.
+                // against dashd getgovernanceinfo.fundingthreshold. The
+                // network also selects the superblock start/cycle the
+                // trigger height admission checks against.
                 maintainer->set_gov_params(
                     testnet, testnet ? dash::coin::DASH_GOV_MIN_QUORUM_TESTNET
-                                     : dash::coin::DASH_GOV_MIN_QUORUM_MAINNET);
+                                     : dash::coin::DASH_GOV_MIN_QUORUM_MAINNET,
+                    g_regtest);
                 // Superblock ctx for the R6 coinbase cross-check + executed-
                 // cycle pruning on the block-connect leg.
                 maintainer->set_superblock_ctx(
@@ -7240,10 +7263,15 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // R5 GOVSYNC-COMPLETENESS GATE (production wiring). Model:
                 // dashcore CMasternodeSync governance-phase completion — the
                 // view is COMPLETE only when the governance set was requested
-                // from >= min_peers distinct peers, a settle floor elapsed, and
-                // no new object/vote arrived for the quiescence window (the
-                // stream quiesced). Fed from the govobj/govobjvote reception
-                // path + note_govsync_requested at the send site (below). This
+                // from and answered by >= min_peers distinct peers, a settle
+                // floor elapsed, and nothing re-armed quiescence for the
+                // quiescence window: no object or vote was accepted (a
+                // verified trigger stored, a verified funding vote the store
+                // kept), no govsync request was issued and no peer gave its
+                // first answer to one; or the sync stage has run for more
+                // than 10 x the quiescence window. Fed from the govobj/
+                // govobjvote reception path + note_govsync_requested at the
+                // send site and the coverage callback (below). This
                 // is the gate that lets a VERIFIED-complete superblock actually
                 // serve; a PARTIAL view (missing the higher-yes competing
                 // trigger/votes) is the confidently-wrong-winner hazard, so the
@@ -12873,7 +12901,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                 : 0)
                         // Governance stream volume (R5 quiescence inputs) and
                         // the C2/C3 held-aside state: objects/votes received,
-                        // triggers rejected for a bad masternode signature,
+                        // triggers rejected for a bad masternode signature or
+                        // not admitted for their event height or their
+                        // masternode's trigger rate,
                         // records blocking a verdict (unparsed / pending /
                         // store-full / orphan-YES parents), signatures not yet
                         // checkable, orphan votes buffered.
@@ -12883,6 +12913,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         << (maintainer ? maintainer->gov_sync_status().vote_count() : 0)
                         << " gov_trig_rejected="
                         << (maintainer ? maintainer->gov_triggers_rejected() : 0)
+                        << " gov_trig_height_refused="
+                        << (maintainer ? maintainer->gov_triggers_height_refused() : 0)
+                        << " gov_trig_rate_refused="
+                        << (maintainer ? maintainer->gov_triggers_rate_refused() : 0)
                         << " gov_outstanding="
                         << (maintainer ? maintainer->gov_store().outstanding_count() : 0)
                         << " gov_pending="

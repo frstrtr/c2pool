@@ -548,9 +548,10 @@ protected:
     mutable std::mutex m_snapshot_mutex;
     TrackerSnapshot m_snapshot;
     // The last VERIFIED best share best_share_hash() computed under the
-    // tracker lock (the compute thread at each best-share decision,
-    // run_locked_best_hook, or a reader under the shared lock); null when the
-    // last answer was not a verified head.
+    // tracker lock (the constructor after loading the persisted shares, the
+    // compute thread at each best-share decision, run_locked_best_hook, or a
+    // reader under the shared lock); null when the last answer was not a
+    // verified head.
     // What best_share_hash() returns while the lock is busy. Guarded by
     // m_snapshot_mutex.
     uint256 m_published_best;
@@ -711,6 +712,13 @@ public:
         std::string net_name = config->m_testnet ? "litecoin_testnet" : "litecoin";
         m_storage = std::make_unique<c2pool::storage::SharechainStorage>(net_name);
         load_persisted_shares();
+        // Publish the best share elected from the restored verified chain:
+        // best_share_hash()'s busy fallback serves it to a job built while the
+        // first think holds the tracker lock (ZERO before any publication).
+        {
+            std::unique_lock<std::shared_mutex> lock(m_tracker_mutex);
+            (void)best_share_hash_and_publish();
+        }
 
         // Wire up verified-hash persistence callback (p2pool known_verified pattern)
         m_tracker.m_on_share_verified = [this](const uint256& hash) {
@@ -1155,6 +1163,9 @@ public:
     /// after the verified chain first becomes non-empty, so a peer that
     /// handshook during the empty window can still ingest our chain.
     void readvertise_best_share();
+    /// readvertise_best_share() for a best change, ahead of the work refresh:
+    /// skipped with no peers; a throw is logged and does not propagate.
+    void push_best_to_peers();
 
     /// Load persisted shares from LevelDB storage into the tracker.
     void load_persisted_shares();
@@ -1348,6 +1359,10 @@ public:
     /// Triggers immediate work update for all stratum miners.
     void set_on_best_share_changed(std::function<void()> fn) { m_on_best_share_changed = std::move(fn); }
 
+    /// Called in clean's IO phase when the pass dropped tails and the best did
+    /// not change: the best's depth fell with no best change to report it.
+    void set_on_tails_dropped(std::function<void()> fn) { m_on_tails_dropped = std::move(fn); }
+
     /// Callback to get local hashrate from stratum server (H/s)
     void set_local_hashrate_fn(std::function<double()> fn) { m_local_hashrate_fn = std::move(fn); }
 
@@ -1403,6 +1418,7 @@ protected:
     uint64_t m_forgiveness_passes = 0;
     std::function<void(const uint256&)> m_on_bestblock;
     std::function<void()> m_on_best_share_changed;
+    std::function<void()> m_on_tails_dropped;
     std::function<double()> m_local_hashrate_fn;
     std::function<LocalRateStats()> m_local_rate_stats_fn;
     std::function<std::vector<std::pair<std::string, uint64_t>>()> m_current_pplns_fn;

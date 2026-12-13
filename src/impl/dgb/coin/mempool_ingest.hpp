@@ -34,6 +34,11 @@
 // (never overstated). This is the tx analog of BTC main_btc.cpp new_tx ->
 // add_tx(mtx, &utxo_cache).
 //
+// PEER KEY: new_tx carries the tx alone (as for every coin). The announce
+// quorum (a tx announced by at least 2 peers in distinct netgroups) takes
+// each sender's key from the coin peer pool (CoinPoolHost::on_tx_from), and
+// records the peers per wtxid (of the copy each peer sent).
+//
 // LIFETIME: the handler captures `pool` by reference, so `pool` MUST outlive
 // `node`. The returned EventDisposable lets a caller tear the subscription down
 // explicitly; while it (and the node) live, every new_tx relay is ingested.
