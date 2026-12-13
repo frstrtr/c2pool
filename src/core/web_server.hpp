@@ -1826,21 +1826,29 @@ public:
     /// ONE pass. A row gets in only when the source's header chain for its
     /// chain holds its hash on the best chain; height, time and difficulty
     /// are then the header's. A block the ledger holds is merged fill-only.
-    /// Rows whose header chain is not ready come back in Report::deferred.
+    /// Rows whose header chain is not ready, or whose hash it does not hold
+    /// at a height above its tip (fbi::kAboveTipMaxWaits), come back in
+    /// Report::deferred.
     /// New rows are provenance "imported", confirmed when 6 deep (pending and
     /// verified like a find before), and take part in luck like any row; an
     /// at-find pool rate that is not plausibly the pool's is not stored.
     /// Persists what it changes; records no checkpoint and ends no round.
     /// NO LOCK MAY BE HELD (the lookups run with the ledger unlocked).
+    /// `file_median_hint`: the median rate at find of the file's earlier
+    /// pass (Report::file_median), the yardstick where this pass's own rows
+    /// are fewer than 3 and the rate history does not reach.
     core::found_block_import::Report import_found_blocks(
         const std::vector<core::found_block_import::Row>& rows,
-        const core::found_block_import::Source& source);
+        const core::found_block_import::Source& source,
+        double file_median_hint = 0.0);
 
     /// The startup one-shot (--import-found-blocks): the files in the order
     /// given, each to the end before the next -- import_found_blocks now,
     /// then every `retry` on the io_context for the rows still waiting for a
-    /// header chain, until none wait. Logs a summary line per file and the
-    /// total; `on_done` (optional) gets the total.
+    /// header chain to be ready or to reach their height, until none wait;
+    /// a later pass takes the file's earlier median rate at find. Logs a
+    /// summary line per file and the total; `on_done` (optional) gets the
+    /// total.
     void start_found_block_import(
         std::vector<core::found_block_import::File> files,
         core::found_block_import::Source source,
