@@ -795,6 +795,9 @@ C2P_PARAM("embedded.getmnlistd_tracker", Embedded, TRISTATE_BOOL, LIVE, C_DASH, 
 C2P_PARAM("embedded.compact_blocks", Embedded, TRISTATE_BOOL, RESTART, C_DASH, NONE, "", NONE, "BIP 152 compact-block receive for new tip bodies (default ON; =false fetches every body whole)")
   C2P_ALIAS("embedded.compact_blocks", BIN_DASH, "--embedded-compact-blocks", FLAG_OPT_EQFALSE)
 
+C2P_PARAM("embedded.compact_announce", Embedded, TRISTATE_BOOL, RESTART, C_DASH, NONE, "", NONE, "BIP 152: sendcmpct(0,1); a found block goes as cmpctblock first to peers that sent sendcmpct(1,1), then whole to every peer (default ON; needs embedded.compact_blocks)")
+  C2P_ALIAS("embedded.compact_announce", BIN_DASH, "--embedded-compact-announce", FLAG_OPT_EQFALSE)
+
 C2P_PARAM("embedded.asn_diversity", Embedded, TRISTATE_BOOL, LIVE, C_DASH, NONE, "", NONE, "require >=2 ASNs in racing set")
   C2P_ALIAS("embedded.asn_diversity", BIN_DASH, "--embedded-asn-diversity", FLAG_OPT_EQFALSE)
 

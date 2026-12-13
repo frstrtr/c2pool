@@ -25,6 +25,9 @@
 //   3. CheckBlock() / IsBlockMutated call removed from FillBlock; the caller
 //      (compact_block_receive.hpp) binds the body to the header merkle root
 //      and treats a mismatch as READ_STATUS_FAILED (full-block fallback).
+//   4. CBlockHeaderAndShortTxIDs has a second constructor that takes the
+//      nonce; the one-argument constructor (dashcore's) delegates to it with
+//      a random nonce. Encoding is unchanged.
 
 #pragma once
 
@@ -117,6 +120,10 @@ public:
     CBlockHeaderAndShortTxIDs() {}
 
     explicit CBlockHeaderAndShortTxIDs(const CBlock& block);
+    // Same encoding with a caller-chosen nonce (the one-argument form draws
+    // it at random, as dashcore does). Lets a KAT reproduce a captured
+    // dashcore cmpctblock byte for byte.
+    CBlockHeaderAndShortTxIDs(const CBlock& block, uint64_t nonce_in);
 
     uint64_t GetShortID(const uint256& txhash) const;
 
