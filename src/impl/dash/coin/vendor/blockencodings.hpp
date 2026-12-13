@@ -167,6 +167,9 @@ public:
                         const std::vector<std::pair<uint256, CTransactionRef>>& extra_txn);
     bool IsTxAvailable(size_t index) const;
     ReadStatus FillBlock(CBlock& block, const std::vector<CTransactionRef>& vtx_missing);
+    // c2pool: how many slots InitData filled from extra_txn (Dash Core logs
+    // the same extra_count).
+    size_t ExtraTxnHits() const { return extra_count; }
 };
 
 } // namespace vendor

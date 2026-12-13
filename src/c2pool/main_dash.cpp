@@ -6481,6 +6481,25 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                             {"oldest_age_sec", (snap.oldest_time > 0 && now > snap.oldest_time)
                                                   ? (now - snap.oldest_time) : 0},
                             {"fee_histogram", hist},
+                            {"limits", [&] {
+                                const auto ls = mp->limit_stats();
+                                return nlohmann::json{
+                                    {"entries", ls.entries},
+                                    {"max_entries", ls.max_entries},
+                                    {"bytes", ls.bytes},
+                                    {"unknown_inputs_entries", ls.unknown_entries},
+                                    {"unknown_inputs_bytes", ls.unknown_bytes},
+                                    {"unknown_expired", ls.unknown_expired},
+                                    {"unknown_evicted", ls.unknown_evicted},
+                                    {"count_cap_evicted", ls.count_cap_evicted},
+                                    {"refused_tx_size", ls.refused_tx_size},
+                                    {"refused_in_belowout", ls.refused_in_belowout},
+                                    {"refused_min_fee", ls.refused_min_fee},
+                                    {"refused_dust", ls.refused_dust},
+                                    {"cmpct_extra_hits", ls.cmpct_extra_hits},
+                                    {"extra_txn_held", ls.extra_txn_held},
+                                    {"expired_then_mined", ls.expired_then_mined}};
+                            }()},
                             {"chain", "dash"}};
                     });
 
@@ -9834,13 +9853,19 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             mempool_ingest_timer =
                 std::make_unique<core::Timer>(&ioc, /*repeat=*/true);
             mempool_ingest_timer->start(30,
-                [cp = coin_p2p.get(), &node_coin_state]() {
+                [cp = coin_p2p.get(), &node_coin_state, tick = uint64_t{0}]() mutable {
                     LOG_INFO << cp->tx_ingest_status()
                              << " pool_txs=" << node_coin_state.mempool().size()
                              << " pool_bytes=" << node_coin_state.mempool().byte_size()
                              << " priced_fees="
                              << node_coin_state.mempool().total_known_fees()
                              << " duffs";
+                    // Every 60 s: the unknown-input class expiry (it needs no
+                    // new arrival) and the pool limit gauges.
+                    if (++tick % 2 == 0) {
+                        node_coin_state.mempool().maintain_unknown_class();
+                        LOG_INFO << node_coin_state.mempool().limit_stats_line();
+                    }
                 });
             std::cout << "[run] --embedded-mempool-ingest: coin-P2P MSG_TX pull"
                          " ARMED (budget 64 in flight, yields to the tip body)."

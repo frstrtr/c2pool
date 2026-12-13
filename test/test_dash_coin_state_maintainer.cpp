@@ -3318,3 +3318,56 @@ TEST(DashCoinStateMaintainer, CurrentSmlStillReconcilesAFreshSnapshot) {
         << "an SML current AT the snapshot height is authoritative and its "
            "ban must land";
 }
+
+// main_dash.cpp must run the unknown-input class limits and log the pool
+// limit gauges on the mempool stats tick, and serve them in the explorer
+// mempool info; the Mempool KATs prove nothing if that wiring is dropped.
+// Comments are stripped.
+TEST(DashMempoolLimitsWiring, MainDashRunsTheClassLimitsAndServesTheGauges) {
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream buf;
+    buf << in.rdbuf();
+    std::string code;
+    std::istringstream lines(buf.str());
+    for (std::string line; std::getline(lines, line);) {
+        const auto c = line.find("//");
+        code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    const auto timer = code.find("mempool_ingest_timer->start(30,");
+    ASSERT_NE(timer, std::string::npos) << "the 30 s mempool stats tick is gone";
+    const auto end = code.find("});", timer);
+    ASSERT_NE(end, std::string::npos);
+    const std::string tick = code.substr(timer, end - timer);
+    EXPECT_NE(tick.find("mempool().maintain_unknown_class()"), std::string::npos)
+        << "the tick must run the unknown-input class limits";
+    EXPECT_NE(tick.find("mempool().limit_stats_line()"), std::string::npos)
+        << "the tick must log the pool limit gauges";
+    EXPECT_NE(code.find("{\"limits\", [&] {"), std::string::npos)
+        << "the explorer mempool info must carry the limit gauges";
+    EXPECT_NE(code.find("mp->limit_stats()"), std::string::npos);
+}
+
+// The explorer mempool info must serve the min relay fee and dust refusal
+// counts with the other limit gauges. Comments are stripped.
+TEST(DashMempoolLimitsWiring, MainDashServesTheMinFeeAndDustRefusals) {
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream buf;
+    buf << in.rdbuf();
+    std::string code;
+    std::istringstream lines(buf.str());
+    for (std::string line; std::getline(lines, line);) {
+        const auto c = line.find("//");
+        code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    const auto limits = code.find("{\"limits\", [&] {");
+    ASSERT_NE(limits, std::string::npos) << "the explorer limit gauges are gone";
+    const auto end = code.find("}()},", limits);
+    ASSERT_NE(end, std::string::npos);
+    const std::string block = code.substr(limits, end - limits);
+    EXPECT_NE(block.find("{\"refused_min_fee\", ls.refused_min_fee}"), std::string::npos)
+        << "the limit gauges must serve the min relay fee refusals";
+    EXPECT_NE(block.find("{\"refused_dust\", ls.refused_dust}"), std::string::npos)
+        << "the limit gauges must serve the dust refusals";
+}
