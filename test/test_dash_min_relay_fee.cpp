@@ -31,6 +31,8 @@
 #include <core/coin/utxo_view_cache.hpp>
 
 #include <cstdint>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -591,4 +593,45 @@ TEST(DashMinRelayFee, K16_P2shCountFromTheFoldSources)
         EXPECT_TRUE(e->fee_fold_proven);
         EXPECT_EQ(e->sigops, 17u) << "source " << source;
     }
+}
+
+// ── Startup wiring: c2pool-dash arms both admission floors ─────────────────
+//
+// The library defaults are 0 (off), so the two startup lines in run_node are
+// the only place that arms the min relay fee and the dust relay fee on a
+// running node. Without them every KAT above still passes; this pin does not.
+// Revert-red arms:
+//   the set_min_relay_tx_fee line is dropped  -> red
+//   the set_dust_relay_fee line is dropped    -> red
+TEST(DashAdmissionFloorsWiring, MainDashArmsTheMinRelayFeeAndTheDustFee) {
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream buf;
+    buf << in.rdbuf();
+    std::string code;   // the source with // comments removed
+    std::istringstream lines(buf.str());
+    for (std::string line; std::getline(lines, line);) {
+        const auto c = line.find("//");
+        code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    const auto run = code.find("int run_node(");
+    ASSERT_NE(run, std::string::npos) << "run_node is gone";
+
+    const std::string fee_arm =
+        "node_coin_state.mempool().set_min_relay_tx_fee("
+        "dash::coin::Mempool::DEFAULT_MIN_RELAY_TX_FEE);";
+    const std::string dust_arm =
+        "node_coin_state.mempool().set_dust_relay_fee("
+        "dash::coin::Mempool::DUST_RELAY_TX_FEE);";
+    EXPECT_NE(code.find(fee_arm, run), std::string::npos)
+        << "run_node must arm the min relay fee at startup";
+    EXPECT_NE(code.find(dust_arm, run), std::string::npos)
+        << "run_node must arm the dust relay fee at startup";
+
+    // Off by default in the library; Dash Core's values when armed.
+    Mempool mp;
+    EXPECT_EQ(mp.min_relay_tx_fee(), 0);
+    EXPECT_EQ(mp.dust_relay_fee(), 0);
+    EXPECT_EQ(Mempool::DEFAULT_MIN_RELAY_TX_FEE, 1000);
+    EXPECT_EQ(Mempool::DUST_RELAY_TX_FEE, 3000);
 }
