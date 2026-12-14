@@ -18,7 +18,9 @@
 //   - the real peer manager's candidates reach new network groups;
 //   - with a pin, the coin side's handshake (the work gate) is the pin's;
 //   - a pin gets won blocks in full, a public peer compact;
-//   - a hostname pin is one address.
+//   - a hostname pin is one address;
+//   - a delivered transaction counts on its peer's row with its bytes,
+//     witness included.
 // Rides dgb_work_source_test.
 // ---------------------------------------------------------------------------
 
@@ -574,5 +576,46 @@ TEST(DgbCoinPool, AHostnamePinIsOneAddress)
     const auto pin = PeerEndpoint::from(pins.front());
     ASSERT_TRUE(pin);
     EXPECT_TRUE(r.pool->is_pin(pin->to_string()));
+    r.pool->stop();
+}
+
+// A transaction asked of a peer and delivered counts on that peer's row, with
+// its serialized bytes, witness included (DgbPoolCoin::tx_bytes; without it
+// the shared pool leaves the byte count at 0).
+TEST(DgbCoinPool, ADeliveredTxCountsItsBytesWitnessIncluded)
+{
+    Rig r;
+    r.offered = {ep("203.0.113.5")};
+    r.start(r.wiring(/*target=*/1));
+    FakePeer* p = r.peer("203.0.113.5:12024");
+    ASSERT_NE(p, nullptr);
+
+    MutableTransaction mtx;
+    mtx.version = 2;
+    mtx.locktime = 0;
+    dgb::coin::TxIn in;
+    in.prevout.hash = hash_of(77);
+    in.prevout.index = 1;
+    in.sequence = 0xfffffffe;
+    in.scriptWitness.stack = {std::vector<unsigned char>(72, 0x30),
+                              std::vector<unsigned char>(33, 0x02)};
+    mtx.vin.push_back(in);
+    dgb::coin::TxOut out;
+    out.value = 50'000;
+    out.scriptPubKey.m_data = std::vector<unsigned char>(22, 0x00);
+    mtx.vout.push_back(out);
+    const dgb::coin::Transaction tx(mtx);
+    ASSERT_TRUE(tx.HasWitness());
+    const size_t full = pack(dgb::coin::TX_WITH_WITNESS(mtx)).size();
+    const size_t base = pack(dgb::coin::TX_NO_WITNESS(mtx)).size();
+    ASSERT_GT(full, base);
+
+    ASSERT_TRUE(p->hooks.fetch(dgb::coin::DgbPoolCoin::txid(tx), /*is_block=*/false));
+    p->hooks.tx(tx);
+    const auto rows = r.pool->rows();
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].tx_delivered, 1u);
+    EXPECT_EQ(rows[0].tx_delivered_bytes, full) << "the witness bytes are not counted";
+    EXPECT_EQ(rows[0].tx_asks_in_flight, 0u);
     r.pool->stop();
 }
