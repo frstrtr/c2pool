@@ -136,9 +136,11 @@ jobs:
               - '!web-static/**'
               - '!ui/**'
               - '!**/*.md'
-      # Coins for the windows-coin job: those whose Windows build this pull
-      # request can change (path rules and include closure: docstring of
-      # tools/ci/windows_coin_legs.py). --ltc-covered when the windows job
+      # Coins for the windows-coin job: the coins whose paths this pull
+      # request changes, or every coin when it changes shared core, build or
+      # CMake inputs (path rules: docstring of tools/ci/windows_coin_legs.py).
+      # Cross-coin includes are not followed here; the nightly release.yml
+      # Windows build compiles every coin. --ltc-covered when the windows job
       # builds the c2pool target (main_ltc.cpp) in this run: the same
       # PR_LINUX_ONLY / wincore clause as that job; both jobs have the same
       # label gates. A failure here prints every coin (fail-open).
