@@ -25,10 +25,11 @@
 //         rules_cur = act_digest, y1 = y2, y2 = 0, every level l -> max(l - 1, 0);
 //         without act S is unchanged by step (1)
 //     (2) per receipt placed at x (carrier and carried; work 0 when dead):
-//           all += work;  epoch_no(ballot) >= epoch_cur + 1: y1 += work;
-//           epoch_no(ballot) >= epoch_cur + 2: y2 += work
-//     (3) x = (k + 1) L - 1: append the window level (2 if all > 0 and
-//         4 y2 >= 3 all; else 1 if all > 0 and 4 y1 >= 3 all; else 0),
+//           all += work;  epoch_no(ballot) == epoch_cur + 1: y1 += work;
+//           a ballot naming any other epoch is a no (placed, counted in
+//           all only); y2 counts nothing and stays 0
+//     (3) x = (k + 1) L - 1: append the window level (1 if all > 0 and
+//         4 y1 >= 3 all; else 0; no window reaches level 2),
 //         drop the oldest; all = y1 = y2 = 0
 //   With every ballot 0 only `all` moves and every level is 0.
 //
@@ -117,8 +118,8 @@ inline constexpr std::uint64_t kLockInAll = 3;
 
 // Window levels.
 inline constexpr std::uint8_t kLevelNone = 0;
-inline constexpr std::uint8_t kLevelNext = 1;        // ballots above epoch_cur
-inline constexpr std::uint8_t kLevelNextButOne = 2;  // ballots above epoch_cur + 1
+inline constexpr std::uint8_t kLevelNext = 1;        // ballots naming epoch_cur + 1
+inline constexpr std::uint8_t kLevelNextButOne = 2;  // not reached: only epoch_cur + 1 counts
 
 // ---------------------------------------------------------------------------
 // Ballot
@@ -221,7 +222,6 @@ inline bool lock_in_reached(const RsWork& yes, const RsWork& all) {
 }
 
 inline std::uint8_t window_level(const RatchetState& s) {
-    if (lock_in_reached(s.y2, s.all)) return kLevelNextButOne;
     if (lock_in_reached(s.y1, s.all)) return kLevelNext;
     return kLevelNone;
 }
@@ -240,8 +240,7 @@ inline RatchetState rs_step(const RatchetParams& p, const RatchetState& prev, st
         const RsWork w(r.work);
         const std::uint32_t e = ballot_epoch(r.ballot);
         s.all += w;
-        if (e >= above) s.y1 += w;
-        if (e >= above + 1) s.y2 += w;
+        if (e == above) s.y1 += w;  // only the next epoch is a yes; y2 counts nothing
     }
     if (ratchet_window_end(p, x)) {
         const std::uint8_t level = window_level(s);
