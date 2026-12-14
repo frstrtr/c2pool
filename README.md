@@ -796,6 +796,8 @@ Received blocks: the transactions match the header's Merkle root, the tree is no
 
 MWEB (LTC): a template carries c2pool's own HogEx, which spends output 0 of the previous HogEx, and an empty `mw::Block` that carries the previous block's MWEB roots forward. It carries no MWEB transaction, peg-in or peg-out. Of a received block's MWEB data the node checks that its last transaction is its only HogEx, that the HogEx commits to the MWEB header, and that the MWEB header height is the block height. While the tip's MWEB data is missing, the node keeps the previous template. With `--ltc-mweb-ext litecoind`, a template carries the local litecoind's MWEB extension (its peg-ins, HogEx and `mw::Block`) when it matches the node's own MWEB state, and the empty body otherwise.
 
+Block relay: in embedded mode a block the pool finds on LTC or DOGE is sent as a full `block` message to every connected peer of that coin's P2P network, with no local daemon needed. Outbound peers are spread across network groups: at most 2 per IPv4 /16 or IPv6 /32, and up to 20 peers per coin.
+
 Not checked:
 
 - Scripts of the transactions inside a received block.
