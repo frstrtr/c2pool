@@ -1380,8 +1380,10 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     // the own share path: on_own_share under the node lock; a RandomX failure keeps the share (job, nonce, pow hash)
     // and the serve loop runs it again until it is placed or its job is no longer issued
     pb::OwnShareRunner own_runner(
-            [&relay](const pb::OwnShare& o) {
-                return relay->with_node([&](pb::PathbNode& n) { return n.on_own_share(o.job, o.nonce, o.pow_hash); });
+            [&relay, &jobs](const pb::OwnShare& o) {
+                const bool marked = jobs.marked(o.template_id);  // the screen's mark, read before the node-lock hold
+                return relay->with_node(
+                        [&](pb::PathbNode& n) { return n.on_own_share(o.job, o.nonce, o.pow_hash, marked); });
             },
             [&jobs](const pb::OwnShare& o) { return jobs.issued(o.template_id, o.extra_nonce).has_value(); },
             [&](const std::string& l) {
@@ -1564,6 +1566,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     pb::TemplateStatus tstatus = pb::TemplateStatus::NoTemplate, last_tstatus = pb::TemplateStatus::Ok;
     std::string tstatus_why, last_tstatus_why;
     bool last_unverified_claims = false;
+    bool last_kept_shown = false;  // the template line last printed "kept"
     bool template_kept = false, fork_fuse = false;
     std::uint64_t templates = 0, tip_extends = 0, tip_reorgs = 0, tip_orphans = 0, prunes = 0;
     pb::PathbNode::PruneReport last_prune{};
@@ -1714,9 +1717,10 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
 
         // 3. the serve pass (pathb_serve_pass.hpp). 3a: the template (E2) without the carried list, at a new best tip,
         //    a Monero tip, the source's prev_id, or (behind the refresh throttle) the source's epoch or no template
-        //    held; a status other than Ok and NoTemplate clears the job source. 3a': the lane state (HOLD and
-        //    FORK-FUSE). The --mine hits drained under the gate this pass computes. 3b: one carried-list tick (one
-        //    build) on the template made this pass, or on the held one on a NoTemplate pass or a check (the throttle
+        //    held; a status other than Ok and NoTemplate clears the job source, but a Defer on a median row keeps the
+        //    held template as NoTemplate does. 3a': the lane state (HOLD and FORK-FUSE). The --mine hits drained under
+        //    the gate this pass computes. 3b: one carried-list tick (one build) on the template made this pass, or on
+        //    the held one on a NoTemplate pass (a median-row Defer included) or a check (the throttle
         //    passed, nothing else due): the made template set with its list, the held one re-issued when its list
         //    changed; a subject off the best tip voids the list (a made template is dropped, the next pass attempts).
         //    4: the lane gate (logins park while it is closed).
@@ -1753,6 +1757,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             tstatus = t.status;
             tstatus_why.clear();
             fork_fuse = t.status == pb::TemplateStatus::ForkFuse;
+            // the builder's median row with a path: one Carrier-class want, outside the node lock (none without a path)
+            relay->want_for_template(t);
             if (t.status == pb::TemplateStatus::Ok) {
                 if (md->prev_id == t.p_r && md->height == t.h) {
                     net.known = true;
@@ -1763,12 +1769,13 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 } else if (const auto sd = nn->index().seed_hash_for_height(t.h)) {
                     net.seed = *sd;
                 }
-            } else if (t.status == pb::TemplateStatus::NoTemplate) {
-                template_kept = jobs.has_template();   // the previous template stays (E2 step 8)
+            } else if (t.status == pb::TemplateStatus::NoTemplate ||
+                       (t.status == pb::TemplateStatus::Defer && t.fetch_cause.has_value())) {
+                template_kept = jobs.has_template();   // the previous template stays (E2 step 8; a median-row Defer too)
             }
             return t;
         };
-        ops.clear = [&] { jobs.clear(); };
+        ops.clear = [&] { jobs.clear(); template_kept = false; };   // nothing is held after a clear: nothing kept
         ops.lane_update = [&] {
             const LaneSuspendState::Edge edge = lane_state.update(nv.hold.hold, fork_fuse);
             if (edge.suspend_edge || edge.resume_edge)
@@ -1804,9 +1811,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             (void)closed;
 #endif
         };
-        ops.tick = [&](const pb::Hash32& tip, std::uint64_t h) {
-            return relay->with_node([&](pb::PathbNode& n) { return n.carried_step(tip, h); });
+        ops.screen_in = [&] { return jobs.kept_templates(); };
+        ops.tick = [&](const pb::Hash32& tip, std::uint64_t h, const std::vector<pb::ScreenTemplate>& kept) {
+            return relay->with_node([&](pb::PathbNode& n) { return n.carried_step(tip, h, kept); });
         };
+        ops.mark = [&](const std::vector<std::uint32_t>& ids) { jobs.mark(ids); };
         ops.set_template = [&](const pb::PathbTemplate& t, const pb::JobNetwork& net) {
             const std::uint32_t tid = jobs.set_template(t, net);
             template_kept = false;
@@ -1860,12 +1869,16 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 if (uc) std::printf("catch-up: a peer's tip is not held; no verified header wins: templates continue\n");
             }
         }
-        if (tstatus != last_tstatus || tstatus_why != last_tstatus_why) {
-            if (tstatus != pb::TemplateStatus::Ok)
-                std::printf("template: none -- %s%s%s\n", template_status_name(tstatus), tstatus_why.empty() ? "" : ": ",
-                            tstatus_why.c_str());
-            last_tstatus = tstatus;
-            last_tstatus_why = tstatus_why;
+        {  // the template line: "kept" while the held template is served under a status other than Ok, else "none"
+            const bool kept_now = tstatus != pb::TemplateStatus::Ok && template_kept && jobs.has_template();
+            if (tstatus != last_tstatus || tstatus_why != last_tstatus_why || kept_now != last_kept_shown) {
+                if (tstatus != pb::TemplateStatus::Ok)
+                    std::printf("template: %s -- %s%s%s\n", kept_now ? "kept" : "none", template_status_name(tstatus),
+                                tstatus_why.empty() ? "" : ": ", tstatus_why.c_str());
+                last_tstatus = tstatus;
+                last_tstatus_why = tstatus_why;
+                last_kept_shown = kept_now;
+            }
         }
 
         last_best = nv.best;

@@ -1853,7 +1853,7 @@ private:
             const std::optional<std::vector<std::uint8_t>> frame = carrier_frame(it.c, in_.p.r_max);
             if (!frame) return fail(AttemptEnd::Unplaceable, "a frame that does not encode");
             AdmitEnv env = s.env();
-            const AdmitResult r = admit_carrier(env, *frame, it.role);
+            AdmitResult r = admit_carrier(env, *frame, it.role);
             rep_.at = x;
             rep_.row = r.row;
             rep_.missing = r.missing;
@@ -1870,11 +1870,19 @@ private:
                         return fail(AttemptEnd::Alarm, "an mmr_root of the span against the joined MMR");
                     }
                 }
-                const WriteResult w = place_admitted(*s.tree, *s.store, s.ar, s.bodies, r, &s.alarm);
-                if (w.outcome == WriteOutcome::NodeInternal) return fail(AttemptEnd::NotServed, "a node-internal write");
-                if (it.role == CarrierRole::Closure) s.headers.placed(id);
-                stack.pop_back();
-                continue;
+                if (!r.median) {
+                    const WriteResult w = place_admitted(*s.tree, *s.store, s.ar, s.bodies, r, &s.alarm);
+                    if (w.outcome == WriteOutcome::NodeInternal) return fail(AttemptEnd::NotServed, "a node-internal write");
+                    if (it.role == CarrierRole::Closure) s.headers.placed(id);
+                    stack.pop_back();
+                    continue;
+                }
+                // every rule passed, E-16 included, and a body's median row is not held: the median DEFER (with a
+                // path the request master makes; with none the same request once, then not served, no wait)
+                r = admit_detail::median_defer(r);
+                rep_.row = r.row;
+                rep_.missing = r.missing;
+                rep_.verdict = r.verdict;
             }
             if (r.verdict != AdmitVerdict::Defer) {
                 rep_.strike += r.strike;
@@ -1935,6 +1943,7 @@ private:
                 case Missing::MoneroBlock:
                 case Missing::Seed:
                 case Missing::MissingBlock:
+                case Missing::RowBelowKept:
                 case Missing::MissingWeights: {
                     // the weights of a block the follower holds (a band DEFER on the floor): no context to fetch; the
                     // pair waits on a RowWeights record

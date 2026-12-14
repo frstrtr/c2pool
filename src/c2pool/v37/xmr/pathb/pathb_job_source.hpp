@@ -153,6 +153,25 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return tpl_;
     }
+    // The kept templates (the held one among them), oldest first: the list tick's screen reads their P_r.
+    std::vector<ScreenTemplate> kept_templates() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<ScreenTemplate> out;
+        for (const std::uint32_t id : kept_)
+            if (const auto it = kept_pr_.find(id); it != kept_pr_.end()) out.push_back(it->second);
+        return out;
+    }
+    // The screen's marks: kept templates whose P_r a tick did not find held. An own share's call reads its template's
+    // mark; a mark withdraws nothing and clears nothing.
+    void mark(const std::vector<std::uint32_t>& ids) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const std::uint32_t id : ids)
+            if (kept_pr_.count(id) != 0) marked_.insert(id);
+    }
+    bool marked(std::uint32_t template_id) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return marked_.count(template_id) != 0;
+    }
 
     // The session of one job's extra_nonce: the next get_job of that extra_nonce takes it.
     void bind(std::uint32_t extra_nonce, const PathbSession& s) {
@@ -297,10 +316,13 @@ private:
         if (next_tid_ == 0) ++next_tid_;
         tid_ = next_tid_;
         kept_.push_back(tid_);
+        if (tpl_) kept_pr_[tid_] = ScreenTemplate{tid_, tpl_->p_r, tpl_->h};
         while (kept_.size() > kKeptTemplates) {
             const std::uint32_t old = kept_.front();
             kept_.pop_front();
             withdrawn_.erase(old);
+            marked_.erase(old);
+            kept_pr_.erase(old);
             jobs_.erase(jobs_.lower_bound({old, 0}), jobs_.upper_bound({old, UINT32_MAX}));
         }
         return tid_;
@@ -341,6 +363,8 @@ private:
     std::uint32_t next_tid_ = 0;
     std::deque<std::uint32_t> kept_;
     std::set<std::uint32_t> withdrawn_;  // kept templates withdrawn by clear() (own shares stale)
+    std::set<std::uint32_t> marked_;     // kept templates the screen marked (erased with the id)
+    std::map<std::uint32_t, ScreenTemplate> kept_pr_;  // each kept id's P_r and h
     std::map<std::pair<std::uint32_t, std::uint32_t>, IssuedJob> jobs_;
     std::map<std::uint32_t, PathbSession> sessions_;
     std::optional<std::pair<std::uint32_t, PathbSession>> own_;  // the CPU miner's slot

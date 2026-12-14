@@ -420,7 +420,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -18876,6 +18878,7 @@ struct PassRig {
     std::uint32_t tid_at_drain = 0;
     std::vector<pb::NodeEventResult> results;
     std::chrono::steady_clock::time_point drained_at{}, passed_at{};
+    std::optional<pb::PathbTemplate> made_last;  // the make_template op's last result (an attempt pass's build)
 
     PassRig(Harness& hh, std::size_t node)
         : h(hh), a(node),
@@ -18922,6 +18925,7 @@ struct PassRig {
             }
             fork_fuse = t.status == pb::TemplateStatus::ForkFuse;
             net = pb::JobNetwork{};
+            made_last = t;
             return t;
         };
         o.clear = [this] {
@@ -18947,9 +18951,9 @@ struct PassRig {
             if (on_drain) on_drain();
             drained_at = std::chrono::steady_clock::now();
         };
-        o.tick = [this](const pb::Hash32& tip, std::uint64_t hh) {
+        o.tick = [this](const pb::Hash32& tip, std::uint64_t hh, const std::vector<pb::ScreenTemplate>& kept) {
             ++ticks;
-            return h[a].carried_step(tip, hh);
+            return h[a].carried_step(tip, hh, kept);
         };
         o.set_template = [this](const pb::PathbTemplate& t, const pb::JobNetwork& net) { return js.set_template(t, net); };
         o.reissue = [this](const std::shared_ptr<const pb::CarriedSet>& s) { return js.reissue(s); };
@@ -22980,6 +22984,3029 @@ void askcost() {
           "nothing asked; its time printed");
 }
 
+// ---------------------------------------------------------------------------
+// The median rule at the node, P_r held with a row of its 60 median blocks not held. The node under test resolves P_r
+// by resolve_pr_on_branch over rows with some blocks hidden, and its io.monero is the same hidden view; the row holder
+// runs the harness's resolve. Placements: P_r two above the tip's P_t with P_r's parent hidden (no rule before the pass
+// point reads a row above P_t), or a hidden row among a page header's P_r ancestors (a page reads no window).
+// The follower's rows with some blocks hidden; the oldest main row kept can be set (none: the anchor row).
+struct MedianRows final : pb::IMoneroRows {
+    const pb::IMoneroRows& inner;
+    const std::set<pb::Hash32>& hidden;
+    std::optional<std::uint64_t> kept_from;
+    std::set<pb::Hash32> weightless;  // blocks held whose weight record is not
+    std::set<pb::Hash32> misnamed;    // blocks served under another id (the zero id): the walk's Inconsistent
+    MedianRows(const pb::IMoneroRows& i, const std::set<pb::Hash32>& h) : inner(i), hidden(h) {}
+    std::optional<pb::BranchBlock> block(const pb::Hash32& id) const override {
+        if (hidden.count(id) != 0) return std::nullopt;
+        std::optional<pb::BranchBlock> b = inner.block(id);
+        if (b && misnamed.count(id) != 0) b->id = pb::Hash32{};
+        return b;
+    }
+    std::optional<pb::BranchBlock> block_at_or_below_anchor(std::uint64_t height) const override {
+        return inner.block_at_or_below_anchor(height);
+    }
+    std::optional<pb::RowWeights> weights(const pb::Hash32& id) const override {
+        return hidden.count(id) != 0 || weightless.count(id) != 0 ? std::nullopt : inner.weights(id);
+    }
+    pb::BranchBlock anchor() const override { return inner.anchor(); }
+    pb::Hash32 main_tip() const override { return inner.main_tip(); }
+    std::uint64_t oldest_kept_height() const override { return kept_from ? *kept_from : inner.anchor().height; }
+};
+// A node's I/O on those rows: io.monero the view, P_r resolved on it (the hard fork version as floorpr's resolve).
+std::function<void(pb::PathbNodeIo&)> median_io(const pb::FollowerBranchView& v, const pb::IMoneroRows& r) {
+    return [&v, &r](pb::PathbNodeIo& io) {
+        io.monero = &v;
+        io.resolve_pr = [&v, &r](const pb::Hash32& p_r) {
+            return pb::resolve_pr_on_branch(v, r, p_r, [&v](const pb::Hash32& id) -> std::optional<std::uint8_t> {
+                return v.block(id) ? std::optional<std::uint8_t>(16) : std::nullopt;
+            });
+        };
+    };
+}
+
+// mdretry: A's carrier c and A's receipt u rest on P_r = two above their tip's P_t; B does not hold P_r's parent, C
+// holds every row. B DEFERs both on that row (MissingBlock): indexed under it, one want, nothing placed or pending, no
+// ban. The origin readers read height(P_r) as with the rows held. A follower event before the row is held runs nothing
+// again; the row held and a follower event: exactly one re-run each, c placed and u pending (C's word), no RandomX call
+// in that re-run (the memo holds both bodies); a second event runs nothing again.
+void mdretry() {
+    const KatNet net;
+    std::set<pb::Hash32> hidden;
+    const MedianRows hrows(net.rows, hidden);
+    const pb::FollowerBranchView hview(hrows);
+    Harness h(net);
+    FakeWire w;
+    KatRelay a = kat_relay(h, w, table0(net), true);
+    KatRelay b = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, median_io(hview, hrows));
+    KatRelay c = kat_relay(h, w, table0(net), false);
+    w.connect(0, 1);
+    w.connect(0, 2);
+    w.run();
+    bool ok = true;
+    h.tick_monero();
+    for (std::uint32_t i = 0; i < 2; ++i) ok = ok && mine_on(h, w, a.node, i, 700 + i);
+    const std::uint64_t x = h.mon_tip;  // P_t of the next carrier
+    const pb::Hash32 row = mon_block(x + 1);
+    hidden.insert(row);
+    h.tick_monero(2);
+    pb::PathbRelayNode& rb = *b.relay;
+    const std::uint64_t wanted0 = rb.stats().ctx_wanted.load(), parked_r0 = rb.parked_receipts();
+    const std::optional<pb::PathbJob> ju = h.job(a.node, 3, 720);
+    ok = ok && ju && ju->body.blob.prev_id == mon_block(x + 2);
+    ok = ok && mine_on(h, w, a.node, 2, 710);
+    const pb::Hash32 cid = h[a.node].tree().best().id;
+    pb::ReceiptBodyV3 ub = ju ? ju->body : pb::ReceiptBodyV3{};
+    ub.blob.nonce = 720;
+    const pb::Hash32 uid = pb::receipt_id(ub);
+    ok = ok && ju && h[a.node].on_own_share(*ju, 720, pb::Hash32{}).action == pb::NodeAction::Pending;
+    w.run();
+    const bool c_word = h[c.node].tree().find(cid) != nullptr && h[c.node].pending().holds(uid);
+    const bool b_none = h[b.node].tree().find(cid) == nullptr && !h[b.node].pending().holds(uid);
+    const std::size_t indexed = rb.parked_ctx_size(pb::Missing::MissingBlock, row);
+    const std::uint64_t wanted = rb.stats().ctx_wanted.load() - wanted0;
+    const std::size_t parked_r = rb.parked_receipts() - parked_r0;
+    std::printf("  mdretry: setup %d; C placed c, holds u %d; B none %d; indexed %zu; wants %llu; receipts parked %zu\n",
+                ok ? 1 : 0, c_word ? 1 : 0, b_none ? 1 : 0, indexed, (unsigned long long)wanted, parked_r);
+    check(ok && c_word && b_none && indexed == 2 && wanted == 1 && parked_r == 1 && rb.stats().bans.load() == 0,
+          "mdretry: a carrier and a receipt whose P_r misses a median row: DEFER on that row, indexed under "
+          "(MissingBlock, row), one want, nothing placed or pending, no ban (C, holding the row, places and pends them)");
+    // the origin readers: height(P_r) + 1 at the node missing the row and at the row holder
+    const std::optional<std::uint64_t> ob = h[b.node].receipt_origin(ub), oc = h[c.node].receipt_origin(ub);
+    const std::optional<std::uint64_t> hb = h[b.node].held_origin(ub.blob.prev_id), hc = h[c.node].held_origin(ub.blob.prev_id);
+    check(ob && oc && *ob == *oc && *ob == x + 3 && hb && hc && *hb == *hc && *hb == x + 3,
+          "mdretry: receipt_origin and held_origin read height(P_r) + 1 with a median row missing, as with the rows held");
+    const std::uint64_t rr0 = rb.stats().parked_reruns.load();
+    rb.on_monero_tip();
+    w.run();
+    const std::uint64_t rr_absent = rb.stats().parked_reruns.load() - rr0;
+    check(rr_absent == 0 && h[b.node].tree().find(cid) == nullptr && rb.parked_ctx_size(pb::Missing::MissingBlock, row) == 2,
+          "mdretry: a follower event with the row not held runs nothing again; both stay indexed");
+    hidden.erase(row);
+    const std::uint64_t rx0 = h.rx_calls, rr1 = rb.stats().parked_reruns.load();
+    rb.on_monero_tip();
+    w.run();
+    const std::uint64_t reruns = rb.stats().parked_reruns.load() - rr1, rx = h.rx_calls - rx0;
+    const bool b_word = h[b.node].tree().find(cid) != nullptr && h[b.node].pending().holds(uid);
+    std::printf("  mdretry: row held: re-runs %llu, RandomX %llu, B placed c and holds u %d\n", (unsigned long long)reruns,
+                (unsigned long long)rx, b_word ? 1 : 0);
+    check(reruns == 2 && rx == 0 && b_word && rb.parked_ctx_size(pb::Missing::MissingBlock, row) == 0,
+          "mdretry: the row held and a follower event: exactly one re-run each, C's word (c placed, u pending), no RandomX "
+          "call in the re-run");
+    const std::uint64_t rr2 = rb.stats().parked_reruns.load();
+    rb.on_monero_tip();
+    w.run();
+    check(rb.stats().parked_reruns.load() == rr2, "mdretry: a second follower event runs nothing again");
+}
+
+// mdpage: A's three carriers rest on P_r = the Monero tip; B does not hold P_r's parent. B's catch-up page: every header
+// passes (RandomX once per header) and the page DEFERs on the row (MissingBlock): nothing indexed, the row wanted (the
+// carrier class), no strike, no ban. A follower event before the row is held asks the page nothing again; the row held
+// and a follower event: the page asked again and B reaches A's tip, no strike, no ban.
+void mdpage() {
+    const KatNet net;
+    std::set<pb::Hash32> hidden;
+    const MedianRows hrows(net.rows, hidden);
+    const pb::FollowerBranchView hview(hrows);
+    Harness h(net);
+    FakeWire w;
+    KatRelay a = kat_relay(h, w, table0(net), true);
+    KatRelay b = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, median_io(hview, hrows));
+    h.tick_monero();
+    bool mined = true;
+    constexpr std::uint32_t kHeaders = 3;
+    for (std::uint32_t i = 0; i < kHeaders; ++i) {
+        const std::optional<pb::PathbJob> j = h.job(a.node, i, 800 + i);
+        mined = mined && j && j->body.blob.prev_id == mon_block(h.mon_tip)
+                && h[a.node].on_own_share(*j, 800 + i, pb::Hash32{}).action == pb::NodeAction::Placed;
+    }
+    const pb::Hash32 tip_a = h[a.node].tree().best().id;
+    const pb::Hash32 row = mon_block(h.mon_tip - 1);
+    hidden.insert(row);
+    pb::PathbRelayNode& rb = *b.relay;
+    const std::uint64_t pos0 = h[b.node].tree().best().pos, rx0 = h.rx_calls;
+    w.connect(0, 1);
+    w.run();
+    const std::uint64_t pos1 = h[b.node].tree().best().pos, rx = h.rx_calls - rx0;
+    const std::uint64_t deferred = rb.stats().headers_ctx_deferred.load();
+    const std::optional<std::uint32_t> want = rb.ctx_want_bound(row);
+    const std::array<std::size_t, 3> cls = rb.ctx_wants_by_class();
+    std::printf("  mdpage: mined %d; B at %llu (from %llu); RandomX %llu; deferred %llu; want %d (classes %zu/%zu/%zu)\n",
+                mined ? 1 : 0, (unsigned long long)pos1, (unsigned long long)pos0, (unsigned long long)rx,
+                (unsigned long long)deferred, want ? 1 : 0, cls[0], cls[1], cls[2]);
+    check(mined && pos1 == pos0 && rx == kHeaders && deferred >= 1 && want.has_value() && cls[1] >= 1
+                  && rb.strikes_of(w.id(1, 0)) == 0 && rb.stats().bans.load() == 0,
+          "mdpage: a page whose header's P_r misses a median row: every header's PoW runs, then DEFER on the row; nothing "
+          "indexed, the row wanted (carrier class), no strike, no ban");
+    const std::uint64_t re0 = rb.stats().headers_ctx_reasks.load();
+    rb.on_monero_tip();
+    w.run();
+    check(rb.stats().headers_ctx_reasks.load() == re0 && h[b.node].tree().best().pos == pos0,
+          "mdpage: a follower event with the row not held asks the page nothing again");
+    hidden.clear();
+    rb.on_monero_tip();
+    w.run();
+    std::printf("  mdpage: row held: B at %llu, re-asks %llu, strikes %llu, bans %llu\n",
+                (unsigned long long)h[b.node].tree().best().pos,
+                (unsigned long long)(rb.stats().headers_ctx_reasks.load() - re0), (unsigned long long)rb.strikes_of(w.id(1, 0)),
+                (unsigned long long)rb.stats().bans.load());
+    check(h[b.node].tree().best().id == tip_a && rb.stats().headers_ctx_reasks.load() > re0 && rb.strikes_of(w.id(1, 0)) == 0
+                  && rb.stats().bans.load() == 0,
+          "mdpage: the row held: the page asked again, B reaches A's tip; no strike, no ban");
+}
+
+// mdbuild: B's template on P_r = the Monero tip, two above its tip's P_t (the builder's window reads from P_t down).
+// Rows held: Ok, timestamp = max(now, median60), that median60 kept. P_r's parent not held: Defer, fetch = the row,
+// cause MissingBlock, no job, nothing of an Ok template written (no transactions, no reward); the same row below the
+// oldest kept main row: Defer, cause RowBelowKept. The builder's
+// want through the relay call the main program makes after the build: none for Ok or RowBelowKept; exactly one
+// Carrier-class want for MissingBlock (a second call adds none).
+void mdbuild() {
+    const KatNet net;
+    std::set<pb::Hash32> hidden;
+    MedianRows hrows(net.rows, hidden);
+    const pb::FollowerBranchView hview(hrows);
+    Harness h(net);
+    FakeWire w;
+    KatRelay b = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, median_io(hview, hrows));
+    bool ok = true;
+    h.tick_monero();
+    for (std::uint32_t i = 0; i < 2; ++i) ok = ok && mine_on(h, w, b.node, i, 730 + i);
+    const std::uint64_t x = h.mon_tip;
+    h.tick_monero(2);
+    const pb::Hash32 p_r = mon_block(x + 2), row = mon_block(x + 1);
+    std::optional<std::uint64_t> m;
+    ok = ok && pb::timestamp_median_for_child(hview, p_r, m).selected() && m.has_value();
+    const pb::PathbTemplate t0 = h[b.node].make_template(h.now);
+    const bool value = t0.status == pb::TemplateStatus::Ok && t0.p_r == p_r && m
+                       && t0.timestamp == std::max(h.now, *m) && t0.median60_kept && t0.median60_kept->value == m;
+    hidden.insert(row);
+    const pb::PathbTemplate t1 = h[b.node].make_template(h.now);
+    const bool with_path = t1.status == pb::TemplateStatus::Defer && t1.fetch == row && t1.fetch_cause
+                           && *t1.fetch_cause == pb::Missing::MissingBlock && !h.job(b.node, 0, 740).has_value();
+    hrows.kept_from = x + 2;
+    const pb::PathbTemplate t2 = h[b.node].make_template(h.now);
+    const bool no_path = t2.status == pb::TemplateStatus::Defer && t2.fetch == row && t2.fetch_cause
+                         && *t2.fetch_cause == pb::Missing::RowBelowKept && !h.job(b.node, 0, 741).has_value();
+    std::printf("  mdbuild: setup %d; held: Ok with max(now, median60) kept %d; row missing: Defer MissingBlock %d; below the "
+                "oldest kept row: Defer RowBelowKept %d\n",
+                ok ? 1 : 0, value ? 1 : 0, with_path ? 1 : 0, no_path ? 1 : 0);
+    check(ok && value && with_path && no_path,
+          "mdbuild: the template keeps the median60 when its rows are held; with a median row not held it DEFERs on that row "
+          "(MissingBlock, or RowBelowKept below the oldest kept row) and gives no job");
+    // nothing of an Ok template is written before the DEFER: no transactions, no reward
+    std::printf("  mdbuild: DEFERred templates: transactions %zu and %zu, reward %llu and %llu\n", t1.txs.size(),
+                t2.txs.size(), (unsigned long long)t1.reward, (unsigned long long)t2.reward);
+    check(t1.txs.empty() && t1.reward == 0 && t2.txs.empty() && t2.reward == 0,
+          "mdbuild: a template DEFERred on a median row carries nothing of an Ok template (no transactions, no reward)");
+    // the builder's want as the serve pass asks it after the build (want_for_template, the call the main program
+    // makes): none for a template held Ok or one with no path; exactly one Carrier-class want with a path, a second
+    // call adding none
+    pb::PathbRelayNode& rb = *b.relay;
+    const std::uint64_t wanted0 = rb.stats().ctx_wanted.load();
+    const std::array<std::size_t, 3> cls0 = rb.ctx_wants_by_class();
+    rb.want_for_template(t0);
+    rb.want_for_template(t2);
+    const std::uint64_t wanted_none = rb.stats().ctx_wanted.load() - wanted0;
+    const std::array<std::size_t, 3> cls_none = rb.ctx_wants_by_class();
+    const bool none_without = wanted_none == 0 && cls_none[1] == cls0[1] && !rb.ctx_want_bound(row).has_value();
+    rb.want_for_template(t1);
+    rb.want_for_template(t1);
+    const std::uint64_t wanted = rb.stats().ctx_wanted.load() - wanted0;
+    const std::array<std::size_t, 3> cls1 = rb.ctx_wants_by_class();
+    std::printf("  mdbuild: builder wants: Ok and no path %llu (carrier class %zu -> %zu); with a path, two calls %llu "
+                "(carrier class %zu -> %zu)\n",
+                (unsigned long long)wanted_none, cls0[1], cls_none[1], (unsigned long long)wanted, cls0[1], cls1[1]);
+    check(none_without, "mdbuild: the builder's want: none for a template held Ok, none without a path (RowBelowKept)");
+    check(wanted == 1 && cls1[1] == cls0[1] + 1 && rb.ctx_want_bound(row).has_value(),
+          "mdbuild: the builder's want: exactly one Carrier-class want with a path (MissingBlock); a second call adds none");
+}
+
+// mdnopath: the same shapes with the hidden row below the oldest kept main row (no peer holds it). B DEFERs A's
+// carrier and receipt on that row (RowBelowKept): indexed under it, no want, nothing placed or pending, no strike, no
+// ban; a follower event with the row not held runs nothing again; the row made held (standing in for the retention
+// re-walk) and a follower event: one re-run each, C's word. A page whose header's P_r misses such a row: DEFER on it,
+// no want, no strike; not asked again while the row is not held; asked again once it is held.
+void mdnopath() {
+    {
+        const KatNet net;
+        std::set<pb::Hash32> hidden;
+        MedianRows hrows(net.rows, hidden);
+        const pb::FollowerBranchView hview(hrows);
+        Harness h(net);
+        FakeWire w;
+        KatRelay a = kat_relay(h, w, table0(net), true);
+        KatRelay b = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, median_io(hview, hrows));
+        KatRelay c = kat_relay(h, w, table0(net), false);
+        w.connect(0, 1);
+        w.connect(0, 2);
+        w.run();
+        bool ok = true;
+        h.tick_monero();
+        for (std::uint32_t i = 0; i < 2; ++i) ok = ok && mine_on(h, w, a.node, i, 750 + i);
+        const std::uint64_t x = h.mon_tip;
+        const pb::Hash32 row = mon_block(x + 1);
+        hidden.insert(row);
+        hrows.kept_from = x + 2;  // the oldest kept main row lies above the hidden row
+        h.tick_monero(2);
+        pb::PathbRelayNode& rb = *b.relay;
+        const std::uint64_t wanted0 = rb.stats().ctx_wanted.load(), parked_r0 = rb.parked_receipts();
+        const std::optional<pb::PathbJob> ju = h.job(a.node, 3, 770);
+        ok = ok && ju && ju->body.blob.prev_id == mon_block(x + 2);
+        ok = ok && mine_on(h, w, a.node, 2, 760);
+        const pb::Hash32 cid = h[a.node].tree().best().id;
+        pb::ReceiptBodyV3 ub = ju ? ju->body : pb::ReceiptBodyV3{};
+        ub.blob.nonce = 770;
+        const pb::Hash32 uid = pb::receipt_id(ub);
+        ok = ok && ju && h[a.node].on_own_share(*ju, 770, pb::Hash32{}).action == pb::NodeAction::Pending;
+        w.run();
+        const bool c_word = h[c.node].tree().find(cid) != nullptr && h[c.node].pending().holds(uid);
+        const bool b_none = h[b.node].tree().find(cid) == nullptr && !h[b.node].pending().holds(uid);
+        const std::size_t below = rb.parked_ctx_size(pb::Missing::RowBelowKept, row);
+        const std::size_t with_path = rb.parked_ctx_size(pb::Missing::MissingBlock, row);
+        const std::uint64_t wanted = rb.stats().ctx_wanted.load() - wanted0;
+        const std::size_t parked_r = rb.parked_receipts() - parked_r0;
+        std::printf("  mdnopath: setup %d; C's word %d; B none %d; indexed below %zu, with a path %zu; wants %llu; "
+                    "receipts parked %zu\n",
+                    ok ? 1 : 0, c_word ? 1 : 0, b_none ? 1 : 0, below, with_path, (unsigned long long)wanted, parked_r);
+        check(ok && c_word && b_none && below == 2 && with_path == 0 && wanted == 0 && !rb.ctx_want_bound(row).has_value()
+                      && parked_r == 1 && rb.strikes_of(w.id(1, 0)) == 0 && rb.stats().bans.load() == 0,
+              "mdnopath: a carrier and a receipt whose median row lies below the oldest kept main row: DEFER on that row, "
+              "indexed under (RowBelowKept, row), no want, nothing placed or pending, no strike, no ban");
+        const std::uint64_t rr0 = rb.stats().parked_reruns.load();
+        rb.on_monero_tip();
+        w.run();
+        check(rb.stats().parked_reruns.load() == rr0 && h[b.node].tree().find(cid) == nullptr
+                      && rb.parked_ctx_size(pb::Missing::RowBelowKept, row) == 2 && rb.stats().ctx_wanted.load() == wanted0,
+              "mdnopath: a follower event with the row not held runs nothing again and asks nothing; both stay indexed");
+        hidden.erase(row);  // the row held: a stand-in for the retention re-walk
+        const std::uint64_t rr1 = rb.stats().parked_reruns.load();
+        rb.on_monero_tip();
+        w.run();
+        const std::uint64_t reruns = rb.stats().parked_reruns.load() - rr1;
+        const bool b_word = h[b.node].tree().find(cid) != nullptr && h[b.node].pending().holds(uid);
+        std::printf("  mdnopath: row held: re-runs %llu, B placed c and holds u %d\n", (unsigned long long)reruns,
+                    b_word ? 1 : 0);
+        check(reruns == 2 && b_word && rb.parked_ctx_size(pb::Missing::RowBelowKept, row) == 0,
+              "mdnopath: the row held and a follower event: exactly one re-run each, C's word (c placed, u pending)");
+    }
+    {
+        const KatNet net;
+        std::set<pb::Hash32> hidden;
+        MedianRows hrows(net.rows, hidden);
+        const pb::FollowerBranchView hview(hrows);
+        Harness h(net);
+        FakeWire w;
+        KatRelay a = kat_relay(h, w, table0(net), true);
+        KatRelay b = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, median_io(hview, hrows));
+        h.tick_monero();
+        bool mined = true;
+        constexpr std::uint32_t kHeaders = 3;
+        for (std::uint32_t i = 0; i < kHeaders; ++i) {
+            const std::optional<pb::PathbJob> j = h.job(a.node, i, 780 + i);
+            mined = mined && j && j->body.blob.prev_id == mon_block(h.mon_tip)
+                    && h[a.node].on_own_share(*j, 780 + i, pb::Hash32{}).action == pb::NodeAction::Placed;
+        }
+        const pb::Hash32 tip_a = h[a.node].tree().best().id;
+        const pb::Hash32 row = mon_block(h.mon_tip - 1);
+        hidden.insert(row);
+        hrows.kept_from = h.mon_tip;
+        pb::PathbRelayNode& rb = *b.relay;
+        const std::uint64_t pos0 = h[b.node].tree().best().pos, wanted0 = rb.stats().ctx_wanted.load();
+        const std::uint64_t d0 = rb.stats().headers_ctx_deferred.load();
+        w.connect(0, 1);
+        w.run();
+        const bool deferred = rb.stats().headers_ctx_deferred.load() > d0 && h[b.node].tree().best().pos == pos0;
+        const bool no_want = !rb.ctx_want_bound(row).has_value() && rb.stats().ctx_wanted.load() == wanted0;
+        std::printf("  mdnopath: page: mined %d; deferred %d; no want %d\n", mined ? 1 : 0, deferred ? 1 : 0,
+                    no_want ? 1 : 0);
+        check(mined && deferred && no_want && rb.strikes_of(w.id(1, 0)) == 0 && rb.stats().bans.load() == 0,
+              "mdnopath: a page whose header's P_r misses a row below the oldest kept main row: DEFER, nothing indexed, "
+              "no want, no strike, no ban");
+        const std::uint64_t re0 = rb.stats().headers_ctx_reasks.load();
+        rb.on_monero_tip();
+        w.run();
+        check(rb.stats().headers_ctx_reasks.load() == re0 && h[b.node].tree().best().pos == pos0,
+              "mdnopath: a follower event with the row not held asks the page nothing again");
+        hidden.clear();
+        rb.on_monero_tip();
+        w.run();
+        check(h[b.node].tree().best().id == tip_a && rb.stats().headers_ctx_reasks.load() > re0
+                      && rb.strikes_of(w.id(1, 0)) == 0 && rb.stats().bans.load() == 0,
+              "mdnopath: the row held: the page asked again, B reaches A's tip; no strike, no ban");
+    }
+}
+
+// The joiner cases of the median rule, in catchjoin's shape (a young span of eight carriers). Position 1 rests on P_r =
+// the Monero tip after one tick, two above its tip's P_t (the pool's genesis P_r, pathb_kat_node.hpp:50, :85). J is
+// not caught up; its resolve walks rows with one block hidden and its io.monero is the same view; its fetch_context is
+// counted and returns `serve` (no peer serves the row otherwise).
+enum class MdJoinCase { PathNotServed, PathServedHidden, BelowKept, BelowKeptInWindow };
+struct MdFetch {
+    bool serve = false;
+    int calls = 0;
+    pb::Hash32 last{};
+};
+void md_join(MdJoinCase k) {
+    const KatNet net;
+    std::set<pb::Hash32> hidden;
+    MedianRows hrows(net.rows, hidden);
+    const pb::FollowerBranchView hview(hrows);
+    Harness h(net);
+    FakeWire w;
+    KatRelay a = kat_relay(h, w, table0(net), true);
+    bool ok = true;
+    std::uint64_t pr1 = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (i % 3 == 0) h.tick_monero();
+        if (i == 0) pr1 = h.mon_tip;
+        ok = ok && mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), 2500 + static_cast<std::uint32_t>(i));
+    }
+    const std::optional<pb::Hash32> c1 = h[a.node].store().best_at(1);
+    const pb::CarrierBodyV3* b1 = c1 ? h[a.node].bodies().get(*c1) : nullptr;
+    ok = ok && b1 != nullptr && b1->own.blob.prev_id == mon_block(pr1);
+    // the hidden row: P_r's parent (above P_t); in the window case a row of P_t's window and of P_r's 60, below the
+    // oldest kept main row
+    const bool in_window = k == MdJoinCase::BelowKeptInWindow;
+    const pb::Hash32 row = mon_block(in_window ? pr1 - 3 : pr1 - 1);
+    hidden.insert(row);
+    if (k == MdJoinCase::BelowKept) hrows.kept_from = pr1;
+    if (in_window) hrows.kept_from = pr1 - 2;
+    MdFetch f;
+    f.serve = k == MdJoinCase::PathServedHidden;
+    KatRelay j = kat_relay(h, w, table0(net), false, false, [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; }, nullptr,
+                           [&hview, &hrows, &f](pb::PathbNodeIo& io) {
+                               median_io(hview, hrows)(io);
+                               io.fetch_context = [&f](const pb::Hash32& id, std::uint64_t) {
+                                   ++f.calls;
+                                   f.last = id;
+                                   return f.serve;
+                               };
+                           },
+                           true);
+    pb::PathbRelayNode& rj = *j.relay;
+    w.connect(0, 1);
+    w.run();
+    for (int i = 0; i < 125; ++i) {  // 625 s, as catchjoin
+        h.now += 5;
+        rj.tick();
+        w.run();
+    }
+    const bool offered = ok && !h[j.node].caught_up() && rj.stats().catchup_join_offers.load() == 1
+                         && h[j.node].joiner().queue().size() == 1;
+    const std::optional<pb::JoinStep> s1 = rj.join_step();
+    w.run();
+    const pb::AttemptReport* r1 = s1 && s1->report ? &*s1->report : nullptr;
+    const bool ns = r1 != nullptr && r1->end == pb::AttemptEnd::NotServed;
+    const std::size_t ready = h[j.node].joiner().queue().ready();
+    const bool shut = !rj.join_gate_open();
+    std::printf("  md_join %d: offered %d; end NotServed %d; row %d; fetches %d; ready %zu; gate shut %d\n",
+                static_cast<int>(k), offered ? 1 : 0, ns ? 1 : 0, r1 ? static_cast<int>(r1->row) : -1, f.calls, ready,
+                shut ? 1 : 0);
+    if (k == MdJoinCase::PathNotServed) {
+        check(offered && ns && r1->row == pb::RowId::R8 && r1->missing == pb::Missing::MissingBlock && f.calls == 1
+                      && f.last == row && ready == 1 && shut,
+              "mdcatch (i): a span carrier whose median row is not held (a path): the span replay DEFERs at R8 on that "
+              "row, one fetch_context, not served -> NotServed with no wait (ready 1), the join gate shut");
+        hidden.erase(row);
+        f.serve = true;
+        rj.on_monero_tip();
+        w.run();
+        for (int i = 0; i < 60 && h[j.node].tree().best().id != h[a.node].tree().best().id; ++i) {
+            h.now += 5;
+            rj.tick();
+            w.run();
+            (void)rj.join_step();
+            w.run();
+        }
+        for (int i = 0; i < 3; ++i) {
+            h.now += 1;
+            rj.tick();
+            w.run();
+        }
+        check(h[j.node].tree().best().id == h[a.node].tree().best().id && h[j.node].caught_up()
+                      && rj.stats().strikes.load() == 0 && rj.stats().bans.load() == 0,
+              "mdcatch (i): the row held and served: J reaches A's tip, caught up; no token");
+        return;
+    }
+    if (k == MdJoinCase::PathServedHidden) {
+        check(offered && ns && r1->unresolved_pr == std::optional<pb::Hash32>(row)
+                      && r1->unresolved_cause == pb::Missing::MissingBlock && f.calls == 1 && f.last == row && ready == 0,
+              "mdspan (path): the row's fetch served and the same DEFER again: NotServed waiting on (MissingBlock, row), "
+              "ready 0, one fetch_context");
+        return;
+    }
+    if (k == MdJoinCase::BelowKeptInWindow) {
+        check(offered && ns && r1->row == pb::RowId::R10 && r1->missing == pb::Missing::MissingBlock && f.calls == 1
+                      && f.last == row && ready == 1 && shut,
+              "mdcatch (ii): the row below the oldest kept main row, inside P_t's window: master's R10 DEFER on that row "
+              "(MissingBlock), one fetch_context, NotServed with no wait (ready 1), the join gate shut");
+        for (int i = 0; i < 200 && !rj.join_gate_open(); ++i) {
+            h.now += 5;
+            rj.tick();
+            w.run();
+        }
+        const std::optional<pb::JoinStep> s2 = rj.join_step();
+        w.run();
+        // the later end is printed as observed; it is not decided here
+        std::printf("  mdcatch (ii): the attempt after the gate opened: end %d, row %d, fetches %d, ready %zu\n",
+                    s2 && s2->report ? static_cast<int>(s2->report->end) : -1,
+                    s2 && s2->report ? static_cast<int>(s2->report->row) : -1, f.calls,
+                    h[j.node].joiner().queue().ready());
+        return;
+    }
+    check(offered && ns && r1->row == pb::RowId::R8 && r1->missing == pb::Missing::RowBelowKept && f.calls == 1
+                  && f.last == row && ready == 1 && shut && r1->strike == 0,
+          "mdspan (no path): every rule passes and the median row lies below the oldest kept main row: R8, RowBelowKept, "
+          "one fetch_context, NotServed with no wait (ready 1), the join gate shut, strike 0");
+    for (int i = 0; i < 200 && !rj.join_gate_open(); ++i) {
+        h.now += 5;
+        rj.tick();
+        w.run();
+    }
+    const std::optional<pb::JoinStep> s2 = rj.join_step();
+    w.run();
+    const bool same = s2 && s2->report && s2->report->end == pb::AttemptEnd::NotServed
+                      && s2->report->missing == pb::Missing::RowBelowKept && f.calls == 2
+                      && h[j.node].joiner().queue().ready() == 1;
+    j.links->disconnect(w.id(j.node, a.node));
+    w.run();
+    check(same && h[j.node].joiner().queue().size() == 0 && rj.stats().strikes.load() == 0 && rj.stats().bans.load() == 0,
+          "mdspan (no path): a second attempt the same (no counter); no token; the server disconnected -> the pair leaves");
+}
+void mdcatch() {
+    md_join(MdJoinCase::PathNotServed);
+    md_join(MdJoinCase::BelowKeptInWindow);
+}
+void mdspan() {
+    md_join(MdJoinCase::BelowKept);
+    md_join(MdJoinCase::PathServedHidden);
+}
+
+// mdcopy: copies of an object B already holds, while a median row of its P_r is not held. B is fed A's frames by its
+// node calls (no wire between them). (a) c placed while the row is held, the row then hidden from every view, c
+// offered again: the write's Duplicate, verdict AdmitCarrier, nothing parked. (b) the row hidden when a first copy is
+// admitted, then held; a second copy placed; the first copy then completed: the same Duplicate end. (c) a receipt
+// pending while the row is held, the row then hidden, the same body offered again: AdmitPending, NodeAction::None, the
+// pending set unchanged, nothing parked. The relay's index and wants are not read: node calls do not reach them.
+void md_copy(char k) {
+    const KatNet net;
+    std::set<pb::Hash32> hidden;
+    MedianRows hrows(net.rows, hidden);
+    const pb::FollowerBranchView hview(hrows);
+    Harness h(net);
+    FakeWire w;
+    KatRelay a = kat_relay(h, w, table0(net), true);
+    KatRelay b = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, median_io(hview, hrows));
+    bool ok = true;
+    h.tick_monero();
+    for (std::uint32_t i = 0; i < 2; ++i) ok = ok && mine_on(h, w, a.node, i, 3000 + i);
+    const std::uint64_t x = h.mon_tip;  // P_t of position 3
+    const pb::Hash32 row = mon_block(x + 1);
+    h.tick_monero(2);
+    const std::optional<pb::PathbJob> ju = h.job(a.node, 3, 3020);
+    ok = ok && ju && mine_on(h, w, a.node, 2, 3010);
+    std::vector<std::vector<std::uint8_t>> frames;
+    for (std::uint64_t pos = 1; pos <= 3 && ok; ++pos) {
+        const std::optional<pb::Hash32> id = h[a.node].store().best_at(pos);
+        const pb::CarrierBodyV3* body = id ? h[a.node].bodies().get(*id) : nullptr;
+        ok = body != nullptr && body->own.blob.prev_id == mon_block(pos == 3 ? x + 2 : x);
+        if (ok) frames.push_back(*pb::encode_fc_carrier(0, *body, 16));
+    }
+    pb::PathbNode& nb = h[b.node];
+    for (std::size_t i = 0; i < 2 && ok; ++i) ok = nb.on_carrier(0, frames[i]).action == pb::NodeAction::Placed;
+    if (!ok) {
+        check(false, std::string("mdcopy (") + k + "): setup (A's chain, B on positions 1 and 2)");
+        return;
+    }
+    const pb::Hash32 cid = h[a.node].tree().best().id;
+    if (k == 'a' || k == 'c') ok = nb.on_carrier(0, frames[2]).action == pb::NodeAction::Placed;
+    pb::ReceiptBodyV3 ub = ju->body;
+    ub.blob.nonce = 3020;
+    const pb::Hash32 uid = pb::receipt_id(ub);
+    const std::vector<std::uint8_t> uframe = *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{ub}, pb::kRuledLaneParams);
+    if (k == 'c') {
+        ok = ok && h[a.node].on_own_share(*ju, 3020, pb::Hash32{}).action == pb::NodeAction::Pending;
+        const std::vector<pb::NodeEventResult> r0 = nb.on_receipts(0, uframe);
+        ok = ok && r0.size() == 1 && r0[0].action == pb::NodeAction::Pending && nb.pending().holds(uid);
+    }
+    const std::size_t deferred0 = nb.deferred().size(), pending0 = nb.pending().size();
+    hidden.insert(row);
+    bool end = false;
+    if (k == 'a') {
+        const pb::NodeEventResult r = nb.on_carrier(0, frames[2]);
+        end = r.action == pb::NodeAction::Verdict && r.write == std::optional<pb::WriteOutcome>(pb::WriteOutcome::Duplicate)
+              && r.admit.verdict == pb::AdmitVerdict::AdmitCarrier;
+    } else if (k == 'b') {
+        pb::PathbNode::CarrierTicket t = nb.begin_carrier(0, frames[2]);
+        hidden.erase(row);
+        ok = ok && nb.on_carrier(0, frames[2]).action == pb::NodeAction::Placed && nb.tree().find(cid) != nullptr;
+        const pb::NodeEventResult r = nb.complete_carrier(std::move(t));
+        end = r.action == pb::NodeAction::Verdict && r.write == std::optional<pb::WriteOutcome>(pb::WriteOutcome::Duplicate)
+              && r.admit.verdict == pb::AdmitVerdict::AdmitCarrier;
+    } else {
+        const std::vector<pb::NodeEventResult> rs = nb.on_receipts(0, uframe);
+        end = rs.size() == 1 && rs[0].admit.verdict == pb::AdmitVerdict::AdmitPending && rs[0].action == pb::NodeAction::None
+              && nb.pending().size() == pending0 && nb.pending().holds(uid);
+    }
+    const bool still = nb.deferred().size() == deferred0 && nb.tree().find(cid) != nullptr;
+    std::printf("  mdcopy (%c): setup %d; end %d; nothing parked %d\n", k, ok ? 1 : 0, end ? 1 : 0, still ? 1 : 0);
+    check(ok && end && still,
+          std::string("mdcopy (") + k
+                  + (k == 'c' ? "): a pending receipt offered again with its median row not held: AdmitPending, no action, "
+                                "the pending set unchanged; nothing parked"
+                              : "): a copy of a carrier the tree holds, its median row not held: verdict AdmitCarrier, the "
+                                "write's Duplicate; nothing parked"));
+}
+void mdcopy() {
+    md_copy('a');
+    md_copy('b');
+    md_copy('c');
+}
+
+// ---------------------------------------------------------------------------
+// The own share and the pending set with a median row of a P_r not held (the kept median60, the own-share row, the
+// fix row, the marks). A mines the chain and holds every row; B, the node under test, resolves P_r on rows with some
+// blocks hidden (median_io). Both are harness nodes with no relay: a context ask is the relay's and follows only a
+// Parked end, so «zero context asks» is read on B as no Parked end and the deferred store's size unchanged. The
+// harness's Monero tip stands for the tip wrapper of these placements: io.monero_tip reads it, and make_template is
+// its one reader in the node. Placement: A's positions 1 and 2 on P_r = x (P_t of the next carrier).
+struct CSnap {
+    std::size_t pending = 0;
+    std::size_t deferred = 0;
+    std::uint64_t own = 0;
+    std::uint64_t applied = 0;
+};
+struct CRig {
+    const KatNet net;
+    std::set<pb::Hash32> hidden;
+    MedianRows rows{net.rows, hidden};
+    const pb::FollowerBranchView view{rows};
+    bool master_fold = false;  // B's resolve folds as master's: no missing-median-row field (median60 stays empty)
+    std::optional<pb::Hash32> no_seed;  // B's io.seed_of answers none for this P_r (unset: the harness's answer)
+    std::size_t seed_denied = 0;        // the reads so answered
+    std::optional<pb::Hash32> bad_from_second;  // B's resolve answers BadServed for this P_r from its second read on
+    std::size_t bad_reads = 0;                  // the reads of that P_r since it was set
+    Harness h{net};
+    std::size_t a = 0;
+    std::size_t b = 0;
+    std::size_t t = 0;  // `twin`: a third node that holds every row and takes the same chain
+    std::uint64_t x = 0;
+    bool ok = true;
+    std::optional<pb::ReceiptBodyV3> m0;  // `early`: A's body at tip position 1 on P_r = x (not submitted)
+    explicit CRig(std::uint64_t cap = 0, bool twin = false, bool early = false) {
+        h.pending_cap = cap;
+        a = h.add(table0(net), true);
+        b = h.nodes.size();
+        pb::PathbNodeIo io = h.io(b);
+        median_io(view, rows)(io);
+        io.resolve_pr = [this, inner = io.resolve_pr](const pb::Hash32& p_r) {
+            pb::PrInfo p = inner(p_r);
+            if (master_fold) p.median_missing.reset();
+            if (bad_from_second && p_r == *bad_from_second && ++bad_reads >= 2) {
+                p = pb::PrInfo{};
+                p.status = pb::PrInfo::Status::BadServed;
+            }
+            return p;
+        };
+        io.seed_of = [this, inner = io.seed_of](const pb::Hash32& p_r) -> std::optional<pb::Hash32> {
+            if (no_seed && p_r == *no_seed) {
+                ++seed_denied;
+                return std::nullopt;
+            }
+            return inner ? inner(p_r) : std::nullopt;
+        };
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(table0(net), true), std::move(io), nullptr));
+        if (twin) t = h.add(table0(net), true);
+        h.tick_monero();
+        for (std::uint32_t i = 0; i < 2; ++i) {
+            ok = ok && h.mine(a, 1, 4000 + i).action == pb::NodeAction::Placed;
+            if (early && i == 0) m0 = body_on(a, 7, 4050);
+        }
+        x = h.mon_tip;
+        ok = ok && B().tree().best().id == A().tree().best().id && B().tree().best().pos == 2;
+        if (twin) ok = ok && h[t].tree().best().id == A().tree().best().id;
+    }
+    pb::PathbNode& A() { return h[a]; }
+    pb::PathbNode& B() { return h[b]; }
+    CSnap snap() {
+        return CSnap{B().pending().size(), B().deferred().size(), B().demoted_counts().own, B().kept_median_applied()};
+    }
+    // A body of `node`'s job on its current template, with `nonce` (the share is not submitted).
+    pb::ReceiptBodyV3 body_on(std::size_t node, std::size_t payee, std::uint32_t nonce) {
+        const std::optional<pb::PathbJob> j = h.job(node, payee, nonce);
+        ok = ok && j.has_value();
+        pb::ReceiptBodyV3 r = j ? j->body : pb::ReceiptBodyV3{};
+        r.blob.nonce = nonce;
+        return r;
+    }
+    // A peer's receipt offered to B (as in mdcopy's pending receipt): its end at B.
+    pb::NodeAction offer(const pb::ReceiptBodyV3& r) {
+        const std::vector<pb::NodeEventResult> rs =
+                B().on_receipts(a, *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{r}, pb::kRuledLaneParams));
+        return rs.size() == 1 ? rs[0].action : pb::NodeAction::None;
+    }
+    // An entry with no kept median60 and no mark, in the fields the re-pend's add writes, added to B's
+    // pending set by the KAT (not reached through a switch).
+    bool add_nc1(const pb::ReceiptBodyV3& r) {
+        const std::optional<std::uint64_t> o = B().receipt_origin(r);
+        const pb::CarrierNode* t = B().tree().find(r.side.tip);
+        if (!o || t == nullptr) return false;
+        const pb::Hash32 id = pb::receipt_id(r);
+        pb::PathbNodeTestAccess::add_pending(B(), pb::PendingReceipt{id, r, *o, t->pos, 0});
+        const pb::PendingReceipt* e = B().pending().get(id);
+        return e != nullptr && !e->median60_kept && !e->marked;
+    }
+};
+// The median row B's resolve reports for P_r (none: every row of its 60 held), through the same resolve B's io runs.
+std::optional<pb::MedianMissing> md_missing_of(CRig& g, const pb::Hash32& p_r) {
+    pb::PathbNodeIo io{};
+    median_io(g.view, g.rows)(io);
+    return io.resolve_pr(p_r).median_missing;
+}
+pb::ReceiptBodyV3 own_body(const pb::PathbJob& j, std::uint32_t nonce) {
+    pb::ReceiptBodyV3 r = j.body;
+    r.blob.nonce = nonce;
+    return r;
+}
+std::size_t carries(const pb::PathbJob& j, const pb::Hash32& id) {
+    std::size_t n = 0;
+    for (const pb::ReceiptBodyV3& r : j.carried) n += pb::receipt_id(r) == id ? 1 : 0;
+    return n;
+}
+// FB_RECEIPTS frames queued from `from` (not yet delivered) that carry body r; with two nodes one flood is one frame.
+std::size_t floods_of(const Harness& h, std::size_t from, const pb::ReceiptBodyV3& r) {
+    std::vector<std::uint8_t> bytes;
+    pb::encode_receipt_body_v3(r, bytes);
+    std::size_t n = 0;
+    for (const Msg& m : h.q)
+        if (m.from == from && !m.frame.empty() && m.frame[0] == pb::kOpFbReceipts
+            && std::search(m.frame.begin(), m.frame.end(), bytes.begin(), bytes.end()) != m.frame.end())
+            ++n;
+    return n;
+}
+bool placed_best(pb::PathbNode& n, const pb::Hash32& id) {
+    const pb::LaneView v = n.store().view_at(n.tree().best().id);
+    return v.ok() && v.placed_open(id);
+}
+long long dl(std::uint64_t now, std::uint64_t before) { return static_cast<long long>(now) - static_cast<long long>(before); }
+
+// mdfixrow (r holds no kept median60): r, A's receipt on P_r = x + 2 at tip position 2,
+// is pending at B with no kept value; the row x + 1 (r's P_r's parent, above P_t) hidden from every view; a list tick at
+// the best tip with the template on P_r = P_t (the Monero tip at x); an own share on that tick's job. The build leaves r
+// out (a median row of its P_r not held, no kept value): the set holds no id of r; r stays pending, the set's size
+// unchanged; read: the own share's result and the deferred store.
+void mdfixrow() {
+    CRig g;
+    g.h.mon_tip = g.x + 2;
+    const pb::ReceiptBodyV3 r = g.body_on(g.a, 3, 4100);
+    const pb::Hash32 rid = pb::receipt_id(r);
+    bool ok = g.ok && g.add_nc1(r);
+    g.h.mon_tip = g.x;
+    g.hidden.insert(mon_block(g.x + 1));
+    const CSnap s0 = g.snap();
+    const std::optional<pb::PathbJob> j = g.h.job(g.b, 5, 4110);
+    ok = ok && j && j->body.blob.prev_id == mon_block(g.x);
+    const std::size_t in_set = j ? carries(*j, rid) : 1;
+    const pb::NodeEventResult res = j ? g.B().on_own_share(*j, 4110, pb::Hash32{}) : pb::NodeEventResult{};
+    const pb::Hash32 own = j ? pb::receipt_id(own_body(*j, 4110)) : pb::Hash32{};
+    const CSnap s1 = g.snap();
+    std::printf("  mdfixrow: setup %d; ids of r in the tick's set %zu; own share action %d, in the tree %d; r pending %d; "
+                "pending %+lld; deferred %+lld\n",
+                ok ? 1 : 0, in_set, static_cast<int>(res.action), g.B().tree().find(own) != nullptr ? 1 : 0,
+                g.B().pending().holds(rid) ? 1 : 0, dl(s1.pending, s0.pending), dl(s1.deferred, s0.deferred));
+    check(ok && in_set == 0 && res.action == pb::NodeAction::Placed && g.B().tree().find(own) != nullptr
+                  && g.B().pending().holds(rid) && s1.pending == s0.pending && s1.deferred == s0.deferred,
+          "mdfixrow: a pending receipt with no kept median60 whose median row is not held: the list leaves it out, it stays "
+          "pending; the own share's result and the deferred store");
+}
+
+// The steps to the own-share row (r holds no kept median60 and the tick takes it):
+// r pending at B with no kept value; a list tick while r's rows are held (the set holds r); the row x + 1 hidden from
+// every view; an own share on that tick's job. `kind`: 'm' the median row; 'p' r's P_r itself not held, the
+// carried body's row-19 DEFER; 'o' the own body's P_r not held, a DEFER with body 0. For 'p' and
+// 'o' r is a peer's receipt admitted while its rows are held (it keeps a value; the DEFER is not the median's).
+// `seedless`: from the job on, B's io.seed_of answers none for the own body's P_r. `bad_second`: from the job on, B's
+// resolve answers BadServed for the own body's P_r from its second read on.
+struct OwnRowOut {
+    bool ok = false;
+    pb::NodeEventResult res;
+    pb::Hash32 own{};
+    pb::Hash32 rid{};
+    CSnap s0;
+    CSnap s1;
+    std::size_t floods = 0;
+    std::optional<pb::PathbJob> job;
+};
+OwnRowOut own_row_steps(CRig& g, char kind, std::uint32_t n0, bool seedless = false, bool bad_second = false) {
+    OwnRowOut o;
+    g.h.mon_tip = g.x + 2;
+    const pb::ReceiptBodyV3 r = g.body_on(g.a, 3, n0);
+    o.rid = pb::receipt_id(r);
+    o.ok = g.ok && (kind == 'm' ? g.add_nc1(r) : g.offer(r) == pb::NodeAction::Pending);
+    g.h.mon_tip = g.x;
+    const std::optional<pb::PathbJob> j = g.h.job(g.b, 5, n0 + 10);
+    o.ok = o.ok && j && carries(*j, o.rid) == 1 && j->body.blob.prev_id == mon_block(g.x);
+    if (!o.ok) return o;
+    g.hidden.insert(mon_block(kind == 'm' ? g.x + 1 : kind == 'p' ? g.x + 2 : g.x));
+    if (seedless) g.no_seed = j->body.blob.prev_id;
+    if (bad_second) {
+        g.bad_from_second = j->body.blob.prev_id;
+        g.bad_reads = 0;
+    }
+    o.job = j;
+    const pb::ReceiptBodyV3 ob = own_body(*j, n0 + 10);
+    o.own = pb::receipt_id(ob);
+    o.s0 = g.snap();
+    const std::size_t f0 = floods_of(g.h, g.b, ob);
+    o.res = g.B().on_own_share(*j, n0 + 10, pb::Hash32{});
+    o.s1 = g.snap();
+    o.floods = floods_of(g.h, g.b, ob) - f0;
+    return o;
+}
+void print_own_row(const char* tag, CRig& g, const OwnRowOut& o) {
+    std::printf("  %s: setup %d; action %d (verdict %d, body %zu); own pending %d, in the tree %d; pending %+lld; "
+                "deferred %+lld; demoted own %+lld; floods of the own id %zu; r pending %d\n",
+                tag, o.ok ? 1 : 0, static_cast<int>(o.res.action), static_cast<int>(o.res.admit.verdict), o.res.admit.body,
+                g.B().pending().holds(o.own) ? 1 : 0, g.B().tree().find(o.own) != nullptr ? 1 : 0,
+                dl(o.s1.pending, o.s0.pending), dl(o.s1.deferred, o.s0.deferred), dl(o.s1.own, o.s0.own), o.floods,
+                g.B().pending().holds(o.rid) ? 1 : 0);
+}
+// The own-share row's green (kinds 'm' and 'p'): the result, the pending set, the deferred store, the tree, demoted own,
+// the floods of the own id and r, as below.
+bool own_row_green(CRig& g, const OwnRowOut& o) {
+    return o.ok && o.res.action == pb::NodeAction::Pending && g.B().pending().holds(o.own)
+           && o.s1.pending == o.s0.pending + 1 && o.s1.deferred == o.s0.deferred && g.B().tree().find(o.own) == nullptr
+           && o.s1.own == o.s0.own + 1 && o.floods == 1 && g.B().pending().holds(o.rid);
+}
+// mdownrow: 'm' (the own carrier's median DEFER on the carried r), 'p' (a carried body's row-19 DEFER of a master
+// cause), 'o' (the own body's DEFER with body 0). Read: the result, the pending set, the deferred store, demoted own and
+// the floods of the own id.
+void mdownrow() {
+    {
+        CRig g;
+        const OwnRowOut o = own_row_steps(g, 'm', 4200);
+        print_own_row("mdownrow (m)", g, o);
+        check(own_row_green(g, o),
+              "mdownrow (m): the own carrier DEFERs on a carried receipt whose median row is not held: the result, the "
+              "pending set, demoted own, the floods of the own id, the deferred store and the receipt");
+    }
+    {
+        CRig g;
+        const OwnRowOut o = own_row_steps(g, 'p', 4300);
+        print_own_row("mdownrow (p)", g, o);
+        check(own_row_green(g, o),
+              "mdownrow (p): the own carrier DEFERs on a carried receipt whose P_r is not held (row 19, no claim "
+              "flag): the result, the pending set, demoted own, the floods of the own id, the deferred store and the receipt");
+    }
+    {
+        CRig g;
+        const OwnRowOut o = own_row_steps(g, 'o', 4400);
+        print_own_row("mdownrow (o)", g, o);
+        check(o.ok && o.res.action == pb::NodeAction::Parked && o.res.admit.body == 0
+                      && o.s1.deferred == o.s0.deferred + 1 && o.s1.pending == o.s0.pending && o.s1.own == o.s0.own,
+              "mdownrow (o): the own body's own DEFER (body 0): the result, the deferred store, the pending set and demoted own");
+    }
+}
+
+// The digests n's deferred store holds now that `before` does not.
+std::vector<pb::Hash32> new_digests(const pb::PathbNode& n, const std::vector<pb::Hash32>& before) {
+    std::vector<pb::Hash32> out;
+    for (const pb::Hash32& d : n.deferred().digests())
+        if (std::find(before.begin(), before.end(), d) == before.end()) out.push_back(d);
+    return out;
+}
+// The frame of an own share on job j with `nonce`, encoded as the node encodes it.
+std::optional<std::vector<std::uint8_t>> own_frame_of(const pb::PathbNode& n, const pb::PathbJob& j, std::uint32_t nonce) {
+    pb::CarrierBodyV3 c;
+    c.own = own_body(j, nonce);
+    c.carried = j.carried;
+    return pb::encode_fc_carrier(n.config().identity.chain_id, c, n.config().p.r_max);
+}
+// A frame taken from the deferred store, run again as the relay's re-run runs it.
+pb::NodeEventResult rerun_parked(pb::PathbNode& n, const pb::ParkedFrame& f) {
+    return n.complete_carrier(n.begin_carrier(f.peer, f.frame, true, f.solicited, {}, f.src, f.key_fails));
+}
+
+// mdownfall: kind 'p' with `seedless` (B's io.seed_of answers none for the own body's P_r from the job on).
+// (a) Read: the call's result (action, verdict, row, body, cause), the deferred store's digests and a stored frame's
+// fields and bytes, the pending set, the demoted count, the watch list and the floods of the own id.
+// (b) Then the seed and r's P_r held again: (b1) a list tick and a re-walk take; (b2) a stored frame taken from the store
+// and run again as the relay's re-run runs it. (c) As (a), then a stored frame taken and run again with r's P_r still
+// not held (the seed held). (v) Kind 'p' with `bad_second`: the call's result, the deferred store's digests and
+// demoted own.
+void mdownfall() {
+    {
+        CRig g;
+        const std::size_t watch0 = g.B().demoted_watch_size();
+        const std::vector<pb::Hash32> d0 = g.B().deferred().digests();
+        const OwnRowOut o = own_row_steps(g, 'p', 4500, true);
+        print_own_row("mdownfall (a)", g, o);
+        const std::vector<pb::Hash32> fresh = new_digests(g.B(), d0);
+        const pb::ParkedFrame* pf = fresh.size() == 1 ? g.B().deferred().get(fresh[0]) : nullptr;
+        const std::optional<std::vector<std::uint8_t>> of = o.job ? own_frame_of(g.B(), *o.job, 4510) : std::nullopt;
+        const bool frame_ok = pf != nullptr && pf->peer == pb::PathbNode::kOwnPeer && pf->id == o.own
+                              && pf->cause == pb::Missing::MoneroBlock && !pf->claim_based && !pf->solicited && pf->src == 0
+                              && pf->key_fails == 0 && of.has_value() && pf->frame == *of;
+        const bool end_ok = o.res.action == pb::NodeAction::Parked && o.res.admit.verdict == pb::AdmitVerdict::Defer
+                            && o.res.admit.body == 1 && o.res.admit.row == pb::RowId::R19
+                            && o.res.admit.missing == pb::Missing::MoneroBlock;
+        std::printf("  mdownfall (a): seed reads answered none %zu; row %d, cause %d; new digests %zu; a stored frame's "
+                    "fields and bytes %d; watch %+lld\n",
+                    g.seed_denied, static_cast<int>(o.res.admit.row),
+                    o.res.admit.missing ? static_cast<int>(*o.res.admit.missing) : -1, fresh.size(), frame_ok ? 1 : 0,
+                    dl(g.B().demoted_watch_size(), watch0));
+        check(o.ok && g.seed_denied >= 1 && end_ok && o.s1.deferred == o.s0.deferred + 1 && fresh.size() == 1 && frame_ok
+                      && o.s1.pending == o.s0.pending && !g.B().pending().holds(o.own) && g.B().pending().holds(o.rid)
+                      && o.s1.own == o.s0.own && g.B().demoted_watch_size() == watch0 && o.floods == 0,
+              "mdownfall (a): the result's action, verdict, row, body and cause; the deferred store and a stored frame's "
+              "fields and bytes; the pending set, demoted own, the watch list and the floods of the own id");
+        // (b)
+        g.no_seed.reset();
+        g.hidden.erase(mon_block(g.x + 2));
+        const CSnap sa = g.snap();
+        (void)g.h.job(g.b, 5, 4520);  // a list tick
+        const std::size_t rewalked = g.B().take_rewalk_frames().size();
+        const bool held = fresh.size() == 1 && g.B().deferred().holds(fresh[0]) && g.B().deferred().size() == sa.deferred;
+        std::printf("  mdownfall (b1): re-walk frames %zu; a stored frame held, the store's size equal %d\n", rewalked,
+                    held ? 1 : 0);
+        check(o.ok && rewalked == 0 && held,
+              "mdownfall (b1): after a list tick and a re-walk take: the re-walk frames and the deferred store");
+        const std::optional<pb::ParkedFrame> f = fresh.size() == 1 ? g.B().take_parked(fresh[0]) : std::nullopt;
+        const pb::ReceiptBodyV3 ob = o.job ? own_body(*o.job, 4510) : pb::ReceiptBodyV3{};
+        const std::size_t fl0 = floods_of(g.h, g.b, ob);
+        const pb::NodeEventResult rr = f ? rerun_parked(g.B(), *f) : pb::NodeEventResult{};
+        const CSnap sb = g.snap();
+        const std::size_t fl = floods_of(g.h, g.b, ob) - fl0;
+        std::printf("  mdownfall (b2): action %d; own in the tree %d; deferred %+lld; pending %+lld; r pending %d; demoted own "
+                    "%+lld; receipt floods of the own id %zu\n",
+                    static_cast<int>(rr.action), g.B().tree().find(o.own) != nullptr ? 1 : 0, dl(sb.deferred, sa.deferred),
+                    dl(sb.pending, sa.pending), g.B().pending().holds(o.rid) ? 1 : 0, dl(sb.own, sa.own), fl);
+        check(o.ok && f.has_value() && rr.action == pb::NodeAction::Placed && g.B().tree().find(o.own) != nullptr
+                      && sb.deferred + 1 == sa.deferred && sb.pending + 1 == sa.pending && !g.B().pending().holds(o.rid)
+                      && sb.own == sa.own && fl == 0,
+              "mdownfall (b2): a stored frame taken and run again: action, the tree, the deferred and pending sizes, r, "
+              "demoted own and the receipt floods of the own id");
+    }
+    {
+        CRig g;
+        const std::vector<pb::Hash32> d0 = g.B().deferred().digests();
+        const OwnRowOut o = own_row_steps(g, 'p', 4600, true);
+        const std::vector<pb::Hash32> fresh = new_digests(g.B(), d0);
+        g.no_seed.reset();
+        const CSnap sa = g.snap();
+        const std::optional<pb::ParkedFrame> f = fresh.size() == 1 ? g.B().take_parked(fresh[0]) : std::nullopt;
+        const pb::NodeEventResult rr = f ? rerun_parked(g.B(), *f) : pb::NodeEventResult{};
+        const CSnap sc = g.snap();
+        std::printf("  mdownfall (c): new digests %zu; action %d (body %zu); deferred %+lld; pending %+lld; demoted own %+lld; "
+                    "own pending %d\n",
+                    fresh.size(), static_cast<int>(rr.action), rr.admit.body, dl(sc.deferred, sa.deferred),
+                    dl(sc.pending, sa.pending), dl(sc.own, sa.own), g.B().pending().holds(o.own) ? 1 : 0);
+        check(o.ok && fresh.size() == 1 && f.has_value() && rr.action == pb::NodeAction::Parked && rr.admit.body == 1
+                      && sc.deferred == sa.deferred && sc.pending == sa.pending && sc.own == sa.own
+                      && !g.B().pending().holds(o.own),
+              "mdownfall (c): a stored frame taken and run again with r's P_r not held: action, body, the deferred and "
+              "pending sizes, demoted own and the own id");
+    }
+    {
+        CRig g;
+        const std::vector<pb::Hash32> d0 = g.B().deferred().digests();
+        const OwnRowOut o = own_row_steps(g, 'p', 4700, false, true);
+        print_own_row("mdownfall (v)", g, o);
+        const std::vector<pb::Hash32> fresh = new_digests(g.B(), d0);
+        const bool end_ok = o.res.action == pb::NodeAction::Parked && o.res.admit.verdict == pb::AdmitVerdict::Defer
+                            && o.res.admit.body == 1 && o.res.admit.row == pb::RowId::R19
+                            && o.res.admit.missing == pb::Missing::MoneroBlock;
+        std::printf("  mdownfall (v): reads of the own P_r %zu; row %d, cause %d; new digests %zu\n", g.bad_reads,
+                    static_cast<int>(o.res.admit.row), o.res.admit.missing ? static_cast<int>(*o.res.admit.missing) : -1,
+                    fresh.size());
+        check(o.ok && g.bad_reads >= 2 && end_ok && fresh.size() == 1 && o.s1.deferred == o.s0.deferred + 1
+                      && o.s1.own == o.s0.own,
+              "mdownfall (v): the result's action, verdict, row, body and cause; the deferred store; demoted own");
+    }
+}
+
+// mdownrelay (a control of the relay's index): mdownfall (a)'s steps on a relay's node (r, A's receipt on P_r = x + 2,
+// pending at B while its rows are held; B's job on P_r = x carries r; r's P_r hidden; B's io.seed_of answers none for
+// the own body's P_r), the own share run through with_node as the main program runs it; then the seed and r's P_r held
+// again and a follower event. Read: the relay's index size, its key (Seed, own P_r), its re-run count and B's deferred
+// store.
+void mdownrelay() {
+    const KatNet net;
+    std::set<pb::Hash32> hidden;
+    const MedianRows hrows(net.rows, hidden);
+    const pb::FollowerBranchView hview(hrows);
+    std::optional<pb::Hash32> no_seed;
+    Harness h(net);
+    FakeWire w;
+    KatRelay a = kat_relay(h, w, table0(net), true);
+    KatRelay b = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, [&](pb::PathbNodeIo& io) {
+        median_io(hview, hrows)(io);
+        io.seed_of = [&no_seed, inner = io.seed_of](const pb::Hash32& p_r) -> std::optional<pb::Hash32> {
+            if (no_seed && p_r == *no_seed) return std::nullopt;
+            return inner ? inner(p_r) : std::nullopt;
+        };
+    });
+    w.connect(0, 1);
+    w.run();
+    bool ok = true;
+    h.tick_monero();
+    for (std::uint32_t i = 0; i < 2; ++i) ok = ok && mine_on(h, w, a.node, i, 4700 + i);
+    const std::uint64_t x = h.mon_tip;
+    pb::PathbRelayNode& rb = *b.relay;
+    h.mon_tip = x + 2;
+    const std::optional<pb::PathbJob> ja = h.job(a.node, 3, 4710);
+    pb::ReceiptBodyV3 r = ja ? ja->body : pb::ReceiptBodyV3{};
+    r.blob.nonce = 4710;
+    const pb::Hash32 rid = pb::receipt_id(r);
+    const std::vector<pb::NodeEventResult> rs = rb.with_node([&](pb::PathbNode& n) {
+        return n.on_receipts(a.node, *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{r}, pb::kRuledLaneParams));
+    });
+    ok = ok && ja && rs.size() == 1 && rs[0].action == pb::NodeAction::Pending;
+    h.mon_tip = x;
+    const std::optional<pb::PathbJob> j = h.job(b.node, 5, 4720);
+    ok = ok && j && carries(*j, rid) == 1 && j->body.blob.prev_id == mon_block(x);
+    const pb::Hash32 own_pr = j ? j->body.blob.prev_id : pb::Hash32{};
+    hidden.insert(mon_block(x + 2));
+    no_seed = own_pr;
+    const std::size_t idx0 = rb.parked_index_size(), seed0 = rb.parked_ctx_size(pb::Missing::Seed, own_pr);
+    const std::size_t mb0 = rb.parked_ctx_size(pb::Missing::MoneroBlock, mon_block(x + 2));
+    const std::size_t d0 = rb.with_node([](pb::PathbNode& n) { return n.deferred().size(); });
+    const pb::NodeEventResult res = j ? rb.with_node([&](pb::PathbNode& n) { return n.on_own_share(*j, 4730, pb::Hash32{}); })
+                                      : pb::NodeEventResult{};
+    const std::size_t d1 = rb.with_node([](pb::PathbNode& n) { return n.deferred().size(); });
+    const std::size_t idx1 = rb.parked_index_size(), seed1 = rb.parked_ctx_size(pb::Missing::Seed, own_pr);
+    const std::size_t mb1 = rb.parked_ctx_size(pb::Missing::MoneroBlock, mon_block(x + 2));
+    std::printf("  mdownrelay: setup %d; action %d (body %zu); deferred %+lld; index %+lld; (Seed, own P_r) %+lld; "
+                "(MoneroBlock, r's P_r) %+lld\n",
+                ok ? 1 : 0, static_cast<int>(res.action), res.admit.body, dl(d1, d0), dl(idx1, idx0), dl(seed1, seed0),
+                dl(mb1, mb0));
+    check(ok && res.action == pb::NodeAction::Parked && res.admit.body == 1 && d1 == d0 + 1 && idx1 == idx0
+                  && seed1 == seed0 && mb1 == mb0,
+          "mdownrelay: the own share through with_node: action, body, the deferred store, the relay's index size and "
+          "its (Seed, own P_r) and (MoneroBlock, r's P_r) keys");
+    no_seed.reset();
+    hidden.erase(mon_block(x + 2));
+    const std::uint64_t rr0 = rb.stats().parked_reruns.load();
+    rb.on_monero_tip();
+    w.run();
+    const std::uint64_t reruns = rb.stats().parked_reruns.load() - rr0;
+    const std::size_t d2 = rb.with_node([](pb::PathbNode& n) { return n.deferred().size(); });
+    std::printf("  mdownrelay: seed and row held, a follower event: re-runs %llu; deferred %+lld\n",
+                (unsigned long long)reruns, dl(d2, d1));
+    check(ok && reruns == 0 && d2 == d1,
+          "mdownrelay: the seed and r's P_r held and a follower event: the re-runs and the deferred store");
+}
+
+// The follower's rows with one id read held once after it is set and not held from the next read on (its weight
+// record still held); the oldest kept main row as MedianRows reads it.
+struct LeaveRows final : pb::IMoneroRows {
+    const pb::IMoneroRows& inner;
+    std::optional<pb::Hash32> id;
+    mutable std::size_t reads = 0;
+    explicit LeaveRows(const pb::IMoneroRows& i) : inner(i) {}
+    std::optional<pb::BranchBlock> block(const pb::Hash32& x) const override {
+        if (id && x == *id && reads++ >= 1) return std::nullopt;
+        return inner.block(x);
+    }
+    std::optional<pb::BranchBlock> block_at_or_below_anchor(std::uint64_t height) const override {
+        return inner.block_at_or_below_anchor(height);
+    }
+    std::optional<pb::RowWeights> weights(const pb::Hash32& x) const override { return inner.weights(x); }
+    pb::BranchBlock anchor() const override { return inner.anchor(); }
+    pb::Hash32 main_tip() const override { return inner.main_tip(); }
+    std::uint64_t oldest_kept_height() const override { return inner.anchor().height; }
+};
+
+// mdprleft: P_r read held by the resolve's first read and not held by the median walk's read of it (its weight record
+// held). (unit) resolve_pr_on_branch on such a P_r, beside a control with every read held. (frame) B's resolve of A's
+// carrier's P_r = x + 2 starts the leaving at its first read: B's relay index under (MoneroBlock, P_r) and
+// (RowBelowKept, P_r), its context wants, and A's carrier at B.
+void mdprleft() {
+    const KatNet net;
+    LeaveRows lrows(net.rows);
+    const pb::FollowerBranchView lview(lrows);
+    std::optional<pb::Hash32> arm;  // the next resolve of this P_r at B sets lrows.id
+    std::optional<pb::Hash32> armed;  // that P_r, kept after the first resolve
+    const pb::PathbNode* bn = nullptr;  // B
+    std::size_t stored0 = 0;     // B's deferred store's size at the arming
+    std::size_t first_reads = 0;  // B's resolves of the armed P_r while its deferred store's size is stored0
+    const auto resolve = [&lview, &lrows](const pb::Hash32& p_r) {
+        return pb::resolve_pr_on_branch(lview, lrows, p_r, [&lview](const pb::Hash32& id) -> std::optional<std::uint8_t> {
+            return lview.block(id) ? std::optional<std::uint8_t>(16) : std::nullopt;
+        });
+    };
+    // (unit)
+    const pb::Hash32 pu = mon_block(kPoolH + 4);
+    const pb::PrInfo held = resolve(pu);
+    lrows.id = pu;
+    lrows.reads = 0;
+    const pb::PrInfo left = resolve(pu);
+    lrows.id.reset();
+    const bool weights_held = lrows.weights(pu).has_value();
+    std::printf("  mdprleft (unit): control status %d, a missing row %d, weights held %d; leaving: status %d, a missing row "
+                "%d (h %llu, cause %d)\n",
+                static_cast<int>(held.status), held.median_missing ? 1 : 0, weights_held ? 1 : 0, static_cast<int>(left.status),
+                left.median_missing ? 1 : 0, left.median_missing ? (unsigned long long)left.median_missing->h : 0ULL,
+                left.median_missing ? static_cast<int>(left.median_missing->cause) : -1);
+    check(held.status == pb::PrInfo::Status::Held && !held.median_missing && weights_held
+                  && left.status == pb::PrInfo::Status::Missing && !left.median_missing,
+          "mdprleft (unit): P_r held at the resolve's first read and not at the walk's: status Missing, no missing row "
+          "(control, every read held: Held, no missing row)");
+    // (frame)
+    Harness h(net);
+    FakeWire w;
+    KatRelay a = kat_relay(h, w, table0(net), true);
+    KatRelay b = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, [&](pb::PathbNodeIo& io) {
+        io.monero = &lview;
+        io.resolve_pr = [&arm, &armed, &bn, &stored0, &first_reads, &lrows, &resolve](const pb::Hash32& p_r) {
+            if (armed && p_r == *armed && bn != nullptr && bn->deferred().size() == stored0) ++first_reads;
+            if (arm && p_r == *arm) {
+                lrows.id = p_r;
+                lrows.reads = 0;
+                arm.reset();
+            }
+            return resolve(p_r);
+        };
+    });
+    w.connect(0, 1);
+    w.run();
+    bool ok = true;
+    h.tick_monero();
+    for (std::uint32_t i = 0; i < 2; ++i) ok = ok && mine_on(h, w, a.node, i, 4800 + i);
+    const std::uint64_t x = h.mon_tip;
+    h.tick_monero(2);
+    const pb::Hash32 p_r = mon_block(x + 2);
+    pb::PathbRelayNode& rb = *b.relay;
+    const std::uint64_t wanted0 = rb.stats().ctx_wanted.load();
+    const std::size_t mb0 = rb.parked_ctx_size(pb::Missing::MoneroBlock, p_r);
+    const std::size_t bk0 = rb.parked_ctx_size(pb::Missing::RowBelowKept, p_r);
+    bn = &h[b.node];
+    stored0 = h[b.node].deferred().size();
+    armed = p_r;
+    arm = p_r;
+    ok = ok && mine_on(h, w, a.node, 2, 4810);
+    const pb::Hash32 cid = h[a.node].tree().best().id;
+    const bool started = !arm && lrows.id == std::optional<pb::Hash32>(p_r);
+    const std::size_t mb = rb.parked_ctx_size(pb::Missing::MoneroBlock, p_r) - mb0;
+    const std::size_t bk = rb.parked_ctx_size(pb::Missing::RowBelowKept, p_r) - bk0;
+    const std::uint64_t wanted = rb.stats().ctx_wanted.load() - wanted0;
+    const bool b_none = h[b.node].tree().find(cid) == nullptr;
+    std::printf("  mdprleft (frame): setup %d; leaving started at B's resolve %d; resolves of P_r before B stored a frame "
+                "%zu; indexed (MoneroBlock, P_r) %zu, (RowBelowKept, P_r) %zu; wants %llu; the carrier not at B %d\n",
+                ok ? 1 : 0, started ? 1 : 0, first_reads, mb, bk, (unsigned long long)wanted, b_none ? 1 : 0);
+    check(ok && started && first_reads == 1 && mb == 1 && bk == 0 && wanted == 1 && b_none,
+          "mdprleft (frame): A's carrier on such a P_r at B: indexed exactly once under (MoneroBlock, P_r), 0 under "
+          "(RowBelowKept, P_r); exactly one context want; not placed");
+}
+
+// mdkept (the kept median60 of the own share): B's template on P_r = x + 1 (P_t = x) while every row is held, its kept
+// median60 m and one job J1; then the lowest of P_r's 60 median rows (height x + 1 - 59) hidden from every view: P_r is
+// held with a median row missing. (a) An own share on J1: placed on m, the kept value applied once.
+// (b) The list no longer current at the share (a tick on P_r = P_t, a lower h): the own body's result on m, the pending
+// set and the floods. (c) After (b), the Monero tip at x + 2 (its 60 rows held): the tick's set and a second own
+// share. (d) After (a), a peer's carrier on J1's tip and P_r (it carries nothing): the median DEFER at
+// row 8 with the resolve's cause and row, parked; no kept value read for it; its row 10 hits the window cached for
+// J1's tip (no window computed, one hit). (d2) A twin's child of the own carrier on the same P_r, offered first
+// (parked, parent unknown) and released by the own carrier's placement inside the call: the kept value applied once
+// in that call. (e) A fixture job whose body's timestamp is one below m: row 8's STRIKE, not placed.
+void md_kept(char k) {
+    CRig g(0, k == 'D');  // (d2): with a twin of B that holds every row
+    const std::size_t t = g.t;
+    const std::string tag = std::string("mdkept (") + (k == 'D' ? std::string("d2") : std::string(1, k)) + ")";
+    g.h.mon_tip = g.x + 1;
+    const std::uint32_t n1 = 4500 + static_cast<std::uint32_t>(k);
+    std::optional<pb::PathbJob> j1 = g.h.job(g.b, 6, n1);
+    bool ok = g.ok && j1 && j1->body.blob.prev_id == mon_block(g.x + 1) && j1->median60_kept && j1->median60_kept->value;
+    if (!ok) {
+        check(false, tag + ": setup (B's template on P_r = x + 1 with a kept median60)");
+        return;
+    }
+    if (k == 'e') j1->body.blob.timestamp = *j1->median60_kept->value - 1;  // a fixture job (make_job keeps it at or above)
+    const pb::Hash32 own = pb::receipt_id(own_body(*j1, n1));
+    if (k == 'b' || k == 'c') {  // a tick on P_r = P_t at a lower h: no list stays current
+        g.h.mon_tip = g.x;
+        ok = ok && g.h.job(g.b, 6, n1 + 100).has_value() && g.B().carried_seq() != j1->carried_seq;
+    }
+    pb::Hash32 xid{};
+    std::vector<std::uint8_t> xframe;
+    if (k == 'D') {  // the twin places the own carrier (the bytes B will build) and mines X on it, on the same P_r
+        pb::CarrierBodyV3 cb;
+        cb.own = own_body(*j1, n1);
+        cb.carried = j1->carried;
+        const std::optional<std::vector<std::uint8_t>> f = pb::encode_fc_carrier(0, cb, pb::kRuledLaneParams.r_max);
+        ok = ok && f && g.h[t].on_carrier(g.b, *f).action == pb::NodeAction::Placed;
+        ok = ok && g.h.mine(t, 3, n1 + 200, false).action == pb::NodeAction::Placed;
+        xid = g.h[t].tree().best().id;
+        const pb::CarrierBodyV3* xb = g.h[t].bodies().get(xid);
+        ok = ok && xb != nullptr && xb->own.side.tip == own && xb->own.blob.prev_id == mon_block(g.x + 1);
+        if (xb != nullptr) xframe = *pb::encode_fc_carrier(0, *xb, pb::kRuledLaneParams.r_max);
+    }
+    g.hidden.insert(mon_block(g.x + 1 - 59));
+    if (k == 'D') ok = ok && g.B().on_carrier(t, xframe).action == pb::NodeAction::Parked && g.B().tree().find(xid) == nullptr;
+    const CSnap s0 = g.snap();
+    const std::size_t f0 = floods_of(g.h, g.b, own_body(*j1, n1));
+    const pb::NodeEventResult res = g.B().on_own_share(*j1, n1, pb::Hash32{});
+    const CSnap s1 = g.snap();
+    const std::size_t floods = floods_of(g.h, g.b, own_body(*j1, n1)) - f0;
+    std::printf("  %s: setup %d; action %d (verdict %d, row %d); own placed %d, pending %d; kept applied %+lld; pending "
+                "%+lld; deferred %+lld; demoted own %+lld; floods %zu\n",
+                tag.c_str(), ok ? 1 : 0, static_cast<int>(res.action), static_cast<int>(res.admit.verdict),
+                static_cast<int>(res.admit.row), g.B().tree().find(own) != nullptr ? 1 : 0, g.B().pending().holds(own) ? 1 : 0,
+                dl(s1.applied, s0.applied), dl(s1.pending, s0.pending), dl(s1.deferred, s0.deferred), dl(s1.own, s0.own), floods);
+    if (k == 'a' || k == 'd') {
+        check(ok && res.action == pb::NodeAction::Placed && g.B().tree().find(own) != nullptr && s1.applied == s0.applied + 1
+                      && s1.deferred == s0.deferred && s1.pending == s0.pending,
+              tag + ": an own share whose P_r misses a median row after its job was made: judged on the job's kept median60 "
+                    "(the result, the deferred store and the pending set)");
+    } else if (k == 'b' || k == 'c') {
+        check(ok && res.action == pb::NodeAction::Pending && g.B().pending().holds(own) && s1.pending == s0.pending + 1
+                      && s1.own == s0.own + 1 && floods == 1 && s1.deferred == s0.deferred,
+              tag + ": the same share on a list no longer current, on the kept median60: the result, the pending set, "
+                    "demoted own, the floods of the own id and the deferred store");
+    } else if (k == 'e') {
+        check(ok && res.admit.verdict == pb::AdmitVerdict::Strike && res.admit.row == pb::RowId::R8
+                      && g.B().tree().find(own) == nullptr,
+              tag + ": a job whose body's timestamp is one below its kept median60: the timestamp rule runs on the kept value, "
+                    "row 8's STRIKE, not placed");
+    } else {
+        std::printf("  %s: X in the tree %d\n", tag.c_str(), g.B().tree().find(xid) != nullptr ? 1 : 0);
+        check(ok && res.action == pb::NodeAction::Placed && g.B().tree().find(own) != nullptr && s1.applied == s0.applied + 1,
+              tag + ": a frame of another sender released inside the own share's call: the kept value applied exactly once "
+                    "in the call (the own body)");
+    }
+    if (k == 'c') {  // the next tick on P_r = x + 2 and a second own share
+        g.h.mon_tip = g.x + 2;
+        const std::optional<pb::PathbJob> j2 = g.h.job(g.b, 6, n1 + 300);
+        const std::size_t in_set = j2 ? carries(*j2, own) : 0;
+        const pb::NodeEventResult r2 = j2 ? g.B().on_own_share(*j2, n1 + 300, pb::Hash32{}) : pb::NodeEventResult{};
+        const bool placed = placed_best(g.B(), own);
+        std::printf("  %s: next tick: own id in the set %zu; second share action %d; first own id placed %d\n", tag.c_str(),
+                    in_set, static_cast<int>(r2.action), placed ? 1 : 0);
+        check(in_set == 1 && r2.action == pb::NodeAction::Placed && placed,
+              tag + ": the own receipt's kept median60: the next tick's set and a second own share's result on the best "
+                    "chain");
+    }
+    if (k == 'd') {  // a peer's carrier on J1's tip and the same P_r, its timestamp at or above the kept median60
+        const pb::NodeEventResult ra = g.h.mine(g.a, 2, n1 + 400, false);
+        const pb::Hash32 cid = g.A().tree().best().id;
+        const pb::CarrierBodyV3* cb = g.A().bodies().get(cid);
+        const bool shape = ra.action == pb::NodeAction::Placed && cb != nullptr && cb->own.side.tip == j1->tip
+                           && cb->own.blob.prev_id == mon_block(g.x + 1) && cb->own.blob.timestamp >= *j1->median60_kept->value
+                           && cb->carried.empty();
+        const std::optional<pb::MedianMissing> mm = md_missing_of(g, mon_block(g.x + 1));
+        const bool row_named = mm.has_value() && mm->id == mon_block(g.x + 1 - 59);
+        const CSnap p0 = g.snap();
+        const std::uint64_t wc0 = g.B().windows().computations(), wh0 = g.B().windows().hits();
+        const pb::NodeEventResult rp =
+                cb != nullptr ? g.B().on_carrier(g.a, *pb::encode_fc_carrier(0, *cb, pb::kRuledLaneParams.r_max)) : pb::NodeEventResult{};
+        const CSnap p1 = g.snap();
+        const long long wc = dl(g.B().windows().computations(), wc0), wh = dl(g.B().windows().hits(), wh0);
+        const bool defer_word = rp.admit.verdict == pb::AdmitVerdict::Defer && rp.admit.row == pb::RowId::R8
+                                && rp.admit.body == 0 && mm && rp.admit.missing == mm->cause && rp.admit.fetch == mm->id;
+        std::printf("  %s: peer's carrier: shape %d; action %d (verdict %d, row %d, body %zu, cause %d); resolve names the "
+                    "row %d; in the tree %d; deferred %+lld; kept applied %+lld; windows computed %+lld, hits %+lld\n",
+                    tag.c_str(), shape ? 1 : 0, static_cast<int>(rp.action), static_cast<int>(rp.admit.verdict),
+                    static_cast<int>(rp.admit.row), rp.admit.body,
+                    rp.admit.missing ? static_cast<int>(*rp.admit.missing) : -1, row_named ? 1 : 0,
+                    g.B().tree().find(cid) != nullptr ? 1 : 0, dl(p1.deferred, p0.deferred), dl(p1.applied, p0.applied), wc, wh);
+        check(shape && row_named && rp.action == pb::NodeAction::Parked && g.B().tree().find(cid) == nullptr
+                      && p1.deferred == p0.deferred + 1 && p1.applied == p0.applied && defer_word,
+              tag + ": a peer's carrier on the same P_r: the median DEFER at row 8 with the resolve's cause and row, parked "
+                    "(one more); no kept value read for it");
+        check(shape && wc == 0 && wh == 1,
+              tag + ": the peer's carrier's row 10 reads the window cached for J1's tip: no window computed, exactly one hit");
+    }
+}
+void mdkept() {
+    md_kept('a');
+    md_kept('b');
+    md_kept('c');
+    md_kept('d');
+    md_kept('D');
+    md_kept('e');
+}
+
+// mdmark: the own-share row's entry and its flag: the set at its cap and the own lists.
+// (a) .. (c): B's pending cap is c = 4 (a fixture value at most R_MAX, so the tick's list holds every eligible entry). m0,
+// A's receipt at tip position 1 on P_r = x, has the smallest key of the set (the own body's origin bin, an earlier tip
+// position). Master entries are A's receipts on P_r = x admitted by B while their rows are held; r holds no kept value
+// (as mdownrow). (a) c master entries (m0 and r among them), then the steps to the own share: the row's add at the full set
+// (the result, the set's entries, the floods). (b) c - 1 master entries, the own entry e added (size c), then one more
+// peer receipt: the set's entries. (c) The control: c - 1 master entries (m0 among them), an own share on a fixture job
+// whose list is no longer current (a master entry), then one more peer receipt: the set's entries.
+// ('g', no cap): after mdownrow's own share, a list tick and a second own share; then A's carrier on the new tip that
+// carries the own entry, at B.
+void md_mark(char k) {
+    constexpr std::uint64_t kCap = 4;
+    CRig g(k == 'g' ? 0 : kCap, false, true);
+    const std::string tag = std::string("mdmark (") + (k == 'g' ? std::string("g, no cap") : std::string("cap ") + k) + ")";
+    const std::uint32_t n0 = 4700 + 50 * static_cast<std::uint32_t>(k - 'a');
+    g.h.mon_tip = g.x + 2;
+    const pb::ReceiptBodyV3 r = g.body_on(g.a, 3, n0);
+    g.h.mon_tip = g.x;
+    std::vector<pb::ReceiptBodyV3> ms;  // master entries offered now; `later` after the own share
+    for (std::uint32_t i = 0; i < 3; ++i) ms.push_back(g.body_on(g.a, 4 + i, n0 + 1 + i));
+    const pb::ReceiptBodyV3 later = ms.back();
+    ms.pop_back();
+    const bool with_r = k != 'c';
+    bool ok = g.ok && g.m0.has_value() && (!with_r || g.add_nc1(r));
+    std::vector<pb::Hash32> master;
+    if (with_r) master.push_back(pb::receipt_id(r));
+    if (k != 'g') {
+        ok = ok && g.offer(*g.m0) == pb::NodeAction::Pending;
+        master.push_back(pb::receipt_id(*g.m0));
+        if (k == 'b') ms.pop_back();  // (a): r, m0 and two more (c); (b): r, m0 and one more; (c): m0 and two more
+        for (const pb::ReceiptBodyV3& m : ms) {
+            ok = ok && g.offer(m) == pb::NodeAction::Pending;
+            master.push_back(pb::receipt_id(m));
+        }
+        ok = ok && g.B().pending().size() == (k == 'a' ? kCap : kCap - 1);
+    }
+    const pb::ReceiptBodyV3 extra = k == 'c' ? g.body_on(g.a, 8, n0 + 9) : later;
+    std::optional<pb::PathbJob> j = g.h.job(g.b, 6, n0 + 10);
+    ok = ok && j && j->carried.size() == master.size() && (!with_r || carries(*j, pb::receipt_id(r)) == 1);
+    if (!ok) {
+        check(false, tag + ": setup (the entries and the tick's list)");
+        return;
+    }
+    if (with_r) g.hidden.insert(mon_block(g.x + 1));
+    if (k == 'c') j->carried_seq = j->carried_seq + 1;  // a fixture job: its list is not the current one
+    const pb::ReceiptBodyV3 ob = own_body(*j, n0 + 10);
+    const pb::Hash32 own = pb::receipt_id(ob), m0 = pb::receipt_id(*g.m0);
+    const CSnap s0 = g.snap();
+    const std::size_t f0 = floods_of(g.h, g.b, ob);
+    const pb::NodeEventResult res = g.B().on_own_share(*j, n0 + 10, pb::Hash32{});
+    const CSnap s1 = g.snap();
+    const std::size_t floods = floods_of(g.h, g.b, ob) - f0;
+    bool all_master = true;
+    for (const pb::Hash32& id : master) all_master = all_master && g.B().pending().holds(id);
+    std::printf("  %s: setup %d; action %d; size %zu; own held %d; m0 held %d; master ids held %d; floods %zu; deferred "
+                "%+lld\n",
+                tag.c_str(), ok ? 1 : 0, static_cast<int>(res.action), g.B().pending().size(),
+                g.B().pending().holds(own) ? 1 : 0, g.B().pending().holds(m0) ? 1 : 0, all_master ? 1 : 0, floods,
+                dl(s1.deferred, s0.deferred));
+    if (k == 'a') {
+        check(res.action == pb::NodeAction::None && g.B().pending().size() == kCap && all_master && floods == 0
+                      && s1.deferred == s0.deferred,
+              tag + ": the own-share row's add at a full set: the result, the set's size and entries, the floods of the own "
+                    "id and the deferred store");
+        return;
+    }
+    if (k == 'g') {
+        check(res.action == pb::NodeAction::Pending && g.B().pending().holds(own) && s1.pending == s0.pending + 1
+                      && floods == 1 && s1.deferred == s0.deferred && g.B().pending().holds(pb::receipt_id(r)),
+              tag + ": mdownrow's steps: the result, the pending set, the floods of the own id and the deferred store");
+        const std::optional<pb::PathbJob> j2 = g.h.job(g.b, 6, n0 + 20);
+        const std::size_t e_in = j2 ? carries(*j2, own) : 1, r_in = j2 ? carries(*j2, pb::receipt_id(r)) : 1;
+        const pb::NodeEventResult r2 = j2 ? g.B().on_own_share(*j2, n0 + 20, pb::Hash32{}) : pb::NodeEventResult{};
+        std::printf("  %s: next tick: own ids %zu, ids of r %zu; second share action %d; own id pending %d\n", tag.c_str(),
+                    e_in, r_in, static_cast<int>(r2.action), g.B().pending().holds(own) ? 1 : 0);
+        check(e_in == 0 && r_in == 0 && r2.action == pb::NodeAction::Placed && g.B().pending().holds(own),
+              tag + ": the next tick's list (the own entry, r), a second own share's result and the pending set");
+        g.h.pump();  // A takes the own entry and B's new tip
+        const std::size_t p0 = g.B().pending().size();
+        const pb::NodeEventResult ra = g.h.mine(g.a, 2, n0 + 30, false);
+        const pb::Hash32 cid = g.A().tree().best().id;
+        const pb::CarrierBodyV3* cb = g.A().bodies().get(cid);
+        bool shape = ra.action == pb::NodeAction::Placed && cb != nullptr && cb->own.side.tip == g.B().tree().best().id;
+        std::size_t carried_e = 0;
+        if (cb != nullptr)
+            for (const pb::ReceiptBodyV3& c : cb->carried) carried_e += pb::receipt_id(c) == own ? 1 : 0;
+        shape = shape && carried_e == 1;
+        const pb::NodeEventResult rp =
+                cb != nullptr ? g.B().on_carrier(g.a, *pb::encode_fc_carrier(0, *cb, pb::kRuledLaneParams.r_max)) : pb::NodeEventResult{};
+        const bool placed = placed_best(g.B(), own);
+        std::printf("  %s: A's carrier: shape %d; action %d; own id placed %d; pending %+lld\n", tag.c_str(), shape ? 1 : 0,
+                    static_cast<int>(rp.action), placed ? 1 : 0, dl(g.B().pending().size(), p0));
+        check(shape && rp.action == pb::NodeAction::Placed && placed && g.B().pending().size() + 1 == p0,
+              tag + ": a peer's carrier that carries the own entry: placed; the own entry placed on the best chain; the "
+                    "pending set one less");
+        return;
+    }
+    const bool own_in = g.B().pending().holds(own) && g.B().pending().size() == kCap;
+    const pb::NodeAction ea = g.offer(extra);
+    std::printf("  %s: then one more receipt: action %d; size %zu; own held %d; m0 held %d\n", tag.c_str(),
+                static_cast<int>(ea), g.B().pending().size(), g.B().pending().holds(own) ? 1 : 0,
+                g.B().pending().holds(m0) ? 1 : 0);
+    bool earlier = g.B().pending().holds(pb::receipt_id(extra));
+    for (const pb::Hash32& id : master) earlier = earlier && (k == 'c' && id == m0 ? true : g.B().pending().holds(id));
+    if (k == 'b') {
+        check(res.action == pb::NodeAction::Pending && own_in && g.B().pending().size() == kCap && earlier
+                      && !g.B().pending().holds(own),
+              tag + ": the own entry at size c, then one more peer receipt: the set's size and entries");
+    } else {
+        check(res.action == pb::NodeAction::Pending && own_in && g.B().pending().size() == kCap
+                      && g.B().pending().holds(own) && !g.B().pending().holds(m0) && earlier,
+              tag + ": an own share on a list no longer current (a master entry), then one more peer receipt: the set's "
+                    "size and entries");
+    }
+}
+void mdmark() {
+    md_mark('a');
+    md_mark('b');
+    md_mark('c');
+    md_mark('g');
+}
+
+// The fixture switch of mdkeptlist: A's carrier X on position 2 that carries r is placed at B (r leaves B's set); the
+// twin, cut off from both, mines a heavier branch Y (two carriers on P_r = x, carrying nothing); B takes Y, switches,
+// and X's placements (r among them) are re-pended. `hide`: the row x + 1 hidden from every view before the switch.
+bool switch_repend(CRig& g, const pb::ReceiptBodyV3& r, bool hide, std::uint32_t n) {
+    const pb::Hash32 rid = pb::receipt_id(r);
+    const std::vector<std::uint8_t> rf = *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{r}, pb::kRuledLaneParams);
+    bool ok = g.A().on_receipts(g.b, rf).size() == 1 && g.offer(r) == pb::NodeAction::Pending;
+    g.h.cut = {{g.a, g.t}, {g.t, g.a}, {g.b, g.t}, {g.t, g.b}};
+    ok = ok && g.h.mine(g.a, 2, n).action == pb::NodeAction::Placed;
+    const pb::Hash32 xid = g.A().tree().best().id;
+    const pb::CarrierBodyV3* xb = g.A().bodies().get(xid);
+    std::size_t carried_r = 0;
+    if (xb != nullptr)
+        for (const pb::ReceiptBodyV3& c : xb->carried) carried_r += pb::receipt_id(c) == rid ? 1 : 0;
+    ok = ok && carried_r == 1 && g.B().tree().best().id == xid && !g.B().pending().holds(rid);
+    for (std::uint32_t i = 0; i < 2; ++i) ok = ok && g.h.mine(g.t, 3, n + 1 + i).action == pb::NodeAction::Placed;
+    if (hide) g.hidden.insert(mon_block(g.x + 1));
+    std::uint64_t rep = 0;
+    bool switched = false;
+    for (std::uint64_t pos = 3; pos <= 4 && ok; ++pos) {
+        const std::optional<pb::Hash32> id = g.h[g.t].store().best_at(pos);
+        const pb::CarrierBodyV3* yb = id ? g.h[g.t].bodies().get(*id) : nullptr;
+        ok = yb != nullptr && yb->carried.empty();
+        if (!ok) break;
+        const pb::NodeEventResult rs = g.B().on_carrier(g.t, *pb::encode_fc_carrier(0, *yb, pb::kRuledLaneParams.r_max));
+        rep += rs.repended;
+        switched = switched || rs.action == pb::NodeAction::Switched;
+    }
+    std::printf("  switch_repend: X carried r %zu; switched %d; re-pended %llu; r pending %d\n", carried_r,
+                switched ? 1 : 0, (unsigned long long)rep, g.B().pending().holds(rid) ? 1 : 0);
+    return ok && switched && g.B().tree().best().id == g.h[g.t].tree().best().id && rep >= 1 && g.B().pending().holds(rid);
+}
+
+// mdkeptlist: a pending entry's kept median60 at the own carrier. Placement as mdfixrow: r is A's receipt on
+// P_r = x + 2 at tip position 2 (the row x + 1 its P_r's parent, above P_t); the own body on P_r = P_t = x.
+// (a) r admitted from a peer while the row is held (it keeps a value); a tick (the set holds r); the row hidden; an own
+// share on that tick's job: the result, the kept value's applications, r and the deferred store.
+// (c) r re-pended by a switch while the row is held (it keeps the re-pend's value); then as (a).
+// (d) The control: the row hidden before the switch: r re-pended with no value; the tick's set holds no id of r; the
+// own share placed without r, no kept value applied, r still pending.
+// (e) The control, a peer's frame: r pending with its value; B's own share on a job that carries r with that value,
+// run while no list is current; the row hidden; A's carrier on the tip that carries r: the
+// median DEFER at row 23 on r's body with the resolve's cause and row, parked; no kept value applied. The row lies
+// above P_t, so no window reads it.
+// (f) The control, the clause runs: as (a) with a fixture entry whose kept value is one above r's timestamp: the own
+// carrier ends in row 23's STRIKE on r's index, not placed.
+// (k) The list tick reads the kept values: r pending with its value and a tick (a job J1 carries r); r's entry replaced
+// by one with the same id and an empty kept value; the next tick at the same tip and h: a new list (the next seq) whose
+// job carries the entry's empty value beside r.
+// In (a), (c), (d) and (f) r's entry and the tick's count of r are asserted beside the end: the own share runs
+// whatever they are.
+void md_keptlist(char k) {
+    CRig g(0, k == 'c' || k == 'd');
+    const std::string tag = std::string("mdkeptlist (") + k + ")";
+    const std::uint32_t n0 = 5200 + 50 * static_cast<std::uint32_t>(k - 'a');
+    g.h.mon_tip = g.x + 2;
+    const pb::ReceiptBodyV3 r = g.body_on(g.a, 3, n0);
+    const pb::Hash32 rid = pb::receipt_id(r);
+    g.h.mon_tip = g.x;
+    bool ok = g.ok;
+    // the kept value a job carries beside r (none: r not carried, or carried with none)
+    const auto kept_beside = [&rid](const pb::PathbJob& j) {
+        std::optional<pb::KeptMedian60> v;
+        for (std::size_t i = 0; i < j.carried.size() && i < j.carried_kept.size(); ++i)
+            if (pb::receipt_id(j.carried[i]) == rid) v = j.carried_kept[i];
+        return v;
+    };
+    if (k == 'a' || k == 'k') ok = ok && g.offer(r) == pb::NodeAction::Pending;
+    if (k == 'f') {
+        const std::optional<std::uint64_t> o = g.B().receipt_origin(r);
+        const pb::CarrierNode* t = g.B().tree().find(r.side.tip);
+        ok = ok && o && t != nullptr;
+        if (ok) {
+            pb::PendingReceipt e{rid, r, *o, t->pos, 0};
+            e.median60_kept = pb::KeptMedian60{r.blob.timestamp + 1};
+            pb::PathbNodeTestAccess::add_pending(g.B(), e);
+        }
+    }
+    if (k == 'c' || k == 'd') ok = ok && switch_repend(g, r, k == 'd', n0 + 1);
+    if (k == 'k') {
+        const pb::PendingReceipt* e0 = g.B().pending().get(rid);
+        ok = ok && e0 != nullptr && e0->median60_kept && e0->median60_kept->value;
+        const std::optional<pb::PathbJob> j1 = g.h.job(g.b, 6, n0 + 30);
+        const std::optional<pb::KeptMedian60> k1 = j1 ? kept_beside(*j1) : std::nullopt;
+        ok = ok && j1 && carries(*j1, rid) == 1 && k1 && k1->value;
+        bool replaced = false;
+        if (ok) {
+            pb::PendingReceipt e1 = *e0;
+            e1.median60_kept = pb::KeptMedian60{};  // the same id, an empty kept value
+            pb::PathbNodeTestAccess::clear_pending(g.B());
+            pb::PathbNodeTestAccess::add_pending(g.B(), e1);
+            const pb::PendingReceipt* e2 = g.B().pending().get(rid);
+            replaced = g.B().pending().size() == 1 && e2 != nullptr && e2->median60_kept && !e2->median60_kept->value;
+        }
+        const std::optional<pb::PathbJob> j2 = ok ? g.h.job(g.b, 6, n0 + 31) : std::nullopt;
+        const std::optional<pb::KeptMedian60> k2 = j2 ? kept_beside(*j2) : std::nullopt;
+        const bool next_seq = j1 && j2 && j2->carried_seq == j1->carried_seq + 1;
+        std::printf("  %s: setup %d; entry replaced %d; r in J2 %zu; next seq %d; J2's value beside r: kept %d, value %d\n",
+                    tag.c_str(), ok ? 1 : 0, replaced ? 1 : 0, j2 ? carries(*j2, rid) : 0, next_seq ? 1 : 0, k2 ? 1 : 0,
+                    k2 && k2->value ? 1 : 0);
+        check(ok && replaced && j2 && carries(*j2, rid) == 1 && next_seq && k2 && !k2->value,
+              tag + ": the same ids with another kept value beside r: the tick makes a new list (the next seq) and the "
+                    "job carries the entry's value");
+        return;
+    }
+    const pb::PendingReceipt* e = g.B().pending().get(rid);
+    const bool kept = e != nullptr && e->median60_kept.has_value();
+    if (k == 'e') {
+        ok = ok && g.offer(r) == pb::NodeAction::Pending && g.B().pending().get(rid) != nullptr
+             && g.B().pending().get(rid)->median60_kept.has_value();
+        // B's own share on a job that carries r with its kept value, run while no list is current: a receipt
+        const std::optional<pb::PathbJob> je = g.h.job(g.b, 6, n0 + 5);
+        const std::optional<pb::KeptMedian60> ke = je ? kept_beside(*je) : std::nullopt;
+        ok = ok && je && carries(*je, rid) == 1 && ke && ke->value;
+        g.B().carried_void();
+        const pb::Hash32 own_e = je ? pb::receipt_id(own_body(*je, n0 + 5)) : pb::Hash32{};
+        const pb::NodeEventResult ro = je ? g.B().on_own_share(*je, n0 + 5, pb::Hash32{}) : pb::NodeEventResult{};
+        ok = ok && ro.action == pb::NodeAction::Pending && g.B().pending().holds(own_e) && g.B().tree().find(own_e) == nullptr;
+        const std::vector<std::uint8_t> rf = *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{r}, pb::kRuledLaneParams);
+        ok = ok && g.A().on_receipts(g.b, rf).size() == 1;
+        ok = ok && g.h.mine(g.a, 2, n0 + 10, false).action == pb::NodeAction::Placed;
+        const pb::Hash32 cid = g.A().tree().best().id;
+        const pb::CarrierBodyV3* cb = g.A().bodies().get(cid);
+        std::size_t carried_r = 0, r_body = 0;
+        if (cb != nullptr)
+            for (std::size_t i = 0; i < cb->carried.size(); ++i)
+                if (pb::receipt_id(cb->carried[i]) == rid) {
+                    ++carried_r;
+                    r_body = i + 1;
+                }
+        ok = ok && cb != nullptr && carried_r == 1 && cb->own.side.tip == g.B().tree().best().id;
+        g.hidden.insert(mon_block(g.x + 1));
+        const std::optional<pb::MedianMissing> mm = md_missing_of(g, r.blob.prev_id);
+        const bool row_named = mm.has_value() && mm->id == mon_block(g.x + 1);
+        const CSnap s0 = g.snap();
+        const pb::NodeEventResult rp =
+                cb != nullptr ? g.B().on_carrier(g.a, *pb::encode_fc_carrier(0, *cb, pb::kRuledLaneParams.r_max)) : pb::NodeEventResult{};
+        const CSnap s1 = g.snap();
+        const bool defer_word = rp.admit.verdict == pb::AdmitVerdict::Defer && rp.admit.row == pb::RowId::R23
+                                && rp.admit.body == r_body && mm && rp.admit.missing == mm->cause && rp.admit.fetch == mm->id;
+        std::printf("  %s: setup %d; own share before A's frame: action %d; A's carrier: action %d (verdict %d, row %d, body "
+                    "%zu of r at %zu, cause %d); resolve names the row %d; in the tree %d; deferred %+lld; kept applied %+lld\n",
+                    tag.c_str(), ok ? 1 : 0, static_cast<int>(ro.action), static_cast<int>(rp.action),
+                    static_cast<int>(rp.admit.verdict), static_cast<int>(rp.admit.row), rp.admit.body, r_body,
+                    rp.admit.missing ? static_cast<int>(*rp.admit.missing) : -1, row_named ? 1 : 0,
+                    g.B().tree().find(cid) != nullptr ? 1 : 0, dl(s1.deferred, s0.deferred), dl(s1.applied, s0.applied));
+        check(ok && row_named && rp.action == pb::NodeAction::Parked && g.B().tree().find(cid) == nullptr
+                      && s1.deferred == s0.deferred + 1 && s1.applied == s0.applied && defer_word,
+              tag + ": a peer's carrier that carries a receipt pending with its kept median60, after an own share whose "
+                    "job carried it, the row not held: the median DEFER at row 23 on that body with the resolve's cause and "
+                    "row, parked (one more); no kept value read for it");
+        return;
+    }
+    if (k == 'd') g.h.mon_tip = g.x;
+    const std::optional<pb::PathbJob> j = g.h.job(g.b, 6, n0 + 20);
+    const std::size_t in_set = j ? carries(*j, rid) : 0;
+    ok = ok && e != nullptr && j && j->body.blob.prev_id == mon_block(g.x);
+    if (!ok) {
+        std::printf("  %s: setup failed; r held %d, kept %d; ids of r in the set %zu\n", tag.c_str(), e != nullptr ? 1 : 0,
+                    kept ? 1 : 0, in_set);
+        check(false, tag + ": setup (r's entry held and the tick's job on P_r = x)");
+        return;
+    }
+    // r's entry and the tick's count of r, asserted here and not a setup condition: the own share runs either way
+    const bool entry_word = k == 'd' ? !kept : kept;
+    const std::size_t in_word = k == 'd' ? 0u : 1u;
+    std::printf("  %s: r's entry kept %d (want %d); ids of r in the set %zu (want %zu)\n", tag.c_str(), kept ? 1 : 0,
+                k == 'd' ? 0 : 1, in_set, in_word);
+    check(entry_word && in_set == in_word,
+          tag + (k == 'd' ? ": r's entry re-pended with its row missing keeps no value; the tick's set holds no id of r"
+                          : ": r's entry keeps a value; the tick's set holds exactly one id of r"));
+    g.hidden.insert(mon_block(g.x + 1));
+    const pb::Hash32 own = pb::receipt_id(own_body(*j, n0 + 20));
+    const CSnap s0 = g.snap();
+    const pb::NodeEventResult res = g.B().on_own_share(*j, n0 + 20, pb::Hash32{});
+    const CSnap s1 = g.snap();
+    const bool r_placed = placed_best(g.B(), rid);
+    std::printf("  %s: ids of r in the set %zu (of %zu); action %d (verdict %d, row %d, body %zu); own in the tree %d; r "
+                "placed %d, pending %d; kept applied %+lld; pending %+lld; deferred %+lld\n",
+                tag.c_str(), in_set, j->carried.size(), static_cast<int>(res.action), static_cast<int>(res.admit.verdict),
+                static_cast<int>(res.admit.row), res.admit.body, g.B().tree().find(own) != nullptr ? 1 : 0, r_placed ? 1 : 0,
+                g.B().pending().holds(rid) ? 1 : 0, dl(s1.applied, s0.applied), dl(s1.pending, s0.pending),
+                dl(s1.deferred, s0.deferred));
+    if (k == 'a' || k == 'c') {
+        check(res.action == pb::NodeAction::Placed && g.B().tree().find(own) != nullptr && s1.applied == s0.applied + 1
+                      && r_placed && s1.pending + j->carried.size() == s0.pending && s1.deferred == s0.deferred,
+              tag + ": a carried receipt whose median row went missing is judged on its entry's kept median60: the own "
+                    "carrier, the kept value's applications, the receipt and the deferred store");
+    } else if (k == 'd') {
+        check(res.action == pb::NodeAction::Placed && g.B().tree().find(own) != nullptr && s1.applied == s0.applied
+                      && g.B().pending().holds(rid) && !r_placed,
+              tag + ": a receipt re-pended while its median row is missing keeps no value: the list leaves it out, the own "
+                    "carrier is placed without it, no kept value applied, the receipt stays pending");
+    } else {
+        check(res.admit.verdict == pb::AdmitVerdict::Strike && res.admit.row == pb::RowId::R23 && res.admit.body == 1
+                      && g.B().tree().find(own) == nullptr,
+              tag + ": a kept value one above the carried receipt's timestamp: the timestamp rule runs on it, row 23's "
+                    "STRIKE on that receipt, the own carrier not placed");
+    }
+}
+void mdkeptlist() {
+    md_keptlist('a');
+    md_keptlist('c');
+    md_keptlist('d');
+    md_keptlist('e');
+    md_keptlist('f');
+    md_keptlist('k');
+}
+
+// The screen at the list tick and its end at a share, through the serve pass with PassRig's ops and the screen wired as
+// the binary wires it: screen_in reads the job source's kept templates, mark writes the marks after the hold, and an own
+// share reads its template's mark before its call (sets ServePassOps::screen_in and ::mark: these KATs run with the
+// screen). B resolves P_r on rows with some blocks hidden, through a counting wrapper of io.resolve_pr; its seed lookup
+// can answer none. B's pending set is empty at every tick, except where a md_keep case adds to it (nck5, nck6, nck13).
+// A is a second node (the void branch's other tip). b_pending_cap: B's pending cap (0: the default; A keeps the default).
+struct ScreenRig {
+    const KatNet net;
+    std::set<pb::Hash32> hidden;
+    MedianRows rows{net.rows, hidden};
+    const pb::FollowerBranchView view{rows};
+    std::uint64_t resolves = 0;
+    bool no_seed = false;
+    Harness h{net};
+    std::size_t a = 0;
+    std::size_t b = 0;
+    std::unique_ptr<PassRig> g;
+    std::uint64_t calls = 0;
+    std::uint64_t stale = 0;
+    explicit ScreenRig(std::uint64_t b_pending_cap = 0) {
+        a = h.add(table0(net), true);
+        h.pending_cap = b_pending_cap;
+        b = h.nodes.size();
+        pb::PathbNodeIo io = h.io(b);
+        median_io(view, rows)(io);
+        const auto inner = io.resolve_pr;
+        io.resolve_pr = [this, inner](const pb::Hash32& p) {
+            ++resolves;
+            return inner(p);
+        };
+        const auto seed = io.seed_of;
+        io.seed_of = [this, seed](const pb::Hash32& p) -> std::optional<pb::Hash32> {
+            if (no_seed) return std::nullopt;
+            return seed(p);
+        };
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(table0(net), true), std::move(io), nullptr));
+        g = std::make_unique<PassRig>(h, b);
+    }
+    pb::PathbNode& B() { return h[b]; }
+    pb::ServePassOut pass(const pb::ServeDueIn& in) {
+        g->nv_best = B().tree().best().id;
+        pb::ServePassOps o = g->ops();
+        o.screen_in = [this] { return g->js.kept_templates(); };
+        o.mark = [this](const std::vector<std::uint32_t>& ids) { g->js.mark(ids); };
+        return pb::serve_pass(o, g->st, in);
+    }
+    // An attempt and one job of its template issued for own shares: the template id (0: none).
+    std::uint32_t attempt(bool held) {
+        (void)pass(in_attempt(held));
+        return g->mine_job();
+    }
+    pb::Hash32 p_r_now() {
+        const std::optional<pb::PathbTemplate> c = g->js.current();
+        return c ? c->p_r : pb::Hash32{};
+    }
+    // An own share through the sink's test (issued for own shares, else stale), the mark read before the call.
+    std::optional<pb::NodeEventResult> share(std::uint32_t tid, std::uint32_t nonce, pb::Hash32* id = nullptr) {
+        const std::optional<pb::IssuedJob> j = g->js.issued(tid, kRigMine);
+        if (!j) {
+            ++stale;
+            return std::nullopt;
+        }
+        ++calls;
+        if (id != nullptr) *id = pb::receipt_id(own_body(j->job, nonce));
+        const bool marked = g->js.marked(tid);
+        return B().on_own_share(j->job, nonce, pb::Hash32{}, marked);
+    }
+};
+struct ScreenCount {
+    std::uint64_t resolves = 0, clears = 0, calls = 0, stale = 0;
+    std::size_t deferred = 0;
+    std::uint64_t applied = 0;
+};
+ScreenCount screen_count(ScreenRig& s) {
+    return ScreenCount{s.resolves, s.g->clears, s.calls, s.stale, s.B().deferred().size(), s.B().kept_median_applied()};
+}
+bool row_defer(const std::optional<pb::NodeEventResult>& r, pb::RowId row, std::size_t body) {
+    return r && r->action == pb::NodeAction::Parked && r->admit.verdict == pb::AdmitVerdict::Defer && r->admit.row == row
+           && r->admit.body == body;
+}
+void print_screen(const std::string& tag, const ScreenCount& c0, const ScreenCount& c1) {
+    std::printf("  %s: resolves %+lld; clears %+lld; own-share calls %+lld; stale %+lld; deferred %+lld; kept applied %+lld\n",
+                tag.c_str(), dl(c1.resolves, c0.resolves), dl(c1.clears, c0.clears), dl(c1.calls, c0.calls),
+                dl(c1.stale, c0.stale), dl(c1.deferred, c0.deferred), dl(c1.applied, c0.applied));
+}
+
+// mdscreen: keys 40a .. 40e (the screen and its end at a share) and 35a, 35c, 35d (a kept template under that end;
+// the case 35b would be 40a's steps (1)-(3)); 40f: 40d's attempt with 35d's placement, which keeps the held template
+// (the keep on a median-row Defer; md_keep has the other keep cases) (P_r1 held, the lowest of its 60
+// median rows not held; the window of template 1's tip from the cache).
+void md_screen(const std::string& k) {
+    ScreenRig s;
+    const std::string tag = "mdscreen (" + k + ")";
+    const bool two = k == "40b" || k == "35a";
+    const std::uint32_t t1 = s.attempt(false);
+    const pb::Hash32 pr1 = s.p_r_now();
+    bool ok = t1 != 0 && pr1 != pb::Hash32{};
+    std::uint32_t t2 = 0;
+    if (two) {  // the Monero tip one higher: template 2 on P_r2, P_r1 its parent; ids 1 and 2 kept and issued
+        s.h.tick_monero();
+        t2 = s.attempt(true);
+        ok = ok && t2 != 0 && t2 != t1 && s.p_r_now() == mon_block(s.h.mon_tip) && pr1 == mon_block(s.h.mon_tip - 1);
+    }
+    if (k == "35c") {  // B's best moves off template 1's tip: A's carrier on another P_r, placed at B
+        s.h.tick_monero();
+        ok = ok && s.h.mine(s.a, 1, 6090).action == pb::NodeAction::Placed && s.B().tree().best().id == s.h[s.a].tree().best().id;
+    }
+    if (k == "35d" || k == "40f") {
+        s.hidden.insert(mon_block(s.h.mon_tip - 59));  // the lowest of P_r1's 60 median rows: P_r1 held, a median row missing
+    } else {
+        s.hidden.insert(pr1);  // P_r1 itself not held
+    }
+    if (!ok) {
+        check(false, tag + ": setup (the templates and their jobs)");
+        return;
+    }
+    if (k == "40c") {  // before any tick: no mark
+        const ScreenCount c0 = screen_count(s);
+        const std::optional<pb::NodeEventResult> r = s.share(t1, 6001);
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag, c0, c1);
+        check(c1.calls == c0.calls + 1 && r && r->action == pb::NodeAction::Parked && c1.deferred == c0.deferred + 1,
+              tag + ": with no tick run since P_r went missing (no mark): one call, the result and the deferred store");
+        return;
+    }
+    if (k == "40f") {  // an attempt: the builder's DEFER on the median row keeps the held template; that row shown again
+        const pb::PathbTemplate tm = s.B().make_template(s.h.now);
+        const bool median_defer = tm.status == pb::TemplateStatus::Defer && tm.fetch_cause.has_value()
+                                  && tm.fetch == mon_block(s.h.mon_tip - 59);
+        const ScreenCount c0 = screen_count(s);
+        const std::uint64_t ticks0 = s.g->ticks;
+        const pb::ServePassOut p = s.pass(in_attempt(true));
+        const bool kept = p.tmpl == pb::PassTemplate::NoTemplate && p.subject == pb::TickSubject::Kept
+                          && s.g->ticks == ticks0 + 1 && s.g->js.has_template() && s.g->js.issued(t1, kRigMine).has_value();
+        s.hidden.erase(mon_block(s.h.mon_tip - 59));
+        const std::optional<pb::NodeEventResult> r = s.share(t1, 6001);
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag, c0, c1);
+        std::printf("  %s: the builder's DEFER names a median row %d; the pass: outcome %d, subject %d, action %s\n",
+                    tag.c_str(), median_defer ? 1 : 0, static_cast<int>(p.tmpl), static_cast<int>(p.subject),
+                    action_name(p.action));
+        check(median_defer && kept && c1.clears == c0.clears && r && c1.calls == c0.calls + 1 && c1.stale == c0.stale,
+              tag + ": the builder's DEFER on a median row at an attempt keeps the held template (NoTemplate, one tick, its "
+                    "id issued, nothing cleared): a later own share on its job runs, one call, not stale");
+        return;
+    }
+    if (k == "40d") {  // an attempt: the builder DEFERs and the pass clears the source; P_r1 shown again
+        const ScreenCount c0 = screen_count(s);
+        (void)s.pass(in_attempt(true));
+        s.hidden.erase(pr1);
+        const std::optional<pb::NodeEventResult> r = s.share(t1, 6001);
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag, c0, c1);
+        check(c1.clears == c0.clears + 1 && !r && c1.calls == c0.calls && c1.stale == c0.stale + 1,
+              tag + ": the builder's own DEFER at an attempt clears the source as before: a later own share on its job is "
+                    "stale, no call");
+        return;
+    }
+    // a check pass: one tick (with the screen)
+    const ScreenCount c0 = screen_count(s);
+    (void)s.pass(in_check());
+    const ScreenCount c1 = screen_count(s);
+    print_screen(tag + " check pass", c0, c1);
+    const bool held1 = s.g->js.issued(t1, kRigMine).has_value(), mark1 = s.g->js.marked(t1);
+    std::printf("  %s: has_template %d; issued(1) %d; mark(1) %d; issued(2) %d; mark(2) %d\n", tag.c_str(),
+                s.g->js.has_template() ? 1 : 0, held1 ? 1 : 0, mark1 ? 1 : 0,
+                two && s.g->js.issued(t2, kRigMine).has_value() ? 1 : 0, two && s.g->js.marked(t2) ? 1 : 0);
+    const bool tick_ok = c1.resolves == c0.resolves + (two ? 2 : 1) && c1.clears == c0.clears && s.g->js.has_template() && held1;
+    if (k == "35d") {
+        check(tick_ok && !mark1, tag + ": P_r held with a median row missing: one resolve, nothing cleared, the template "
+                                       "held and issued, not marked");
+        const ScreenCount d0 = screen_count(s);
+        pb::Hash32 own{};
+        const std::optional<pb::NodeEventResult> r = s.share(t1, 6001, &own);
+        const ScreenCount d1 = screen_count(s);
+        print_screen(tag + " share", d0, d1);
+        check(d1.calls == d0.calls + 1 && r && r->action == pb::NodeAction::Placed && s.B().tree().find(own) != nullptr,
+              tag + ": an own share on it: one call, placed on the job's kept median60");
+        return;
+    }
+    check(tick_ok && mark1 && (!two || (s.g->js.issued(t2, kRigMine).has_value() && !s.g->js.marked(t2))),
+          tag + ": P_r not held at the tick: one resolve per distinct P_r, nothing cleared or withdrawn, the template "
+                "marked" + (two ? std::string(" (the kept template on a held P_r with a median row missing not marked)") : std::string()));
+    if (k == "40e") {  // P_r1 shown again; the seed lookup answers none for the share's call
+        s.hidden.erase(pr1);
+        s.no_seed = true;
+        const ScreenCount e0 = screen_count(s);
+        const std::optional<pb::NodeEventResult> r = s.share(t1, 6002);
+        const ScreenCount e1 = screen_count(s);
+        print_screen(tag + " share, no seed", e0, e1);
+        check(e1.calls == e0.calls + 1 && r && r->action == pb::NodeAction::Parked && r->admit.row == pb::RowId::R12
+                      && e1.deferred == e0.deferred + 1,
+              tag + ": a marked template's own share whose frame DEFERs on another row (the seed): one call, the result and the "
+                    "deferred store");
+        return;
+    }
+    // an own share on J1 with its P_r still not held
+    const ScreenCount d0 = screen_count(s);
+    const std::optional<pb::NodeEventResult> r4 = s.share(t1, 6001);
+    const ScreenCount d1 = screen_count(s);
+    print_screen(tag + " share on J1", d0, d1);
+    if (k == "35c") {
+        check(d1.calls == d0.calls + 1 && r4 && r4->action == pb::NodeAction::Parked && d1.deferred == d0.deferred,
+              tag + ": the void branch screens too: an own share on the marked template (its list voided): one call, the "
+                    "result and the deferred store");
+        return;
+    }
+    check(d1.calls == d0.calls + 1 && row_defer(r4, pb::RowId::R5, 0) && d1.deferred == d0.deferred
+                  && (k != "40a" || d1.resolves == d0.resolves + 1),
+          tag + ": an own share on the marked template whose P_r is not held: one call, the result (row 5, body 0) and the "
+                "deferred store");
+    if (k == "35a") {  // an own share on J2: P_r2 held with a median row missing, placed on J2's kept median60
+        const ScreenCount f0 = screen_count(s);
+        pb::Hash32 own{};
+        const std::optional<pb::NodeEventResult> r = s.share(t2, 6003, &own);
+        const ScreenCount f1 = screen_count(s);
+        print_screen(tag + " share on J2", f0, f1);
+        check(f1.calls == f0.calls + 1 && r && r->action == pb::NodeAction::Placed && f1.applied == f0.applied + 1
+                      && s.B().tree().find(own) != nullptr,
+              tag + ": an own share on the kept template with a median row missing: one call, placed, its kept median60 applied once");
+        return;
+    }
+    // P_r1 shown again, no pass run: a second own share on J1 is placed
+    s.hidden.erase(pr1);
+    const ScreenCount f0 = screen_count(s);
+    pb::Hash32 own{};
+    const std::optional<pb::NodeEventResult> r6 = s.share(t1, 6004, &own);
+    const ScreenCount f1 = screen_count(s);
+    print_screen(tag + " second share on J1", f0, f1);
+    check(f1.calls == f0.calls + 1 && r6 && r6->action == pb::NodeAction::Placed && s.B().tree().find(own) != nullptr
+                  && f1.deferred == f0.deferred && (k != "40a" || f1.resolves == f0.resolves + 1),
+          tag + ": P_r held again, no tick run: the next own share on the same job is placed (the mark ends nothing and "
+                "withdraws nothing)");
+}
+// The keep on a median-row Defer (the serve pass maps the builder's Defer with fetch_cause set to NoTemplate: the held
+// template and its issued jobs stay, the held template is ticked). Each key on a fresh ScreenRig; template 1 is made
+// first (none for nck4 and ncw4); `low` is the lowest of the 60 median rows of the build at the Monero tip now (40f's
+// placement: on template 1's tip, whose window was cached when template 1 was made, so the build meets the row at its
+// median step). Off the best tip, and for nck4's first build, the keys hide P_r's parent with the Monero tip two above
+// the build's P_t (md_off_best_above; nck4 the same at the genesis tip): the window step reads from P_t down, so the
+// build passes it and Defers at the median step. Every key prints the attempt pass's build (its status and
+// fetch_cause).
+//   ncw1   the control off the best tip: the lowest median row of the new best's build hidden, at or below its P_t on
+//          its window walk (not cached): the build Defers at the window step (no fetch_cause), the pass clears, a later
+//          own share on the held job stale, as on master.
+//   ncw4   the control with no template held: nck4's first build with `low` hidden (on the genesis tip's window walk,
+//          nothing built before): a window-step Defer, cleared with nothing held, no job; the listener gate closed: the
+//          preview and the gate closed, the queued hit dropped.
+//   ncw9   the control of nck9 off the best tip: ncw1's placement, the listener gate closed, a hit on the held job
+//          queued: cleared, the preview and the gate closed, the hit dropped.
+//   nck2   a Defer that names no median row (scripted): cleared as before, a later own share stale.
+//   nck4   no template held, the median Defer at the first attempt, the listener gate closed: nothing cleared, no job,
+//          no tick, the preview and the gate closed, a hit queued before the pass dropped by the drain.
+//   nck5   off the best tip (B's best moved by A's carrier): kept, the list voided; an own share on the held job is an
+//          unmarked pending receipt with a kept value; after the row is shown and an Ok build at the best tip, that
+//          receipt is in the new list.
+//   nck6   nck5's keep with B's pending cap 1: three own shares on the held job (one tip, one h: the set orders them by
+//          id): the middle one pends, the highest pends and puts it out, the lowest goes at once; the set stays at 1.
+//   nck7   P_r of the kept template not held (on the best tip, and off it): after a check pass (the screen's mark) an own
+//          share on it ends DEFERred and stored nowhere: at row 5 on the best tip, off it as a lone receipt at row 19.
+//   nck8   after the row is shown again: a check pass (no attempt) ticks the held template and an own share runs; the due
+//          rule: a held template with no move checks, an epoch move or no template held attempts.
+//   nck9   the listener gate closed, the lane open: on the view's best tip the preview and the gate open and the drained
+//          share runs; off it both stay closed and the share is dropped.
+//   nck10  off the best tip, kept; A's chain then moves until the held job's origin bin is sealed at B: an own share on
+//          the held job runs and ends REFUSE at row 21 (basis Computed: B has no claim view), stored nowhere (its row,
+//          verdict and basis printed).
+//   nck11  the row below the oldest kept row (RowBelowKept): kept, a later own share runs.
+//   nck12  the walk stops Inconsistent (a block served under another id): the build's Defer names it with cause
+//          MissingBlock; kept, a later own share runs. The relay's want for that id is not called (the rig has no
+//          relay node); the want reads only the Defer, its cause and its fetch, the three fields checked (mdbuild calls it).
+//   nck13  the ids on a keep: the list unchanged, no new id; a peer's receipt pending, the next keep re-issues once.
+//   nck14  P_r itself not held after a keep: the next attempt clears, every kept id withdrawn, a later own share stale.
+//   nck15  off the best tip while the best chain moves twice (each attempt with P_r's parent hidden, two above that
+//          build's P_t): each own share ends at row 20 or a later row (its end printed), row 20's verdict the
+//          same at both.
+//   nck18  on the best tip with the list current: a keep leaves it current, a later own share is its own carrier.
+bool md_median_defer(const pb::PathbTemplate& t, const pb::Hash32& row, pb::Missing cause) {
+    return t.status == pb::TemplateStatus::Defer && t.fetch == row && t.fetch_cause && *t.fetch_cause == cause;
+}
+// B's best moves off template 1's tip (35c's step: A's carrier on the next Monero tip, placed at B), then the lowest
+// median row of the next build's P_r hidden. That row lies at or below the new best's P_t, on its window walk, and the
+// new tip's window is not cached: the build Defers at the window step (no fetch_cause) and the pass clears, as on
+// master (the controls ncw1, ncw9).
+bool md_off_best(ScreenRig& s) {
+    s.h.tick_monero();
+    const bool placed = s.h.mine(s.a, 1, 6090).action == pb::NodeAction::Placed
+                        && s.B().tree().best().id == s.h[s.a].tree().best().id;
+    s.hidden.insert(mon_block(s.h.mon_tip - 59));
+    return placed;
+}
+// The keep's placement off the best tip (the placement stated above MedianRows): B's best moves as in md_off_best, then
+// the Monero tip two above the new best's P_t and P_r's parent hidden. The window step reads from P_t down, so the
+// attempt's build passes it and Defers at the median step (fetch_cause set).
+bool md_off_best_above(ScreenRig& s) {
+    s.h.tick_monero();
+    const bool placed = s.h.mine(s.a, 1, 6090).action == pb::NodeAction::Placed
+                        && s.B().tree().best().id == s.h[s.a].tree().best().id;
+    s.h.tick_monero(2);
+    s.hidden.insert(mon_block(s.h.mon_tip - 1));
+    return placed;
+}
+bool md_kept(const pb::ServePassOut& p, ScreenRig& s, std::uint32_t t1) {
+    return p.tmpl == pb::PassTemplate::NoTemplate && p.subject == pb::TickSubject::Kept && s.g->js.has_template()
+           && s.g->js.issued(t1, kRigMine).has_value();
+}
+// The attempt pass's own build (PassRig::made_last): a Defer at the median step names the row with fetch_cause set; a
+// Defer at the window step names it with none.
+bool md_made_median(ScreenRig& s, const pb::Hash32& row) {
+    return s.g->made_last && md_median_defer(*s.g->made_last, row, pb::Missing::MissingBlock);
+}
+bool md_window_defer(ScreenRig& s, const pb::Hash32& row) {
+    const std::optional<pb::PathbTemplate>& m = s.g->made_last;
+    return m && m->status == pb::TemplateStatus::Defer && m->fetch == row && !m->fetch_cause;
+}
+// Printed at every md_keep attempt pass: the build's status and fetch_cause as their enum values (-1: none), and
+// whether its fetch is the hidden row.
+void md_print_made(const std::string& tag, ScreenRig& s, const pb::Hash32& row) {
+    const std::optional<pb::PathbTemplate>& m = s.g->made_last;
+    std::printf("  %s: the attempt pass's build: status %d, fetch_cause %d, fetch is the hidden row %d\n", tag.c_str(),
+                m ? static_cast<int>(m->status) : -1, m && m->fetch_cause ? static_cast<int>(*m->fetch_cause) : -1,
+                m && m->fetch == row ? 1 : 0);
+}
+void md_keep(const std::string& k) {
+    ScreenRig s(k == "nck6" ? 1 : 0);  // nck6: B's pending cap 1, the smallest that a second receipt overflows (as n3)
+    const std::string tag = "mdscreen (" + k + ")";
+    const bool none_held = k == "nck4" || k == "ncw4";  // no template made before the pass
+    const std::uint32_t t1 = none_held ? 0 : s.attempt(false);
+    const pb::Hash32 pr1 = s.p_r_now();
+    const pb::Hash32 low = mon_block(s.h.mon_tip - 59);
+    if (!none_held && (t1 == 0 || pr1 == pb::Hash32{})) {
+        check(false, tag + ": setup (template 1 and its job)");
+        return;
+    }
+    if (k == "nck2") {
+        s.g->script = pb::TemplateStatus::Defer;
+        const ScreenCount c0 = screen_count(s);
+        const pb::ServePassOut p = s.pass(in_attempt(true));
+        const std::optional<pb::NodeEventResult> r = s.share(t1, 6101);
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag, c0, c1);
+        check(p.tmpl == pb::PassTemplate::Cleared && c1.clears == c0.clears + 1 && !s.g->js.has_template() && !r
+                      && c1.calls == c0.calls && c1.stale == c0.stale + 1,
+              tag + ": a Defer that names no median row clears the source as before: a later own share on its job is "
+                    "stale, no call");
+        return;
+    }
+    if (k == "nck4") {
+        // the keep's placement at the genesis tip: the Monero tip two above its P_t, P_r's parent hidden
+        s.h.tick_monero();
+        const pb::Hash32 row = mon_block(s.h.mon_tip - 1);
+        s.hidden.insert(row);
+        s.g->gate.suspended = true;
+        s.g->queue.push_back(RigHit{0, 6102, false, true});  // a hit queued before the pass (template id 0: none issued)
+        const std::uint64_t own0 = s.g->own_calls, drop0 = s.g->dropped;
+        const ScreenCount c0 = screen_count(s);
+        const std::uint64_t ticks0 = s.g->ticks;
+        const pb::ServePassOut p = s.pass(in_attempt(false));
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag, c0, c1);
+        md_print_made(tag, s, row);
+        check(md_made_median(s, row) && p.tmpl == pb::PassTemplate::NoTemplate
+                      && p.subject == pb::TickSubject::None && s.g->ticks == ticks0 && c1.clears == c0.clears
+                      && !s.g->js.has_template() && s.g->mine_job() == 0 && p.preview_closed && p.gate_closed
+                      && !p.mismatch && s.g->dropped == drop0 + 1 && s.g->own_calls == own0,
+              tag + ": no template held and the median DEFER: nothing cleared, no job, no tick; the listener gate closed: "
+                    "the preview and the gate stay closed, the queued hit dropped");
+        return;
+    }
+    if (k == "ncw1") {
+        const bool moved = md_off_best(s);
+        const pb::Hash32 row = mon_block(s.h.mon_tip - 59);
+        const ScreenCount c0 = screen_count(s);
+        const pb::ServePassOut p = s.pass(in_attempt(true));
+        const std::optional<pb::NodeEventResult> r = s.share(t1, 6111);
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag, c0, c1);
+        md_print_made(tag, s, row);
+        check(moved && md_window_defer(s, row) && p.tmpl == pb::PassTemplate::Cleared
+                      && p.subject == pb::TickSubject::None && c1.clears == c0.clears + 1 && !s.g->js.has_template() && !r
+                      && c1.calls == c0.calls && c1.stale == c0.stale + 1,
+              tag + ": control: off the best tip with the row on the new tip's window walk, the build's Defer comes from "
+                    "the window step (no fetch_cause) and the pass clears, as on master: a later own share stale, no call");
+        return;
+    }
+    if (k == "ncw4") {
+        s.hidden.insert(low);
+        s.g->gate.suspended = true;
+        s.g->queue.push_back(RigHit{0, 6102, false, true});  // a hit queued before the pass (template id 0: none issued)
+        const std::uint64_t own0 = s.g->own_calls, drop0 = s.g->dropped;
+        const ScreenCount c0 = screen_count(s);
+        const pb::ServePassOut p = s.pass(in_attempt(false));
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag, c0, c1);
+        md_print_made(tag, s, low);
+        check(md_window_defer(s, low) && p.tmpl == pb::PassTemplate::Cleared && c1.clears == c0.clears + 1
+                      && !s.g->js.has_template() && s.g->mine_job() == 0 && p.preview_closed && p.gate_closed
+                      && s.g->dropped == drop0 + 1 && s.g->own_calls == own0,
+              tag + ": control: no template held and the row on the genesis tip's window walk: a window-step Defer, "
+                    "cleared with nothing held, no job; the listener gate closed: the preview and the gate closed, the "
+                    "queued hit dropped");
+        return;
+    }
+    if (k == "ncw9") {
+        const bool moved = md_off_best(s);
+        const pb::Hash32 row = mon_block(s.h.mon_tip - 59);
+        s.g->gate.suspended = true;
+        s.g->queue.push_back(RigHit{t1, 6142, false, true});
+        const std::uint64_t own0 = s.g->own_calls, drop0 = s.g->dropped;
+        const ScreenCount c0 = screen_count(s);
+        const pb::ServePassOut p = s.pass(in_attempt(true));
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag, c0, c1);
+        md_print_made(tag, s, row);
+        std::printf("  %s: preview closed %d, gate closed %d, own calls %+lld, dropped %+lld\n", tag.c_str(),
+                    p.preview_closed ? 1 : 0, p.gate_closed ? 1 : 0, dl(s.g->own_calls, own0), dl(s.g->dropped, drop0));
+        check(moved && md_window_defer(s, row) && p.tmpl == pb::PassTemplate::Cleared && c1.clears == c0.clears + 1
+                      && p.preview_closed && p.gate_closed && s.g->own_calls == own0 && s.g->dropped == drop0 + 1,
+              tag + ": control: the listener gate closed, off the best tip with the row on the new tip's window walk: "
+                    "cleared as on master, the preview and the gate closed, the hit dropped");
+        return;
+    }
+    if (k == "nck5") {
+        const bool moved = md_off_best_above(s);
+        const pb::Hash32 row = mon_block(s.h.mon_tip - 1);
+        const pb::ServePassOut p = s.pass(in_attempt(true));
+        md_print_made(tag, s, row);
+        const bool kept = moved && md_made_median(s, row) && md_kept(p, s, t1) && p.action == pb::TickAction::Void;
+        pb::Hash32 own{};
+        const std::optional<pb::NodeEventResult> r = s.share(t1, 6111, &own);
+        const pb::PendingReceipt* e = s.B().pending().get(own);
+        const bool pended = r && r->action == pb::NodeAction::Pending && e != nullptr && !e->marked
+                            && e->median60_kept.has_value();
+        s.hidden.erase(row);
+        const pb::ServePassOut q = s.pass(in_attempt(true));
+        const std::optional<pb::PathbTemplate> c = s.g->js.current();
+        bool listed = false;
+        if (c && c->carried)
+            for (const pb::Hash32& id : c->carried->ids) listed = listed || id == own;
+        std::printf("  %s: moved %d; kept %d (action %s); share end %d, pending %d, marked %d, kept value %d; next "
+                    "action %s, listed %d\n",
+                    tag.c_str(), moved ? 1 : 0, kept ? 1 : 0, action_name(p.action),
+                    r ? static_cast<int>(r->action) : -1, e != nullptr ? 1 : 0, e != nullptr && e->marked ? 1 : 0,
+                    e != nullptr && e->median60_kept ? 1 : 0, action_name(q.action), listed ? 1 : 0);
+        check(kept, tag + ": off the best tip the median DEFER keeps the held template and voids the list");
+        check(pended, tag + ": an own share on the held job goes in as an unmarked pending receipt with a kept value");
+        check(q.action == pb::TickAction::SetTemplate && listed,
+              tag + ": after the row is shown, an Ok build at the best tip: that receipt is in the new list");
+        return;
+    }
+    if (k == "nck6") {  // B's pending cap is 1 in this rig
+        const bool moved = md_off_best_above(s);
+        const pb::Hash32 row = mon_block(s.h.mon_tip - 1);
+        const pb::ServePassOut p = s.pass(in_attempt(true));
+        md_print_made(tag, s, row);
+        const std::size_t size0 = s.B().pending().size();
+        const bool kept = moved && md_made_median(s, row) && md_kept(p, s, t1) && p.action == pb::TickAction::Void
+                          && s.B().pending().cap() == 1 && size0 == 0;
+        // three own shares on the held job: one tip and one h, so the full set puts out the lowest id first (as n3)
+        std::vector<std::pair<pb::Hash32, std::uint32_t>> v;
+        if (const std::optional<pb::IssuedJob> j = s.g->js.issued(t1, kRigMine))
+            for (std::uint32_t nonce = 6211; nonce <= 6213; ++nonce)
+                v.emplace_back(pb::receipt_id(own_body(j->job, nonce)), nonce);
+        std::sort(v.begin(), v.end());
+        bool ends = false;
+        const ScreenCount c0 = screen_count(s);
+        if (v.size() == 3) {
+            const std::optional<pb::NodeEventResult> r_mid = s.share(t1, v[1].second);
+            const bool mid_held = s.B().pending().holds(v[1].first);
+            const std::optional<pb::NodeEventResult> r_hi = s.share(t1, v[2].second);
+            const bool put_out = r_mid && r_mid->action == pb::NodeAction::Pending && mid_held && r_hi
+                                 && r_hi->action == pb::NodeAction::Pending && !s.B().pending().holds(v[1].first)
+                                 && s.B().pending().holds(v[2].first);
+            const std::optional<pb::NodeEventResult> r_lo = s.share(t1, v[0].second);
+            const bool at_once = r_lo && r_lo->action == pb::NodeAction::None && !s.B().pending().holds(v[0].first)
+                                 && s.B().pending().holds(v[2].first);
+            ends = put_out && at_once && s.B().pending().size() == 1;
+        }
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag, c0, c1);
+        std::printf("  %s: moved %d; kept %d (action %s); cap %llu, pending before %zu, after %zu; ends %d\n", tag.c_str(),
+                    moved ? 1 : 0, kept ? 1 : 0, action_name(p.action),
+                    static_cast<unsigned long long>(s.B().pending().cap()), size0, s.B().pending().size(), ends ? 1 : 0);
+        check(kept, tag + ": off the best tip the median DEFER keeps the held template and voids the list (B's pending cap 1, "
+                          "its set empty)");
+        check(ends && c1.calls == c0.calls + 3 && c1.stale == c0.stale,
+              tag + ": the pending set full during a keep: an own share on the held job puts out the receipt below it (one "
+                    "tip, one h: the lower id), and one below every held receipt goes at once; the set stays at its cap");
+        return;
+    }
+    if (k == "nck10") {
+        const bool moved = md_off_best_above(s);
+        const pb::Hash32 row = mon_block(s.h.mon_tip - 1);
+        const pb::ServePassOut p = s.pass(in_attempt(true));
+        md_print_made(tag, s, row);
+        const bool kept = moved && md_made_median(s, row) && md_kept(p, s, t1) && p.action == pb::TickAction::Void;
+        const std::optional<pb::IssuedJob> j = s.g->js.issued(t1, kRigMine);
+        const std::optional<std::uint64_t> origin = j ? s.B().receipt_origin(j->job.body) : std::nullopt;
+        // A's chain moves (per step one Monero move of Fresh and one carrier of A; the median row shown while B admits
+        // them, as nck15) until the held job's origin bin is sealed at B's best (H(L) >= origin + open_bins), in at
+        // most open_bins steps
+        const std::uint64_t F = s.B().config().p.open_bins, fresh = s.B().config().p.fresh_max;
+        s.hidden.erase(row);
+        bool follows = true;
+        std::optional<std::uint64_t> H = s.B().best_record();
+        for (std::uint64_t i = 0; origin && i < F && !(H && *H >= *origin + F); ++i) {
+            s.h.tick_monero(fresh);
+            follows = follows && s.h.mine(s.a, 1, 6300 + static_cast<std::uint32_t>(i)).action == pb::NodeAction::Placed
+                      && s.B().tree().best().id == s.h[s.a].tree().best().id;
+            H = s.B().best_record();
+        }
+        s.hidden.insert(row);
+        const bool sealed = origin && H && *H >= *origin + F;
+        pb::Hash32 own{};
+        const ScreenCount c0 = screen_count(s);
+        const std::optional<pb::NodeEventResult> r = s.share(t1, 6221, &own);
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag, c0, c1);
+        // Row 21 (pathb_admit.hpp:1617-1623) reads the origin bin's basis by basis_of (pathb_claim_view.hpp:66-67):
+        // Computed when the node has no claim view. B is built with no loaded state and never joins (its claim view is
+        // set only from a loaded joined store or at a join, pathb_node.hpp:552-556, :3312), so the basis is Computed: a
+        // sealed origin bin is REFUSE at row 21 with no alarm (fail_row, pathb_admit.hpp:422-426); a claim basis would
+        // give a ClaimAlarm DEFER with the alarm raised (pathb_admit.hpp:413-418).
+        const bool computed = s.B().joined() == nullptr;
+        std::printf("  %s: origin bin %llu, H(L) %llu, open bins %llu; share end %d, verdict %d, row %d, body %zu, "
+                    "alarm %d; basis %s\n",
+                    tag.c_str(), static_cast<unsigned long long>(origin.value_or(0)),
+                    static_cast<unsigned long long>(H.value_or(0)), static_cast<unsigned long long>(F),
+                    r ? static_cast<int>(r->action) : -1, r ? static_cast<int>(r->admit.verdict) : -1,
+                    r ? static_cast<int>(r->admit.row) : -1, r ? r->admit.body : std::size_t{0},
+                    r ? (r->admit.alarm ? 1 : 0) : -1, computed ? "Computed (no claim view)" : "a claim view");
+        const bool row21 = r && r->admit.verdict == pb::AdmitVerdict::Refuse && r->admit.row == pb::RowId::R21
+                           && !r->admit.alarm;
+        const bool nowhere = r && r->action != pb::NodeAction::Pending && r->action != pb::NodeAction::Placed
+                             && !s.B().pending().holds(own) && s.B().tree().find(own) == nullptr
+                             && c1.deferred == c0.deferred;
+        check(kept, tag + ": off the best tip the median DEFER keeps the held template and voids the list");
+        check(follows && sealed && computed && c1.calls == c0.calls + 1 && row21 && nowhere,
+              tag + ": the best chain moved past the held job's origin bin during the keep: an own share on the held job "
+                    "runs (one call) and ends REFUSE at row 21 (its origin bin sealed, basis Computed, no alarm), "
+                    "stored nowhere");
+        return;
+    }
+    if (k == "nck7") {
+        // on the best tip
+        s.hidden.insert(low);
+        const pb::ServePassOut p = s.pass(in_attempt(true));
+        md_print_made(tag + " on the best tip", s, low);
+        const bool kept = md_kept(p, s, t1);
+        s.hidden.insert(pr1);
+        (void)s.pass(in_check());
+        const ScreenCount c0 = screen_count(s);
+        const std::optional<pb::NodeEventResult> r = s.share(t1, 6121);
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag + " on the best tip", c0, c1);
+        check(kept && s.g->js.marked(t1) && c1.calls == c0.calls + 1 && row_defer(r, pb::RowId::R5, 0)
+                      && c1.deferred == c0.deferred,
+              tag + ": a kept template whose P_r is then not held (marked at the check): an own share on it, one call, "
+                    "DEFERred at row 5, stored nowhere");
+        // off the best tip
+        ScreenRig o;
+        const std::uint32_t u1 = o.attempt(false);
+        const pb::Hash32 upr = o.p_r_now();
+        const bool moved = u1 != 0 && md_off_best_above(o);
+        const pb::Hash32 orow = mon_block(o.h.mon_tip - 1);
+        const pb::ServePassOut q = o.pass(in_attempt(true));
+        md_print_made(tag + " off the best tip", o, orow);
+        const bool okept = md_made_median(o, orow) && md_kept(q, o, u1) && q.action == pb::TickAction::Void;
+        o.hidden.insert(upr);
+        (void)o.pass(in_check());
+        const ScreenCount d0 = screen_count(o);
+        const std::optional<pb::NodeEventResult> r2 = o.share(u1, 6122);
+        const ScreenCount d1 = screen_count(o);
+        print_screen(tag + " off the best tip", d0, d1);
+        check(moved && okept && o.g->js.marked(u1)
+                      && d1.calls == d0.calls + 1 && row_defer(r2, pb::RowId::R19, 0) && d1.deferred == d0.deferred,
+              tag + ": off the best tip: one call, its lone receipt DEFERred at row 19 (P_r not held), stored nowhere");
+        return;
+    }
+    if (k == "nck8") {
+        s.hidden.insert(low);
+        const pb::ServePassOut p = s.pass(in_attempt(true));
+        const bool kept = md_kept(p, s, t1);
+        s.hidden.erase(low);
+        const std::uint64_t made0 = s.g->made, ticks0 = s.g->ticks;
+        const ScreenCount c0 = screen_count(s);
+        const pb::ServePassOut q = s.pass(in_check());
+        const std::optional<pb::NodeEventResult> r = s.share(t1, 6131);
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag, c0, c1);
+        check(kept && q.due == pb::ServeDue::Check && q.subject == pb::TickSubject::Kept && s.g->made == made0
+                      && s.g->ticks == ticks0 + 1 && r && c1.calls == c0.calls + 1 && c1.stale == c0.stale,
+              tag + ": the row shown again: a check pass (no attempt) ticks the held template; an own share on it runs");
+        pb::ServeDueIn w = in_check();
+        const bool waits = pb::serve_due(w).due == pb::ServeDue::Check;
+        w.epoch_moved = true;
+        const bool epoch = pb::serve_due(w).due == pb::ServeDue::Attempt;
+        w.epoch_moved = false;
+        w.held = false;
+        const bool none_held = pb::serve_due(w).due == pb::ServeDue::Attempt;
+        check(waits && epoch && none_held,
+              tag + ": the wait: a throttle pass with a template held and no move checks; with the source's epoch moved, or "
+                    "no template held, it attempts");
+        return;
+    }
+    if (k == "nck9") {
+        s.hidden.insert(low);
+        s.g->gate.suspended = true;
+        s.g->queue.push_back(RigHit{t1, 6141, false, true});
+        const std::uint64_t own0 = s.g->own_calls, drop0 = s.g->dropped;
+        const pb::ServePassOut p = s.pass(in_attempt(true));
+        md_print_made(tag + " on the best tip", s, low);
+        const bool on = p.tmpl == pb::PassTemplate::NoTemplate && !p.preview_closed && !p.gate_closed && !p.mismatch
+                        && s.g->own_calls == own0 + 1 && s.g->dropped == drop0;
+        ScreenRig o;
+        const std::uint32_t u1 = o.attempt(false);
+        const bool moved = u1 != 0 && md_off_best_above(o);
+        const pb::Hash32 orow = mon_block(o.h.mon_tip - 1);
+        o.g->gate.suspended = true;
+        o.g->queue.push_back(RigHit{u1, 6142, false, true});
+        const std::uint64_t oown0 = o.g->own_calls, odrop0 = o.g->dropped;
+        const pb::ServePassOut q = o.pass(in_attempt(true));
+        md_print_made(tag + " off the best tip", o, orow);
+        const bool off = moved && md_made_median(o, orow) && q.tmpl == pb::PassTemplate::NoTemplate
+                         && q.preview_closed && q.gate_closed && !q.mismatch
+                         && o.g->own_calls == oown0 && o.g->dropped == odrop0 + 1;
+        std::printf("  %s: on the best tip: preview closed %d, gate closed %d, own calls %+lld, dropped %+lld; off it: "
+                    "preview closed %d, gate closed %d, own calls %+lld, dropped %+lld\n",
+                    tag.c_str(), p.preview_closed ? 1 : 0, p.gate_closed ? 1 : 0, dl(s.g->own_calls, own0),
+                    dl(s.g->dropped, drop0), q.preview_closed ? 1 : 0, q.gate_closed ? 1 : 0, dl(o.g->own_calls, oown0),
+                    dl(o.g->dropped, odrop0));
+        check(on, tag + ": the listener gate closed, a template held on the view's best tip, the median DEFER: the preview "
+                        "and the gate open, the drained share runs");
+        check(off, tag + ": the held template off the view's best tip: the preview and the gate stay closed, the share "
+                         "dropped");
+        return;
+    }
+    if (k == "nck11") {
+        const std::uint64_t row_h = s.h.mon_tip - 59;
+        s.hidden.insert(low);
+        s.rows.kept_from = row_h + 1;
+        const pb::PathbTemplate tm = s.B().make_template(s.h.now);
+        const ScreenCount c0 = screen_count(s);
+        const pb::ServePassOut p = s.pass(in_attempt(true));
+        const bool kept = md_kept(p, s, t1);
+        const std::optional<pb::NodeEventResult> r = s.share(t1, 6151);
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag, c0, c1);
+        check(md_median_defer(tm, low, pb::Missing::RowBelowKept) && kept && c1.clears == c0.clears && r
+                      && c1.calls == c0.calls + 1 && c1.stale == c0.stale,
+              tag + ": the median row below the oldest kept row (RowBelowKept): the held template kept, a later own share "
+                    "runs");
+        return;
+    }
+    if (k == "nck12") {
+        s.rows.misnamed.insert(low);
+        std::optional<std::uint64_t> m;
+        const pb::BranchStatus st = pb::timestamp_median_for_child(s.view, pr1, m);
+        const bool inconsistent = !st.selected() && st.reason == pb::DeferReason::Inconsistent && st.missing == low;
+        const pb::PathbTemplate tm = s.B().make_template(s.h.now);
+        const ScreenCount c0 = screen_count(s);
+        const pb::ServePassOut p = s.pass(in_attempt(true));
+        const bool kept = md_kept(p, s, t1);
+        const std::optional<pb::NodeEventResult> r = s.share(t1, 6161);
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag, c0, c1);
+        check(inconsistent && md_median_defer(tm, low, pb::Missing::MissingBlock) && kept
+                      && c1.clears == c0.clears && r && c1.calls == c0.calls + 1 && c1.stale == c0.stale,
+              tag + ": the walk stops Inconsistent at a median row: the build's Defer names it (cause MissingBlock), the "
+                    "held template kept, a later own share runs");
+        return;
+    }
+    if (k == "nck13") {
+        s.hidden.insert(low);
+        const std::uint32_t id0 = s.g->js.template_id();
+        const std::uint64_t n0 = s.g->notifies;
+        const pb::ServePassOut p = s.pass(in_attempt(true));
+        const bool same = md_kept(p, s, t1) && p.action == pb::TickAction::Nothing && p.tid == 0
+                          && s.g->js.template_id() == id0 && s.g->notifies == n0;
+        // a peer's receipt (A's job at the same tip and Monero tip) offered to B while the row is held
+        s.hidden.erase(low);
+        const std::optional<pb::PathbJob> ja = s.h.job(s.a, 3, 6171);
+        bool pended = false;
+        if (ja) {
+            const pb::ReceiptBodyV3 rr = own_body(*ja, 6171);
+            const std::vector<pb::NodeEventResult> rs =
+                    s.B().on_receipts(s.a, *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{rr}, pb::kRuledLaneParams));
+            pended = rs.size() == 1 && rs[0].action == pb::NodeAction::Pending && s.B().pending().holds(pb::receipt_id(rr));
+        }
+        s.hidden.insert(low);
+        const pb::ServePassOut q = s.pass(in_attempt(true));
+        const bool one = q.tmpl == pb::PassTemplate::NoTemplate && q.action == pb::TickAction::Reissue && q.tid != 0
+                         && q.tid != id0 && s.g->js.template_id() == q.tid && s.g->notifies == n0 + 1;
+        std::printf("  %s: keep 1: action %s, tid %u; receipt pending %d; keep 2: action %s, tid %u; notifies %+lld\n",
+                    tag.c_str(), action_name(p.action), p.tid, pended ? 1 : 0, action_name(q.action), q.tid,
+                    dl(s.g->notifies, n0));
+        check(same, tag + ": a keep with the list unchanged: no new id, no notify");
+        check(pended && one, tag + ": a peer's receipt pending, the next keep: the list changed, one new id (re-issued)");
+        return;
+    }
+    if (k == "nck14") {
+        s.hidden.insert(low);
+        const pb::ServePassOut p = s.pass(in_attempt(true));
+        const bool kept = md_kept(p, s, t1);
+        s.hidden.insert(pr1);
+        const ScreenCount c0 = screen_count(s);
+        const pb::ServePassOut q = s.pass(in_attempt(true));
+        const bool withdrawn = !s.g->js.has_template() && !s.g->js.issued(t1, kRigMine).has_value();
+        const std::optional<pb::NodeEventResult> r = s.share(t1, 6181);
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag, c0, c1);
+        check(kept && q.tmpl == pb::PassTemplate::Cleared && c1.clears == c0.clears + 1 && withdrawn && !r && c1.calls == c0.calls
+                      && c1.stale == c0.stale + 1,
+              tag + ": after a keep, P_r itself not held at the next attempt: cleared, every kept id withdrawn, a later "
+                    "own share stale");
+        return;
+    }
+    if (k == "nck15") {
+        const bool moved = md_off_best_above(s);
+        const pb::Hash32 row = mon_block(s.h.mon_tip - 1);
+        const pb::ServePassOut p1 = s.pass(in_attempt(true));
+        md_print_made(tag + " first pass", s, row);
+        const bool kept = md_made_median(s, row) && md_kept(p1, s, t1) && p1.action == pb::TickAction::Void;
+        const std::optional<pb::NodeEventResult> r1 = s.share(t1, 6191);
+        s.hidden.erase(row);
+        const bool moved2 = s.h.mine(s.a, 1, 6192).action == pb::NodeAction::Placed
+                            && s.B().tree().best().id == s.h[s.a].tree().best().id;
+        // the next build's P_t is the new best's: the Monero tip two above it and P_r's parent hidden (as
+        // md_off_best_above); the first row stays shown, it now lies on the new tip's window walk
+        s.h.tick_monero(2);
+        const pb::Hash32 row2 = mon_block(s.h.mon_tip - 1);
+        s.hidden.insert(row2);
+        const pb::ServePassOut p2 = s.pass(in_attempt(true));
+        md_print_made(tag + " second pass", s, row2);
+        const bool kept2 = md_made_median(s, row2) && p2.action == pb::TickAction::Void;
+        const std::optional<pb::NodeEventResult> r2 = s.share(t1, 6193);
+        for (const std::optional<pb::NodeEventResult>* r : {&r1, &r2})
+            std::printf("  %s: share end %d, verdict %d, row %d, body %zu\n", tag.c_str(),
+                        *r ? static_cast<int>((*r)->action) : -1, *r ? static_cast<int>((*r)->admit.verdict) : -1,
+                        *r ? static_cast<int>((*r)->admit.row) : -1, *r ? (*r)->admit.body : std::size_t{0});
+        const bool r20_1 = r1 && r1->admit.row == pb::RowId::R20, r20_2 = r2 && r2->admit.row == pb::RowId::R20;
+        // row 20 judged both: each share ended at row 20 or at a later row (a pending end is row 30)
+        const bool judged = r1 && r2 && r1->admit.row >= pb::RowId::R20 && r2->admit.row >= pb::RowId::R20;
+        check(moved && moved2 && kept && kept2 && judged && r20_1 == r20_2,
+              tag + ": off the best tip while the best chain moves: kept and voided at each pass, each own share's end "
+                    "at row 20 or a later row (printed), row 20's verdict the same at both");
+        return;
+    }
+    if (k == "nck18") {
+        s.hidden.insert(low);
+        const pb::ServePassOut p = s.pass(in_attempt(true));
+        const bool kept = md_kept(p, s, t1) && p.action == pb::TickAction::Nothing;
+        pb::Hash32 own{};
+        const ScreenCount c0 = screen_count(s);
+        const std::optional<pb::NodeEventResult> r = s.share(t1, 6201, &own);
+        const ScreenCount c1 = screen_count(s);
+        print_screen(tag, c0, c1);
+        check(kept && c1.calls == c0.calls + 1 && r
+                      && r->action == pb::NodeAction::Placed && s.B().tree().find(own) != nullptr,
+              tag + ": a keep on the best tip leaves the list current: a later own share on the held job is its own "
+                    "carrier, placed");
+        return;
+    }
+    check(false, tag + ": no such key");
+}
+// The kept display, read as text in the main program's source (no KAT runs its serve loop): the template step's arm
+// sets the display flag template_kept on NoTemplate and on a Defer on a median row, a clear resets it, and the
+// template line prints "kept", not "none", while the held template is served.
+#ifndef V37_MAIN_SRC
+#error "V37_MAIN_SRC must name src/c2pool/v37/main_v37_xmr.cpp"
+#endif
+// The serve pass's keep key (a payout-path line) and the display arm are written apart: both texts are read here, so
+// neither changes without this section going RED.
+#ifndef V37_SERVE_PASS_SRC
+#error "V37_SERVE_PASS_SRC must name src/c2pool/v37/xmr/pathb/pathb_serve_pass.hpp"
+#endif
+bool md_text_follows(const std::string& text, const std::string& a, const std::string& b) {
+    const std::size_t i = text.find(a);
+    if (i == std::string::npos) return false;
+    std::size_t j = i + a.size();
+    while (j < text.size() && (text[j] == ' ' || text[j] == '\n' || text[j] == '\r' || text[j] == '\t')) ++j;
+    return text.compare(j, b.size(), b) == 0;
+}
+void md_kept_display_pin() {
+    std::ifstream in(V37_MAIN_SRC, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::string arm_a = "} else if (t.status == pb::TemplateStatus::NoTemplate ||";
+    const std::string arm_b = "(t.status == pb::TemplateStatus::Defer && t.fetch_cause.has_value())) {";
+    const bool arm = md_text_follows(text, arm_a, arm_b) && md_text_follows(text, arm_b, "template_kept = jobs.has_template();");
+    const bool line =
+            text.find("const bool kept_now = tstatus != pb::TemplateStatus::Ok && template_kept && jobs.has_template();")
+                    != std::string::npos
+            && text.find("kept_now ? \"kept\" : \"none\"") != std::string::npos;
+    // a clear withdraws the held template: the display flag is reset with it (display only; master's clear too)
+    const bool clear = md_text_follows(text, "ops.clear = [&] { jobs.clear();", "template_kept = false; };");
+    std::ifstream sp_in(V37_SERVE_PASS_SRC, std::ios::binary);
+    const std::string sp((std::istreambuf_iterator<char>(sp_in)), std::istreambuf_iterator<char>());
+    const bool key =
+            sp.find("const bool median_defer = made->status == TemplateStatus::Defer && made->fetch_cause.has_value();")
+            != std::string::npos;
+    std::printf("  mdscreen (kept display): source bytes %zu; keep arm %d; template line %d; clear resets %d; pass key %d\n",
+                text.size(), arm ? 1 : 0, line ? 1 : 0, clear ? 1 : 0, key ? 1 : 0);
+    check(arm, "mdscreen (kept display): the template step sets the kept flag on NoTemplate and on a Defer on a median row");
+    check(line, "mdscreen (kept display): the template line prints kept, not none, while the held template is served");
+    check(clear, "mdscreen (kept display): a clear resets the kept flag (nothing is held after it)");
+    check(key, "mdscreen (kept display): the serve pass keeps on status Defer with fetch_cause set, the arm's own test");
+}
+void mdscreen() {
+    for (const char* k : {"40a", "40b", "40c", "40d", "40e", "40f", "35a", "35c", "35d"}) md_screen(k);
+    for (const char* k : {"nck2", "ncw1", "ncw4", "ncw9", "nck4", "nck5", "nck6", "nck7", "nck8", "nck9", "nck10",
+                          "nck11", "nck12", "nck13", "nck14", "nck15", "nck18"})
+        md_keep(k);
+    md_kept_display_pin();
+}
+
+// mdkeptc2 (carried kept values keyed by the own share's frame). (1) Rows held; the Monero tip at
+// x + 2: template on P_r1 = x + 2 with its kept median60 m1, job J1. (2) The Monero tip at x: a template on P_r2 = P_t
+// (a tick at a lower h; no list stays current). (3) An own share on J1: the own receipt b1 with m1. (4) The row
+// x + 1 (P_r1's parent) hidden: P_r1 held, a median row missing. (5) A tick on P_t: its list holds b1 (it keeps a value); job J3.
+// (6) The twin places C2 (the own carrier the share of (7) makes) and builds X on it: its own body on P_t, its list
+// [b1] (make_job on a fixture list); X offered to B first: parked, parent unknown. (7) The own share on J3: C2 placed
+// with b1 carried (b1's kept value applied: the one application in the call); X released inside the call reads no kept
+// value (its frame is not the own share's) and ends in row 22's STRIKE (b1 placed on its chain): not placed, not parked.
+// ('e'): the same with b1 a peer's receipt (A's, on P_r1) pended with the rows held (as mdkeptlist (a)), the tick
+// taken before the row is hidden.
+void md_released(char k) {
+    CRig g(0, true);
+    const std::string tag = k == 'c' ? "mdkeptc2 (c, own receipt)" : "mdkeptc2 (e, peer receipt)";
+    g.h.mon_tip = g.x + 2;
+    pb::ReceiptBodyV3 b1;
+    bool ok = g.ok;
+    if (k == 'c') {
+        const std::optional<pb::PathbJob> j1 = g.h.job(g.b, 6, 5700);
+        ok = ok && j1 && j1->body.blob.prev_id == mon_block(g.x + 2) && j1->median60_kept;
+        g.h.mon_tip = g.x;
+        ok = ok && j1 && g.h.job(g.b, 6, 5701).has_value() && g.B().carried_seq() != j1->carried_seq;
+        b1 = j1 ? own_body(*j1, 5700) : pb::ReceiptBodyV3{};
+        ok = ok && g.B().on_own_share(*j1, 5700, pb::Hash32{}).action == pb::NodeAction::Pending;
+    } else {
+        b1 = g.body_on(g.a, 3, 5800);
+        g.h.mon_tip = g.x;
+        ok = ok && g.offer(b1) == pb::NodeAction::Pending;
+    }
+    const pb::Hash32 b1id = pb::receipt_id(b1);
+    ok = ok && g.B().pending().get(b1id) && g.B().pending().get(b1id)->median60_kept.has_value();
+    std::optional<pb::PathbJob> j3;
+    if (k == 'e') j3 = g.h.job(g.b, 6, 5710);
+    g.hidden.insert(mon_block(g.x + 1));
+    if (k == 'c') j3 = g.h.job(g.b, 6, 5710);
+    ok = ok && j3 && carries(*j3, b1id) == 1 && j3->body.blob.prev_id == mon_block(g.x);
+    pb::Hash32 c2{}, xid{};
+    std::vector<std::uint8_t> xframe;
+    if (ok) {
+        pb::CarrierBodyV3 cc;
+        cc.own = own_body(*j3, 5710);
+        cc.carried = j3->carried;
+        c2 = pb::receipt_id(cc.own);
+        pb::PathbNode& tw = g.h[g.t];
+        ok = tw.on_carrier(g.b, *pb::encode_fc_carrier(0, cc, pb::kRuledLaneParams.r_max)).action == pb::NodeAction::Placed
+             && tw.tree().best().id == c2;
+        pb::PathbTemplate tx = tw.make_template(g.h.now);
+        ok = ok && tx.status == pb::TemplateStatus::Ok && tx.tip == c2 && tx.p_r == mon_block(g.x);
+        auto cs = std::make_shared<pb::CarriedSet>();
+        cs->tip = c2;
+        cs->h_c = tx.h;
+        cs->bodies = {b1};
+        cs->ids = {b1id};
+        cs->receipts_root = tw.tree().next_receipts_root(c2, cs->ids);
+        cs->kept = {std::nullopt};
+        tx.carried = cs;
+        const std::optional<pb::PathbJob> jx = ok && cs->receipts_root ? tw.make_job(tx, g.h.session(3, 5720)) : std::nullopt;
+        ok = ok && jx.has_value();
+        if (ok) {
+            pb::CarrierBodyV3 xb;
+            xb.own = own_body(*jx, 5720);
+            xb.carried = jx->carried;
+            xid = pb::receipt_id(xb.own);
+            xframe = *pb::encode_fc_carrier(0, xb, pb::kRuledLaneParams.r_max);
+        }
+    }
+    const std::size_t dx0 = g.B().deferred().size();
+    ok = ok && g.B().on_carrier(g.t, xframe).action == pb::NodeAction::Parked && g.B().tree().find(xid) == nullptr
+         && g.B().deferred().size() == dx0 + 1;
+    if (!ok) {
+        check(false, tag + ": setup (b1 pended with its kept value, J3 carries it, X parked on C2)");
+        return;
+    }
+    const CSnap s0 = g.snap();
+    const pb::NodeEventResult res = g.B().on_own_share(*j3, 5710, pb::Hash32{});
+    const CSnap s1 = g.snap();
+    const bool b1_placed = placed_best(g.B(), b1id);
+    std::printf("  %s: action %d; C2 in the tree %d; b1 placed %d; kept applied %+lld; pending %+lld; X in the tree %d; "
+                "deferred %+lld (X out of the store, not parked again)\n",
+                tag.c_str(), static_cast<int>(res.action), g.B().tree().find(c2) != nullptr ? 1 : 0, b1_placed ? 1 : 0,
+                dl(s1.applied, s0.applied), dl(s1.pending, s0.pending), g.B().tree().find(xid) != nullptr ? 1 : 0,
+                dl(s1.deferred, s0.deferred));
+    check(res.action == pb::NodeAction::Placed && g.B().tree().find(c2) != nullptr && b1_placed && s1.applied == s0.applied + 1
+                  && s1.pending + 1 == s0.pending && g.B().tree().find(xid) == nullptr && s1.deferred + 1 == s0.deferred,
+          tag + ": the carried kept value is read only in the own share's frame: applied exactly once in the call (C2's "
+                "body b1), not in the released frame X, which ends in master's STRIKE and is not placed or parked");
+}
+void mdkeptc2() {
+    md_released('c');
+    md_released('e');
+}
+
+// mdorder: master's earlier waits keep their words when P_r also misses a median row (the row x + 1 hidden, P_r =
+// x + 2). A second row hidden from every view at x - 80 (a KAT shape: below height(P_r) - 59, at or above height(P_t) -
+// 734: inside P_t's window, outside P_r's 60 rows). ('v'): A's carrier on P_r = x + 2 offered to B: master's R10
+// DEFER naming the window's missing row; the control (only the second row hidden) ends the same. At B's builder:
+// (window) master's Defer, fetch = the window's missing row; (weights) P_r's weight record removed: master's Defer,
+// fetch = P_r; (all pass) the Defer on the median row (the cause MissingBlock), no job.
+void md_order(char k) {
+    CRig g;
+    const std::string tag = std::string("mdorder (") + k + ")";
+    const pb::Hash32 row = mon_block(g.x + 1), second = mon_block(g.x - 80), p_r = mon_block(g.x + 2);
+    g.h.mon_tip = g.x + 2;
+    bool ok = g.ok;
+    if (k == 'v' || k == 'V') {  // 'V': the control, the median rows held
+        ok = ok && g.h.mine(g.a, 2, 5900, false).action == pb::NodeAction::Placed;
+        const pb::CarrierBodyV3* cb = g.A().bodies().get(g.A().tree().best().id);
+        ok = ok && cb != nullptr && cb->own.blob.prev_id == p_r;
+        if (k == 'v') g.hidden.insert(row);
+        g.hidden.insert(second);
+        const std::size_t d0 = g.B().deferred().size();
+        const pb::NodeEventResult r =
+                cb != nullptr ? g.B().on_carrier(g.a, *pb::encode_fc_carrier(0, *cb, pb::kRuledLaneParams.r_max)) : pb::NodeEventResult{};
+        std::printf("  %s: setup %d; action %d; verdict %d; row %d; fetch is the window's row %d; deferred %+lld\n",
+                    tag.c_str(), ok ? 1 : 0, static_cast<int>(r.action), static_cast<int>(r.admit.verdict),
+                    static_cast<int>(r.admit.row), r.admit.fetch == second ? 1 : 0, dl(g.B().deferred().size(), d0));
+        check(ok && r.action == pb::NodeAction::Parked && r.admit.verdict == pb::AdmitVerdict::Defer
+                      && r.admit.row == pb::RowId::R10 && r.admit.fetch == second,
+              tag + (k == 'v' ? ": a relay frame whose P_r misses a median row and whose R10 window is not held: master's R10 "
+                                "DEFER naming the window's row"
+                              : ": the control, the median rows held: the same R10 DEFER"));
+        return;
+    }
+    g.hidden.insert(row);
+    if (k == 'w') g.hidden.insert(second);
+    if (k == 'g') g.rows.weightless.insert(p_r);
+    const pb::PathbTemplate t = g.B().make_template(g.h.now);
+    const pb::Hash32 want = k == 'w' ? second : k == 'g' ? p_r : row;
+    const bool cause_ok = k != 'a' || (t.fetch_cause && *t.fetch_cause == pb::Missing::MissingBlock);
+    std::printf("  %s: status %d; fetch is the expected id %d; no job %d\n", tag.c_str(), static_cast<int>(t.status),
+                t.fetch == want ? 1 : 0, g.h.job(g.b, 0, 5910).has_value() ? 0 : 1);
+    check(ok && t.status == pb::TemplateStatus::Defer && t.fetch == want && cause_ok && !g.h.job(g.b, 0, 5911).has_value(),
+          tag + (k == 'w'   ? ": the builder, P_r missing a median row and the window not held: master's Defer on the window's row"
+                 : k == 'g' ? ": the builder, P_r missing a median row and its weight record: master's Defer on P_r"
+                            : ": the builder, every step passes: the Defer on the median row, no job"));
+}
+void mdorder() {
+    md_order('v');
+    md_order('V');
+    md_order('w');
+    md_order('g');
+    md_order('a');
+}
+
+// mdclaim (the claim-flag control of the own-share row): A and B share six carriers, then split: A mines
+// four, B two (a lighter branch). A asks B for its branch's headers and indexes them (bound to no body). r2 is B's
+// receipt on its tip. An own share at A on a fixture job (A's job with its list replaced by [r2]; the list and the seq
+// are those of the job in hand): the walk of r2's tip runs over the unbound header variants and ends non-passing with
+// its claim flag set (body 1). Read: the result, the deferred store, the pending set, demoted own and the floods of the
+// own id. Then a body set for r2's tip (a walked id): take_rewalk_frames.
+void mdclaim() {
+    const KatNet net;
+    Harness h(net);
+    const std::size_t a = h.add(table0(net), true);
+    const std::size_t b = h.add(table0(net), true);
+    for (int i = 0; i < 6; ++i) {
+        h.tick_monero(1);
+        h.mine(a, static_cast<std::size_t>(i % 3), 6000 + static_cast<std::uint32_t>(i));
+    }
+    const pb::Hash32 fork = h[a].tree().best().id;
+    h.cut = {{a, b}, {b, a}};
+    for (int i = 0; i < 4; ++i) h.mine(a, 0, 6100 + static_cast<std::uint32_t>(i));
+    for (int i = 0; i < 2; ++i) h.mine(b, 1, 6200 + static_cast<std::uint32_t>(i));
+    const pb::Hash32 b_tip = h[b].tree().best().id;
+    h.cut.clear();
+    h.q.clear();
+    bool ok = h[a].tree().best().pos == 10 && h[b].tree().best().pos == 8 && h[a].tree().find(b_tip) == nullptr
+              && h[a].request_headers(b, fork, b_tip, 16, h.now) && !h.q.empty();
+    int hkind = -1;
+    if (ok) {
+        const Msg req = h.q.front();
+        h.q.pop_front();
+        const std::vector<std::vector<std::uint8_t>> fr = h[b].serve_getheaders(a, req.frame, h.now).frames;
+        ok = fr.size() == 1;
+        if (ok) hkind = static_cast<int>(h[a].on_headers(b, fr[0], h.now).kind);
+    }
+    const std::size_t indexed = pb::PathbNodeTestAccess::headers(h[a]).size();
+    ok = ok && indexed == 2 && h[a].tree().find(b_tip) == nullptr && h[a].tree().best().pos == 10;
+    h.q.clear();
+    const std::optional<pb::PathbJob> jb = h.job(b, 1, 6300);
+    const pb::ReceiptBodyV3 r2 = jb ? own_body(*jb, 6300) : pb::ReceiptBodyV3{};
+    ok = ok && jb && r2.side.tip == b_tip;
+    std::optional<pb::PathbJob> ja = h.job(a, 2, 6310);
+    ok = ok && ja && ja->tip == h[a].tree().best().id;
+    if (ja) {
+        ja->carried = {r2};  // a fixture job: its list holds r2; its seq is the job's own
+        ja->carried_kept.assign(1, std::nullopt);
+    }
+    const pb::ReceiptBodyV3 ob = ja ? own_body(*ja, 6310) : pb::ReceiptBodyV3{};
+    const pb::Hash32 own = pb::receipt_id(ob);
+    std::printf("  mdclaim (claim flag): setup %d; headers kind %d, indexed %zu\n", ok ? 1 : 0, hkind, indexed);
+    if (!ok) {
+        check(false, "mdclaim (claim flag): setup (a lighter branch's headers indexed at A, unbound; r2 on its tip)");
+        return;
+    }
+    h.q.clear();
+    const std::size_t p0 = h[a].pending().size(), d0 = h[a].deferred().size();
+    const std::uint64_t o0 = h[a].demoted_counts().own;
+    const std::size_t f0 = floods_of(h, a, ob);
+    const pb::NodeEventResult res = h[a].on_own_share(*ja, 6310, pb::Hash32{});
+    const std::size_t p1 = h[a].pending().size(), d1 = h[a].deferred().size();
+    const std::uint64_t o1 = h[a].demoted_counts().own;
+    const std::size_t floods = floods_of(h, a, ob) - f0;
+    const pb::CarrierBodyV3* tb = h[b].bodies().get(b_tip);
+    const bool set_in = tb != nullptr && h[a].on_body_set(b, *pb::encode_fc_carrier(0, *tb, pb::kRuledLaneParams.r_max));
+    const std::size_t rewalks = h[a].take_rewalk_frames().size();
+    std::printf("  mdclaim (claim flag): action %d (verdict %d, row %d, body %zu, claim flag %d); own pending %d, in the tree "
+                "%d; pending %+lld; deferred %+lld; demoted own %+lld; floods of the own id %zu; body set taken %d; "
+                "re-walk frames %zu\n",
+                static_cast<int>(res.action), static_cast<int>(res.admit.verdict), static_cast<int>(res.admit.row),
+                res.admit.body, res.admit.claim_based ? 1 : 0, h[a].pending().holds(own) ? 1 : 0,
+                h[a].tree().find(own) != nullptr ? 1 : 0, dl(p1, p0), dl(d1, d0), dl(o1, o0), floods, set_in ? 1 : 0,
+                rewalks);
+    check(res.action == pb::NodeAction::Parked && res.admit.verdict == pb::AdmitVerdict::Defer && res.admit.body == 1
+                  && res.admit.claim_based && d1 == d0 + 1 && p1 == p0 && o1 == o0 && floods == 0
+                  && h[a].tree().find(own) == nullptr && !h[a].pending().holds(own),
+          "mdclaim (claim flag): a carried body's DEFER with the claim flag set (its tip walked over unbound header variants): "
+          "the result, the deferred store, the pending set, demoted own and the floods of the own id");
+    check(set_in && rewalks == 1,
+          "mdclaim (claim flag): a body set for a walked id taken: the frames take_rewalk_frames returns");
+}
+
+// mdkeptg (the control of the re-pend's kept value): b is A's body on P_r = x + 2 (tip position 2) with
+// its timestamp one below the median60 of its P_r (a fixture body). C0, the twin's job on tip position 2 with the
+// fixture list [b] (not placed at the twin), is admitted at B while the row x + 1 is hidden and B's resolve folds as
+// master's (no missing-median-row field, so the median clause is not run): C0 placed with b. The rows held; B takes the twin's
+// heavier branch: C0 undone, b re-pended with no kept value (the clause is true on the re-pend's value). Then the row
+// hidden; a list tick: the set holds no id of b; an own share on that job: placed without b, no kept value applied, no
+// STRIKE, b still pending.
+void mdkeptg() {
+    CRig g(0, true);
+    g.h.mon_tip = g.x + 2;
+    const std::optional<pb::PathbJob> ja = g.h.job(g.a, 3, 5900);
+    bool ok = g.ok && ja && ja->body.blob.prev_id == mon_block(g.x + 2) && ja->median60_kept
+              && ja->median60_kept->value.has_value();
+    const std::uint64_t m = ok ? *ja->median60_kept->value : 1;
+    pb::ReceiptBodyV3 b = ja ? own_body(*ja, 5900) : pb::ReceiptBodyV3{};
+    b.blob.timestamp = m - 1;  // a fixture body: one below the median60 of its P_r
+    const pb::Hash32 bid = pb::receipt_id(b);
+    g.h.mon_tip = g.x;
+    pb::Hash32 c0{};
+    std::vector<std::uint8_t> c0frame;
+    if (ok) {
+        pb::PathbNode& tw = g.h[g.t];
+        pb::PathbTemplate tx = tw.make_template(g.h.now);
+        ok = tx.status == pb::TemplateStatus::Ok && tx.tip == g.B().tree().best().id && tx.p_r == mon_block(g.x);
+        auto cs = std::make_shared<pb::CarriedSet>();
+        cs->tip = tx.tip;
+        cs->h_c = tx.h;
+        cs->bodies = {b};
+        cs->ids = {bid};
+        cs->receipts_root = tw.tree().next_receipts_root(tx.tip, cs->ids);
+        cs->kept = {std::nullopt};
+        tx.carried = cs;
+        const std::optional<pb::PathbJob> jx = ok && cs->receipts_root ? tw.make_job(tx, g.h.session(3, 5910)) : std::nullopt;
+        ok = ok && jx.has_value();
+        if (ok) {
+            pb::CarrierBodyV3 cb;
+            cb.own = own_body(*jx, 5910);
+            cb.carried = jx->carried;
+            c0 = pb::receipt_id(cb.own);
+            c0frame = *pb::encode_fc_carrier(0, cb, pb::kRuledLaneParams.r_max);
+        }
+    }
+    g.hidden.insert(mon_block(g.x + 1));
+    g.master_fold = true;
+    ok = ok && g.B().on_carrier(g.t, c0frame).action == pb::NodeAction::Placed && g.B().tree().best().id == c0
+         && placed_best(g.B(), bid) && g.h[g.t].tree().find(c0) == nullptr;
+    g.master_fold = false;
+    g.hidden.clear();
+    // the switch: the twin, cut off from A and B, mines two carriers on P_r = x carrying nothing; B takes them
+    g.h.cut = {{g.a, g.t}, {g.t, g.a}, {g.b, g.t}, {g.t, g.b}};
+    for (std::uint32_t i = 0; i < 2 && ok; ++i) ok = g.h.mine(g.t, 3, 5911 + i).action == pb::NodeAction::Placed;
+    std::uint64_t rep = 0;
+    bool switched = false;
+    for (std::uint64_t pos = 3; pos <= 4 && ok; ++pos) {
+        const std::optional<pb::Hash32> id = g.h[g.t].store().best_at(pos);
+        const pb::CarrierBodyV3* yb = id ? g.h[g.t].bodies().get(*id) : nullptr;
+        ok = yb != nullptr && yb->carried.empty();
+        if (!ok) break;
+        const pb::NodeEventResult rs = g.B().on_carrier(g.t, *pb::encode_fc_carrier(0, *yb, pb::kRuledLaneParams.r_max));
+        rep += rs.repended;
+        switched = switched || rs.action == pb::NodeAction::Switched;
+    }
+    ok = ok && switched && g.B().tree().best().id == g.h[g.t].tree().best().id && rep >= 1 && g.B().pending().holds(bid);
+    const pb::PendingReceipt* e = g.B().pending().get(bid);
+    const bool kept = e != nullptr && e->median60_kept.has_value();
+    std::printf("  mdkeptg (re-pend): setup %d; C0 placed with b; switched %d; re-pended %llu; b pending %d; b's entry "
+                "keeps a value %d\n",
+                ok ? 1 : 0, switched ? 1 : 0, (unsigned long long)rep, g.B().pending().holds(bid) ? 1 : 0, kept ? 1 : 0);
+    if (!ok) {
+        check(false, "mdkeptg (re-pend): setup (C0 placed at B with b under master's fold; the switch re-pends b)");
+        return;
+    }
+    check(!kept, "mdkeptg (re-pend): b re-pended by the switch with the rows held, the clause true on the re-pend's value: "
+                 "its entry keeps no value");
+    g.hidden.insert(mon_block(g.x + 1));
+    const CSnap s0 = g.snap();
+    const std::optional<pb::PathbJob> j = g.h.job(g.b, 5, 5920);
+    const std::size_t in_set = j ? carries(*j, bid) : 1;
+    const bool on_x = j && j->body.blob.prev_id == mon_block(g.x);
+    const pb::NodeEventResult res = j ? g.B().on_own_share(*j, 5920, pb::Hash32{}) : pb::NodeEventResult{};
+    const CSnap s1 = g.snap();
+    const pb::Hash32 own = j ? pb::receipt_id(own_body(*j, 5920)) : pb::Hash32{};
+    std::printf("  mdkeptg (re-pend): ids of b in the set %zu; action %d (verdict %d, row %d, body %zu); own in the tree %d; "
+                "kept applied %+lld; pending %+lld; deferred %+lld; b pending %d\n",
+                in_set, static_cast<int>(res.action), static_cast<int>(res.admit.verdict), static_cast<int>(res.admit.row),
+                res.admit.body, g.B().tree().find(own) != nullptr ? 1 : 0, dl(s1.applied, s0.applied),
+                dl(s1.pending, s0.pending), dl(s1.deferred, s0.deferred), g.B().pending().holds(bid) ? 1 : 0);
+    check(on_x && in_set == 0 && res.action == pb::NodeAction::Placed && res.admit.verdict != pb::AdmitVerdict::Strike
+                  && g.B().tree().find(own) != nullptr && s1.applied == s0.applied && g.B().pending().holds(bid),
+          "mdkeptg (re-pend): the row hidden, a list tick: the set holds no id of b (a median row missing, no kept value); "
+          "the own share placed without b, no kept value applied, no STRIKE; b still pending");
+}
+
+// mdpageorder: mdpage's page (three headers of A on one P_r; the row P_r - 1 hidden from B's views).
+// (j) A later header, index 1, fails #8 (its t_origin changed in A's reply to B, a fixture edit): master's STRIKE; the
+// median row not wanted; nothing indexed. (s) The seed of the headers' P_r withheld by a wrapper of B's io.seed_of:
+// master's Seed DEFER; the median row not wanted; nothing indexed; no strike. Each with its control (the row held): the
+// same counts. (r) Every header passes: the DEFER on the row (as mdpage); the row then held and the page asked again: no
+// RandomX call across the re-ask (the verified-body memo), B reaches A's tip.
+struct PageOut {
+    bool mined = false;
+    bool edited = false;
+    bool want = false;
+    bool at_tip = false;
+    std::uint64_t pos0 = 0, pos1 = 0, rx = 0, strikes = 0, bans = 0, deferred = 0, rx_reask = 0, reasks = 0;
+};
+PageOut md_page_case(char k, bool hide) {
+    PageOut o;
+    const KatNet net;
+    std::set<pb::Hash32> hidden;
+    const MedianRows hrows(net.rows, hidden);
+    const pb::FollowerBranchView hview(hrows);
+    pb::Hash32 no_seed{};
+    Harness h(net);
+    FakeWire w;
+    KatRelay a = kat_relay(h, w, table0(net), true);
+    KatRelay b = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, [&hview, &hrows, &no_seed](pb::PathbNodeIo& io) {
+        median_io(hview, hrows)(io);
+        const auto inner = io.seed_of;
+        io.seed_of = [&no_seed, inner](const pb::Hash32& p_r) -> std::optional<pb::Hash32> {
+            if (p_r == no_seed) return std::nullopt;
+            return inner(p_r);
+        };
+    });
+    h.tick_monero();
+    o.mined = true;
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        const std::optional<pb::PathbJob> j = h.job(a.node, i, 900 + i);
+        o.mined = o.mined && j && j->body.blob.prev_id == mon_block(h.mon_tip)
+                  && h[a.node].on_own_share(*j, 900 + i, pb::Hash32{}).action == pb::NodeAction::Placed;
+    }
+    const pb::Hash32 tip_a = h[a.node].tree().best().id;
+    const pb::Hash32 row = mon_block(h.mon_tip - 1);
+    if (hide) hidden.insert(row);
+    if (k == 's') no_seed = mon_block(h.mon_tip);
+    if (k == 'j')
+        w.edit = [&o, an = a.node, bn = b.node](FakeWire::Msg& m) {
+            if (o.edited || m.from != an || m.to != bn || m.f.empty() || m.f[0] != pb::kOpFcHeaders) return;
+            pb::HeadersReply rep;
+            if (!pb::decode_fc_headers(m.f, 0, 1u << 22, pb::kRuledLaneParams, rep).ok() || rep.headers.size() < 3) return;
+            rep.headers[1].own.side.t_origin += 1;  // a fixture edit: header 1's t_origin no longer d (#8)
+            m.f = *pb::encode_fc_headers(rep, 1u << 22);
+            o.edited = true;
+        };
+    pb::PathbRelayNode& rb = *b.relay;
+    o.pos0 = h[b.node].tree().best().pos;
+    const std::uint64_t rx0 = h.rx_calls;
+    w.connect(a.node, b.node);
+    w.run();
+    w.edit = nullptr;
+    o.pos1 = h[b.node].tree().best().pos;
+    o.rx = h.rx_calls - rx0;
+    o.strikes = rb.strikes_of(w.id(b.node, a.node));
+    o.bans = rb.stats().bans.load();
+    o.deferred = rb.stats().headers_ctx_deferred.load();
+    o.want = rb.ctx_want_bound(row).has_value();
+    if (k == 'r') {
+        const std::uint64_t re0 = rb.stats().headers_ctx_reasks.load();
+        hidden.clear();
+        const std::uint64_t rx1 = h.rx_calls;
+        rb.on_monero_tip();
+        w.run();
+        o.rx_reask = h.rx_calls - rx1;
+        o.reasks = rb.stats().headers_ctx_reasks.load() - re0;
+        o.at_tip = h[b.node].tree().best().id == tip_a;
+    }
+    return o;
+}
+void print_page(const char* tag, const PageOut& o) {
+    std::printf("  %s: mined %d; edited %d; B at %llu (from %llu); RandomX %llu; strikes %llu; bans %llu; deferred %llu; "
+                "row wanted %d\n",
+                tag, o.mined ? 1 : 0, o.edited ? 1 : 0, (unsigned long long)o.pos1, (unsigned long long)o.pos0,
+                (unsigned long long)o.rx, (unsigned long long)o.strikes, (unsigned long long)o.bans,
+                (unsigned long long)o.deferred, o.want ? 1 : 0);
+}
+bool same_page(const PageOut& g, const PageOut& c) {
+    return g.pos1 == c.pos1 && g.pos0 == c.pos0 && g.rx == c.rx && g.strikes == c.strikes && g.bans == c.bans
+           && g.deferred == c.deferred && g.want == c.want;
+}
+void mdpageorder() {
+    {
+        const PageOut g = md_page_case('j', true), c = md_page_case('j', false);
+        print_page("mdpageorder (j)", g);
+        print_page("mdpageorder (j control)", c);
+        check(g.mined && c.mined && g.edited && c.edited && same_page(g, c) && g.pos1 == g.pos0 && g.strikes == 1
+                      && g.bans == 0 && !g.want,
+              "mdpageorder (j): a header misses a median row and a later header fails #8: master's STRIKE, nothing "
+              "indexed, the row not wanted; the control (the row held) the same");
+    }
+    {
+        const PageOut g = md_page_case('s', true), c = md_page_case('s', false);
+        print_page("mdpageorder (s)", g);
+        print_page("mdpageorder (s control)", c);
+        check(g.mined && c.mined && same_page(g, c) && g.pos1 == g.pos0 && g.strikes == 0 && g.bans == 0 && !g.want,
+              "mdpageorder (s): the header's seed not held: master's Seed DEFER, nothing indexed, the row not wanted, "
+              "no strike; the control (the row held) the same");
+    }
+    {
+        const PageOut g = md_page_case('r', true);
+        print_page("mdpageorder (r)", g);
+        std::printf("  mdpageorder (r): re-asks %llu; RandomX across the re-ask %llu; B at A's tip %d\n",
+                    (unsigned long long)g.reasks, (unsigned long long)g.rx_reask, g.at_tip ? 1 : 0);
+        check(g.mined && g.pos1 == g.pos0 && g.rx == 3 && g.want && g.strikes == 0 && g.reasks >= 1 && g.rx_reask == 0
+                      && g.at_tip,
+              "mdpageorder (r): every header passes: the DEFER on the row (each header's PoW once); the row held and "
+              "the page asked again: no RandomX call across the re-ask (the memo), B reaches A's tip");
+    }
+}
+
+// mdbin: a relay frame whose own body misses a median row (P_r = P_t + 2, the row P_r - 1 hidden from
+// B's views) and whose carried body's origin bin is no longer open at the frame's parent (row 21): master's word at row
+// 21 naming body 1; the control (the row held) gives the same word. b is A's body at tip position 2 (not submitted); A
+// then mines 49 carriers, each two Monero heights above the last (freshness kFreshMax = 2), so the parent's record
+// lies at least F = kOpenBins = 96 above b's origin (checked: H >= origin + F, row 21's open_at test); c is the
+// twin's job on the tip with the fixture list [b], on P_r = the tip's P_r + 2, offered to B.
+struct BinOut {
+    bool ok = false;
+    pb::NodeEventResult res;
+    bool placed = false;
+    long long deferred = 0;
+};
+BinOut md_bin(bool hide) {
+    BinOut o;
+    CRig g(0, true);
+    const pb::ReceiptBodyV3 b = g.body_on(g.a, 3, 6400);
+    const pb::Hash32 bid = pb::receipt_id(b);
+    const std::optional<std::uint64_t> origin = g.B().receipt_origin(b);
+    bool ok = g.ok && origin.has_value();
+    for (std::uint32_t i = 0; i < 49 && ok; ++i) {
+        g.h.tick_monero(2);
+        ok = g.h.mine(g.a, 1, 6410 + i).action == pb::NodeAction::Placed;
+    }
+    const pb::CarrierNode& tip = g.B().tree().best();
+    ok = ok && tip.id == g.A().tree().best().id && tip.id == g.h[g.t].tree().best().id && origin
+         && tip.H >= *origin + pb::kOpenBins && !g.B().pending().holds(bid);
+    g.h.mon_tip += 2;
+    std::vector<std::uint8_t> frame;
+    pb::Hash32 cid{};
+    if (ok) {
+        pb::PathbNode& tw = g.h[g.t];
+        pb::PathbTemplate tx = tw.make_template(g.h.now);
+        ok = tx.status == pb::TemplateStatus::Ok && tx.tip == tip.id && tx.p_r == mon_block(g.h.mon_tip);
+        auto cs = std::make_shared<pb::CarriedSet>();
+        cs->tip = tx.tip;
+        cs->h_c = tx.h;
+        cs->bodies = {b};
+        cs->ids = {bid};
+        cs->receipts_root = tw.tree().next_receipts_root(tx.tip, cs->ids);
+        cs->kept = {std::nullopt};
+        tx.carried = cs;
+        const std::optional<pb::PathbJob> jx = ok && cs->receipts_root ? tw.make_job(tx, g.h.session(3, 6470)) : std::nullopt;
+        ok = ok && jx.has_value();
+        if (ok) {
+            pb::CarrierBodyV3 cb;
+            cb.own = own_body(*jx, 6470);
+            cb.carried = jx->carried;
+            cid = pb::receipt_id(cb.own);
+            frame = *pb::encode_fc_carrier(0, cb, pb::kRuledLaneParams.r_max);
+        }
+    }
+    if (hide) g.hidden.insert(mon_block(g.h.mon_tip - 1));
+    const std::size_t d0 = g.B().deferred().size();
+    if (ok) o.res = g.B().on_carrier(g.t, frame);
+    o.ok = ok;
+    o.placed = g.B().tree().find(cid) != nullptr;
+    o.deferred = dl(g.B().deferred().size(), d0);
+    return o;
+}
+void mdbin() {
+    const BinOut g = md_bin(true), c = md_bin(false);
+    for (const BinOut* o : {&g, &c})
+        std::printf("  mdbin (closed bin%s): setup %d; action %d (verdict %d, row %d, body %zu); placed %d; deferred %+lld\n",
+                    o == &g ? "" : " control", o->ok ? 1 : 0, static_cast<int>(o->res.action),
+                    static_cast<int>(o->res.admit.verdict), static_cast<int>(o->res.admit.row), o->res.admit.body,
+                    o->placed ? 1 : 0, o->deferred);
+    check(g.ok && c.ok && g.res.admit.row == pb::RowId::R21 && g.res.admit.body == 1
+                  && g.res.admit.verdict != pb::AdmitVerdict::Defer && g.res.admit.verdict == c.res.admit.verdict
+                  && g.res.admit.row == c.res.admit.row && g.res.admit.body == c.res.admit.body
+                  && g.res.action == c.res.action && !g.placed && !c.placed && g.deferred == 0 && c.deferred == 0,
+          "mdbin (closed bin): the own body misses a median row and a carried body's origin bin is closed: master's word at "
+          "row 21 naming body 1, nothing parked or placed; the control (the row held) the same");
+}
+
+// mdspanref (the span carrier that master refuses at a later rule): catchjoin's young span of eight carriers, A
+// the server. u, A's share on a job at the genesis tip, is pending at A after position 1 is placed; position 2 rests
+// on P_r = P_t + 2 and carries u. The row P_r(2) - 1 (above P_t) is hidden from every view at J through the catch-up
+// and the offer in BOTH runs (that row is the fixture's route to the joiner); without a path the oldest kept main
+// row is P_r(2). A's FC_CARRIER replies to J for position 2 are edited (a fixture edit; the header is unchanged):
+// (n) u's nonce changed, so the carried list is not the one the own body commits to; (t) u's t_origin changed.
+// Master's end, as its control gives it (the same route, the row held for the attempt only: the one variable):
+// Unplaceable, the server excluded, zero fetch_context. `edited` is taken across the attempt only.
+struct SpanOut {
+    bool ok = false;
+    std::uint64_t offers = 0;  // the catch-up's join offers
+    std::size_t queued = 0;    // the joiner's queue
+    bool caught_up = false;
+    bool edited = false;
+    bool report = false;  // the attempt gave a report
+    int end = -1, row = -1, missing = -1;
+    std::uint64_t strike = 0;
+    bool excluded = false;
+    int fetches = 0;
+};
+SpanOut md_span_refuse(char edit, bool nopath, bool hide) {
+    SpanOut o;
+    const KatNet net;
+    std::set<pb::Hash32> hidden;
+    MedianRows hrows(net.rows, hidden);
+    const pb::FollowerBranchView hview(hrows);
+    Harness h(net);
+    FakeWire w;
+    KatRelay a = kat_relay(h, w, table0(net), true);
+    const std::optional<pb::PathbJob> va = h.job(a.node, 4, 2490);  // on the genesis tip
+    bool ok = va.has_value();
+    pb::Hash32 u{};
+    if (va) u = pb::receipt_id(own_body(*va, 2490));
+    std::uint64_t pr2 = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (i == 1)
+            h.tick_monero(2);
+        else if (i % 3 == 0)
+            h.tick_monero();
+        if (i == 1) pr2 = h.mon_tip;
+        ok = ok && mine_on(h, w, a.node, static_cast<std::size_t>(i % 5), 2500 + static_cast<std::uint32_t>(i));
+        if (i == 0) ok = ok && va && h[a.node].on_own_share(*va, 2490, pb::Hash32{}).action == pb::NodeAction::Pending;
+    }
+    const std::optional<pb::Hash32> c2 = h[a.node].store().best_at(2);
+    const pb::CarrierBodyV3* b2 = c2 ? h[a.node].bodies().get(*c2) : nullptr;
+    std::size_t carried_u = 0;
+    if (b2 != nullptr)
+        for (const pb::ReceiptBodyV3& r : b2->carried) carried_u += pb::receipt_id(r) == u ? 1 : 0;
+    ok = ok && b2 != nullptr && carried_u == 1 && b2->carried.size() == 1 && b2->own.blob.prev_id == mon_block(pr2);
+    // both runs: the row not held through the catch-up and the offer; the control holds it for the attempt only
+    const pb::Hash32 span_row = mon_block(pr2 - 1);
+    hidden.insert(span_row);
+    if (nopath) hrows.kept_from = pr2;
+    MdFetch f;
+    KatRelay j = kat_relay(h, w, table0(net), false, false, [](pb::PathbRelayOptions& op) { op.join_min_peers = 1; }, nullptr,
+                           [&hview, &hrows, &f](pb::PathbNodeIo& io) {
+                               median_io(hview, hrows)(io);
+                               io.fetch_context = [&f](const pb::Hash32& id, std::uint64_t) {
+                                   ++f.calls;
+                                   f.last = id;
+                                   return f.serve;
+                               };
+                           },
+                           true);
+    const pb::Hash32 cid = c2 ? *c2 : pb::Hash32{};
+    bool in_join_step = false;  // the attempt's frames: the FakeWire steps that join_step's waits drive
+    w.edit = [&o, &h, &in_join_step, edit, an = a.node, jn = j.node, cid](FakeWire::Msg& m) {
+        if (m.from != an || m.to != jn || m.f.empty() || m.f[0] != pb::kOpFcCarrier || m.f.size() < pb::kFrameHeaderBytes) return;
+        pb::CarrierBodyV3 cb;
+        if (pb::decode_carrier_body_v3(m.f.data() + pb::kFrameHeaderBytes, m.f.size() - pb::kFrameHeaderBytes,
+                                       pb::CarrierLimits{h[jn].config().buffers.receipt, pb::kRuledLaneParams.r_max}, cb)
+                    != pb::WireError::None
+            || pb::receipt_id(cb.own) != cid || cb.carried.empty())
+            return;
+        if (edit == 'n') cb.carried[0].blob.nonce += 1;  // a fixture edit: not the list the own body commits to
+        if (edit == 't') cb.carried[0].side.t_origin += 1;  // a fixture edit: the carried body's t_origin not its d
+        m.f = *pb::encode_fc_carrier(0, cb, pb::kRuledLaneParams.r_max);
+        if (in_join_step) o.edited = true;  // a frame inside the attempt only
+    };
+    pb::PathbRelayNode& rj = *j.relay;
+    w.connect(a.node, j.node);
+    w.run();
+    for (int i = 0; i < 125; ++i) {  // 625 s, as catchjoin
+        h.now += 5;
+        rj.tick();
+        w.run();
+    }
+    o.offers = rj.stats().catchup_join_offers.load();
+    o.queued = h[j.node].joiner().queue().size();
+    o.caught_up = h[j.node].caught_up();
+    const bool offered = ok && !o.caught_up && o.offers == 1 && o.queued == 1;
+    if (!hide) hidden.erase(span_row);  // the control: the row held for the attempt only
+    in_join_step = true;
+    const std::optional<pb::JoinStep> s1 = rj.join_step();
+    in_join_step = false;
+    if (!hide) hidden.insert(span_row);  // not held again after the attempt, as in the test run
+    w.run();
+    w.edit = nullptr;
+    const pb::AttemptReport* r1 = s1 && s1->report ? &*s1->report : nullptr;
+    o.ok = offered;
+    o.report = r1 != nullptr;
+    o.end = r1 ? static_cast<int>(r1->end) : -1;
+    o.row = r1 ? static_cast<int>(r1->row) : -1;
+    o.missing = (r1 && r1->missing) ? static_cast<int>(*r1->missing) : -1;
+    o.strike = r1 ? r1->strike : 0;
+    o.excluded = h[j.node].joiner().queue().excluded(w.id(j.node, a.node));
+    o.fetches = f.calls;
+    return o;
+}
+void mdspanref() {
+    for (const char edit : {'n', 't'})
+        for (const bool nopath : {false, true}) {
+            const SpanOut g = md_span_refuse(edit, nopath, true), c = md_span_refuse(edit, nopath, false);
+            const std::string tag = std::string("mdspanref (") + edit + (nopath ? ", no path)" : ", a path)");
+            for (const SpanOut* o : {&g, &c})
+                std::printf("  %s%s: offered %d; offers %llu; queue %llu; caught up %d; edited %d; end %d; row %d; "
+                            "missing %d; strike %llu; excluded %d; fetches %d\n",
+                            tag.c_str(), o == &g ? "" : " control", o->ok ? 1 : 0, (unsigned long long)o->offers,
+                            (unsigned long long)o->queued, o->caught_up ? 1 : 0, o->edited ? 1 : 0, o->end, o->row,
+                            o->missing, (unsigned long long)o->strike, o->excluded ? 1 : 0, o->fetches);
+            check(g.ok && c.ok && g.edited && c.edited && g.end == static_cast<int>(pb::AttemptEnd::Unplaceable)
+                          && g.excluded && g.fetches == 0 && c.report && g.end == c.end && g.row == c.row
+                          && g.missing == c.missing && g.strike == c.strike && g.excluded == c.excluded
+                          && g.fetches == c.fetches,
+                  tag + ": a span carrier whose median row is not held and which master refuses at a later rule: "
+                        "Unplaceable, the report's row and strike as the control's, the server excluded, zero "
+                        "fetch_context; the control reached an attempt (its attempt report exists)");
+        }
+}
+
 int main(int argc, char** argv) {
     std::printf("v37_xmr_pathb_node_kat\n");
     return run_sections("v37_xmr_pathb_node_kat",
@@ -23277,6 +26304,29 @@ int main(int argc, char** argv) {
                                 {"viiadopt", viiadopt, 1},
                                 {"viiwaitg2", viiwaitg2, 1},
                                 {"viiwaitg3", viiwaitg3, 1},
+                                {"mdretry", mdretry, 1},
+                                {"mdpage", mdpage, 1},
+                                {"mdbuild", mdbuild, 1},
+                                {"mdnopath", mdnopath, 1},
+                                {"mdcatch", mdcatch, 1},
+                                {"mdspan", mdspan, 1},
+                                {"mdcopy", mdcopy, 1},
+                                {"mdfixrow", mdfixrow, 1},
+                                {"mdownrow", mdownrow, 1},
+                                {"mdownfall", mdownfall, 1},
+                                {"mdownrelay", mdownrelay, 1},
+                                {"mdprleft", mdprleft, 1},
+                                {"mdkept", mdkept, 1},
+                                {"mdkeptc2", mdkeptc2, 1},
+                                {"mdmark", mdmark, 1},
+                                {"mdkeptlist", mdkeptlist, 1},
+                                {"mdscreen", mdscreen, 1},
+                                {"mdorder", mdorder, 1},
+                                {"mdclaim", mdclaim, 1},
+                                {"mdkeptg", mdkeptg, 1},
+                                {"mdpageorder", mdpageorder, 1},
+                                {"mdbin", mdbin, 1},
+                                {"mdspanref", mdspanref, 1},
                         },
                         argc, argv);
 }

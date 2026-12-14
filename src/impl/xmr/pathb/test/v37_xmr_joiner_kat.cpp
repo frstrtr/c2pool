@@ -3763,6 +3763,107 @@ void wpre() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// mdspanband (cases (a) and (b)): the median rule in the span band of a non-young join, in claims' shape (L = 4,600,
+// x0 = 1,265). The chain's Monero height advances by two at xs = 1,272 (the first multiple of 12 in the band), so the
+// main row just below P_r(xs) is no carrier's P_r: P_r(xs) lies two above its tip's P_t and that row lies between them.
+// The row is hidden from every view of J (its resolve, resolve_pr_on_branch as the node's, and its monero view) and lies
+// below the oldest kept main row (P_r(xs)'s height). No carrier admitted before xs reads it (their P_r lie below it), no
+// window from P_t reads it, and P_r(xs) is a main row (its seed read by height). J's fetch_context is counted and serves
+// nothing.
+// (a) every rule passes, the span's mmr_root check included: R8, RowBelowKept on that row, one fetch_context,
+//     NotServed with no wait (the pair ready again), no token, no alarm, the server not excluded.
+// (b) the same carrier served with a substituted mmr_root: the span's mmr_root check ends the attempt first: Alarm at
+//     xs, the server excluded, no fetch_context, no token.
+// ---------------------------------------------------------------------------
+// The follower's rows with some blocks hidden; the oldest main row kept can be set (none: the anchor row).
+struct BandRows final : pb::IMoneroRows {
+    const pb::IMoneroRows& inner;
+    const std::set<pb::Hash32>& hidden;
+    std::optional<std::uint64_t> kept_from;
+    BandRows(const pb::IMoneroRows& i, const std::set<pb::Hash32>& h) : inner(i), hidden(h) {}
+    std::optional<pb::BranchBlock> block(const pb::Hash32& id) const override {
+        return hidden.count(id) != 0 ? std::nullopt : inner.block(id);
+    }
+    std::optional<pb::BranchBlock> block_at_or_below_anchor(std::uint64_t height) const override {
+        return inner.block_at_or_below_anchor(height);
+    }
+    std::optional<pb::RowWeights> weights(const pb::Hash32& id) const override {
+        return hidden.count(id) != 0 ? std::nullopt : inner.weights(id);
+    }
+    pb::BranchBlock anchor() const override { return inner.anchor(); }
+    pb::Hash32 main_tip() const override { return inner.main_tip(); }
+    std::uint64_t oldest_kept_height() const override { return kept_from ? *kept_from : inner.anchor().height; }
+};
+void mdspanband() {
+    const JoinNet net(900);
+    KatNode a(net, kJ0);
+    const std::uint64_t L = 4600, top = 4810, xs = 1272;
+    ChainShape sh;
+    sh.hof = [xs](std::uint64_t x) { return h_pos(x) + (x >= xs ? 1 : 0); };
+    grow(a, top, sh);
+    const pb::Hash32 cid = at_pos(a, xs);
+    const pb::CarrierBodyV3* cb = a.bodies.get(cid);
+    const pb::Hash32 row = mon_block(h_pos(xs) - 1);  // the height skipped at xs
+    bool nobody = cb != nullptr && cb->own.blob.prev_id == mon_block(h_pos(xs));
+    for (std::uint64_t x = 1; x <= top && nobody; ++x) {
+        const pb::CarrierBodyV3* b = a.bodies.get(at_pos(a, x));
+        nobody = b != nullptr && b->own.blob.prev_id != row;
+        if (b != nullptr)
+            for (const pb::ReceiptBodyV3& r : b->carried) nobody = nobody && r.blob.prev_id != row;
+    }
+    check(nobody, "mdspanband: the carrier at xs rests on the main row two above its tip's P_r; the row between is no "
+                  "carrier's P_r");
+    const auto attempt = [&](bool substituted, std::uint64_t server) {
+        std::set<pb::Hash32> hidden{row};
+        BandRows hrows(net.rows, hidden);
+        hrows.kept_from = h_pos(xs);  // the oldest kept main row: P_r(xs)'s height; the hidden row lies below it
+        const pb::FollowerBranchView hview(hrows);
+        KatServer f(a, server);
+        f.top = L;
+        if (substituted) edit_carrier(f, cid, [](pb::CarrierBodyV3& c) { c.own.side.mmr_root[0] ^= 1; });
+        JoinerEnv je(net);
+        int calls = 0;
+        pb::Hash32 last{};
+        je.in.monero = &hview;
+        je.in.resolve_pr = [&hview, &hrows](const pb::Hash32& p_r) {
+            return pb::resolve_pr_on_branch(hview, hrows, p_r, [&hview](const pb::Hash32& id) -> std::optional<std::uint8_t> {
+                return hview.block(id) ? std::optional<std::uint8_t>(16) : std::nullopt;
+            });
+        };
+        je.in.fetch_context = [&calls, &last](const pb::Hash32& id, std::uint64_t) {
+            ++calls;
+            last = id;
+            return false;
+        };
+        pb::Joiner j(je.in, kP53);
+        j.offer(f.best_id(), f);
+        const std::optional<pb::AttemptReport> r = j.run_next();
+        const bool band = r && !r->span.young && r->span.x0 <= xs && xs - 1 < r->span.x1;
+        std::printf("  mdspanband %s: %s; span x0 %llu x1 %llu young %d; fetches %d; ready %zu; excluded %d\n",
+                    substituted ? "(b)" : "(a)", r ? rep_desc(*r).c_str() : "none",
+                    r ? static_cast<unsigned long long>(r->span.x0) : 0ull,
+                    r ? static_cast<unsigned long long>(r->span.x1) : 0ull, r && r->span.young ? 1 : 0, calls,
+                    j.queue().ready(), j.queue().excluded(server) ? 1 : 0);
+        if (!substituted) {
+            check(band && r->end == pb::AttemptEnd::NotServed && r->at == xs && r->row == pb::RowId::R8
+                          && r->missing == pb::Missing::RowBelowKept && calls == 1 && last == row && r->strike == 0
+                          && r->alarms == 0 && !r->unresolved_pr && !j.queue().excluded(server) && j.queue().ready() == 1
+                          && !j.adopted(),
+                  "mdspanband (a): a span-band carrier whose median row lies below the oldest kept main row, every rule "
+                  "passed: R8, RowBelowKept on that row, one fetch_context, NotServed with no wait (ready 1), no token, "
+                  "no alarm, the server not excluded");
+            return;
+        }
+        check(band && r->end == pb::AttemptEnd::Alarm && r->at == xs && calls == 0 && r->strike == 0
+                      && j.queue().excluded(server) && !j.adopted(),
+              "mdspanband (b): the same carrier with a substituted mmr_root: the span's mmr_root check first -> Alarm "
+              "at xs, the server excluded, no fetch_context, no token");
+    };
+    attempt(false, 120);
+    attempt(true, 121);
+}
+
 int main(int argc, char** argv) {
     return run_sections("v37_xmr_joiner_kat",
                         {
@@ -3788,6 +3889,7 @@ int main(int argc, char** argv) {
                                 {"forgedlive", forgedlive, 60},  // ruling 62 (E-195), E-73: a substituted tip, both liveness values
                                 {"wcond", wcond, 10},            // W: E-78's condition at a root-evidence pair
                                 {"wpre", wpre, 30},              // W over the retarget prefix; an input W cannot decide
+                                {"mdspanband", mdspanband, 1},   // the median rule in the span band of a non-young join
                         },
                         argc, argv);
 }

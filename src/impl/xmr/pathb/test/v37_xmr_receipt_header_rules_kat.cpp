@@ -17,7 +17,7 @@
 //   (4) a timestamp 3 h ahead of the newest block admitted by consensus (no
 //       clock input; the future bound is relay policy P-29);
 //   (5) a child below height 60 has no median: the rule does not apply;
-//   (6) a missing block of the 60 -> Defer naming its id;
+//   (6) a missing block of the 60 -> Defer naming its id and its height;
 //   (7) through header_fields: the header rules run before the size rules
 //       and the cap; the verdict is STRIKE with one strike token;
 //   (8) the vote rule (E-48): vote(minor) >= hf_version(h), minor 0 counting
@@ -28,7 +28,9 @@
 //       hf 17); n_tx or a length above the floor's bounds is undecided
 //       (DEFER), the exact weights decide it; on a shared vector set the
 //       floor node gives the exact node's verdict or DEFERs, never a STRIKE
-//       the exact node would not give.
+//       the exact node would not give;
+//  (10) a median row not held (median60 empty): header_fields gives the
+//       word it gives with no median; no fault of its own.
 // ---------------------------------------------------------------------------
 #include <cstdint>
 #include <cstdio>
@@ -215,6 +217,11 @@ int main() {
         check(!st.selected() && st.reason == pb::DeferReason::MissingBlock && st.missing == bid(kMain, 160)
                       && !m.has_value(),
               "a missing block inside the 60 -> Defer naming its id");
+        std::optional<std::uint64_t> m2;
+        std::uint64_t mh = 0;
+        const pb::BranchStatus s2 = pb::timestamp_median_for_child(gap, bid(kMain, 200), m2, &mh);
+        check(!s2.selected() && s2.missing == bid(kMain, 160) && mh == 160 && !m2.has_value(),
+              "a missing block inside the 60 -> its height (160)");
         pb::BranchStatus st2;
         median_of_child(gap, bid(kMain, 220), &st2);
         check(!st2.selected() && st2.missing == bid(kMain, 220), "unknown P_r -> Defer naming it");
@@ -307,6 +314,33 @@ int main() {
         check(bad == 0 && same > 0 && deferred > 0,
               "the floor and the exact node: " + std::to_string(same) + " vectors the same verdict, " +
                       std::to_string(deferred) + " DEFERred on the floor, 0 differing otherwise (" + std::to_string(bad) + ")");
+    }
+
+    // (10) a median row not held: the inputs carry no median60 and header_fields gives the word it gives with no
+    //      median (no fault of its own); every other rule keeps its word
+    {
+        pb::ReceiptBodyV3 r = make_body(2, false, 5);
+        r.blob.major = 16;
+        r.blob.minor = 16;
+        r.blob.timestamp = expect_main - 1;
+        r.blob.tx_count = 6;  // D 2 at hf 16
+        const pb::HeaderInputs c{16, std::nullopt, 300000, 300000};
+        const pb::HeaderInputs held{16, m_main, 300000, 300000};
+        const std::uint64_t len = enc(r).size();
+        check(pb::header_fields(r, len, c) == pb::HeaderFault::None
+                      && !pb::header_fields_verdict(pb::header_fields(r, len, c)).has_value()
+                      && pb::header_fields(r, len, held) == pb::HeaderFault::TimestampBelowMedian,
+              "no median60: a timestamp below the held median passes #9 (no verdict); with it: STRIKE");
+        pb::ReceiptBodyV3 major = r;
+        major.blob.major = 15;
+        pb::ReceiptBodyV3 vote = r;
+        vote.blob.minor = 0;
+        pb::ReceiptBodyV3 depth = r;
+        depth.branch.push_back(seq32(0x97));
+        check(pb::header_fields(major, enc(major).size(), c) == pb::HeaderFault::MajorVersion
+                      && pb::header_fields(vote, enc(vote).size(), c) == pb::HeaderFault::MinorVote
+                      && pb::header_fields(depth, enc(depth).size(), c) == pb::HeaderFault::Depth,
+              "no median60: the major, the vote and the size rules keep their words");
     }
 
     return finish("v37_xmr_receipt_header_rules_kat");

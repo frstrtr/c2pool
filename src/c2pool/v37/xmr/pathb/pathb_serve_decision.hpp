@@ -20,7 +20,8 @@
 //                       pass and on which template: the one made this pass
 //                       (make_template returned Ok on an attempt), or the held
 //                       one (an attempt whose make_template returned
-//                       NoTemplate, or a check, with a template held). Never on
+//                       NoTemplate or a Defer on a median row, or a check,
+//                       with a template held). Never on
 //                       a pass that is neither, never after the template step
 //                       cleared the job source.
 //   serve_tick_action   the tick decision: the outcome of the tick's node-lock
@@ -35,7 +36,8 @@
 //                       fresh evaluated only when !suspended && listener gate
 //                       closed. fresh: make_template ran this pass and returned
 //                       Ok, and its tip is the view's best tip; make_template
-//                       did not run this pass or returned NoTemplate, and the
+//                       did not run this pass or returned NoTemplate (or a
+//                       Defer on a median row), and the
 //                       held template (read after the template step) is on the
 //                       view's best tip; false on a status that cleared the job
 //                       source.
@@ -79,7 +81,7 @@ constexpr ServeDueOut serve_due(const ServeDueIn& in) {
 enum class PassTemplate : std::uint8_t {
     None,        // make_template did not run this pass
     Ok,          // it returned Ok
-    NoTemplate,  // it returned NoTemplate (the held template stays)
+    NoTemplate,  // it returned NoTemplate, or a Defer on a median row (the held template stays)
     Cleared,     // any other status, or no source snapshot: the job source cleared
 };
 

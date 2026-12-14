@@ -172,6 +172,8 @@ public:
     virtual BranchBlock anchor() const = 0;
     // The follower's main tip.
     virtual Hash32 main_tip() const = 0;
+    // The height of the oldest main row the node keeps (the anchor row): no context can make a row below it held.
+    virtual std::uint64_t oldest_kept_height() const { return anchor().height; }
 };
 
 // Node-local ids of the anchor bundle's rows below the anchor's parent: 24

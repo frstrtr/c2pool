@@ -1005,6 +1005,14 @@ public:
     const PathbRelayOptions& options() const noexcept { return o_; }
     // The context of an unsolicited receipt wanted (P-06), as a relayed frame's admission asks.
     void want_context(const Hash32& id, std::uint64_t from) { want_ctx(id, from, 0, CtxClass::Receipt); }
+    // The template builder's median row with a path: one Carrier-class want with no sender (as a page's want).
+    void want_context_builder(const Hash32& id) { want_ctx(id, 0, 0, CtxClass::Carrier); }
+    // The builder's want after the build returns (outside the node lock): a template DEFERred on a median row with a
+    // path (MissingBlock) asks one Carrier-class want of that row; without a path (RowBelowKept) nothing is asked.
+    void want_for_template(const PathbTemplate& t) {
+        if (t.status == TemplateStatus::Defer && t.fetch_cause == Missing::MissingBlock && t.fetch != Hash32{})
+            want_context_builder(t.fetch);
+    }
     // The context wants held now: all, and those of a join's climb (P-07).
     std::pair<std::size_t, std::size_t> ctx_wants_held() const {
         const std::array<std::size_t, 3> n = ctx_wants_by_class();
@@ -2591,13 +2599,15 @@ private:
             case Missing::MissingBucket:
                 if (may(r.admit.fetch)) bucket_fetch(r.admit.fetch, r.admit.fetch_bin, peer);
                 break;
+            case Missing::RowBelowKept: break;  // no peer holds the row: nothing asked; run again when it is held
             default: break;  // ParentUnknown: the node's own FC_GETCARRIER; MissingRef: a served bucket's references
         }
         take_rx_failed_locked(fx);
     }
     // A DEFER on a Monero input: indexed by (cause, id), run again when that input is held.
     static bool ctx_cause(Missing m) {
-        return m == Missing::MoneroBlock || m == Missing::MissingBlock || m == Missing::MissingWeights || m == Missing::Seed;
+        return m == Missing::MoneroBlock || m == Missing::MissingBlock || m == Missing::MissingWeights || m == Missing::Seed
+               || m == Missing::RowBelowKept;
     }
     // Under the node lock: a parked digest indexed for its re-run (a Monero input by (cause, id), else by cause). Past
     // the deferred store's cap (J_0) of digests indexed since the last prune, the index is pruned: it holds at most the
@@ -2635,6 +2645,7 @@ private:
             case Missing::MissingWeights:
             case Missing::MissingBucket:
             case Missing::MissingRef:
+            case Missing::RowBelowKept:
             case Missing::Seed: return true;
             default: return false;
         }
@@ -3743,8 +3754,9 @@ private:
                 const NodeGuard g(*this);
                 held = o.cause == Missing::MissingWeights && node_->monero_block_held(o.fetch);
             }
-            if (o.cause == Missing::Seed) {
-                // the seed cache: no context brings it; the request is asked again once the seed is held
+            if (o.cause == Missing::Seed || o.cause == Missing::RowBelowKept) {
+                // the seed cache: no context brings it; the request is asked again once the seed is held (a median row
+                // with no path likewise: no peer holds it)
             } else if (held) {
                 st_.ctx_held++;
             } else {

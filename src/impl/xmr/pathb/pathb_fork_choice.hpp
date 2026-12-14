@@ -407,6 +407,10 @@ public:
     //     list), not c.id: the tree keeps no refusal, and the same id with
     //     other bytes is judged again;
     //   - place() is not called at x >= H_hold (the hold is the caller's).
+    // place()'s Duplicate test alone, with no write: the id indexed, or waiting under the same claimed parent.
+    bool holds_or_waits(const Hash32& id, const Hash32& parent) const {
+        return index_.count(id) != 0 || waiting_keys_.count(WaitKey{id, parent}) != 0;
+    }
     PlaceOutcome place(const CarrierAnnounce& c, std::span<const CarriedPlacement> carried) {
         PlaceOutcome out;
         if (index_.count(c.id) != 0 || waiting_keys_.count(WaitKey{c.id, c.parent}) != 0) {
