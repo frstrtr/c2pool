@@ -37,6 +37,7 @@
             --border: #34345a;
             --pace-fast: #00d4ff;
             --pace-slow: #a78bfa;
+            --pace-seq: #ffc94d;
         }
         
         * {
@@ -739,6 +740,31 @@
             color: var(--pace-fast);
             font-size: 10px;
             font-weight: 400;
+            white-space: nowrap;
+            cursor: help;
+        }
+        /* Back-to-back bracket (the pool's blocks at heights N and N+1, no
+           other block between them): the duplet bracket's shape, solid and
+           gold. It takes the place of a duplet bracket on the same rows. */
+        td.seq-edge { position: relative; border-left: 2px solid var(--pace-seq); }
+        td.seq-top::before, td.seq-bottom::after {
+            content: '';
+            position: absolute;
+            left: 0;
+            width: 9px;
+            border-top: 2px solid var(--pace-seq);
+        }
+        td.seq-top::before { top: 0; }
+        td.seq-bottom::after { bottom: 0; }
+        .seq-pill {
+            display: inline-block;
+            margin-left: 6px;
+            padding: 0 6px;
+            border: 1px solid var(--pace-seq);
+            border-radius: 10px;
+            color: var(--pace-seq);
+            font-size: 10px;
+            font-weight: 600;
             white-space: nowrap;
             cursor: help;
         }
@@ -5267,11 +5293,8 @@
                 tr.append('td').each(function(b) {
                     var td = d3.select(this), p = paceOf(b);
                     td.append('span').text(b.number);
-                    if (p && p.duplet) {
-                        td.append('span').attr('class', 'duplet-pill')
-                            .attr('title', c2pDupletTip(p))
-                            .text('⁑ duplet');
-                    }
+                    c2pAppendPairPill(td, p, window.currency_info && window.currency_info.block_period > 0
+                                             ? window.currency_info.block_period : null);
                 });
                 var hashTd = tr.append('td');
                 hashTd.each(function(b) {
@@ -5474,7 +5497,8 @@
                             var td = d3.select(this), p = mergedPaceOf(b);
                             // Off the aux chain: the effort the node gives it, muted; it is no round.
                             if (p && p.offChain && p.offEffort !== null) { td.text(c2pFmtPct(p.offEffort * 100)); return; }
-                            if (!p || p.effort === null) { td.text('—'); return; }
+                            // No effort: a dash, and the back-to-back mark, which needs none.
+                            if (!p || p.effort === null) { td.text('—'); c2pAppendPairPill(td, p, null); return; }
                             if (p.tag) {
                                 td.append('span')
                                     .attr('class', (c2pIsFast(p.tier) ? 'pace-fast' : 'pace-slow') +
@@ -5483,11 +5507,8 @@
                             }
                             td.append('span').text((p.first ? '1st ' : '') + c2pFmtPct(p.effort * 100));
                             c2pImportedMark(td, p);
-                            if (p.duplet) {
-                                td.append('span').attr('class', 'duplet-pill')
-                                    .attr('title', c2pDupletTip(p))
-                                    .text('⁑ duplet');
-                            }
+                            // The aux chain's block period is not served here: the back-to-back tip gives no share.
+                            c2pAppendPairPill(td, p, null);
                         })
                         .attr('title', function(b) { return c2pEffortCellTip(b, mergedPaceOf(b)); });
                     tr.append('td').each(function(b) {
@@ -9459,6 +9480,9 @@
         // before it. The first block, a row with no effort and a round the
         // rate history covers for under C2P_MIN_TAG_COVERAGE (no tag) close
         // none.
+        // seq (back-to-back): two main-chain rows of one chain at heights N
+        // and N+1, so no other block came between them, whatever their
+        // effort. The later row has `seq`, the earlier `seqOpen`.
         function c2pBlockPace(rows, sym) {
             var byHash = {}, lists = {}, chains = {}, lastMain = {}, noEffort = {};
             (rows || []).forEach(function(b) {
@@ -9470,7 +9494,7 @@
                               effort: null, offEffort: null, luck: null, first: false, source: null, method: null,
                               coverage: null, lowCoverage: false, covered: null, measured: true,
                               gap: null, expected: null, gapFixed: false, tier: '', tag: '',
-                              prev: null, duplet: null, dupletOpen: null };
+                              prev: null, duplet: null, dupletOpen: null, seq: null, seqOpen: null };
                 (lists[c] = lists[c] || []).push(b);
             });
             Object.keys(lists).forEach(function(c) {
@@ -9544,6 +9568,21 @@
                     prevRow = b;
                 });
                 lastMain[c] = prevMain;
+                // Back-to-back pairs, by height (one main-chain row a height).
+                var atHeight = {};
+                list.forEach(function(b) {
+                    var p = byHash[c2pRowHash(b)];
+                    if (p.offChain || c2pNum(p.height) === null || atHeight[p.height]) return;
+                    atHeight[p.height] = p;
+                });
+                list.forEach(function(b) {
+                    var p = byHash[c2pRowHash(b)];
+                    if (p.offChain || c2pNum(p.height) === null || atHeight[p.height] !== p) return;
+                    var q = atHeight[p.height - 1];
+                    if (!q) return;
+                    p.seq = { 'with': q.hash, withHeight: q.height, gap: p.ts - q.ts > 0 ? p.ts - q.ts : null };
+                    q.seqOpen = p.hash;
+                });
             });
             var want = String(sym || '').toUpperCase(), pick = chains[want] ? want : null;
             if (pick === null) {
@@ -9865,8 +9904,13 @@
         }
 
         // The first-cell class of a row in a duplet: the later block of the
-        // pair is the upper row of the newest-first tables.
+        // pair is the upper row of the newest-first tables. A back-to-back
+        // pair has its own bracket, in place of the duplet one.
         function c2pDupletEdgeClass(p) {
+            if (p && (p.seq || p.seqOpen)) {
+                return 'seq-edge' + (p.seq && !p.seqOpen ? ' seq-top' : '') +
+                                    (p.seqOpen && !p.seq ? ' seq-bottom' : '');
+            }
             if (!p || !(p.duplet || p.dupletOpen)) return null;
             return 'duplet-edge' + (p.duplet && !p.dupletOpen ? ' duplet-top' : '') +
                                    (p.dupletOpen && !p.duplet ? ' duplet-bottom' : '');
@@ -9925,6 +9969,25 @@
                     ' % of consecutive pairs by chance.';
             }
             return s;
+        }
+        // The pool's share of the chain's blocks at a row: the chain's block
+        // period over the pool's expected time to a block. Null when either
+        // is unknown.
+        function c2pPoolBlockShare(p, period) {
+            if (!p || !(period > 0) || !(p.expected > 0)) return null;
+            return Math.min(1, period / p.expected);
+        }
+        // `period`: the chain's block period in seconds (null: not known).
+        function c2pBackToBackTip(p, period) {
+            if (!p || !p.seq) return '';
+            var d = p.seq, share = c2pPoolBlockShare(p, period);
+            var s = 'Back-to-back: the pool found #' + d.withHeight + ' and #' + p.height +
+                ', with no other block between them' + (d.gap > 0 ? ' (' + c2pFmtDur(d.gap) + ' apart)' : '') + '. ' +
+                'The pool finds the next block with a chance equal to its share of the network hashrate';
+            if (share !== null) {
+                s += ': about ' + c2pFmtOdds(share) + ' % here, 1 in ' + Math.max(1, Math.round(1 / share));
+            }
+            return s + '. It does not predict the next block.';
         }
         // How the effort of a row was measured.
         function c2pEffortSourceNote(p) {
@@ -10338,6 +10401,20 @@
                 return pt;
             });
         }
+        // The pair mark on the later row of a pair: back-to-back where it is
+        // one (the duplet text joins its tooltip), else duplet.
+        function c2pAppendPairPill(td, p, period) {
+            if (!p) return;
+            if (p.seq) {
+                td.append('span').attr('class', 'seq-pill')
+                    .attr('title', c2pBackToBackTip(p, period) + (p.duplet ? '\n\n' + c2pDupletTip(p) : ''))
+                    .text('⛓ back-to-back');
+            } else if (p.duplet) {
+                td.append('span').attr('class', 'duplet-pill')
+                    .attr('title', c2pDupletTip(p))
+                    .text('⁑ duplet');
+            }
+        }
         // A dashed line joining the two blocks of a duplet, from marker edge
         // to marker edge; a dashed ring round both when they are too close
         // for a line to show (not on a dense chart, where the fast block's
@@ -10350,10 +10427,13 @@
             if (!series || !series.points || !series.visible) return;
             var at = {};
             series.points.forEach(function(pt) { if (pt.block) at[c2pRowHash(pt.block)] = pt; });
-            var style = { stroke: '#00d4ff', 'stroke-width': 1.5, dashstyle: 'ShortDash', fill: 'none', zIndex: 5 };
+            var dupletStyle = { stroke: '#00d4ff', 'stroke-width': 1.5, dashstyle: 'ShortDash', fill: 'none', zIndex: 5 };
+            // A back-to-back pair: a solid gold line, in place of the duplet's.
+            var seqStyle = { stroke: '#ffc94d', 'stroke-width': 2, fill: 'none', zIndex: 5 };
             var markerR = 9, dense = series.points.length > C2P_PACE_LABEL_MAX;
             series.points.forEach(function(pt) {
-                var d = pt.pace && pt.pace.duplet, other = d ? at[d['with']] : null;
+                var d = pt.pace && (pt.pace.seq || pt.pace.duplet), other = d ? at[d['with']] : null;
+                var style = pt.pace && pt.pace.seq ? seqStyle : dupletStyle;
                 if (!other || pt.plotX == null || other.plotX == null) return;
                 if (!chart.isInsidePlot(pt.plotX, pt.plotY) || !chart.isInsidePlot(other.plotX, other.plotY)) return;
                 var x1 = other.plotX + chart.plotLeft, y1 = other.plotY + chart.plotTop;
@@ -10399,6 +10479,10 @@
                      '</b> · ' + c2pFmtX(p.effort) + ' expected · ' +
                      (fast ? c2pFmtOdds(1 - Math.exp(-C2P_FAST)) + ' % of blocks come in under ⅓ by chance'
                            : c2pFmtOdds(Math.exp(-C2P_SLOW)) + ' % of blocks take over 2× by chance') + '<br/>';
+            }
+            if (p && p.seq) {
+                s += '<span style="color:#ffc94d">⛓ Back-to-back</span> with #' + p.seq.withHeight +
+                     ': no other block between them<br/>';
             }
             if (p && p.duplet) {
                 s += 'Duplet with #' + p.duplet.withHeight + ' (' + c2pFmtDur(p.duplet.gap) + ' apart, ' +
