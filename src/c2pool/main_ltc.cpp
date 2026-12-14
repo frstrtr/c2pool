@@ -63,6 +63,7 @@
 // LTC implementation
 #include <impl/ltc/share.hpp>
 #include <impl/ltc/share_check.hpp>
+#include <impl/ltc/utxo_write_watch.hpp>  // watchdog limits while the io thread writes the UTXO set
 #include <impl/ltc/ref_hash_chain_position.hpp>  // ref_hash_fn chain-position fields
 #include <impl/ltc/stale_report.hpp>  // #2250: own orphan/DOA report (share stale_info)
 #include <impl/ltc/dashboard_found_block.hpp>  // one /recent_blocks row shape: finder + peers
@@ -2911,6 +2912,10 @@ int main(int argc, char* argv[]) {
             auto hb_nmc_sync     = std::make_shared<std::atomic<int64_t>>(0);
             auto hb_think        = std::make_shared<std::atomic<int64_t>>(0);
             auto hb_monitor      = std::make_shared<std::atomic<int64_t>>(0);
+            // Set by the io thread around each write to the embedded LTC UTXO
+            // store (the coin set and the explorer's raw blocks), noted by the
+            // io pulse, read by the external watchdog (utxo_write_watch.hpp).
+            auto utxo_write_mark = std::make_shared<ltc::UtxoWriteMark>();
 
             // Create web server EARLY so the loading page is served immediately
             // during SPV header sync and share loading.
@@ -4126,7 +4131,8 @@ int main(int argc, char* argv[]) {
                     [chain = embedded_chain.get(), utxo = ltc_utxo_cache.get(),
                      utxo_db = ltc_utxo_db.get(), bcaster = embedded_broadcaster.get(),
                      pool = embedded_pool.get(),
-                     ltc_bs, fill_rr, utxo_jump_from, ltc_dl, ltc_stall_request, &ioc](
+                     ltc_bs, fill_rr, utxo_jump_from, ltc_dl, ltc_stall_request, &ioc,
+                     utxo_write_mark, now_ms](
                         UtxoHeal kind, uint32_t target_height) -> bool {
                         if (!chain || !utxo || !utxo_db)
                             return false;
@@ -4136,6 +4142,8 @@ int main(int argc, char* argv[]) {
                         // Undo records go only after the flush: a crash mid-walk
                         // leaves the DB at its old best with its undo intact.
                         std::vector<uint32_t> undone;
+                        std::optional<ltc::UtxoWriteScope> rewind_write;
+                        rewind_write.emplace(*utxo_write_mark, now_ms, ltc::UtxoWriteSite::Rewind, before);
                         const auto rw = ltc::coin::rewind_to_best_chain(
                             core::coin::LTC_MIN_BLOCKS_TO_KEEP, chain->height(), before,
                             utxo->get_best_block(),
@@ -4164,6 +4172,7 @@ int main(int argc, char* argv[]) {
                             }
                             for (uint32_t h : undone)
                                 utxo_db->remove_block_undo(h);
+                            rewind_write.reset();
                             // The pool judges maturity at the set's height:
                             // follow it down (#2136).
                             if (pool)
@@ -4173,6 +4182,7 @@ int main(int argc, char* argv[]) {
                                         << before << "→" << rw.height << ") best="
                                         << rw.hash.GetHex().substr(0, 16);
                         }
+                        rewind_write.reset();
                         if (rw.permanent()) {
                             // The walk can never get further: wipe the set and
                             // connect the best chain's last LTC_KEEP blocks into
@@ -4186,7 +4196,13 @@ int main(int argc, char* argv[]) {
                                       << reason << ": " << ltc::coin::rewind_why_name(rw.why)
                                       << " at h=" << rw.height << "); re-anchoring: wiping the UTXO set"
                                       << " and rebuilding " << from << ".." << to << " from the best chain";
-                            if (!utxo->reanchor()) {
+                            bool reanchored = false;
+                            {
+                                ltc::UtxoWriteScope wipe_write(*utxo_write_mark, now_ms,
+                                                               ltc::UtxoWriteSite::Wipe, rw.height);
+                                reanchored = utxo->reanchor();
+                            }
+                            if (!reanchored) {
                                 LOG_ERROR << "[EMB-LTC] UTXO re-anchor failed (DB wipe); set left at h="
                                           << utxo->get_best_height();
                                 return false;
@@ -4622,6 +4638,7 @@ int main(int argc, char* argv[]) {
                          ltc_view_anchor,
                          ltc_mweb_activation, self = std::weak_ptr<FullBlockFn>(full_block_fn),
                          full_lane = ltc_full_lane, fpool = ltc_full_pool.get(), full = ltc_full,
+                         utxo_write_mark, now_ms,
                          &ioc, &web_server](
                             const std::string& peer,
                             const ltc::coin::BlockType& block,
@@ -4856,10 +4873,14 @@ int main(int argc, char* argv[]) {
                                         if (h == *utxo_jump_from)
                                             *utxo_jump_from = 0;
                                         const bool into_empty_set = utxo->get_best_block().IsNull();
-                                        auto undo = utxo->connect_block(b, h, txid_fn, bh);
-                                        utxo_db->put_block_undo(h, undo);
-                                        utxo->flush(bh, h);
-                                        utxo->prune_undo(h, LTC_KEEP);
+                                        {
+                                            ltc::UtxoWriteScope drain_write(*utxo_write_mark, now_ms,
+                                                                            ltc::UtxoWriteSite::Drain, h);
+                                            auto undo = utxo->connect_block(b, h, txid_fn, bh);
+                                            utxo_db->put_block_undo(h, undo);
+                                            utxo->flush(bh, h);
+                                            utxo->prune_undo(h, LTC_KEEP);
+                                        }
                                         if (into_empty_set)
                                             ltc_view_anchor->store(h, std::memory_order_relaxed);
 
@@ -4872,6 +4893,8 @@ int main(int argc, char* argv[]) {
                                                     span.data()),
                                                 reinterpret_cast<const uint8_t*>(
                                                     span.data()) + span.size());
+                                            ltc::UtxoWriteScope raw_write(*utxo_write_mark, now_ms,
+                                                                          ltc::UtxoWriteSite::RawBlock, h);
                                             utxo_db->put_raw_block(h, raw);
                                             utxo_db->prune_raw_blocks(
                                                 h, explorer_depth_ltc);
@@ -5083,11 +5106,15 @@ int main(int argc, char* argv[]) {
                                 }
                                 if (act == ltc::coin::UtxoConnect::Connect
                                     && check == ltc::coin::ConnectCheck::Ok) {
-                                    auto undo = utxo->connect_block(
-                                        block, height, txid_fn, block_hash);
-                                    utxo_db->put_block_undo(height, undo);
-                                    utxo->flush(block_hash, height);
-                                    utxo->prune_undo(height, LTC_KEEP);
+                                    {
+                                        ltc::UtxoWriteScope block_write(*utxo_write_mark, now_ms,
+                                                                        ltc::UtxoWriteSite::Block, height);
+                                        auto undo = utxo->connect_block(
+                                            block, height, txid_fn, block_hash);
+                                        utxo_db->put_block_undo(height, undo);
+                                        utxo->flush(block_hash, height);
+                                        utxo->prune_undo(height, LTC_KEEP);
+                                    }
 
                                     static int utxo_log = 0;
                                     if (utxo_log++ % 10 == 0) {
@@ -5116,6 +5143,8 @@ int main(int argc, char* argv[]) {
                                     reinterpret_cast<const uint8_t*>(span.data()),
                                     reinterpret_cast<const uint8_t*>(span.data())
                                         + span.size());
+                                ltc::UtxoWriteScope raw_write(*utxo_write_mark, now_ms,
+                                                              ltc::UtxoWriteSite::RawBlock, height);
                                 utxo_db->put_raw_block(height, raw);
                                 utxo_db->prune_raw_blocks(height, explorer_depth_ltc);
                             }
@@ -5460,7 +5489,8 @@ int main(int argc, char* argv[]) {
                                 ltc_synced_since, ltc_stall_request, utxo_jump_from,
                                 chain = embedded_chain.get(), bcaster = embedded_broadcaster.get(),
                                 utxo = ltc_utxo_cache.get(), utxo_db = ltc_utxo_db.get(),
-                                pool = embedded_pool.get(), &ioc](boost::system::error_code ec) {
+                                pool = embedded_pool.get(), &ioc,
+                                utxo_write_mark, now_ms](boost::system::error_code ec) {
                         if (ec) return; // cancelled (ioc stopped)
                         cold_timer->expires_after(std::chrono::seconds(1));
                         cold_timer->async_wait(*cold_fn);
@@ -5520,7 +5550,14 @@ int main(int argc, char* argv[]) {
                                             << tip - ltc_bs->next_height << " blocks behind the tip h=" << tip
                                             << ": arming it again at [" << r->first << ".." << r->second << "]";
                                 if (!utxo->get_best_block().IsNull()) {
-                                    if (!utxo->reanchor()) {
+                                    bool wiped = false;
+                                    {
+                                        ltc::UtxoWriteScope wipe_write(*utxo_write_mark, now_ms,
+                                                                       ltc::UtxoWriteSite::Wipe,
+                                                                       utxo->get_best_height());
+                                        wiped = utxo->reanchor();
+                                    }
+                                    if (!wiped) {
                                         LOG_ERROR << "[EMB-LTC] UTXO wipe for the Bootstrap failed; set left at h="
                                                   << utxo->get_best_height();
                                         return;
@@ -11999,13 +12036,17 @@ int main(int argc, char* argv[]) {
             // This separate std::thread detects event loop death by checking
             // an atomic pulse that only the io_context can bump.
             auto hb_ioc = std::make_shared<std::atomic<int64_t>>(now_ms());
+            // Marked writes up to here (the sync gate's drain) are before the
+            // first pulse time.
+            utxo_write_mark->note_pulse();
 
             // IO-context pulse timer: proves the event loop is alive (5s)
             auto pulse_timer = std::make_shared<boost::asio::steady_timer>(ioc);
             auto pulse_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
-            *pulse_fn = [pulse_timer, pulse_fn, hb_ioc, now_ms](boost::system::error_code ec) {
+            *pulse_fn = [pulse_timer, pulse_fn, hb_ioc, now_ms, utxo_write_mark](boost::system::error_code ec) {
                 if (ec) return;
                 hb_ioc->store(now_ms());
+                utxo_write_mark->note_pulse();
                 pulse_timer->expires_after(std::chrono::seconds(5));
                 pulse_timer->async_wait(*pulse_fn);
             };
@@ -12016,9 +12057,10 @@ int main(int argc, char* argv[]) {
             std::thread ext_watchdog([hb_ioc, now_ms,
                                       hb_think, hb_monitor, hb_ltc_sync, hb_ltc_mempool,
                                       hb_doge_sync, hb_doge_mempool, hb_nmc_sync,
-                                      rss_limit_mb]() {
+                                      rss_limit_mb, utxo_write_mark, &ioc]() {
                 constexpr int CHECK_SEC = 10;
-                constexpr int FREEZE_SEC = 30;
+                // Limits and the rule for a silent io thread: utxo_write_watch.hpp.
+                constexpr int FREEZE_SEC = static_cast<int>(ltc::kFreezeSec);
                 // Sleeps that end at the shutdown: the main thread joins this
                 // thread first thing after its loop (it waited up to 30 s).
                 auto nap = [](int sec) {
@@ -12071,17 +12113,29 @@ int main(int argc, char* argv[]) {
                         abort();
                     }
 
+                    // The clock, then the mark, then the pulse time (utxo_write_watch.hpp).
                     int64_t now = now_ms();
+                    const ltc::UtxoWriteSnapshot utxo_writes = utxo_write_mark->snapshot();
                     int64_t last_ioc = hb_ioc->load();
-                    int64_t age_sec = (now - last_ioc) / 1000;
+                    const auto verdict = ltc::judge_io_freeze(now, last_ioc, utxo_writes);
+                    int64_t age_sec = verdict.silence_sec;
+                    const std::string utxo_note = ltc::utxo_write_note(verdict);
 
-                    if (age_sec > FREEZE_SEC) {
+                    if (verdict.action == ltc::FreezeAction::Wait) {
+                        // stderr here; debug.log from the io thread when it runs again.
+                        const std::string line = ltc::utxo_write_stall_line(verdict);
+                        fprintf(stderr, "%s\n", line.c_str());
+                        fflush(stderr);
+                        boost::asio::post(ioc, [line]() { LOG_WARNING << line; });
+                        continue;
+                    }
+                    if (verdict.action == ltc::FreezeAction::Abort) {
                         // Event loop is frozen — dump diagnostic state
                         fprintf(stderr,
                             "\n=== EVENT LOOP FREEZE DETECTED ===\n"
-                            "io_context unresponsive for %lld seconds\n"
+                            "io_context unresponsive for %lld seconds%s\n"
                             "Heartbeat ages (seconds since last fire):\n",
-                            (long long)age_sec);
+                            (long long)age_sec, utxo_note.c_str());
 
                         auto dump_hb = [&](const char* name, int64_t last) {
                             if (last == 0)
@@ -12102,8 +12156,8 @@ int main(int argc, char* argv[]) {
                         // Write to persistent crash log
                         char freeze_msg[256];
                         snprintf(freeze_msg, sizeof(freeze_msg),
-                                 "EVENT LOOP FREEZE — io_context unresponsive %llds",
-                                 (long long)age_sec);
+                                 "EVENT LOOP FREEZE — io_context unresponsive %llds%s",
+                                 (long long)age_sec, utxo_note.c_str());
                         write_crash_log(freeze_msg);
 
                         fprintf(stderr, "=== ABORTING FOR CORE DUMP ===\n");
