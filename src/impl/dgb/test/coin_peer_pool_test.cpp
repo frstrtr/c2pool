@@ -612,6 +612,7 @@ TEST(DgbCoinPool, ADeliveredTxCountsItsBytesWitnessIncluded)
 
     ASSERT_TRUE(p->hooks.fetch(dgb::coin::DgbPoolCoin::txid(tx), /*is_block=*/false));
     p->hooks.tx(tx);
+    r.pool->pool()->tick();   // the rows are published at a tick
     const auto rows = r.pool->rows();
     ASSERT_EQ(rows.size(), 1u);
     EXPECT_EQ(rows[0].tx_delivered, 1u);
