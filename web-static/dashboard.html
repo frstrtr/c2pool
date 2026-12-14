@@ -5245,9 +5245,9 @@
                 
                 d3.select('#blocks_count').text(blocks.length);
                 
-                // Store only 10 most recent blocks for table display
+                // Store only the 10 most recent blocks (newest first by time) for table display
                 // (graph chart fetches recent_blocks separately and gets full history)
-                window.allBlocks = blocks.slice().sort(function(a,b){var ha=(a.height!=null?a.height:a.number)||0,hb=(b.height!=null?b.height:b.number)||0;return hb-ha;}).slice(0, 10);
+                window.allBlocks = blocks.slice().sort(function(a,b){var ta=a.ts||0,tb=b.ts||0;if(tb!==ta)return tb-ta;var ha=(a.height!=null?a.height:a.number)||0,hb=(b.height!=null?b.height:b.number)||0;return hb-ha;}).slice(0, 10);
                 window.blocksDisplayCount = Math.min(10, window.allBlocks.length);
                 
                 // Function to render blocks
@@ -5433,8 +5433,8 @@
                 var mergedPace = c2pBlockPace(blocks, '');
                 var mergedPaceOf = function(b) { return mergedPace.byHash[c2pRowHash(b)] || null; };
 
-                // Store only 10 most recent merged blocks for table display
-                window.allMergedBlocks = blocks.slice().sort(function(a,b){var ha=(a.height!=null?a.height:a.number)||0,hb=(b.height!=null?b.height:b.number)||0;return hb-ha;}).slice(0, 10);
+                // Store only the 10 most recent merged blocks (newest first by time) for table display
+                window.allMergedBlocks = blocks.slice().sort(function(a,b){var ta=a.ts||0,tb=b.ts||0;if(tb!==ta)return tb-ta;var ha=(a.height!=null?a.height:a.number)||0,hb=(b.height!=null?b.height:b.number)||0;return hb-ha;}).slice(0, 10);
                 window.mergedBlocksDisplayCount = Math.min(10, window.allMergedBlocks.length);
                 
                 // Function to render merged blocks
