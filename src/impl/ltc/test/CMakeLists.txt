@@ -483,6 +483,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # to the pre-fix bytes; every tracker copy takes the cache lock. Same
     # folding rule.
     #
+    # gentx_mismatch_dump_test.cpp: a share whose coinbase does not match
+    # the PPLNS payouts is refused with a few log lines; the window-sized
+    # dump runs only with C2POOL_LTC_GENTX_DUMP=1, at most 5 times a
+    # process. Same folding rule.
+    #
     # share_v3601_flag_day_test.cpp: share version 3601, the flag day: the
     # version follows from the share's timestamp (not the ratchet), the
     # boundary skips the 60% switch gate (V35 -> V36 keeps it), straddling
@@ -657,6 +662,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         found_block_rpc_view_test.cpp
         found_block_verify_test.cpp
         found_block_wiring_test.cpp
+        gentx_mismatch_dump_test.cpp
         head_retention_test.cpp
         head_gc_test.cpp
         head_score_block_solution_test.cpp
