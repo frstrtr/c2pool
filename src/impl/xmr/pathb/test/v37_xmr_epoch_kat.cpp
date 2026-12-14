@@ -28,7 +28,7 @@
 //   12 own-attempt hold: no hold on kept levels without an own attempt for
 //      epoch_cur + 1; with one as before (need 2 open or locked, N1-x
 //      need 1); a later attempt in the table; ~base and kind 2 unchanged;
-//      the need-2 branch matches no window
+//      the need-2 branch matches no window stepped by rs_step
 // ---------------------------------------------------------------------------
 #include <cstdint>
 #include <cstdio>
@@ -582,8 +582,8 @@ void own_attempt_hold() {
     pb::RatchetState w0l2 = g;
     w0l2.levels = {2, 2, 2, 2};
     check(pb::h_hold(P, w0, h0, none) == pb::kNoHold && !pb::hold(P, w0, h0 - 1, none),
-          "12 H3-1: no own attempt for epoch_cur + 1: a kept level-1 window sets no H_hold at its H_act");
-    check(pb::h_hold(P, w0l2, h0, none) == pb::kNoHold, "12 H3-1: no own attempt: kept level-2 slots set no H_hold either");
+          "12 H3-1a: no own attempt for epoch_cur + 1: a kept level-1 window sets no H_hold at its H_act");
+    check(pb::h_hold(P, w0l2, h0, none) == pb::kNoHold, "12 H3-1b: no own attempt: kept level-2 slots set no H_hold either");
     // the lane runs on: 3/4 of window 0 names epoch 1, no node has an attempt
     {
         Sim sim(P);
@@ -605,7 +605,7 @@ void own_attempt_hold() {
         pb::RatchetState l2 = g;
         l2.levels = {2, 0, 0, 0};
         check(pb::locked(P, l2, 4 * L, T1) && pb::h_hold(P, l2, 4 * L, T1) == h0,
-              "12 H3-3: own attempt locked at x (need 2): a level-2 slot sets H_hold at its H_act, as before");
+              "12 H3-3: own attempt locked at x (need 2): a constructed level-2 slot sets H_hold at its H_act, as before");
         const pb::EpochTable late = release({vote(P, 1, kR1, 2 * L)});
         pb::RatchetState o1 = g;
         o1.levels = {0, 1, 0, 0};
@@ -613,7 +613,7 @@ void own_attempt_hold() {
         o2.levels = {0, 2, 0, 0};
         check(pb::open(P, o1, 4 * L, late) && !pb::locked(P, o1, 4 * L, late) && pb::h_hold(P, o1, 4 * L, late) == pb::kNoHold
                   && pb::h_hold(P, o2, 4 * L, late) == pb::window_h_act(P, 1),
-              "12 H3-3: own attempt open at x (need 2): a level-1 window outside its range sets no H_hold, a level-2 slot does, as before");
+              "12 H3-3: own attempt open at x (need 2): a level-1 window outside its range sets no H_hold, a constructed level-2 slot does, as before");
     }
     // N1-x: an own attempt neither open nor locked at x holds on kept levels as before (need 1)
     {
@@ -682,7 +682,7 @@ void own_attempt_hold() {
             return pb::make_ballot(2, false);
         });
         check(ran && below2 && U.first_hold == std::nullopt && N.first_hold == std::nullopt && U.strikes + N.strikes == 0,
-              "12 H3-9: every carrier names epoch_cur + 2 while the own attempt is open: no kept window reaches level 2, h_hold's need-2 branch matches none, no hold");
+              "12 H3-9: every carrier names epoch_cur + 2 while the own attempt is open: no kept window stepped by rs_step reaches level 2, h_hold's need-2 branch matches none, no hold");
     }
 }
 

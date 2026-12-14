@@ -29,8 +29,8 @@
 //           a ballot naming any other epoch is a no (placed, counted in
 //           all only); y2 counts nothing and stays 0
 //     (3) x = (k + 1) L - 1: append the window level (1 if all > 0 and
-//         4 y1 >= 3 all; else 0; no window reaches level 2),
-//         drop the oldest; all = y1 = y2 = 0
+//         4 y1 >= 3 all; else 0; no window stepped by rs_step reaches
+//         level 2), drop the oldest; all = y1 = y2 = 0
 //   With every ballot 0 only `all` moves and every level is 0.
 //
 //   rs_root(S)    = sha256d("c2pool-v37-rs1" || S)
@@ -119,7 +119,7 @@ inline constexpr std::uint64_t kLockInAll = 3;
 // Window levels.
 inline constexpr std::uint8_t kLevelNone = 0;
 inline constexpr std::uint8_t kLevelNext = 1;        // ballots naming epoch_cur + 1
-inline constexpr std::uint8_t kLevelNextButOne = 2;  // not reached: only epoch_cur + 1 counts
+inline constexpr std::uint8_t kLevelNextButOne = 2;  // not reached by rs_step: only epoch_cur + 1 counts
 
 // ---------------------------------------------------------------------------
 // Ballot
