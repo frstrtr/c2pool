@@ -11,7 +11,10 @@
 //   - forget_tx refunds exactly what remember_tx charged;
 //   - the largest standing set our sender keeps plus the largest share bracket
 //     it sends on top stay below the cap of our receiver;
-//   - transactions learned from peers stay within MAX_PEER_KNOWN_TXS_BYTES.
+//   - transactions learned from peers stay within MAX_PEER_KNOWN_TXS_BYTES;
+//   - the dashboard's peer snapshot reports what the peer has remembered, in
+//     bytes, as txpool_size (#2601; p2pool web.py peer_txpool_sizes =
+//     peer.remembered_txs_size).
 
 #include <gtest/gtest.h>
 
@@ -151,6 +154,13 @@ struct CapNode : dash::Node {
     static constexpr std::size_t kStandingLimit = MAX_STANDING_REMEMBERED_SIZE;
     static constexpr std::size_t kHeadroom = STANDING_BRACKET_HEADROOM;
     static constexpr std::size_t kPeerKnownCap = MAX_PEER_KNOWN_TXS_BYTES;
+
+    // Hold `peer` as a handshaken peer, keyed by its nonce as the version
+    // handler keys m_peers; the peer-info snapshot lists m_peers.
+    void adopt(std::uint64_t nonce, const dash::NodeImpl::peer_ptr& peer)
+    {
+        m_peers[nonce] = peer;
+    }
 };
 
 // One node and one loopback connection attached through connected(), as an
@@ -262,12 +272,45 @@ void by_hash_reaching_the_cap_disconnects(bool actual_arm)
         << "a hash-only entry that brings the set to 2,500,000 bytes disconnects the peer";
 }
 
+// What the dashboard reads for the one peer the node holds (#2601): -1 when
+// the peer-info snapshot does not list it with an integer txpool_size.
+long long reported_txpool_size(CapNode& node)
+{
+    node.publish_peer_info_snapshot();
+    const auto snap = node.get_peer_info_json();
+    if (!snap.is_array() || snap.size() != 1 || !snap[0].contains("txpool_size")
+        || !snap[0]["txpool_size"].is_number_integer())
+        return -1;
+    return snap[0]["txpool_size"].get<long long>();
+}
+
+// The peer snapshot's txpool_size follows the handlers' account.
+void snapshot_reports_remembered_bytes(bool actual_arm)
+{
+    CapRig rig(actual_arm);
+    ASSERT_TRUE(rig.peer);
+    rig.node->adopt(1, rig.peer);
+    EXPECT_EQ(reported_txpool_size(*rig.node), 0) << "a peer that remembered nothing reports 0";
+
+    const std::vector<MutableTransaction> txs{tx_charged(6001, 5000), tx_charged(6002, 6000),
+                                              tx_charged(6003, 7000)};
+    rig.remember(txs);
+    ASSERT_TRUE(rig.connected());
+    ASSERT_EQ(rig.total(), 18000u) << "harness: the handler charges packed + 100 each";
+    EXPECT_EQ(reported_txpool_size(*rig.node), 18000) << "txpool_size is the bytes remembered";
+
+    rig.forget({ids(txs)[0]});
+    EXPECT_EQ(reported_txpool_size(*rig.node), 13000) << "forget_tx lowers it by what it gave back";
+}
+
 } // namespace
 
 TEST(DashRememberedCap, LegacyPeerReachingTheCapIsDisconnected) { reaching_the_cap_disconnects(false); }
 TEST(DashRememberedCap, ActualPeerReachingTheCapIsDisconnected) { reaching_the_cap_disconnects(true); }
 TEST(DashRememberedCap, LegacyByHashEntryReachingTheCapIsDisconnected) { by_hash_reaching_the_cap_disconnects(false); }
 TEST(DashRememberedCap, ActualByHashEntryReachingTheCapIsDisconnected) { by_hash_reaching_the_cap_disconnects(true); }
+TEST(DashRememberedCap, LegacySnapshotReportsTheRememberedBytes) { snapshot_reports_remembered_bytes(false); }
+TEST(DashRememberedCap, ActualSnapshotReportsTheRememberedBytes) { snapshot_reports_remembered_bytes(true); }
 
 TEST(DashRememberedCap, ForgetRefundsTheChargeSoTheBudgetIsReused)
 {

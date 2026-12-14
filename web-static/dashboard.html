@@ -2537,6 +2537,7 @@
                                 <th>Version</th>
                                 <th>Direction</th>
                                 <th>Uptime</th>
+                                <th>TxPool</th>
                             </tr>
                         </thead>
                         <tbody id="peers_tbody">
@@ -2763,7 +2764,7 @@
     <script>
         // BEGIN c2pShareHref
         // The share detail page for `hash`, on the same node this dashboard
-        // reads. Behind a multipool proxy (dash.voidbind: /api/<id>/* is one
+        // reads. Behind a multipool proxy (/api/<id>/* is one
         // share chain's node, the site root is another) the dashboard talks
         // to /api/<id> (multipool.js: ?api= pin or the active tab), but a bare
         // share.html#<hash> page started on the site root, so it asked the
@@ -3921,7 +3922,7 @@
                 // Use configured explorer_url from the YAML (preferred — explicit
                 // and survives deployment topology changes). Otherwise auto-derive
                 // from the current hostname:
-                //   - DNS hostname (e.g. dash.voidbind.com) → <origin>/explorer
+                //   - DNS hostname (e.g. pool.example.com) → <origin>/explorer
                 //   - IP literal (e.g. 192.168.86.20)  → http://<host>:9090
                 //   - localhost                         → http://localhost:9090
                 // The /explorer PATH default matches our production layout
@@ -6150,15 +6151,64 @@
             return rows.slice(0, shown);
         }
 
+        // #2601: a peer's TxPool cell, from /peer_txpool_sizes keyed by the
+        // same address string /peer_list gives the row (both masked the same
+        // way for a non-local viewer). No entry, or no number, shows "–",
+        // never 0. A masked address can stand for more than one peer (the
+        // mask drops the port), so an address that appears on more than one
+        // row shows "–" too: the map holds one number for all of them.
+        // The number is the bytes this node remembers for the peer (p2pool
+        // remembered_txs_size), shown in decimal units: B, kB, MB. A unit is
+        // used only when the rounded value it shows is below 1000: 999.5 B
+        // shows "1.0 kB" and 999950 B shows "1.00 MB", never "1000 B" or
+        // "1000.0 kB".
+        function format_txpool_bytes(n) {
+            var b = Math.round(n);
+            if (b < 1000) return b + ' B';
+            var kb = (n / 1000).toFixed(1);
+            if (Number(kb) < 1000) return kb + ' kB';
+            return (n / 1000000).toFixed(2) + ' MB';
+        }
+        function peerTxpoolText(sizes, address, addressCounts) {
+            if (!sizes || typeof sizes !== 'object' || typeof address !== 'string')
+                return '\u2013';
+            if (!Object.prototype.hasOwnProperty.call(sizes, address))
+                return '\u2013';
+            if (addressCounts && addressCounts[address] > 1)
+                return '\u2013';
+            var n = sizes[address];
+            return (typeof n === 'number' && isFinite(n) && n >= 0) ? format_txpool_bytes(n) : '\u2013';
+        }
+
+        var peersLoadGen = 0;
         function loadPeers() {
+            // Both requests go out at once. The rows never wait on
+            // /peer_txpool_sizes: they render with "–" and the TxPool cells
+            // are filled when (and if) the sizes arrive. Only the latest
+            // call renders and fills: an older call's /peer_list never
+            // replaces newer rows, and its sizes never land in them.
+            // addressCounts counts every row of /peer_list, not only the
+            // shown page, before any cell is filled.
+            var gen = ++peersLoadGen;
+            var txpoolSizes = null, peersShown = false, addressCounts = {};
+            function fillTxpool() {
+                if (gen !== peersLoadGen) return;
+                d3.select('#peers_tbody').selectAll('td.peer-txpool')
+                    .text(function(p) { return peerTxpoolText(txpoolSizes, p.address, addressCounts); });
+            }
+            d3.json('../peer_txpool_sizes', function(sizes) {
+                txpoolSizes = sizes;
+                if (peersShown) fillTxpool();
+            });
             d3.json('../peer_list', function(peers) {
+                if (gen !== peersLoadGen) return;
                 d3.select('#peers_loading').style('display', 'none');
                 d3.select('#peers_tbody').selectAll('tr').remove();
                 
                 if (!peers || peers.length === 0) {
                     var tr = d3.select('#peers_tbody').append('tr');
                     tr.append('td')
-                        .attr('colspan', '4')
+                        .attr('colspan', '5')
                         .style('text-align', 'center')
                         .style('color', 'var(--text-muted)')
                         .text('No peers connected');
@@ -6166,6 +6216,10 @@
                     return;
                 }
 
+                peers.forEach(function(p) {
+                    if (p && typeof p.address === 'string')
+                        addressCounts[p.address] = (addressCounts[p.address] || 0) + 1;
+                });
                 var tr = d3.select('#peers_tbody').selectAll('tr')
                     .data(pagePeers('p2pool', 'p2pool_peers_show_more', peers, loadPeers))
                     .enter().append('tr');
@@ -6182,6 +6236,9 @@
                             '<span style="color: var(--info)">⬆ Outgoing</span>';
                     });
                 tr.append('td').text(function(p) { return format_duration(p.uptime || 0); });
+                tr.append('td').attr('class', 'peer-txpool').text('\u2013');
+                peersShown = true;
+                fillTxpool();
                 
                 // Update P2Pool peer count and stats
                 d3.select('#p2pool_peers_count').text(peers.length);
