@@ -39,6 +39,12 @@ Original forum thread: <https://bitcointalk.org/index.php?topic=18313>
 - **[v0.2.11.1](https://github.com/frstrtr/c2pool/releases/tag/v0.2.11.1)** — DASH: Dash Core 24 hard fork support in the daemon-less node (every v24 transaction type in templates); LTC fix for a coinbase that could burn the block reward under load.
 - The Python p2pool implementations ([p2pool-dash](https://github.com/frstrtr/p2pool-dash), [p2pool-merged-v36](https://github.com/frstrtr/p2pool-merged-v36)) are no longer maintained. All updates, including security fixes and Dash Core 24 support, ship only in c2pool.
 
+## Dashboard
+
+![DASH pool dashboard, 2026-12-14](doc/images/dashboard-dash-20261214.png)
+
+DASH node dashboard, 2026-12-14: pool-wide 51.89 TH/s and 1-day pool luck 220% (95% interval 140–330%, 23 blocks); the chart notes that blocks came faster than the reported hashrate predicts. This node has no local miners, hence the idle banner.
+
 ## Daemonless Dash
 
 Security model: no RPC and no local credentials. Older P2Pool forks need RPC
