@@ -20180,12 +20180,14 @@ void demotedseal() {
 // (pathb_template_network.hpp). The rig's seed_of answers the harness's seed (kat_seed), none for a parent in its
 // no_seed set, or another id in place of kat_seed (branch); its by-height value is the harness's seed.
 //   seedjobnone  a template whose Monero parent has no seed: set, and get_job answers no job (the miner's slot, a
-//                bound session, a peek); the no-seed count + 1 and its line once (C1); an older job answers issued()
-//                while the ring keeps its id, none kKeptTemplates ids after it (C3)
+//                bound session, a peek); the no-seed count + 1 and its line once (C1); a queued hit on
+//                the older id ends as with the second template seeded (C2); an older job answers issued() while the
+//                ring keeps its id, none kKeptTemplates ids after it (C3)
 //   seedjobmain  the writer's decision for a main parent: the else-branch gives the main chain's id at the seed
 //                height, with no branch-seed fact; the source branch gives the source's values with known = true
 //   seedlines    the no-seed count once per set; the template line once per change of reason; master's line for a
-//                Defer; a template with no seed built and dropped at the tick: its line once, no count
+//                Defer; a template with no seed built and dropped at the tick: its line once, no count; the line texts
+//                and the counts line by literal; the job's seed on a branch's seed is seed_of's
 
 // A node a with a state (four carriers mined on it) and its peer b (keptreissue's setup).
 struct SeedRigNet {
@@ -20202,13 +20204,14 @@ struct SeedRigNet {
 };
 
 // The miner's job (tid_old) on a template with a seed; then, by an attempt, a template whose Monero parent has no
-// seed (tid_none) set over it. False: a step of the setup failed.
-bool seed_none_set(PassRig& rig, std::uint32_t& tid_old, std::uint32_t& tid_none) {
+// seed (tid_none) set over it (no_seed false: the same two passes, the second template with a seed). False: a step of
+// the setup failed.
+bool seed_none_set(PassRig& rig, std::uint32_t& tid_old, std::uint32_t& tid_none, bool no_seed = true) {
     const pb::ServePassOut p1 = rig.pass(in_attempt(false));
     tid_old = rig.mine_job();
     const std::optional<pb::PathbTemplate> t1 = rig.js.current();
     if (p1.action != pb::TickAction::SetTemplate || tid_old != p1.tid || !t1) return false;
-    rig.no_seed.insert(t1->p_r);
+    if (no_seed) rig.no_seed.insert(t1->p_r);
     const pb::ServePassOut p2 = rig.pass(in_attempt(true));
     tid_none = p2.tid;
     const std::optional<pb::PathbTemplate> t2 = rig.js.current();
@@ -20244,6 +20247,27 @@ void seedjobnone() {
                   rig.seed_counts.branch_seed == 0 && rig.lines.size() == 1 && rig.lines.front() == l1,
           "seedjobnone (C1): the no-seed count + 1 at the set; its line once over the set's pass and a check (" +
                   std::to_string(rig.lines.size()) + " lines)");
+    // (C2) a queued hit on the older id while the no-seed template is held ends as on master: read against the same
+    // two passes in a rig whose second template holds a seed (the own-share path is master's here)
+    {
+        SeedRigNet sr(net), s0(net);
+        PassRig r(sr.h, sr.a), r0(s0.h, s0.a);
+        std::uint32_t old_r = 0, none_r = 0, old_0 = 0, seeded_0 = 0;
+        const bool setup = seed_none_set(r, old_r, none_r) && seed_none_set(r0, old_0, seeded_0, false) &&
+                           !r.js.has_template_seed() && r0.js.has_template_seed();
+        const bool before = r.js.issued(old_r, kRigMine).has_value();
+        r.queue.push_back(RigHit{old_r, 4001});
+        r0.queue.push_back(RigHit{old_0, 4001});
+        (void)r.pass(in_check());
+        (void)r0.pass(in_check());
+        const bool one = r.own_calls == 1 && r.stale == 0 && r.results.size() == 1 && r0.own_calls == 1 &&
+                         r0.stale == 0 && r0.results.size() == 1;
+        check(setup && before && one && r.results.front().action == r0.results.front().action &&
+                      r.n().tree().best().id == r0.n().tree().best().id,
+              "seedjobnone (C2): a queued hit on the older id while the no-seed template is held ends as with the "
+              "second template seeded: one own-share call each, none stale, one result each, the same action and "
+              "best tip");
+    }
     // (C3) the older job answers issued() while the ring keeps its id; kKeptTemplates ids after it, none
     bool lives = true;
     for (std::size_t after = 1; after < pb::PathbJobSource::kKeptTemplates; ++after) {
@@ -20309,6 +20333,10 @@ void seedlines() {
     PassRig rig(s.h, s.a);
     const std::string l_none = std::string("template: built -- ") + pb::kTemplateNoSeedReason;
     const std::string l_branch = std::string("template: built -- ") + pb::kTemplateBranchSeedReason;
+    check(l_none == "template: built -- no job: the RandomX seed of the template's Monero parent is not held" &&
+                  l_branch == "template: built -- jobs use the seed of the Monero parent's branch, not this node's "
+                              "main-chain seed",
+          "seedlines: the two template lines' texts, by literal");
     const pb::ServePassOut p1 = rig.pass(in_attempt(false));
     const std::uint32_t tid1 = rig.mine_job();
     const std::optional<pb::PathbTemplate> t1 = rig.js.current();
@@ -20342,6 +20370,16 @@ void seedlines() {
     check(p5.tmpl == pb::PassTemplate::Cleared && defer_line && p6.action == pb::TickAction::SetTemplate &&
                   rig.seed_counts.branch_seed == 1 && rig.lines.size() == 3 && rig.lines.back() == l_branch,
           "seedlines: a change of reason gives one line each (a Defer; a template on a branch's seed)");
+    // the miner's job of the template set on a branch's seed: its seed is seed_of's answer, not the by-height value
+    ::v37::xmr::stratum::TemplateJob j6;
+    const bool g6 = rig.js.get_job(kRigMine, j6) && !j6.blob.empty();
+    check(g6 && j6.template_id == p6.tid && j6.seed_hash == br2_block(kSeedEdge) && j6.seed_hash != kat_seed(),
+          "seedlines: the job's seed on a branch's seed is seed_of's (not the by-height value)");
+    // the status block's counts line by literal (two templates set with no seed, one on a branch's seed); none at
+    // zero counts
+    const std::optional<std::string> sl = pb::template_seeds_line(rig.seed_counts);
+    check(sl && *sl == "  template seeds: no-seed=2 branch-seed=1" && !pb::template_seeds_line(pb::TemplateSeedCounts{}),
+          "seedlines: the counts line by literal (no-seed=2 branch-seed=1); none at zero counts");
     // master's template line for a Defer, byte-same ("template: none -- <status>[: <reason>]", with the serve loop's
     // word for a Defer and its reason for a cold pool), once per change
     const char* defer_word = "defer (a Monero input, a weight input or a bucket is missing)";
@@ -20357,7 +20395,8 @@ void seedlines() {
 // seedlate: a template set with no seed is given its parent's seed on a later pass whose tick subject is the held
 // template (a check, or an attempt that ends NoTemplate), when seed_of answers, under its own id (no new id); a seed
 // given on a pass whose tick ends Nothing or Void sends one notify, a re-issue its own; the branch-seed count and the
-// status reason move with the give.
+// status reason move with the give. The in-process miner's slot on the no-seed template: one wait line, no skip
+// counted; after the give, the job of the template it waited on.
 // The miner's job of the current template: its id and seed (none: no job).
 std::optional<std::pair<std::uint32_t, pb::Hash32>> rig_job(PassRig& rig) {
     ::v37::xmr::stratum::TemplateJob tj;
@@ -20377,6 +20416,21 @@ void seedlate() {
                          "no seed set)");
             return;
         }
+        // the in-process miner's slot on the template with no seed (its older job tid_old): a wait line once, no skip
+        // counted
+        pb::MinerSlot slot(kRigMine);
+        slot.pushed(tid_old);
+        const bool waits = !slot.next(rig.js);
+        const std::optional<std::string> w1 = slot.settle();
+        const std::optional<std::string> w2 = slot.settle();
+        check(waits && w1 &&
+                      *w1 == "template " + std::to_string(tid_none) +
+                                     ": waiting for the RandomX seed of the template's Monero parent (the miner stays "
+                                     "on template " +
+                                     std::to_string(tid_old) + ")" &&
+                      !w2 && slot.skipped() == 0,
+              "seedlate: the miner's slot on a template with no seed: one wait line naming the older job, by "
+              "literal; no second line; no skip counted (" + std::to_string(slot.skipped()) + ")");
         rig.no_seed.clear();  // seed_of answers from here on: the by-height id (kat_seed)
         // (e) a pass that is neither an attempt nor a check: no seed_of call
         const std::uint64_t ce = rig.seed_calls;
@@ -20397,6 +20451,10 @@ void seedlate() {
               std::string("seedlate (a): one check (") + action_name(pa.action) +
                       "): get_job answers, the job's seed is the by-height id, the template id unchanged, notifies + " +
                       std::to_string(rig.notifies - n0) + " (1), the counts unchanged, the older job still issued");
+        // after the give the slot gets the job of the template it waited on
+        const std::optional<::v37::xmr::stratum::TemplateJob> sj = slot.next(rig.js);
+        check(sj && sj->template_id == tid_none && !sj->blob.empty(),
+              "seedlate: after the give the miner's slot gets the job of the template it waited on");
         // (j) after the give the status reason no longer reads the no-seed text (and no line marks the end)
         check(rig.status == pb::TemplateStatus::Ok && rig.reason.empty() && rig.lines.size() == l0,
               "seedlate (j): after the give the status reason no longer reads the no-seed text: '" + rig.reason + "'");

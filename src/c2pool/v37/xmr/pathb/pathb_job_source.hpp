@@ -434,11 +434,12 @@ public:
         if (cur_ == 0 || cur_ == job_tid_) return std::nullopt;
         ::v37::xmr::stratum::TemplateJob tj;
         if (!jobs.get_job(en_, tj)) {
-            why_ = jobs.has_template_seed() ? "no job (make_job failed)"
-                                            : "no job (no RandomX seed for the template's Monero parent)";
+            no_seed_ = !jobs.has_template_seed();
+            why_ = no_seed_ ? "no job (no RandomX seed for the template's Monero parent)" : "no job (make_job failed)";
             return std::nullopt;
         }
         if (tj.blob.empty()) {
+            no_seed_ = false;
             why_ = "no blob (the slot has no session)";
             return std::nullopt;
         }
@@ -455,10 +456,20 @@ public:
         return true;
     }
     std::uint64_t withdrawn() const noexcept { return withdrawn_; }
-    void refused(const std::string& why) { why_ = "refused: " + why; }
+    void refused(const std::string& why) {
+        no_seed_ = false;
+        why_ = "refused: " + why;
+    }
+    // Once per template id the miner got no job of. A template whose Monero parent's seed is not held yet: a wait line
+    // (the seed can still come under the same id), not counted as a skip. Any other reason: a skip line, counted.
     std::optional<std::string> settle() {
         if (cur_ == 0 || cur_ == job_tid_ || cur_ == skipped_tid_) return std::nullopt;
         skipped_tid_ = cur_;
+        if (no_seed_)
+            return "template " + std::to_string(cur_) + ": waiting for the RandomX seed of the template's Monero parent (" +
+                   (job_tid_ != 0 ? "the miner stays on template " + std::to_string(job_tid_)
+                                  : std::string("the miner holds no job")) +
+                   ")";
         ++skipped_;
         return "template " + std::to_string(cur_) + " skipped (miner job of template " + std::to_string(job_tid_) +
                "): " + why_;
@@ -475,6 +486,7 @@ private:
     std::uint64_t skipped_ = 0;
     std::uint64_t withdrawn_ = 0;
     std::string why_;
+    bool no_seed_ = false;  // why_ is the no-seed reason: settle reports a seed wait, not a skip
 };
 
 }  // namespace c2pool::xmr::pathb
