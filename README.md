@@ -522,7 +522,7 @@ cmake --build . --target c2pool-ltc -j$(sysctl -n hw.ncpu)
 Download `c2pool-ltc-VERSION-windows-x86_64-setup.exe` from [Releases](https://github.com/frstrtr/c2pool/releases) and run the installer. Or build from source — see [doc/build-windows.md](doc/build-windows.md).
 
 That's it. No litecoind, no dogecoind, no config file. The node starts in
-**integrated P2P pool mode** with embedded LTC and DOGE nodes, connects
+**integrated P2P pool mode** with embedded LTC and DOGE template nodes, connects
 to p2pool sharechain peers via hardcoded bootstrap hosts, and waits for
 shares before opening stratum to miners.
 
@@ -777,6 +777,8 @@ digest `a2fbc0b51258f8cf479a3035887c6927ae6e3c425f1b3eabdd16f212b6c9a6fc`.
 
 ### What the embedded LTC and DOGE nodes check
 
+The embedded LTC and DOGE nodes are template nodes, not SPV clients: each rebuilds its own mempool and block template from the coin's P2P network. Headers start at a pinned checkpoint (height:hash), and the DOGE UTXO build follows a pinned hash schedule that must link into that checkpoint.
+
 Each embedded node follows headers from a checkpoint (LTC 3,088,000, DOGE 6,160,000), checking proof of work, difficulty and how each header connects, and keeps its own mempool. A template takes a mempool transaction only when all of these pass:
 
 - Core `CheckTransaction`; no coinbase; weight at most 400,000 (DOGE: below 400,000); sigop cost at most 16,000.
@@ -787,6 +789,8 @@ Each embedded node follows headers from a checkpoint (LTC 3,088,000, DOGE 6,160,
 - Bounds: up to 50,000 refused wtxids are kept until the tip changes; at most 5,000 script checks wait; the pool holds up to 300 MiB (witness bytes counted) and 200,000 transactions, each for up to 14 days.
 
 UTXO view: by default DOGE builds its set from genesis and connects every block strictly (each input an unspent coin). LTC by default keeps a partial view built forward from where it started; `--ltc-utxo-full` builds the LTC set from genesis the same way.
+
+Measured on 2026-12-14 on a node holding both full UTXO sets: DOGE UTXO set 13.0 GiB, LTC UTXO set 3.0 GiB, LTC and DOGE headers 0.9 GiB on disk, and 2.8 GiB resident memory.
 
 Received blocks: the transactions match the header's Merkle root, the tree is not mutated, and the coinbase is first and the only one. DOGE blocks carry no witness data.
 
@@ -1351,9 +1355,9 @@ legacy YAML key set.
 | `--custodial` | `custodial` | false | Custodial pool (single-address coinbase) |
 | `--sharechain` | `sharechain` | false | P2P node only (no mining) |
 | `--standalone` | -- | false | Legacy solo (RPC daemon, no embedded node) |
-| `--embedded-ltc` | `embedded_ltc` | **true** | Embedded LTC node |
+| `--embedded-ltc` | `embedded_ltc` | **true** | Embedded LTC template node |
 | `--no-embedded-ltc` | | | Disable embedded LTC, use RPC daemon |
-| `--embedded-doge` | `embedded_doge` | **true** | Embedded DOGE node for merged mining |
+| `--embedded-doge` | `embedded_doge` | **true** | Embedded DOGE template node for merged mining |
 | `--no-embedded-doge` | | | Disable embedded DOGE: no DOGE P2P connection or DNS seed lookup, also when a `--merged DOGE:...` RPC spec is given (DOGE is then mined over that RPC only) |
 | `--net` | -- | litecoin | LTC-binary chain selector (`--net CHAIN`; alias `--blockchain`). Not the way to run DGB/BTC/BCH/DASH pools — those are separate binaries |
 | `--testnet` | `testnet` | false | Enable testnet mode |
@@ -1454,7 +1458,7 @@ Common conventions:
 
 | Binary | Sharechain P2P | Stratum | Web dashboard | Coin P2P (embedded) |
 |--------|---------------:|--------:|--------------:|--------------------:|
-| `c2pool-ltc` | 9326 (`--p2pool-port`) | 9327 (`-w`) | 8080 (`--web-port`) | embedded LTC + DOGE nodes (DNS seeds) |
+| `c2pool-ltc` | 9326 (`--p2pool-port`) | 9327 (`-w`) | 8080 (`--web-port`) | embedded LTC + DOGE template nodes (DNS seeds) |
 | `c2pool-btc` | 9333 (`--sharechain-port`) | off (`--stratum`) | off (`--http`) | 8333 (`--coin-p2p-discover`) |
 | `c2pool-dgb` | 5024 (`--sharechain-port`) | off (`--stratum`) | off (`--http`) | 12024 (`--coin-p2p-discover` / `--coin-daemon`) |
 | `c2pool-bch` | 9349 (fixed) | off (`--stratum`) | off (`--http`) | 8333 (`--peer`, or seed ladder when `--peer` port is 0) |
