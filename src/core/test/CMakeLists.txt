@@ -152,7 +152,8 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # the node's fd plan): a connection beyond it closed at once, a slot freed
     # when its connection ends. Same fold-into-core_test reasoning.
     # web_server_ip_mask_test.cpp: issue #1985 miner/peer IP masking for web
-    # viewers that are not direct local (/stratum_stats, peer views). Same
+    # viewers that are not direct local (/stratum_stats, peer views, the coin
+    # peer rows of /broadcaster_status and /merged_broadcaster_status). Same
     # fold-into-core_test reasoning as every TU here.
     # web_server_mweb_hogex_test.cpp: the LTC MWEB release-gate KAT. A found
     # block reaches submitblock and the P2P relay as ... | HogEx | 01 mweb;
