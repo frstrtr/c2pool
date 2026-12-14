@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "pathb_job_source.hpp"
 #include "pathb_node.hpp"
 
 namespace c2pool::xmr::pathb {
@@ -34,6 +35,13 @@ struct OwnShare {
     Hash32 pow_hash{};
 };
 
+// The own share of a share accepted on an issued job: the job as it was issued (its seed included). Main's share sink
+// and the KATs' serve-pass rig build it here; it builds the share only and compares nothing.
+inline OwnShare own_share_of(std::uint32_t template_id, std::uint32_t extra_nonce, const IssuedJob& issued,
+                             std::uint32_t nonce, const Hash32& pow_hash) {
+    return OwnShare{template_id, extra_nonce, issued.job, nonce, pow_hash};
+}
+
 class OwnShareRunner {
 public:
     using Run = std::function<NodeEventResult(const OwnShare&)>;  // on_own_share, under the node lock
@@ -45,6 +53,7 @@ public:
         std::uint64_t reruns = 0;       // re-runs of a kept share
         std::uint64_t rerun_done = 0;   // kept shares run to their end (placed, pending or another action)
         std::uint64_t stale = 0;        // kept shares whose job was no longer issued
+        std::uint64_t seed_differs = 0; // own shares checked under a seed other than their job's (own_seed_differs)
     };
 
     OwnShareRunner(Run run, Live live, Log log = {}) : run_(std::move(run)), live_(std::move(live)), log_(std::move(log)) {}
@@ -53,6 +62,10 @@ public:
     std::optional<NodeEventResult> submit(OwnShare s) {
         try {
             NodeEventResult r = run_(s);
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                seed_locked(r);
+            }
             return r;
         } catch (const RandomxFailure& e) {
             std::lock_guard<std::mutex> lk(m_);
@@ -92,6 +105,7 @@ public:
                 q.pop_front();
                 std::lock_guard<std::mutex> lk(m_);
                 ++st_.rerun_done;
+                seed_locked(out.back());
                 if (failing_ && kept_.empty() && q.empty()) {
                     failing_ = false;
                     say("own share: RandomX hashes again; the kept shares ran");
@@ -126,6 +140,20 @@ private:
             say("own share: RandomX failing (" + what + "): the share kept and run again");
         }
     }
+    // An own share's seed marks: the count, and one line when shares start to be checked under a seed other than
+    // their job's and one when a share is checked under its job's seed again (a result with neither changes nothing).
+    void seed_locked(const NodeEventResult& r) {
+        if (r.own_seed_differs) {
+            ++st_.seed_differs;
+            if (!seed_alarm_) {
+                seed_alarm_ = true;
+                say("own share: the job's RandomX seed is not its Monero parent's seed; the share's own hash is not used");
+            }
+        } else if (r.own_seed_matched && seed_alarm_) {
+            seed_alarm_ = false;
+            say("own share: job seeds match their Monero parents' seeds again");
+        }
+    }
     void say(const std::string& l) {
         if (log_) log_(l);
     }
@@ -137,6 +165,7 @@ private:
     std::deque<OwnShare> kept_;
     Stats st_;
     bool failing_ = false;
+    bool seed_alarm_ = false;  // the first seed line said, the second not yet
 };
 
 }  // namespace c2pool::xmr::pathb
