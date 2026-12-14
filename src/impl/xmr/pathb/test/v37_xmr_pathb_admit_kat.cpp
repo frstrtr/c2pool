@@ -611,6 +611,24 @@ void rows_body() {
                           && d->placed[0].p_own == tp + 1 && m.node(C).rs == expect,
                   "row 31: a dead carried receipt: placed with weight 0, S excludes it, p(r) = pos(t) + 1");
         }
+        // R2 A2-ADM: a carrier whose ballot names epoch_cur + 2 is admitted, placed and not struck; its work
+        // counts in all only (a no)
+        {
+            KatNode m(n);
+            const pb::RatchetState sp = m.node(L).rs;
+            const pb::CarrierBodyV3 c = carrier_on(m, L, hc, {}, 1, 5140, [&](pb::ReceiptBodyV3& r) {
+                r.side.ballot = pb::make_ballot(static_cast<std::uint16_t>(sp.epoch_cur + 2), false);
+            });
+            const Admitted a = admit_place(m, c);
+            const pb::Hash32 C = pb::receipt_id(c.own);
+            pb::RsWork all = sp.all;
+            all += pb::RsWork(m.node(C).d);
+            check(a.r.verdict == AdmitVerdict::AdmitCarrier && a.placed && m.node(C).pos == 61
+                          && pb::ballot_epoch(c.own.side.ballot) == sp.epoch_cur + 2 && m.node(C).rs.all == all
+                          && m.node(C).rs.y1 == sp.y1 && m.node(C).rs.y2.is_zero(),
+                  "R2 A2-ADM: a carrier whose ballot names epoch_cur + 2 is admitted and placed, not struck; its work "
+                  "counts in all only (y1 unchanged, y2 0)");
+        }
     });
 
     // rows 21, 27 and the tip predating the last seal: one height per position
