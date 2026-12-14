@@ -20,6 +20,9 @@
 //   8  failure + re-proposal (R5-B1); failed release with a later epoch
 //      (R6-M1); joiner of a failed release (R6-M2); same-digest re-proposal
 //      (R6-m1); the layout-MT scenario
+//   9  next-only tally: a yes only for a ballot naming epoch_cur + 1, any
+//      other epoch a no (placed, counted in all); y2 stays 0; no window
+//      reaches level 2; the vote restarts at an activation
 // ---------------------------------------------------------------------------
 #include <cstdint>
 #include <cstdio>
@@ -423,6 +426,121 @@ void layout_mt() {
     check(N2.strikes + N3.strikes + J1b.strikes == 0, "8 MT: nobody forks");
 }
 
+// 9: the level window 0 gets, with y2 read after every placement.
+std::uint8_t level_y2_window0(const std::function<std::vector<pb::RatchetPlacement>(std::uint64_t)>& at, bool& y2_zero) {
+    pb::RatchetState s = pb::genesis_ratchet_state(kG);
+    for (std::uint64_t x = 0; x < L; ++x) {
+        const std::vector<pb::RatchetPlacement> v = at(x);
+        s = pb::rs_step(P, s, x, v);
+        y2_zero = y2_zero && s.y2.is_zero();
+    }
+    return s.levels.back();
+}
+
+// 9: the next-only tally. A ballot is a yes only when it names epoch_cur + 1;
+// a ballot naming any other epoch is placed and counted as no; y2 stays 0;
+// no window reaches level 2.
+void next_only_tally() {
+    const pb::RatchetState g = pb::genesis_ratchet_state(kG);
+    const std::uint16_t top = pb::kEpochMax;
+    auto one = [](const pb::RatchetState& s, std::uint64_t work, std::uint16_t ballot) {
+        const pb::RatchetPlacement pl{work, ballot};
+        return pb::rs_step(P, s, 1, std::span<const pb::RatchetPlacement>(&pl, 1));
+    };
+    // per placement at epoch_cur 0
+    const pb::RatchetState n1 = one(g, 1, pb::make_ballot(1, false));
+    check(n1.all == pb::RsWork(1) && n1.y1 == pb::RsWork(1) && n1.y2.is_zero() && one(g, 1, pb::make_ballot(1, true)) == n1,
+          "9 A2-1: a ballot naming epoch_cur + 1 is a yes, own flag or not; y2 stays 0");
+    bool far_no = true;
+    for (std::uint16_t e : {std::uint16_t{2}, top})
+        for (bool own : {false, true}) {
+            const pb::RatchetState t = one(g, 1, pb::make_ballot(e, own));
+            far_no = far_no && t.all == pb::RsWork(1) && t.y1.is_zero() && t.y2.is_zero();
+        }
+    check(far_no, "9 A2-2: a ballot naming epoch_cur + 2 or 2^15 - 1 counts as no: its work in all, y1 and y2 unchanged");
+    // at epoch_cur 1 (one activation): epoch_cur and below are no, epoch_cur + 1 yes, epoch_cur + 2 no
+    const pb::RatchetState e1 = pb::rs_step(P, g, 0, {}, true, kR1);
+    bool at1 = e1.epoch_cur == 1;
+    for (std::uint16_t e : {std::uint16_t{0}, std::uint16_t{1}, std::uint16_t{3}, top}) {
+        const pb::RatchetState t = one(e1, 1, pb::make_ballot(e, false));
+        at1 = at1 && t.all == pb::RsWork(1) && t.y1.is_zero() && t.y2.is_zero();
+    }
+    const pb::RatchetState y = one(e1, 1, pb::make_ballot(2, false));
+    check(at1 && y.y1 == pb::RsWork(1) && y.y2.is_zero(),
+          "9 A2-3: at epoch_cur 1 only a ballot naming 2 is a yes; 0, 1, 3 and 2^15 - 1 are no");
+    // window levels, y2 read after every placement
+    bool y2_zero = true;
+    const std::uint8_t lv_eq = level_y2_window0([](std::uint64_t) {
+        return std::vector<pb::RatchetPlacement>{{1, pb::make_ballot(2, false)}, {3, pb::make_ballot(1, false)}};
+    }, y2_zero);
+    check(lv_eq == pb::kLevelNext, "9 A2-4: 4 x yes (epoch_cur + 1) == 3 x all locks in; the work naming epoch_cur + 2 counts as no");
+    const std::uint8_t lv_far = level_y2_window0([](std::uint64_t) {
+        return std::vector<pb::RatchetPlacement>{{3, pb::make_ballot(2, false)}, {1, pb::make_ballot(1, false)}};
+    }, y2_zero);
+    const std::uint8_t lv_next = level_y2_window0([](std::uint64_t) {
+        return std::vector<pb::RatchetPlacement>{{1, pb::make_ballot(1, false)}};
+    }, y2_zero);
+    const std::uint8_t lv_top = level_y2_window0([top](std::uint64_t) {
+        return std::vector<pb::RatchetPlacement>{{1, top}};
+    }, y2_zero);
+    check(lv_far == pb::kLevelNone && lv_next == pb::kLevelNext && lv_top == pb::kLevelNone,
+          "9 A2-5: 3/4 of the work naming epoch_cur + 2: level 0; all of it naming epoch_cur + 1: level 1, never 2; all naming 2^15 - 1: level 0");
+    check(y2_zero, "9 A2-5: y2 stays 0 after every placement of those windows");
+    // two windows of mixed ballots, y2 after every step
+    {
+        pb::RatchetState s = g;
+        bool z = true;
+        const std::uint16_t cycle[4] = {0, pb::make_ballot(1, false), pb::make_ballot(2, true), top};
+        for (std::uint64_t x = 0; x < 2 * L; ++x) {
+            const pb::RatchetPlacement q[2] = {{1, cycle[x % 4]}, {1, cycle[(x + 1) % 4]}};
+            s = pb::rs_step(P, s, x, q);
+            z = z && s.y2.is_zero();
+        }
+        check(z && s.levels[2] == pb::kLevelNone && s.levels[3] == pb::kLevelNone,
+              "9 A2-6: y2 stays 0 after every placement of two windows of mixed ballots (1 in 4 a yes: level 0)");
+    }
+    // the activation: the vote on the new epoch_cur + 1 starts at the activation
+    {
+        const pb::RatchetPlacement two[2] = {{1, pb::make_ballot(1, false)}, {3, pb::make_ballot(2, false)}};
+        pb::RatchetState s = pb::rs_step(P, g, 1, two);
+        const bool before = s.all == pb::RsWork(4) && s.y1 == pb::RsWork(1) && s.y2.is_zero();
+        s.levels = {0, 0, 1, 1};
+        const pb::RatchetState a = pb::rs_step(P, s, 2, two, true, kR1);
+        check(before && a.epoch_cur == 1 && a.all == pb::RsWork(8) && a.y1 == pb::RsWork(3) && a.y2.is_zero(),
+              "9 A2-7: at an activation the vote restarts: ballots naming 2 before it were no and are not carried; from it on they are yes");
+        check((a.levels == std::array<std::uint8_t, 4>{0, 0, 0, 0}), "9 A2-7: no level survives an activation (no pipelined lock-in)");
+    }
+    // window_level reads y1 only, whatever S holds (a state taken from elsewhere may carry y2)
+    {
+        pb::RatchetState t = g;
+        t.all = pb::RsWork(4);
+        t.y1 = pb::RsWork(3);
+        t.y2 = pb::RsWork(4);
+        check(pb::window_level(t) == pb::kLevelNext, "9 A2-8: y1 at 3/4 and y2 at 3/4: level 1, never 2");
+        t.y1 = pb::RsWork(0);
+        check(pb::window_level(t) == pb::kLevelNone, "9 A2-8: y1 below 3/4: level 0 whatever y2 holds");
+        const pb::RatchetState w = pb::rs_step(P, t, L - 1, {});
+        check(w.levels.back() == pb::kLevelNone && w.y2.is_zero() && w.all.is_zero(),
+              "9 A2-8: a window end appends the level from y1 only and resets y2 to 0");
+    }
+    // placed, counted as no, not struck: a chain whose carriers name epoch_cur + 2 or 2^15 - 1
+    {
+        Sim sim(P);
+        Node U("U", release({vote(P, 1, kR1, 0)})), N("N", release({}));
+        sim.nodes = {&U, &N};
+        bool z = true;
+        const bool ran = sim.run_ballots(U, L + 1, [&](std::uint64_t x) -> std::optional<std::uint16_t> {
+            z = z && U.S.y2.is_zero() && N.S.y2.is_zero();
+            return x % 2 == 0 ? pb::make_ballot(2, x % 4 == 0) : top;
+        });
+        check(ran && U.h == L + 1 && N.h == L + 1 && U.strikes + N.strikes == 0 && U.S == N.S,
+              "9 A2-9: carriers naming epoch_cur + 2 or 2^15 - 1 are placed on every node, none struck, one S");
+        check(z && U.S.y2.is_zero() && U.S.levels.back() == pb::kLevelNone && U.S.all == pb::RsWork(1) && U.S.y1.is_zero()
+                  && U.first_hold == std::nullopt && N.first_hold == std::nullopt,
+              "9 A2-9: they count as no: work in all, y1 and y2 stay 0, window 0 sets level 0, no hold");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -435,5 +553,6 @@ int main() {
     failure_and_reproposal();
     same_digest_reproposal();
     layout_mt();
+    next_only_tally();
     return finish("xmr_epoch_tally_kat");
 }
