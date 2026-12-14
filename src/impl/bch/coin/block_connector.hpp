@@ -290,8 +290,10 @@ private:
     }
 
     void connect_one(const uint256& hash, const BlockType& block, uint32_t height) {
+        // Canonical transaction order: a tx may spend an output of one placed
+        // after it, so every output goes in before any input is spent.
         core::coin::BlockUndo undo =
-            m_utxo->connect_block(block, height, &BlockConnector::txid_of);
+            m_utxo->connect_block_outputs_first(block, height, &BlockConnector::txid_of);
         m_undo_stack.push_back(
             ConnectedEntry{hash, block.m_previous_block, height, block, std::move(undo)});
         m_connected_tip = hash;
