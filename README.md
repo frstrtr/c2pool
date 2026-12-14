@@ -14,6 +14,8 @@ Bitcoin wiki: <https://en.bitcoin.it/wiki/P2Pool>
 
 Original forum thread: <https://bitcointalk.org/index.php?topic=18313>
 
+c2pool announcement thread on Bitcointalk: <https://bitcointalk.org/index.php?topic=5601060.0>
+
 ## Latest releases
 
 - **[v0.2.12.19](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.19)** — All coins: a stratum login whose payout address (or a merged-chain address) pays a key whose private key is public, or the all-zero hash, is refused; the JSON-RPC methods getwork, submitwork, getblocktemplate, getblockcandidate, submitblock, mining.submit and setmessageblob answer direct local clients only (remote miners use stratum). Embedded header chains (BTC, BIP110, NMC, BCH, LTC, DOGE, DASH) store a header only if its chain has at least the tip's total work less the work of 144 of the tip's blocks; BCH, LTC, DOGE and DASH also store a header only if its time is later than the median time past and at most 7200 s ahead of the clock (BTC: both rules; BIP110: the 7200 s rule). LTC + DOGE: a relayed transaction joins a template only after Core's CheckTransaction and its script checks pass; LTC with no daemon RPC: `submitblock` checks the block's proof of work before it records or relays it. DASH: verified InstantSend locks are kept until the confirming block is ChainLocked. BIP110: a v2 header whose flags set bit 4 has the block time nTime + time_offset. DGB: share versions 35 (36 with `--v36-ratchet`). LTC, BTC, BCH, DGB, BIP110: one share-chain link per peer node; BTC + BIP110: up to 20 coin peers, one outbound per network group (BTC: without `--bitcoind`).
