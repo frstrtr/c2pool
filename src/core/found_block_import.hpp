@@ -105,6 +105,9 @@ struct Row {
     double                  effort{0.0};            ///< effort
     double                  effort_coverage{0.0};   ///< history_coverage
     std::string             effort_prev_hash;       ///< prev_block_hash ("" = not a hash)
+    /// Passes this row has waited above the tip of its chain
+    /// (import_found_blocks; kAboveTipMaxWaits). Not read from the file.
+    uint32_t                above_tip_waits{0};
 };
 
 /// A parsed import file.
@@ -171,8 +174,22 @@ struct Header {
     uint64_t height{0};
     uint64_t ts{0};              ///< the header's time
     double   difficulty{0.0};    ///< off the header's bits
-    uint64_t tip_height{0};      ///< the best chain's tip
+    uint64_t tip_height{0};      ///< the best chain's tip, also when !known (0: not told)
 };
+
+/// A row whose hash its chain does not hold, at a height above that chain's
+/// tip, is not judged yet: a header chain counts as ready (synced) with a tip
+/// up to a day old, so at startup a block the source found after that tip is
+/// not held yet. Such a row waits like one whose chain is not ready
+/// (Report::deferred) until the tip reaches its height, for at most
+/// kAboveTipMaxWaits passes (an hour at the 30 s retry), and only within
+/// kAboveTipMaxBlocks of the tip (one bound for every importing chain: 40
+/// days of BTC blocks, 10 of LTC, 4 of DOGE; a share chain height in a
+/// block's place is millions above). Past either it is judged as any unknown
+/// hash. The count runs only while the chain is ready: a chain that stops
+/// being ready holds its rows, as it holds every row (Report::deferred).
+inline constexpr uint32_t kAboveTipMaxWaits  = 120;
+inline constexpr uint64_t kAboveTipMaxBlocks = 5760;
 
 /// One header chain to validate rows against.
 struct ChainLookup {
@@ -244,7 +261,11 @@ struct Report {
     /// parsing refused) -> reason -> rows. A DOGE row below the DOGE header
     /// chain's checkpoint is DOGE below_header_chain, never LTC's.
     std::map<std::string, std::map<std::string, uint64_t>> rejected_by_chain;
-    std::vector<Row> deferred;     ///< waiting for a header chain to be ready
+    std::vector<Row> deferred;     ///< waiting for a header chain to be ready, or above its tip
+    /// The pass's median rate at find, over 3 or more rows (0: fewer); the
+    /// file's later passes take it where their own rows are too few
+    /// (import_found_blocks' file_median_hint). Not folded by add().
+    double file_median{0.0};
 
     void reject(const char* reason, const std::string& chain, uint64_t n = 1)
     {
@@ -279,6 +300,9 @@ ChainLookup header_chain_lookup(const HeaderChainT* hc)
         Header out;
         uint256 h;
         h.SetHex(hash_hex);
+        // Read before the hash for the unknown case: a tip read after it could
+        // already be past a header that arrived in between, and refuse it.
+        out.tip_height = static_cast<uint64_t>(hc->height());
         const auto e = hc->get_header(h);
         if (!e) return out;
         out.known = true;
@@ -287,6 +311,8 @@ ChainLookup header_chain_lookup(const HeaderChainT* hc)
         out.difficulty = chain::target_to_difficulty(chain::bits_to_target(e->header.m_bits));
         const auto at = hc->get_header_by_height(e->height);
         out.main_chain = at && at->block_hash == h;
+        // Headers arrive on another thread: read again for a held hash, so
+        // the depth counts from a tip at least as new as its header.
         out.tip_height = static_cast<uint64_t>(hc->height());
         return out;
     };
