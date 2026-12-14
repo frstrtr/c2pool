@@ -490,6 +490,12 @@ signed binaries from
 build (`build_type=Debug` + `--preset conan-debug`) is several times larger
 and slower and is meant for development only.
 
+**Linux (Ubuntu 22.04)** — the 24.04 steps above apply, except libsecp256k1:
+Ubuntu 22.04's `libsecp256k1-dev` (0.1) is too old. Build libsecp256k1 v0.8.0
+from source first, with the recovery module on, and point CMake at it:
+[Ubuntu 22.04: build libsecp256k1 from source](doc/build-unix.md#ubuntu-2204-build-libsecp256k1-from-source).
+The release Linux packages need glibc 2.38 or newer, so they do not run on 22.04.
+
 **Linux (Ubuntu 26.04 LTS)** — *theoretical: CI builds on 24.04, so the 26.04 path below is documented from known toolchain deltas, not yet exercised in the CI matrix. Report any gotcha via an issue.*
 
 The 24.04 steps above apply unchanged; the build is Conan-managed, so it is largely toolchain-version agnostic. Expect only these deltas on 26.04:
