@@ -566,6 +566,22 @@ int main() {
         pb::RatchetState dead = pb::genesis_ratchet_state(seq32(0x11));
         for (std::uint64_t x = 0; x <= 4; ++x) dead = step(small, dead, x, {pb::RatchetPlacement{0, pb::make_ballot(1, false)}});
         check(dead.levels.back() == pb::kLevelNone, "work 0 (dead receipts) only: all = 0, level 0");
+        // R2b SD-ROT: one window of ballots naming epoch_cur + 1 reaches level 1; then windows of ballots 0: the
+        // level-1 entry moves one slot per window end and drops after the fourth
+        pb::RatchetState rot = pb::genesis_ratchet_state(seq32(0x11));
+        for (std::uint64_t x = 0; x <= 4; ++x) rot = step(small, rot, x, {pb::RatchetPlacement{100, pb::make_ballot(1, false)}});
+        const bool rot0 = rot.levels == std::array<std::uint8_t, 4>{0, 0, 0, 1} && rot.y2.is_zero();
+        for (std::uint64_t x = 5; x <= 9; ++x) rot = step(small, rot, x, {pb::RatchetPlacement{100, 0}});
+        const bool rot1 = rot.levels == std::array<std::uint8_t, 4>{0, 0, 1, 0};
+        for (std::uint64_t x = 10; x <= 14; ++x) rot = step(small, rot, x, {pb::RatchetPlacement{100, 0}});
+        const bool rot2 = rot.levels == std::array<std::uint8_t, 4>{0, 1, 0, 0};
+        for (std::uint64_t x = 15; x <= 19; ++x) rot = step(small, rot, x, {pb::RatchetPlacement{100, 0}});
+        const bool rot3 = rot.levels == std::array<std::uint8_t, 4>{1, 0, 0, 0};
+        for (std::uint64_t x = 20; x <= 24; ++x) rot = step(small, rot, x, {pb::RatchetPlacement{100, 0}});
+        const bool rot4 = rot.levels == std::array<std::uint8_t, 4>{0, 0, 0, 0};
+        check(rot0 && rot1 && rot2 && rot3 && rot4,
+              "R2b SD-ROT: a window of ballots naming epoch_cur + 1 appends level 1 (4 y1 >= 3 all); its entry moves one slot "
+              "per window end and drops after the fourth");
     }
 
     // (8) the C23 pool identity

@@ -333,7 +333,8 @@ void failure_and_reproposal() {
           "8 R5-B1: e activates on B at h_L + GRACE with B's digest");
     check(A.first_hold == std::optional<std::uint64_t>(H) && P0.first_hold == std::nullopt,
           "8 R5-B1: an A node (its e FAILED) HOLDs at h_L + GRACE - 1; a pre-A node (no own attempt) does not hold");
-    check(A.strikes + P0.strikes + R.strikes + B.strikes == 0, "8 R5-B1: nobody diverges (no strike)");
+    check(A.strikes + P0.strikes + R.strikes + B.strikes == 1,
+          "8 R5-B1: one strike: the pre-A node (no own attempt) strikes B's activation carrier at H once; A, R and B none");
     check(all_zero_at_SB, "8 R5-B1: B's first window sums start from zero");
     // an A joiner arriving after e activated under B adopts rules_cur = B's digest and HOLDs at once
     Node Aj("Aj", A.T);
@@ -427,7 +428,8 @@ void layout_mt() {
     check(ran && J1b.S.epoch_cur == 2 && J1b.ar.rows().back().h_act == H2, "8 MT: the joiner locks 2 in in its last window and activates at H_act");
     check(N3.first_hold == std::optional<std::uint64_t>(H2) && N2.first_hold == std::nullopt,
           "8 MT: R3 (re-proposing 2 from timeout + GRACE) holds at H_act - 1; R2 (no own attempt of 2) does not hold");
-    check(N2.strikes + N3.strikes + J1b.strikes == 0, "8 MT: nobody forks");
+    check(N2.strikes + N3.strikes + J1b.strikes == 1,
+          "8 MT: one strike: R2 (no own attempt of 2) strikes the joiner's activation carrier at H_act once; R3 and the joiner none");
 }
 
 // 9: the level window 0 gets, with y2 read after every placement.
