@@ -334,6 +334,39 @@ TEST(IpMask, PeerViewsMaskIncomingOnly)
     EXPECT_NE(local.find("198.51.100.77:50000"), std::string::npos);
 }
 
+// #2601: /peer_txpool_sizes has an entry only for a peer whose producer
+// reports a numeric txpool_size (its remembered_txs_size in bytes). A peer
+// without it has no key, so the dashboard shows "–", never a made-up 0. A
+// reported 0 stays 0.
+TEST(IpMask, PeerTxpoolSizesOnlyForPeersThatReportIt)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::LITECOIN);
+    mi.set_peer_info_fn([] {
+        auto list = peers();
+        list.push_back({{"address", "192.0.2.8:9326"}, {"incoming", false},
+                        {"version", "p2pool"}, {"txpool_size", 0}});
+        list.push_back({{"address", "192.0.2.9:9326"}, {"incoming", false},
+                        {"version", "p2pool"}, {"txpool_size", "12"}});
+        return list;
+    });
+
+    const auto raw = mi.rest_peer_txpool_sizes(/*reveal_ips=*/true);
+    EXPECT_EQ(keys(raw), (std::set<std::string>{"198.51.100.9:40312", "192.0.2.4:9326",
+                                                "192.0.2.8:9326"}))
+        << raw.dump();
+    EXPECT_EQ(raw.value("198.51.100.9:40312", -1), 3);
+    EXPECT_EQ(raw.value("192.0.2.4:9326", -1), 5);
+    EXPECT_EQ(raw.value("192.0.2.8:9326", -1), 0) << "a reported 0 stays 0";
+    EXPECT_FALSE(raw.contains("198.51.100.77:50000")) << "no txpool_size -> no entry";
+    EXPECT_FALSE(raw.contains("192.0.2.9:9326")) << "a non-number -> no entry";
+
+    const auto masked = mi.rest_peer_txpool_sizes(/*reveal_ips=*/false);
+    EXPECT_EQ(masked.size(), 3u) << masked.dump();
+    EXPECT_EQ(masked.value(core::mask_ip_endpoint("198.51.100.9"), -1), 3);
+    EXPECT_EQ(masked.value("192.0.2.4:9326", -1), 5);
+}
+
 // ── JSON-RPC getpeerinfo: no viewer context, always masked ──────────────────
 
 TEST(IpMask, RpcGetPeerInfoAlwaysMasksIncoming)
