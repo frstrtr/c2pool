@@ -43,7 +43,7 @@ Original forum thread: <https://bitcointalk.org/index.php?topic=18313>
 
 ![DASH pool dashboard, 2026-12-14](doc/images/dashboard-dash-20261214.png)
 
-DASH node dashboard, 2026-12-14: pool-wide 51.89 TH/s and 1-day pool luck 220% (95% interval 140–330%, 23 blocks); the chart notes that blocks came faster than the reported hashrate predicts. This node has no local miners, hence the idle banner.
+DASH node dashboard, 2026-12-14: pool-wide 51.84 TH/s and 1-day pool luck 221% (95% interval 140–331%, 23 blocks); the chart notes that blocks came faster than the reported hashrate predicts.
 
 ## Daemonless Dash
 
