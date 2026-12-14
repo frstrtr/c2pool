@@ -36,9 +36,11 @@
 //   h_act    : (k + 1) L - 1 + GRACE (kind 2: fixed)
 //   act      : locked and x == h_act -> D.rules_digest
 //   E_impl   : below if ~base; epoch_cur + 1 if open or locked; else epoch_cur
-//   H_hold   : below -> x; else h_act of the earliest kept window with level
-//              >= E_impl - epoch_cur + 1, infinity if none; a kind-2 D the
-//              build does not run, x <= fixed -> min(that, fixed)
+//   H_hold   : below -> x; no own attempt for epoch_cur + 1 -> infinity
+//              (kept levels set no hold); else h_act of the earliest kept
+//              window with level >= E_impl - epoch_cur + 1, infinity if
+//              none; a kind-2 D the build does not run, x <= fixed ->
+//              min(that, fixed)
 //   hold     : x >= H_hold
 //   frame    : x < H_hold: JUDGE iff r == epoch_at, else STRIKE;
 //              x >= H_hold: DEFER iff epoch_at <= r <= 2^15 - 1, else STRIKE
@@ -412,12 +414,14 @@ inline DeploymentState step(const RatchetParams& p, const RatchetState& s, std::
 inline std::uint64_t h_hold(const RatchetParams& p, const RatchetState& s, std::uint64_t x, const EpochTable& T) noexcept {
     const EImpl ei = e_impl(p, s, x, T);
     if (ei.below) return x;
+    const Deployment* d = next_attempt(s, T);
+    // No own attempt for epoch_cur + 1: kept levels set no hold.
+    if (d == nullptr) return kNoHold;
     const std::uint32_t need = std::uint32_t{ei.value} - std::uint32_t{s.epoch_cur} + 1;
     std::uint64_t h = kNoHold;
     const KeptWindows kw = kept_windows(p, s, x);
     for (std::size_t i = 0; i < kw.n; ++i)
         if (kw.w[i].level >= need) h = std::min(h, window_h_act(p, kw.w[i].k));
-    const Deployment* d = next_attempt(s, T);
     if (d != nullptr && d->kind == kKindFixed && !implements2(T, *d) && x <= d->fixed) h = std::min(h, d->fixed);
     return h;
 }
