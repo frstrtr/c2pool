@@ -103,8 +103,9 @@ void grace_and_failure() {
     const std::uint64_t seventy = (7 * L) / 10;
     const std::uint64_t h_act = pb::window_h_act(P, 1);
     sim.run(U, h_act + 1, [&](std::uint64_t x) { return (x / L == 0 && x % L < seventy) || (x / L == 1 && x % L < kYesLock); });
-    check(U.ar.rows().size() == 1 && U.ar.rows()[0].h_act == h_act && N.first_hold == std::optional<std::uint64_t>(h_act),
-          "2 GRACE counted from h_L of the locking window; the failed window before it does not move H_act");
+    check(U.ar.rows().size() == 1 && U.ar.rows()[0].h_act == h_act && N.first_hold == std::nullopt && N.strikes == 1,
+          "2 GRACE counted from h_L of the locking window; the failed window before it does not move H_act; the node with no "
+          "own attempt does not hold and strikes the activation carrier");
 
     // windows 0..25 STARTED, FAILED at S + 906,906, the tail: 70 % in 0..25, 76 % of upgraded work in window 26
     Sim t(P);
@@ -145,9 +146,9 @@ void step1_vectors() {
     const pb::RatchetPlacement pl[2] = {{5, 1}, {7, 3}};
     const pb::RatchetState a = pb::rs_step(P, s, 10, pl, true, kR1);
     // step 1: epoch 1, rules_cur kR1, y1 <- y2 (30), y2 <- 0, J -> {0,0,1,0}; then the loop at above = 2:
-    // all += 12; ballot 1 < 2: no; ballot 3 >= 2: y1 += 7; ballot 3 >= 3: y2 += 7
+    // all += 12; ballot 1 and ballot 3 do not name 2: both count as no; y2 counts nothing
     check(a.epoch_cur == 1 && a.rules_cur == kR1, "3 step 1: epoch_cur += 1, rules_cur <- act_digest");
-    check(a.y1 == pb::RsWork(37) && a.y2 == pb::RsWork(7) && a.all == pb::RsWork(112),
+    check(a.y1 == pb::RsWork(30) && a.y2.is_zero() && a.all == pb::RsWork(112),
           "3 step 1 before the placement loop: y1 <- y2, y2 <- 0, then the loop with the raised epoch_cur");
     check((a.levels == std::array<std::uint8_t, 4>{0, 0, 1, 0}), "3 step 1: J[i] <- max(J[i] - 1, 0)");
     // act = false is the S1 rs_step byte for byte
@@ -166,7 +167,7 @@ void step1_vectors() {
     check(same, "3 act = false reproduces the S1 rs_step byte for byte (2,000 vectors)");
     // a second activation re-bases again
     const pb::RatchetState b = pb::rs_step(P, a, 11, {}, true, kQ2);
-    check(b.epoch_cur == 2 && b.rules_cur == kQ2 && b.y1 == pb::RsWork(7) && b.y2.is_zero() && (b.levels == std::array<std::uint8_t, 4>{0, 0, 0, 0}),
+    check(b.epoch_cur == 2 && b.rules_cur == kQ2 && b.y1.is_zero() && b.y2.is_zero() && (b.levels == std::array<std::uint8_t, 4>{0, 0, 0, 0}),
           "3 a second activation re-bases again");
 }
 
@@ -178,7 +179,8 @@ void rewind_across_hl() {
     const std::uint64_t h_l = L - 1;
     sim.run(U, h_l + 3, [](std::uint64_t x) { return x % L < kYesLock; });
     const std::uint64_t hh_before = N.hold_at(P);
-    check(hh_before == pb::window_h_act(P, 0), "4 lock-in seen at h_L");
+    check(hh_before == pb::kNoHold && N.S.levels.back() == pb::kLevelNext,
+          "4 lock-in seen at h_L: window 0 at level 1; the node with no own attempt sets no hold from it");
     // remove the last position of the lock-in window, then restore it
     check(sim.rewind(h_l - 1), "4 rewind across h_L");
     check(N.hold_at(P) == pb::kNoHold && N.S.levels.back() == 0, "4 the rewind removes the lock-in");
@@ -216,7 +218,9 @@ void junk_and_supermajority() {
     const auto [h0, p0, ok0, st0] = run_case(false);
     const auto [h1, p1, ok1, st1] = run_case(true);
     check(p1 == kJunk && ok1 && ok0 && pb::rs_layout::kSize == 134, "5 10^5 junk receipts (every u16 ballot value): S stays 134 B");
-    check(h0 == pb::window_h_act(P, 0) && h1 == h0 && st0 == 0 && st1 == 0, "5 the honest HOLD happens at the same position with the junk added");
+    check(h0 == 0 && h1 == h0 && st0 == 1 && st1 == 0,
+          "5 the node with no own attempt holds nowhere (0) and strikes the activation carrier once; with the junk, counted "
+          "as no, window 0 stays below 3/4: no activation, no strike");
     // junk alone (no honest yes): no HOLD
     {
         Sim sim(P);
@@ -232,15 +236,15 @@ void junk_and_supermajority() {
         }
         check(N.first_hold == std::nullopt && N.hold_at(P) == pb::kNoHold, "5 junk ballots alone: no HOLD");
     }
-    // supermajority for an epoch no release implements: every node HOLDs at the same position
+    // supermajority for an epoch no release implements: no node has an own attempt for it, no node HOLDs, the lane runs on
     Sim sim(P);
     Node A("A", release({})), B("B", release({}));
     sim.nodes = {&A, &B};
     const bool ran = sim.run_ballots(A, pb::window_h_act(P, 0) + 1, [](std::uint64_t x) -> std::optional<std::uint16_t> {
         return pb::make_ballot(x / L == 0 && x % L < kYesLock ? 1 : 0, false);
     });
-    check(!ran && A.held(P) && B.held(P) && A.h == pb::window_h_act(P, 0) && B.h == A.h && A.S.epoch_cur == 0 && A.strikes + B.strikes == 0,
-          "5 supermajority for an unpublished epoch: every node HOLDs at H_act - 1 (the intended stop)");
+    check(ran && !A.held(P) && !B.held(P) && A.h == pb::window_h_act(P, 0) + 1 && B.h == A.h && A.S.epoch_cur == 0 && A.strikes + B.strikes == 0,
+          "5 supermajority for an unpublished epoch: no node has an own attempt for it, so no node HOLDs; the lane runs on, no strike");
 }
 
 void startup_checks() {
@@ -268,7 +272,7 @@ void startup_checks() {
         const pb::EpochTable T = release({vote(rp, 1, kR1, 0)});
         check(pb::ratchet_kept_windows(rp) == 2 && pb::locked(rp, s, 40, T) && pb::h_act(rp, s, 40, T) == std::optional<std::uint64_t>(45),
               "6 regtest W_R 2: the lock-in window is the earliest of the kept (newest W_R) windows");
-        check(pb::h_hold(rp, s, 40, release({})) == 45, "6 regtest W_R 2: H_hold from the kept windows only");
+        check(pb::h_hold(rp, s, 40, release({})) == pb::kNoHold, "6 regtest W_R 2: with no own attempt the kept windows set no H_hold");
     }
     pb::Deployment big = vote(P, 1, kR1, 0);
     big.epoch_no = pb::kEpochMax + 1;
@@ -327,8 +331,8 @@ void failure_and_reproposal() {
     });
     check(ran && B.S.epoch_cur == 1 && B.S.rules_cur == kR2 && B.ar.rows().size() == 1 && B.ar.rows()[0].h_act == H,
           "8 R5-B1: e activates on B at h_L + GRACE with B's digest");
-    check(A.first_hold == std::optional<std::uint64_t>(H) && P0.first_hold == A.first_hold,
-          "8 R5-B1: an A node (its e FAILED) and a pre-A node HOLD at h_L + GRACE - 1");
+    check(A.first_hold == std::optional<std::uint64_t>(H) && P0.first_hold == std::nullopt,
+          "8 R5-B1: an A node (its e FAILED) HOLDs at h_L + GRACE - 1; a pre-A node (no own attempt) does not hold");
     check(A.strikes + P0.strikes + R.strikes + B.strikes == 0, "8 R5-B1: nobody diverges (no strike)");
     check(all_zero_at_SB, "8 R5-B1: B's first window sums start from zero");
     // an A joiner arriving after e activated under B adopts rules_cur = B's digest and HOLDs at once
@@ -421,8 +425,8 @@ void layout_mt() {
         return x / L == 55 && x % L < kYesLock ? std::nullopt : std::optional<std::uint16_t>(pb::make_ballot(J1b.S.epoch_cur, false));
     });
     check(ran && J1b.S.epoch_cur == 2 && J1b.ar.rows().back().h_act == H2, "8 MT: the joiner locks 2 in in its last window and activates at H_act");
-    check(N3.first_hold == std::optional<std::uint64_t>(H2) && N2.first_hold == N3.first_hold,
-          "8 MT: R3 (re-proposing 2 from timeout + GRACE) and R2 hold at H_act - 1");
+    check(N3.first_hold == std::optional<std::uint64_t>(H2) && N2.first_hold == std::nullopt,
+          "8 MT: R3 (re-proposing 2 from timeout + GRACE) holds at H_act - 1; R2 (no own attempt of 2) does not hold");
     check(N2.strikes + N3.strikes + J1b.strikes == 0, "8 MT: nobody forks");
 }
 

@@ -26,7 +26,8 @@
 //       rs_root 33c0bf81..., receipts_root (carried_root 0) 9c6c4c42...;
 //       rs_step: with ballots 0 only `all` moves; at x = (k + 1) L - 1 the
 //       window level is appended and the sums reset; level 1 at
-//       4 y1 = 3 all, level 2 at 4 y2 >= 3 all, 0 below and when all = 0;
+//       4 y1 = 3 all (y1: ballots naming epoch_cur + 1 only; y2 stays 0; no
+//       level 2), 0 below and when all = 0;
 //       the own flag does not count; W_R = 4 at L 34,881 / GRACE 120,960,
 //       W_R 5 refused; the carrier fold check: Match on the verifier's S,
 //       Strike on a flipped bit, another position's S, or carried_root != 0;
@@ -546,21 +547,21 @@ int main() {
         w = step(small, w, 1, {pb::RatchetPlacement{100, pb::make_ballot(1, false)}});
         w = step(small, w, 2, {pb::RatchetPlacement{100, pb::make_ballot(2, false)}});
         w = step(small, w, 3, {pb::RatchetPlacement{100, pb::make_ballot(2, true)}});
-        check(w.all == pb::RsWork(300) && w.y1 == pb::RsWork(300) && w.y2 == pb::RsWork(200),
-              "ballot epoch 1 counts in y1, epoch 2 in y1 and y2, the own flag does not count");
+        check(w.all == pb::RsWork(300) && w.y1 == pb::RsWork(100) && w.y2.is_zero(),
+              "ballot epoch 1 counts in y1; epoch 2, own flag or not, counts in all only; y2 counts nothing");
         w = step(small, w, 4, {pb::RatchetPlacement{100, 0}});
-        check(w.levels == std::array<std::uint8_t, 4>{0, 0, 0, 1} && w.all.is_zero() && w.y1.is_zero() && w.y2.is_zero(),
-              "4 y1 = 3 all (1,200): level 1 appended, sums reset");
+        check(w.levels == std::array<std::uint8_t, 4>{0, 0, 0, 0} && w.all.is_zero() && w.y1.is_zero() && w.y2.is_zero(),
+              "4 y1 < 3 all (400 < 1,200): level 0 appended, sums reset");
         for (std::uint64_t x = 5; x <= 9; ++x) w = step(small, w, x, {});
-        check(w.levels == std::array<std::uint8_t, 4>{0, 0, 1, 0}, "a window without work: level 0");
+        check(w.levels == std::array<std::uint8_t, 4>{0, 0, 0, 0}, "a window without work: level 0");
         for (std::uint64_t x = 10; x <= 14; ++x)
             w = step(small, w, x, {pb::RatchetPlacement{100, x == 10 ? std::uint16_t{0} : pb::make_ballot(3, false)}});
-        check(w.levels == std::array<std::uint8_t, 4>{0, 1, 0, 2}, "4 y2 >= 3 all (1,600 >= 1,500): level 2");
+        check(w.levels == std::array<std::uint8_t, 4>{0, 0, 0, 0}, "ballots naming epoch 3 count as no: 4 y1 < 3 all (0 < 1,500), level 0, no level 2");
         for (std::uint64_t x = 15; x <= 19; ++x)
             w = step(small, w, x, {pb::RatchetPlacement{100, x <= 16 ? std::uint16_t{0} : pb::make_ballot(1, false)}});
-        check(w.levels == std::array<std::uint8_t, 4>{1, 0, 2, 0}, "4 y1 < 3 all (1,200 < 1,500): level 0");
+        check(w.levels == std::array<std::uint8_t, 4>{0, 0, 0, 0}, "4 y1 < 3 all (1,200 < 1,500): level 0");
         for (std::uint64_t x = 20; x <= 24; ++x) w = step(small, w, x, {pb::RatchetPlacement{100, 0}});
-        check(w.levels == std::array<std::uint8_t, 4>{0, 2, 0, 0} && w.epoch_cur == 0 && w.rules_cur == seq32(0x11),
+        check(w.levels == std::array<std::uint8_t, 4>{0, 0, 0, 0} && w.epoch_cur == 0 && w.rules_cur == seq32(0x11),
               "ballots 0: level 0; the oldest level drops; epoch_cur and rules_cur unchanged");
         pb::RatchetState dead = pb::genesis_ratchet_state(seq32(0x11));
         for (std::uint64_t x = 0; x <= 4; ++x) dead = step(small, dead, x, {pb::RatchetPlacement{0, pb::make_ballot(1, false)}});

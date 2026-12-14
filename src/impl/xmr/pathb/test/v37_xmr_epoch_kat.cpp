@@ -9,8 +9,8 @@
 //   1  genesis epoch 0; rules_epoch != epoch_at refused; a carried receipt from
 //      before H_act admitted after it; HELLO trailer only (no table); equal
 //      epoch_cur + other lane rules -> LANE_RULES_MISMATCH; other epoch_cur accepted
-//   2  HOLD from the node's own chain at exactly (k+1)L - 1 + GRACE - 1; one
-//      unit below 3/4: no HOLD; no strike; the chain stays a prefix
+//   2  lock-in on the node's own chain: no own attempt, no HOLD (a strike at
+//      H_act); one unit below 3/4: no HOLD, no strike; the chain stays a prefix
 //   3  no HOLD on a frame: rules_epoch 65535, a known epoch before H_act, an
 //      epoch not locked in: STRIKE, no HOLD, jobs keep advancing
 //   4  deferral cap: H_hold .. H_hold + 3,335 stored, the next dropped, no strike
@@ -24,7 +24,7 @@
 //   8  fold only for carriers
 //   9  HELLO diagnostics; the 59-byte descriptor preimage golden
 //   10 kind 2 on regtest
-//   11 ratchet-state commitment (i)-(iii); HOLD paid and converged
+//   11 ratchet-state commitment (i)-(iii); converged after an upgrade
 //   12 own-attempt hold: no hold on kept levels without an own attempt for
 //      epoch_cur + 1; with one as before (need 2 open or locked, N1-x
 //      need 1); a later attempt in the table; ~base and kind 2 unchanged;
@@ -127,8 +127,8 @@ void hold_from_own_chain() {
     const HoldRun r = hold_run(0, kYesLock, pb::window_h_act(P, 0) + 3);
     check(r.h_act == 155840, "2 H_act = (k+1)L - 1 + GRACE = 155,840");
     check(r.prefix, "2 one position earlier the node without the epoch still builds (S equal at H_act - 1)");
-    check(r.n_first_hold == r.h_act, "2 the node without the epoch and without a descriptor HOLDs at tip H_act - 1 (x = H_act)");
-    check(r.n_strikes == 0 && r.u_strikes == 0, "2 no strike on either node");
+    check(r.n_first_hold == 0, "2 the node without the epoch and without a descriptor has no own attempt: no HOLD (0)");
+    check(r.n_strikes == 1 && r.u_strikes == 0, "2 the node with no own attempt strikes the activation carrier at H_act once; the upgraded node none");
     check(r.u_built_at_hact && r.u_epoch_after == 1 && r.ar_row_ok, "5 early window: activation at H_act, AR row (1, H_act, digest)");
     const HoldRun below = hold_run(0, kYesLock - 1, pb::window_h_act(P, 0) + 3);
     check(below.n_first_hold == 0 && below.u_epoch_after == 0 && below.n_strikes == 0,
@@ -143,7 +143,7 @@ void end_of_range() {
     const HoldRun r = hold_run(k, kYesLock, h_act + 2);
     check(r.u_built_at_hact, "5 F1: the upgraded node is LOCKED_IN at x = H_act and builds there");
     check(r.u_epoch_after == 1 && r.ar_row_ok, "5 F1: activation at H_act");
-    check(r.n_first_hold == h_act && r.n_strikes == 0, "5 F1: the node without e holds at H_act - 1, no strike");
+    check(r.n_first_hold == 0 && r.n_strikes == 1, "5 F1: the node without e (no own attempt) does not hold; it strikes the activation carrier once");
 }
 
 void act_predicate() {
@@ -528,8 +528,8 @@ void commitment_and_paid() {
     sim.nodes = {&U, &N, &Ju, &Jn};
     sim.run(U, h1 + 5, [](std::uint64_t) { return true; });
     check(Ju.S == U.S && Ju.S.epoch_cur == 1, "11(i) an upgraded joiner during GRACE activates at the follower's H_act");
-    check(Jn.first_hold == std::optional<std::uint64_t>(h1) && N.first_hold == std::optional<std::uint64_t>(h1),
-          "11(i) a lagging joiner holds at the same H_act as the follower");
+    check(Jn.first_hold == std::nullopt && N.first_hold == std::nullopt && Jn.strikes == 1 && N.strikes == 1,
+          "11(i) a lagging joiner and the follower with no own attempt hold nowhere; each strikes the activation carrier once");
     // a lagging joiner after H_act: adopted epoch_cur 1 above its E_impl -> HOLD at once
     Node Jlate("Jlate", Tn);
     Jlate.S = U.S;
@@ -556,14 +556,16 @@ void commitment_and_paid() {
     bool every = re.size() == sim.pos && !(s_branch1 == U.S);
     for (const auto& [x, sx] : U.journal) every = every && re[x] == sx && pb::rs_root(re[x]) == pb::rs_root(sx);
     check(every && re.back() == U.S, "11(iii) rs_root of every carrier on the winning branch equals the value recomputed from genesis");
-    // HOLD converged: the held node upgrades, restarts, judges the stored frames from its H_hold and reaches the majority's S
+    // converged: the node with no own attempt (stopped at H_act by its strike) upgrades, restarts, judges the frames from
+    // H_act and reaches the majority's S
     N.T = Tu;
     const std::uint64_t from = N.h;
     bool judged = true;
     for (std::uint64_t x = from; x < sim.pos; ++x)
         judged = judged && sim.judge(N, x, re[x].epoch_cur, re[x - 1], sim.chain[x]) == pb::FrameVerdict::Judge;
-    check(from == h1 && judged && N.S == U.S && N.strikes == 0,
-          "11 HOLD paid and converged: after upgrade + restart the held node judges every deferred frame and equals the majority");
+    check(from == h1 && judged && N.S == U.S && N.strikes == 1,
+          "11 converged: after upgrade + restart the node with no attempt (one strike at H_act, no hold) judges every frame "
+          "from H_act and equals the majority");
 }
 
 // 12: the own-attempt condition. With no own attempt for epoch_cur + 1 the

@@ -60,7 +60,8 @@
 //       FoldMismatch; the tree's fold verdict equals check_carried_fold for
 //       0..16 ids; the fold follows the list order, not the byte order of
 //       the ids; the ratchet tally covers every placement: a live carried
-//       receipt adds its work to `all` and by its ballot to y1 / y2, a dead
+//       receipt adds its work to `all` and, when its ballot names epoch_cur + 1,
+//       to y1 (y2 stays 0), a dead
 //       one adds 0, then the carrier adds d; a child committing the
 //       carrier-only S is FoldMismatch; cum_work counts carriers only;
 //   (l) activation inside the tree (L 5, GRACE 20, kind 2 fixed at 20):
@@ -782,8 +783,8 @@ int main() {
         all += pb::RsWork(25000);
         all += pb::RsWork(nm.d);
         check(nm.rs.all == all, "(k) all += the live carried work and d; the dead receipt adds 0");
-        check(nm.rs.y1 == pb::RsWork(55000) && nm.rs.y2 == pb::RsWork(25000),
-              "(k) y1 / y2 by the carried ballots; the dead receipt adds 0");
+        check(nm.rs.y1 == pb::RsWork(30000) && nm.rs.y2.is_zero(),
+              "(k) y1 by the carried ballot naming epoch_cur + 1 (the one naming 2 counts as no); y2 stays 0; the dead receipt adds 0");
         check(nm.cum_work == nat::u128_add(nt.cum_work, nat::U128{nm.d, 0}), "(k) cum_work counts the carrier only");
         check(put(t, on_tip(t, cid(0x27, 5), cm.id, steady_h(5))).verdict == pb::PlaceVerdict::Placed,
               "(k) its child commits the S of every placement: placed");
