@@ -72,6 +72,15 @@ using tcp = net::ip::tcp;
 class MiningInterface;
 class StratumServer;
 
+/// --external-ip / settings key web.external_ip of c2pool-btc, c2pool-bch and
+/// c2pool-dgb ("" = not given); their web wiring passes it to
+/// MiningInterface::set_external_ip.
+inline std::string& external_ip_setting()
+{
+    static std::string value;
+    return value;
+}
+
 /// How an HttpSession serves its connection. The default is the web port.
 struct HttpSessionOptions {
     /// The connection came in on the stratum port (core/stratum_http.hpp):
@@ -203,6 +212,35 @@ private:
 /// (proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for).
 bool is_direct_local_request(const boost::asio::ip::address& peer,
                              const http::fields& headers);
+
+/// Coin peer rows (/broadcaster_status "peers" and "connected_peers",
+/// /merged_broadcaster_status "peers") for a viewer that is not direct local.
+/// Every row is masked, outgoing and pinned (--coin-p2p-connect) peers
+/// included: a coin peer list names the hosts this node talks to. The rule
+/// holds at every depth: objects and arrays inside the rows are walked, and a
+/// value that is not an array is walked from its top.
+///   - The string value of an address key (addr, address, addrlocal,
+///     addrbind, host, ip, endpoint, peer, remote) becomes its
+///     core::mask_coin_peer_endpoint() token, a host name too.
+///   - Any other string that names a peer becomes its token as well, as a
+///     row, an array element or under any key: an IP endpoint, a host name
+///     with a port ("seed.example.org:9999", an onion endpoint), an I2P
+///     host with port 0 ("<b32>.b32.i2p:0"), or an onion or I2P host with
+///     no port ("<b32>.onion", "<b32>.b32.i2p"). A host name token ignores
+///     case.
+///   - Under an address key a value that is not a string (a number, an
+///     object such as PeerEndpoint's {"host","port"}, an array) is null.
+///   - An object key that names a peer (the same rule) becomes its token.
+///   - "" and the literal "private" (a row with no routable address) are kept,
+///     and so are numbers, booleans, null and other strings under other keys.
+/// A token is the token of the host alone (core::mask_coin_peer_endpoint()):
+/// the port is dropped, an IP host is hashed in its canonical text and an
+/// IPv4-mapped IPv6 address as its IPv4 address, so one host has one token in
+/// every written form. NetService::to_string() writes an IPv6 peer with no
+/// brackets; "2001:db8::5:9999" and "2001:db8::22:22556" are read as
+/// "v6:port" and give the tokens of "[2001:db8::5]:9999" and
+/// "[2001:db8::22]:22556".
+void mask_coin_peer_rows(nlohmann::json& rows);
 
 /// Best-tip snapshot of the sharechain.
 ///
@@ -446,8 +484,12 @@ public:
     nlohmann::json rest_recent_merged_blocks();      // /recent_merged_blocks — recent merged blocks
     nlohmann::json rest_all_merged_blocks();         // /all_merged_blocks — all merged blocks
     nlohmann::json rest_discovered_merged_blocks();  // /discovered_merged_blocks — merged block proofs
-    nlohmann::json rest_broadcaster_status();        // /broadcaster_status — parent chain broadcaster
-    nlohmann::json rest_merged_broadcaster_status(); // /merged_broadcaster_status — merged broadcaster
+    // /broadcaster_status — parent chain broadcaster, and
+    // /merged_broadcaster_status — merged broadcaster. reveal_ips: raw coin
+    // peer addresses only for a direct local viewer; otherwise every peer row
+    // goes through core::mask_coin_peer_rows(). The default is the masked view.
+    nlohmann::json rest_broadcaster_status(bool reveal_ips = false);
+    nlohmann::json rest_merged_broadcaster_status(bool reveal_ips = false);
     nlohmann::json rest_network_difficulty();         // /network_difficulty — historical network diff
     /// /network_difficulty?period=hour|day|week|month|year (#1142 item 11,
     /// p2pool-dash web.py get_network_difficulty_samples parity). An empty
@@ -1826,21 +1868,29 @@ public:
     /// ONE pass. A row gets in only when the source's header chain for its
     /// chain holds its hash on the best chain; height, time and difficulty
     /// are then the header's. A block the ledger holds is merged fill-only.
-    /// Rows whose header chain is not ready come back in Report::deferred.
+    /// Rows whose header chain is not ready, or whose hash it does not hold
+    /// at a height above its tip (fbi::kAboveTipMaxWaits), come back in
+    /// Report::deferred.
     /// New rows are provenance "imported", confirmed when 6 deep (pending and
     /// verified like a find before), and take part in luck like any row; an
     /// at-find pool rate that is not plausibly the pool's is not stored.
     /// Persists what it changes; records no checkpoint and ends no round.
     /// NO LOCK MAY BE HELD (the lookups run with the ledger unlocked).
+    /// `file_median_hint`: the median rate at find of the file's earlier
+    /// pass (Report::file_median), the yardstick where this pass's own rows
+    /// are fewer than 3 and the rate history does not reach.
     core::found_block_import::Report import_found_blocks(
         const std::vector<core::found_block_import::Row>& rows,
-        const core::found_block_import::Source& source);
+        const core::found_block_import::Source& source,
+        double file_median_hint = 0.0);
 
     /// The startup one-shot (--import-found-blocks): the files in the order
     /// given, each to the end before the next -- import_found_blocks now,
     /// then every `retry` on the io_context for the rows still waiting for a
-    /// header chain, until none wait. Logs a summary line per file and the
-    /// total; `on_done` (optional) gets the total.
+    /// header chain to be ready or to reach their height, until none wait;
+    /// a later pass takes the file's earlier median rate at find. Logs a
+    /// summary line per file and the total; `on_done` (optional) gets the
+    /// total.
     void start_found_block_import(
         std::vector<core::found_block_import::File> files,
         core::found_block_import::Source source,
@@ -2842,6 +2892,10 @@ private:
     // response (additive fields only; running/last_broadcast untouched).
     // No-op when the provider is unwired or throws.
     void augment_with_coin_sync_status(nlohmann::json& result);
+    // The /broadcaster_status and /merged_broadcaster_status bodies before
+    // the viewer's masking (rest_broadcaster_status / _merged_ apply it).
+    nlohmann::json broadcaster_status_body();
+    nlohmann::json merged_broadcaster_status_body();
     block_verify_fn_t m_block_verify_fn;  // default (parent chain)
     std::map<std::string, block_verify_fn_t> m_chain_verify_fns; // per-chain
     // One verification pass for the row with this hash. The row is looked up
@@ -2897,6 +2951,9 @@ public:
     bool is_explorer_enabled() const { return m_explorer_enabled; }
     void set_explorer_url(const std::string& url) { m_explorer_url = url; }
     const std::string& get_explorer_url() const { return m_explorer_url; }
+    /// The explorer UI listens on this host only: the dashboard links to it
+    /// for a visitor on this host, and for no other (unless explorer_url is set).
+    void set_explorer_local_only(bool local_only) { m_explorer_local_only = local_only; }
 
     // Uppercase coin symbol for THIS node. Enum-derived for the consensus-
     // supported coins; falls back to the config-driven m_coin_label when the
@@ -3040,6 +3097,8 @@ public:
     // Port configuration for /node_info
     void set_p2p_port(uint16_t port) { m_p2p_port = port; }
     void set_worker_port(uint16_t port) { m_worker_port = port; }
+    // The configured --external-ip value: an address, or a host name that
+    // auto_detect_external_info() resolves (external_ip(), external_host()).
     void set_external_ip(const std::string& ip) { m_external_ip = ip; }
     void set_pool_version(const std::string& ver) { m_pool_version = ver; }
     // Config-driven coin label (raw --blockchain/cfg string). Only consulted
@@ -3068,16 +3127,35 @@ public:
     const std::string& get_payout_scheme_label() const { return m_payout_scheme_label; }
     const std::string& get_pool_version() const { return m_pool_version; }
 
-    /// Auto-detect public IP and version from external services.
-    /// Runs on detached threads — non-blocking. Only fetches if not
-    /// already configured. Safe to call from any thread.
+    /// One lookup on a detached thread (non-blocking): with a configured
+    /// address, none; with a configured host name, that name's address
+    /// (resolve_host_address); with nothing configured (or "0.0.0.0"), the
+    /// public IPv4 address from ifconfig.me (an answer that is not an IPv4
+    /// address is dropped). Safe to call from any thread.
     void auto_detect_external_info();
-    /// The address /node_info shows: the configured one, else the one the
-    /// probe found, else "0.0.0.0".
+    /// The address /node_info shows: the configured address, else the
+    /// address the configured host name resolved to, else (nothing
+    /// configured) the one the probe found, else "0.0.0.0". A configured
+    /// host name is never shown here, and never replaced by the probe's.
     std::string external_ip() const;
+    /// The configured host name (/node_info external_host); "" when the
+    /// configured value is an address or unset.
+    std::string external_host() const;
+    /// /node_info external_ip_state: "ok" (external_ip is an address),
+    /// "pending" (the lookup is running), "failed" (it ended with no
+    /// address), "offline" (no lookup was started and none is configured).
+    std::string external_ip_state() const;
+    /// The first IPv4 address `host` resolves to, else its first IPv6
+    /// address, else "". Blocking.
+    static std::string resolve_host_address(const std::string& host);
+    /// The first IPv4 address of `addrs`, else the first IPv6 one, else "".
+    static std::string pick_host_address(const std::vector<boost::asio::ip::address>& addrs);
     /// Tests: the fetch auto_detect_external_info() runs on its thread, in
     /// place of the ifconfig.me request. Returns "" when it finds none.
     void set_external_ip_probe(std::function<std::string()> fetch);
+    /// Tests: the lookup of a configured host name, in place of
+    /// resolve_host_address. Returns "" when the name does not resolve.
+    void set_external_host_resolver(std::function<std::string(const std::string&)> resolve);
 
     // Best share difficulty tracking (for /best_share, /miner_stats)
     // share_hash: optional pow-hash of the record-setting share (display only;
@@ -3171,6 +3249,7 @@ private:
     // Explorer configuration
     bool m_explorer_enabled{false};
     std::string m_explorer_url;  // URL for dashboard nav link injection
+    bool m_explorer_local_only = false;  // explorer UI on this host only (dashboard link)
     // Explorer data callbacks (set by c2pool_refactored.cpp)
     explorer_chaininfo_fn_t m_explorer_chaininfo_fn;
     explorer_blockhash_fn_t m_explorer_blockhash_fn;
@@ -3213,11 +3292,14 @@ private:
     // holds this state, never the MiningInterface.
     struct ExternalIpProbe {
         std::mutex m;
-        std::string ip;        // found; shown while m_external_ip is unset
+        std::string ip;        // found: probed, or the configured host name's address
+        bool started = false;  // auto_detect_external_info() started the lookup
+        bool finished = false; // the lookup ended (with or without an address)
         bool closed = false;   // stop_background(): nothing written or logged after
     };
     std::shared_ptr<ExternalIpProbe> m_ip_probe = std::make_shared<ExternalIpProbe>();
     std::function<std::string()> m_ip_probe_fetch;
+    std::function<std::string(const std::string&)> m_ip_host_resolver;
     std::string m_pool_version{"c2pool/0.1.0-alpha"};
 
     // Best share difficulty tracking
@@ -3719,6 +3801,7 @@ public:
     // Explorer API — forward to MiningInterface
     void set_explorer_enabled(bool enabled);
     void set_explorer_url(const std::string& url);
+    void set_explorer_local_only(bool local_only);
 
     // Wire the per-coin node (embedded and/or RPC) behind the agnostic seam
     void set_coin_node(core::coin::ICoinNode* node);

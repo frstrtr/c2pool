@@ -538,9 +538,15 @@ add_test(NAME bip110_persistence_roundtrip_kat COMMAND bip110_persistence_roundt
 # + protocol_actual.cpp + storage link closure as bip110_persistence_roundtrip_kat.
 add_executable(bip110_peer_info_snapshot_kat
     test/bip110_peer_info_snapshot_kat.cpp
+    test/bip110_raw_share_bytes_kat.cpp     # received share bytes follow the chain
+    test/bip110_ingest_ownership_kat.cpp    # every loaded share ends with one owner
+    test/bip110_share_late_end_kat.cpp      # a share's contents end where the share ends
     test/bip110_remembered_txs_cap_kat.cpp
     test/bip110_listen_port_guard_kat.cpp
     test/bip110_one_link_per_peer_kat.cpp   # one link per peer node (shared KAT)
+    test/bip110_known_txs_cap_kat.cpp       # the m_known_txs cap on the live clean pass
+    test/bip110_download_stops_lock_kat.cpp # the downloader reads the tracker under its lock
+    test/bip110_version_gate_kat.cpp        # share-version transition (core rule)
     test/bip110_best_share_lock_kat.cpp     # best_share_hash reader discipline
     test/bip110_think_slot_kat.cpp          # think slot: released only by its cycle
     node.cpp

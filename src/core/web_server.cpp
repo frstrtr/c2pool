@@ -4601,13 +4601,18 @@ nlohmann::json MiningInterface::rest_miner_thresholds()
     double min_hr_dust = min_hr_normal / 30.0; // 30x DUST range
 
     // min_payout = subsidy / chain_length
-    double min_payout = static_cast<double>(subsidy) / 1e8 / chain_length;
+    const double block_subsidy = static_cast<double>(subsidy) / 1e8;
+    double min_payout = block_subsidy / chain_length;
 
     result["pool_hashrate"] = pool_hr;
     result["min_hashrate_normal"] = min_hr_normal;
     result["min_hashrate_dust"] = min_hr_dust;
+    // #2065: coin-neutral keys, in the node's own coin. The *_ltc keys carry
+    // the same values on every coin and are deprecated aliases.
+    result["min_payout"] = min_payout;
+    result["block_subsidy"] = block_subsidy;
     result["min_payout_ltc"] = min_payout;
-    result["block_subsidy_ltc"] = static_cast<double>(subsidy) / 1e8;
+    result["block_subsidy_ltc"] = block_subsidy;
     result["chain_length"] = chain_length;
     result["share_period"] = share_period;
     result["window_seconds"] = window_sec;
@@ -6434,7 +6439,8 @@ void MiningInterface::correct_found_block_heights(const block_height_lookup_fn& 
 
 core::found_block_import::Report
 MiningInterface::import_found_blocks(const std::vector<core::found_block_import::Row>& rows,
-                                     const core::found_block_import::Source& source)
+                                     const core::found_block_import::Source& source,
+                                     double file_median_hint)
 {
     namespace fbi = core::found_block_import;
     fbi::Report rep;
@@ -6526,6 +6532,15 @@ MiningInterface::import_found_blocks(const std::vector<core::found_block_import:
         // aux (DOGE) header chain a merged row -- each against its own root.
         fbi::Header h;
         try { h = lookup->header(r.hash); } catch (...) { h = fbi::Header{}; }
+        if (!h.known && r.height && h.tip_height > 0 && *r.height > h.tip_height
+            && *r.height - h.tip_height <= fbi::kAboveTipMaxBlocks
+            && r.above_tip_waits < fbi::kAboveTipMaxWaits) {
+            // Above the tip: not held YET (fbi::kAboveTipMaxWaits).
+            fbi::Row wait = r;
+            ++wait.above_tip_waits;
+            rep.deferred.push_back(std::move(wait));
+            continue;
+        }
         if (!h.known) {
             uint64_t lowest = 0;
             if (lookup->lowest_height) {
@@ -6658,6 +6673,11 @@ MiningInterface::import_found_blocks(const std::vector<core::found_block_import:
                                  file_rates.end());
                 file_median = file_rates[file_rates.size() / 2];
             }
+            rep.file_median = file_median;
+            // A later pass of the file (a row that waited above the tip) has
+            // too few rows of its own: the file's earlier median.
+            if (!(file_median > 0.0) && file_median_hint > 0.0)
+                file_median = file_median_hint;
         }
         // A pool never hashes above its whole network: the rate a chain's
         // difficulty stands for over its block interval.
@@ -6923,6 +6943,7 @@ void MiningInterface::start_found_block_import(
         bool started{false};          // files[index] has begun
         std::vector<fbi::Row> rows;   // the next pass's rows
         uint64_t passes{0};           // of files[index]
+        double file_median{0.0};      // files[index]'s, from an earlier pass
         fbi::Report file_total;       // files[index]'s
         fbi::Report total;            // every file's
         fbi::Source source;
@@ -6956,6 +6977,7 @@ void MiningInterface::start_found_block_import(
             if (!st->started) {
                 st->started = true;
                 st->passes = 0;
+                st->file_median = 0.0;
                 st->file_total = fbi::Report{};
                 if (!f.parsed.error.empty()) {
                     LOG_ERROR << "[Pool] found-block import " << name << ": " << f.parsed.error
@@ -6975,7 +6997,8 @@ void MiningInterface::start_found_block_import(
             ++st->passes;
             std::vector<fbi::Row> rows = std::move(st->rows);
             st->rows.clear();
-            const fbi::Report r = import_found_blocks(rows, st->source);
+            const fbi::Report r = import_found_blocks(rows, st->source, st->file_median);
+            if (r.file_median > 0.0) st->file_median = r.file_median;
             st->file_total.add(r);
             // A file that had to wait logs each pass that decided anything.
             if ((st->passes > 1 || !r.deferred.empty()) && rows.size() > r.deferred.size())
@@ -6988,8 +7011,8 @@ void MiningInterface::start_found_block_import(
                     if (st->passes == 1 || st->passes % 10 == 0)
                         LOG_INFO << "[Pool] found-block import " << name << ": "
                                  << st->file_total.deferred.size()
-                                 << " rows wait for their header chain to sync before they"
-                                    " can be validated; retrying every "
+                                 << " rows wait for their header chain to sync, or to reach"
+                                    " their height, before they can be validated; retrying every "
                                  << st->retry.count() / 1000.0 << " s";
                     st->rows = std::move(st->file_total.deferred);
                     st->file_total.deferred.clear();
@@ -7001,8 +7024,8 @@ void MiningInterface::start_found_block_import(
                 }
                 LOG_WARNING << "[Pool] found-block import " << name << ": "
                             << st->file_total.deferred.size()
-                            << " rows wait for a header chain and no event loop runs to retry"
-                               " them; they are NOT imported";
+                            << " rows wait for a header chain to sync or to reach their height,"
+                               " and no event loop runs to retry them; they are NOT imported";
             }
             LOG_INFO << "[Pool] found-block import " << name << ": "
                      << st->file_total.summary();
@@ -8872,6 +8895,8 @@ nlohmann::json MiningInterface::rest_web_currency_info()
     result["explorer_enabled"] = m_explorer_enabled;
     if (m_explorer_enabled && !m_explorer_url.empty())
         result["explorer_url"] = m_explorer_url;
+    if (m_explorer_enabled && m_explorer_local_only)
+        result["explorer_local_only"] = true;
 
     // Mode indicators for conditional UI. Coin targets whose daemon RPC is an
     // external NodeRPC arm (c2pool-dash dashd) rather than an ICoinNode set the
@@ -9340,9 +9365,16 @@ nlohmann::json MiningInterface::rest_peer_versions(bool reveal_ips)
 
 nlohmann::json MiningInterface::rest_peer_txpool_sizes(bool reveal_ips)
 {
+    // #2601: an entry only for a peer whose producer reports a numeric
+    // txpool_size (the peer's remembered_txs_size in bytes). A peer without
+    // it has no key, so the dashboard shows "–" for it instead of a made-up 0.
     nlohmann::json result = nlohmann::json::object();
-    for (const auto& p : peer_info_for_viewer(reveal_ips))
-        result[p.value("address", "")] = p.value("txpool_size", 0);
+    for (const auto& p : peer_info_for_viewer(reveal_ips)) {
+        const auto it = p.find("txpool_size");   // end() for a non-object too
+        if (it == p.end() || !it->is_number())
+            continue;
+        result[p.value("address", "")] = *it;
+    }
     return result;
 }
 
@@ -9414,45 +9446,141 @@ static std::string fetch_public_ip()
     return ip;
 }
 
+// An IPv4 or IPv6 address literal (not a host name).
+static bool is_address_literal(const std::string& s)
+{
+    boost::system::error_code ec;
+    boost::asio::ip::make_address(s, ec);
+    return !s.empty() && !ec;
+}
+
+// A configured value that is shown as it is: an address other than 0.0.0.0.
+static bool is_configured_address(const std::string& s)
+{
+    return s != "0.0.0.0" && is_address_literal(s);
+}
+
+std::string MiningInterface::resolve_host_address(const std::string& host)
+{
+    if (host.empty())
+        return {};
+    boost::asio::io_context tmp_ioc;
+    boost::asio::ip::tcp::resolver resolver(tmp_ioc);
+    boost::system::error_code ec;
+    // No AI_ADDRCONFIG: a name is resolved whatever interfaces are up.
+    const auto results = resolver.resolve(host, "0",
+        boost::asio::ip::resolver_base::flags(), ec);
+    if (ec)
+        return {};
+    std::vector<boost::asio::ip::address> addrs;
+    for (const auto& entry : results)
+        addrs.push_back(entry.endpoint().address());
+    return pick_host_address(addrs);
+}
+
+std::string MiningInterface::pick_host_address(const std::vector<boost::asio::ip::address>& addrs)
+{
+    for (const auto& addr : addrs)
+        if (addr.is_v4())
+            return addr.to_string();
+    return addrs.empty() ? std::string() : addrs.front().to_string();
+}
+
 void MiningInterface::set_external_ip_probe(std::function<std::string()> fetch)
 {
     m_ip_probe_fetch = std::move(fetch);
 }
 
+void MiningInterface::set_external_host_resolver(std::function<std::string(const std::string&)> resolve)
+{
+    m_ip_host_resolver = std::move(resolve);
+}
+
 std::string MiningInterface::external_ip() const
 {
-    if (!m_external_ip.empty() && m_external_ip != "0.0.0.0")
+    if (is_configured_address(m_external_ip))
         return m_external_ip;
     std::lock_guard<std::mutex> lk(m_ip_probe->m);
     return m_ip_probe->ip.empty() ? "0.0.0.0" : m_ip_probe->ip;
 }
 
+std::string MiningInterface::external_ip_state() const
+{
+    if (is_configured_address(m_external_ip))
+        return "ok";
+    std::lock_guard<std::mutex> lk(m_ip_probe->m);
+    if (!m_ip_probe->ip.empty())
+        return "ok";
+    if (!m_ip_probe->started)
+        return "offline";
+    return m_ip_probe->finished ? "failed" : "pending";
+}
+
+std::string MiningInterface::external_host() const
+{
+    if (m_external_ip.empty() || is_address_literal(m_external_ip))
+        return {};
+    return m_external_ip;
+}
+
 void MiningInterface::auto_detect_external_info()
 {
-    // Auto-detect public IP if not configured. The thread is detached (the
-    // fetch can block without end) and holds the probe's state, never this
-    // object: from stop_background() on it writes and logs nothing.
-    if (m_external_ip.empty() || m_external_ip == "0.0.0.0") {
-        auto probe = m_ip_probe;
-        auto fetch = m_ip_probe_fetch ? m_ip_probe_fetch : std::function<std::string()>(fetch_public_ip);
-        std::thread([probe, fetch]() {
-            std::string ip, failure;
-            try {
-                ip = fetch();
-            } catch (const std::exception& e) {
-                failure = e.what();
-            }
-            std::lock_guard<std::mutex> lk(probe->m);
-            if (probe->closed)
-                return;
-            if (!ip.empty()) {
-                probe->ip = ip;
-                LOG_INFO << "[AUTO] Public IP detected: " << ip;
-            } else if (!failure.empty()) {
-                LOG_WARNING << "[AUTO] Public IP detection failed: " << failure;
-            }
-        }).detach();
+    // A configured address: nothing to find. A configured host name: its
+    // address, never the probe's. Nothing configured: the public-IP probe.
+    // The thread is detached (the lookup can block without end) and holds
+    // the probe's state, never this object: from stop_background() on it
+    // writes and logs nothing.
+    if (is_configured_address(m_external_ip))
+        return;
+    auto probe = m_ip_probe;
+    const std::string host = external_host();
+    std::function<std::string()> lookup;
+    if (!host.empty()) {
+        auto resolve = m_ip_host_resolver
+            ? m_ip_host_resolver
+            : std::function<std::string(const std::string&)>(resolve_host_address);
+        lookup = [resolve, host] { return resolve(host); };
+    } else {
+        lookup = m_ip_probe_fetch ? m_ip_probe_fetch : std::function<std::string()>(fetch_public_ip);
     }
+    {
+        std::lock_guard<std::mutex> lk(probe->m);
+        probe->started = true;
+    }
+    std::thread([probe, lookup, host]() {
+        std::string ip, failure;
+        try {
+            ip = lookup();
+        } catch (const std::exception& e) {
+            failure = e.what();
+        }
+        if (host.empty() && !ip.empty()) {
+            // The probe's answer is kept only when it is an IPv4 address.
+            boost::system::error_code parse_ec;
+            const auto addr = boost::asio::ip::make_address(ip, parse_ec);
+            if (parse_ec || !addr.is_v4())
+                ip.clear();
+        }
+        std::lock_guard<std::mutex> lk(probe->m);
+        if (probe->closed)
+            return;
+        probe->finished = true;
+        if (!ip.empty())
+            probe->ip = ip;
+        if (!host.empty()) {
+            if (!ip.empty())
+                LOG_INFO << "[AUTO] External host " << host << " resolves to " << ip;
+            else
+                LOG_WARNING << "[AUTO] External host " << host << " does not resolve"
+                            << (failure.empty() ? std::string() : ": " + failure)
+                            << "; external_ip stays 0.0.0.0";
+        } else if (!ip.empty()) {
+            LOG_INFO << "[AUTO] Public IP detected: " << ip;
+        } else {
+            LOG_WARNING << "[AUTO] Public IP detection failed: "
+                        << (failure.empty() ? std::string("no IPv4 address in the answer") : failure);
+        }
+    }).detach();
 
     // Version is set at build time via C2POOL_VERSION from git describe.
     // No runtime GitHub fetch needed (requires HTTPS which we can't do
@@ -9822,6 +9950,10 @@ nlohmann::json MiningInterface::rest_node_info()
     nlohmann::json result = nlohmann::json::object();
     result["version"] = m_pool_version;
     result["external_ip"] = external_ip();
+    result["external_ip_state"] = external_ip_state();
+    // --external-ip given as a host name: the name, beside its address.
+    if (const std::string host = external_host(); !host.empty())
+        result["external_host"] = host;
     result["worker_port"] = m_worker_port;
     result["p2p_port"] = m_p2p_port;
 
@@ -12110,6 +12242,36 @@ nlohmann::json MiningInterface::rest_recent_merged_blocks()
                                                                         : "interval_unavailable";
     };
 
+    // #946 block detail, under the names /recent_blocks gives a parent row:
+    //   tx_count       the ledger row's; null until its block body was seen
+    //                  and for a block only the merged manager holds.
+    //   block_reward   the coinbase value in whole coins: the ledger row's
+    //                  subsidy, else the merged manager's coinbase_value (the
+    //                  order /merged_miner_payouts takes them in); null when
+    //                  neither holds one.
+    //   confirmations  the ledger row's last recorded count, as /recent_blocks
+    //                  serves it; null for a block only the merged manager
+    //                  holds (it keeps no count).
+    //   status         the ledger row's verdict ("pending" | "confirmed" |
+    //                  "orphaned" | "stale"), as /recent_blocks serves it;
+    //                  null for a block only the merged manager holds.
+    //   coinbase_txid  the ledger row's; null when it has none and for a
+    //                  block only the merged manager holds.
+    static const char* status_str[] = {"pending", "confirmed", "orphaned", "stale"};
+    auto add_detail = [](nlohmann::json& j, const FoundBlock* own, uint64_t manager_value) {
+        j["tx_count"] = own && own->tx_count ? nlohmann::json(*own->tx_count)
+                                             : nlohmann::json(nullptr);
+        const uint64_t value = own && own->subsidy != 0 ? own->subsidy : manager_value;
+        j["block_reward"] = value != 0 ? nlohmann::json(static_cast<double>(value) / 1e8)
+                                       : nlohmann::json(nullptr);
+        j["confirmations"] = own ? nlohmann::json(own->confirmations)
+                                 : nlohmann::json(nullptr);
+        j["status"] = own ? nlohmann::json(status_str[static_cast<int>(own->status)])
+                          : nlohmann::json(nullptr);
+        j["coinbase_txid"] = own && !own->coinbase_txid.empty() ? nlohmann::json(own->coinbase_txid)
+                                                                : nlohmann::json(nullptr);
+    };
+
     std::set<std::string> served;
     for (const auto& blk : discovered) {
         nlohmann::json j;
@@ -12136,6 +12298,7 @@ nlohmann::json MiningInterface::rest_recent_merged_blocks()
                                ? nlohmann::json(true) : nlohmann::json(nullptr);
         j["explorer_url"] = explorer_of(blk.symbol, blk.block_hash);
         add_luck(j, blk.block_hash);
+        add_detail(j, own, blk.coinbase_value);
         served.insert(blk.block_hash);
         arr.push_back(std::move(j));
     }
@@ -12162,6 +12325,7 @@ nlohmann::json MiningInterface::rest_recent_merged_blocks()
                                                               : nlohmann::json(nullptr);
         j["explorer_url"] = explorer_of(b.chain, b.hash);
         add_luck(j, b.hash);
+        add_detail(j, &b, 0);
         arr.push_back(std::move(j));
     }
     return arr;
@@ -12211,6 +12375,106 @@ nlohmann::json MiningInterface::rest_discovered_merged_blocks()
         arr.push_back(std::move(j));
     }
     return arr;
+}
+
+// ── Coin peer rows for a viewer that is not direct local ────────────────────
+namespace {
+
+// A key whose value is a peer address, whatever the value's form.
+bool is_coin_peer_address_key(const std::string& key)
+{
+    static const char* const kAddressKeys[] = {
+        "addr", "address", "addrlocal", "addrbind", "host", "ip", "endpoint", "peer", "remote"};
+    for (const char* k : kAddressKeys)
+        if (key == k)
+            return true;
+    return false;
+}
+
+// A string that names a peer, as an object key or as a value: an IP endpoint
+// ("203.0.113.7", "203.0.113.7:9999", "[2001:db8::5]:9999"), a host name
+// with a port ("seed.example.org:9999", "<56 base32>.onion:9999": one colon,
+// a port in 1..65535, a host of letters, digits, '.', '-' and '_'), or an
+// I2P host with port 0 ("<52 base32>.b32.i2p:0", the form Bitcoin Core
+// writes for an I2P peer), or an onion or I2P host with no port
+// ("<56 base32>.onion", "<52 base32>.b32.i2p"). Port 0 on any other host
+// is not a peer, nor is a host name with no port. The .onion / .i2p
+// suffixes are matched in any case.
+bool is_coin_peer_endpoint(const std::string& s)
+{
+    if (core::is_ip_endpoint(s))
+        return true;
+    const core::HostPort hp = core::parse_host_port(s);
+    std::string lower(s);
+    for (char& c : lower)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const bool i2p_port0 = !hp.port && lower.ends_with(".i2p:0");
+    const bool bare_overlay = s.find(':') == std::string::npos && (lower.ends_with(".onion") || lower.ends_with(".i2p"));
+    if (!(hp.port || i2p_port0 || bare_overlay) || hp.host.empty())
+        return false;
+    for (const char c : hp.host)
+        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '-' && c != '_')
+            return false;
+    return true;
+}
+
+void mask_coin_peer_value(nlohmann::json& j, bool address_key);
+
+// An object at any depth of the coin peer rows: each value by its key, and a
+// key that names a peer replaced by its token. Keys that give one token keep
+// one entry.
+void mask_coin_peer_object(nlohmann::json& obj)
+{
+    nlohmann::json out = nlohmann::json::object();
+    for (auto it = obj.begin(); it != obj.end(); ++it) {
+        nlohmann::json value = std::move(it.value());
+        mask_coin_peer_value(value, is_coin_peer_address_key(it.key()));
+        const std::string key = is_coin_peer_endpoint(it.key()) ? core::mask_coin_peer_endpoint(it.key()) : it.key();
+        out[key] = std::move(value);
+    }
+    obj = std::move(out);
+}
+
+// One value of the coin peer rows. A string under an address key becomes its
+// core::mask_coin_peer_endpoint() token, and so does any other string that
+// names a peer (is_coin_peer_endpoint(): an IP endpoint, "name:port", an
+// onion or I2P endpoint), as a row, an array element or under any key; ""
+// and "private" are kept. Under an address key a value that is not a string
+// is null. Arrays and objects are walked; numbers, booleans and null under
+// other keys are kept.
+void mask_coin_peer_value(nlohmann::json& j, bool address_key)
+{
+    if (j.is_string()) {
+        const std::string v = j.get<std::string>();
+        if (v.empty() || v == "private")
+            return;
+        if (address_key || is_coin_peer_endpoint(v))
+            j = core::mask_coin_peer_endpoint(v);
+    } else if (address_key) {
+        j = nullptr;
+    } else if (j.is_array()) {
+        for (auto& e : j)
+            mask_coin_peer_value(e, false);
+    } else if (j.is_object()) {
+        mask_coin_peer_object(j);
+    }
+}
+
+}  // namespace
+
+void mask_coin_peer_rows(nlohmann::json& rows)
+{
+    if (!rows.is_array()) {
+        // A "peers" value that is not an array: the same rule from its top.
+        mask_coin_peer_value(rows, false);
+        return;
+    }
+    for (auto& row : rows) {
+        if (row.is_object())
+            mask_coin_peer_object(row);
+        else
+            mask_coin_peer_value(row, false);
+    }
 }
 
 // ── Embedded coin header-sync merge (dashboard telemetry only) ──────────────
@@ -12278,7 +12542,27 @@ void MiningInterface::augment_with_coin_sync_status(nlohmann::json& result)
     if (!result.contains("peers") && !peers.empty()) result["peers"] = peers;
 }
 
-nlohmann::json MiningInterface::rest_broadcaster_status()
+nlohmann::json MiningInterface::rest_broadcaster_status(bool reveal_ips)
+{
+    nlohmann::json result = broadcaster_status_body();
+    if (!reveal_ips) {
+        if (result.contains("peers"))
+            core::mask_coin_peer_rows(result["peers"]);
+        if (result.contains("connected_peers"))
+            core::mask_coin_peer_rows(result["connected_peers"]);
+    }
+    return result;
+}
+
+nlohmann::json MiningInterface::rest_merged_broadcaster_status(bool reveal_ips)
+{
+    nlohmann::json result = merged_broadcaster_status_body();
+    if (!reveal_ips && result.contains("peers"))
+        core::mask_coin_peer_rows(result["peers"]);
+    return result;
+}
+
+nlohmann::json MiningInterface::broadcaster_status_body()
 {
     nlohmann::json result = nlohmann::json::object();
 
@@ -12333,7 +12617,7 @@ nlohmann::json MiningInterface::rest_broadcaster_status()
     return result;
 }
 
-nlohmann::json MiningInterface::rest_merged_broadcaster_status()
+nlohmann::json MiningInterface::merged_broadcaster_status_body()
 {
     nlohmann::json result = nlohmann::json::object();
     if (!m_mm_manager || !m_mm_manager->has_chains()) {
@@ -15619,7 +15903,7 @@ void WebServer::set_explorer_enabled(bool enabled)
 {
     mining_interface_->set_explorer_enabled(enabled);
     if (enabled)
-        LOG_INFO << "[Explorer] API enabled (loopback-only)";
+        LOG_INFO << "[Explorer] API enabled (direct local requests only)";
 }
 
 void WebServer::set_explorer_url(const std::string& url)
@@ -15627,6 +15911,11 @@ void WebServer::set_explorer_url(const std::string& url)
     mining_interface_->set_explorer_url(url);
     if (!url.empty())
         LOG_INFO << "[Explorer] Nav link URL: " << url;
+}
+
+void WebServer::set_explorer_local_only(bool local_only)
+{
+    mining_interface_->set_explorer_local_only(local_only);
 }
 
 bool WebServer::start_solo()

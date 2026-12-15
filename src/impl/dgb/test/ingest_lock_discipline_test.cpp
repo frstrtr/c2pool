@@ -39,7 +39,10 @@
 //       counts its compute phase took under the lock: a share minted after
 //       the unlock is seen by the next cycle, a mint while the IO phase runs
 //       races nothing, and neither IO phase (think(), clean_tracker()) names
-//       the tracker or the chain.
+//       the tracker or the chain;
+//   (9) a downloaded reply hands its shares to the batch once: the reply
+//       frees none of them, phase 2 adopts the new one (the same object)
+//       and the batch frees only the duplicate.
 // ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
@@ -451,32 +454,60 @@ TEST(DgbIngestLockDiscipline, ABatchIsAddedWholeUnderTheTrackerLock)
         batch.add(var(mk(H(i), i == 1 ? uint256() : H(i - 1), static_cast<uint32_t>(i))), {});
 
     std::atomic<bool> done{false};
-    std::vector<size_t> seen;
+    std::atomic<size_t> holds{0};  // times the other thread held the lock
+    std::atomic<size_t> missed{0}; // times it found the lock held (by phase 2)
+    std::vector<size_t> seen;      // the chain size at each hold (read after join)
     std::thread compute([&] {
         while (!done.load()) {
             {
                 std::unique_lock<std::shared_mutex> l(node.m_tracker_mutex, std::try_to_lock);
-                if (l.owns_lock())
+                if (l.owns_lock()) {
                     seen.push_back(node.m_tracker.chain.size());
+                    holds.fetch_add(1);
+                } else {
+                    missed.fetch_add(1);
+                }
             }
             std::this_thread::yield();
         }
     });
+    // Waits until the other thread has held the lock once more than `n`
+    // times; false after 10 s.
+    const auto held_after = [&](size_t n) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (holds.load() <= n) {
+            if (std::chrono::steady_clock::now() > deadline)
+                return false;
+            std::this_thread::yield();
+        }
+        return true;
+    };
+    // The other thread is running and has held the lock before the batch
+    // starts. It keeps trying while the batch is added, unless the host does
+    // not schedule it then: such a run checks no instant inside the batch
+    // (`missed` in the message below says how often it found phase 2 holding).
+    const bool started = held_after(0);
     // Phase 2 on this thread (the IO thread); a batch deferred because the
     // other thread held the lock at that instant is taken back and retried.
-    for (int tries = 0; tries < 10000; ++tries) {
+    for (int tries = 0; started && tries < 10000; ++tries) {
         node.processing_shares_phase2(batch, NetService{});
         if (node.m_pending_adds.empty())
             break;
         batch = std::move(*node.m_pending_adds.back().data);
         node.m_pending_adds.pop_back();
     }
+    // And it holds the lock once after the batch.
+    const bool after = started && held_after(holds.load());
     done.store(true);
     compute.join();
+    ASSERT_TRUE(started) << "the other thread never took the tracker lock";
+    ASSERT_TRUE(after) << "the other thread did not take the tracker lock after the batch";
 
     ASSERT_TRUE(node.m_pending_adds.empty()) << "the batch was never admitted";
     ASSERT_EQ(node.m_tracker.chain.size(), N);
     ASSERT_FALSE(seen.empty());
+    EXPECT_EQ(seen.front(), 0u) << "the first hold was not before the batch";
+    EXPECT_EQ(seen.back(), N) << "the last hold was not after the batch";
     size_t partial = 0, example = 0;
     for (size_t n : seen)
         if (n != 0 && n != N) {
@@ -484,7 +515,8 @@ TEST(DgbIngestLockDiscipline, ABatchIsAddedWholeUnderTheTrackerLock)
             example = n;
         }
     EXPECT_EQ(partial, 0u) << "the other thread held the tracker lock with " << example << " of the "
-                           << N << " shares added (" << partial << " of " << seen.size() << " holds)";
+                           << N << " shares added (" << partial << " of " << seen.size()
+                           << " holds; found it held " << missed.load() << " times)";
 }
 
 // (2) With the tracker free, download_shares builds its stops and sends the
@@ -559,7 +591,7 @@ TEST(DgbIngestLockDiscipline, TheReplyWalkReadsTheChainOnlyUnderTheGuard)
 
     auto reply_for = [](const uint256& hash, const uint256& prev) {
         dgb::ShareReplyData r;
-        r.m_items.push_back(var(mk(hash, prev, 10)));
+        r.owned().m_items.push_back(var(mk(hash, prev, 10)));
         return r;
     };
     auto only_req = [&]() {
@@ -591,6 +623,47 @@ TEST(DgbIngestLockDiscipline, TheReplyWalkReadsTheChainOnlyUnderTheGuard)
     EXPECT_EQ(node.m_downloading_shares.count(H(0x1f)), 0u);
     EXPECT_EQ(node.m_stops_lock_busy.load(), busy_before)
         << "the walk read the chain off a held tracker and tried to download";
+    node.m_peers.clear();
+}
+
+// (9) The download callback moves the reply's shares into the batch and
+// clears the reply: the reply frees none of them, phase 2 adopts the new
+// share (the same object) and the batch frees only the duplicate.
+TEST(DgbIngestLockDiscipline, AReplyHandsItsSharesToTheBatchOnce)
+{
+    QuietLog quiet;
+    SocketPeer sp;   // outlives the node
+    TestNode node;
+    boost::asio::io_context ioc;
+    auto* original = mk(H(0x30), uint256(), 1);
+    node.m_tracker.add(var(original));
+    node.m_peers[1] = sp.peer;
+    node.download_shares(sp.peer, H(0x31));
+    ASSERT_EQ(node.m_pending_share_reqs.size(), 1u);
+    const uint256 req = node.m_pending_share_reqs.begin()->first;
+
+    const auto destroyed = [] {
+        return dgb::orphan_share_destroy_counter().load(std::memory_order_relaxed);
+    };
+    const uint64_t before = destroyed();
+    auto* fresh = mk(H(0x31), H(0x30), 2);
+    node.m_context = &ioc;   // phase 2 runs here
+    {
+        dgb::ShareReplyData r;
+        r.owned().m_items.push_back(var(fresh));
+        r.owned().m_items.push_back(var(mk(H(0x30), uint256(), 1)));   // a duplicate, oldest
+        node.m_share_getter.got_response(req, r);
+    }
+    EXPECT_EQ(destroyed() - before, 0u) << "the reply freed shares it had handed to the batch";
+
+    const bool done = run_until(ioc, [&] { return destroyed() - before >= 1; }, std::chrono::seconds(10));
+    EXPECT_TRUE(done) << "phase 2 did not run";
+    EXPECT_EQ(destroyed() - before, 1u) << "only the duplicate is the batch's to free";
+    ASSERT_TRUE(node.m_tracker.chain.contains(H(0x31)));
+    EXPECT_EQ(dgb::share_ptr_id(node.m_tracker.chain.get_share(H(0x31))), static_cast<const void*>(fresh));
+    EXPECT_EQ(node.m_tracker.chain.get_share(H(0x31)).prev_hash(), H(0x30));
+    EXPECT_EQ(dgb::share_ptr_id(node.m_tracker.chain.get_share(H(0x30))), static_cast<const void*>(original));
+    node.m_context = &idle_context();
     node.m_peers.clear();
 }
 

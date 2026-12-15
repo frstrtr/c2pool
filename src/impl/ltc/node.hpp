@@ -254,13 +254,11 @@ protected:
     //     shared lock on the reader alone does NOT make it safe: a shared lock
     //     gives no protection against a writer that takes no lock. The
     //     remember_tx insert would have to come under the same lock first.
-    //   * Residual, PRE-EXISTING and not addressed here: prune_shares() evicts
-    //     from this map on the COMPUTE thread under the exclusive tracker lock,
-    //     which the unlocked io-thread insert does not respect. That race exists
-    //     independently of anything above and wants its own fix.
+    //   * The eviction runs on the io thread too: evict_caches_io_phase(), in
+    //     clean_tracker's io-phase handler. No writer runs off the io thread.
     std::map<uint256, coin::Transaction> m_known_txs;
     // Insertion-order recency sidecar for m_known_txs. Recorded at each NEW
-    // remember_tx insert; consumed by prune_shares to evict OLDEST-first down to
+    // remember_tx insert; consumed by evict_caches_io_phase to evict OLDEST-first down to
     // m_max_known_txs instead of the old wholesale clear() (which dropped every
     // forwardable tx byte at once -> canonical "referenced unknown transaction"
     // disconnect). Tx-forwarding only; no consensus/mint state. See
@@ -548,9 +546,10 @@ protected:
     mutable std::mutex m_snapshot_mutex;
     TrackerSnapshot m_snapshot;
     // The last VERIFIED best share best_share_hash() computed under the
-    // tracker lock (the compute thread at each best-share decision,
-    // run_locked_best_hook, or a reader under the shared lock); null when the
-    // last answer was not a verified head.
+    // tracker lock (the constructor after loading the persisted shares, the
+    // compute thread at each best-share decision, run_locked_best_hook, or a
+    // reader under the shared lock); null when the last answer was not a
+    // verified head.
     // What best_share_hash() returns while the lock is busy. Guarded by
     // m_snapshot_mutex.
     uint256 m_published_best;
@@ -711,6 +710,13 @@ public:
         std::string net_name = config->m_testnet ? "litecoin_testnet" : "litecoin";
         m_storage = std::make_unique<c2pool::storage::SharechainStorage>(net_name);
         load_persisted_shares();
+        // Publish the best share elected from the restored verified chain:
+        // best_share_hash()'s busy fallback serves it to a job built while the
+        // first think holds the tracker lock (ZERO before any publication).
+        {
+            std::unique_lock<std::shared_mutex> lock(m_tracker_mutex);
+            (void)best_share_hash_and_publish();
+        }
 
         // Wire up verified-hash persistence callback (p2pool known_verified pattern)
         m_tracker.m_on_share_verified = [this](const uint256& hash) {
@@ -1032,7 +1038,12 @@ public:
                 {"incoming", incoming},
                 {"uptime", uptime_sec},
                 {"downtime", 0},
-                {"web_port", 0}
+                {"web_port", 0},
+                // /peer_txpool_sizes (#2601): the bytes of txs this peer told
+                // us to remember (100 + packed size each), the canonical
+                // web.py peer_txpool_sizes = remembered_txs_size. IO thread,
+                // where remember_tx / forget_tx change it.
+                {"txpool_size", peer->m_remembered_txs_size}
             });
         }
         std::lock_guard<std::mutex> lock(m_snapshot_mutex);
@@ -1060,7 +1071,14 @@ public:
     /// bytes we do not hold (F3 tx-completeness gate).
     /// Returns the hashes ACTUALLY written to that peer; broadcast_share marks
     /// only those as shared (F2), so an abandoned or gated batch is retried.
-    std::vector<uint256> send_shares(peer_ptr peer, const std::vector<uint256>& share_hashes);
+    ///
+    /// Runs under its caller's tracker lock: `held` is the caller's shared
+    /// lock on m_tracker_mutex (broadcast_share, readvertise_best_share). A
+    /// thread must not lock a std::shared_mutex twice, so send_shares takes no
+    /// lock of its own. A lock not owned, or on another mutex: nothing is sent
+    /// (rate-limited warning).
+    std::vector<uint256> send_shares(peer_ptr peer, const std::vector<uint256>& share_hashes,
+                                     const std::shared_lock<std::shared_mutex>& held);
 
     /// Broadcast a locally-generated (or newly-received) share to all peers.
     ///
@@ -1150,6 +1168,9 @@ public:
     /// after the verified chain first becomes non-empty, so a peer that
     /// handshook during the empty window can still ingest our chain.
     void readvertise_best_share();
+    /// readvertise_best_share() for a best change, ahead of the work refresh:
+    /// skipped with no peers; a throw is logged and does not propagate.
+    void push_best_to_peers();
 
     /// Load persisted shares from LevelDB storage into the tracker.
     void load_persisted_shares();
@@ -1196,12 +1217,12 @@ public:
     // coinbase, payee or won-block state is read or written here.
     void advertise_known_txs(peer_ptr only_peer = nullptr)
     {
-        // m_known_txs is mutated by the COMPUTE thread inside prune_shares()
-        // (core::evict_known_txs_to_cap) under the exclusive tracker lock. This
-        // runs on the IO thread, so take the same NON-BLOCKING shared lock the
-        // other IO-thread readers use (the #828 freed-memory GP-fault class)
-        // and simply skip if the compute thread is mid-cycle — the next sweep
-        // carries the identical delta 10s later.
+        // m_known_txs is written only on the IO thread, the thread this runs
+        // on: remember_tx inserts (protocol_actual.cpp / protocol_legacy.cpp)
+        // and the clean_tracker IO-phase eviction (evict_caches_io_phase). The
+        // NON-BLOCKING shared lock is the IO-thread reader discipline (the #828
+        // freed-memory GP-fault class); skip if the compute thread is
+        // mid-cycle — the next sweep carries the identical delta 10s later.
         std::set<uint256> current;
         {
             std::shared_lock<std::shared_mutex> lk(m_tracker_mutex, std::try_to_lock);

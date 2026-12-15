@@ -12,6 +12,7 @@
 #include <core/log.hpp>
 #include <core/pack.hpp>
 #include <core/pool_luck.hpp>
+#include <core/round_split.hpp>
 
 namespace c2pool {
 namespace storage {
@@ -772,6 +773,59 @@ private:
         }
         return std::nullopt;
     }
+};
+
+/// The round split of each recorded found block (core/round_split.hpp,
+/// #1830), and each chain's accumulator of pruned share work.
+///
+/// Keys: "rwrk:<chain>:<block hash>" (one segment per recorded row) and
+/// "rwacc:<chain>" (the accumulator). Their own keys, not a tail on the
+/// "fblk:" record: a build without them never meets them. Never pruned.
+class RoundSplitStore {
+public:
+    explicit RoundSplitStore(core::LevelDBStore& store) : m_store(store) {}
+
+    bool store_segment(const std::string& chain, const std::string& block_hash,
+                       const core::luck::RoundSegment& seg)
+    {
+        const auto bytes = seg.serialize();
+        return m_store.put(segment_key(chain, block_hash), std::vector<uint8_t>(bytes.begin(), bytes.end()));
+    }
+
+    /// nullopt: none stored, or a record that does not parse.
+    std::optional<core::luck::RoundSegment> load_segment(const std::string& chain,
+                                                         const std::string& block_hash)
+    {
+        std::vector<uint8_t> v;
+        if (!m_store.get(segment_key(chain, block_hash), v))
+            return std::nullopt;
+        return core::luck::RoundSegment::parse(std::vector<unsigned char>(v.begin(), v.end()));
+    }
+
+    bool store_accumulator(const std::string& chain, const core::luck::RoundAccumulator& acc)
+    {
+        const auto bytes = acc.serialize();
+        return m_store.put(accumulator_key(chain), std::vector<uint8_t>(bytes.begin(), bytes.end()));
+    }
+
+    /// An empty accumulator when none is stored or the record does not parse.
+    core::luck::RoundAccumulator load_accumulator(const std::string& chain)
+    {
+        std::vector<uint8_t> v;
+        if (m_store.get(accumulator_key(chain), v))
+            if (auto acc = core::luck::RoundAccumulator::parse(std::vector<unsigned char>(v.begin(), v.end())))
+                return *acc;
+        return {};
+    }
+
+    static std::string segment_key(const std::string& chain, const std::string& block_hash)
+    {
+        return "rwrk:" + chain + ":" + block_hash;
+    }
+    static std::string accumulator_key(const std::string& chain) { return "rwacc:" + chain; }
+
+private:
+    core::LevelDBStore& m_store;
 };
 
 } // namespace storage

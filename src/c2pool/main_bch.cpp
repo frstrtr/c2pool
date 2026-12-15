@@ -117,6 +117,10 @@ void print_banner(const char* argv0)
         << "Pool / sharechain:\n"
         << "  --stratum [HOST:]PORT     bind the stratum miner endpoint (else disabled)\n"
         << "  --http [HOST:]PORT        bind the dashboard/HTTP endpoint (else disabled)\n"
+        << "  --external-ip ADDR        public IP or host name for /node_info and the\n"
+        << "                            dashboard stratum URL (settings key\n"
+        << "                            web.external_ip); default: looked up once at\n"
+        << "                            start (not with --regtest).\n"
         << "  --analytics-id ID         Google Analytics (GA4) measurement ID, G-XXXXXXXXXX;\n"
         << "                            off by default. Every HTML page --http serves then\n"
         << "                            shows a consent bar; only after a visitor accepts\n"
@@ -959,6 +963,9 @@ int main(int argc, char** argv)
                 http_port = static_cast<uint16_t>(std::stoul(hp));
             }
         }
+        else if (std::strcmp(argv[i], "--external-ip") == 0 && i + 1 < argc) {
+            core::external_ip_setting() = argv[++i];   // web.external_ip
+        }
         else if (std::strcmp(argv[i], "--analytics-id") == 0 && i + 1 < argc) {
             if (!core::parse_analytics_id(argv[++i], core::analytics_id_setting())) {
                 std::cerr << "bad value: --analytics-id " << argv[i]
@@ -1094,6 +1101,8 @@ int main(int argc, char** argv)
         // web.explorer: --explorer / --no-explorer.
         if (rc.file_set("web.explorer"))
             explorer_enabled = rc.get_tri("web.explorer") != cs::TriBool::False;
+        if (rc.file_set("web.external_ip"))   // --external-ip
+            core::external_ip_setting() = rc.get_string("web.external_ip").value_or(core::external_ip_setting());
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
             core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
                                              core::analytics_id_setting());

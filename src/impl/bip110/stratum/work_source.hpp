@@ -90,6 +90,20 @@ public:
         const core::stratum::JobSnapshot&  job,
         const std::vector<unsigned char>& payout_script)>;
 
+    // Won-block share report (#1830, display only). Called on the won-block arm
+    // after the submit fn has returned and after the mint: the 164-byte header,
+    // the block height, the job, the hash of the share minted on the block
+    // (uint256::ZERO: none was minted) and the payout that share carries (the
+    // one the job's coinbase committed; empty with no share). Unset: no call.
+    // Whatever it throws is dropped: the submit's result does not depend on
+    // it. It must not block (no tracker lock, no store write): post the work.
+    using BlockShareFn = std::function<void(
+        const std::vector<unsigned char>& header_164b,
+        uint32_t height,
+        const core::stratum::JobSnapshot&  job,
+        const uint256& share_hash,
+        const std::vector<unsigned char>& payout_script)>;
+
     // Sharechain REF-COMMITMENT producer (M3 PR-C, flag-ON only). Given the job's
     // prev_share_hash (the sharechain tip fed by best_share_hash_fn_), the coinbase
     // scriptSig, the miner payout script, the block subsidy/bits/timestamp, returns
@@ -225,6 +239,7 @@ public:
     // Default 0 => no node-owner output. Integer floor split.
     void set_node_owner_fee_ppm(uint64_t ppm) { node_owner_fee_ppm_ = ppm; }
     void set_create_share_fn(CreateShareFn fn) { create_share_fn_ = std::move(fn); }
+    void set_block_share_fn(BlockShareFn fn) { block_share_fn_ = std::move(fn); }
 
     // M3 PR-C sharechain wiring (flag-ON only). set from main_bip110 INSIDE the
     // --bip110-sharechain block. When unset (M2 default OFF) the OP_RETURN stays
@@ -307,6 +322,7 @@ private:
     uint64_t                     give_author_ppm_{0};  // author donation, ppm of coinbasevalue (0.1% = 1000)
     uint64_t                     node_owner_fee_ppm_{0};// node-owner fee, ppm of coinbasevalue (1% = 10000)
     CreateShareFn                create_share_fn_;
+    BlockShareFn                 block_share_fn_;       // won block -> its share (display only)
 
     // M3 PR-C sharechain ref-commitment (flag-ON only; unset in M2). See setters.
     std::function<uint256()>     best_share_hash_fn_;   // sharechain tip -> job.prev_share_hash

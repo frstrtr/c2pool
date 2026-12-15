@@ -185,18 +185,19 @@ TEST(LtcTemplateUnderfill, PredicateCountsThePricedBacklog)
     EXPECT_FALSE(TB::underfill(0, 0, 0)) << "an empty pool";
 }
 
-// 5 small priced txs and 300 unpriced ones (~75 kB, an input older than the
-// partial view): every priced tx is selected and nothing warns; the old rule
-// (every byte of the pool) would have.
+// 5 small priced txs and 100 unpriced ones (~66 kB, an input older than the
+// partial view; the unanchored class holds 100): every priced tx is selected
+// and nothing warns; a rule on every byte of the pool would have.
 TEST(LtcTemplateUnderfill, AnUnpricedBacklogDoesNotWarn)
 {
     Rig r;
     for (int i = 0; i < 5; ++i)
         ASSERT_FALSE(r.pool.admit(make_tx({r.coin()}, 1'000'000 - 1'000 - i), &r.view)) << i;
-    for (int i = 0; i < 300; ++i)
-        ASSERT_FALSE(r.pool.admit(make_tx({r.absent()}, 500'000, 1, 200), &r.view)) << "unpriced " << i;
+    constexpr size_t kUnpriced = Mempool::UNANCHORED_MAX_ENTRIES;
+    for (size_t i = 0; i < kUnpriced; ++i)
+        ASSERT_FALSE(r.pool.admit(make_tx({r.absent()}, 500'000, 1, 600), &r.view)) << "unpriced " << i;
     r.clean();
-    ASSERT_EQ(r.pool.reject_stats_json()["still_unknown"], 300);
+    ASSERT_EQ(r.pool.reject_stats_json()["still_unknown"], kUnpriced);
     ASSERT_GT(r.pool.byte_size(), r.pool.priced_bytes() + TemplateBuilder::UNDERFILL_BACKLOG_SLACK)
         << "the pool's bytes are the unpriced backlog";
 
@@ -221,19 +222,21 @@ TEST(LtcTemplateUnderfill, AnUnpricedBacklogDoesNotWarn)
     EXPECT_EQ(lo["coin_absent"]["txs"], 0) << "an unpriced tx is no priced tx left out";
 }
 
-// An unpriced parent with 300 outputs and a priced child on each (an input
-// from a pool parent has a known value): no child can be selected before its
+// An unpriced parent with 99 outputs and a priced child on each (an input
+// from a pool parent has a known value; the parent and its children fill the
+// unanchored class, 100 entries): no child can be selected before its
 // parent. They are counted, and their priced bytes are a backlog the
 // template left out: the guard warns and names the split.
 TEST(LtcTemplateUnderfill, PricedChildrenOfAnUnpricedParentAreLeftOutAndCounted)
 {
     Rig r;
-    const auto parent = make_tx({r.absent()}, 3'000, 300);
+    constexpr auto kChildren = static_cast<uint32_t>(Mempool::UNANCHORED_MAX_ENTRIES - 1);
+    const auto parent = make_tx({r.absent()}, 3'000, kChildren);
     ASSERT_FALSE(r.pool.admit(parent, &r.view));
     const uint256 ptxid = compute_txid(parent);
     uint64_t child_fees = 0;
-    for (uint32_t i = 0; i < 300; ++i) {
-        ASSERT_FALSE(r.pool.admit(make_tx({{ptxid, i}}, 3'000 - 1'000, 1, 200), &r.view)) << "child " << i;
+    for (uint32_t i = 0; i < kChildren; ++i) {
+        ASSERT_FALSE(r.pool.admit(make_tx({{ptxid, i}}, 3'000 - 1'000, 1, 600), &r.view)) << "child " << i;
         child_fees += 1'000;
     }
     ASSERT_FALSE(r.pool.admit(make_tx({r.coin()}, 1'000'000 - 2'000), &r.view));   // one selectable tx
@@ -246,12 +249,12 @@ TEST(LtcTemplateUnderfill, PricedChildrenOfAnUnpricedParentAreLeftOutAndCounted)
     ASSERT_TRUE(wd);
     EXPECT_EQ(wd->m_data["transactions"].size(), 1u) << "the one tx with a coin of the view";
     const auto lo = r.left_out();
-    EXPECT_EQ(lo["parent_unselected"]["txs"], 300);
+    EXPECT_EQ(lo["parent_unselected"]["txs"], kChildren);
     EXPECT_EQ(lo["parent_unselected"]["fee_sat"], child_fees);
     EXPECT_GT(lo["parent_unselected"]["bytes"].get<uint64_t>(), TemplateBuilder::UNDERFILL_BACKLOG_SLACK);
     EXPECT_EQ(lo["coin_absent"]["txs"], 0);
     EXPECT_TRUE(log.has(kUnderfill)) << "a priced backlog the selection left out still warns";
-    EXPECT_TRUE(log.has("left out: 300 tx / " + std::to_string(lo["parent_unselected"]["bytes"].get<uint64_t>())
+    EXPECT_TRUE(log.has("left out: " + std::to_string(kChildren) + " tx / " + std::to_string(lo["parent_unselected"]["bytes"].get<uint64_t>())
                         + "B with an unselected parent"))
         << log.text();
 }
