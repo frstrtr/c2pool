@@ -65,7 +65,9 @@
 #include <filesystem>
 #include <future>
 #include <memory>
+#include <atomic>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 
 #include <core/coin/utxo_view_db.hpp>
@@ -488,6 +490,207 @@ auto on_io(boost::asio::io_context& ioc, F f) -> decltype(f())
     return fut.get();
 }
 
+// (18r) the round-segment seams main_bip110 installs (#1830):
+// report_block_share / record_round_segment / watch_round_removals /
+// arm_round_flush, on the real node and its minted share, with their own IO
+// context (run on a thread of its own once the test starts it).
+void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
+                         const std::vector<unsigned char>& mined_header,
+                         const std::filesystem::path& tmp)
+{
+    std::printf("(18r) a won block's round segment: posted, never on the won-block path\n");
+    namespace st = c2pool::storage;
+    auto db = std::make_shared<core::LevelDBStore>((tmp / "round_split_db").string(),
+                                                   core::LevelDBOptions{});
+    expect("[18r] the round-split LevelDB opens", db->open());
+    auto rec = std::make_shared<st::RoundSplitRecorder>(db, "BIP110",
+                                                        bip110::stratum::round_held_window());
+    st::RoundSplitStore store(*db);
+
+    // Two 164-byte headers, each a block of its own: the header the share was
+    // mined with, and the same with another nonce (bytes 76..79). A block's
+    // identity is its row's key.
+    auto id_of = [](const std::vector<unsigned char>& header) {
+        bip110::coin::BlockHeaderType h;
+        try {
+            PackStream ps(header);
+            ps >> h;
+        } catch (const std::exception&) {
+            return uint256::ZERO.GetHex();
+        }
+        return bip110::coin::block_hash(h).GetHex();
+    };
+    const std::vector<unsigned char> h1 = mined_header;
+    std::vector<unsigned char> h2 = mined_header;
+    if (h2.size() == 164) h2[76] ^= 0x01;
+    const std::string id1 = id_of(h1), id2 = id_of(h2);
+    expect("[18r] two 164-byte headers with their own identities",
+           h1.size() == 164 && id1 != id2 && id1 != uint256::ZERO.GetHex()
+             && id2 != uint256::ZERO.GetHex());
+    std::vector<unsigned char> payout = {0x00, 0x14};   // the login's P2WPKH: the share's script
+    payout.insert(payout.end(), 20, 0x5a);
+    std::vector<unsigned char> other_payout = {0x00, 0x14};   // a payout the share does not carry
+    other_payout.insert(other_payout.end(), 20, 0x77);
+    core::stratum::JobSnapshot job;   // prev_share_hash null: the genesis job
+
+    boost::asio::io_context rio;
+    auto rwork = boost::asio::make_work_guard(rio);
+
+    // (d) The report returns with nothing stored: the IO context has not run.
+    // The payout handed over is NOT the share's: the finder must still be the
+    // share's own script.
+    bip110::stratum::report_block_share(rio, node_raw, rec, h1, job, minted, other_payout);
+    expect("[18r-d] the report alone stores nothing and moves no mark",
+           !store.load_segment("BIP110", id1).has_value() && !rec->walker().mark().set);
+
+    // (c) With the tracker's exclusive lock held here, the report still
+    // returns at once, and the posted task records nothing.
+    std::thread rio_thread;
+    {
+        std::unique_lock<std::shared_mutex> hold(node_raw->tracker_mutex());
+        const auto t0 = std::chrono::steady_clock::now();
+        bip110::stratum::report_block_share(rio, node_raw, rec, h2, job, minted, payout);
+        const auto took = std::chrono::steady_clock::now() - t0;
+        expect("[18r-c] the report returns at once while the tracker is locked exclusively",
+               took < std::chrono::milliseconds(200));
+        rio_thread = std::thread([&] { rio.run(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        expect("[18r-c] the posted tasks record nothing while the tracker is busy",
+               !store.load_segment("BIP110", id1).has_value()
+                 && !store.load_segment("BIP110", id2).has_value() && !rec->walker().mark().set);
+        // The record tasks never block the IO context on the busy tracker: a
+        // task posted after them runs at once.
+        auto sentinel = std::make_shared<std::promise<void>>();
+        auto sentinel_ran = sentinel->get_future();
+        boost::asio::post(rio, [sentinel] { sentinel->set_value(); });
+        expect("[18r-c] the IO context stays free while the records wait for the tracker",
+               sentinel_ran.wait_for(std::chrono::milliseconds(150)) == std::future_status::ready);
+        // A busy record with one retry left tries once more after
+        // kRoundRecordRetry and gives up: its context runs out of work.
+        boost::asio::io_context tio;
+        const std::string id3(64, 'c');
+        boost::asio::post(tio, [&] {
+            bip110::stratum::record_round_segment(tio, node_raw, rec, minted, true, id3, payout, /*tries=*/1);
+        });
+        const auto t1 = std::chrono::steady_clock::now();
+        std::thread tio_thread([&] { tio.run_for(std::chrono::seconds(4)); });
+        tio_thread.join();
+        const auto spent = std::chrono::steady_clock::now() - t1;
+        expect("[18r-c] the retries are bounded: one retry left ends after one wait, nothing stored",
+               tio.stopped() && spent >= bip110::stratum::kRoundRecordRetry
+                 && spent < std::chrono::seconds(3) && !store.load_segment("BIP110", id3).has_value());
+        expect("[18r-c] a busy record is retried 30 times, 1 s apart",
+               bip110::stratum::kRoundRecordTries == 30
+                 && bip110::stratum::kRoundRecordRetry == std::chrono::seconds(1));
+    }
+    // The lock is released: the retry (a timer task) records the segment.
+    std::optional<core::luck::RoundSegment> seg;
+    for (int i = 0; i < 60 && !seg; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        seg = store.load_segment("BIP110", id1);
+    }
+    expect("[18r-c] after the lock is released the retry stores the segment", seg.has_value());
+    expect("[18r] its finder is the minted share's own script, not the payout handed to the report",
+           seg && seg->finder_script == HexStr(payout) && seg->finder_script != HexStr(other_payout)
+             && seg->work.count(HexStr(payout)) == 1 && seg->total > 0.0);
+    expect("[18r] the mark is the minted share",
+           rec->walker().mark().set && rec->walker().mark().share == minted.GetHex());
+    std::optional<core::luck::RoundSegment> seg2;
+    for (int i = 0; i < 30 && !seg2; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        seg2 = store.load_segment("BIP110", id2);
+    }
+    expect("[18r] the same finding share under a second block: an empty segment without a finder",
+           seg2 && seg2->total == 0.0 && seg2->work.empty() && seg2->finder_script.empty());
+    // The first block reported again (a repeated submit), with and without a
+    // share. The first write it makes is held open while the test checks
+    // that the tracker's lock is free during it.
+    auto armed = std::make_shared<std::atomic<bool>>(true);
+    auto in_write = std::make_shared<std::promise<void>>();
+    auto may_go = std::make_shared<std::promise<void>>();
+    auto in_write_f = in_write->get_future();
+    std::shared_future<void> may_go_f = may_go->get_future().share();
+    rec->before_write_for_test = [armed, in_write, may_go_f] {
+        if (!armed->exchange(false)) return;
+        in_write->set_value();
+        may_go_f.wait_for(std::chrono::seconds(2));
+    };
+    bip110::stratum::report_block_share(rio, node_raw, rec, h1, job, minted, payout);
+    bip110::stratum::report_block_share(rio, node_raw, rec, h1, job, uint256::ZERO, {});
+    bool lock_free_in_write = false;
+    if (in_write_f.wait_for(std::chrono::seconds(5)) == std::future_status::ready) {
+        std::unique_lock<std::shared_mutex> probe(node_raw->tracker_mutex(), std::try_to_lock);
+        lock_free_in_write = probe.owns_lock();
+    }
+    may_go->set_value();
+    expect("[18r-e] the store write runs with the tracker's lock free", lock_free_in_write);
+    // Both records have run once a task posted after them has.
+    auto after = std::make_shared<std::promise<void>>();
+    auto after_ran = after->get_future();
+    boost::asio::post(rio, [after] { after->set_value(); });
+    expect("[18r] the repeated reports have run",
+           after_ran.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    const auto again = store.load_segment("BIP110", id1);
+    expect("[18r] a block reported again keeps its stored segment",
+           again && seg && again->total == seg->total && again->finder_script == seg->finder_script
+             && again->work == seg->work);
+
+    // The node's removal watcher (watch_round_removals): a fork X1 <- X2
+    // above the mark, off the node's chain, added and pruned under the
+    // tracker's exclusive lock. X1 leaves from the tail side with X2 above
+    // it: accumulated. X2 leaves as a head: not accumulated.
+    {
+        std::unique_lock<std::shared_mutex> hold(node_raw->tracker_mutex());
+        bip110::stratum::watch_round_removals(node_raw, rec);
+        auto& chain = node_raw->tracker().chain;
+        const uint64_t above = rec->walker().mark().absheight + 5;
+        uint256 z, x1, x2;
+        z.SetHex("7a00000000000000000000000000000000000000000000000000000000000001");
+        x1.SetHex("7a00000000000000000000000000000000000000000000000000000000000002");
+        x2.SetHex("7a00000000000000000000000000000000000000000000000000000000000003");
+        auto make = [&](const uint256& h, const uint256& prev, uint64_t absheight, unsigned char fill) {
+            auto* sh = new bip110::pool::MergedMiningShare(h, prev);
+            sh->m_bits = 0x207fffff;
+            sh->m_max_bits = 0x207fffff;
+            sh->m_absheight = static_cast<uint32_t>(absheight);
+            sh->m_pubkey_type = 1;
+            std::memset(sh->m_pubkey_hash.data(), fill, 20);
+            chain.add(sh);
+        };
+        const size_t before = rec->walker().accumulated_shares();
+        make(x1, z, above, 0x61);
+        make(x2, x1, above + 1, 0x62);
+        const bool removed = chain.remove(x1) && chain.remove(x2);
+        std::vector<unsigned char> s61 = {0x00, 0x14};
+        s61.insert(s61.end(), 20, 0x61);
+        std::vector<unsigned char> s62 = {0x00, 0x14};
+        s62.insert(s62.end(), 20, 0x62);
+        const auto acc_now = rec->walker().accumulator();
+        const auto& acc = acc_now.work();
+        expect("[18r] the node's removal watcher accumulates a tail-side prune above the mark, not a head",
+               removed && rec->walker().accumulated_shares() == before + 1
+                 && acc.count(HexStr(s61)) == 1 && acc.count(HexStr(s62)) == 0);
+    }
+
+    // The periodic save: what the removal watcher gathers reaches the store.
+    rec->walker().on_removed(HexStr(payout), 7.0, 1u << 20, /*kept_descendants=*/true);
+    auto flush_timer = std::make_shared<boost::asio::steady_timer>(rio);
+    bip110::stratum::arm_round_flush(flush_timer, rec, std::chrono::milliseconds(50));
+    bool saved = false;
+    for (int i = 0; i < 40 && !saved; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        saved = !store.load_accumulator("BIP110").empty();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    expect("[18r] the armed flush saves the accumulator", saved && !rec->walker().dirty());
+
+    // The flush re-arms itself; a cancel can miss a wait that has already
+    // completed, so the context is stopped (as the node's own is at shutdown).
+    rwork.reset();
+    rio.stop();
+    if (rio_thread.joinable()) rio_thread.join();
+}
+
 void genesis_mint()
 {
     std::printf("(18) a stratum submit on an empty share chain mints the genesis share\n");
@@ -523,14 +726,16 @@ void genesis_mint()
     // the mint is handed is recorded, to compare with a peer's reconstruction).
     auto mined_cb = std::make_shared<std::vector<unsigned char>>();
     auto mined_ref = std::make_shared<core::stratum::RefHashResult>();
+    auto mined_hdr = std::make_shared<std::vector<unsigned char>>();   // (18r) its 164-byte header
     ws->set_create_share_fn(
-        [node_raw, mined_cb, mined_ref](const std::vector<unsigned char>& full_coinbase,
+        [node_raw, mined_cb, mined_ref, mined_hdr](const std::vector<unsigned char>& full_coinbase,
                              const std::vector<unsigned char>& header_164b,
                              const core::stratum::JobSnapshot&  job,
                              const std::vector<unsigned char>& payout_script) -> uint256
         {
             *mined_cb = full_coinbase;
             *mined_ref = job.frozen_ref;
+            *mined_hdr = header_164b;
             return bip110::stratum::mint_submitted_share(node_raw, full_coinbase, header_164b,
                                                          job, payout_script);
         });
@@ -666,6 +871,9 @@ void genesis_mint()
         });
     }
 
+    if (!minted.IsNull())
+        round_segment_seams(node_raw, minted, *mined_hdr, tmp);
+
     std::promise<void> done;
     boost::asio::post(ioc, [&] { srv->stop(); done.set_value(); });
     done.get_future().wait();
@@ -760,13 +968,19 @@ void jobs_wait_for_login()
     std::mutex mu;
     int blocks = 0;
     std::map<uint256, std::vector<unsigned char>> ref_payout;   // ref_hash -> the payout it committed
-    struct Mint { uint256 ref; std::vector<unsigned char> payout; };
+    struct Mint { uint256 ref; std::vector<unsigned char> payout; uint256 share; };
     std::vector<Mint> mints;
+    // (19e) the won-block share report (#1830): what it carried, and the
+    // order of the submit fn's return (S), the mint (M) and the report (R).
+    struct BlockShare { uint32_t height; uint256 share; std::vector<unsigned char> payout; size_t header_size; };
+    std::vector<BlockShare> block_shares;
+    std::string order;
 
     auto ws = std::make_shared<bip110::stratum::Bip110WorkSource>(
         chain, /*is_testnet=*/false, [&](const std::vector<unsigned char>&, uint32_t) {
             std::lock_guard<std::mutex> l(mu);
             ++blocks;
+            order += 'S';   // the last thing the submit fn does
             return true;
         });
     ws->set_regtest(true);
@@ -801,8 +1015,24 @@ void jobs_wait_for_login()
     ws->set_create_share_fn([&](const std::vector<unsigned char>&, const std::vector<unsigned char>&,
                                 const core::stratum::JobSnapshot& job, const std::vector<unsigned char>& payout) {
         std::lock_guard<std::mutex> l(mu);
-        mints.push_back({job.frozen_ref.ref_hash, payout});
-        return uint256::ZERO;
+        // A share hash of its own for each mint.
+        char tail[17];
+        std::snprintf(tail, sizeof tail, "%016llx", static_cast<unsigned long long>(mints.size() + 1));
+        const uint256 share = uint256S("5a" + std::string(46, '0') + tail);
+        mints.push_back({job.frozen_ref.ref_hash, payout, share});
+        order += 'M';
+        return share;
+    });
+    // The report records what it was given, then throws (not a std::exception).
+    ws->set_block_share_fn([&](const std::vector<unsigned char>& header, uint32_t height,
+                               const core::stratum::JobSnapshot&, const uint256& share,
+                               const std::vector<unsigned char>& payout) {
+        {
+            std::lock_guard<std::mutex> l(mu);
+            block_shares.push_back({height, share, payout, header.size()});
+            order += 'R';
+        }
+        throw 1830;
     });
 
     boost::asio::io_context ioc;
@@ -872,6 +1102,7 @@ void jobs_wait_for_login()
                 {
                     std::lock_guard<std::mutex> l(mu);
                     expect("[19b] the share arm minted one share (no block)", mints.size() == 1 && blocks == 0);
+                    expect("[19e] the share arm reports no won-block share", block_shares.empty() && order == "M");
                     expect("[19b] share arm: the share pays the payout its job's ref committed (A, not the login B)",
                            mints.size() == 1 && ref_payout.count(mints[0].ref)
                              && mints[0].payout == ref_payout[mints[0].ref] && mints[0].payout == p2wpkh(0x5a));
@@ -885,6 +1116,21 @@ void jobs_wait_for_login()
                     expect("[19b] won-block arm: the share pays the payout its job's ref committed (A, not the login B)",
                            mints.size() == 2 && ref_payout.count(mints[1].ref)
                              && mints[1].payout == ref_payout[mints[1].ref] && mints[1].payout == p2wpkh(0x5a));
+                    expect("[19e] the won-block arm reports once, with the 164-byte header",
+                           block_shares.size() == 1 && block_shares[0].header_size == 164);
+                    expect("[19e] order on the won-block arm: the submit fn returns, then the mint, then the report",
+                           order == "MSMR");
+                    expect("[19e] the report names the share minted on the block",
+                           block_shares.size() == 1 && mints.size() == 2 && !block_shares[0].share.IsNull()
+                             && block_shares[0].share == mints[1].share);
+                    expect("[19e] the report's payout is the one the job's ref committed (A, not the login B)",
+                           block_shares.size() == 1 && block_shares[0].payout == p2wpkh(0x5a)
+                             && mints.size() == 2 && block_shares[0].payout == ref_payout[mints[1].ref]);
+                }
+                {
+                    const auto r = c.reply(11);
+                    expect("[19e] a report that throws leaves the submit accepted",
+                           r && r->contains("result") && (*r)["result"] == true);
                 }
             }
         }
@@ -971,6 +1217,8 @@ void jobs_wait_for_login()
 int run_relay_template_kat();
 // (21) finality in the template's block (bip110_template_finality_kat.cpp).
 int run_template_finality_kat();
+// (22) round segments of found blocks (bip110_round_split_kat.cpp).
+int run_round_split_kat();
 
 int main() {
     using namespace bip110::coin;
@@ -1706,6 +1954,9 @@ int main() {
 
     // ── (21) finality in the template's block (bip110_template_finality_kat.cpp)
     g_fail += run_template_finality_kat();
+
+    // ── (22) round segments of found blocks (bip110_round_split_kat.cpp)
+    g_fail += run_round_split_kat();
 
     std::printf("%s\n", g_fail == 0 ? "bip110_m3_serving_kat PASS" : "bip110_m3_serving_kat FAIL");
     return g_fail == 0 ? 0 : 1;

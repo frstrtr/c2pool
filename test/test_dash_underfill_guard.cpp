@@ -206,23 +206,30 @@ TEST(DashUnderfillGuard, BacklogSlackBoundaryIsStrict) {
 // ════════════════════════════════════════════════════════════════════════
 
 TEST(DashUnderfillGuard, BuildTripsWhenSelectionGoesEmptyOnFeePayingBacklog) {
-    // Seed a funded UTXO so the bulk tx enters the pool with a KNOWN fee
+    // Seed two funded UTXOs so each bulk tx enters the pool with a KNOWN fee
     // (1'000'000 sat — all outputs zero-value) and lands in the feerate index.
     UTXOViewCache funded(nullptr);
-    uint256 prev = mint_hash(101);
-    funded.add_coin(Outpoint(prev, 0),
+    const uint256 prev_a = mint_hash(101);
+    const uint256 prev_b = mint_hash(102);
+    funded.add_coin(Outpoint(prev_a, 0),
+                    Coin(1'000'000, {}, /*height=*/1, /*cb=*/false));
+    funded.add_coin(Outpoint(prev_b, 0),
                     Coin(1'000'000, {}, /*height=*/1, /*cb=*/false));
     Mempool mp;
     mp.set_utxo(&funded);
-    // ~10 wire bytes per zero-value OP_RETURN output → 12'000 outputs
-    // (~120 kB) is comfortably past floor+slack. Assert instead of assuming.
-    auto bulk = make_bulk_spend(prev, 0, /*n_outputs=*/12'000, /*salt=*/1);
-    ASSERT_TRUE(mp.add_tx(bulk));
+    // ~10 wire bytes per zero-value OP_RETURN output → 6'000 outputs is
+    // ~60 kB per tx, under Dash Core's 100,000-byte relay tx size; the two
+    // together (~120 kB) are comfortably past floor+slack. Assert instead of
+    // assuming.
+    auto bulk_a = make_bulk_spend(prev_a, 0, /*n_outputs=*/6'000, /*salt=*/1);
+    auto bulk_b = make_bulk_spend(prev_b, 0, /*n_outputs=*/6'000, /*salt=*/2);
+    ASSERT_TRUE(mp.add_tx(bulk_a));
+    ASSERT_TRUE(mp.add_tx(bulk_b));
     ASSERT_GT(mp.byte_size(), UNDERFILL_MIN_FILL_BYTES + UNDERFILL_BACKLOG_SLACK);
     ASSERT_GT(mp.total_known_fees(), 0u);
 
     // Now swap in an EMPTY UTXO view: get_sorted_txs_with_fees()'s
-    // stale-input guard rejects the tx (input not in UTXO, no parent in
+    // stale-input guard rejects both txs (input not in UTXO, no parent in
     // pool) → selection returns NOTHING while byte_size()/total_known_fees()
     // still report the fee-paying backlog. This reproduces the
     // tip-change/stale-window shape of the template-fill regression.

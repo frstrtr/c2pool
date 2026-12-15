@@ -53,6 +53,15 @@ if(BUILD_TESTING)
     # best-chain-only fold, reorg rewind + record fallback) rides the allowlisted
     # bch_abla_block_feed_gap_test; its main() calls run_abla_catchup_kat_checks().
     target_sources(bch_abla_block_feed_gap_test PRIVATE abla_catchup_kat_test.cpp)
+    # #906 (add-only, unwired): the v37 version-switch predicate rejects an
+    # empty window, the share-version dispatch, and pins that check_share and
+    # every production source under src/ still use only the v36 predicate. Rides
+    # the allowlisted bch_version_switch_floor_kat_test; main() calls
+    # run_v37_empty_window_checks().
+    target_sources(bch_version_switch_floor_kat_test PRIVATE v37_empty_window_kat_test.cpp)
+    target_compile_definitions(bch_version_switch_floor_kat_test PRIVATE
+        BCH_SHARE_CHECK_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/share_check.hpp"
+        BCH_REPO_SRC_DIR="${CMAKE_SOURCE_DIR}/src")
     # The sharechain window's my_addresses (payout + stratum workers, written
     # as the window writes a share's miner) rides the allowlisted
     # bch_cashaddr_kat_test, after its main() registers the CashAddr encoder;
@@ -467,6 +476,20 @@ if(BUILD_TESTING)
     # the compute-thread lookup take m_known_txs_mutex. Same target; main()
     # calls run_known_txs_reconstruct_race_checks().
     target_sources(bch_embedded_block_broadcast_test PRIVATE known_txs_reconstruct_race_test.cpp)
+    # Raw share bytes follow chain membership and verification
+    # (raw_share_bytes_kat_test.cpp): a real default-constructed NodeImpl runs
+    # phase 2, removal and verify_share refusals; source pins on node.cpp,
+    # node.hpp and share_tracker.hpp. Same target; main() calls
+    # run_raw_share_bytes_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE raw_share_bytes_kat_test.cpp)
+    target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
+        BCH_SHARE_TRACKER_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/share_tracker.hpp")
+    # Inbound share ownership (ingest_ownership_kat_test.cpp, port of the LTC
+    # rule): a real default-constructed NodeImpl runs phase 2, the pending_adds
+    # cap and drain, and a sharereply for a gone request; the oracle is
+    # bch::orphan_share_destroy_counter(). Same target; main() calls
+    # run_ingest_ownership_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE ingest_ownership_kat_test.cpp)
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_PROTOCOL_ACTUAL_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/protocol_actual.cpp"
         BCH_PROTOCOL_LEGACY_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/protocol_legacy.cpp")

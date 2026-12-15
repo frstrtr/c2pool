@@ -238,15 +238,18 @@ void Actual::HANDLER(sharereply)
     bch::ShareReplyData result;
     if (msg->m_result == ShareReplyResult::good)
     {
-        result.m_items.reserve(msg->m_shares.size());
-        result.m_raw_items.reserve(msg->m_shares.size());
+        // OWNED from load on (node.hpp OwnedShares): a reply nobody takes
+        // frees its shares.
+        auto& owned = result.owned();
+        owned.m_items.reserve(msg->m_shares.size());
+        owned.m_raw_items.reserve(msg->m_shares.size());
         for (auto& rshare : msg->m_shares)
         {
             try
             {
                 auto share = bch::load_share(rshare, peer->addr());
-                result.m_items.push_back(share);
-                result.m_raw_items.push_back(rshare);
+                owned.m_items.push_back(share);
+                owned.m_raw_items.push_back(rshare);
             }
             catch(const std::exception& e)
             {

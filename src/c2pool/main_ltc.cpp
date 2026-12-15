@@ -63,6 +63,7 @@
 // LTC implementation
 #include <impl/ltc/share.hpp>
 #include <impl/ltc/share_check.hpp>
+#include <impl/ltc/utxo_write_watch.hpp>  // watchdog limits while the io thread writes the UTXO set
 #include <impl/ltc/ref_hash_chain_position.hpp>  // ref_hash_fn chain-position fields
 #include <impl/ltc/stale_report.hpp>  // #2250: own orphan/DOA report (share stale_info)
 #include <impl/ltc/dashboard_found_block.hpp>  // one /recent_blocks row shape: finder + peers
@@ -355,6 +356,7 @@ static void segfault_handler(int sig) {
 #include <yaml-cpp/yaml.h>
 #include <btclibs/util/strencodings.h>
 #include <c2pool/ltc_doge_chain_net.hpp>
+#include <c2pool/ltc_explorer_setting.hpp>   // explorer on unless --no-explorer / explorer: false
 #include <core/sha256_init.hpp>
 
 // Bring the address validation types into scope
@@ -763,6 +765,8 @@ void print_help() {
     std::cout << "  --payout-window N         PPLNS payout window in seconds (default: 86400)\n";
     std::cout << "  --storage-save-interval N Periodic sharechain save interval in seconds (default: 300)\n";
     std::cout << "  --dashboard-dir PATH      Dashboard static files directory (default: web-static)\n";
+    std::cout << "  --explorer / --no-explorer  /api/explorer (direct local requests only) and its recent-block store\n";
+    std::cout << "                            (default: on; config: explorer: false)\n";
     std::cout << "  --analytics-id ID         Google Analytics (GA4) measurement ID, G-XXXXXXXXXX; off by default.\n";
     std::cout << "                            Every HTML page then shows a consent bar; only after a visitor\n";
     std::cout << "                            accepts are GA4 page views sent, with addresses and query\n";
@@ -1139,9 +1143,13 @@ int main(int argc, char* argv[]) {
     // Google Analytics measurement ID (e.g. G-XXXXXXXXXX)
     std::string analytics_id;
 
-    // Lite block explorer
-    bool explorer_enabled = false;
+    // Lite block explorer: on unless --no-explorer or the config says
+    // "explorer: false" (ltc_explorer_setting.hpp; the command line wins).
+    std::optional<bool> explorer_cli;      // --explorer / --no-explorer, the last one given
+    std::optional<bool> explorer_config;   // YAML "explorer" / settings file web.explorer
+    bool explorer_enabled = c2pool::ltc_doge::ltc_explorer_enabled(explorer_cli, explorer_config);
     std::string explorer_url;
+    std::string explorer_host = c2pool::ltc_doge::LTC_EXPLORER_HOST_DEFAULT;   // start.sh / start.bat
     uint32_t explorer_depth_ltc = 288;
     uint32_t explorer_depth_doge = 1440;
 
@@ -2041,6 +2049,12 @@ int main(int argc, char* argv[]) {
             cli_explicit.insert("dashboard_dir");
             continue;
         }
+        if (arg == "--explorer" || arg == "--no-explorer") {
+            explorer_cli = (arg == "--explorer");
+            explorer_enabled = c2pool::ltc_doge::ltc_explorer_enabled(explorer_cli, explorer_config);
+            cli_explicit.insert("explorer");
+            continue;
+        }
         if (arg == "--analytics-id" && i + 1 < argc) {
             if (!core::parse_analytics_id(argv[++i], analytics_id)) {
                 LOG_ERROR << "Bad value: --analytics-id " << argv[i]
@@ -2344,10 +2358,14 @@ int main(int argc, char* argv[]) {
             if (!cli_explicit.count("analytics_id") && cfg["analytics_id"])
                 core::apply_analytics_id_setting("analytics_id", cfg["analytics_id"].as<std::string>(),
                                                  analytics_id);
-            if (cfg["explorer"])
-                explorer_enabled = cfg["explorer"].as<bool>();
+            if (cfg["explorer"]) {
+                explorer_config = cfg["explorer"].as<bool>();
+                explorer_enabled = c2pool::ltc_doge::ltc_explorer_enabled(explorer_cli, explorer_config);
+            }
             if (cfg["explorer_url"])
                 explorer_url = cfg["explorer_url"].as<std::string>();
+            if (cfg["explorer_host"])
+                explorer_host = cfg["explorer_host"].as<std::string>();
             if (cfg["explorer_depth_ltc"])
                 explorer_depth_ltc = cfg["explorer_depth_ltc"].as<uint32_t>();
             if (cfg["explorer_depth_doge"])
@@ -2472,6 +2490,12 @@ int main(int argc, char* argv[]) {
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
             core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
                                              analytics_id);
+        if (rc.file_set("web.explorer")) {
+            const auto t = rc.get_tri("web.explorer");
+            if (t != cs::TriBool::Unset)
+                explorer_config = (t == cs::TriBool::True);
+            explorer_enabled = c2pool::ltc_doge::ltc_explorer_enabled(explorer_cli, explorer_config);
+        }
         if (rc.file_set("stratum.http") && !cli_explicit.count("stratum_http"))   // true / false / auto
             core::apply_stratum_http_setting(rc.get_string("stratum.http").value_or(""), stratum_http_mode);
         if (rc.file_set("stratum.http_budget") && !cli_explicit.count("stratum_http_budget"))
@@ -2888,6 +2912,10 @@ int main(int argc, char* argv[]) {
             auto hb_nmc_sync     = std::make_shared<std::atomic<int64_t>>(0);
             auto hb_think        = std::make_shared<std::atomic<int64_t>>(0);
             auto hb_monitor      = std::make_shared<std::atomic<int64_t>>(0);
+            // Set by the io thread around each write to the embedded LTC UTXO
+            // store (the coin set and the explorer's raw blocks), noted by the
+            // io pulse, read by the external watchdog (utxo_write_watch.hpp).
+            auto utxo_write_mark = std::make_shared<ltc::UtxoWriteMark>();
 
             // Create web server EARLY so the loading page is served immediately
             // during SPV header sync and share loading.
@@ -3146,6 +3174,7 @@ int main(int argc, char* argv[]) {
                 web_server.set_explorer_enabled(true);
                 if (!explorer_url.empty())
                     web_server.set_explorer_url(explorer_url);
+                web_server.set_explorer_local_only(c2pool::ltc_doge::explorer_host_is_local(explorer_host));
             }
             if (!address_explorer_prefix.empty())
                 web_server.get_mining_interface()->set_custom_explorer_links(
@@ -4102,7 +4131,8 @@ int main(int argc, char* argv[]) {
                     [chain = embedded_chain.get(), utxo = ltc_utxo_cache.get(),
                      utxo_db = ltc_utxo_db.get(), bcaster = embedded_broadcaster.get(),
                      pool = embedded_pool.get(),
-                     ltc_bs, fill_rr, utxo_jump_from, ltc_dl, ltc_stall_request, &ioc](
+                     ltc_bs, fill_rr, utxo_jump_from, ltc_dl, ltc_stall_request, &ioc,
+                     utxo_write_mark, now_ms](
                         UtxoHeal kind, uint32_t target_height) -> bool {
                         if (!chain || !utxo || !utxo_db)
                             return false;
@@ -4112,6 +4142,8 @@ int main(int argc, char* argv[]) {
                         // Undo records go only after the flush: a crash mid-walk
                         // leaves the DB at its old best with its undo intact.
                         std::vector<uint32_t> undone;
+                        std::optional<ltc::UtxoWriteScope> rewind_write;
+                        rewind_write.emplace(*utxo_write_mark, now_ms, ltc::UtxoWriteSite::Rewind, before);
                         const auto rw = ltc::coin::rewind_to_best_chain(
                             core::coin::LTC_MIN_BLOCKS_TO_KEEP, chain->height(), before,
                             utxo->get_best_block(),
@@ -4140,6 +4172,7 @@ int main(int argc, char* argv[]) {
                             }
                             for (uint32_t h : undone)
                                 utxo_db->remove_block_undo(h);
+                            rewind_write.reset();
                             // The pool judges maturity at the set's height:
                             // follow it down (#2136).
                             if (pool)
@@ -4149,6 +4182,7 @@ int main(int argc, char* argv[]) {
                                         << before << "→" << rw.height << ") best="
                                         << rw.hash.GetHex().substr(0, 16);
                         }
+                        rewind_write.reset();
                         if (rw.permanent()) {
                             // The walk can never get further: wipe the set and
                             // connect the best chain's last LTC_KEEP blocks into
@@ -4162,7 +4196,13 @@ int main(int argc, char* argv[]) {
                                       << reason << ": " << ltc::coin::rewind_why_name(rw.why)
                                       << " at h=" << rw.height << "); re-anchoring: wiping the UTXO set"
                                       << " and rebuilding " << from << ".." << to << " from the best chain";
-                            if (!utxo->reanchor()) {
+                            bool reanchored = false;
+                            {
+                                ltc::UtxoWriteScope wipe_write(*utxo_write_mark, now_ms,
+                                                               ltc::UtxoWriteSite::Wipe, rw.height);
+                                reanchored = utxo->reanchor();
+                            }
+                            if (!reanchored) {
                                 LOG_ERROR << "[EMB-LTC] UTXO re-anchor failed (DB wipe); set left at h="
                                           << utxo->get_best_height();
                                 return false;
@@ -4598,6 +4638,7 @@ int main(int argc, char* argv[]) {
                          ltc_view_anchor,
                          ltc_mweb_activation, self = std::weak_ptr<FullBlockFn>(full_block_fn),
                          full_lane = ltc_full_lane, fpool = ltc_full_pool.get(), full = ltc_full,
+                         utxo_write_mark, now_ms,
                          &ioc, &web_server](
                             const std::string& peer,
                             const ltc::coin::BlockType& block,
@@ -4832,10 +4873,14 @@ int main(int argc, char* argv[]) {
                                         if (h == *utxo_jump_from)
                                             *utxo_jump_from = 0;
                                         const bool into_empty_set = utxo->get_best_block().IsNull();
-                                        auto undo = utxo->connect_block(b, h, txid_fn, bh);
-                                        utxo_db->put_block_undo(h, undo);
-                                        utxo->flush(bh, h);
-                                        utxo->prune_undo(h, LTC_KEEP);
+                                        {
+                                            ltc::UtxoWriteScope drain_write(*utxo_write_mark, now_ms,
+                                                                            ltc::UtxoWriteSite::Drain, h);
+                                            auto undo = utxo->connect_block(b, h, txid_fn, bh);
+                                            utxo_db->put_block_undo(h, undo);
+                                            utxo->flush(bh, h);
+                                            utxo->prune_undo(h, LTC_KEEP);
+                                        }
                                         if (into_empty_set)
                                             ltc_view_anchor->store(h, std::memory_order_relaxed);
 
@@ -4848,6 +4893,8 @@ int main(int argc, char* argv[]) {
                                                     span.data()),
                                                 reinterpret_cast<const uint8_t*>(
                                                     span.data()) + span.size());
+                                            ltc::UtxoWriteScope raw_write(*utxo_write_mark, now_ms,
+                                                                          ltc::UtxoWriteSite::RawBlock, h);
                                             utxo_db->put_raw_block(h, raw);
                                             utxo_db->prune_raw_blocks(
                                                 h, explorer_depth_ltc);
@@ -5059,11 +5106,15 @@ int main(int argc, char* argv[]) {
                                 }
                                 if (act == ltc::coin::UtxoConnect::Connect
                                     && check == ltc::coin::ConnectCheck::Ok) {
-                                    auto undo = utxo->connect_block(
-                                        block, height, txid_fn, block_hash);
-                                    utxo_db->put_block_undo(height, undo);
-                                    utxo->flush(block_hash, height);
-                                    utxo->prune_undo(height, LTC_KEEP);
+                                    {
+                                        ltc::UtxoWriteScope block_write(*utxo_write_mark, now_ms,
+                                                                        ltc::UtxoWriteSite::Block, height);
+                                        auto undo = utxo->connect_block(
+                                            block, height, txid_fn, block_hash);
+                                        utxo_db->put_block_undo(height, undo);
+                                        utxo->flush(block_hash, height);
+                                        utxo->prune_undo(height, LTC_KEEP);
+                                    }
 
                                     static int utxo_log = 0;
                                     if (utxo_log++ % 10 == 0) {
@@ -5092,6 +5143,8 @@ int main(int argc, char* argv[]) {
                                     reinterpret_cast<const uint8_t*>(span.data()),
                                     reinterpret_cast<const uint8_t*>(span.data())
                                         + span.size());
+                                ltc::UtxoWriteScope raw_write(*utxo_write_mark, now_ms,
+                                                              ltc::UtxoWriteSite::RawBlock, height);
                                 utxo_db->put_raw_block(height, raw);
                                 utxo_db->prune_raw_blocks(height, explorer_depth_ltc);
                             }
@@ -5436,7 +5489,8 @@ int main(int argc, char* argv[]) {
                                 ltc_synced_since, ltc_stall_request, utxo_jump_from,
                                 chain = embedded_chain.get(), bcaster = embedded_broadcaster.get(),
                                 utxo = ltc_utxo_cache.get(), utxo_db = ltc_utxo_db.get(),
-                                pool = embedded_pool.get(), &ioc](boost::system::error_code ec) {
+                                pool = embedded_pool.get(), &ioc,
+                                utxo_write_mark, now_ms](boost::system::error_code ec) {
                         if (ec) return; // cancelled (ioc stopped)
                         cold_timer->expires_after(std::chrono::seconds(1));
                         cold_timer->async_wait(*cold_fn);
@@ -5496,7 +5550,14 @@ int main(int argc, char* argv[]) {
                                             << tip - ltc_bs->next_height << " blocks behind the tip h=" << tip
                                             << ": arming it again at [" << r->first << ".." << r->second << "]";
                                 if (!utxo->get_best_block().IsNull()) {
-                                    if (!utxo->reanchor()) {
+                                    bool wiped = false;
+                                    {
+                                        ltc::UtxoWriteScope wipe_write(*utxo_write_mark, now_ms,
+                                                                       ltc::UtxoWriteSite::Wipe,
+                                                                       utxo->get_best_height());
+                                        wiped = utxo->reanchor();
+                                    }
+                                    if (!wiped) {
                                         LOG_ERROR << "[EMB-LTC] UTXO wipe for the Bootstrap failed; set left at h="
                                                   << utxo->get_best_height();
                                         return;
@@ -9336,14 +9397,16 @@ int main(int argc, char* argv[]) {
                                                 // Follow-up getheaders as Core asks them
                                                 // (doge::coin::headers_follow_up): only to the peer
                                                 // that sent new headers, from the chain's locator;
-                                                // nothing for a batch with nothing new.
+                                                // nothing for a batch with nothing new. Once synced it
+                                                // does not hold the peer's announcements
+                                                // (doge::coin::HeaderAsks::follow_up).
                                                 if (doge::coin::headers_follow_up(accepted)
                                                     == doge::coin::HeadersFollowUp::AskSender) {
                                                     boost::asio::post(ioc, [dc, bcaster_ptr, key, doge_hdr_asks]() {
                                                       try {
-                                                        doge_hdr_asks->sent(bcaster_ptr->request_headers_targeted(
+                                                        doge_hdr_asks->follow_up(bcaster_ptr->request_headers_targeted(
                                                             dc->get_locator(), uint256::ZERO, 0, key),
-                                                            std::chrono::steady_clock::now());
+                                                            dc->is_synced(), std::chrono::steady_clock::now());
                                                       } catch (const std::exception& e) {
                                                         LOG_WARNING << "[EMB-DOGE] Header post-process error: " << e.what();
                                                       }
@@ -9535,7 +9598,8 @@ int main(int argc, char* argv[]) {
                                             const ltc::coin::BlockType& b, const uint256& bh,
                                             uint32_t h, bool drained) {
                                         if (drained) {
-                                            if (explorer_enabled) {
+                                            if (explorer_enabled
+                                                && c2pool::ltc_doge::explorer_in_window(h, explorer_depth_doge, dc->height())) {
                                                 PackStream ps;
                                                 ps << b;
                                                 auto span = ps.get_span();
@@ -9740,7 +9804,8 @@ int main(int argc, char* argv[]) {
                                             const ltc::coin::BlockType& b, const uint256& bh, uint32_t h, bool drained) {
                                             if (!full->live.load() || !drained)
                                                 return;
-                                            if (explorer_enabled && h + explorer_depth_doge >= dc->height()) {
+                                            if (explorer_enabled
+                                                && c2pool::ltc_doge::explorer_in_window(h, explorer_depth_doge, dc->height())) {
                                                 PackStream ps;
                                                 ps << b;
                                                 auto span = ps.get_span();
@@ -11171,6 +11236,9 @@ int main(int argc, char* argv[]) {
                             } catch (...) {
                                 return nlohmann::json{{"error", "Failed to deserialize block"}};
                             }
+                            // The body stored at this height is served only for its own hash.
+                            if (ltc::coin::block_hash(block) != blk_hash)
+                                return nlohmann::json{{"error", "Raw block not stored yet"}};
 
                             ltc::coin::ExplorerChainParams params;
                             if (testnet) {
@@ -11214,6 +11282,9 @@ int main(int argc, char* argv[]) {
                             } catch (...) {
                                 return nlohmann::json{{"error", "Failed to deserialize block"}};
                             }
+                            // The body stored at this height is served only for its own hash.
+                            if (ltc::coin::block_hash(block) != blk_hash)
+                                return nlohmann::json{{"error", "Raw block not stored yet"}};
 
                             ltc::coin::ExplorerChainParams params;
                             if (testnet) {
@@ -11965,13 +12036,17 @@ int main(int argc, char* argv[]) {
             // This separate std::thread detects event loop death by checking
             // an atomic pulse that only the io_context can bump.
             auto hb_ioc = std::make_shared<std::atomic<int64_t>>(now_ms());
+            // Marked writes up to here (the sync gate's drain) are before the
+            // first pulse time.
+            utxo_write_mark->note_pulse();
 
             // IO-context pulse timer: proves the event loop is alive (5s)
             auto pulse_timer = std::make_shared<boost::asio::steady_timer>(ioc);
             auto pulse_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
-            *pulse_fn = [pulse_timer, pulse_fn, hb_ioc, now_ms](boost::system::error_code ec) {
+            *pulse_fn = [pulse_timer, pulse_fn, hb_ioc, now_ms, utxo_write_mark](boost::system::error_code ec) {
                 if (ec) return;
                 hb_ioc->store(now_ms());
+                utxo_write_mark->note_pulse();
                 pulse_timer->expires_after(std::chrono::seconds(5));
                 pulse_timer->async_wait(*pulse_fn);
             };
@@ -11982,9 +12057,10 @@ int main(int argc, char* argv[]) {
             std::thread ext_watchdog([hb_ioc, now_ms,
                                       hb_think, hb_monitor, hb_ltc_sync, hb_ltc_mempool,
                                       hb_doge_sync, hb_doge_mempool, hb_nmc_sync,
-                                      rss_limit_mb]() {
+                                      rss_limit_mb, utxo_write_mark, &ioc]() {
                 constexpr int CHECK_SEC = 10;
-                constexpr int FREEZE_SEC = 30;
+                // Limits and the rule for a silent io thread: utxo_write_watch.hpp.
+                constexpr int FREEZE_SEC = static_cast<int>(ltc::kFreezeSec);
                 // Sleeps that end at the shutdown: the main thread joins this
                 // thread first thing after its loop (it waited up to 30 s).
                 auto nap = [](int sec) {
@@ -12037,17 +12113,29 @@ int main(int argc, char* argv[]) {
                         abort();
                     }
 
+                    // The clock, then the mark, then the pulse time (utxo_write_watch.hpp).
                     int64_t now = now_ms();
+                    const ltc::UtxoWriteSnapshot utxo_writes = utxo_write_mark->snapshot();
                     int64_t last_ioc = hb_ioc->load();
-                    int64_t age_sec = (now - last_ioc) / 1000;
+                    const auto verdict = ltc::judge_io_freeze(now, last_ioc, utxo_writes);
+                    int64_t age_sec = verdict.silence_sec;
+                    const std::string utxo_note = ltc::utxo_write_note(verdict);
 
-                    if (age_sec > FREEZE_SEC) {
+                    if (verdict.action == ltc::FreezeAction::Wait) {
+                        // stderr here; debug.log from the io thread when it runs again.
+                        const std::string line = ltc::utxo_write_stall_line(verdict);
+                        fprintf(stderr, "%s\n", line.c_str());
+                        fflush(stderr);
+                        boost::asio::post(ioc, [line]() { LOG_WARNING << line; });
+                        continue;
+                    }
+                    if (verdict.action == ltc::FreezeAction::Abort) {
                         // Event loop is frozen — dump diagnostic state
                         fprintf(stderr,
                             "\n=== EVENT LOOP FREEZE DETECTED ===\n"
-                            "io_context unresponsive for %lld seconds\n"
+                            "io_context unresponsive for %lld seconds%s\n"
                             "Heartbeat ages (seconds since last fire):\n",
-                            (long long)age_sec);
+                            (long long)age_sec, utxo_note.c_str());
 
                         auto dump_hb = [&](const char* name, int64_t last) {
                             if (last == 0)
@@ -12068,8 +12156,8 @@ int main(int argc, char* argv[]) {
                         // Write to persistent crash log
                         char freeze_msg[256];
                         snprintf(freeze_msg, sizeof(freeze_msg),
-                                 "EVENT LOOP FREEZE — io_context unresponsive %llds",
-                                 (long long)age_sec);
+                                 "EVENT LOOP FREEZE — io_context unresponsive %llds%s",
+                                 (long long)age_sec, utxo_note.c_str());
                         write_crash_log(freeze_msg);
 
                         fprintf(stderr, "=== ABORTING FOR CORE DUMP ===\n");

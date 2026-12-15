@@ -547,11 +547,17 @@ add_test(NAME bip110_m2_workshape_kat COMMAND bip110_m2_workshape_kat)
 # production seams (mint_submitted_share / job_ref_hash) on a real Node.
 # Also (19): with the share chain on, a job waits for the miner's login, an
 # empty login is refused, and a share on either arm carries the payout its
-# job's coinbase ref committed.
+# job's coinbase ref committed; the won-block arm reports the share minted on
+# the block after the submit fn and the mint, and a report that throws leaves
+# the submit accepted.
+# Also (18r) and (22): the round segments of found blocks (#1830) -- the seams
+# of sharechain_wiring.hpp on the real Node, the sharechain walk against a fake
+# lookup, and the recorder against a fake chain and a LevelDB.
 add_executable(bip110_m3_serving_kat
     bip110_m3_serving_kat.cpp
     bip110_relay_template_kat.cpp
     bip110_template_finality_kat.cpp
+    bip110_round_split_kat.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/stratum/work_source.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
     # (18) a real bip110::pool::Node behind the production sharechain seams.
@@ -850,6 +856,18 @@ if(UNIX)
   add_test(NAME ltc_regtest_flag_parses
            COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/ltc_regtest_flag_parses.sh $<TARGET_FILE:c2pool-ltc>)
   set_tests_properties(ltc_regtest_flag_parses PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+# ── c2pool-ltc explorer on by default; off by config or --no-explorer ──
+# The resolution and the main_ltc.cpp pins are in share_test
+# (src/impl/ltc/test/ltc_explorer_setting_test.cpp).
+# Behaviour: the binary takes both flags; start.sh's ltc arm follows the setting.
+if(UNIX)
+  add_test(NAME ltc_explorer_flag_parses
+           COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/ltc_explorer_flag_parses.sh $<TARGET_FILE:c2pool-ltc>)
+  add_test(NAME ltc_start_sh_explorer
+           COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/ltc_start_sh_explorer.sh ${CMAKE_SOURCE_DIR}/start.sh)
+  set_tests_properties(ltc_explorer_flag_parses ltc_start_sh_explorer PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # ── KAT: PR-0 ARRIVAL INSTRUMENTATION schema (dashd-cut coin-P2P foundation) ──

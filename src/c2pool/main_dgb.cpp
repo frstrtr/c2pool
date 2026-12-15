@@ -204,7 +204,7 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "       [--stratum-tls [HOST:]PORT --stratum-tls-cert FILE --stratum-tls-key FILE]\n"
         << "       [--stratum-tls-rate-per-ip R] [--stratum-tls-burst-per-ip N]\n"
         << "       [--stratum-tls-handshakes N] [--stratum-tls-handshakes-per-ip N]\n"
-        << "       [--analytics-id ID]\n"
+        << "       [--analytics-id ID] [--external-ip ADDR]\n"
         << "       [--data-dir PATH] [--dev-relax-algo-softforks]\n"
         << "       [--coin-p2p-discover] [--coin-p2p-exclusive] [--offline|--no-discovery]\n"
         << "       [--explorer|--no-explorer]\n\n"
@@ -252,6 +252,9 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "        back to back (default 5 and 20); --stratum-tls-handshakes N /\n"
         << "        --stratum-tls-handshakes-per-ip N: TLS handshakes in progress at\n"
         << "        once, in total and from one address (default 32 and 8); 0 = no limit.\n"
+        << "        --external-ip ADDR: public IP or host name for /node_info and the\n"
+        << "        dashboard stratum URL (settings key web.external_ip); default: looked\n"
+        << "        up once at start (not with --offline or --regtest).\n"
         << "        --analytics-id ID (Google Analytics GA4, G-XXXXXXXXXX), off by default:\n"
         << "        every HTML page --http serves shows a consent bar; only after a visitor\n"
         << "        accepts are GA4 page views sent, with addresses and query strings\n"
@@ -900,7 +903,8 @@ int run_node(const core::CoinParams& params, bool testnet,
             if (rpc_conf.port == 0)
                 rpc_conf.port = testnet ? dgb::CoinParams::TESTNET_RPC_PORT
                                         : dgb::CoinParams::MAINNET_RPC_PORT;
-            dgb::coin::apply_endpoint_override(rpc_endpoint, rpc_conf);
+            if (auto warn = dgb::coin::apply_endpoint_override(rpc_endpoint, rpc_conf))
+                LOG_WARNING << "[DGB] --coin-rpc " << rpc_endpoint << ": " << *warn;
         }
     }
     std::unique_ptr<dgb::coin::NodeRPC> rpc;
@@ -910,7 +914,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                                                   /*dev_relax_algo_softforks=*/dev_relax_algo_softforks);
         rpc->connect(NetService(rpc_conf.host, rpc_conf.port), rpc_conf.userpass());
         std::cout << "[DGB] external-daemon submit arm ARMED: NodeRPC -> "
-                  << rpc_conf.host << ":" << rpc_conf.port
+                  << core::format_host_port(rpc_conf.host, rpc_conf.port)
                   << " (creds from digibyte.conf)" << std::endl;
     } else {
         std::cout << "[DGB] external-daemon submit arm UNARMED "
@@ -1512,13 +1516,11 @@ int run_node(const core::CoinParams& params, bool testnet,
                     }
                     dgb_utxo_ptr->prune_undo(height, core::coin::DGB_MIN_BLOCKS_TO_KEEP);
 
-                    // Post-tip mempool maintenance (mirror BTC/LTC): drop mined
-                    // txs, then price newly-provable txs and evict inputs the
-                    // block spent out from under us.
-                    mempool.set_tip_height(height);
-                    mempool.remove_for_block(block);
-                    mempool.recompute_unknown_fees(dgb_utxo_ptr);
-                    mempool.revalidate_inputs(dgb_utxo_ptr);
+                    // Post-tip mempool maintenance (mirror BTC/LTC), under one
+                    // lock: drop mined txs, price newly-provable txs, evict
+                    // inputs the block spent out from under us, then the
+                    // 14-day expiry and the unpriced expiry and bound.
+                    mempool.on_block_connected(block, height, dgb_utxo_ptr);
                     // The view is at this block now: a body for the next one
                     // (built on the publisher's thread).
                     if (mempool_body_pub)
@@ -1647,6 +1649,21 @@ int run_node(const core::CoinParams& params, bool testnet,
                   << " peers, " << pin_text
                   << (coin_pool_pins_only ? " (pins only)" : " + discovered peers")
                   << ", magic=" << HexStr(magic) << std::endl;
+
+        // The dashboard's live node (embedded_coin.live_status(): the DGB row
+        // of /api/node_topology, /api/spv_progress): live is the coin side's
+        // handshake as the work gate reads it (the pin's with a pin, else
+        // any pooled peer's), height the header tip, synced the pool's
+        // caught-up flag. Read on the HTTP thread, so from the pool's
+        // snapshots, never from the chain.
+        embedded_coin.set_live_node_probe([&coin_p2p]() { return coin_p2p && coin_p2p->is_handshake_complete(); });
+        embedded_coin.set_live_node_readings(
+            [&coin_p2p]() -> std::optional<uint32_t> {
+                if (!coin_p2p)
+                    return std::nullopt;
+                return coin_p2p->tip_height();
+            },
+            [&coin_p2p]() { return coin_p2p && coin_p2p->caught_up(); });
     }
 
     // The stratum won-block arm (stratum_won_block.hpp): the block goes to the
@@ -1926,7 +1943,7 @@ int run_node(const core::CoinParams& params, bool testnet,
             });
         work_source->set_gbt_poller_bound(true);
         gbt_poller->start();
-        std::cout << "[DGB] digibyted getblocktemplate poller ARMED (" << rpc_conf.host << ":" << rpc_conf.port
+        std::cout << "[DGB] digibyted getblocktemplate poller ARMED (" << core::format_host_port(rpc_conf.host, rpc_conf.port)
                   << ", every 2 s): its template, and its transactions when it agrees with the header chain"
                   << std::endl;
     } else {
@@ -2574,6 +2591,14 @@ int run_node(const core::CoinParams& params, bool testnet,
         // sharechain listen (--sharechain-port aware, 5024 default) -> p2p_port.
         mi->set_worker_port(stratum_port);
         mi->set_p2p_port(effective_p2p_port);
+        // /node_info external_ip: --external-ip (an address, or a name that
+        // is resolved), else the core public-IP probe (one lookup on a
+        // detached thread, as main_ltc / main_dash); off under --offline and
+        // --regtest (net_plan).
+        if (!core::external_ip_setting().empty())
+            mi->set_external_ip(core::external_ip_setting());
+        if (net_plan.public_ip_probe)
+            mi->auto_detect_external_info();
 
         // Cross-coin dashboard parity: serve the shared refined web-static
         // dashboard over --http (same UI as LTC/DASH). NULL IMiningNode here
@@ -2629,7 +2654,8 @@ int run_node(const core::CoinParams& params, bool testnet,
             dgb_e["peers"]    = coin_p2p ? coin_p2p->live_count() : 0;
             // D-DGB.LIVEADAPTER: honest live-node status. No live embedded node
             // => live:false, state:"no live node", null height/synced (never a
-            // fake zero). Flips to real readings once the M3 node handle lands.
+            // fake zero); with the coin side handshaked, the pool's readings
+            // (set_live_node_probe, where the coin peer pool starts).
             const nlohmann::json st = embedded_coin.live_status();
             dgb_e["live"]     = st["live"];
             dgb_e["state"]    = st["state"];
@@ -3484,6 +3510,9 @@ int main(int argc, char** argv)
                 http_port = static_cast<uint16_t>(std::stoi(ep.substr(colon + 1)));
             }
         }
+        else if (std::strcmp(argv[i], "--external-ip") == 0 && i + 1 < argc) {
+            core::external_ip_setting() = argv[++i];   // web.external_ip
+        }
         else if (std::strcmp(argv[i], "--analytics-id") == 0 && i + 1 < argc) {
             if (!core::parse_analytics_id(argv[++i], core::analytics_id_setting())) {
                 std::cerr << "bad value: --analytics-id " << argv[i]
@@ -3673,6 +3702,8 @@ int main(int argc, char** argv)
             c2pool::catalog::C_DGB, path);
         // Apply file-sourced (L1) values into the locals the node consumes.
         if (rc.file_set("web.port"))                 http_port = static_cast<uint16_t>(rc.get_u16("web.port").value_or(http_port));
+        if (rc.file_set("web.external_ip"))   // --external-ip
+            core::external_ip_setting() = rc.get_string("web.external_ip").value_or(core::external_ip_setting());
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
             core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
                                              core::analytics_id_setting());

@@ -46,7 +46,16 @@ if (BUILD_TESTING AND GTest_FOUND)
     # ratchet_step_at_best_test.cpp: the share-version ratchet steps only at the
     # node's best (one entry under the tracker guard; samples at job builds, best
     # changes and clean passes that dropped tails). Same folding rule.
-    add_executable(dgb_share_test share_test.cpp known_txs_retention_test.cpp broadcast_gate_test.cpp race913_lock_guard_test.cpp share_remove_owns_data_test.cpp sharechain_bootstrap_test.cpp restart_reorg_supersede_test.cpp legacy_addrme_self_probe_test.cpp mint_follows_autoratchet_test.cpp version_switch_floor_test.cpp self_connection_ban_test.cpp known_txs_evict_wiring_test.cpp listen_port_guard_test.cpp merged_payout_hash_memo_test.cpp remembered_txs_cap_test.cpp one_link_per_peer_test.cpp ingest_lock_discipline_test.cpp ratchet_step_at_best_test.cpp)
+    # raw_share_bytes_test.cpp: a share's received bytes follow the chain
+    # (kept for the adopted object only, relayed only once verified, dropped
+    # on refusal and on removal, each map limited by the clean cycle). Same
+    # folding rule.
+    # ingest_ownership_test.cpp: every share object the ingest path loads ends
+    # with one owner (the chain keeps what it adopts; the batch or the reply
+    # frees the rest). Same folding rule.
+    # share_late_end_test.cpp: a share's contents end where the share ends;
+    # load_share and the real shares/sharereply handlers refuse the bytes after it.
+    add_executable(dgb_share_test share_test.cpp known_txs_retention_test.cpp broadcast_gate_test.cpp race913_lock_guard_test.cpp share_remove_owns_data_test.cpp sharechain_bootstrap_test.cpp restart_reorg_supersede_test.cpp legacy_addrme_self_probe_test.cpp mint_follows_autoratchet_test.cpp version_switch_floor_test.cpp self_connection_ban_test.cpp known_txs_evict_wiring_test.cpp listen_port_guard_test.cpp merged_payout_hash_memo_test.cpp remembered_txs_cap_test.cpp one_link_per_peer_test.cpp ingest_lock_discipline_test.cpp ratchet_step_at_best_test.cpp raw_share_bytes_test.cpp ingest_ownership_test.cpp share_late_end_test.cpp)
     target_link_libraries(dgb_share_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb
@@ -167,8 +176,13 @@ if (BUILD_TESTING AND GTest_FOUND)
     # view is all or nothing (coin/utxo_accrual.hpp connect_and_flush) over a
     # real UTXOViewDB in a temp dir. It and mempool_ingest_test.cpp read
     # main_dgb.cpp (DGB_MAIN_SRC, source guard of the live wiring).
+    # mul_u64_compare_test.cpp: the exact a*b against c*d the mempool body
+    # uses, on both 128-bit types (native and the MSVC boost type).
+    # mempool_bounds_test.cpp: the Mempool's bounds (the relay entry's
+    # structural and size refusals, the byte and count caps, the unpriced set,
+    # the post-block step).
     add_executable(dgb_mempool_ingest_test mempool_ingest_test.cpp mempool_body_test.cpp tx_request_test.cpp
-                   utxo_connect_flush_test.cpp)
+                   utxo_connect_flush_test.cpp mul_u64_compare_test.cpp mempool_bounds_test.cpp)
     target_link_libraries(dgb_mempool_ingest_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb dgb_stratum
@@ -1294,13 +1308,20 @@ if (BUILD_TESTING AND GTest_FOUND)
     # inline 60%-by-WORK tail guard. Links the dgb OBJECT lib like
     # dgb_auto_ratchet_tail_guard_test (uint288 + share_tracker.hpp). MUST also
     # be in the build.yml --target allowlist (#143 NOT_BUILT trap).
-    add_executable(dgb_auto_ratchet_sim_test auto_ratchet_sim_test.cpp)
+    # auto_ratchet_origin_test.cpp: the #920 distinct-origin gate on
+    # VOTING -> ACTIVATED (auto_ratchet_origin.hpp), on a real testnet window.
+    add_executable(dgb_auto_ratchet_sim_test auto_ratchet_sim_test.cpp
+                   auto_ratchet_origin_test.cpp)
     target_link_libraries(dgb_auto_ratchet_sim_test PRIVATE
         GTest::gtest_main GTest::gtest
         core dgb
         c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage
         dgb_coin pool sharechain)
     gtest_add_tests(dgb_auto_ratchet_sim_test "" AUTO)
+    # The origin test pins that node.cpp's LevelDB reload stamps
+    # dgb::restored_share_origin() on the shares it restores.
+    target_compile_definitions(dgb_auto_ratchet_sim_test PRIVATE
+        DGB_NODE_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../node.cpp")
     # dgb_chain_walk_window_test: FENCED, additive KAT pinning the LOOKBEHIND
     # chain-walk WINDOW clamp in coin/chain_walk_window.hpp vs the
     # p2pool-dgb-scrypt oracle idiom actual = min(lookbehind, height) with the

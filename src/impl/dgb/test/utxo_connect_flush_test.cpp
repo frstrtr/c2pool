@@ -332,7 +332,7 @@ TEST(DgbUtxoConnectFlush, MainDgbConnectsThroughTheHelper)
     const auto call = s.find("connect_and_flush(");
     ASSERT_NE(call, std::string::npos);
     const auto ret = s.find("return;", call);
-    const auto tip = s.find("mempool.set_tip_height(height);", call);
+    const auto tip = s.find("mempool.on_block_connected(block, height, dgb_utxo_ptr);", call);
     const auto req = s.find("mempool_body_pub->request();", call);
     ASSERT_NE(ret, std::string::npos);
     ASSERT_NE(tip, std::string::npos);
