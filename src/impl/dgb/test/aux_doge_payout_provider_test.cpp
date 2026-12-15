@@ -48,6 +48,8 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include "ratchet_test_node.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -767,7 +769,7 @@ TEST(AuxPre36ParentKey, RuleOnMintsNoMergedCoinbaseInfo)
         const auto path = (dir / ("dgb-pre36-ratchet-" + std::string(state) + ".json")).string();
         {
             std::ofstream f(path);
-            f << "{\"state\":\"" << state << "\"}";
+            f << "{\"state\":\"" << state << "\",\"min_distinct_origins\":2}";
         }
         dgb::DgbVersionPolicy ratchet(true, path);
         EXPECT_EQ(ratchet.mint_version_peek(), mint) << state;
@@ -775,24 +777,24 @@ TEST(AuxPre36ParentKey, RuleOnMintsNoMergedCoinbaseInfo)
     }
 }
 
-// The peek is the version the node's last job minted; before the first job
-// (and after a call with no best share: the ratchet's bootstrap answer, an
-// ACTIVATED ratchet's V35), the ratchet's state.
+// The peek is the version the node's last step at a best minted; before the
+// first (and after a step with no best share: the ratchet's bootstrap answer,
+// an ACTIVATED ratchet's V35), the ratchet's state.
 TEST(AuxPre36ParentKey, MintPeekFollowsTheLastMint)
 {
     const auto dir = std::filesystem::temp_directory_path();
     dgb::ShareTracker empty;
     for (const auto& [state, before, after] :
          {std::tuple<const char*, int64_t, int64_t>{"activated", 36, 35}, {"confirmed", 36, 36}, {"voting", 35, 35}}) {
-        // `after`: what select returns with no best share.
+        // `after`: what a step returns with no best share.
         const auto path = (dir / ("dgb-pre36-peek-" + std::string(state) + ".json")).string();
         {
             std::ofstream f(path);
-            f << "{\"state\":\"" << state << "\"}";
+            f << "{\"state\":\"" << state << "\",\"min_distinct_origins\":2}";
         }
         dgb::DgbVersionPolicy policy(true, path);
         EXPECT_EQ(policy.mint_version_peek(), before) << state << " before the first job";
-        const auto [mint, vote] = policy.select(empty, uint256());
+        const auto [mint, vote] = dgb_test::step_with_best(policy, empty, uint256());
         EXPECT_EQ(mint, after) << state;
         EXPECT_EQ(policy.mint_version_peek(), before) << state << ": a call with no best share moved the peek";
         std::filesystem::remove(path);
@@ -802,7 +804,7 @@ TEST(AuxPre36ParentKey, MintPeekFollowsTheLastMint)
     const auto path = (dir / "dgb-pre36-peek-confirmed-full.json").string();
     {
         std::ofstream f(path);
-        f << "{\"state\":\"confirmed\"}";
+        f << "{\"state\":\"confirmed\",\"min_distinct_origins\":2}";
     }
     V35Chain full(35, std::vector<Bytes>{});
     const std::string addr = core::script_to_address(p2pkh(h160(0x41)), "", 0x1e, 0x3f);
@@ -810,7 +812,7 @@ TEST(AuxPre36ParentKey, MintPeekFollowsTheLastMint)
         full.add_v35_addr(35, addr);
     dgb::DgbVersionPolicy policy(true, path);
     EXPECT_EQ(policy.mint_version_peek(), 36) << "before the first job";
-    const auto [mint, vote] = policy.select(full.tracker, full.best);
+    const auto [mint, vote] = dgb_test::step_with_best(policy, full.tracker, full.best);
     EXPECT_EQ(mint, 35) << "a CONFIRMED ratchet on a vote-35 window";
     EXPECT_EQ(policy.mint_version_peek(), 35);
     std::filesystem::remove(path);

@@ -1252,18 +1252,76 @@ TEST(BtcCoinPeerPool, TransactionsAreFetchedOnceWithFallback)
     EXPECT_EQ(hx.pool->tracked_txs(), 0u);
     EXPECT_TRUE(c->hooks.fetch(txid, false));
 
-    // At the bound the oldest entry goes first.
+    // At the bound the oldest entry goes first. Each ask is answered (one
+    // peer has at most kCoinPoolTxInFlightMax in flight); an answered entry
+    // stays tracked.
     Harness cap;
     cap.pool->tick();
     handshake(cap, 1);
     FakePeer* p = handshaked_peers(cap).front();
-    for (uint32_t i = 0; i < kCoinPoolSeenTxMax; ++i)
-        ASSERT_TRUE(p->hooks.fetch(some_hash(1000 + i), false));
+    for (uint32_t i = 0; i < kCoinPoolSeenTxMax; ++i) {
+        const auto [t, id] = make_tx(1000 + i);
+        ASSERT_TRUE(p->hooks.fetch(id, false));
+        p->hooks.tx(t);
+    }
+    EXPECT_EQ(cap.forwarded_txs, int(kCoinPoolSeenTxMax));
     EXPECT_EQ(cap.pool->tracked_txs(), kCoinPoolSeenTxMax);
-    EXPECT_TRUE(p->hooks.fetch(some_hash(999), false));
+    EXPECT_TRUE(p->hooks.fetch(make_tx(999).second, false));
     EXPECT_EQ(cap.pool->tracked_txs(), kCoinPoolSeenTxMax);
-    EXPECT_FALSE(p->hooks.fetch(some_hash(1001), false));   // still tracked
-    EXPECT_TRUE(p->hooks.fetch(some_hash(1000), false));    // the oldest: evicted
+    EXPECT_FALSE(p->hooks.fetch(make_tx(1001).second, false));   // still tracked
+    EXPECT_TRUE(p->hooks.fetch(make_tx(1000).second, false));    // the oldest: evicted
+}
+
+// ── Transactions: at most kCoinPoolTxInFlightMax asks in flight per peer ────
+// The announcement past it is not asked; it is asked of that peer once one is
+// answered, or once an ask times out (kCoinPoolTxRetrySec). Generic: every
+// coin on the shared pool (BasicCoinPeerPool) runs this path.
+TEST(BtcCoinPeerPool, TxAsksInFlightPerPeerAreBounded)
+{
+    Harness hx;
+    hx.caught_up = true;
+    hx.pool->tick();
+    handshake(hx, 1);
+    FakePeer* a = handshaked_peers(hx).front();
+    const std::string a_key = a->key;
+
+    std::vector<std::pair<Transaction, uint256>> txs;
+    for (uint32_t i = 0; i < kCoinPoolTxInFlightMax + 2; ++i)
+        txs.push_back(make_tx(5000 + i));
+    for (size_t i = 0; i < kCoinPoolTxInFlightMax; ++i)
+        EXPECT_TRUE(a->hooks.fetch(txs[i].second, false)) << i;
+    // The 101st and 102nd: not asked, waiting.
+    EXPECT_FALSE(a->hooks.fetch(txs[kCoinPoolTxInFlightMax].second, false));
+    EXPECT_FALSE(a->hooks.fetch(txs[kCoinPoolTxInFlightMax + 1].second, false));
+    EXPECT_EQ(hx.pool->tx_asks_of(a_key), std::make_pair(kCoinPoolTxInFlightMax, size_t(2)));
+    EXPECT_TRUE(a->requested_txs.empty());
+
+    // One answered: the 101st is asked of it (by txid: no wtxidrelay).
+    a->hooks.tx(txs[0].first);
+    EXPECT_EQ(hx.forwarded_txs, 1);
+    ASSERT_EQ(a->requested_txs.size(), 1u);
+    EXPECT_EQ(a->requested_txs[0], txs[kCoinPoolTxInFlightMax].second);
+    EXPECT_EQ(hx.pool->tx_asks_of(a_key), std::make_pair(kCoinPoolTxInFlightMax, size_t(1)));
+    // Its answer is passed on (asked of it).
+    a->hooks.tx(txs[kCoinPoolTxInFlightMax].first);
+    EXPECT_EQ(hx.forwarded_txs, 2);
+    ASSERT_EQ(a->requested_txs.size(), 2u);
+    EXPECT_EQ(a->requested_txs[1], txs[kCoinPoolTxInFlightMax + 1].second);
+
+    // The asks time out: none in flight after kCoinPoolTxRetrySec.
+    hx.advance(kCoinPoolTxRetrySec);
+    hx.pool->tick();
+    EXPECT_EQ(hx.pool->tx_asks_of(a_key), std::make_pair(size_t(0), size_t(0)));
+    auto rows = hx.pool->rows();
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].tx_delivered, 2u);
+    EXPECT_GT(rows[0].tx_delivered_bytes, 0u);
+    EXPECT_EQ(rows[0].tx_asks_in_flight, 0u);
+
+    // Past kCoinPoolTxDeferredMax waiting, one more is not kept.
+    for (uint32_t i = 0; i < kCoinPoolTxInFlightMax + kCoinPoolTxDeferredMax + 1; ++i)
+        a->hooks.fetch(make_tx(100'000 + i).second, false);
+    EXPECT_EQ(hx.pool->tx_asks_of(a_key), std::make_pair(kCoinPoolTxInFlightMax, kCoinPoolTxDeferredMax));
 }
 
 // ── A won block goes to every connected pooled peer ────────────────────────

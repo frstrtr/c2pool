@@ -1,3 +1,5 @@
 
 # GitHub/`git archive` source archives: substitute the release tag (no .git in an archive).
 cmake/version-archive.txt export-subst
+# Vendored upstream sources: no end-of-line conversion, so the bytes match MANIFEST.
+src/impl/ltc/third_party/secp256k1-zkp/upstream/** -text

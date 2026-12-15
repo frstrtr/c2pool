@@ -70,6 +70,7 @@
 #include "seed_tier.hpp"        // SeedTier (Option-A embedded peer discovery ladder)
 #include "chain_seeds.hpp"      // bch_dns_seeds / bch_fixed_seeds (tier 1 + 2 data)
 #include "coin_peer_manager.hpp" // BchCoinPeerManager (--coin-p2p-discover: scored/diverse CoinAddrMan bank)
+#include "coin_peer_pool_p2p.hpp" // the coin peer pool (enable_coin_pool)
 #include "abla_backfill.hpp"    // AblaBackfill (rate-limited anchor -> tip body catch-up)
 #include "header_ibd.hpp"       // headers_caught_up (header IBD over)
 
@@ -82,6 +83,7 @@
 #include <nlohmann/json.hpp> // ABLA cursor file
 
 #include <algorithm>
+#include <future>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
@@ -170,6 +172,19 @@ public:
     /// pending one. Safe to call more than once and safe to call before run().
     void stop() {
         m_running = false;
+        std::vector<std::future<void>> submits;
+        {
+            std::lock_guard<std::mutex> lock(m_rpc_submits_mu);
+            submits.swap(m_rpc_submits);
+        }
+        for (auto& f : submits)   // the submitblock workers end first
+            if (f.valid())
+                f.wait();
+        if (m_pool_timer)
+            m_pool_timer->stop();
+        if (m_pin_timer)
+            m_pin_timer->stop();
+        m_coin_pool.reset();   // every slot dropped
         if (m_emergency_timer)
             m_emergency_timer->stop();
         if (m_backfill_timer)
@@ -188,6 +203,39 @@ public:
     /// unchanged, and the manager is never constructed. Reward-safe: peer
     /// discovery + usage only, no coinbase/PPLNS/payee surface.
     void enable_coin_p2p_discover() { m_coin_p2p_discover = true; }
+
+    /// Coin-network peer pool (call before run()): up to kCoinPoolTargetPeers
+    /// outbound coin peers instead of one. The configured --peer is a pin,
+    /// dialed first and kept; the peer manager (DNS/fixed/HTTP seeds, and
+    /// BCHN getpeerinfo when an RPC is configured) supplies the rest. With
+    /// `exclusive` only the pin is dialed.
+    /// Pool size: POOL_TARGET_PEERS by default (the found-block broadcast set),
+    /// never below POOL_MIN_PEERS.
+    static constexpr size_t POOL_TARGET_PEERS = 20;
+    static constexpr size_t POOL_MIN_PEERS = 5;
+    void set_coin_pool_target(size_t n) { m_pool_target = std::max(n, POOL_MIN_PEERS); }
+    void enable_coin_pool(bool exclusive = false) {
+        m_pool_mode = true;
+        m_pool_exclusive = exclusive;
+        if (!exclusive)
+            m_coin_p2p_discover = true;
+    }
+    bool coin_pool_enabled() const { return m_pool_mode; }
+    /// The peer manager (discovery) is built at run().
+    bool coin_p2p_discover_armed() const { return m_coin_p2p_discover; }
+    CoinPeerPool* coin_pool() { return m_coin_pool.get(); }
+    /// Tests: the pool's dial and candidates (before the pool starts).
+    void set_coin_pool_dial(std::function<std::unique_ptr<PoolPeer>(const NetService&, PoolPeerHooks)> f) {
+        m_pool_dial_override = std::move(f);
+    }
+    void set_coin_pool_candidates(std::function<std::vector<PeerEndpoint>(const std::set<std::string>&)> f) {
+        m_pool_candidates_override = std::move(f);
+    }
+    /// Tests: the pool poll's peer-height step, now.
+    void publish_coin_pool_peer_tip() {
+        if (m_coin_pool)
+            publish_pool_peer_tip();
+    }
 
     /// The scored/diverse CoinAddrMan peer manager, or null when
     /// --coin-p2p-discover was not armed. Surfaced so the pool entrypoint can
@@ -228,7 +276,7 @@ public:
     /// p2pool-merged-v36 surface: NONE -- local mempool population only.
     std::size_t sync_mempool_from_rpc() {
         auto* r = m_node.rpc();
-        if (!r) return 0;             // pure embedded-P2P deploy -> no RPC fill
+        if (!r || !r->configured()) return 0;   // no --rpc-conf -> no RPC fill
         std::size_t added = 0;
         try {
             auto wd = r->getwork();   // GBT-derived; m_txs unpacked, witness-free
@@ -357,14 +405,17 @@ public:
     /// the backfill timer fetches the rest between the ABLA cursor and the tip.
     void bind_body_policy() {
         auto* p2p = m_node.p2p();
-        if (!p2p)
+        if (!p2p && !m_coin_pool)
             return;
-        p2p->set_body_filter([this](const uint256& h) { return wants_tip_body(h); });
+        if (p2p)
+            p2p->set_body_filter([this](const uint256& h) { return wants_tip_body(h); });
         m_backfill.reset();   // a new transport: earlier requests died with the old window
+        m_pool_backfill_asked.clear();
         if (!m_backfill_sub) {
             std::weak_ptr<char> alive = m_alive;
             m_backfill_sub = m_node.full_block.subscribe([this, alive](const BlockType& b) {
                 const uint256 h = block_hash(static_cast<const BlockHeaderType&>(b));
+                m_pool_backfill_asked.erase(h);
                 if (!m_backfill.is_outstanding(h))
                     return;   // not a backfill body (tip-follow, inv, reorg re-request)
                 m_backfill.on_body(h, static_cast<uint64_t>(pack(b).size()));
@@ -415,7 +466,11 @@ public:
         return m_backfill.plan(now, caught_up, m_chain.height(),
                                m_abla.tracker().cursor_height(),
                                [this](uint32_t h) { return m_abla.feed().has_pending(h); },
-                               [p2p](const uint256& h) { return p2p && p2p->is_block_pending(h); });
+                               [this, p2p](const uint256& h) {
+                                   if (m_coin_pool)
+                                       return m_pool_backfill_asked.count(h) > 0;
+                                   return p2p && p2p->is_block_pending(h);
+                               });
     }
 
     /// The top heights (within MAX_HEADERS_BEHIND of the tip) above the cursor
@@ -454,7 +509,9 @@ public:
                          << t->height << " (no anchor record for this network).";
             }
         }
-        if (p2p && p2p->is_handshake_complete())
+        if (m_coin_pool)
+            pool_backfill_round(now, caught_up);
+        else if (p2p && p2p->is_handshake_complete())
             backfill_round(now, caught_up, p2p->peer_services());
         log_backfill_progress(now);
         save_abla_cursor(/*force=*/false);
@@ -481,6 +538,53 @@ public:
             m_backfill.on_requested(h, e->block_hash);
         }
         p2p->request_backfill_bodies(hashes);
+    }
+
+    /// A NODE_NETWORK_LIMITED peer serves the last 288 blocks (BIP159). A
+    /// body deeper than that below the header tip is asked only of a peer
+    /// that serves the whole chain (NODE_NETWORK); the others of any peer.
+    static constexpr uint32_t LIMITED_PEER_BLOCKS = 288;
+    void pool_fetch_bodies(const std::vector<uint256>& hashes) {
+        if (!m_coin_pool || hashes.empty())
+            return;
+        const auto tip = m_chain.tip();
+        const uint32_t tip_height = tip ? tip->height : 0;
+        std::vector<uint256> recent, deep;
+        for (const auto& h : hashes) {
+            const auto e = m_chain.get_header(h);
+            (e && e->height + LIMITED_PEER_BLOCKS < tip_height ? deep : recent).push_back(h);
+        }
+        if (!recent.empty())
+            m_coin_pool->fetch_bodies(recent);
+        if (!deep.empty())
+            m_coin_pool->fetch_bodies(deep, [](const btc::coin::PoolPeer& p) {
+                return (p.services() & NODE_NETWORK) != 0;
+            });
+    }
+
+    /// Pool mode: the top bodies not yet held, then the next backfill bodies,
+    /// are asked through the pool (fetch_bodies: tracked, re-asked of another
+    /// peer, delivered through full_block). A backfill body counts as in
+    /// flight for POOL_BACKFILL_ASK_MS after its ask.
+    static constexpr uint64_t POOL_BACKFILL_ASK_MS = 90000;
+    void pool_backfill_round(uint64_t now, bool caught_up) {
+        if (!m_coin_pool || m_coin_pool->live_count() == 0)
+            return;
+        if (caught_up && m_chain.is_synced())
+            pool_fetch_bodies(tip_sweep());
+        for (auto it = m_pool_backfill_asked.begin(); it != m_pool_backfill_asked.end();)
+            it = now - it->second >= POOL_BACKFILL_ASK_MS ? m_pool_backfill_asked.erase(it)
+                                                          : std::next(it);
+        std::vector<uint256> hashes;
+        for (uint32_t h : backfill_plan(now, caught_up)) {
+            const auto e = m_chain.get_header_by_height(h);
+            if (!e)
+                continue;
+            hashes.push_back(e->block_hash);
+            m_backfill.on_requested(h, e->block_hash);
+            m_pool_backfill_asked[e->block_hash] = now;
+        }
+        pool_fetch_bodies(hashes);
     }
 
     /// Unix-epoch-independent monotonic milliseconds (the backfill bucket clock).
@@ -647,7 +751,19 @@ public:
         // m_coin_node guard above makes this run exactly once).
         m_connector.set_block_requester(
             [this](const std::vector<uint256>& hashes) {
-                if (auto* p2p = m_node.p2p())
+                if (m_coin_pool) {
+                    // Called from inside a full_block delivery: the pool is
+                    // asked after that delivery returns.
+                    if (!m_context) {
+                        pool_fetch_bodies(hashes);
+                        return;
+                    }
+                    std::weak_ptr<char> alive = m_alive;
+                    boost::asio::post(*m_context, [this, alive, hashes]() {
+                        if (alive.lock() && m_coin_pool)
+                            pool_fetch_bodies(hashes);
+                    });
+                } else if (auto* p2p = m_node.p2p())
                     p2p->request_block_downloads(hashes);
             });
         m_connector.attach(m_node);
@@ -689,6 +805,8 @@ public:
     /// p2pool-merged-v36 surface: NONE (transport wiring only -- no PoW/share/
     /// coinbase/PPLNS/WorkData-shape change).
     bool maybe_start_p2p() {
+        if (m_pool_mode)
+            return start_coin_pool();
         const auto& peer = m_config->coin()->m_p2p.address;
         if (peer.port() == 0) {
             // --coin-p2p-discover (BCH FIX-2): the scored/group-diverse
@@ -965,6 +1083,8 @@ public:
     BlockBroadcast broadcast_won_block(const std::vector<unsigned char>& block_bytes,
                                        const std::string& block_hex)
     {
+        if (m_coin_pool)
+            return broadcast_won_block_pool(block_bytes, block_hex);
         // Each leg is independently guarded via guarded_dual_broadcast so a
         // throwing embedded-P2P relay can never propagate out and skip the
         // always-fire submitblock fallback (silent won-block drop + runtime
@@ -1011,6 +1131,106 @@ public:
         return r;
     }
 
+    /// Pool mode: BCHN submitblock starts on its own worker, then the block is
+    /// written to every handshaked pool peer; neither leg waits on the other.
+    /// The pool is used on the io_context thread only: called from another
+    /// thread (the share tracker's think pool), the pool leg is posted there
+    /// and the result reports the live peers it was handed to. The submitblock
+    /// ack is logged when it returns.
+    BlockBroadcast broadcast_won_block_pool(const std::vector<unsigned char>& block_bytes,
+                                            const std::string& block_hex)
+    {
+        BlockBroadcast r;
+        const bool have_rpc = static_cast<bool>(m_won_block_rpc_submit)
+                              || (m_coin_node && m_coin_node->has_rpc());
+        // The pool leg first: written now on the io thread, or posted there.
+        if (!m_context || m_context->get_executor().running_in_this_thread()) {
+            r.p2p_peers = relay_won_block(block_bytes);
+        } else {
+            std::weak_ptr<char> alive = m_alive;
+            boost::asio::post(*m_context, [this, alive, bytes = block_bytes]() {
+                if (alive.lock())
+                    relay_won_block(bytes);
+            });
+            r.p2p_peers = m_coin_pool->live_count();
+        }
+        // Then the submitblock leg on its own thread; a launch that fails is
+        // logged and counted, the pool leg already went.
+        if (have_rpc)
+            r.rpc_dispatched = submit_block_async(block_hex);
+        r.p2p_sent = r.p2p_peers > 0;
+        r.landed_first = r.p2p_sent ? "p2p" : (have_rpc ? "rpc" : "none");
+        if (!have_rpc && !r.p2p_sent)
+            LOG_ERROR << "[EMB-BCH] won-block had NEITHER a pool peer nor a BCHN-RPC -- block NOT relayed!";
+        return r;
+    }
+
+    /// The pool leg (io_context thread): the block to every handshaked peer.
+    size_t relay_won_block(const std::vector<unsigned char>& block_bytes)
+    {
+        if (!m_coin_pool)
+            return 0;
+        size_t n = 0;
+        try {
+            n = m_coin_pool->broadcast_block(block_bytes);
+        } catch (const std::exception& e) {
+            LOG_ERROR << "[EMB-BCH] won-block pool broadcast threw: " << e.what();
+        }
+        if (n == 0)
+            LOG_ERROR << "[EMB-BCH] won-block reached NO pool peer (" << block_bytes.size()
+                      << " bytes); only the submitblock leg carries it.";
+        else
+            LOG_INFO << "[EMB-BCH] won-block written to " << n << " pool peer(s).";
+        return n;
+    }
+
+    /// Tests: the submitblock leg (instead of the coin node's BCHN-RPC).
+    void set_won_block_rpc_submit(std::function<bool(const std::string&)> fn) {
+        m_won_block_rpc_submit = std::move(fn);
+    }
+
+    /// Tests: how the submitblock thread is started (default std::async).
+    using RpcLauncher = std::function<std::future<void>(std::function<void()>)>;
+    void set_rpc_launcher(RpcLauncher f) { m_rpc_launcher = std::move(f); }
+    /// submitblock threads that could not be started.
+    uint64_t rpc_launch_failures() const { return m_rpc_launch_failures.load(); }
+
+    /// submitblock on its own worker thread (joined by stop()). Any thread.
+    /// False: the thread could not be started (logged, counted).
+    bool submit_block_async(const std::string& block_hex) {
+        std::lock_guard<std::mutex> lock(m_rpc_submits_mu);
+        m_rpc_submits.erase(std::remove_if(m_rpc_submits.begin(), m_rpc_submits.end(),
+                                           [](std::future<void>& f) {
+                                               return f.wait_for(std::chrono::seconds(0))
+                                                      == std::future_status::ready;
+                                           }),
+                            m_rpc_submits.end());
+        std::function<void()> job = [this, block_hex]() {
+            try {
+                const bool ok = m_won_block_rpc_submit
+                                    ? m_won_block_rpc_submit(block_hex)
+                                    : m_coin_node->submit_block_hex(block_hex, /*ignore_failure=*/true);
+                if (ok)
+                    LOG_INFO << "[EMB-BCH] won-block submitblock ok/duplicate.";
+                else
+                    LOG_ERROR << "[EMB-BCH] won-block submitblock NO-ACK -- the external daemon "
+                                 "did not confirm the block down this path.";
+            } catch (const std::exception& e) {
+                LOG_ERROR << "[EMB-BCH] won-block submitblock threw: " << e.what();
+            }
+        };
+        try {
+            m_rpc_submits.push_back(m_rpc_launcher ? m_rpc_launcher(std::move(job))
+                                                   : std::async(std::launch::async, std::move(job)));
+            return true;
+        } catch (const std::exception& e) {
+            ++m_rpc_launch_failures;
+            LOG_ERROR << "[EMB-BCH] won-block submitblock thread not started: " << e.what()
+                      << " (the pool leg carries the block)";
+            return false;
+        }
+    }
+
     /// Read-only routing decision mirroring broadcast_won_block's sink-selection
     /// guards WITHOUT transmitting: reports which leg a won block WOULD take
     /// given the currently-armed sinks -- "p2p" once the embedded P2P transport
@@ -1021,6 +1241,7 @@ public:
     /// broadcast_won_block exactly: embedded P2P is PRIMARY (checked first), the
     /// external BCHN-RPC submitblock is the FALLBACK.
     const char* broadcast_route() {
+        if (m_coin_pool && m_coin_pool->live_count() > 0) return "p2p";
         if (m_node.has_p2p()) return "p2p";
         if (m_coin_node && m_coin_node->has_rpc()) return "rpc";
         return "none";
@@ -1038,6 +1259,12 @@ public:
     /// The coin peer the embedded transport is connected to (handshake
     /// complete), or nullopt while dialing / disconnected / RPC-only.
     std::optional<NetService> connected_peer() {
+        if (m_coin_pool) {
+            const auto rows = m_coin_pool->rows();
+            if (rows.empty())
+                return std::nullopt;
+            return parse_host_port(rows.front().addr, coin_p2p_port());
+        }
         auto* p2p = m_node.p2p();
         if (!p2p || !p2p->is_handshake_complete())
             return std::nullopt;
@@ -1058,7 +1285,7 @@ public:
             {"sync_pct", (peer_tip > 0 ? 100.0 * synced / peer_tip : 0.0)},
             // single-peer embedded transport: 1 only once its handshake is
             // complete (a transport object that is still dialing is 0)
-            {"embedded_peers", connected_peer() ? 1 : 0},
+            {"embedded_peers", m_coin_pool ? m_coin_pool->live_count() : (connected_peer() ? 1u : 0u)},
             {"broadcast_route", broadcast_route()},
         };
     }
@@ -1075,6 +1302,15 @@ public:
         const uint32_t hh = ibd_synced_height();
         uint32_t th = m_chain.peer_tip_height();
         nlohmann::json peers = nlohmann::json::array();
+        if (m_coin_pool) {
+            auto rows = btc::coin::coin_peer_rows(m_coin_pool->rows(), {});
+            th = std::max(th, rows.max_start_height);
+            nlohmann::json s = nlohmann::json::object();
+            s["header_height"] = hh;
+            s["target_height"] = th;
+            s["peers"] = std::move(rows.peers);
+            return s;
+        }
         auto* p2p = m_node.p2p();
         if (p2p != nullptr && p2p->peer_version() > 0) {
             const uint32_t sh = p2p->peer_start_height();
@@ -1165,10 +1401,170 @@ private:
         m_peer_mgr->set_dns_seeds(bch_dns_seeds(testnet));
         m_peer_mgr->set_fixed_seeds(bch_fixed_seeds(testnet));
         m_peer_mgr->set_http_peer_seeds({{"voidbind.com", 8080}});
+        if (m_node.rpc()) {
+            // BCHN's own peers (getpeerinfo over the configured RPC).
+            m_peer_mgr->set_getpeerinfo_fn([this]() {
+                std::vector<NetService> out;
+                auto* r = m_node.rpc();
+                if (!r || !r->configured())
+                    return out;   // no --rpc-conf: nothing to ask
+                const auto peers = r->getpeerinfo();
+                if (!peers.is_array())
+                    return out;
+                for (const auto& p : peers) {
+                    if (!p.is_object() || !p.contains("addr") || !p["addr"].is_string())
+                        continue;
+                    if (p.value("inbound", false))
+                        continue;
+                    if (auto ns = parse_host_port(p.value("addr", std::string()), coin_p2p_port()))
+                        out.push_back(*ns);
+                }
+                return out;
+            });
+        }
         m_peer_mgr->start();
         LOG_INFO << "[EMB-BCH] --coin-p2p-discover ARMED: CoinAddrMan peer manager"
                  << " started (port=" << coin_p2p_port() << ", "
                  << m_peer_mgr->peer_count() << " peers known).";
+    }
+
+    /// The coin peer pool (enable_coin_pool): headers, block bodies and
+    /// transactions from every pooled peer through the coin node's existing
+    /// events (new_headers -> HeaderChain, full_block -> ABLA feed and block
+    /// connector, new_block, new_tx), a 3 s poll on the io_context.
+    bool start_coin_pool() {
+        if (!m_context)
+            return false;
+        BchPoolWiring<config_t> w;
+        w.ioc = m_context;
+        w.config = m_config;
+        w.chain = &m_chain;
+        const auto& peer = m_config->coin()->m_p2p.address;
+        m_pool_pins = std::make_shared<std::vector<NetService>>();
+        bool pin_resolves = false;
+        if (peer.port() != 0) {
+            if (PeerEndpoint::from(peer))
+                m_pool_pins->push_back(peer);
+            else
+                pin_resolves = true;   // a hostname: resolved below, then dialed
+        }
+        w.pin_source = [pins = m_pool_pins]() { return *pins; };
+        w.exclusive = m_pool_exclusive;
+        if (m_peer_mgr) {
+            w.manager = [this](const std::set<std::string>& exclude) {
+                return m_peer_mgr->get_peers_to_connect(exclude);
+            };
+            w.dialing = [this](const std::string& k) { m_peer_mgr->notify_dialing(k); };
+            w.connected = [this](const std::string& k) { m_peer_mgr->notify_connected(k); };
+            w.disconnected = [this](const std::string& k) { m_peer_mgr->notify_disconnected(k); };
+            w.dial_failed = [this](const std::string& k) { m_peer_mgr->notify_dial_failed(k); };
+        }
+        w.on_headers = [this](const std::vector<BlockHeaderType>& hs) { m_node.new_headers.happened(hs); };
+        w.on_block_announced = [this](const uint256& h) { m_node.new_block.happened(h); };
+        w.on_tx = [this](const Transaction& tx) { m_node.new_tx.happened(tx); };
+        // Every delivered body (a body asked for again included) feeds the
+        // coin node's full_block: ABLA feed, block connector, mempool cleanup.
+        w.on_body_in_order = [this](const BlockType& b) { m_node.full_block.happened(b); };
+        if (m_peer_mgr) {
+            w.configure = [this](p2p::NodeP2P<config_t>& d) {
+                d.enable_getaddr_on_handshake();
+                // The announcing peer is the addresses' source.
+                d.set_addr_callback([this, drv = &d](const std::vector<NetService>& addrs) {
+                    bank_gossip(*m_peer_mgr, addrs, drv->target_address());
+                });
+            };
+        }
+        auto host = make_pool_host(std::move(w));
+        if (m_pool_dial_override)
+            host.dial = m_pool_dial_override;
+        if (m_pool_candidates_override)
+            host.candidates = m_pool_candidates_override;
+        m_coin_pool = std::make_unique<CoinPeerPool>(std::move(host), m_pool_target, "[BCH]");
+        if (pin_resolves)
+            start_pin_resolution(peer);
+        m_coin_pool->tick();   // the first dials now
+        m_pool_timer = std::make_unique<core::Timer>(m_context, /*repeat=*/true);
+        m_pool_timer->start(btc::coin::kCoinPoolPollSec, [this]() {
+            if (m_running && m_coin_pool) {
+                m_coin_pool->poll();
+                publish_pool_peer_tip();
+            }
+        });
+        bind_body_policy();
+        LOG_INFO << "[EMB-BCH] coin peer pool: target " << m_pool_target
+                 << " peers" << (m_pool_exclusive ? " (exclusive: pins only)" : "")
+                 << ", " << (peer.port() != 0 ? "pin " + peer.to_string() : std::string("no pin"))
+                 << (pin_resolves ? " (resolving)" : "");
+        return true;
+    }
+
+    /// A hostname --peer: resolved on the io_context (IPv4 first), retried
+    /// every PIN_RETRY_SEC until it resolves, refreshed every
+    /// PIN_REFRESH_SEC. The pool dials the resolved addresses as pins.
+    static constexpr int PIN_RETRY_SEC = 30;
+    static constexpr int PIN_REFRESH_SEC = 600;
+    void start_pin_resolution(const NetService& peer) {
+        resolve_pin(peer);
+        m_pin_timer = std::make_unique<core::Timer>(m_context, /*repeat=*/true);
+        m_pin_timer->start(PIN_RETRY_SEC, [this, peer]() {
+            const auto t = std::chrono::steady_clock::now();
+            if (m_pool_pins->empty() || t - m_pin_resolved_at >= std::chrono::seconds(PIN_REFRESH_SEC))
+                resolve_pin(peer);
+        });
+    }
+
+    void resolve_pin(const NetService& peer) {
+        auto resolver = std::make_shared<boost::asio::ip::tcp::resolver>(*m_context);
+        std::weak_ptr<char> alive = m_alive;
+        resolver->async_resolve(peer.address(), std::to_string(peer.port()),
+            [this, alive, resolver, peer](const boost::system::error_code& ec,
+                                          boost::asio::ip::tcp::resolver::results_type results) {
+                if (!alive.lock() || !m_pool_pins)
+                    return;
+                std::vector<NetService> v4, v6;
+                if (!ec)
+                    for (const auto& e : results) {
+                        const auto a = e.endpoint().address();
+                        NetService ns(a.to_string(), peer.port());
+                        if (!PeerEndpoint::from(ns))
+                            continue;
+                        auto& out = a.is_v4() ? v4 : v6;
+                        if (std::find_if(out.begin(), out.end(), [&](const NetService& x) {
+                                return x.to_string() == ns.to_string();
+                            }) == out.end())
+                            out.push_back(ns);
+                    }
+                v4.insert(v4.end(), v6.begin(), v6.end());
+                if (v4.empty()) {
+                    LOG_WARNING << "[EMB-BCH] coin peer pool: pin " << peer.to_string()
+                                << " did not resolve" << (ec ? " (" + ec.message() + ")" : std::string())
+                                << "; retry in " << PIN_RETRY_SEC << " s";
+                    return;
+                }
+                m_pin_resolved_at = std::chrono::steady_clock::now();
+                std::string list;
+                for (const auto& ns : v4)
+                    list += (list.empty() ? "" : ", ") + ns.to_string();
+                if (list != m_pin_list) {   // logged when it changes
+                    LOG_INFO << "[EMB-BCH] coin peer pool: pin " << peer.to_string() << " -> " << list;
+                    m_pin_list = list;
+                }
+                *m_pool_pins = std::move(v4);
+            });
+    }
+
+    /// The median version height of the pooled peers feeds the header chain's
+    /// peer height (display and the bounded caught-up rule).
+    void publish_pool_peer_tip() {
+        std::vector<uint32_t> heights;
+        for (const auto& r : m_coin_pool->rows())
+            if (r.start_height > 0)
+                heights.push_back(r.start_height);
+        if (heights.empty())
+            return;
+        // The median: one peer's claim alone does not move it.
+        std::sort(heights.begin(), heights.end());
+        m_chain.set_peer_tip_height(heights[(heights.size() - 1) / 2]);
     }
 
     /// Dial a discovery-resolved candidate through the SAME transport arm the
@@ -1226,14 +1622,18 @@ private:
     /// scorer. getaddr-on-handshake is armed so the bank grows from every peer.
     void dial_managed(const NetService& dial) {
         m_current_dial = dial;
+        m_peer_mgr->notify_dialing(dial.to_string());
         start_discovered_p2p(dial);   // start_p2p + locator provider + auto-getheaders
         if (auto* p2p = m_node.p2p()) {
             p2p->enable_getaddr_on_handshake();
             p2p->set_next_target_provider(
                 [this]() { return next_managed_target(); });
             p2p->set_peer_connected_callback([this]() {
-                m_peer_mgr->notify_connected(m_current_dial.to_string());
                 clear_emergency_state();   // spec 2.3 recovery: reset backoff
+            });
+            // Success is a completed handshake, not a TCP connect.
+            p2p->set_on_handshake([this]() {
+                m_peer_mgr->notify_connected(m_current_dial.to_string());
             });
             p2p->set_addr_callback([this](const std::vector<NetService>& addrs) {
                 for (auto& a : addrs)
@@ -1268,6 +1668,7 @@ private:
             return std::nullopt;
         }
         m_current_dial = plan.front().to_net_service();
+        m_peer_mgr->notify_dialing(m_current_dial.to_string());
         return m_current_dial;
     }
 
@@ -1365,6 +1766,12 @@ private:
     // Built in run() once m_node.rpc() is live; binds raw ptrs to m_embedded
     // (primary) + m_node's NodeRPC (fallback), both outlive it (daemon-owned).
     std::unique_ptr<CoinNode> m_coin_node;
+    // Pool-mode submitblock workers (destroyed, i.e. joined, before m_coin_node).
+    std::function<bool(const std::string&)> m_won_block_rpc_submit;   // tests
+    std::mutex                              m_rpc_submits_mu;   // the think and io threads
+    RpcLauncher                             m_rpc_launcher;     // tests
+    std::atomic<uint64_t>                   m_rpc_launch_failures{0};
+    std::vector<std::future<void>>          m_rpc_submits;
     // Option-A embedded peer-discovery ladder (DNS -> fixed -> HTTP tier-3).
     // Populated by configure_seed_tier() in run(); consulted by maybe_start_p2p()
     // ONLY when no explicit peer is configured (should_run_ladder gate).
@@ -1390,6 +1797,20 @@ private:
     // ctor takes *m_context) and reward-safe (peer discovery + usage only).
     bool                                m_coin_p2p_discover = false;
     std::unique_ptr<BchCoinPeerManager> m_peer_mgr;
+    // Coin peer pool (enable_coin_pool): declared after m_peer_mgr (its host
+    // calls into the manager) and before m_backfill (stop() resets it first).
+    bool                                m_pool_mode = false;
+    bool                                m_pool_exclusive = false;
+    size_t                              m_pool_target = POOL_TARGET_PEERS;
+    std::unique_ptr<CoinPeerPool>       m_coin_pool;
+    std::unique_ptr<core::Timer>        m_pool_timer;
+    std::shared_ptr<std::vector<NetService>> m_pool_pins;   // the pins the pool dials (io thread)
+    std::unique_ptr<core::Timer>        m_pin_timer;          // hostname pin resolution
+    std::chrono::steady_clock::time_point m_pin_resolved_at{};
+    std::string                         m_pin_list;           // the resolved pins, as logged
+    std::map<uint256, uint64_t>         m_pool_backfill_asked;   // backfill body -> asked at (ms)
+    std::function<std::unique_ptr<PoolPeer>(const NetService&, PoolPeerHooks)> m_pool_dial_override;
+    std::function<std::vector<PeerEndpoint>(const std::set<std::string>&)> m_pool_candidates_override;
     // Last target dialed on the managed-discovery arm: the SSOT the connect /
     // addr / peer-lost callbacks key notify_connected/add_discovered_peer against
     // (kept in lock-step with NodeP2P::m_target_addr via next_managed_target()).

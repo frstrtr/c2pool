@@ -27,6 +27,15 @@ namespace core {
 // is nullopt and the host keeps the pre-colon portion (single-colon case) or
 // the whole literal (bare-v6 case). Never throws; callers apply their own
 // default/override when port is nullopt.
+//
+// Oracle: Bitcoin Core v32.1 SplitHostPort (src/util/strencodings.cpp:71-95),
+// vectors netbase_splithost (src/test/netbase_tests.cpp:93-127). The port is
+// split off only after "]" or when the input has exactly one colon; an
+// unbracketed input with two or more colons is a host with no port. Same host
+// and port on every vector Core accepts. On a vector Core rejects (port 0,
+// empty, non-digit or > 65535) the port is nullopt here too; Core returns the
+// input unsplit as the host, this helper returns the text before the
+// separating colon (brackets stripped).
 struct HostPort
 {
     std::string           host;   // brackets stripped for [v6] forms
