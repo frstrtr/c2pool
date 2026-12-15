@@ -33,6 +33,7 @@
 #include <impl/dash/coin/governance_store.hpp>   // GovernanceStore (daemonless superblock)
 #include <impl/dash/coin/govsync_status.hpp>     // GovSyncStatus (R5 completeness determination)
 #include <impl/dash/coin/governance_object.hpp>  // parse_superblock_trigger, govvote_signature_hash
+#include <impl/dash/coin/trigger_rate_check.hpp> // TriggerRateLimiter (per-masternode trigger rate)
 #include <impl/dash/coin/superblock.hpp>         // resolve_superblock_payments (tri-state verdict, R6/C5 cross-check)
 #include <impl/dash/coin/deployment_status.hpp>  // V24State (R6 v24-strict payment matching)
 #include <impl/dash/coin/vendor/masternode_payments.hpp> // C5: GetBlockTxOutsForPayee (MN-derived block value)
@@ -188,10 +189,15 @@ public:
     /// `min_quorum` is chainparams nGovernanceMinQuorum for the funding
     /// threshold (DASH_GOV_MIN_QUORUM_MAINNET / _TESTNET). Until this is set,
     /// min_quorum stays 0 => governance_funding_threshold() yields 0 => the
-    /// tally can never trigger (fail closed).
-    void set_gov_params(bool testnet, int min_quorum) {
+    /// tally can never trigger (fail closed). `testnet` / `regtest` also select
+    /// the network's superblock start block and cycle for trigger height
+    /// admission (dash_superblock_start_block / dash_superblock_cycle; DASH
+    /// rides the testnet identity for --regtest, so regtest is passed apart).
+    void set_gov_params(bool testnet, int min_quorum, bool regtest = false) {
         m_gov_testnet = testnet;
         m_gov_min_quorum = min_quorum;
+        m_gov_sb_start_block = dash_superblock_start_block(testnet, regtest);
+        m_gov_sb_cycle = dash_superblock_cycle(testnet, regtest);
         reseed_funding_threshold();
     }
 
@@ -327,9 +333,10 @@ public:
     // Models dashcore CMasternodeSync's governance-phase completion (peer
     // coverage + time-quiescence) — the "is governance synced" gate the
     // NodeCoinState superblock guard consults via set_superblock_sync_complete_fn.
-    // Fed from the SAME reception path as the GovernanceStore (on_govobject /
-    // on_govvote re-arm quiescence) plus note_govsync_requested from the govsync
-    // send site. gov_sync_complete() is the production predicate main_dash wires.
+    // Fed from the SAME reception path as the GovernanceStore (a trigger stored
+    // or a vote the store kept re-arms quiescence) plus note_govsync_requested
+    // from the govsync send site and the first note_govsync_answered after
+    // it. gov_sync_complete() is the production predicate main_dash wires.
 
     /// Completeness tunables (main_dash sets these from the deployment; a
     /// single-peer deployment leaves min_peers unmet => permanently INCOMPLETE
@@ -440,6 +447,7 @@ public:
         std::vector<uint8_t> vch_sig;
         uint256              sig_hash;           // govobject_signature_hash
         std::string          peer_key;           // delivering session
+        int64_t              time{0};            // nTime: creation time (trigger rate check)
     };
     void set_object_verifier(std::function<GovSigCheck(const GovObjectContext&)> fn) {
         m_object_check = std::move(fn);
@@ -462,11 +470,10 @@ public:
         // An object we already processed (stored, history, proposal, rejected)
         // is not news: it must not re-arm R5 quiescence (MED-3).
         if (m_objects_seen.count(o.object_hash)) return;
-        // R5: ANY NEW object arrival (trigger, proposal, or malformed) proves
-        // the peer is still streaming its set — re-arm the quiescence window
-        // BEFORE the type filter, so a stream of proposals still keeps us
-        // "mid-sync".
-        m_gov_sync_status.note_object_arrival(m_now_fn());
+        // R5: a NEW object is counted here; quiescence re-arms only once a
+        // trigger is verified and stored (admit_verified_trigger), as dashcore
+        // bumps only for an object it accepted (governance.cpp:372).
+        m_gov_sync_status.note_object_arrival();
         if (o.object_type == GOVERNANCE_OBJECT_PROPOSAL) {
             note_object_seen(o.object_hash);
             note_proposal(o.object_hash);
@@ -513,9 +520,10 @@ public:
             ++m_gov_votes_memo_hits;
             return;
         }
-        // R5: ANY NEW vote arrival re-arms the quiescence window (mid-sync
-        // signal), BEFORE the signal/outcome/known-trigger filters below.
-        m_gov_sync_status.note_vote_arrival(m_now_fn());
+        // R5: a NEW vote is counted here; quiescence re-arms only once it is
+        // verified and kept by the store (tally_vote), as dashcore bumps only
+        // after a successful ProcessVote (net_governance.cpp:246).
+        m_gov_sync_status.note_vote_arrival();
         if (v.signal != VOTE_SIGNAL_FUNDING) {                  // only the superblock tally axis
             note_vote_seen(v.vote_id);
             return;
@@ -546,6 +554,11 @@ public:
     /// Observability (EMBED-STATUS / tests).
     uint64_t gov_triggers_seen() const      { return m_gov_triggers_seen; }
     uint64_t gov_triggers_rejected() const  { return m_gov_triggers_rejected; }
+    /// Triggers not admitted for their event height (admit_trigger_height).
+    uint64_t gov_triggers_height_refused() const { return m_gov_triggers_height_refused; }
+    /// Triggers not admitted by the per-masternode rate check (admit_trigger_rate).
+    uint64_t gov_triggers_rate_refused() const { return m_gov_triggers_rate_refused; }
+    const TriggerRateLimiter& gov_trigger_rate() const { return m_trigger_rate; }
     uint64_t gov_votes_memo_hits() const    { return m_gov_votes_memo_hits; }
     uint64_t gov_orphans_dropped() const    { return m_orphan_dropped; }
     uint64_t gov_c5_unverified() const      { return m_c5_unverified; }
@@ -1342,31 +1355,15 @@ private:
                     // absolute best-CL height so the next template re-derives its
                     // own diff against ITS height. Only adopt when the observed
                     // sig is non-null (a real ChainLock for the window).
-                    if (observed.has_best_cl_signature()) {
-                        int32_t cb_h = observed.nHeight;
-                        int32_t best_h = (cb_h - 1)
-                            - static_cast<int32_t>(observed.bestCLHeightDiff);
-                        // H-7 monotonic-bestCL: only adopt a ChainLock that does
-                        // NOT regress our best. A stale/replayed diff carrying an
-                        // older bestCL must not roll the committed bestCL* back
-                        // (that would desync the next template's CCbTx from dashd).
-                        if (best_h > 0 && best_h >= m_state.best_cl_height()) {
-                            m_state.set_best_cl(best_h, observed.bestCLSignature,
-                                                ClProvenance::ChainCommitted);
-                            publish_chain_committed_chainlock(best_h);
-                        }
-                    }
-                    // Record what THIS block's coinbase committed, keyed by its
-                    // own on-wire nHeight. Distinct from the "best" above: this
-                    // is the term dashcore's CheckCbTxBestChainlock inequality
-                    // is stated against (block H-1's committed CL), and it is
-                    // recorded even when NULL — "block H-1 committed nothing"
-                    // is a legal, constraint-free state, not an absence of
-                    // information. See NodeCoinState::set_tip_cbtx_chainlock.
-                    m_state.set_tip_cbtx_chainlock(
-                        observed.nHeight, observed.has_best_cl_signature(),
-                        observed.nHeight - 1
-                            - static_cast<int32_t>(observed.bestCLHeightDiff));
+                    // Both ChainLock data this block's coinbase carries -- the
+                    // record of what it committed (keyed by its own on-wire
+                    // nHeight, recorded even when null) and the best-CL
+                    // adoption (monotonic) -- go through the same rule as the
+                    // body fold: published at the serve tip when the switch
+                    // is on, so a template building on H-1 is never judged
+                    // against block H's record. See
+                    // adopt_chain_committed_chainlock.
+                    adopt_chain_committed_chainlock(observed, diff.blockHash);
                 }
             }
         }
@@ -2690,6 +2687,7 @@ public:
                         // held — a held pool was derived on the branch that
                         // just went away (PR-5).
                         discard_held_credit_pool();
+                        discard_held_chain_committed_chainlock();
                         m_state.set_credit_pool(cb.creditPoolBalance, rb.hash,
                                                 static_cast<int32_t>(*fork_h));
                         cp_undone = true;
@@ -2710,6 +2708,7 @@ public:
             // fresh re-seed. A HELD pool (PR-5) is dropped with it: it was
             // derived on the orphaned branch and must never be published.
             discard_held_credit_pool();
+            discard_held_chain_committed_chainlock();
             m_state.set_credit_pool(0, uint256::ZERO, -1);
             // E2: wipe the independent running accrual as well — its balance
             // was built on the now-orphaned branch. It re-bootstraps from the
@@ -3326,10 +3325,17 @@ public:
     /// mechanism this ports and why the current write is not merely
     /// gate-tripping but reward-WRONG for the tip we are actually building on.
     ///
+    /// The same switch holds the block-committed ChainLock (the tip cbTx
+    /// record the bestCL gate checks, and the best-CL adoption from that
+    /// coinbase): see adopt_chain_committed_chainlock. One switch for both,
+    /// because the gate checks the two in sequence -- holding only one would
+    /// move the same window to the other's refusal.
+    ///
     /// MONEY PATH -> default OFF. Turning it on changes what the embedded arm
     /// serves during a held window: it serves serve-tip-based work where it
-    /// previously refused with `creditpool-stale`. main_dash exposes it as
-    /// --embedded-creditpool-publish-at-serve-tip; nothing enables it
+    /// previously refused with `creditpool-stale` or `bestcl-tip-cbtx-stale`.
+    /// main_dash names it --embedded-publish-at-serve-tip (alias
+    /// --embedded-creditpool-publish-at-serve-tip); nothing enables it
     /// implicitly.
     void set_credit_pool_publish_at_serve_tip(bool on) {
         m_cp_publish_at_serve_tip = on;
@@ -3342,6 +3348,11 @@ public:
     /// held.
     int32_t held_credit_pool_height() const {
         return m_cp_pending_valid ? m_cp_pending_height : -1;
+    }
+    /// The same for the block-committed ChainLock held under the same switch:
+    /// the height of the block whose record waits for promotion, -1 = none.
+    int32_t held_chain_committed_chainlock_height() const {
+        return m_cl_pending_valid ? m_cl_pending_cbtx.nHeight : -1;
     }
 
     /// Body-first observability (STATE SAYS ITS OWN NAME): is the maintainer
@@ -3735,7 +3746,40 @@ private:
     ///
     /// Monotonic on both axes: a late or duplicate OLD block can never roll
     /// either back (a regressed bestCL would desync our CCbTx from dashd's).
-    void adopt_chain_committed_chainlock(const vendor::CCbTx& observed) {
+    ///
+    /// PUBLICATION HEIGHT. Under the same switch as the credit pool
+    /// (held_above_serve_tip), a block ABOVE the serve tip has both data held
+    /// in one slot keyed by (block hash, height) and published by the
+    /// promotion that makes that block the serve tip. dashd derives both at
+    /// pindexPrev: until it connects block H, the template it builds on H-1
+    /// is judged against block H-1's committed ChainLock, never block H's.
+    /// Writing H's record while the serve tip is H-1 makes the gate refuse
+    /// (`bestcl-tip-cbtx-stale`, value = threshold + 1) until the promotion.
+    ///
+    /// Only a held value replaces the slot. A write-through (a block at or
+    /// below the serve tip) leaves a held slot for a higher block alone: a
+    /// late body of an older block must not drop the record the next
+    /// promotion publishes.
+    void adopt_chain_committed_chainlock(const vendor::CCbTx& observed,
+                                         const uint256& at_hash) {
+        if (held_above_serve_tip(observed.nHeight)) {
+            m_cl_pending_valid = true;
+            m_cl_pending_hash  = at_hash;
+            m_cl_pending_cbtx  = observed;
+            LOG_INFO << "[CL] tip cbTx ChainLock h=" << observed.nHeight << " "
+                     << at_hash.GetHex().substr(0, 16)
+                     << " HELD above the serve tip h=" << m_prev_height;
+            return;
+        }
+        write_chain_committed_chainlock(observed);
+    }
+
+    /// The write itself: both data, each with its own monotonic guard. Called
+    /// at once for a block at or below the serve tip, and by the promotion
+    /// for a held block -- so the best-CL guard is evaluated against the best
+    /// ChainLock as it stands at publication (a BLS-verified one adopted in
+    /// the meantime is never rolled back).
+    void write_chain_committed_chainlock(const vendor::CCbTx& observed) {
         const int32_t committed_cl_h =
             observed.nHeight - 1 - static_cast<int32_t>(observed.bestCLHeightDiff);
         m_state.set_tip_cbtx_chainlock(observed.nHeight,
@@ -3785,7 +3829,9 @@ private:
         // CheckCbTxBestChainlock measures our next template against. Recording
         // it here — not only on the far rarer mnlistdiff — is what lets
         // BestClPolicy::ConsensusExact evaluate the real rule every block.
-        adopt_chain_committed_chainlock(observed);
+        // Above the serve tip (switch on) both are held for the promotion.
+        const uint256 at_hash = block_identity_hash(block);
+        adopt_chain_committed_chainlock(observed, at_hash);
 
         const int64_t from_wire = observed.creditPoolBalance;
         // Network-aware platform-share gate (E4 re-soak fix): the MN_RR
@@ -3845,7 +3891,7 @@ private:
         // class. publish_credit_pool_at() makes the assertion true by
         // construction under the flag — it publishes at the serve tip and
         // holds anything above it for the promotion to publish.
-        publish_credit_pool_at(from_wire, block_identity_hash(block),
+        publish_credit_pool_at(from_wire, at_hash,
                                static_cast<int32_t>(height));
     }
 
@@ -3968,6 +4014,8 @@ private:
         }
         std::string plain(o.vch_data.begin(), o.vch_data.end());
         auto trig = parse_superblock_trigger(plain, o.object_hash, m_gov_testnet);
+        if (chk == GovSigCheck::Valid && !admit_trigger_rate(o)) return;
+        if (trig && !admit_trigger_height(o, trig->event_block_height)) return;
         if (chk == GovSigCheck::CannotVerify) {
             const int32_t eh = trig ? trig->event_block_height : 0;
             if (trig && is_history_height(eh)) {           // cannot matter any more
@@ -3986,6 +4034,76 @@ private:
         }
         drop_pending_object(o.object_hash);
         admit_verified_trigger(o, trig);
+    }
+
+    /// Trigger height admission (Dash Core v24.0.6 governance/superblock.cpp):
+    /// dashd never stores a trigger whose event height is not a valid
+    /// superblock height (IsValidBlockHeight, :122-127, checked by the
+    /// CSuperblock constructor at :96-98) or lies more than two cycles ahead
+    /// of its tip (IsExpired, :370-373, applied by AddTrigger at :479 with the
+    /// tip height). Such a trigger is dropped whatever its signature status:
+    /// never stored, held or recorded. An invalid height is final (remembered
+    /// as processed); an ahead-of-tip one is checked again when it is
+    /// delivered again after the tip has moved. The tip is the last serve tip
+    /// height, kept while the serve tip is demoted or invalidated; only before
+    /// the first serve tip is the ahead-of-tip rule not evaluated. Counted in
+    /// gov_triggers_height_refused(). Returns false when dropped.
+    bool admit_trigger_height(const GovObjectContext& o, int32_t h) {
+        const bool valid = is_valid_superblock_height(h, m_gov_sb_start_block, m_gov_sb_cycle);
+        // m_prev_height is 0 only before the first serve tip.
+        const bool ahead = m_prev_height != 0 && superblock_trigger_too_far_ahead(h, m_prev_height, m_gov_sb_cycle);
+        if (valid && !ahead) return true;
+        ++m_gov_triggers_height_refused;
+        if (!valid) note_object_seen(o.object_hash);
+        // As for an invalid signature: a masternode YES already buffered for
+        // this object keeps the unfunded verdict unprovable.
+        if (has_orphan_yes(o.object_hash))
+            m_gov_store.note_outstanding(o.object_hash, GovOutstandingKind::OrphanYesVote, 0);
+        else
+            m_gov_store.clear_outstanding(o.object_hash);   // a held record is dropped too
+        drop_pending_object(o.object_hash);                 // never held
+        LOG_INFO << "[GOVSYNC] trigger " << o.object_hash.GetHex().substr(0, 16)
+                 << " for h=" << h << " NOT ADMITTED: "
+                 << (valid ? "more than two superblock cycles ahead of the last tip h=" +
+                                 std::to_string(m_prev_height)
+                           : std::string("not a superblock height"))
+                 << " (dashd parity) — not stored";
+        return false;
+    }
+
+    /// Per-masternode trigger rate check (trigger_rate_check.hpp; Dash Core
+    /// v24.0.6 MasternodeRateCheck / MasternodeRateUpdate) for a trigger whose
+    /// masternode signature verified. It runs before the event height and
+    /// store rules, so a trigger those rules then refuse still counts. A
+    /// trigger already counted is not checked or counted again (dashd
+    /// processes each object once). A trigger whose signature cannot be
+    /// checked yet is not counted; it is checked when it verifies. A refused
+    /// trigger is dropped: never stored, held or recorded. It is not
+    /// remembered as processed, so a later delivery is checked again (dashd
+    /// does not mark it erased either). Counted in gov_triggers_rate_refused().
+    /// Returns false when dropped.
+    bool admit_trigger_rate(const GovObjectContext& o) {
+        if (m_trigger_rate.counted(o.object_hash)) return true;
+        const TriggerRateLimiter::Key mn{o.mn_outpoint_hash, o.mn_outpoint_index};
+        const auto v = m_trigger_rate.check(mn, o.time, m_now_fn(),
+                                            superblock_cycle_seconds(m_gov_sb_cycle));
+        if (v == TriggerRateVerdict::Ok) {
+            m_trigger_rate.note(mn, o.time, o.object_hash);
+            return true;
+        }
+        ++m_gov_triggers_rate_refused;
+        // As for an invalid signature: a masternode YES already buffered for
+        // this object keeps the unfunded verdict unprovable.
+        if (has_orphan_yes(o.object_hash))
+            m_gov_store.note_outstanding(o.object_hash, GovOutstandingKind::OrphanYesVote, 0);
+        else
+            m_gov_store.clear_outstanding(o.object_hash);   // a held record is dropped too
+        drop_pending_object(o.object_hash);                 // never held
+        LOG_INFO << "[GOVSYNC] trigger " << o.object_hash.GetHex().substr(0, 16)
+                 << " from masternode " << o.mn_outpoint_hash.GetHex().substr(0, 16) << "-"
+                 << o.mn_outpoint_index << " NOT ADMITTED: " << trigger_rate_verdict_name(v)
+                 << " (dashd parity) — not stored";
+        return false;
     }
 
     void admit_verified_trigger(const GovObjectContext& o,
@@ -4023,6 +4141,7 @@ private:
         }
         m_gov_store.clear_outstanding(o.object_hash);
         note_object_seen(o.object_hash);
+        m_gov_sync_status.note_accepted(m_now_fn());   // R5: accepted => re-arm
         LOG_INFO << "[GOVSYNC] trigger " << o.object_hash.GetHex().substr(0, 16)
                  << " (signature verified) for superblock h="
                  << trig->event_block_height << " with "
@@ -4042,7 +4161,11 @@ private:
     void tally_vote(const GovVoteContext& v, const std::string& key) {
         switch (check_vote(v)) {
             case GovSigCheck::Valid:
-                m_gov_store.add_verified_funding_vote(v.parent_hash, key, v.outcome, v.time);
+                // Re-arm only when the store kept the vote: an older vote, or
+                // a same-time lower outcome, from the same masternode is
+                // dropped (ProcessVote returns false, nothing is bumped).
+                if (m_gov_store.add_verified_funding_vote(v.parent_hash, key, v.outcome, v.time))
+                    m_gov_sync_status.note_accepted(m_now_fn());
                 note_vote_seen(v.vote_id);
                 return;
             case GovSigCheck::CannotVerify:
@@ -4512,11 +4635,36 @@ private:
     // slot -- they move the seed to or below the tip, never above it.
     void publish_credit_pool_at(int64_t balance, const uint256& at_hash,
                                 int32_t at_height) {
-        const bool hold =
-            m_cp_publish_at_serve_tip
+        const bool hold = held_above_serve_tip(at_height);
+        m_cp_pending_valid   = hold;
+        m_cp_pending_balance = balance;
+        m_cp_pending_hash    = at_hash;
+        m_cp_pending_height  = at_height;
+        if (hold) {
+            LOG_INFO
+                << "[CREDITPOOL] derived h=" << at_height << " "
+                << at_hash.GetHex().substr(0, 16)
+                << " HELD above the serve tip h=" << m_prev_height
+                << " — publishing at the serve tip (dashd derives the pool at"
+                   " pindexPrev; the template building on h=" << m_prev_height
+                << " must commit the pool at h=" << m_prev_height << ")";
+            return;
+        }
+        m_state.set_credit_pool(balance, at_hash, at_height);
+    }
+
+    /// The publication-height rule, ONE predicate for every value the serve
+    /// tip holds back: the credit pool (publish_credit_pool_at) and the
+    /// block-committed ChainLock (adopt_chain_committed_chainlock). With the
+    /// switch on and body-first serving, a value derived for a block ABOVE
+    /// the serve tip waits for the promotion that makes that block the serve
+    /// tip. One predicate, so the two can never disagree about which block
+    /// the serve tip is.
+    bool held_above_serve_tip(int32_t at_height) const {
+        return m_cp_publish_at_serve_tip
             && m_body_first_serve_tip
             // No serve tip yet (cold start / post-demote): there is no tip for
-            // the pool to run ahead OF, so publish, exactly as today.
+            // a value to run ahead OF, so publish, exactly as today.
             // NO DEADLOCK IS CLAIMED. An earlier revision of this comment said
             // holding here "would deadlock the arm"; that was not demonstrable
             // and is retracted -- every pending slot reachable from a cold
@@ -4530,20 +4678,6 @@ private:
             // asserts -- and it is red without this line.
             && m_have_tip
             && at_height > static_cast<int32_t>(m_prev_height);
-        m_cp_pending_valid   = hold;
-        m_cp_pending_balance = balance;
-        m_cp_pending_hash    = at_hash;
-        m_cp_pending_height  = at_height;
-        if (hold) {
-            LOG_INFO
-                << "[CREDITPOOL] derived h=" << at_height
-                << " HELD above the serve tip h=" << m_prev_height
-                << " — publishing at the serve tip (dashd derives the pool at"
-                   " pindexPrev; the template building on h=" << m_prev_height
-                << " must commit the pool at h=" << m_prev_height << ")";
-            return;
-        }
-        m_state.set_credit_pool(balance, at_hash, at_height);
     }
 
     /// Drop anything held (rollback paths: the branch it was derived on is
@@ -4588,7 +4722,33 @@ private:
         m_state.set_credit_pool(m_cp_pending_balance, m_cp_pending_hash,
                                 m_cp_pending_height);
         m_cp_pending_valid = false;
+        LOG_INFO << "[CREDITPOOL] held h=" << at_height << " "
+                 << at_hash.GetHex().substr(0, 16)
+                 << " published at the promotion";
     }
+
+    /// The block-committed ChainLock counterpart of publish_held_credit_pool_at,
+    /// called beside it in the same promotion step: a held record for exactly
+    /// this block (hash and height) is written; a slot for a DIFFERENT block
+    /// is left alone.
+    void publish_held_chain_committed_chainlock_at(const uint256& at_hash,
+                                                   uint32_t at_height) {
+        if (!m_cl_pending_valid) return;
+        if (m_cl_pending_hash != at_hash
+            || m_cl_pending_cbtx.nHeight != static_cast<int32_t>(at_height))
+            return;
+        m_cl_pending_valid = false;
+        write_chain_committed_chainlock(m_cl_pending_cbtx);
+        LOG_INFO << "[CL] held tip cbTx ChainLock h=" << at_height << " "
+                 << at_hash.GetHex().substr(0, 16)
+                 << " published at the promotion";
+    }
+
+    /// Drop a held block-committed ChainLock: on both rollback paths, beside
+    /// discard_held_credit_pool. A record derived on the branch that went away
+    /// is re-derived from the block itself if that block returns; it is never
+    /// carried across a rollback.
+    void discard_held_chain_committed_chainlock() { m_cl_pending_valid = false; }
 
     /// Copy the stashed header-tip params into the SERVE slots. In
     /// header-first (legacy) mode this runs inside on_new_tip, byte-identical
@@ -4691,6 +4851,10 @@ private:
         // serve tip at H-1 — the creditpool-stale window is not shortened, it
         // ceases to have a state to exist in.
         publish_held_credit_pool_at(m_hdr_prev_hash, m_hdr_prev_height);
+        // The same step publishes the held block-committed ChainLock: the
+        // record the gate checks moves to H exactly when the serve tip does.
+        publish_held_chain_committed_chainlock_at(m_hdr_prev_hash,
+                                                  m_hdr_prev_height);
         promote_serve_tip();
         m_state.set_tip_body_pending_dbg(false);
         m_state.set_tip_body_pending_axis("");
@@ -4855,6 +5019,8 @@ private:
     // C3 trigger-object signature seam (unset = CannotVerify = never stored).
     std::function<GovSigCheck(const GovObjectContext&)> m_object_check;
     bool m_gov_testnet{false};       // chain-strict trigger address decode
+    int  m_gov_sb_start_block{DASH_SUPERBLOCK_START_MAINNET};  // trigger height admission
+    int  m_gov_sb_cycle{DASH_SUPERBLOCK_CYCLE_MAINNET};        // trigger height admission
     int  m_gov_min_quorum{0};        // chainparams nGovernanceMinQuorum (0 = unset => fail closed)
     bool m_gov_desync_latched{false};// R6/C5: proven-wrong governance view => never serve
     std::string m_gov_desync_reason; // why the latch fired
@@ -4890,6 +5056,9 @@ private:
     std::deque<uint256> m_proposal_order;
     uint64_t m_gov_triggers_seen{0};
     uint64_t m_gov_triggers_rejected{0};
+    uint64_t m_gov_triggers_height_refused{0};
+    uint64_t m_gov_triggers_rate_refused{0};
+    TriggerRateLimiter m_trigger_rate;       // per-masternode trigger rate (admit_trigger_rate)
     std::function<void()> m_on_state_dirty;  // SML/bestCL/reorg -> re-issue work
     std::function<void()> m_on_mn_reseed;    // payee desync -> authoritative protx re-seed
     ReseedReason m_last_reseed_reason{ReseedReason::None};   // F2: why the last ask fired
@@ -5011,6 +5180,12 @@ private:
     int64_t m_cp_pending_balance{0};
     uint256 m_cp_pending_hash;
     int32_t m_cp_pending_height{-1};
+    // The block-committed ChainLock held under the same switch (see
+    // adopt_chain_committed_chainlock): the block's own cbTx, keyed by its
+    // hash and its own nHeight. Unused with the switch off.
+    bool    m_cl_pending_valid{false};
+    uint256 m_cl_pending_hash;
+    vendor::CCbTx m_cl_pending_cbtx;
     bool    m_tip_body_pending{false};
     bool    m_tip_overdue_latched{false};
     int64_t m_tip_pending_since{0};

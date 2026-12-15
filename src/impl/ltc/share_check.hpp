@@ -524,6 +524,21 @@ inline thread_local uint256 g_last_pow_hash;  // scrypt hash of the share header
 // NOTE: The full GenerateShareTransaction reconstruction from check() is
 // deferred to a later PR (P2.5).  This function covers the PoW + hash-link
 // verification path from legacy Share::init().
+// The reference's segwit_data none-value (p2pool-merged-v36 data.py:831 and
+// :2364-2365): txid_merkle_link {branch [], index 0}, wtxid_merkle_root
+// 2**256-1. The index is not on the wire. The reference reads it as None, and
+// a share of a segwit-activated version without segwit_data does not load
+// there (data.py:1495), so a share carrying it is refused here too.
+inline bool is_segwit_none_value(const SegwitData& sd)
+{
+    static const uint256 all_ones = [] {
+        uint256 v;
+        v.SetHex(std::string(64, 'f'));
+        return v;
+    }();
+    return sd.m_txid_merkle_link.m_branch.empty() && sd.m_wtxid_merkle_root == all_ones;
+}
+
 // ============================================================================
 template <typename ShareT>
 uint256 share_init_verify(const ShareT& share, const core::CoinParams& params, bool check_pow = true)
@@ -553,6 +568,8 @@ uint256 share_init_verify(const ShareT& share, const core::CoinParams& params, b
             {
                 if (share.m_segwit_data->m_txid_merkle_link.m_branch.size() > 16)
                     throw std::invalid_argument("segwit txid merkle branch too long");
+                if (is_segwit_none_value(*share.m_segwit_data))
+                    throw std::invalid_argument("segwit_data is the none-value");
             }
         }
     }
@@ -1846,6 +1863,46 @@ inline void set_merged_coinbase_check_mode(MergedCoinbaseCheckMode m)
     merged_coinbase_check_mode_ref().store(static_cast<int>(m));
 }
 
+// The full dump on a coinbase mismatch (share_check step 3): the coinbase
+// built again with every diagnostic line, then the PPLNS window logged
+// share by share (8640 lines on mainnet). It is off unless
+// C2POOL_LTC_GENTX_DUMP is exactly "1", and then runs at most 5 times a
+// process. A mismatch always logs its GENTX-MISMATCH lines.
+inline bool gentx_full_dump_of(const char* v)
+{
+    return v && std::string(v) == "1";
+}
+
+inline std::atomic<bool>& gentx_full_dump_ref()
+{
+    static std::atomic<bool> on{gentx_full_dump_of(std::getenv("C2POOL_LTC_GENTX_DUMP"))};
+    return on;
+}
+
+// Full dumps this process may still log.
+inline std::atomic<int>& gentx_full_dumps_left_ref()
+{
+    static std::atomic<int> left{5};
+    return left;
+}
+
+// Takes one full dump from the budget: false when it is spent.
+inline bool take_gentx_full_dump()
+{
+    auto& left = gentx_full_dumps_left_ref();
+    int n = left.load();
+    while (n > 0 && !left.compare_exchange_weak(n, n - 1)) {}
+    return n > 0;
+}
+
+// True the first time a process asks, false after: the line that names the
+// switch is logged once.
+inline bool gentx_dump_off_first_notice()
+{
+    static std::atomic<bool> told{false};
+    return !told.exchange(true);
+}
+
 struct MergedCoinbaseCheckStats
 {
     // Each share's merged blocks are counted once (merged_coinbase_first_tally).
@@ -2566,9 +2623,13 @@ bool share_check(const ShareT& share,
                                 << " clamp_hi=" << chain::target_to_bits_upper_bound(prev_max_target * 11 / 10);
                 }
             }
-            // --- Detailed diagnostics: re-run with full dump ---
-            static int s_diag_count = 0;
-            if (s_diag_count++ < 5)
+            // --- Detailed diagnostics: the full dump, only when it is on ---
+            if (!gentx_full_dump_ref().load())
+            {
+                if (gentx_dump_off_first_notice())
+                    LOG_WARNING << "[GENTX-DIAG] full dump off (C2POOL_LTC_GENTX_DUMP=1 turns it on)";
+            }
+            else if (take_gentx_full_dump())
             {
                 LOG_WARNING << "[GENTX-DIAG] Re-running generate_share_transaction with full dump (v36_active=" << v36_active << "):";
                 generate_share_transaction(share, tracker, params, true, v36_active);

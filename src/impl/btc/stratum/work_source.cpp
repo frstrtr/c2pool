@@ -620,12 +620,14 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
     PplnsFn pplns_fn;
     V35OutputsFn v35_outputs_fn;
     RefHashFn ref_hash_fn;
+    ShareVersionEpochFn share_version_epoch_fn;
     std::vector<unsigned char> donation_script;
     {
         std::lock_guard<std::mutex> lk(callback_mutex_);
         pplns_fn        = pplns_fn_;
         v35_outputs_fn  = v35_outputs_fn_;
         ref_hash_fn     = ref_hash_fn_;
+        share_version_epoch_fn = share_version_epoch_fn_;
         donation_script = donation_script_;
     }
 
@@ -689,6 +691,10 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
     // below so the OP_RETURN commits to the substituted identity.
     const std::vector<unsigned char> eff_script =
         effective_payout_script(payout_script, prev_share_hash, extranonce1_hex);
+
+    // The ratchet's change count before this job's first share-version step;
+    // compared after its last (below).
+    const uint64_t version_epoch_at_start = share_version_epoch_fn ? share_version_epoch_fn() : 0;
 
     // ── V35 author: the exact outputs the verifier rebuilds for the share
     // (address-string keys, the finder keyed by the string the mint writes).
@@ -932,6 +938,15 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
         }
         if (eff_script == payout_script)
             warn_p2sh_aux_login(payout_script, merged_addrs, rh_result.share_version);
+    }
+    // The ratchet's answer changed between this job's first share-version
+    // step and its last: its outputs and the share version frozen below could
+    // name two versions. No job; the work refresh that follows builds it again.
+    if (share_version_epoch_fn && share_version_epoch_fn() != version_epoch_at_start) {
+        core::stratum::CoinbaseResult held;
+        held.held = true;
+        held.held_reason = "the share version changed while the job was built";
+        return held;
     }
     const uint256&  ref_hash      = rh_result.ref_hash;
     const uint64_t  ref_nonce     = rh_result.last_txout_nonce;
@@ -1674,6 +1689,12 @@ void BTCWorkSource::set_ref_hash_fn(RefHashFn fn)
 {
     std::lock_guard<std::mutex> lk(callback_mutex_);
     ref_hash_fn_ = std::move(fn);
+}
+
+void BTCWorkSource::set_share_version_epoch_fn(ShareVersionEpochFn fn)
+{
+    std::lock_guard<std::mutex> lk(callback_mutex_);
+    share_version_epoch_fn_ = std::move(fn);
 }
 
 void BTCWorkSource::set_create_share_fn(CreateShareFn fn)

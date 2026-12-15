@@ -1034,17 +1034,28 @@ public:
     /// it, the active set equals Mempool::inject_txids_in_pool(): nothing that
     /// left the mempool counts against the caps, and every inject in the
     /// mempool is tracked. Five steps, io thread:
-    ///   1. expiry: reap the injects the next block passes (expiry_height != 0
-    ///      && next height > expiry_height) and evict them from the mempool;
+    ///   1. expiry: reap the records the next block passes (expiry_height != 0
+    ///      && next height > expiry_height), tracked and released alike
+    ///      (#2122), and evict their txs from the mempool. A tracked one goes
+    ///      through Mempool::withdraw_inject, which also drops the priority
+    ///      delta, so a relayed copy comes back as an ordinary tx (#2122). A
+    ///      released one goes through Mempool::withdraw_inject_copy: its pool
+    ///      entry leaves only when it carries INJECT_FEE_DELTA, and an
+    ///      ordinary copy of the same txid (no inject delta) stays;
     ///   2. read the injects live in the mempool;
     ///   3. release every tracked inject that is not live (confirmed or
     ///      conflict-evicted by a block); its record stays in the released
-    ///      ledger for a rewind;
+    ///      ledger for a rewind. A release never trims the ledger;
     ///   4. re-track every live inject that is not tracked: a rewind put it
     ///      back (original metadata from the released ledger), or it has no
     ///      record (tracked fresh: flags 0, expiry 0, its mempool size). A
     ///      refusal by the caps evicts it from the mempool again by name;
-    ///   5. prune released records the undo-keep depth no longer reaches.
+    ///   5. prune released records the undo-keep depth no longer reaches, trim
+    ///      the released ledger to kMaxReleased (oldest first), then the
+    ///      closing sweep (#2122): every txid with INJECT_FEE_DELTA, no pool
+    ///      entry and no record (neither tracked nor released) loses the
+    ///      delta. The trim runs after step 4, so a record whose tx is back in
+    ///      the mempool was re-tracked before it.
     /// Then the status mirror is published. Called from submit_inject (before
     /// the caps check), set_tip (every tip advance), and the UTXO lane's
     /// mempool-changed hook (main_dash: after every block connect / rewind the
@@ -1052,16 +1063,26 @@ public:
     /// Rate-limiter windows are never refunded here.
     void reconcile_inject_pool() {
         const int32_t next_h = next_block_height();
-        // (1) Expiry against our own tip.
+        // (1) Expiry against our own tip, tracked and released records alike.
+        //     A tracked inject is withdrawn, entry and delta. A released
+        //     record has no tracked pool entry: only a copy that carries the
+        //     inject delta is removed with it; a pool entry without that delta
+        //     is an ordinary tx and stays.
         if (m_prev_height != 0) {
+            const std::vector<uint256> tracked = m_inject_pool.tracked_ids();
+            const std::set<uint256> was_tracked(tracked.begin(), tracked.end());
             for (const auto& id : m_inject_pool.reap_expired(next_h)) {
-                m_mempool.remove_tx(id);
+                if (was_tracked.count(id))
+                    m_mempool.withdraw_inject(id);
+                else
+                    m_mempool.withdraw_inject_copy(id);
             }
         }
         // (2) The injects live in the mempool.
         const std::vector<uint256> live = m_mempool.inject_txids_in_pool();
         const std::set<uint256> live_set(live.begin(), live.end());
-        // (3) Release what left the mempool.
+        // (3) Release what left the mempool. No trim here: a record whose tx
+        //     a peer relayed back is re-tracked in (4) first.
         for (const auto& id : m_inject_pool.tracked_ids()) {
             if (live_set.count(id)) continue;
             m_inject_pool.release(id, m_prev_height);
@@ -1098,10 +1119,11 @@ public:
             }
             if (!cause.empty()) {
                 refused.insert(id);
-                m_mempool.remove_tx(id);
+                m_mempool.withdraw_inject(id);
                 LOG_WARNING << "[MEMPOOL] inject readmit refused txid=" << id.GetHex().substr(0, 16)
                             << " cause=" << cause
-                            << "; evicted from the mempool, resubmit it if it is still wanted";
+                            << "; evicted from the mempool without its priority (a resubmit is"
+                               " refused inject-already-known while a relayed copy is in the mempool)";
             } else {
                 LOG_INFO << "[MEMPOOL] inject re-tracked txid=" << id.GetHex().substr(0, 16)
                          << " cause=" << how;
@@ -1116,16 +1138,28 @@ public:
                 if (!spends_one_of(id, refused)) continue;
                 refused.insert(id);
                 m_inject_pool.forget(id);
-                m_mempool.remove_tx(id);
+                m_mempool.withdraw_inject(id);
                 LOG_WARNING << "[MEMPOOL] inject evicted txid=" << id.GetHex().substr(0, 16)
                             << " cause=inject-pool-parent-refused"
-                            << "; resubmit it with its parent if it is still wanted";
+                            << "; evicted from the mempool without its priority (a resubmit is"
+                               " refused inject-already-known while a relayed copy is in the mempool)";
                 more = true;
             }
         }
-        // (5) Released records a rewind can no longer reach.
+        // (5) Released records a rewind can no longer reach, then the oldest
+        //     past kMaxReleased. Then (#2122) the closing sweep: the inject
+        //     deltas of txids the ledger holds no record of. An inject that
+        //     left the pool outside a block keeps its delta while its released
+        //     record stands (a relayed copy is re-tracked with its original
+        //     expiry), except one whose readmit (4) refused: withdraw_inject
+        //     dropped that delta and the record stays. With the record pruned
+        //     or trimmed, a relayed copy is an ordinary tx.
         if (m_prev_height != 0)
             m_inject_pool.prune_released(m_prev_height, Mempool::kConfirmedInjectDepth);
+        m_inject_pool.trim_released();
+        for (const auto& id : m_mempool.inject_delta_txids_outside_pool())
+            if (!m_inject_pool.contains(id) && !m_inject_pool.has_released(id))
+                m_mempool.drop_inject_delta_outside_pool(id);
         publish_inject_status();
         // S4: the read-only per-inject ledger follows the active set: the
         // re-tracked / fresh entries are (re)inserted, everything else that
@@ -1138,6 +1172,8 @@ public:
     }
 
     size_t inject_pool_size() const { return m_inject_pool.size(); }
+    /// The inject ledger, read-only (diagnostics, KATs).
+    const dash::coin::TxInjectPool& inject_pool() const { return m_inject_pool; }
     /// Bytes the active inject set counts against kMaxInjectTotalBytes.
     size_t inject_pool_bytes() const { return m_inject_pool.total_bytes(); }
     /// The active ledger entry for `txid` (nullopt when it is not tracked).

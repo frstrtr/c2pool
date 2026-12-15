@@ -58,7 +58,9 @@
 //   [P] fetch_bodies: a block below the fetch window is fetched; a pending or
 //       held one is left alone; a received one is asked again and connects
 //       without a second full_block pass; never asked of a peer that sent a
-//       bad body.
+//       bad body. With serves_all_blocks (the UTXO catch-up's filter) only a
+//       NODE_NETWORK peer is asked, never one with only NODE_NETWORK_LIMITED;
+//       with none, nothing is asked.
 //   [Q] on_bad_body: once per peer and block, with the number of such peers.
 //   [R] utxo_connect_gate and utxo_view_fresh.
 //   [S] a rollback that fails: the view is suspended (no connect, even when
@@ -285,6 +287,8 @@ struct FakePeer : PoolPeer {
 
     bool handshaked() const override { return hs; }
     bool wtxidrelay() const override { return wtxid_relay; }
+    uint64_t svc{0};
+    uint64_t services() const override { return svc; }
     bool witness() const override { return wit; }
     std::string subver() const override { return "/Satoshi:29.4.1/Knots:20260508/"; }
     uint32_t start_height() const override { return 970000; }
@@ -942,8 +946,12 @@ int run_coin_peer_pool_kat()
             h.data()[31] = 0xee;
             return h;
         };
+        // The fillers by a caller's fetch (one peer has at most
+        // kCoinPoolTxInFlightMax announced asks in flight).
+        std::vector<uint256> fillers;
         for (uint32_t i = 0; i + 1 < static_cast<uint32_t>(btc::coin::kCoinPoolSeenTxMax); ++i)
-            live[0]->hooks.fetch(filler(i), false);
+            fillers.push_back(filler(i));
+        hx.pool->request_txs(fillers);
         CHECK(hx.pool->tracked_txs() == btc::coin::kCoinPoolSeenTxMax,
               "[J3] the bound dropped its older record, not the transaction");
         live[0]->hooks.fetch(filler(0xfffffff0u), false);
@@ -962,12 +970,14 @@ int run_coin_peer_pool_kat()
         CHECK(live[0]->hooks.fetch(id7, false), "[J3] fetched");
         hx.advance(1);
         hx.pool->request_txs({id7});
+        std::vector<uint256> fillers;
         for (uint32_t i = 0; i + 1 < static_cast<uint32_t>(btc::coin::kCoinPoolSeenTxMax); ++i) {
             uint256 h;
             std::memcpy(h.begin(), &i, sizeof(i));
             h.data()[31] = 0xef;
-            live[0]->hooks.fetch(h, false);
+            fillers.push_back(h);
         }
+        hx.pool->request_txs(fillers);
         live[0]->hooks.tx(t7);
         CHECK(hx.forwarded_txs == 1, "[J3] a renewed ask whose older record the bound dropped is still passed on");
     }
@@ -1150,6 +1160,29 @@ int run_coin_peer_pool_kat()
     }
 
     // ── [P] fetch_bodies ──────────────────────────────────────────────────────
+    {
+        // The catch-up's filter: NODE_NETWORK peers only.
+        Harness hx;
+        hx.pool->tick();
+        handshake(hx, 2);
+        auto live = handshaked_peers(hx);
+        live[0]->svc = uint64_t{1} << 10;                          // NODE_NETWORK_LIMITED only
+        live[1]->svc = (uint64_t{1} << 10) | (uint64_t{1} << 3);   // LIMITED | WITNESS
+        uint256 prev = hx.root;
+        std::vector<BlockType> c;
+        for (uint32_t i = 1; i <= 12; ++i) {
+            c.push_back(make_block(prev, 970000 + i, 700 + i, {make_spend(300 + i)}));
+            prev = block_hash(c.back());
+            hx.add(c.back());
+        }
+        const uint256 deep = block_hash(c[0]);
+        CHECK(hx.pool->fetch_bodies({deep}, bip110::coin::serves_all_blocks) == 0 && asks_for(hx, deep) == 0,
+              "[P] serves_all_blocks: no NODE_NETWORK peer, the body is not asked");
+        live[1]->svc |= 1;   // NODE_NETWORK
+        CHECK(hx.pool->fetch_bodies({deep}, bip110::coin::serves_all_blocks) == 1
+                  && live[1]->asked_for(deep) == 1 && live[0]->asked_for(deep) == 0,
+              "[P] serves_all_blocks: asked of the NODE_NETWORK peer only");
+    }
     {
         Harness hx;
         hx.pool->tick();
