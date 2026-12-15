@@ -524,31 +524,18 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
     // template, so the stratum layer sends no job.
     if (!work_hold().empty())
         return {nlohmann::json::object(), nullptr};
-    // Stage 4c (coinbasevalue wire): the full GBT-shaped template
-    // (previousblockhash, bits, version, curtime, mintime, transactions[])
-    // is assembled by the embedded dgb::coin::TemplateBuilder in a following
-    // slice. What lands here is the consensus-bearing reward field: the
-    // coinbasevalue for the NEXT block, derived through the #207 SSOT
+    // The coinbasevalue for the NEXT block goes through the #207 SSOT
     // (coinbase_value -> resolve_coinbase_value -> subsidy_func) keyed on the
     // absolute next-block height from the #209 HeaderChain accessor
     // (next_block_height() == tip_height()+1, or base_height for an empty
-    // chain). Embedded path: no external-daemon GBT value is plumbed in yet
-    // and mempool-fee aggregation is not wired, so total_fees = 0 here. Both
-    // compose in later slices WITHOUT changing this SSOT call (a present GBT
-    // coinbasevalue stays authoritative; fees add on top of subsidy).
+    // chain): digibyted's coinbasevalue with its body, else the subsidy plus
+    // the fees of the published mempool body's transactions, else the
+    // subsidy alone.
     const uint32_t next_h = chain_.next_block_height();
 
-    // Phase B: feed the served template from the in-process embedded Mempool,
-    // mirroring the embedded node path (#248, embedded_coin_node.hpp). The
-    // make_mempool_tx_source SSOT selects fee-sorted txs up to BLOCK_MAX_WEIGHT
-    // and shapes them into the GBT transactions[] form build_work_template passes
-    // through verbatim; their fee total folds into coinbasevalue via the #207
-    // resolve_coinbase_value SSOT (NOT added to the template). On today's empty
-    // embedded mempool this yields an empty transactions[] and total_fees=0 --
-    // byte-identical to the prior coinbase-only template; it lights up unchanged
-    // once the embedded P2P mempool feed populates the pool.
     // The block's transactions are decided below, once the header's source
-    // is known (one source for both).
+    // is known: digibyted's body, else the mempool body build_mempool_body
+    // published (selected off this thread), else none.
 
     // GBT-scaffold fields the embedded path can derive TRUTHFULLY from current
     // chain state, ahead of a full dgb::coin::TemplateBuilder port (M3 TODO):
@@ -562,10 +549,9 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
     //   mintime      — median_time_past()+1 (#209 accessor): DGB Core's
     //                  ContextualCheckBlockHeader lower bound (nTime > MTP). An
     //                  empty chain returns INT64_MIN (unconstrained) -> emit 0.
-    //   transactions — fee-sorted mempool selection via make_mempool_tx_source
-    //                  (BLOCK_MAX_WEIGHT cap), shaped into GBT {data,txid,hash,fee}
-    //                  objects; their fee total folds into the coinbasevalue above
-    //                  (#207 SSOT). Empty embedded mempool -> empty array, fees 0.
+    //   transactions — the body chosen below as GBT {data,txid,hash,fee,sigops}
+    //                  objects (only when asked for: the job build reads the
+    //                  parsed body); none: an empty array.
     //
     // previousblockhash — the tip block id. Emitted ONLY when the HeaderChain
     //                  carries a real tip hash (tip_hash() accessor): the
@@ -671,14 +657,17 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
     if (embedded_behind && from_gbt && tip_state_.exchange(2) != 2)
         LOG_WARNING << "[DGB-STRATUM] header chain behind its tip: serving digibyted's template until it syncs";
 
-    // The block's transactions, from one source with its header:
+    // The block's transactions, in this order:
     //  - digibyted's header: its own body (GBT transactions[] and
     //    coinbasevalue), as python takes it;
     //  - an embedded header that digibyted's fresh published template is
     //    on (the same prevhash): that body, at digibyted's height and bits;
-    //  - else none (the embedded mempool's transactions are not used yet).
-    // None: coinbase-only, the subsidy alone. The body is the template's
-    // parsed set (attach_parsed): the JSON copy only when asked for.
+    //  - else (no digibyted body: none, stale, another block's) the published
+    //    mempool body, when mempool_body_for serves it for this prevhash and
+    //    height: coinbasevalue = subsidy + its fees;
+    //  - else none: coinbase-only, the subsidy alone.
+    // The body is the template's parsed set (attach_parsed): the JSON copy
+    // only when asked for.
     if (!from_gbt && in.previousblockhash) {
         int state = 0;
         int bits_state = 0;
@@ -726,11 +715,22 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
         }
     }
     std::shared_ptr<const dgb::coin::TemplateBody> body;
+    std::shared_ptr<const MempoolBodyView> mempool_matched;   // the published body for this block
+    std::shared_ptr<const MempoolBodyView> mempool_body;
+    if (!(gbt_body && gbt_body->coinbasevalue) && in.previousblockhash)
+        mempool_body = mempool_body_for(*in.previousblockhash, in.next_height, &mempool_matched);
     if (gbt_body && gbt_body->coinbasevalue) {
         in.transactions  = with_tx_json && gbt_body->transactions.is_array() ? gbt_body->transactions
                                                                              : nlohmann::json::array();
         in.coinbasevalue = *gbt_body->coinbasevalue;
         body = gbt_body->parsed ? gbt_body->parsed : dgb::coin::parse_template_body(gbt_body->transactions);
+    } else if (mempool_body) {
+        // The subsidy plus every body tx's fee; a job that keeps a shorter
+        // prefix claims the fees of that prefix only (build_coinbase:
+        // python_inclusion / fitting_prefix -> subsidy_for_prefix).
+        in.transactions  = with_tx_json ? mempool_body->transactions : nlohmann::json::array();
+        in.coinbasevalue = coinbase_value(in.next_height, mempool_body->total_fees, std::nullopt);
+        body = mempool_body->body;
     } else {
         in.transactions  = nlohmann::json::array();
         in.coinbasevalue = coinbase_value(in.next_height, /*total_fees=*/0, std::nullopt);
@@ -745,6 +745,7 @@ DGBWorkSource::TemplateView DGBWorkSource::current_template(bool with_tx_json) c
             sum.height = t["height"].get<uint32_t>();
             sum.bits = static_cast<uint32_t>(std::stoul(t["bits"].get<std::string>(), nullptr, 16));
             sum.coinbase_value = t.value("coinbasevalue", uint64_t(0));
+            sum.quorum_refused = mempool_matched ? mempool_matched->quorum_refused : 0;
             std::lock_guard<std::mutex> lk(summary_mutex_);
             summary_ = sum;
         }
@@ -2228,6 +2229,242 @@ std::shared_ptr<const DGBWorkSource::GbtTip> DGBWorkSource::resolve_gbt_tip_fall
         }
     }
     return tip;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The job body from the embedded mempool.
+// ─────────────────────────────────────────────────────────────────────────────
+
+namespace {
+
+// True at most once a minute per `last`.
+bool once_a_minute(std::atomic<int64_t>& last)
+{
+    const int64_t now = static_cast<int64_t>(std::time(nullptr));
+    int64_t was = last.load();
+    return now - was >= 60 && last.compare_exchange_strong(was, now);
+}
+
+// The room a mempool body is selected for: DigiByte's block limits beside a
+// coinbase of python's estimate (Share.gentx_weight, 200,000 WU) whose legacy
+// sigop cost is that of PPLNS_MAX_OUTPUTS P2PKH payouts and a P2PKH donation
+// (4 each). A job whose coinbase takes more keeps a shorter prefix
+// (fitting_prefix) and claims the fees of that prefix only.
+dgb::coin::BlockRoom mempool_body_room()
+{
+    return dgb::coin::block_room(dgb::coin::kGentxWeightEstimate,
+                                 4 * (static_cast<uint64_t>(dgb::coin::PPLNS_MAX_OUTPUTS) + 1));
+}
+
+// The body as GBT transactions[] ({data, txid, hash, fee, sigops, weight}).
+nlohmann::json body_transactions_json(const dgb::coin::TemplateBody& b)
+{
+    nlohmann::json a = nlohmann::json::array();
+    for (std::size_t i = 0; i < b.txs.size(); ++i) {
+        const dgb::coin::JobTx& t = b.txs[i];
+        nlohmann::json e = {{"data", b.hex && i < b.hex->size() ? (*b.hex)[i] : std::string()},
+                            {"txid", t.txid.GetHex()},
+                            {"hash", t.wtxid.GetHex()},
+                            {"sigops", t.sigops},
+                            {"weight", dgb::coin::tx_weight(t)}};
+        if (t.fee)
+            e["fee"] = *t.fee;
+        a.push_back(std::move(e));
+    }
+    return a;
+}
+
+// The txs a template for `v`'s block takes from `v`; none: no body.
+const std::vector<dgb::coin::JobTx>* served_txs(const DGBWorkSource::MempoolBodyView& v)
+{
+    return v.reason.empty() && v.body && !v.body->txs.empty() ? &v.body->txs : nullptr;
+}
+
+// A template for `now`'s block takes the same txs and fees from `now` as it
+// took from `old` (none from a body for another block).
+bool serves_same(const DGBWorkSource::MempoolBodyView* old, const DGBWorkSource::MempoolBodyView& now)
+{
+    const auto* a = old && old->prev == now.prev && old->height == now.height ? served_txs(*old) : nullptr;
+    const auto* b = served_txs(now);
+    if (!a || !b)
+        return a == b;
+    if (old->view_best != now.view_best || old->total_fees != now.total_fees || a->size() != b->size())
+        return false;
+    for (std::size_t i = 0; i < a->size(); ++i)
+        if ((*a)[i].txid != (*b)[i].txid)
+            return false;
+    return true;
+}
+
+} // namespace
+
+void DGBWorkSource::set_view_tip_fn(ViewTipFn fn)
+{
+    std::lock_guard<std::mutex> lk(mempool_body_mutex_);
+    view_tip_fn_ = std::move(fn);
+}
+
+void DGBWorkSource::set_mempool_coin_lookup(dgb::coin::MempoolCoinLookup fn)
+{
+    std::lock_guard<std::mutex> lk(mempool_body_mutex_);
+    mempool_coin_lookup_ = std::move(fn);
+}
+
+void DGBWorkSource::set_mempool_tx_eligible(dgb::coin::MempoolTxEligibleFn fn)
+{
+    std::lock_guard<std::mutex> lk(mempool_body_mutex_);
+    mempool_tx_eligible_ = std::move(fn);
+}
+
+std::optional<DGBWorkSource::MempoolBodyTip> DGBWorkSource::mempool_body_tip() const
+{
+    const auto th = chain_.tip_hash();
+    const auto tip_h = chain_.tip_height();
+    if (!th || !tip_h)
+        return std::nullopt;
+    MempoolBodyTip t;
+    t.prev = lower_hex(u256_be_display_hex(*th));
+    t.height = *tip_h + 1;
+    t.mtp = chain_.median_time_past();
+    return t;
+}
+
+bool DGBWorkSource::build_mempool_body(const MempoolBodyTip& tip)
+{
+    if (!serve_mempool_txs_.load())
+        return false;
+    std::lock_guard<std::mutex> build_lk(mempool_build_mutex_);
+    ViewTipFn tip_fn;
+    dgb::coin::MempoolCoinLookup lookup;
+    dgb::coin::MempoolTxEligibleFn eligible;
+    {
+        std::lock_guard<std::mutex> lk(mempool_body_mutex_);
+        tip_fn = view_tip_fn_;
+        lookup = mempool_coin_lookup_;
+        eligible = mempool_tx_eligible_;
+    }
+    if (!tip_fn || !lookup || tip.height == 0)
+        return false;
+
+    MempoolBodyView v;
+    v.prev = lower_hex(tip.prev);
+    v.height = tip.height;
+    const std::pair<uint256, uint32_t> view = tip_fn();
+    v.view_best = view.first;
+    if (lower_hex(view.first.GetHex()) != v.prev || view.second + 1 != v.height) {
+        // The view is not at the header chain's tip (its best block is not
+        // the tip, or its height is not the tip's): no selection.
+        mb_view_not_at_tip_.fetch_add(1, std::memory_order_relaxed);
+        v.reason = "view-not-at-tip";
+    } else {
+        dgb::coin::MempoolBodyParams p;
+        p.height = v.height;
+        p.tip_mtp = tip.mtp;
+        p.room = mempool_body_room();
+        p.allow_witness = mempool_allow_witness_.load();
+        // No hook: every tx refused.
+        p.tx_eligible = eligible ? eligible : dgb::coin::announce_quorum_unwired();
+        dgb::coin::MempoolBody mb =
+            dgb::coin::select_mempool_body(mempool_.snapshot_entries(p.min_feerate_sat_per_kvb), lookup, p);
+        mb_builds_.fetch_add(1, std::memory_order_relaxed);
+        // The view moved during the selection: not published (the next
+        // build is for its new best block).
+        if (tip_fn() != view)
+            return false;
+        v.total_fees = mb.total_fees;
+        v.quorum_refused = mb.quorum_refused;
+        v.excluded = mb.excluded.size();
+        v.transactions = body_transactions_json(mb.body);
+        v.body = std::make_shared<const dgb::coin::TemplateBody>(std::move(mb.body));
+        if (v.quorum_refused > 0) {
+            static std::atomic<int64_t> s_last_quorum_log{0};
+            if (once_a_minute(s_last_quorum_log))
+                LOG_INFO << "[DGB-STRATUM] mempool body: " << v.quorum_refused
+                         << " txs refused by the announce quorum (helper not wired)";
+        }
+    }
+    return publish_mempool_body(std::move(v));
+}
+
+bool DGBWorkSource::publish_mempool_body(MempoolBodyView v)
+{
+    if (!v.body) {
+        auto empty = std::make_shared<dgb::coin::TemplateBody>();
+        empty->hex = std::make_shared<std::vector<std::string>>();
+        v.body = std::move(empty);
+    }
+    auto pub = std::make_shared<const MempoolBodyView>(std::move(v));
+    bool moved = false;
+    {
+        std::lock_guard<std::mutex> lk(mempool_body_mutex_);
+        moved = !serves_same(published_mempool_body_.get(), *pub);
+        published_mempool_body_ = std::move(pub);
+    }
+    if (moved) {
+        mb_published_.fetch_add(1, std::memory_order_relaxed);
+        bump_work_generation();
+    }
+    return moved;
+}
+
+std::shared_ptr<const DGBWorkSource::MempoolBodyView> DGBWorkSource::published_mempool_body() const
+{
+    std::lock_guard<std::mutex> lk(mempool_body_mutex_);
+    return published_mempool_body_;
+}
+
+DGBWorkSource::MempoolBodyCounters DGBWorkSource::mempool_body_counters() const
+{
+    MempoolBodyCounters c;
+    c.builds = mb_builds_.load();
+    c.published = mb_published_.load();
+    c.view_not_at_tip = mb_view_not_at_tip_.load();
+    c.fees_unknown = mb_fees_unknown_.load();
+    return c;
+}
+
+std::shared_ptr<const DGBWorkSource::MempoolBodyView> DGBWorkSource::mempool_body_for(
+    const std::string& prev, uint32_t height, std::shared_ptr<const MempoolBodyView>* matched) const
+{
+    std::shared_ptr<const MempoolBodyView> pub;
+    ViewTipFn tip_fn;
+    {
+        std::lock_guard<std::mutex> lk(mempool_body_mutex_);
+        pub = published_mempool_body_;
+        tip_fn = view_tip_fn_;
+    }
+    // A body for this block: the template's prevhash and height.
+    if (!pub || !pub->body || pub->prev != lower_hex(prev) || pub->height != height)
+        return nullptr;
+    if (matched)
+        *matched = pub;
+    if (!serve_mempool_txs_.load())
+        return nullptr;
+    if (!pub->reason.empty() || pub->body->txs.empty())
+        return nullptr;
+    // The view at the template's tip: its best block is the template's
+    // prevhash, its height one below the template's, and it is the view the
+    // body was priced against.
+    const std::pair<uint256, uint32_t> view = tip_fn ? tip_fn() : std::pair<uint256, uint32_t>{};
+    if (!tip_fn || lower_hex(view.first.GetHex()) != pub->prev || view.second + 1 != height
+        || view.first != pub->view_best) {
+        mb_view_not_at_tip_.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<int64_t> s_last_view_log{0};
+        if (once_a_minute(s_last_view_log))
+            LOG_INFO << "[DGB-STRATUM] mempool body for height " << height
+                     << " not served: the UTXO view is not at the tip (view-not-at-tip)";
+        return nullptr;
+    }
+    // Every transaction carries its fee.
+    if (!dgb::coin::body_fees_all_known(*pub->body)) {
+        mb_fees_unknown_.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<int64_t> s_last_fee_log{0};
+        if (once_a_minute(s_last_fee_log))
+            LOG_ERROR << "[DGB-STRATUM] mempool body for height " << height
+                      << " holds a transaction without a known fee (fee-unknown): dropped, coinbase-only";
+        return nullptr;
+    }
+    return pub;
 }
 
 uint256 DGBWorkSource::try_mint_share(const MintShareInputs& in) const
