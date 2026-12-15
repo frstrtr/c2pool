@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "MainWindow.hpp"
 
+#include "ApiReachability.hpp"
+
 #include <QAction>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -344,26 +346,26 @@ void MainWindow::updateDaemonState(bool api_online)
         // Managed by us — PageLaunch signals handle the label
         return;
     }
-    if (api_online) {
-        daemonStateLabel_->setText("Daemon: running (external)");
-        daemonStateLabel_->setStyleSheet("color: #1d7f3b;");
-    } else {
-        daemonStateLabel_->setText("Daemon: stopped");
-        daemonStateLabel_->setStyleSheet("color: #b04020;");
-    }
+    daemonStateLabel_->setText(
+        QString::fromLatin1(c2pool_qt::externalDaemonStateText(api_online)));
+    daemonStateLabel_->setStyleSheet(api_online ? "color: #1d7f3b;" : "color: #b04020;");
 }
 
 void MainWindow::refreshCurrentPage()
 {
     const int idx = stack_->currentIndex();
-    switch (idx) {
-    case 0: {
-        // Ping the API even on Launch page so daemon state updates
+    // Probe the API on every page whose own refresh does not always send an
+    // ApiClient request (Launch, the embedded Sharechain / PPLNS views,
+    // Settings, Tx Inject), so the status bar follows the node those pages
+    // read.
+    if (!c2pool_qt::pageRefreshQueriesApi(idx)) {
         api_.getText("/uptime",
             [](const QString&) { /* connectionStateChanged handles it */ },
             [](const QString&) { });
-        break;
     }
+    switch (idx) {
+    case 0:
+        break;
     case 1:
         overviewPage_->refresh(&api_);
         statusLabel_->setText("Overview refreshed");

@@ -214,6 +214,7 @@ cd secp256k1
 mkdir build && cd build
 cmake .. -DCMAKE_OSX_ARCHITECTURES=arm64 \
     -DCMAKE_INSTALL_PREFIX=$HOME/arm64-deps \
+    -DSECP256K1_ENABLE_MODULE_RECOVERY=ON \
     -DSECP256K1_BUILD_TESTS=OFF \
     -DSECP256K1_BUILD_EXHAUSTIVE_TESTS=OFF \
     -DSECP256K1_BUILD_BENCHMARK=OFF \
@@ -221,6 +222,9 @@ cmake .. -DCMAKE_OSX_ARCHITECTURES=arm64 \
 cmake --build . -j$(sysctl -n hw.ncpu)
 cmake --install . --prefix $HOME/arm64-deps
 ```
+
+`SECP256K1_ENABLE_MODULE_RECOVERY=ON` is required: upstream leaves the recovery
+module off by default, and c2pool does not build without it.
 
 ### 2. Build c2pool for arm64
 

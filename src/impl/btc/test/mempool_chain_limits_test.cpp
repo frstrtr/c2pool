@@ -553,11 +553,14 @@ TEST(BtcMempoolChainLimits, SizesRoundUpAndPackagesSum)
     EXPECT_EQ((*pool.package_of(compute_txid(c)))[1], 7'000u);
 }
 
-// The size limits: 101,000 vbytes of ancestry.
+// The size limits: 101,000 vbytes of ancestry. Two txs of ~50,000 vbytes
+// make it (one tx is at most 400,000 WU, Core's standard size).
 TEST(BtcMempoolChainLimits, AncestorSizeLimit)
 {
     Mempool pool;
-    const auto big = spend(coin(3), 0, 1, /*script_len=*/99'950);   // ~100,000 vbytes
+    const auto half = spend(coin(3), 0, 1, /*script_len=*/49'950);            // ~50,000 vbytes
+    const auto big = spend(compute_txid(half), 0, 1, /*script_len=*/49'950);  // and its child
+    ASSERT_TRUE(pool.add_tx(half));
     ASSERT_TRUE(pool.add_tx(big));
     const auto bp = *pool.package_of(compute_txid(big));
     ASSERT_GT(bp[1], 99'900u);

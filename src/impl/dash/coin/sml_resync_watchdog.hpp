@@ -92,7 +92,11 @@ public:
         uint32_t max_attempts{3};
     };
 
-    /// What the caller should send: getmnlistd(base = sml_at, target = tip).
+    /// A re-ask that is due: its target (the tip) and attempt number. `base`
+    /// is the block the SML was current at when the watchdog fired
+    /// (sml_at). CoinStateMaintainer, the one caller, does not send it: the
+    /// base of its re-ask comes from its tip ask plan (send_tip_reask), and
+    /// req->base is ignored.
     struct Request {
         uint256  base;
         uint256  target;

@@ -28,6 +28,10 @@ test('a stratum port renders host:port', () => {
   assert.equal(render({ external_ip: 'usa.example', worker_port: 7903 }), 'stratum+tcp://usa.example:7903');
   assert.equal(render({ worker_port: 9327 }), 'stratum+tcp://pool.example:9327');
   assert.equal(render({ external_ip: '0.0.0.0', worker_port: 7903 }), 'stratum+tcp://pool.example:7903');
+  assert.equal(render({ external_host: 'ltc.example.org', external_ip: '203.0.113.7', worker_port: 9327 }),
+               'stratum+tcp://ltc.example.org:9327');
+  assert.equal(render({ external_host: '', external_ip: '203.0.113.7', worker_port: 9327 }),
+               'stratum+tcp://203.0.113.7:9327');
 });
 
 test('worker_port 0 or absent says the node has no stratum port', () => {
