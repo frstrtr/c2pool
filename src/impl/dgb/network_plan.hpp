@@ -5,13 +5,15 @@
 // discovery (--coin-p2p-discover: DNS, fixed and HTTP seeds, then the peer
 // table's dials), the embedded DOGE node's peer discovery (--merged DOGE with
 // a DOGE P2P port: DNS, fixed and HTTP seeds) and the sharechain's public
-// default seeds (no --sharechain-addnode).
+// default seeds (no --sharechain-addnode), and with --http the public-IP
+// probe for /node_info (core MiningInterface::auto_detect_external_info;
+// not under --regtest).
 //
 // --offline (alias --no-discovery) turns all of it off, as bip110's
 // (bip110::coin::plan_network): no coin or DOGE discovery, no default
-// sharechain seed, and the sharechain dials only the peers named with
-// --sharechain-addnode (LAN / loopback test setups). A named DOGE daemon
-// (--doge-p2p-address) and --coin-daemon are still dialed. --offline wins over
+// sharechain seed, no public-IP probe, and the sharechain dials only the
+// peers named with --sharechain-addnode (LAN / loopback test setups). A named
+// DOGE daemon (--doge-p2p-address) and --coin-daemon are still dialed. --offline wins over
 // --coin-p2p-discover, which is reported as ignored. DGB has no coin P2P
 // inbound listener; the sharechain listener stays up.
 //
@@ -41,6 +43,7 @@ struct NetworkPlan
     bool sharechain_default_seeds = false; // the public DEFAULT_BOOTSTRAP_HOSTS
     bool sharechain_named_only = false;    // sharechain dials only the --sharechain-addnode peers
     bool discover_ignored = false;         // --coin-p2p-discover given with --offline
+    bool public_ip_probe = false;          // /node_info external_ip lookup (auto_detect_external_info); not under --regtest
 };
 
 inline NetworkPlan plan_network(const NetworkPlanInputs& in)
@@ -54,6 +57,7 @@ inline NetworkPlan plan_network(const NetworkPlanInputs& in)
     p.coin_discover = in.coin_p2p_discover;
     p.doge_discover = true;
     p.sharechain_default_seeds = in.sharechain_addnodes == 0 && !in.regtest;
+    p.public_ip_probe = !in.regtest;
     return p;
 }
 

@@ -9,6 +9,7 @@
 #include <pool/protocol.hpp>
 #include <pool/peer_link_rule.hpp>
 #include <core/common.hpp>
+#include <core/log_text.hpp>
 #include <core/factory.hpp>
 #include <core/socket.hpp>
 #include <core/message.hpp>
@@ -160,16 +161,9 @@ public:
 
     void got_addr(NetService addr, uint64_t services, uint64_t timestamp)
     {
-    	if (m_addrs.check(addr))
-    	{
-    		auto old = m_addrs.get(addr);
-    		m_addrs.update(addr, {services, old.m_first_seen, std::max(old.m_last_seen, timestamp)});
-    	}
-    	else
-    	{
-    		if (m_addrs.len() < 10000)
-    			m_addrs.add(addr, {services, timestamp, timestamp});
-    	}
+        // One locked step (a known address keeps first_seen and takes the
+        // later last_seen; a new one only while the book is under 10000).
+        m_addrs.touch(addr, services, timestamp, 10000);
     }
 
 	std::vector<core::AddrStorePair> get_good_peers(size_t max_count)
@@ -230,7 +224,7 @@ public:
             stats.count_in(rmsg->m_command);
             if (stats.trace_enabled.load(std::memory_order_relaxed))
                 LOG_DEBUG_POOL << "[p2p-msg] in "
-                               << std::string(core::obs::trim_command(rmsg->m_command))
+                               << core::log_text(core::obs::trim_command(rmsg->m_command))
                                << " <- " << service.to_string();
         }
 

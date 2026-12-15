@@ -383,12 +383,12 @@ TEST(DashSpork, HandshakeSendsGetSporks)
     ASSERT_TRUE(rig.client.is_handshake_complete());
     const auto* p = rig.client.peer_session(SporkRig::peer_key(1));
     ASSERT_NE(p, nullptr);
-    // Exactly three writes this session: our version on attach, the verack
-    // ack, and the getsporks pull on handshake completion. (promote_primary
-    // writes nothing; no discovery consumer is registered. #968a sends no
-    // blanket sendcmpct at verack: compact_negotiation.hpp.)
-    EXPECT_EQ(p->msgs_sent, 3u)
-        << "expected version + verack + getsporks by handshake completion";
+    // Exactly four writes this session: our version on attach, the verack
+    // ack, and on handshake completion the getsporks pull and sendcmpct(0, 1)
+    // (#968, dashcore VERACK branch). (promote_primary writes nothing; no
+    // discovery consumer is registered.)
+    EXPECT_EQ(p->msgs_sent, 4u)
+        << "expected version + verack + getsporks + sendcmpct by handshake completion";
 }
 
 TEST(DashSpork, VerifiedSporkRefinesClientStateAndBadSigDoesNot)

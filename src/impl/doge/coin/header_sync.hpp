@@ -17,7 +17,13 @@
 ///     every peer (HeaderAsks): no second getheaders to a peer while one is
 ///     unanswered (2 min, Core's HEADERS_RESPONSE_TIME), and while the chain
 ///     catches up one announcer per new block (Core: one new peer per
-///     block). Before, every inv during catch-up asked every peer.
+///     block). Before, every inv during catch-up asked every peer;
+///   - once the chain is synced, the follow-up after a batch does not wait
+///     for its answer (HeaderAsks::follow_up). That answer is an empty
+///     headers message, which does not reach HeaderAsks::answered, and a
+///     peer marked as waiting loses its block announcements for
+///     RESPONSE_TIME: they come in with the 60 s poll. Core clears the wait
+///     on any headers message, an empty one included (net_processing.cpp).
 
 #include <core/uint256.hpp>
 
@@ -110,11 +116,27 @@ public:
         return true;
     }
 
-    /// A getheaders went to `peer` (any path: the poll, a follow-up).
+    /// A getheaders went to `peer`: the poll's one peer while the chain
+    /// catches up, a request for a body's unknown parent, or another peer
+    /// asked for an announcement whose announcer is gone. (The synced poll
+    /// asks every peer and records nothing; a follow-up goes through
+    /// follow_up.)
     void sent(const std::string& peer, Clock::time_point now)
     {
         std::lock_guard<std::mutex> lock(m_mu);
         if (!peer.empty())
+            sent_locked(peer, now);
+    }
+
+    /// A follow-up getheaders (after a batch with new headers) went to
+    /// `peer`. While the chain catches up it waits for its answer, the next
+    /// batch, like any other getheaders. Once synced it does not: its answer
+    /// is an empty headers message, which never reaches answered(), and the
+    /// peer's next block announcement has to be asked at once.
+    void follow_up(const std::string& peer, bool chain_synced, Clock::time_point now)
+    {
+        std::lock_guard<std::mutex> lock(m_mu);
+        if (!peer.empty() && !chain_synced)
             sent_locked(peer, now);
     }
 
