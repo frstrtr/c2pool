@@ -9,10 +9,11 @@
 // io_context), its 3 s poll, and what the rest of the node asks of the coin
 // side (the won-block relay, a handshaked peer, the dashboard rows).
 //
-// Threads: everything but live_count(), is_handshake_complete() and rows()
-// runs on the io_context thread (stop() also after it stopped); those three
-// run on any thread, under the pool's lock, so stop() never frees the pool
-// under them.
+// Threads: everything but live_count(), is_handshake_complete(), rows(),
+// caught_up() and tip_height() runs on the io_context thread (stop() also
+// after it stopped); those five run on any thread: live_count() and rows()
+// under the pool's lock, so stop() never frees the pool under them, the
+// others on values the io thread stores.
 
 #include "coin_peer_manager.hpp"
 #include "coin_peer_pool.hpp"
@@ -103,6 +104,7 @@ public:
             start_pin_resolution(*m_w.pin_to_resolve);
         m_pool->tick();
         observe_pins();
+        observe_tip();
         if (m_w.ioc) {
             m_poll_timer = std::make_unique<core::Timer>(m_w.ioc, /*repeat=*/true);
             m_poll_timer->start(btc::coin::kCoinPoolPollSec, [this]() { poll(); });
@@ -116,6 +118,7 @@ public:
             return;
         m_pool->poll();
         observe_pins();
+        observe_tip();
     }
 
     /// Every slot dropped, no further dial (io thread, or after the
@@ -195,8 +198,19 @@ public:
     bool drop_peer(const std::string& key, const char* why) { return m_pool && m_pool->drop_peer(key, why); }
 
     /// Header sync caught up: a peer at our height had no headers after our
-    /// tip, or the last batch the pool passed on was not a full one.
-    bool caught_up() const { return m_caught_up; }
+    /// tip, or the last batch the pool passed on was not a full one (any
+    /// thread).
+    bool caught_up() const { return m_caught_up.load(std::memory_order_relaxed); }
+
+    /// The header chain's tip height at the last tick or headers batch (any
+    /// thread: the chain itself is the io thread's); none while it is empty.
+    std::optional<uint32_t> tip_height() const
+    {
+        const int64_t h = m_tip_height.load(std::memory_order_relaxed);
+        if (h < 0)
+            return std::nullopt;
+        return static_cast<uint32_t>(h);
+    }
 
     /// The pool (tests, diagnostics).
     CoinPeerPool* pool() { return m_pool.get(); }
@@ -209,6 +223,13 @@ private:
         for (const auto& r : rows())
             live = live || is_pin(r.addr);
         m_pin_live.store(live, std::memory_order_relaxed);
+    }
+
+    /// The header tip for the any-thread readers (io thread).
+    void observe_tip()
+    {
+        const auto t = m_w.chain ? m_w.chain->tip_height() : std::nullopt;
+        m_tip_height.store(t ? static_cast<int64_t>(*t) : -1, std::memory_order_relaxed);
     }
 
     CoinPeerPoolHost make_host()
@@ -289,21 +310,22 @@ private:
             const auto t = chain->tip_hash();
             return t ? c2pool::dgb::wire_hash(*t) : uint256();
         };
-        h.caught_up = [this]() { return m_caught_up; };
+        h.caught_up = [this]() { return caught_up(); };
         h.on_empty_headers = [this, tag]() {
-            if (!m_caught_up)
+            if (!caught_up())
                 LOG_INFO << tag << " coin header sync caught up (a coin peer has no headers after our tip)";
-            m_caught_up = true;
+            m_caught_up.store(true, std::memory_order_relaxed);
         };
         h.body_valid = [](const BlockType& b) { return block_body_matches_header(b); };
         auto* node = m_w.node;
         // The sender is set for the ingest (current_peer) while it reads the
         // batch: a misbehaving peer is scored, and dropped, on its own.
         h.on_headers_from = [this, node](const std::string& key, const std::vector<BlockHeaderType>& hs) {
-            m_caught_up = hs.size() < btc::coin::kCoinPoolFullHeadersBatch;
+            m_caught_up.store(hs.size() < btc::coin::kCoinPoolFullHeadersBatch, std::memory_order_relaxed);
             m_current_peer = key;
             node->new_headers.happened(hs);
             m_current_peer.clear();
+            observe_tip();
         };
         h.on_block_announced = [node](const uint256& hash) { node->new_block.happened(hash); };
         h.on_tx = [node](const Transaction& tx) { node->new_tx.happened(tx); };
@@ -377,7 +399,8 @@ private:
     std::chrono::steady_clock::time_point m_pin_resolved_at{};
     std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
     std::string m_current_peer;
-    bool m_caught_up = false;
+    std::atomic<bool> m_caught_up{false};
+    std::atomic<int64_t> m_tip_height{-1};   // observe_tip(); -1: no header
     const bool m_has_pin = !m_w.pins.empty() || m_w.pin_to_resolve.has_value();
     std::atomic<bool> m_pin_live{false};
 };

@@ -349,14 +349,15 @@ TEST(LtcMempoolMwebAdmission, EveryRefusalCode)
     // unexpected_witness: an LTC pool takes witness data (a DOGE pool
     // refuses it: doge_mempool_validity_test.cpp). The sigop bound, the
     // recent refusals and the script checks need a view and script checks
-    // on: mempool_script_verify_test.cpp.
+    // on: mempool_script_verify_test.cpp. mempool_full needs a full pool:
+    // mempool_memory_bounds_test.cpp.
     for (int c = 0; c < Code::count; ++c) {
         const auto code = static_cast<Code>(c);
         const uint64_t want = (code == Code::mweb_pegin || code == Code::mweb_pegout
                                || code == Code::hogex || code == Code::vin_empty
                                || code == Code::unexpected_witness
                                || code == Code::too_many_sigops || code == Code::recent_reject
-                               || code == Code::verify_backlog
+                               || code == Code::verify_backlog || code == Code::mempool_full
                                || code == Code::mandatory_script_verify_flag_failed
                                || code == Code::non_mandatory_script_verify_flag_failed) ? 0u : 1u;
         EXPECT_EQ(st.by_code[c].load(), want) << Mempool::reject_code_name(code);
