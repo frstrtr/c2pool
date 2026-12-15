@@ -29,6 +29,7 @@
 #include <core/log.hpp>
 
 #include <nlohmann/json.hpp>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <fstream>
@@ -117,16 +118,15 @@ public:
     //
     // #930 required only >= 1 distinct NON-self author, which still let a window
     // whose YES-votes ALL trace to a SINGLE origin activate the ratchet alone:
-    //   - a 100%-self window (contabo "72.25% on a ~100%-self window" incident)
-    //     — closed by #930; and
+    //   - a window whose YES-votes are all the node's own — closed by #930; and
     //   - a supermajority authored by ONE entity and injected through a SINGLE
     //     peer connection, arriving with one non-self peer_addr — NOT closed by
     //     #930, because one distinct non-self author cleared its bar of 1.
     // Counting self as an origin and requiring >= 2 distinct origins closes BOTH:
     // no single author/origin (local or one relay) can reach the threshold alone.
     //
-    // 2 = the tightest bar that still permits the intended 2-node prod crossing
-    // (voidbind + G2 dest): each node sees its own YES-votes (self origin) plus
+    // 2 = the tightest bar that still permits a crossing between two nodes:
+    // each node sees its own YES-votes (self origin) plus
     // the peer's relayed YES-votes (one non-self origin) = 2 distinct origins.
     // LIMITATION (unchanged from #930): origins are counted by transient
     // reception address, so a determined single operator holding N addresses can
@@ -161,6 +161,13 @@ public:
         std::lock_guard<std::mutex> lock(state_mutex_);
         return save_count_;
     }
+    /// OBSERVABILITY: the state file said ACTIVATED without the
+    /// distinct-origin marker, and the ratchet started in VOTING.
+    bool discarded_pre_origin_state() const
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return discarded_pre_origin_state_;
+    }
 
     /// OBSERVABILITY ONLY — pure, side-effect-free, no consensus surface.
     ///
@@ -190,14 +197,33 @@ public:
         return RatchetBlocker::NONE;
     }
 
+    using Pair = std::pair<int64_t, int64_t>;   // (share_version, desired_version)
+
+    /// One evaluation at a share of the chain (a step): its pair, and whether
+    /// it differs from the pair before this step (last_pair()).
+    struct StepResult {
+        Pair pair;
+        bool changed = false;
+    };
+
     /// Determine which share version to produce based on network state.
     /// Returns (share_version, desired_version_to_vote).
     ///
     /// current_version: the version we're currently producing (e.g. 36)
     /// target_version: the version we want to upgrade to (e.g. 37)
+    ///
+    /// The node steps only through ltc::ratchet_step (ratchet_entry.hpp), at
+    /// its best share read under the tracker guard passed here.
     std::pair<int64_t, int64_t> get_share_version(
         ShareTracker& tracker,
         const uint256& best_share_hash)
+    {
+        return step(tracker, best_share_hash).pair;
+    }
+
+    /// get_share_version, and whether the pair changed. A call with no chain
+    /// (null or unknown hash) is not a step: it records nothing.
+    StepResult step(ShareTracker& tracker, const uint256& best_share_hash)
     {
         const int64_t current_version = target_version_ - 1; // e.g. 36
         const uint32_t chain_length = PoolConfig::chain_length();
@@ -212,8 +238,8 @@ public:
         if (height < 1)
         {
             if (state() == RatchetState::CONFIRMED)
-                return {target_version_, target_version_};
-            return {current_version, target_version_};
+                return {{target_version_, target_version_}, false};
+            return {{current_version, target_version_}, false};
         }
 
         // Count votes and actual new-format shares in window.
@@ -269,8 +295,8 @@ public:
         if (total == 0)
         {
             if (state() == RatchetState::CONFIRMED)
-                return {target_version_, target_version_};
-            return {current_version, target_version_};
+                return {{target_version_, target_version_}, false};
+            return {{current_version, target_version_}, false};
         }
 
         int vote_pct = (target_votes * 100) / total;
@@ -296,16 +322,35 @@ public:
         // state_mutex_, which is taken last and released before any log line
         // is written (nothing is called out while it is held but save()).
         PendingLog pending;
-        std::pair<int64_t, int64_t> result;
+        StepResult result;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
-            result = transition_locked(pending, height, total, vote_pct, share_pct, full_window,
-                                       distinct_origins, tail, chain_length, confirmation_window,
-                                       current_version);
+            const Pair before = last_pair_locked();
+            result.pair = transition_locked(pending, height, total, vote_pct, share_pct, full_window,
+                                            distinct_origins, tail, chain_length, confirmation_window,
+                                            current_version);
+            result.changed = (result.pair != before);
+            last_pair_ = result.pair;
+            stepped_ = true;
+            step_pending_.store(false, std::memory_order_relaxed);
         }
         pending.emit();
         return result;
     }
+
+    /// The pair of the last step, for readers (dashboards, the PPLNS
+    /// pre-computation); never for a job. Before the first step: the pair a
+    /// step gives in the loaded state with a chain present, VOTING ->
+    /// (target-1, target), ACTIVATED and CONFIRMED -> (target, target).
+    Pair last_pair() const
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return last_pair_locked();
+    }
+
+    /// A sample was not taken (the tracker was busy): owed until the next step.
+    void set_step_pending() { step_pending_.store(true, std::memory_order_relaxed); }
+    bool step_pending() const { return step_pending_.load(std::memory_order_relaxed); }
 
 private:
     // The tail guard's measurement (condition (3)) and its observability.
@@ -437,8 +482,7 @@ private:
             {
                 // --- Distinct-origin precondition (#920, extends #930) ------
                 // Refuse to ACTIVATE on a window whose YES-votes all trace to a
-                // SINGLE origin. #930's mode-2 guard closed the 100%-self case
-                // (the contabo "72.25% on a ~100%-self window" incident) by
+                // SINGLE origin. #930's mode-2 guard closed the 100%-self case by
                 // requiring >= 1 distinct NON-self author, but left the general
                 // hole open: a supermajority authored by ONE entity and injected
                 // through a SINGLE peer connection arrives with one non-self
@@ -616,6 +660,22 @@ private:
     int evals_since_block_log_ = 0;
     int activated_log_count_ = 0;   // the ACTIVATED progress line, every 20th evaluation
     uint64_t save_count_ = 0;       // state file writes
+    bool discarded_pre_origin_state_ = false;   // load() turned a pre-#920 ACTIVATED into VOTING
+    Pair last_pair_{0, 0};          // the pair of the last step (stepped_)
+    bool stepped_ = false;
+
+    // A skipped sample (not guarded by state_mutex_).
+    std::atomic<bool> step_pending_{false};
+
+    // With state_mutex_ held.
+    Pair last_pair_locked() const
+    {
+        if (stepped_)
+            return last_pair_;
+        if (state_ == RatchetState::VOTING)
+            return {target_version_ - 1, target_version_};
+        return {target_version_, target_version_};
+    }
 
     /// OBSERVABILITY ONLY. Queues at most one line naming exactly ONE blocking
     /// condition, always carrying the measured value AND its threshold.
@@ -675,29 +735,60 @@ private:
             std::chrono::system_clock::now().time_since_epoch()).count();
     }
 
+    // The state file records the distinct-origin bar it was written under
+    // ("min_distinct_origins", on every save). A file without it, or with a
+    // lower bar, was written before the rule (#920): its ACTIVATED may rest on
+    // YES-votes of one origin, so it loads as VOTING with the activation and
+    // the count cleared, and the window is evaluated again. Its CONFIRMED is
+    // kept. Every field is read before any is committed: a file that does not
+    // parse, or holds a field of the wrong type, leaves the ratchet in VOTING.
+    // Called from the constructor only.
     void load()
     {
         if (state_file_.empty()) return;
+        RatchetState state = RatchetState::VOTING;
+        int64_t activated_at = 0, confirmed_at = 0;
+        int32_t activated_height = 0, confirm_count = 0;
+        bool discarded = false;
         try {
             std::ifstream f(state_file_);
             if (!f.is_open()) return;
             nlohmann::json j;
             f >> j;
-            std::string s = j.value("state", "voting");
-            if (s == "activated") state_ = RatchetState::ACTIVATED;
-            else if (s == "confirmed") state_ = RatchetState::CONFIRMED;
-            else state_ = RatchetState::VOTING;
-            activated_at_ = j.value("activated_at", int64_t(0));
-            activated_height_ = j.value("activated_height", int32_t(0));
-            confirmed_at_ = j.value("confirmed_at", int64_t(0));
-            confirm_count_ = j.value("confirm_count", int32_t(0));
-            LOG_INFO << "[AutoRatchet] Loaded state: " << ratchet_state_str(state_)
-                     << " (target=V" << target_version_
-                     << " confirmed_at=" << confirmed_at_
-                     << " confirm_count=" << confirm_count_ << ")";
+            const std::string s = j.value("state", "voting");
+            if (s == "activated") state = RatchetState::ACTIVATED;
+            else if (s == "confirmed") state = RatchetState::CONFIRMED;
+            activated_at = j.value("activated_at", int64_t(0));
+            activated_height = j.value("activated_height", int32_t(0));
+            confirmed_at = j.value("confirmed_at", int64_t(0));
+            confirm_count = j.value("confirm_count", int32_t(0));
+            const int bar = j.value("min_distinct_origins", 0);
+            if (state == RatchetState::ACTIVATED && bar < MIN_DISTINCT_ORIGINS) {
+                state = RatchetState::VOTING;
+                activated_at = 0;
+                activated_height = 0;
+                confirmed_at = 0;
+                confirm_count = 0;
+                discarded = true;
+            }
         } catch (const std::exception& e) {
-            LOG_WARNING << "[AutoRatchet] Failed to load state: " << e.what();
+            LOG_WARNING << "[AutoRatchet] Failed to load state (starting in VOTING): " << e.what();
+            return;
         }
+        state_ = state;
+        activated_at_ = activated_at;
+        activated_height_ = activated_height;
+        confirmed_at_ = confirmed_at;
+        confirm_count_ = confirm_count;
+        discarded_pre_origin_state_ = discarded;
+        if (discarded)
+            LOG_WARNING << "[AutoRatchet] state file " << state_file_
+                        << " says activated without min_distinct_origins >= "
+                        << MIN_DISTINCT_ORIGINS << " (#920): starting in VOTING";
+        LOG_INFO << "[AutoRatchet] Loaded state: " << ratchet_state_str(state_)
+                 << " (target=V" << target_version_
+                 << " confirmed_at=" << confirmed_at_
+                 << " confirm_count=" << confirm_count_ << ")";
     }
 
     // Called with state_mutex_ held.
@@ -717,6 +808,7 @@ private:
             j["confirmed_at"] = confirmed_at_;
             j["confirm_count"] = confirm_count_;
             j["target_version"] = target_version_;
+            j["min_distinct_origins"] = MIN_DISTINCT_ORIGINS;
 
             std::ofstream f(state_file_);
             f << j.dump(2);
