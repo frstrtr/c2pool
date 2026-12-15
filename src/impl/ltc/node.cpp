@@ -11,6 +11,7 @@
 
 #include <core/reloaded_block_flag.hpp>   // core::restore_block_flag (a reloaded share keeps its block flag)
 #include <core/common.hpp>
+#include <core/log_text.hpp>
 #include <core/hash.hpp>
 #include <core/known_txs_backing.hpp>
 #include <core/random.hpp>
@@ -402,7 +403,7 @@ std::optional<pool::PeerConnectionType> NodeImpl::handle_version(std::unique_ptr
                  << " says protocol version is "
                  << msg->m_version
                  << ", client version "
-                 << msg->m_subversion;
+                 << core::log_text(msg->m_subversion);
 
         if (peer->m_other_version.has_value())
         {
@@ -1333,13 +1334,11 @@ std::vector<ltc::ShareType> NodeImpl::handle_get_share(std::vector<uint256> hash
     }
 
     // try_to_lock per the architectural rule (node.hpp:67) — IO thread MUST
-    // never block on m_tracker_mutex.  A blocking shared_lock here was the
-    // root cause of the periodic event-loop freeze + SIGABRT cycle on
-    // contabo (2026-04-12, -16, -19, -21, -25): when the compute thread
-    // held the exclusive lock for a long think+clean cycle on a wedged
-    // chain (~30+s), an incoming SHAREREQ on the IO thread would block
-    // here, the watchdog would fire after 30s of io_context unresponsive,
-    // and systemd would restart.
+    // never block on m_tracker_mutex. With a blocking shared_lock here, a
+    // compute thread holding the exclusive lock for a long think+clean
+    // cycle on a wedged chain (~30+ s) blocks an incoming SHAREREQ on the
+    // IO thread; the watchdog fires after 30 s of an unresponsive
+    // io_context and systemd restarts the node.
     //
     // Empty reply does NOT cause peer disconnect — p2pool's downloader
     // (node.py:120) picks a random peer per request and retries; an empty
@@ -1534,24 +1533,25 @@ void NodeImpl::retry_deferred_sharereqs()
                                                               : SHAREREQ_RETRY_INTERVAL);
 }
 
-std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint256>& share_hashes)
+std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint256>& share_hashes,
+                                           const std::shared_lock<std::shared_mutex>& held)
 {
     // F2: the return value is the set of share hashes that ACTUALLY reached this
     // peer's write path. Every early return below abandons the whole batch, and
     // the caller must not mark an abandoned batch as broadcast — see
     // broadcast_share() and core/known_txs_backing.hpp.
 
-    // try_to_lock per the architectural rule (node.hpp:67) — see freeze
-    // analysis in handle_get_share above.  If we can't acquire NOW, skip
-    // this batch.  The shares are still in our chain; the next broadcast
-    // cycle (or the next think() result) picks them up.
-    std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);
-    if (!lock.owns_lock())
+    // Runs under the caller's shared tracker lock: broadcast_share and
+    // readvertise_best_share take it without blocking (try_to_lock, see
+    // tracker_mutex() in node.hpp) and pass it here. A thread must not lock a std::shared_mutex twice, so this takes
+    // no lock of its own. Without the caller's lock on m_tracker_mutex nothing
+    // is sent: the shares stay un-marked and the next broadcast re-offers them.
+    if (!held.owns_lock() || held.mutex() != &m_tracker_mutex)
     {
-        static int defer_log = 0;
-        if (defer_log++ % 50 == 0)
-            LOG_INFO << "[send_shares] tracker busy — skipping send to "
-                     << peer->addr().to_string() << " (will retry next cycle)";
+        static std::atomic<int> missing_log{0};
+        if (missing_log.fetch_add(1, std::memory_order_relaxed) % 50 == 0)
+            LOG_WARNING << "[send_shares] called without the tracker lock — nothing sent to "
+                        << peer->addr().to_string();
         return {};
     }
 
@@ -1854,7 +1854,7 @@ void NodeImpl::broadcast_share(const uint256& share_hash)
     // Walk the chain back from share_hash, collecting un-broadcast shares.
     //
     // F2: do NOT mark them shared here. send_shares() can abandon the entire
-    // batch (tracker-lock miss, empty batch) or skip individual shares (the F3
+    // batch (no tracker lock passed, empty batch) or skip individual shares (the F3
     // tx-completeness gate), and with zero peers connected nothing is written at
     // all. Marking at walk time retires those shares permanently — the next walk
     // breaks on the marked hash, no retry path exists, and m_shared_share_hashes
@@ -1886,7 +1886,7 @@ void NodeImpl::broadcast_share(const uint256& share_hash)
 
     std::vector<uint256> actually_sent;
     for (auto& [nonce, peer] : m_peers) {
-        auto sent = send_shares(peer, to_send);
+        auto sent = send_shares(peer, to_send, lock);
         actually_sent.insert(actually_sent.end(), sent.begin(), sent.end());
         // Record only OUR OWN shares that THIS peer was actually sent, not the
         // pre-gate batch: a share the gate withheld, or a batch send_shares
@@ -2153,7 +2153,7 @@ void NodeImpl::readvertise_best_share()
         return;
 
     for (auto& [nonce, peer] : m_peers) {
-        auto sent = send_shares(peer, to_send);
+        auto sent = send_shares(peer, to_send, lock);
         // Own shares actually sent to THIS peer only; see broadcast_share.
         // Other miners' head shares are re-pushed here on every best change,
         // which is how dba0be63d came to brand them.
@@ -2161,6 +2161,19 @@ void NodeImpl::readvertise_best_share()
     }
     LOG_INFO << "[readvertise] re-pushed " << to_send.size()
              << " head share(s) to " << m_peers.size() << " peer(s) (ROOT-2)";
+}
+
+void NodeImpl::push_best_to_peers()
+{
+    // The best-change push, ahead of the work refresh. Advertise-only: a
+    // failure is logged and the work refresh after it still runs.
+    if (m_peers.empty())
+        return;
+    try {
+        readvertise_best_share();
+    } catch (const std::exception& e) {
+        LOG_WARNING << "[readvertise] best-share push failed: " << e.what();
+    }
 }
 
 std::optional<bool> NodeImpl::io_chain_contains(const uint256& hash) const
@@ -3403,6 +3416,14 @@ void NodeImpl::run_think()
             // taken under the lock); the functions it calls read the chain
             // under their own try-locks.
             if (best_changed) {
+                // Peers first, then the miners' work. The oracle's broadcast
+                // is a best_share_var watcher registered at P2P start
+                // (p2pool node.py:240, main.py:376), ahead of the
+                // WorkerBridge's new_work_event trigger (work.py:1099,
+                // main.py:523): the new best share is queued to every peer
+                // before any job is rebuilt (written at once on a socket with
+                // nothing queued ahead of it).
+                push_best_to_peers();
                 LOG_INFO << "[ASYNC-THINK] IO-phase: best=" << m_best_share_hash.GetHex()
                          << " work refresh starting";
                 auto wr_t0 = std::chrono::steady_clock::now();
@@ -3420,13 +3441,11 @@ void NodeImpl::run_think()
             }
 
             // ROOT-2: re-advertise our head so a peer that handshook while our
-            // verified chain was empty can finally download it.  On best-change
-            // push immediately; additionally fire ONE delayed re-advert when the
-            // verified chain first becomes non-empty (covers peers that connected
-            // during the empty window and never see a best-change event).
-            if (best_changed && !m_peers.empty()) {
-                readvertise_best_share();
-            }
+            // verified chain was empty can finally download it.  A best change
+            // was pushed above, before the work refresh; additionally fire ONE
+            // delayed re-advert when the verified chain first becomes non-empty
+            // (covers peers that connected during the empty window and never
+            // see a best-change event).
             if (m_verified_was_empty && verified_counts && verified_counts->size > 0) {
                 m_verified_was_empty = false;
                 if (!m_readvert_timer)
@@ -4020,7 +4039,8 @@ void NodeImpl::clean_tracker()
       // Lock released — post work refresh + drain to IO thread.
       // Work refresh (1-5s) runs WITHOUT any lock so shared_lock readers
       // (handle_get_share, send_shares) are never blocked.
-      boost::asio::post(*m_context, [this, clean_best_changed]() {
+      const bool tails_dropped = pass_timing.removed > 0;
+      boost::asio::post(*m_context, [this, clean_best_changed, tails_dropped]() {
         // The flags are released after the try, on every path: nothing else
         // releases a posted cycle's flags.
         try {
@@ -4028,14 +4048,17 @@ void NodeImpl::clean_tracker()
             // Enforce the cache_max_* limits. This is the ONLY call site: the code
             // that used to do it (prune_shares) was never called at all.
             evict_caches_io_phase();
+            // Peers learn the new best share the way they do after a think
+            // (run_think's IO phase): re-push the head walk, before the work
+            // refresh (the oracle's order, see run_think).
+            if (clean_best_changed)
+                push_best_to_peers();
             if (clean_best_changed && m_on_best_share_changed) {
                 LOG_INFO << "[CLEAN] IO-phase: work refresh (best changed)";
                 m_on_best_share_changed();
+            } else if (tails_dropped && m_on_tails_dropped) {
+                m_on_tails_dropped();
             }
-            // Peers learn the new best share the way they do after a think
-            // (run_think's IO phase): re-push the head walk.
-            if (clean_best_changed && !m_peers.empty())
-                readvertise_best_share();
             drain_pending_adds();
         } catch (const std::exception& e) {
             LOG_ERROR << "[CLEAN] IO phase failed: " << e.what();
