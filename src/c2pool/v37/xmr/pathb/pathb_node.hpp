@@ -231,6 +231,10 @@ struct NodeEventResult {
     std::uint64_t omitted = 0;   // a peer's placed carrier with room: the receipts this node holds pending in bins open
                                  // at its parent that it did not carry (relay policy, never a verdict)
     Hash32 object{};             // a STRIKE, REFUSE or BAN: the id of the body it names (zero: not decoded; logs only)
+    // The node's own share (on_own_share): its check met the own id under a seed other than its job's (the own hash not
+    // used; the node hashed it), or under its job's seed (the own hash used).
+    bool own_seed_differs = false;
+    bool own_seed_matched = false;
 };
 
 // A family C frame's token class for the relay node (it applies the token):
@@ -347,6 +351,7 @@ struct PathbJob {
     std::uint64_t d = 0;
     std::uint64_t h = 0;
     Hash32 tip{};
+    std::optional<Hash32> seed;          // the RandomX seed its issued job was given (the miner hashes under it)
     MinerTx miner_tx;
     BallotChoice ballot;
     std::uint64_t carried_seq = 0;       // the seq of its template's list
@@ -1611,7 +1616,7 @@ public:
         ReceiptBodyV3 r = job.body;
         r.blob.nonce = nonce;
         const Hash32 own_id = receipt_id(r);
-        own_pow_ = OwnPow{own_id, pow_hash};
+        own_pow_ = OwnPow{own_id, pow_hash, job.seed};
         struct OwnPowReset {
             std::optional<OwnPow>& p;
             ~OwnPowReset() { p.reset(); }
@@ -1638,6 +1643,10 @@ public:
                 ++demoted_.own;
                 if (out.action == NodeAction::Pending) demoted_watch_.insert(own_id);
             }
+        }
+        if (own_pow_) {  // the two marks of this share's check, read before the reset
+            out.own_seed_differs = own_pow_->differs;
+            out.own_seed_matched = own_pow_->matched;
         }
         return out;
     }
@@ -2529,6 +2538,9 @@ private:
     struct OwnPow {
         Hash32 id{};
         Hash32 pow_hash{};
+        std::optional<Hash32> seed;  // the seed its job was issued with (the own hash was made under it)
+        bool differs = false;        // the own id checked under another seed: hashed by the node
+        bool matched = false;        // the own id checked under its job's seed: the own hash used
     };
 
     static std::string hex32(const Hash32& h) { return pid_detail::hex(h); }
@@ -2598,14 +2610,19 @@ private:
     }
 
     // RandomX through the verified-body memo (a body is hashed once); the
-    // node's own share returns its own hash's result. An exception from
+    // node's own share returns its own hash's result when its job's seed is
+    // the seed asked, and is hashed as any body otherwise. An exception from
     // io.verify leaves as RandomxFailure (node-internal).
     bool verify_memo(const HashingBlob& blob, std::uint64_t d, const Hash32& seed) {
         const Hash32 id = receipt_id(blob);
         if (own_pow_ && own_pow_->id == id) {
-            unsigned char h[32];
-            std::copy(own_pow_->pow_hash.begin(), own_pow_->pow_hash.end(), h);
-            return ::xmr::coin::check_hash(h, d);
+            if (own_pow_->seed && *own_pow_->seed == seed) {
+                own_pow_->matched = true;
+                unsigned char h[32];
+                std::copy(own_pow_->pow_hash.begin(), own_pow_->pow_hash.end(), h);
+                return ::xmr::coin::check_hash(h, d);
+            }
+            own_pow_->differs = true;  // its own hash was not made under `seed`: hashed below
         }
         const MemoKey k{id, d, seed};
         if (const auto it = memo_.find(k); it != memo_.end()) return it->second;

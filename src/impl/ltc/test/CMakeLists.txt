@@ -32,6 +32,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # existing allowlisted target (a standalone add_executable would be absent
     # from build.yml's --target list and silently Not-Run — the #769 trap).
     #
+    # ltc_explorer_setting_test.cpp: c2pool-ltc's explorer setting (default
+    # on; off by config or --no-explorer; the command line wins), the served
+    # window, explorer_host on this host, and main_ltc.cpp's wiring of each.
+    # Same folding rule: into the existing allowlisted target.
+    #
     # serve_marked_shares_test.cpp + own_share_reject_marks_test.cpp: getshares
     # replies are complete and contiguous even for shares pushed to a peer that
     # dropped right after (dba0be63d skipped them forever); the narrowed
@@ -39,10 +44,17 @@ if (BUILD_TESTING AND GTest_FOUND)
     # NodeImpl + real loopback peer. Same folding rule: into the existing
     # allowlisted target.
     #
+    # send_shares_lock_test.cpp: send_shares runs under its caller's shared
+    # tracker lock and takes none of its own (a std::shared_mutex must not be
+    # locked twice by one thread). REAL NodeImpl + real loopback peer. Same
+    # folding rule: into the existing allowlisted target.
+    #
     # restart_reload_window_test.cpp: the 2026-11-13 restart stall — a restart
     # reloads the whole persisted window (the store's height index keeps every
     # share of a height; the loader reads the share records). REAL store and
-    # NodeImpl. Same folding rule: into the existing allowlisted target.
+    # NodeImpl. Also the startup seed: the REAL ltc::Node constructor publishes
+    # the reloaded verified best for a job built during the first think. Same
+    # folding rule: into the existing allowlisted target.
     #
     # parent_fetch_rotation_test.cpp: same incident — a parent is asked of every
     # connected peer, at once, before the pacer backs it off. REAL NodeImpl +
@@ -68,8 +80,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # allowlisted target.
     #
     # ingest_bounds_test.cpp + ingest_ownership_test.cpp: the LTC inbound-share
-    # memory bounds that replace the rss_limit_mb self-abort (contabo
-    # 2026-09-09..11). The first is KAT + source-structural (IngestBudget,
+    # memory bounds that replace the rss_limit_mb self-abort. The first is KAT + source-structural (IngestBudget,
     # ancestor-walk depth bound, per-peer remembered-tx cap, and the guards that
     # keep the cache eviction WIRED — its predecessor prune_shares had no call
     # site at all). The second drives a REAL ltc::NodeImpl through
@@ -386,6 +397,16 @@ if (BUILD_TESTING AND GTest_FOUND)
     # outpoint twice is refused and, placed in the pool anyway, never
     # selected; each chain's MAX_MONEY at its boundary. Same folding rule.
     #
+    # mempool_memory_bounds_test.cpp: the pool's memory bounds: the entry
+    # cap, the size cap in base + witness bytes, the unanchored class (100
+    # entries, random eviction, 20-minute expiry, descendants with it), a
+    # block's conflict with its descendants, the extra-txn ring, and the
+    # gauges against a recount. Same folding rule.
+    #
+    # mempool_feerate_index_test.cpp: one feerate-index node per priced
+    # entry through a block's conflict, the unpricing it causes and the
+    # reprice. Same folding rule.
+    #
     # mempool_final_tx_test.cpp: the embedded LTC mempool and template take
     # only txs final in the next block (litecoind IsFinalTx, #2137 S1):
     # admission refuses non_final at the tip's height + 1 / MTP, the
@@ -467,6 +488,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # to the pre-fix bytes; every tracker copy takes the cache lock. Same
     # folding rule.
     #
+    # gentx_mismatch_dump_test.cpp: a share whose coinbase does not match
+    # the PPLNS payouts is refused with a few log lines; the window-sized
+    # dump runs only with C2POOL_LTC_GENTX_DUMP=1, at most 5 times a
+    # process. Same folding rule.
+    #
     # share_v3601_flag_day_test.cpp: share version 3601, the flag day: the
     # version follows from the share's timestamp (not the ratchet), the
     # boundary skips the 60% switch gate (V35 -> V36 keeps it), straddling
@@ -541,6 +567,9 @@ if (BUILD_TESTING AND GTest_FOUND)
     # to the peers as after a think — and a
     # run_think() skipped while a cycle holds the slot is served by one think
     # from the cycle's epilogue (the #854 pending re-think, ported from DASH).
+    # The think watchdog is log-only (a wedged cycle keeps its slot), and a
+    # clean that loses the slot to a think runs once from that think's epilogue.
+    # A dispatch that throws gives the slot back.
     # REAL NodeImpl with its compute thread and a test io_context, plus the
     # slot protocol under thread contention. Same folding rule.
     #
@@ -561,6 +590,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # verbatim against it over random forests, the safety net, the REAL
     # NodeImpl::clean_tracker pass, and (C2POOL_REPLAY_STORE_LTC set) a
     # recorded store. Same folding rule.
+    #
+    # drop_tails_hint_test.cpp (#2263): the supersede hint Step 3 hands to
+    # drop_tails keeps the challenger's bottom only for a non-null key that
+    # is not the incumbent's own segment (the incumbent taken after Step 1's
+    # think), with real compute_supersede_hint hints at CHAIN_LENGTH 400; and
+    # source pins on the Step 3 call and the hint's key. Same folding rule.
     #
     # script_flags_test.cpp: the LTC/DOGE consensus script-flag tables
     # (impl/{ltc,doge}/coin/script_flags.hpp) pinned on both sides of every
@@ -587,10 +622,28 @@ if (BUILD_TESTING AND GTest_FOUND)
     # verify_input_script driven with spends signed here by libsecp256k1
     # (P2PKH, P2WPKH, P2TR key path, P2SH multisig, malformed requests).
     # Same folding rule.
+    # utxo_write_watch_test.cpp: the c2pool-ltc watchdog rule for a silent io
+    # thread (abort past 30 s outside marked UTXO writes or past 300 s in all;
+    # a stall line per check while it waits), writes held open by a test
+    # thread, and main_ltc.cpp's wiring of the mark at each write to the LTC
+    # UTXO store, in the io pulse and in the external watchdog. Reads
+    # main_ltc.cpp through C2POOL_IMPL_DIR. Same folding rule.
+    #
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     add_executable(share_test
         auto_ratchet_blocked_by_test.cpp
+        # auto_ratchet_shared_lock_test.cpp: get_share_version from several
+        # threads under a shared tracker lock, as the IO and PPLNS pre-compute
+        # threads call it: one transition and one state-file write, a new
+        # height counted once by several readers, 0 reports under
+        # ThreadSanitizer.
+        auto_ratchet_shared_lock_test.cpp
         auto_ratchet_sim_test.cpp
+        # auto_ratchet_state_file_test.cpp (#920): every save writes
+        # "min_distinct_origins": 2; a file without it loads its ACTIVATED as
+        # VOTING (count cleared) and keeps its CONFIRMED; a file is read whole
+        # or not at all.
+        auto_ratchet_state_file_test.cpp
         auto_ratchet_tail_guard_test.cpp
         auxpow_tree_slot_test.cpp
         best_share_hash_lock_test.cpp
@@ -623,7 +676,9 @@ if (BUILD_TESTING AND GTest_FOUND)
         doge_utxo_full_test.cpp
         doge_utxo_full_wiring_test.cpp
         doge_utxo_lane_test.cpp
+        drop_tails_hint_test.cpp
         emergency_decay_overflow_test.cpp
+        explorer_self_addresses_test.cpp
         f11_donation_invariance_test.cpp
         fill_budget_kat_test.cpp
         fill_budget_runtime_kat_test.cpp
@@ -631,6 +686,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         found_block_rpc_view_test.cpp
         found_block_verify_test.cpp
         found_block_wiring_test.cpp
+        gentx_mismatch_dump_test.cpp
         head_retention_test.cpp
         head_gc_test.cpp
         head_score_block_solution_test.cpp
@@ -642,9 +698,20 @@ if (BUILD_TESTING AND GTest_FOUND)
         ingest_convergence_test.cpp
         ingest_ownership_test.cpp
         invalid_pow_score_test.cpp
+        # io_chain_reads_lock_test.cpp: the version handler's best share and a
+        # share reply's oldest parent read the chain under the tracker lock taken
+        # with try_to_lock (busy: download runs, no parent this cycle); a churn
+        # case for ThreadSanitizer. Reads node.cpp through C2POOL_IMPL_DIR.
+        io_chain_reads_lock_test.cpp
+        # io_phase_verified_counts_test.cpp: run_think()'s IO phase reads the
+        # verified chain only through counts taken under the tracker lock; a
+        # mint while the epilogue runs (a case for ThreadSanitizer). Reads
+        # node.cpp through C2POOL_IMPL_DIR.
+        io_phase_verified_counts_test.cpp
         legacy_addrme_self_probe_test.cpp
         listen_port_guard_test.cpp
         local_share_block_hook_test.cpp
+        ltc_explorer_setting_test.cpp
         ltc_fd_plan_test.cpp
         ltc_full_view_prices_old_inputs_test.cpp
         ltc_gentx_golden_kat_test.cpp
@@ -656,6 +723,8 @@ if (BUILD_TESTING AND GTest_FOUND)
         ltc_utxo_lane_rerun_test.cpp
         mempool_bip68_test.cpp
         mempool_check_transaction_test.cpp
+        mempool_feerate_index_test.cpp
+        mempool_memory_bounds_test.cpp
         mempool_final_tx_test.cpp
         mempool_mweb_admission_test.cpp
         mempool_relay_quorum_test.cpp
@@ -682,6 +751,15 @@ if (BUILD_TESTING AND GTest_FOUND)
         peer_block_pow_carry_test.cpp
         per_peer_ingest_test.cpp
         pool_rate_head_select_test.cpp
+        # ratchet_recount_test.cpp: the AutoRatchet steps only at the node's
+        # best read under the tracker guard (ratchet_entry.hpp): a job's
+        # previous share is read for its timestamp only, a historical share
+        # is read and never stepped, a skipped sample is owed; the count in
+        # ACTIVATED equals the counting rule fed the samples taken (rising
+        # depth, prune plateau, sibling, revert, restart); one 3601 flag-day
+        # decision per job; source pins of the wiring; 0 reports under
+        # ThreadSanitizer with jobs, ticks, readers and the timer together.
+        ratchet_recount_test.cpp
         redistribute_script_type_test.cpp
         redistribute_split_test.cpp
         remembered_txs_cap_test.cpp
@@ -691,11 +769,18 @@ if (BUILD_TESTING AND GTest_FOUND)
         script_spend_fixtures.cpp
         script_vectors_test.cpp
         script_verify_api_test.cpp
+        segwit_none_value_test.cpp
         self_connection_ban_test.cpp
         one_link_per_peer_test.cpp
+        # loopback_self_dial_test.cpp: a real node dials its own 127.0.0.1
+        # listen address, once, 20 times, two at once; nothing is left and the
+        # node links to another node after (a case for AddressSanitizer).
+        loopback_self_dial_test.cpp
         serve_marked_shares_test.cpp
+        send_shares_lock_test.cpp
         bootstrap_hosts_test.cpp
         share_address_all_upper_test.cpp
+        share_contents_end_test.cpp
         share_fetch_failover_test.cpp
         share_message_unpack_bounds_test.cpp
         share_remove_owns_data_test.cpp
@@ -717,6 +802,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         tip_age_synced_test.cpp
         utxo_order_test.cpp
         utxo_view_stats_test.cpp
+        utxo_write_watch_test.cpp
         version_switch_floor_test.cpp
         wirecompat_runtime_test.cpp
     )
@@ -769,6 +855,19 @@ if (BUILD_TESTING)
     add_executable(ltc_g3a_populated_test g3a_populated_block_regtest_test.cpp)
     target_include_directories(ltc_g3a_populated_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/btclibs)
     add_test(NAME LtcG3aPopulated COMMAND ltc_g3a_populated_test)
+endif()
+
+if (BUILD_TESTING AND GTest_FOUND)
+    # mweb_zkp_kat_test.cpp: the vendored secp256k1-zkp
+    # (src/impl/ltc/third_party/secp256k1-zkp) verifies the bulletproofs of the
+    # MWEB outputs of mainnet block 3200603 with litecoind's verify call. Its own
+    # executable, listed in build.yml: it links ltc_secp256k1_zkp and nothing
+    # that links the system libsecp256k1 (see the library's CMakeLists.txt), so
+    # it cannot be folded into share_test.
+    add_executable(ltc_mweb_zkp_kat mweb_zkp_kat_test.cpp)
+    target_link_libraries(ltc_mweb_zkp_kat PRIVATE
+        ltc_secp256k1_zkp GTest::gtest_main GTest::gtest)
+    gtest_add_tests(ltc_mweb_zkp_kat "" AUTO)
 endif()
 
 # ─────────────────────────────────────────────────────────────────────────────

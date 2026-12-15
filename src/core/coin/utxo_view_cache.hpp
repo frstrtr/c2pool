@@ -201,6 +201,66 @@ public:
         return undo;
     }
 
+    /// connect_block for blocks in canonical transaction order (BCH CTOR),
+    /// where a transaction may spend an output of one placed after it: every
+    /// output of the block is added before any input is spent, as BCHN's
+    /// ConnectBlock does ("Add all outputs", then the inputs). The record has
+    /// connect_block's shape, so disconnect_block undoes it: pass 1 restores
+    /// an in-block output a later input spent, pass 2 removes it.
+    /// An input the view does not hold is recorded as unknown, as in
+    /// connect_block (a partial view).
+    template <typename BlockType, typename TxidFn>
+    BlockUndo connect_block_outputs_first(const BlockType& block, uint32_t height, TxidFn txid_fn,
+                                          const uint256& block_hash = uint256()) {
+        std::unique_lock<std::shared_mutex> lock(m_mu);
+        BlockUndo undo;
+        undo.block_hash = block_hash;
+
+        // Every output of every tx, the coinbase's included.
+        bool first_tx = true;
+        for (const auto& tx : block.m_txs) {
+            const uint256 txid = txid_fn(tx);
+            const bool is_coinbase = first_tx;
+            first_tx = false;
+            for (uint32_t i = 0; i < static_cast<uint32_t>(tx.vout.size()); ++i) {
+                const auto& vout = tx.vout[i];
+                if (is_unspendable(vout.scriptPubKey))
+                    continue;
+                if (vout.value == 0)
+                    continue;
+                Outpoint op(txid, i);
+                m_cache[op] = Coin(vout.value, vout.scriptPubKey, height, is_coinbase);
+                undo.added_outpoints.push_back(op);
+            }
+        }
+
+        // Then the inputs of every tx but the coinbase, in block order; the
+        // record is index-aligned with tx.vin.
+        first_tx = true;
+        for (const auto& tx : block.m_txs) {
+            if (first_tx) {
+                first_tx = false;
+                continue;
+            }
+            TxUndo tx_undo;
+            for (const auto& vin : tx.vin) {
+                Outpoint op(vin.prevout.hash, vin.prevout.index);
+                Coin spent;
+                if (get_coin_locked(op, spent)) {
+                    m_cache[op] = std::nullopt;  // mark as spent
+                    tx_undo.spent_coins.push_back(std::move(spent));
+                } else {
+                    tx_undo.spent_coins.emplace_back();  // unknown: a partial view
+                }
+                tx_undo.spent_outpoints.push_back(op);
+            }
+            undo.tx_undos.push_back(std::move(tx_undo));
+        }
+
+        ++m_blocks_connected;
+        return undo;
+    }
+
     /// The first input a strict connect could not find.
     struct StrictRefusal {
         Outpoint missing;      // the input's prevout

@@ -39,6 +39,7 @@
 
 #include <impl/dgb/share_types.hpp>   // dgb::SegwitData, MerkleLink
 
+#include "consensus_limits.hpp"         // kDgbMaxBlockWeight
 #include "merkle_link.hpp"
 #include "mempool.hpp"                // compute_txid
 #include "transaction.hpp"
@@ -130,7 +131,6 @@ inline uint64_t tx_weight(const JobTx& t)
     return 3 * t.stripped_size + t.data.size();
 }
 
-inline constexpr uint64_t kDgbMaxBlockWeight = 4'000'000;    // DigiByte MAX_BLOCK_WEIGHT
 inline constexpr uint64_t kDgbMaxBlockSigopsCost = 80'000;   // DigiByte MAX_BLOCK_SIGOPS_COST
 
 inline constexpr uint64_t kBlockMaxSize = 32'000'000;     // DGB net BLOCK_MAX_SIZE

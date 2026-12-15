@@ -403,7 +403,7 @@ TEST(AuxPre36ParentKey, RuleOnMintsNoMergedCoinbaseInfo)
         const char* dir = std::getenv("TMPDIR");
         for (const char* st : {"activated", "confirmed"}) {
             const std::string path = std::string(dir ? dir : "/tmp") + "/aux_pre36_ratchet_" + st + ".json";
-            std::ofstream(path) << "{\"state\":\"" << st << "\"}";
+            std::ofstream(path) << "{\"state\":\"" << st << "\",\"min_distinct_origins\":2}";
             btc::AutoRatchet r(path);
             EXPECT_EQ(r.mint_version_peek(), 36) << st;
             EXPECT_FALSE(btc::pre_v36_parent_key_rule(r.mint_version_peek())) << st;
@@ -538,7 +538,8 @@ TEST(AuxPre36ParentKey, P2pkhAndP2wpkhOfOneHashMerge)
 }
 
 namespace {
-// An AutoRatchet loaded from a state file {"state": st[, "activated_height": h]}.
+// An AutoRatchet loaded from a state file {"state": st[, "activated_height": h]}
+// written by a build with the distinct-origin guard (its marker set).
 std::unique_ptr<btc::AutoRatchet> ratchet_in(const char* st, int activated_height = 0)
 {
     const char* dir_env = std::getenv("TMPDIR");
@@ -546,7 +547,7 @@ std::unique_ptr<btc::AutoRatchet> ratchet_in(const char* st, int activated_heigh
                              std::to_string(activated_height) + ".json";
     {
         std::ofstream f(path);
-        f << "{\"state\":\"" << st << "\"";
+        f << "{\"state\":\"" << st << "\",\"min_distinct_origins\":2";
         if (activated_height)
             f << ",\"activated_height\":" << activated_height;
         f << "}";
@@ -628,6 +629,7 @@ struct FakeNode {
     btc::ShareTracker* tracker{nullptr};
     uint256 best;
     uint256 best_share_hash() const { return best; }
+    uint256 best_share_hash(btc::ShareTracker* /*held*/) const { return best; }
     btc::ShareTracker* read_tracker() const { return tracker; }
 };
 struct FakeWorkSource {
