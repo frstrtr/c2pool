@@ -627,8 +627,14 @@ void EntrypointCallersPassTheirLock()
           "derive_author_version and the PPLNS hook elect under their shared_lock");
     CHECK(count_of(src, "node.best_share_hash(guard)") == 3,
           "the HTTP hooks elect under their read guard");
-    CHECK(count_of(src, "node.best_share_hash()") == 1,
-          "only the work source hook (no lock held) takes the lock itself");
+    CHECK(count_of(src, "node.best_share_hash()") == 3,
+          "three callers hold no lock and let best_share_hash() take it");
+    CHECK(count_of(src, "return node.best_share_hash(); }") == 1,
+          "the work source hook takes the lock itself");
+    CHECK(count_of(src, "const uint256 best = node.best_share_hash();") == 1,
+          "the settle timer reads the best share before it takes its lock");
+    CHECK(count_of(src, "const uint256 best_now = node.best_share_hash();") == 1,
+          "create_share_fn reads the best share before its try-lock");
     const auto dav = src.find("auto derive_author_version");
     const auto lk = src.find("std::shared_lock<std::shared_mutex> lk(node.tracker_mutex());", dav);
     const auto el = src.find("node.best_share_hash(lk)", dav);

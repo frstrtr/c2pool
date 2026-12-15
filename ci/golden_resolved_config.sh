@@ -49,12 +49,15 @@ VECTORS=(
   "ltc|v3|--stratum-tls 3334 --stratum-tls-cert /etc/c2pool/fullchain.pem --stratum-tls-key /etc/c2pool/privkey.pem --stratum-tls-rate-per-ip 2.5 --stratum-tls-handshakes-per-ip 0"
   "btc|v1|"
   "btc|v2|--testnet4 --sharechain-port 9334 --coin-p2p-discover"
+  "btc|v3|--external-ip pool.example.com"
   "dgb|v1|"
   "dgb|v2|--run --stratum 7902 --http 8081 --coin-p2p-discover --sharechain-port 5025"
   "dgb|v3|--run -f 0.5 --give-author 0.2 --node-owner-address DExampleDgbAddress"
+  "dgb|v4|--external-ip pool.example.com"
   "bch|v1|"
   "bch|v2|--testnet --p2p-port 9350 --stratum 3333"
   "bch|v3|--pool -f 0.5 --give-author 0.2 --node-owner-address bitcoincash:qexample"
+  "bch|v4|--external-ip pool.example.com"
 )
 
 capture_one() {  # coin vN args -> normalized dump on stdout

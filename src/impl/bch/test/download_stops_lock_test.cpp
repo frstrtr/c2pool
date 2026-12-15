@@ -14,8 +14,10 @@
 //     (download_busy_deferrals) and the hash queued for the next IO phase of
 //     think() / clean_tracker() (clean ticks every 5 s), which asks again
 //     for every queued hash not in the chain;
-//   - the queue holds at most 256 hashes; past that a hash is dropped and
-//     counted (download_retry_dropped), and think's desired list asks again;
+//   - the queue holds at most 256 hashes in the order they were first
+//     parked (a hash parked again keeps its slot); at the cap the OLDEST is
+//     dropped and counted (download_retry_dropped) and the new one kept, and
+//     think's desired list asks again for a dropped one;
 //   - both contains() reads go through chain_contains_try(): a shared
 //     try-lock, nullopt while busy; the callers treat busy as unknown, so
 //     download_shares' own try-lock decides.
@@ -34,6 +36,10 @@
 //       set); once it is gone, it is requested;
 //   [5] the queue is bounded: busy, 300 hashes give 256 queued and 44
 //       dropped; no peers keeps the queue;
+//   [5b] at the cap the oldest is dropped: 300 hashes parked in an order
+//       that is not their sorted order leave the last 256 parked, oldest
+//       first (a drop by hash value, or of the new hash, leaves another
+//       set); a hash parked again keeps its slot and drops nothing;
 //   [6] source pins: download_shares builds its stops after the try-lock with
 //       the shared helper and never walks the heads itself; neither it (with
 //       its reply callback) nor handle_version reads m_chain->contains();
@@ -58,6 +64,7 @@
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <iterator>
 #include <set>
 #include <shared_mutex>
 #include <sstream>
@@ -65,6 +72,7 @@
 #include <system_error>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 #ifndef BCH_NODE_SRC
 #error "BCH_NODE_SRC must be defined (path of impl/bch/node.cpp)"
@@ -353,6 +361,49 @@ void RetryQueueIsBounded()
     CHECK(node.download_retry_pending() == 256, "no peers: the queue is kept");
 }
 
+// [5b] The arrival order is a permutation of the hash values (113 is prime
+// to 300), checked to differ from the sorted order at both ends.
+void RetryQueueDropsItsOldest()
+{
+    PrivateDataDir dir;
+    DlNode node;
+    node.add(H(1), uint256());
+    node.add_null_peer(7);
+    std::vector<uint256> arrival;
+    for (uint64_t i = 0; i < 300; ++i)
+        arrival.push_back(H(5000 + (i * 113) % 300));
+    const std::set<uint256> sorted(arrival.begin(), arrival.end());
+    REQUIRE(sorted.size() == 300, "300 distinct hashes");
+    const std::set<uint256> first44(arrival.begin(), arrival.begin() + 44);
+    REQUIRE(first44 != std::set<uint256>(sorted.begin(), std::next(sorted.begin(), 44)),
+            "the 44 oldest are not the 44 smallest");
+    REQUIRE(first44 != std::set<uint256>(std::prev(sorted.end(), 44), sorted.end()),
+            "the 44 oldest are not the 44 largest");
+    {
+        ExclusiveHolder hold(node);
+        for (const auto& h : arrival)
+            node.download_shares(nullptr, h);
+        CHECK(node.download_retry_dropped() == 44, "44 dropped: " << node.download_retry_dropped());
+        const std::vector<uint256> kept(arrival.begin() + 44, arrival.end());
+        CHECK(node.download_retry_queue() == kept,
+              "the last 256 parked are kept, oldest first (the 44 oldest dropped)");
+
+        // A hash parked again keeps its slot and drops nothing.
+        node.download_shares(nullptr, arrival[50]);
+        CHECK(node.download_retry_dropped() == 44, "a re-park drops nothing: " << node.download_retry_dropped());
+        CHECK(node.download_retry_queue() == kept, "a re-park keeps its slot");
+
+        // One new hash: the oldest (arrival 44) goes, the re-parked one stays put.
+        node.download_shares(nullptr, H(9000));
+        CHECK(node.download_retry_dropped() == 45, "the new hash drops one: " << node.download_retry_dropped());
+        std::vector<uint256> next(arrival.begin() + 45, arrival.end());
+        next.push_back(H(9000));
+        CHECK(node.download_retry_queue() == next,
+              "the oldest is dropped and the new hash kept at the back");
+    }
+    node.drop_peers();
+}
+
 // [6] Source pins.
 std::string read_file(const char* path)
 {
@@ -435,6 +486,7 @@ int run_download_stops_lock_checks()
     run_case("NoStarvationAfterBusyCycles", NoStarvationAfterBusyCycles);
     run_case("HeldShareIsNotRequested", HeldShareIsNotRequested);
     run_case("RetryQueueIsBounded", RetryQueueIsBounded);
+    run_case("RetryQueueDropsItsOldest", RetryQueueDropsItsOldest);
     run_case("DownloadReadsAreLocked", DownloadReadsAreLocked);
     std::cout << "download_stops_lock: " << (g_failures ? "FAIL" : "ALL PASS") << "\n";
     return g_failures;

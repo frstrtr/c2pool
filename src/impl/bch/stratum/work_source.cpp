@@ -772,6 +772,9 @@ core::stratum::CoinbaseResult BCHWorkSource::build_connection_coinbase(
     snap.frozen_ref.far_share_hash   = rh_result.far_share_hash;
     snap.frozen_ref.ref_hash         = ref_hash;
     snap.frozen_ref.last_txout_nonce = ref_nonce;
+    // #2250: the stale_info byte the ref_hash committed to (orphan/doa chosen
+    // at job time); the job entry and the submit snapshot carry it to the mint.
+    snap.frozen_ref.stale_info       = rh_result.stale_info;
 
     // Branches from the SAME template snapshot as tx_data below and the
     // coinbase value above (no second cached_template() read).

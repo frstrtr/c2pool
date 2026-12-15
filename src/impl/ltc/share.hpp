@@ -14,6 +14,7 @@
 #include <map>
 #include <vector>
 #include <chrono>
+#include <stdexcept>
 
 namespace ltc
 {
@@ -314,6 +315,14 @@ inline ShareType load_share(chain::RawShare& rshare, NetService peer_addr)
 {
     auto stream = rshare.contents.as_stream();
     auto share = ShareType::load(rshare.type, stream);
+    // A share's contents end where the share ends. p2pool's unpack() refuses
+    // bytes left over (util/pack.py: LateEnd), and so does this: the raw copy
+    // the node keeps for relay and the store is then exactly the share's bytes.
+    if (stream.cursor_size() != 0)
+    {
+        share.destroy();
+        throw std::invalid_argument("share contents run past the share's end");
+    }
     share.ACTION({ obj->peer_addr = peer_addr; });
     return share;
 }
