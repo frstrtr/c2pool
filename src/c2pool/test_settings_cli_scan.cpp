@@ -103,6 +103,36 @@ int main() {
         CHECK(rc.get_tri("embedded.serve_mempool_txs") == TriBool::True,
               "dash --embedded-serve-mempool-txs (bare) -> TriBool::True");
     }
+    // (3b) DGB: the S2 lever has its own key. --embedded-serve-mempool-body
+    //      sets embedded.serve_mempool_body (bare/=true True, =false False);
+    //      --embedded-serve-mempool-txs leaves it Unset (S1 only).
+    {
+        const std::pair<const char*, TriBool> cases[] = {
+            {"--embedded-serve-mempool-body", TriBool::True},
+            {"--embedded-serve-mempool-body=true", TriBool::True},
+            {"--embedded-serve-mempool-body=false", TriBool::False},
+        };
+        for (const auto& [flag, want] : cases) {
+            std::vector<std::string> s = {"prog", flag};
+            std::vector<char*> p; for (auto& x : s) p.push_back(const_cast<char*>(x.c_str()));
+            CliTracker tr; ResolvedConfig rc; rc.seed_compiled_defaults(C_DGB);
+            scan_cli((int)p.size(), p.data(), Bin::BIN_DGB, tr, rc);
+            CHECK(rc.get_tri("embedded.serve_mempool_body") == want,
+                  std::string("dgb ") + flag + " -> embedded.serve_mempool_body");
+            CHECK(rc.get_tri("embedded.serve_mempool_txs") == TriBool::Unset,
+                  std::string("dgb ") + flag + " leaves embedded.serve_mempool_txs Unset");
+        }
+        std::vector<std::string> s = {"prog", "--embedded-serve-mempool-txs"};
+        std::vector<char*> p; for (auto& x : s) p.push_back(const_cast<char*>(x.c_str()));
+        CliTracker tr; ResolvedConfig rc; rc.seed_compiled_defaults(C_DGB);
+        scan_cli((int)p.size(), p.data(), Bin::BIN_DGB, tr, rc);
+        CHECK(rc.get_tri("embedded.serve_mempool_txs") == TriBool::True,
+              "dgb --embedded-serve-mempool-txs -> embedded.serve_mempool_txs True");
+        CHECK(rc.get_tri("embedded.serve_mempool_body") == TriBool::Unset,
+              "dgb --embedded-serve-mempool-txs leaves embedded.serve_mempool_body Unset");
+        CHECK(!tr.has("embedded.serve_mempool_body"),
+              "dgb --embedded-serve-mempool-txs does not mark embedded.serve_mempool_body");
+    }
 
     // (4) FLAG_NO_PREFIX maps to False on its row (the --no-* forms).
     {

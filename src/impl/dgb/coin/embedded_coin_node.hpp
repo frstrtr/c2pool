@@ -163,14 +163,28 @@ public:
     bool is_synced() const override { return false; }
 
     // -- D-DGB.LIVEADAPTER: live embedded-node handle --------------------------
-    // A LIVE embedded coin-daemon node handle (the M3 P2P header-download node)
-    // is what makes getblockchaininfo()/is_synced() MEANINGFUL. Until M3 lands
-    // there is no such node feeding m_chain, so this probe is NULL and the
-    // readings above are a fake zero. The probe is the seam M3 installs: a cheap
-    // bool getter bound to the embedded node's connectivity. NULL probe (or one
-    // returning false) => no live upstream. Never dereferenced when absent.
+    // A LIVE embedded coin node (a handshaked coin peer feeding m_chain) is
+    // what makes the dashboard's height and synced MEANINGFUL. main_dgb sets
+    // the probe where the coin peer pool starts: the coin side's handshake.
+    // With no pool (--offline) it stays NULL and the status reads "no live
+    // node". NULL probe (or one returning false) => no live upstream. Never
+    // dereferenced when absent.
     using LiveNodeProbe = std::function<bool()>;
     void set_live_node_probe(LiveNodeProbe probe) { m_live_probe = std::move(probe); }
+
+    // The live node's readings for live_status(), read on the dashboard's
+    // thread: its header tip height (none while the chain is empty) and
+    // whether its header sync caught up. main_dgb sets them from the coin
+    // peer pool's snapshots. Unset, live_status() reads the chain and
+    // is_synced(). Display only: is_synced() (the aux and work gates) is
+    // not changed by them.
+    using LiveHeightProbe = std::function<std::optional<uint32_t>()>;
+    using LiveSyncedProbe = std::function<bool()>;
+    void set_live_node_readings(LiveHeightProbe height, LiveSyncedProbe synced)
+    {
+        m_live_height = std::move(height);
+        m_live_synced = std::move(synced);
+    }
 
     // True iff a live embedded coin-daemon node handle is present AND reports
     // up. A throwing probe is treated as NOT-live (never propagates a crash to
@@ -185,13 +199,21 @@ public:
     // SSOT so /api/spv_progress and /api/node_topology label an absent handle
     // IDENTICALLY as {"live":false,"state":"no live node"} with null height/
     // synced -- never a fake zero. Reads the chain tip ONLY when live.
+    // A throwing reading is treated as no live node, like a throwing probe.
     nlohmann::json live_status()
     {
-        const bool live = has_live_node();
-        return make_live_node_status(
-            live,
-            live ? getblockchaininfo().value("blocks", 0) : 0,
-            live ? is_synced() : false);
+        if (!has_live_node())
+            return make_live_node_status(false, 0, false);
+        long long height = 0;
+        bool synced = false;
+        try {
+            height = m_live_height ? static_cast<long long>(m_live_height().value_or(0))
+                                   : getblockchaininfo().value("blocks", 0LL);
+            synced = m_live_synced ? m_live_synced() : is_synced();
+        } catch (...) {
+            return make_live_node_status(false, 0, false);
+        }
+        return make_live_node_status(true, height, synced);
     }
 
 private:
@@ -199,6 +221,8 @@ private:
     core::SubsidyFunc         m_subsidy_func;
     EmbeddedTxSource          m_tx_source;
     LiveNodeProbe             m_live_probe;   // NULL => no live embedded node (D-DGB.LIVEADAPTER)
+    LiveHeightProbe           m_live_height;  // NULL => the chain's tip (set_live_node_readings)
+    LiveSyncedProbe           m_live_synced;  // NULL => is_synced()
 };
 
 } // namespace dgb::coin

@@ -21,7 +21,10 @@
 //        lock): the made template set with the tick's list, or the held one
 //        re-issued under a new id when the list changed, then the new-template
 //        notify; a made template off the best tip is dropped and the next pass
-//        attempts
+//        attempts. Before the tick, a held template (subject Kept) with no
+//        seed is given its parent's seed when found (late_seed); a seed given
+//        on a pass whose tick ends Nothing or Void sends one notify (a
+//        re-issue notifies by itself)
 //   4    apply_lane_gate (the ops' apply_gate); the preview against its
 //        return: a mismatch on a pass that dropped its template is counted
 //        apart (drop_mismatch), any other is counted as a gate mismatch
@@ -41,6 +44,8 @@
 //   drain(bool closed)                      the --mine hits queued
 //   tick(tip, h) -> PathbNode::CarriedStep  one node-lock hold
 //   set_template(t, net) -> id, reissue(set) -> id, notify()
+//   late_seed(template) -> bool             optional: the held template's
+//                                           seed given (true) when it had none
 //   apply_gate() -> bool                    true: closed
 //
 // Header-only.
@@ -80,6 +85,7 @@ struct ServePassOut {
     bool gate_closed = false;     // apply_gate's return
     bool mismatch = false;
     std::uint32_t tid = 0;        // the template id set or re-issued (0: none)
+    bool late_seed = false;       // the held template was given its seed on this pass (late_seed)
 };
 
 // The caller's ops as callables (the serve loop's; a KAT may pass its own type).
@@ -99,6 +105,7 @@ struct ServePassOps {
     std::function<std::uint32_t(const std::shared_ptr<const CarriedSet>&)> reissue;
     std::function<void()> notify;
     std::function<bool()> apply_gate;
+    std::function<bool(const PathbTemplate&)> late_seed;  // optional
 };
 
 template <class Ops>
@@ -143,6 +150,8 @@ ServePassOut serve_pass(Ops& ops, ServePassState& st, ServeDueIn in) {
         cur = ops.current();
         if (!cur) out.subject = TickSubject::None;
     }
+    // a held template with no seed: its seed asked before the tick, so a re-issue of this pass carries it
+    if (out.subject == TickSubject::Kept && ops.late_seed) out.late_seed = ops.late_seed(*cur);
     if (out.subject != TickSubject::None) {
         const PathbTemplate& s = out.subject == TickSubject::Fresh ? *made : *cur;
         const PathbNode::CarriedStep step = ops.tick(s.tip, s.h);
@@ -166,9 +175,11 @@ ServePassOut serve_pass(Ops& ops, ServePassState& st, ServeDueIn in) {
                 break;
             case TickAction::Void:
                 ++st.voids;
+                if (out.late_seed) ops.notify();  // the seed given this pass: the sessions get the job
                 break;
             case TickAction::None:
             case TickAction::Nothing:
+                if (out.late_seed) ops.notify();  // the seed given this pass: the sessions get the job
                 break;
         }
     }

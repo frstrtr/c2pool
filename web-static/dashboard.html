@@ -37,6 +37,7 @@
             --border: #34345a;
             --pace-fast: #00d4ff;
             --pace-slow: #a78bfa;
+            --pace-seq: #ffc94d;
         }
         
         * {
@@ -739,6 +740,31 @@
             color: var(--pace-fast);
             font-size: 10px;
             font-weight: 400;
+            white-space: nowrap;
+            cursor: help;
+        }
+        /* Back-to-back bracket (the pool's blocks at heights N and N+1, no
+           other block between them): the duplet bracket's shape, solid and
+           gold. It takes the place of a duplet bracket on the same rows. */
+        td.seq-edge { position: relative; border-left: 2px solid var(--pace-seq); }
+        td.seq-top::before, td.seq-bottom::after {
+            content: '';
+            position: absolute;
+            left: 0;
+            width: 9px;
+            border-top: 2px solid var(--pace-seq);
+        }
+        td.seq-top::before { top: 0; }
+        td.seq-bottom::after { bottom: 0; }
+        .seq-pill {
+            display: inline-block;
+            margin-left: 6px;
+            padding: 0 6px;
+            border: 1px solid var(--pace-seq);
+            border-radius: 10px;
+            color: var(--pace-seq);
+            font-size: 10px;
+            font-weight: 600;
             white-space: nowrap;
             cursor: help;
         }
@@ -2537,6 +2563,7 @@
                                 <th>Version</th>
                                 <th>Direction</th>
                                 <th>Uptime</th>
+                                <th>TxPool</th>
                             </tr>
                         </thead>
                         <tbody id="peers_tbody">
@@ -2763,7 +2790,7 @@
     <script>
         // BEGIN c2pShareHref
         // The share detail page for `hash`, on the same node this dashboard
-        // reads. Behind a multipool proxy (dash.voidbind: /api/<id>/* is one
+        // reads. Behind a multipool proxy (/api/<id>/* is one
         // share chain's node, the site root is another) the dashboard talks
         // to /api/<id> (multipool.js: ?api= pin or the active tab), but a bare
         // share.html#<hash> page started on the site root, so it asked the
@@ -3921,24 +3948,29 @@
                 // Use configured explorer_url from the YAML (preferred — explicit
                 // and survives deployment topology changes). Otherwise auto-derive
                 // from the current hostname:
-                //   - DNS hostname (e.g. dash.voidbind.com) → <origin>/explorer
+                //   - DNS hostname (e.g. pool.example.com) → <origin>/explorer
                 //   - IP literal (e.g. 192.168.86.20)  → http://<host>:9090
                 //   - localhost                         → http://localhost:9090
                 // The /explorer PATH default matches our production layout
                 // (Caddy handle_path /explorer on the pool's own domain) and
                 // works for any host following the same convention. The :9090
                 // fallback covers LAN/dev deployments without a reverse proxy.
+                // explorer_local_only: the explorer UI listens on the node's
+                // host only, so only a visitor on that host gets a link.
                 var explorerHref = info.explorer_url || (function() {
                     var h = window.location.hostname;
                     var isIPv4 = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
                     var isIPv6 = h.indexOf(':') !== -1;
+                    var isLocal = h === 'localhost' || /^127\./.test(h) || h === '::1' || h === '[::1]';
+                    if (info.explorer_local_only)
+                        return isLocal ? 'http://' + h + ':9090' : '';
                     if (isIPv4 || isIPv6 || h === 'localhost')
                         return 'http://' + h + ':9090';
                     return window.location.origin + '/explorer';
                 })();
                 var nav = document.querySelector('nav');
                 var _old = document.getElementById('nav-explorer'); if (_old) _old.remove();
-                if (nav) {
+                if (nav && explorerHref) {
                     var classicLink = nav.querySelector('a[href="miners.html"]');
                     var a = document.createElement('a');
                     a.id = 'nav-explorer';
@@ -3997,6 +4029,15 @@
 
         // Load node info for miner configuration (non-blocking, server responds instantly)
         d3.json('../node_info', function(nodeInfo) {
+            function stratumHostOf(ni) {
+                // The configured host name, else external_ip when it is an address
+                // (not 0.0.0.0), else the page's own host.
+                if (ni && typeof ni.external_host === 'string' && ni.external_host)
+                    return ni.external_host;
+                if (ni && typeof ni.external_ip === 'string' && ni.external_ip && ni.external_ip !== '0.0.0.0')
+                    return ni.external_ip;
+                return window.location.hostname;
+            }
             if (nodeInfo) {
                 var host = stratumHostOf(nodeInfo);
                 // worker_port 0/absent = this node has no stratum listener
@@ -4143,7 +4184,8 @@
             d3.select('#v36_status_label').text(labels[state] || (state ? state.toUpperCase() : '-'));
             d3.select('#v36_signal_pct').text(isNative ? '—' : (typeof pct === 'number' ? pct + '%' : '-'));
             // current -> target: current is the live latch version; the ratchet endpoint
-            // is V36 for every coin's cross (LTC/DOGE V35->V36, DASH V16->V36). For a
+            // is V36 for every coin's cross (LTC/DOGE V35->V36; DASH has no cross: V16
+            // on the public sharechain, V36 on the v36 network). For a
             // native coin there is no "from" version -- collapse the row to a plain
             // no-crossing statement.
             if (isNative) {
@@ -4239,6 +4281,10 @@
                        sync + hsync + tip + mweb + nowork + '</div>';
             }).join('');
             document.getElementById('node_topology_coins').innerHTML = rows;
+            // The primary coin's decline names the /local_stats no-work note.
+            var _primary = t.coins.filter(function (c) { return c.primary; })[0] || t.coins[0];
+            window._c2poolNoWorkReason = (_primary && _primary.no_work_reason) ? String(_primary.no_work_reason) : '';
+            window._c2poolNoWorkNote();
             d3.select('#node_topology_symbol').text(t.node_symbol ? '(' + t.node_symbol + ')' : '');
             d3.select('#node_topology_note').text(t.auto_detected ? 'auto-detected' : '');
             card.style.display = '';
@@ -4390,6 +4436,20 @@
                 cells[0].textContent = 'Not applicable: relay node';
         };
 
+        // node_role_basis "no_work" (/local_stats): a mining node whose template
+        // sources currently produce no mineable work, so connected miners are
+        // idle. The note names the decline from the primary coin's
+        // no_work_reason (/api/node_topology). The two endpoints load
+        // independently, so both renderers call this; the reason is set as
+        // text, never as HTML.
+        window._c2poolNoWorkNote = function () {
+            if (!window._c2poolNoWorkNode) return;
+            var why = window._c2poolNoWorkReason;
+            d3.select('#node_role_note').style('color', 'var(--warning)').text(
+                'No work: miners can connect to this node, but no template source is producing mineable work, so connected miners are idle. ' +
+                (why ? 'Decline: ' + why + '.' : 'The decline cause is not reported yet; see the Coins card.'));
+        };
+
         function renderLocalStats(local_stats, global_stats) {
                 // Logins without a payout address of their own (empty, invalid,
                 // another coin's): their shares are redistributed.
@@ -4412,12 +4472,17 @@
                 // not applicable, not a measured 0. Older binaries omit
                 // node_role and keep the old rendering.
                 var _relayNode = local_stats.node_role === 'relay';
+                // A mining node with no mineable work is not a relay: its
+                // miners are connected and idle, and the note names the decline.
+                var _noWorkNode = !_relayNode && local_stats.node_role_basis === 'no_work';
                 d3.select('#local_rate').text(_relayNode ? 'n/a (relay node)' : format_hashrate(local));
                 d3.select('#local_doa').text(_relayNode ? 'n/a' : (local > 0 ? d3.format('.2p')(local_dead/local) : '0%'));
-                d3.select('#node_role_note').style('display', _relayNode ? null : 'none');
+                d3.select('#node_role_note').style('display', (_relayNode || _noWorkNode) ? null : 'none');
                 window._c2poolRelayNode = _relayNode;
+                window._c2poolNoWorkNode = _noWorkNode;
+                if (_noWorkNode) window._c2poolNoWorkNote();
                 if (_relayNode) {
-                    d3.select('#node_role_note').text(local_stats.node_role_basis === 'no_template_source'
+                    d3.select('#node_role_note').style('color', 'var(--muted)').text(local_stats.node_role_basis === 'no_template_source'
                         ? 'Relay node: no coin daemon or embedded template source is attached, so miners cannot get work here. An empty list is expected on this node, not a fault.'
                         : 'Relay node: no Stratum acceptor runs here, so no miners can connect to it. An empty list is expected on this node, not a fault.');
                     window._relayGateMinerCounts();
@@ -4650,7 +4715,7 @@
 
                     // Protocol-floor gauge line: accept-floor (ratchet output), advert,
                     // and the version this node stamps on new shares. Only rendered when
-                    // the node reports the floor (DASH v16\u2192v36 crossing surfaces these).
+                    // the node reports the floor (the DASH node reports these).
                     (function() {
                         var vsCard = d3.select('#version-signaling');
                         vsCard.select('.protocol-floor-line').remove();
@@ -5224,9 +5289,9 @@
                 
                 d3.select('#blocks_count').text(blocks.length);
                 
-                // Store only 10 most recent blocks for table display
+                // Store only the 10 most recent blocks (newest first by time) for table display
                 // (graph chart fetches recent_blocks separately and gets full history)
-                window.allBlocks = blocks.slice().sort(function(a,b){var ha=(a.height!=null?a.height:a.number)||0,hb=(b.height!=null?b.height:b.number)||0;return hb-ha;}).slice(0, 10);
+                window.allBlocks = blocks.slice().sort(function(a,b){var ta=a.ts||0,tb=b.ts||0;if(tb!==ta)return tb-ta;var ha=(a.height!=null?a.height:a.number)||0,hb=(b.height!=null?b.height:b.number)||0;return hb-ha;}).slice(0, 10);
                 window.blocksDisplayCount = Math.min(10, window.allBlocks.length);
                 
                 // Function to render blocks
@@ -5245,11 +5310,8 @@
                 tr.append('td').each(function(b) {
                     var td = d3.select(this), p = paceOf(b);
                     td.append('span').text(b.number);
-                    if (p && p.duplet) {
-                        td.append('span').attr('class', 'duplet-pill')
-                            .attr('title', c2pDupletTip(p))
-                            .text('⁑ duplet');
-                    }
+                    c2pAppendPairPill(td, p, window.currency_info && window.currency_info.block_period > 0
+                                             ? window.currency_info.block_period : null);
                 });
                 var hashTd = tr.append('td');
                 hashTd.each(function(b) {
@@ -5412,8 +5474,8 @@
                 var mergedPace = c2pBlockPace(blocks, '');
                 var mergedPaceOf = function(b) { return mergedPace.byHash[c2pRowHash(b)] || null; };
 
-                // Store only 10 most recent merged blocks for table display
-                window.allMergedBlocks = blocks.slice().sort(function(a,b){var ha=(a.height!=null?a.height:a.number)||0,hb=(b.height!=null?b.height:b.number)||0;return hb-ha;}).slice(0, 10);
+                // Store only the 10 most recent merged blocks (newest first by time) for table display
+                window.allMergedBlocks = blocks.slice().sort(function(a,b){var ta=a.ts||0,tb=b.ts||0;if(tb!==ta)return tb-ta;var ha=(a.height!=null?a.height:a.number)||0,hb=(b.height!=null?b.height:b.number)||0;return hb-ha;}).slice(0, 10);
                 window.mergedBlocksDisplayCount = Math.min(10, window.allMergedBlocks.length);
                 
                 // Function to render merged blocks
@@ -5452,7 +5514,8 @@
                             var td = d3.select(this), p = mergedPaceOf(b);
                             // Off the aux chain: the effort the node gives it, muted; it is no round.
                             if (p && p.offChain && p.offEffort !== null) { td.text(c2pFmtPct(p.offEffort * 100)); return; }
-                            if (!p || p.effort === null) { td.text('—'); return; }
+                            // No effort: a dash, and the back-to-back mark, which needs none.
+                            if (!p || p.effort === null) { td.text('—'); c2pAppendPairPill(td, p, null); return; }
                             if (p.tag) {
                                 td.append('span')
                                     .attr('class', (c2pIsFast(p.tier) ? 'pace-fast' : 'pace-slow') +
@@ -5461,11 +5524,8 @@
                             }
                             td.append('span').text((p.first ? '1st ' : '') + c2pFmtPct(p.effort * 100));
                             c2pImportedMark(td, p);
-                            if (p.duplet) {
-                                td.append('span').attr('class', 'duplet-pill')
-                                    .attr('title', c2pDupletTip(p))
-                                    .text('⁑ duplet');
-                            }
+                            // The aux chain's block period is not served here: the back-to-back tip gives no share.
+                            c2pAppendPairPill(td, p, null);
                         })
                         .attr('title', function(b) { return c2pEffortCellTip(b, mergedPaceOf(b)); });
                     tr.append('td').each(function(b) {
@@ -6129,15 +6189,64 @@
             return rows.slice(0, shown);
         }
 
+        // #2601: a peer's TxPool cell, from /peer_txpool_sizes keyed by the
+        // same address string /peer_list gives the row (both masked the same
+        // way for a non-local viewer). No entry, or no number, shows "–",
+        // never 0. A masked address can stand for more than one peer (the
+        // mask drops the port), so an address that appears on more than one
+        // row shows "–" too: the map holds one number for all of them.
+        // The number is the bytes this node remembers for the peer (p2pool
+        // remembered_txs_size), shown in decimal units: B, kB, MB. A unit is
+        // used only when the rounded value it shows is below 1000: 999.5 B
+        // shows "1.0 kB" and 999950 B shows "1.00 MB", never "1000 B" or
+        // "1000.0 kB".
+        function format_txpool_bytes(n) {
+            var b = Math.round(n);
+            if (b < 1000) return b + ' B';
+            var kb = (n / 1000).toFixed(1);
+            if (Number(kb) < 1000) return kb + ' kB';
+            return (n / 1000000).toFixed(2) + ' MB';
+        }
+        function peerTxpoolText(sizes, address, addressCounts) {
+            if (!sizes || typeof sizes !== 'object' || typeof address !== 'string')
+                return '\u2013';
+            if (!Object.prototype.hasOwnProperty.call(sizes, address))
+                return '\u2013';
+            if (addressCounts && addressCounts[address] > 1)
+                return '\u2013';
+            var n = sizes[address];
+            return (typeof n === 'number' && isFinite(n) && n >= 0) ? format_txpool_bytes(n) : '\u2013';
+        }
+
+        var peersLoadGen = 0;
         function loadPeers() {
+            // Both requests go out at once. The rows never wait on
+            // /peer_txpool_sizes: they render with "–" and the TxPool cells
+            // are filled when (and if) the sizes arrive. Only the latest
+            // call renders and fills: an older call's /peer_list never
+            // replaces newer rows, and its sizes never land in them.
+            // addressCounts counts every row of /peer_list, not only the
+            // shown page, before any cell is filled.
+            var gen = ++peersLoadGen;
+            var txpoolSizes = null, peersShown = false, addressCounts = {};
+            function fillTxpool() {
+                if (gen !== peersLoadGen) return;
+                d3.select('#peers_tbody').selectAll('td.peer-txpool')
+                    .text(function(p) { return peerTxpoolText(txpoolSizes, p.address, addressCounts); });
+            }
+            d3.json('../peer_txpool_sizes', function(sizes) {
+                txpoolSizes = sizes;
+                if (peersShown) fillTxpool();
+            });
             d3.json('../peer_list', function(peers) {
+                if (gen !== peersLoadGen) return;
                 d3.select('#peers_loading').style('display', 'none');
                 d3.select('#peers_tbody').selectAll('tr').remove();
                 
                 if (!peers || peers.length === 0) {
                     var tr = d3.select('#peers_tbody').append('tr');
                     tr.append('td')
-                        .attr('colspan', '4')
+                        .attr('colspan', '5')
                         .style('text-align', 'center')
                         .style('color', 'var(--text-muted)')
                         .text('No peers connected');
@@ -6145,6 +6254,10 @@
                     return;
                 }
 
+                peers.forEach(function(p) {
+                    if (p && typeof p.address === 'string')
+                        addressCounts[p.address] = (addressCounts[p.address] || 0) + 1;
+                });
                 var tr = d3.select('#peers_tbody').selectAll('tr')
                     .data(pagePeers('p2pool', 'p2pool_peers_show_more', peers, loadPeers))
                     .enter().append('tr');
@@ -6161,6 +6274,9 @@
                             '<span style="color: var(--info)">⬆ Outgoing</span>';
                     });
                 tr.append('td').text(function(p) { return format_duration(p.uptime || 0); });
+                tr.append('td').attr('class', 'peer-txpool').text('\u2013');
+                peersShown = true;
+                fillTxpool();
                 
                 // Update P2Pool peer count and stats
                 d3.select('#p2pool_peers_count').text(peers.length);
@@ -9381,6 +9497,9 @@
         // before it. The first block, a row with no effort and a round the
         // rate history covers for under C2P_MIN_TAG_COVERAGE (no tag) close
         // none.
+        // seq (back-to-back): two main-chain rows of one chain at heights N
+        // and N+1, so no other block came between them, whatever their
+        // effort. The later row has `seq`, the earlier `seqOpen`.
         function c2pBlockPace(rows, sym) {
             var byHash = {}, lists = {}, chains = {}, lastMain = {}, noEffort = {};
             (rows || []).forEach(function(b) {
@@ -9392,7 +9511,7 @@
                               effort: null, offEffort: null, luck: null, first: false, source: null, method: null,
                               coverage: null, lowCoverage: false, covered: null, measured: true,
                               gap: null, expected: null, gapFixed: false, tier: '', tag: '',
-                              prev: null, duplet: null, dupletOpen: null };
+                              prev: null, duplet: null, dupletOpen: null, seq: null, seqOpen: null };
                 (lists[c] = lists[c] || []).push(b);
             });
             Object.keys(lists).forEach(function(c) {
@@ -9466,6 +9585,21 @@
                     prevRow = b;
                 });
                 lastMain[c] = prevMain;
+                // Back-to-back pairs, by height (one main-chain row a height).
+                var atHeight = {};
+                list.forEach(function(b) {
+                    var p = byHash[c2pRowHash(b)];
+                    if (p.offChain || c2pNum(p.height) === null || atHeight[p.height]) return;
+                    atHeight[p.height] = p;
+                });
+                list.forEach(function(b) {
+                    var p = byHash[c2pRowHash(b)];
+                    if (p.offChain || c2pNum(p.height) === null || atHeight[p.height] !== p) return;
+                    var q = atHeight[p.height - 1];
+                    if (!q) return;
+                    p.seq = { 'with': q.hash, withHeight: q.height, gap: p.ts - q.ts > 0 ? p.ts - q.ts : null };
+                    q.seqOpen = p.hash;
+                });
             });
             var want = String(sym || '').toUpperCase(), pick = chains[want] ? want : null;
             if (pick === null) {
@@ -9787,8 +9921,13 @@
         }
 
         // The first-cell class of a row in a duplet: the later block of the
-        // pair is the upper row of the newest-first tables.
+        // pair is the upper row of the newest-first tables. A back-to-back
+        // pair has its own bracket, in place of the duplet one.
         function c2pDupletEdgeClass(p) {
+            if (p && (p.seq || p.seqOpen)) {
+                return 'seq-edge' + (p.seq && !p.seqOpen ? ' seq-top' : '') +
+                                    (p.seqOpen && !p.seq ? ' seq-bottom' : '');
+            }
             if (!p || !(p.duplet || p.dupletOpen)) return null;
             return 'duplet-edge' + (p.duplet && !p.dupletOpen ? ' duplet-top' : '') +
                                    (p.dupletOpen && !p.duplet ? ' duplet-bottom' : '');
@@ -9847,6 +9986,25 @@
                     ' % of consecutive pairs by chance.';
             }
             return s;
+        }
+        // The pool's share of the chain's blocks at a row: the chain's block
+        // period over the pool's expected time to a block. Null when either
+        // is unknown.
+        function c2pPoolBlockShare(p, period) {
+            if (!p || !(period > 0) || !(p.expected > 0)) return null;
+            return Math.min(1, period / p.expected);
+        }
+        // `period`: the chain's block period in seconds (null: not known).
+        function c2pBackToBackTip(p, period) {
+            if (!p || !p.seq) return '';
+            var d = p.seq, share = c2pPoolBlockShare(p, period);
+            var s = 'Back-to-back: the pool found #' + d.withHeight + ' and #' + p.height +
+                ', with no other block between them' + (d.gap > 0 ? ' (' + c2pFmtDur(d.gap) + ' apart)' : '') + '. ' +
+                'The pool finds the next block with a chance equal to its share of the network hashrate';
+            if (share !== null) {
+                s += ': about ' + c2pFmtOdds(share) + ' % here, 1 in ' + Math.max(1, Math.round(1 / share));
+            }
+            return s + '. It does not predict the next block.';
         }
         // How the effort of a row was measured.
         function c2pEffortSourceNote(p) {
@@ -10260,6 +10418,20 @@
                 return pt;
             });
         }
+        // The pair mark on the later row of a pair: back-to-back where it is
+        // one (the duplet text joins its tooltip), else duplet.
+        function c2pAppendPairPill(td, p, period) {
+            if (!p) return;
+            if (p.seq) {
+                td.append('span').attr('class', 'seq-pill')
+                    .attr('title', c2pBackToBackTip(p, period) + (p.duplet ? '\n\n' + c2pDupletTip(p) : ''))
+                    .text('⛓ back-to-back');
+            } else if (p.duplet) {
+                td.append('span').attr('class', 'duplet-pill')
+                    .attr('title', c2pDupletTip(p))
+                    .text('⁑ duplet');
+            }
+        }
         // A dashed line joining the two blocks of a duplet, from marker edge
         // to marker edge; a dashed ring round both when they are too close
         // for a line to show (not on a dense chart, where the fast block's
@@ -10272,10 +10444,13 @@
             if (!series || !series.points || !series.visible) return;
             var at = {};
             series.points.forEach(function(pt) { if (pt.block) at[c2pRowHash(pt.block)] = pt; });
-            var style = { stroke: '#00d4ff', 'stroke-width': 1.5, dashstyle: 'ShortDash', fill: 'none', zIndex: 5 };
+            var dupletStyle = { stroke: '#00d4ff', 'stroke-width': 1.5, dashstyle: 'ShortDash', fill: 'none', zIndex: 5 };
+            // A back-to-back pair: a solid gold line, in place of the duplet's.
+            var seqStyle = { stroke: '#ffc94d', 'stroke-width': 2, fill: 'none', zIndex: 5 };
             var markerR = 9, dense = series.points.length > C2P_PACE_LABEL_MAX;
             series.points.forEach(function(pt) {
-                var d = pt.pace && pt.pace.duplet, other = d ? at[d['with']] : null;
+                var d = pt.pace && (pt.pace.seq || pt.pace.duplet), other = d ? at[d['with']] : null;
+                var style = pt.pace && pt.pace.seq ? seqStyle : dupletStyle;
                 if (!other || pt.plotX == null || other.plotX == null) return;
                 if (!chart.isInsidePlot(pt.plotX, pt.plotY) || !chart.isInsidePlot(other.plotX, other.plotY)) return;
                 var x1 = other.plotX + chart.plotLeft, y1 = other.plotY + chart.plotTop;
@@ -10321,6 +10496,10 @@
                      '</b> · ' + c2pFmtX(p.effort) + ' expected · ' +
                      (fast ? c2pFmtOdds(1 - Math.exp(-C2P_FAST)) + ' % of blocks come in under ⅓ by chance'
                            : c2pFmtOdds(Math.exp(-C2P_SLOW)) + ' % of blocks take over 2× by chance') + '<br/>';
+            }
+            if (p && p.seq) {
+                s += '<span style="color:#ffc94d">⛓ Back-to-back</span> with #' + p.seq.withHeight +
+                     ': no other block between them<br/>';
             }
             if (p && p.duplet) {
                 s += 'Duplet with #' + p.duplet.withHeight + ' (' + c2pFmtDur(p.duplet.gap) + ' apart, ' +
