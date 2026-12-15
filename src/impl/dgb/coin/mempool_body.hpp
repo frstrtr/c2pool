@@ -19,6 +19,10 @@
 //   (c) feerate fee * 1000 / vsize >= min_feerate_sat_per_kvb;
 //   (d) no witness when the coinbase carries no witness commitment;
 //   (e) IsFinalTx at height h with the tip's median time past (BIP113);
+//   (e2) params.tx_eligible accepts the wtxid of the pool's copy (the
+//       announce quorum: a tx announced by at least 2 peers in distinct
+//       netgroups, keyed by wtxid); refused or no hook: "not-quorum",
+//       counted in MempoolBody::quorum_refused;
 //   (f) every input is a coin of the view below height h, or an output of a
 //       tx selected earlier in this body; an input of an in-pool parent that
 //       is unpriced or not selected excludes the tx; an outpoint spent by an
@@ -59,6 +63,10 @@
 #include <btclibs/span.h>
 #include <btclibs/util/strencodings.h>   // HexStr
 
+#if !defined(__SIZEOF_INT128__)
+#include <boost/multiprecision/cpp_int.hpp>   // MSVC: the 128-bit products below
+#endif
+
 #include <algorithm>
 #include <cstdint>
 #include <exception>
@@ -74,6 +82,38 @@
 
 namespace dgb {
 namespace coin {
+
+// a * b against c * d, exact for any uint64_t operands (the product needs up to
+// 128 bits). The core is a template on the 128-bit type so a test can run both
+// types and compare them. GCC and Clang use the native unsigned __int128; MSVC
+// has no __int128 (error C4235) and uses boost::multiprecision::uint128_t, the
+// same fallback as amount_of_pct (payout_manager.cpp) and
+// bch::coin::abla::muldiv. Both products are exact, so the result is the same.
+template <typename U128>
+inline int cmp_mul_u64_as(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    const U128 lhs = U128(a) * U128(b);
+    const U128 rhs = U128(c) * U128(d);
+    return lhs < rhs ? -1 : (rhs < lhs ? 1 : 0);
+}
+
+#if defined(__SIZEOF_INT128__)
+using mul_u64_wide = unsigned __int128;
+#else
+using mul_u64_wide = boost::multiprecision::uint128_t;
+#endif
+
+/// -1, 0 or 1 as a * b is below, equal to or above c * d.
+inline int cmp_mul_u64(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    return cmp_mul_u64_as<mul_u64_wide>(a, b, c, d);
+}
+
+/// a * b < c * d.
+inline bool mul_u64_less(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    return cmp_mul_u64(a, b, c, d) < 0;
+}
 
 // ─── Lock-time rules (ported from ltc::coin, no MWEB) ───────────────────────
 
@@ -244,6 +284,19 @@ inline std::optional<int64_t> tx_sigop_cost(const MutableTransaction& tx,
 
 // ─── The selector ───────────────────────────────────────────────────────────
 
+/// Whether a tx may enter the body: the announce quorum (the tx was announced
+/// by at least 2 peers in distinct netgroups), keyed by wtxid. Its argument
+/// is the wtxid of the copy the pool holds (the txid when it carries no
+/// witness). False: the tx is left out as "not-quorum".
+using MempoolTxEligibleFn = std::function<bool(const uint256& wtxid)>;
+
+/// The eligibility hook until the announce-quorum helper is wired: it refuses
+/// every tx; a body built with it holds none.
+inline MempoolTxEligibleFn announce_quorum_unwired()
+{
+    return [](const uint256&) { return false; };
+}
+
 struct MempoolBodyParams {
     uint32_t  height = 0;          // the block's height h (tip + 1)
     int64_t   tip_mtp = 0;         // median time past of the tip: the BIP113 lock-time cutoff
@@ -253,6 +306,9 @@ struct MempoolBodyParams {
     /// src/policy/policy.h: `static const unsigned int DEFAULT_BLOCK_MIN_TX_FEE
     /// = 100000;` (sat/kvB), BlockAssembler's blockMinFeeRate.
     uint64_t  min_feerate_sat_per_kvb = 100000;
+    /// Check (e2), asked once per candidate that passed (a)-(e), with the
+    /// pool copy's wtxid; empty: every tx is refused ("not-quorum").
+    MempoolTxEligibleFn tx_eligible;
 };
 
 struct MempoolBodyExclusion {
@@ -265,6 +321,7 @@ struct MempoolBody {
     uint64_t total_fees = 0;                      // Σ JobTx.fee over body.txs
     std::vector<MempoolBodyExclusion> excluded;   // every snapshot entry and stub not in the body
     uint64_t evaluations = 0;                     // candidates checked against the body, each at most once
+    uint64_t quorum_refused = 0;                  // candidates tx_eligible refused ("not-quorum")
 };
 
 /// The coin an outpoint holds in the view at the tip (value, scriptPubKey,
@@ -365,8 +422,7 @@ inline MempoolBody select_mempool_body(const MempoolSnapshot& snapshot,
 
         // (c) BlockAssembler blockMinFeeRate: fee * 1000 / vsize >= min.
         const uint64_t vsize = (static_cast<uint64_t>(e.weight) + 3) / 4;
-        if (static_cast<unsigned __int128>(e.fee) * 1000
-            < static_cast<unsigned __int128>(params.min_feerate_sat_per_kvb) * vsize) {
+        if (mul_u64_less(e.fee, 1000, params.min_feerate_sat_per_kvb, vsize)) {
             exclude(i, "below-min-feerate");
             continue;
         }
@@ -377,6 +433,19 @@ inline MempoolBody select_mempool_body(const MempoolSnapshot& snapshot,
         // (e) IsFinalTx at h with the tip's median time past.
         if (!is_final_tx(tx, block.height, block.mtp)) { exclude(i, "non-final"); continue; }
 
+        // (e2) The announce quorum, keyed by the pool copy's wtxid; no hook
+        // refuses.
+        uint256 wtxid = e.txid;
+        if (tx.HasWitness()) {
+            auto packed = pack(TX_WITH_WITNESS(tx));
+            wtxid = Hash(packed.get_span());
+        }
+        if (!params.tx_eligible || !params.tx_eligible(wtxid)) {
+            ++out.quorum_refused;
+            exclude(i, "not-quorum");
+            continue;
+        }
+
         state[i] = State::Pending;
         cands.push_back(i);
     }
@@ -385,10 +454,10 @@ inline MempoolBody select_mempool_body(const MempoolSnapshot& snapshot,
     auto better = [&](size_t a, size_t b) {
         const auto& ea = entries[a];
         const auto& eb = entries[b];
-        const unsigned __int128 lhs = static_cast<unsigned __int128>(ea.fee) * ((static_cast<uint64_t>(eb.weight) + 3) / 4);
-        const unsigned __int128 rhs = static_cast<unsigned __int128>(eb.fee) * ((static_cast<uint64_t>(ea.weight) + 3) / 4);
-        if (lhs != rhs)
-            return lhs > rhs;
+        const int c = cmp_mul_u64(ea.fee, (static_cast<uint64_t>(eb.weight) + 3) / 4,
+                                  eb.fee, (static_cast<uint64_t>(ea.weight) + 3) / 4);
+        if (c != 0)
+            return c > 0;
         return ea.txid < eb.txid;
     };
 

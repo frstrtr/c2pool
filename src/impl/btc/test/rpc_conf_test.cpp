@@ -154,3 +154,74 @@ TEST(BtcRpcConf, MalformedEndpointOverrideNoThrow) {
     EXPECT_EQ(c.host, "10.0.0.9");  // host applied
     EXPECT_EQ(c.port, 8332);        // junk port ignored, prior value stands
 }
+
+// 9) #965: --coin-rpc with an IPv6 literal. Split by core::parse_host_port
+// (Bitcoin Core SplitHostPort rules): "[V6]:PORT" sets host and port; "[V6]"
+// and a bare multi-colon "V6" set the host and leave the port.
+TEST(BtcRpcConf, EndpointOverrideIPv6) {
+    btc::coin::RpcConf c;
+    c.user = "u"; c.pass = "p"; c.port = 8332;
+
+    btc::coin::apply_endpoint_override("[2001:db8::7]:18332", c);
+    EXPECT_EQ(c.host, "2001:db8::7");
+    EXPECT_EQ(c.port, 18332);
+
+    btc::coin::apply_endpoint_override("[::ffff:127.0.0.1]:8332", c);
+    EXPECT_EQ(c.host, "::ffff:127.0.0.1");
+    EXPECT_EQ(c.port, 8332);
+
+    btc::coin::apply_endpoint_override("2001:db8::8", c);   // bare v6: no port
+    EXPECT_EQ(c.host, "2001:db8::8");
+    EXPECT_EQ(c.port, 8332);
+
+    btc::coin::apply_endpoint_override("::1", c);
+    EXPECT_EQ(c.host, "::1");
+    EXPECT_EQ(c.port, 8332);
+
+    btc::coin::apply_endpoint_override("[::1]", c);
+    EXPECT_EQ(c.host, "::1");
+    EXPECT_EQ(c.port, 8332);
+
+    EXPECT_NO_THROW({ btc::coin::apply_endpoint_override("[::1]:notaport", c); });
+    EXPECT_EQ(c.host, "::1");
+    EXPECT_EQ(c.port, 8332);        // junk port ignored, prior value stands
+    EXPECT_TRUE(c.armed());
+}
+
+// 10) #965: ":PORT" sets an empty host and the port (Core: ":8333" -> "", 8333);
+// a value with an ignored part returns the warning main_btc logs.
+TEST(BtcRpcConf, EndpointOverrideColonPortAndWarnings) {
+    btc::coin::RpcConf c;
+    c.user = "u"; c.pass = "p"; c.host = "127.0.0.1"; c.port = 8332;
+
+    EXPECT_FALSE(btc::coin::apply_endpoint_override(":18332", c).has_value());
+    EXPECT_EQ(c.host, "");
+    EXPECT_EQ(c.port, 18332);
+
+    EXPECT_FALSE(btc::coin::apply_endpoint_override("[2001:db8::7]:8332", c).has_value());
+    EXPECT_FALSE(btc::coin::apply_endpoint_override("2001:db8::8", c).has_value());
+    EXPECT_FALSE(btc::coin::apply_endpoint_override("10.1.2.3", c).has_value());
+    EXPECT_FALSE(btc::coin::apply_endpoint_override("", c).has_value());
+
+    auto w = btc::coin::apply_endpoint_override("10.0.0.9:+80", c);
+    ASSERT_TRUE(w.has_value());
+    EXPECT_EQ(*w, "port \"+80\" ignored (not 1..65535)");
+    EXPECT_EQ(c.host, "10.0.0.9");
+    EXPECT_EQ(c.port, 8332);
+
+    w = btc::coin::apply_endpoint_override("10.0.0.9: 80", c);
+    ASSERT_TRUE(w.has_value());
+    EXPECT_EQ(c.port, 8332);
+
+    w = btc::coin::apply_endpoint_override("[::1]x80", c);
+    ASSERT_TRUE(w.has_value());
+    EXPECT_EQ(*w, "text after ']' ignored");
+    EXPECT_EQ(c.host, "::1");
+    EXPECT_EQ(c.port, 8332);
+
+    w = btc::coin::apply_endpoint_override("[::1", c);
+    ASSERT_TRUE(w.has_value());
+    EXPECT_EQ(*w, "unclosed '['");
+    EXPECT_EQ(c.host, "::1");
+    EXPECT_EQ(c.port, 8332);
+}

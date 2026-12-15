@@ -1,4 +1,5 @@
 #include "log.hpp"
+#include "log_level.hpp"
 
 #include <map>
 #include <ctime>
@@ -32,6 +33,16 @@ namespace log
 {
 
 uint32_t Logger::m_categories = 0;
+
+namespace {
+// The filter in force; see log_level.hpp.
+boost::log::trivial::severity_level g_severity = boost::log::trivial::trace;
+}  // namespace
+
+boost::log::trivial::severity_level severity_level()
+{
+    return g_severity;
+}
 
 const std::map<std::string, core::log::flags> categories =
 {
@@ -90,6 +101,7 @@ void Logger::init(const std::string& log_file_name, int rotation_size_mb, int ma
     boost::log::core::get()->set_filter(
         boost::log::trivial::severity >= severity
     );
+    g_severity = severity;
     
     /* log formatter:
      * [TimeStamp] [ThreadId] [Severity Level] [Scope] Log message
@@ -211,6 +223,7 @@ void Logger::set_severity_level(boost::log::trivial::severity_level lvl)
 {
     logging::core::get()->set_filter(
         logging::trivial::severity >= lvl);
+    g_severity = lvl;
 }
 
 std::optional<boost::log::trivial::severity_level>

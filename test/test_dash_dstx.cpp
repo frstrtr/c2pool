@@ -594,11 +594,9 @@ TEST(DashExclusionDiscipline, FeeProvenValidTxIncludedWithExactFee)
 }
 
 // EXCLUDE (the red/green core): a MONEY-CREATING tx (inputs present in the
-// view but out_sum > in_sum) force-admitted like a DSTX gets fee_known=true /
-// fee=0, so it rides the relay pool — but fee_fold_proven stays FALSE, so it is
-// NEVER a template member. On master the vin-present guard passes and it is
-// packed at fee 0, invalidating the block (bad-txns-in-belowout). This is the
-// hole the exclusion discipline closes.
+// view but out_sum > in_sum) offered as a DSTX is refused at admission
+// (bad-txns-in-belowout, as Dash Core does), so it is NEVER a template member:
+// packed at fee 0 it would invalidate the block.
 TEST(DashExclusionDiscipline, MoneyCreatingForcedFeeTxExcluded)
 {
     FeeLane f;
@@ -610,15 +608,11 @@ TEST(DashExclusionDiscipline, MoneyCreatingForcedFeeTxExcluded)
     tx.vout.push_back(make_output(200'000, p2pkh_script(0x51)));  // 200'000 out
     const uint256 txid = dash_txid(tx);
 
-    // Force-admit exactly as the DSTX intake does when the fold can't vouch.
-    ASSERT_TRUE(f.mp.add_dstx(tx));
-
-    auto e = f.mp.get_entry(txid);
-    ASSERT_TRUE(e.has_value());
-    EXPECT_TRUE(e->fee_known)  << "forced admission keeps it in the relay pool";
-    EXPECT_EQ(e->fee, 0u)      << "understate-only: forced fee is 0";
-    EXPECT_FALSE(e->fee_fold_proven)
-        << "the fold FAILED (in_sum < out_sum) — must never be fold-proven";
+    // Every input is known and they total less than the outputs: Dash Core
+    // refuses it (bad-txns-in-belowout), on the DSTX intake as on relay.
+    EXPECT_FALSE(f.mp.add_dstx(tx));
+    EXPECT_FALSE(f.mp.get_entry(txid).has_value());
+    EXPECT_EQ(f.mp.limit_stats().refused_in_belowout, 1u);
 
     auto [sel, fees] = f.mp.get_sorted_txs_with_fees(1u << 20);
     EXPECT_EQ(sel.size(), 0u)

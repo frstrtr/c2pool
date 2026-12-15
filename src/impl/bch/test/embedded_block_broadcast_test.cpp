@@ -79,6 +79,7 @@ int run_self_connection_ban_checks();
 int run_v35_address_kat_checks();
 int run_v35_gentx_kat_checks();
 int run_pool_dialer_redial_checks();
+int run_io_phase_verified_counts_checks();   // io_phase_verified_counts_test.cpp
 // Stratum latency refresh KATs (stratum_worker_rtt_test.cpp). Same fold-in:
 // its own TU, run from this already-allowlisted executable.
 int run_stratum_worker_rtt_checks();
@@ -91,8 +92,13 @@ int run_one_link_per_peer_checks();    // one_link_per_peer_test.cpp
 int run_coin_peer_pool_checks();        // coin_peer_pool_kat_test.cpp
 int run_coin_pool_driver_checks();      // coin_pool_driver_kat_test.cpp
 int run_explorer_api_checks();         // explorer_api_kat_test.cpp
+int run_best_share_new_work_checks();  // best_share_new_work_test.cpp
+int run_think_best_change_notify_checks();   // think_best_change_notify_test.cpp
+int run_stale_report_checks();         // stale_report_kat_test.cpp (#2250)
 int run_best_share_hash_lock_checks(); // best_share_hash_lock_test.cpp
 int run_known_txs_reconstruct_race_checks();   // known_txs_reconstruct_race_test.cpp
+int run_raw_share_bytes_checks();   // raw_share_bytes_kat_test.cpp
+int run_ingest_ownership_checks();  // ingest_ownership_kat_test.cpp
 
 int main() {
     boost::asio::io_context ioc;
@@ -208,6 +214,8 @@ int main() {
 
     // Sharechain dialer: connect_failed + pinned addnode redial.
     failures += run_pool_dialer_redial_checks();
+    // run_think IO phase: verified counts taken under the lock (LTC rule).
+    failures += run_io_phase_verified_counts_checks();
     // Stratum latency refresh: a submit-time RTT replaces the authorize one.
     failures += run_stratum_worker_rtt_checks();
     failures += run_dashboard_feeds_checks();
@@ -228,8 +236,20 @@ int main() {
     // /api/explorer: explorer.py method parity, off = 404, getblock round trip.
     failures += run_explorer_api_checks();
 
+    // A best-share change pushes clean stratum work beside the web refresh.
+    failures += run_best_share_new_work_checks();
+
+    // Think/clean cycles on a real node: every best change fires the slot once.
+    failures += run_think_best_change_notify_checks();
+
+    // #2250: own orphan/DOA report in the stale_info byte of minted shares.
+    failures += run_stale_report_checks();
     // best_share_hash(): the tracker's reader discipline (LTC #2150 port).
     failures += run_best_share_hash_lock_checks();
+    // Raw share bytes: pending until verified, erased with the chain's copy.
+    failures += run_raw_share_bytes_checks();
+    // Inbound shares: freed unless the sharechain adopted them.
+    failures += run_ingest_ownership_checks();
 
     if (failures == 0) {
         std::cout << "embedded_block_broadcast_test: ALL PASS\n";
