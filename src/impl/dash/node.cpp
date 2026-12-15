@@ -206,9 +206,9 @@ void NodeImpl::disconnect_ip(const std::string& ip)
     for (const auto& [service, peer] : m_connections)
         if (service.address() == ip)
             to_close.push_back(service);
-    // error(), not close_connection(): error() also drops the peer's nonce
-    // entry from m_peers, so a reconnect after the ban expires is not refused
-    // as a duplicate, and it cancels the peer's pending share requests.
+    // error() logs the reason. Like close_connection() it drops the peer's
+    // nonce entry from m_peers, so a reconnect after the ban expires is not
+    // refused as a duplicate, and it cancels the peer's pending share requests.
     for (const auto& service : to_close)
         error("misbehaviour score crossed the ban threshold", service);
     for (auto it = m_pending_outbound.begin(); it != m_pending_outbound.end(); )
@@ -243,6 +243,12 @@ void NodeImpl::add_verified_shares(HandleSharesData& data, NetService addr)
                 LOG_WARNING << "[ASYNC-DEFER] add_verified_shares: pending queue full ("
                             << MAX_PENDING_ADDS << ") — dropping batch from "
                             << addr.to_string();
+                // None of the batch was adopted: free its shares
+                // (unadopted_shares.hpp).
+                m_unadopted_shares_freed.fetch_add(
+                    free_unadopted_shares(data.m_items), std::memory_order_relaxed);
+                data.m_raw_items.clear();
+                data.m_txs.clear();
             }
             return;
         }
@@ -495,7 +501,7 @@ void NodeImpl::load_persisted_shares()
             std::memcpy(&ver, data.data(), 8);
             chain::RawShare rshare(ver, PackStream(
                 std::vector<unsigned char>(data.begin() + 8, data.end())));
-            auto share = dash::load_share(rshare, NetService{"database", 0});
+            auto share = dash::load_share(rshare, dash::restored_share_origin());
             // A row of a type this chain does not admit is skipped, never
             // inserted (invariant; the version-keyed subdir already keeps
             // other-type rows out of this store).
@@ -1507,18 +1513,11 @@ void NodeImpl::clean_tracker()
         // (clean_drop_tails.hpp).
         {
             // Restart-reorg: never drop the tail of the converging challenger
-            // segment. An unrooted challenger needs its FULL ~2*CL depth to
-            // reach CHAIN_LENGTH verified shares; trimming its bottom
-            // mid-verification silently restarts convergence. The exemption
-            // lifts once it verifies to CHAIN_LENGTH and the hint deactivates.
-            // Matched by segment id.
+            // segment while the supersede hint is active. The exemption lifts
+            // once the hint deactivates. Matched by segment id: the tail key
+            // is the segment's missing parent (supersede_exempts_tail).
             auto exempt_tail = [this](const uint256& tail_hash) -> bool {
-                if (!m_supersede_hint.active) return false;
-                try {
-                    return m_tracker.chain.contains(tail_hash) &&
-                           m_tracker.chain.get_last(tail_hash) == m_supersede_hint.target_segment_last;
-                } catch (...) {}
-                return false;
+                return dash::supersede_exempts_tail(m_supersede_hint, tail_hash);
             };
             // 512 per pass while the head-height cache is on, 32 once the
             // safety net has switched it off (clean_drop_tails_effective_cap).

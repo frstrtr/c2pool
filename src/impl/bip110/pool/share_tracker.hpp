@@ -360,6 +360,9 @@ private:
 public:
     // Callback fired when a share passes verification (for LevelDB persistence)
     std::function<void(const uint256&)> m_on_share_verified;
+    // Fired when attempt_verify() refuses a share (its checks threw): the
+    // node drops the share's received bytes (NodeImpl::wire_chain_hooks).
+    std::function<void(const uint256&)> m_on_share_verify_failed;
     // Callback fired when a verified share meets the block target (found block)
     std::function<void(const uint256&)> m_on_block_found;
     // Callback fired when a verified share meets a merged chain target (DOGE block)
@@ -519,6 +522,8 @@ public:
                             << ") for " << share_hash.ToString().substr(0,16)
                             << " acc_height=" << acc_height << " last=" << (last.IsNull() ? "null" : last.ToString().substr(0,16))
                             << " error: " << e.what();
+            if (m_on_share_verify_failed)
+                m_on_share_verify_failed(share_hash);
             return false;
         }
 

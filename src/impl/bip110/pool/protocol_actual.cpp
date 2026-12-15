@@ -3,6 +3,7 @@
 #include "share.hpp"
 
 #include <core/uint256.hpp>
+#include <core/log_text.hpp>
 #include <core/random.hpp>
 #include <core/common.hpp>
 
@@ -19,8 +20,8 @@ void Actual::handle_message(std::unique_ptr<RawMessage> rmsg, peer_ptr peer)
         result = m_handler.parse(rmsg);
     } catch (const std::exception& ec)
     {
-        LOG_WARNING << "Failed to parse message '" << rmsg->m_command << "' from "
-                    << peer->addr().to_string() << ": " << ec.what();
+        LOG_WARNING << "Failed to parse message '" << core::log_text(rmsg->m_command) << "' from "
+                    << peer->addr().to_string() << ": " << core::log_text(ec.what(), 512);
         return;
     }
 
@@ -30,8 +31,8 @@ void Actual::handle_message(std::unique_ptr<RawMessage> rmsg, peer_ptr peer)
     }
     catch (const std::exception& ec)
     {
-        LOG_WARNING << "Handler error for '" << rmsg->m_command << "' from "
-                    << peer->addr().to_string() << ": " << ec.what();
+        LOG_WARNING << "Handler error for '" << core::log_text(rmsg->m_command) << "' from "
+                    << peer->addr().to_string() << ": " << core::log_text(ec.what(), 512);
         return;
     }
 }
@@ -133,10 +134,9 @@ void Actual::HANDLER(shares)
             if constexpr (share_t::version >= 13 && share_t::version < 34) 
             for (auto tx_hash : obj->m_tx_info.m_new_transaction_hashes)
             {
-                auto it = m_known_txs.find(tx_hash);
-                if (it != m_known_txs.end())
+                if (auto known = find_known_tx(tx_hash))
                 {
-                    txs.emplace_back(it->second);
+                    txs.emplace_back(*known);
                 }
                 else
                 {
@@ -181,18 +181,22 @@ void Actual::HANDLER(sharereq)
 
 void Actual::HANDLER(sharereply)
 {
+    // The reply OWNS the shares it loads (bip110::pool::OwnedShares): a reply
+    // whose request already timed out or was cancelled is dropped by
+    // got_share_reply, and frees them then.
     bip110::pool::ShareReplyData result;
     if (msg->m_result == ShareReplyResult::good)
     {
-        result.m_items.reserve(msg->m_shares.size());
-        result.m_raw_items.reserve(msg->m_shares.size());
+        auto& owned = result.owned();
+        owned.m_items.reserve(msg->m_shares.size());
+        owned.m_raw_items.reserve(msg->m_shares.size());
         for (auto& rshare : msg->m_shares)
         {
             try
             {
                 auto share = bip110::pool::load_share(rshare, peer->addr());
-                result.m_items.push_back(share);
-                result.m_raw_items.push_back(rshare);
+                owned.m_items.push_back(share);
+                owned.m_raw_items.push_back(rshare);
             }
             catch(const std::exception& e)
             {
@@ -250,12 +254,11 @@ void Actual::HANDLER(remember_tx)
             continue;
         }
 
-        auto it = m_known_txs.find(tx_hash);
-        if (it != m_known_txs.end())
+        if (auto known = find_known_tx(tx_hash))
         {
             // p2pool parity: charge the packed size and drop the peer over cap.
-            peer->remember_tx(tx_hash, it->second,
-                              static_cast<std::int64_t>(pack(coin::TX_WITH_WITNESS(it->second)).size()));
+            peer->remember_tx(tx_hash, *known,
+                              static_cast<std::int64_t>(pack(coin::TX_WITH_WITNESS(*known)).size()));
             if (peer->remembered_txs_over_cap())
             {
                 LOG_WARNING << "[Pool] peer " << peer->addr().to_string()
@@ -298,11 +301,7 @@ void Actual::HANDLER(remember_tx)
             return;
         }
 
-        if (!m_known_txs.contains(tx_hash))
-        {
-            m_known_txs.emplace(tx_hash, std::move(full_tx));
-            m_known_txs_order.push_back(tx_hash); // recency for bounded eviction
-        }
+        store_known_tx(tx_hash, std::move(full_tx));
     }
 }
 
