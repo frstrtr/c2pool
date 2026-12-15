@@ -436,6 +436,7 @@
 #include "c2pool/v37/xmr/pathb/pathb_own_share.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_job_source.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_serve_pass.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_template_network.hpp"
 #include "c2pool/v37/xmr/xmr_lane_resume_fresh.hpp"
 #include "c2pool/v37/xmr/xmr_lane_suspend_state.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_relay_links.hpp"
@@ -602,7 +603,7 @@ void relay() {
         const std::vector<std::uint8_t> c0 = coinbase_bytes(h, 0, 3), c1 = coinbase_bytes(h, 1, 3), c2 = coinbase_bytes(h, 2, 3);
         same_cb = same_cb && !c0.empty() && c0 == c1 && c1 == c2;
         const pb::PathbTemplate t = listed(h[0], h[0].make_template(h.now));
-        const std::optional<pb::PathbJob> j = h[0].make_job(t, h.session(3));
+        const std::optional<pb::PathbJob> j = h.seeded(0, h[0].make_job(t, h.session(3)));
         sum_ok = sum_ok && j && vout_sum(j->miner_tx) == t.base + t.fees && t.reward == t.base + t.fees && t.fees == 5000000;
     }
     check(placed, "relay: 30 carriers mined by A are placed (extensions)");
@@ -1210,7 +1211,7 @@ void c48() {
         h.mine(a, 1, 120 + i);
     }
     const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
-    const std::optional<pb::PathbJob> j = h[a].make_job(t, h.session(2));
+    const std::optional<pb::PathbJob> j = h.seeded(a, h[a].make_job(t, h.session(2)));
     const pb::WeightInputs at_pr = *h.views[0]->weights_at(t.p_r);
     const pb::WeightInputs at_at = *h.views[0]->weights_at(t.window.inputs.a_t);
     check(j && at_pr.base_reward != at_at.base_reward, "c48: a non-tail chain: B(P_r) != B(A_t)");
@@ -1229,7 +1230,7 @@ void c48() {
     for (int i = 0; i < 3; ++i) hp.txs.push_back(pb::TemplateTx{seq32(static_cast<std::uint8_t>(0xF0 + i)), 120000, 900000000ull});
     const pb::PathbTemplate tp = listed(hp[p], hp[p].make_template(hp.now));
     const std::optional<std::uint64_t> rr = pb::reward_for_child(tp.median, tp.tx_weight + tp.coinbase, tp.base, 16);
-    const std::optional<pb::PathbJob> jp = hp[p].make_job(tp, hp.session(2));
+    const std::optional<pb::PathbJob> jp = hp.seeded(p, hp[p].make_job(tp, hp.session(2)));
     check(tp.status == pb::TemplateStatus::Ok && tp.tx_weight + tp.coinbase > tp.median && rr && tp.reward == *rr + tp.fees
                   && jp && vout_sum(jp->miner_tx) == tp.reward && jp->miner_tx.prefix.size() + 1 == tp.coinbase,
           "c48: penalised: R == reward_for_child(Z, T + c, B) + F and w == T + the coinbase size");
@@ -2459,6 +2460,7 @@ KatRelay kat_relay(Harness& h, FakeWire& w, const pb::EpochTable& T, bool launch
     k.node = h.nodes.size();
     pb::PathbNodeIo io = k.relay->bind_io(h.io(k.node));
     if (io_tweak) io_tweak(io);
+    h.keep_seed_of(k.node, io.seed_of);  // the seed_of the node is built with (its KATs' jobs take its answer)
     pb::PathbNodeConfig cfg = h.config(T, launch);
     if (cfg_tweak) cfg_tweak(cfg);
     if (failed) {
@@ -4224,6 +4226,13 @@ void relayp15rx() {
           "relayp15rx: the re-run admits the second and counts it once; no strike, no ban");
 }
 
+// A job network whose seed is the harness's seed_of answer (kat_seed): a template set with it gives jobs.
+pb::JobNetwork kat_job_network() {
+    pb::JobNetwork n;
+    n.seed = kat_seed();
+    return n;
+}
+
 // ---------------------------------------------------------------------------
 // ownbound: the kept own shares are bounded by the issued jobs' lifetime. (1) Three shares kept (RandomX failing); the
 // second's job goes stale; RandomX still fails on the first: the stale second leaves at once (not only from the front).
@@ -4251,7 +4260,7 @@ void ownbound() {
     }
     pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& ss) { return h[a].make_job(t, ss); });
     const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
-    const std::uint32_t tid = js.set_template(t, pb::JobNetwork{});
+    const std::uint32_t tid = js.set_template(t, kat_job_network());
     js.bind(7, h.session(1, 7));
     ::v37::xmr::stratum::TemplateJob out;
     const bool got = t.status == pb::TemplateStatus::Ok && js.get_job(7, out);
@@ -4275,7 +4284,7 @@ void deferfound() {
     }
     pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& ss) { return h[a].make_job(t, ss); });
     const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
-    pb::JobNetwork net_vals;
+    pb::JobNetwork net_vals = kat_job_network();
     net_vals.known = true;
     net_vals.difficulty_lo = 1000;
     const std::uint32_t tid = js.set_template(t, net_vals);
@@ -4369,7 +4378,7 @@ void blockblob() {
         pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& ss) { return h[a].make_job(t, ss); });
         const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
         if (t.status != pb::TemplateStatus::Ok) return g;
-        const std::uint32_t tid = js.set_template(t, pb::JobNetwork{});
+        const std::uint32_t tid = js.set_template(t, kat_job_network());
         js.bind(en, h.session(payee, en));
         ::v37::xmr::stratum::TemplateJob out;
         if (!js.get_job(en, out)) return g;
@@ -6899,7 +6908,7 @@ void statusperiod() {
         std::vector<pb::PathbJob> js;
         if (t.status == pb::TemplateStatus::Ok)
             for (std::uint32_t i = 0; i < 6; ++i)
-                if (const std::optional<pb::PathbJob> j = h[b].make_job(t, h.session(2 + (i % 3), nonce + i))) js.push_back(*j);
+                if (const std::optional<pb::PathbJob> j = h.seeded(b, h[b].make_job(t, h.session(2 + (i % 3), nonce + i)))) js.push_back(*j);
         h.mine(a, 1, nonce + 100);  // carries the receipts of the round before
         for (std::uint32_t i = 0; i < js.size(); ++i) (void)h[b].on_own_share(js[i], nonce + 200 + i, pb::Hash32{});
         h.pump();
@@ -7019,7 +7028,7 @@ void wingolden() {
             }
         const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
         const std::optional<pb::PathbJob> j = t.status == pb::TemplateStatus::Ok
-                                                  ? std::optional<pb::PathbJob>(h[a].make_job(t, h.session(1, 100 + i)))
+                                                  ? std::optional<pb::PathbJob>(h.seeded(a, h[a].make_job(t, h.session(1, 100 + i))))
                                                   : std::nullopt;
         if (!j) continue;
         buf.clear();
@@ -7066,7 +7075,7 @@ void wingoldenmb() {
             }
         const pb::PathbTemplate t = listed(h[a], h[a].make_template(h.now));
         const std::optional<pb::PathbJob> j = t.status == pb::TemplateStatus::Ok
-                                                  ? std::optional<pb::PathbJob>(h[a].make_job(t, h.session(1, 100 + i)))
+                                                  ? std::optional<pb::PathbJob>(h.seeded(a, h[a].make_job(t, h.session(1, 100 + i))))
                                                   : std::nullopt;
         if (!j) continue;
         buf.clear();
@@ -8071,7 +8080,7 @@ std::string order_leg(pb::PathbNode& n, const OrderLeg& L, std::uint64_t x, std:
     for (const pb::ReceiptBodyV3& b : got) keys.push_back(pb::CarriedKey{bin_of[pb::receipt_id(b)], pb::receipt_id(b)});
     if (!pb::carried_order_ok(keys, parent)) return L.name + ": carried_order_ok false";
     if (t != nullptr && s != nullptr) {
-        const std::optional<pb::PathbJob> j = n.make_job(listed(n, *t), *s);
+        const std::optional<pb::PathbJob> j = job_seeded(n.make_job(listed(n, *t), *s), kat_seed_of);
         if (!j) return L.name + ": no job";
         if (!same_bodies(j->carried, got)) return L.name + ": the job's list not byte-equal";
         const std::optional<pb::Hash32> rr = n.tree().next_receipts_root(t->tip, ids_of(r0));
@@ -8303,7 +8312,7 @@ void carriedkeys() {
     check(tl.carried && tl.carried->bodies.size() == pb::kRuledLaneParams.r_max && s2.builds - s1.builds == 1 &&
                   s2.keyed - s1.keyed == 64,
           "carriedkeys: the tick builds once and keys " + std::to_string(s2.keyed - s1.keyed) + " (64)");
-    const std::optional<pb::PathbJob> j = n.make_job(tl, b.h.session(2, 77));
+    const std::optional<pb::PathbJob> j = b.h.seeded(b.a, n.make_job(tl, b.h.session(2, 77)));
     const pb::PathbNode::CarriedStats s2j = n.carried_stats();
     check(j && j->carried.size() == pb::kRuledLaneParams.r_max && s2j.builds == s2.builds && s2j.keyed == s2.keyed,
           "carriedkeys: make_job on the ticked template builds " + std::to_string(s2j.builds - s2.builds) + " (0) and keys " +
@@ -8342,7 +8351,7 @@ void carriednocopy() {
                   std::to_string(s1.walked_copied - s0.walked_copied) + " walked ids (0)");
     const pb::PathbTemplate tl = listed(n, b.t);
     const pb::PathbNode::CarriedStats s1t = n.carried_stats();
-    const std::optional<pb::PathbJob> j = n.make_job(tl, b.h.session(2, 78));
+    const std::optional<pb::PathbJob> j = b.h.seeded(b.a, n.make_job(tl, b.h.session(2, 78)));
     const pb::PathbNode::CarriedStats s2 = n.carried_stats();
     check(j && s1t.builds - s1.builds == 1 && s2.builds == s1t.builds && s2.walked_copied == s1.walked_copied,
           "carriednocopy: the tick builds once, make_job builds " + std::to_string(s2.builds - s1t.builds) +
@@ -8534,7 +8543,7 @@ void omitrules() {
     const pb::PathbTemplate t = listed(h[b], h[b].make_template(h.now));
     std::vector<pb::PathbJob> js;
     for (std::uint32_t i = 0; t.status == pb::TemplateStatus::Ok && i < r_max + 1; ++i)
-        if (const std::optional<pb::PathbJob> j = h[b].make_job(t, h.session(2 + (i % 3), 500 + i))) js.push_back(*j);
+        if (const std::optional<pb::PathbJob> j = h.seeded(b, h[b].make_job(t, h.session(2 + (i % 3), 500 + i)))) js.push_back(*j);
     h.mine(a, 1, 310);
     std::size_t pend = 0;
     for (std::uint32_t i = 0; i < js.size(); ++i)
@@ -11388,6 +11397,7 @@ KatRelay kat_relay_loaded(Harness& h, FakeWire& w, const MemoryKv& from, const p
     if (!lr.state) throw std::runtime_error("kat_relay_loaded: the store does not load");
     pb::PathbNodeIo io = k.relay->bind_io(h.io(k.node));
     if (io_tweak) io_tweak(io);
+    h.keep_seed_of(k.node, io.seed_of);  // the seed_of the node is built with (its KATs' jobs take its answer)
     h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, std::move(io), std::move(*lr.state), &kv));
     k.relay->attach(*h.nodes.back());
     k.relay->set_drive([&w] { return w.step(); });
@@ -11501,7 +11511,7 @@ void statusroots() {
     const pb::Hash32 view_id = h[a].tree().best().id;
     const std::uint64_t view_pos = h[a].tree().best().pos;
     const pb::PathbTemplate t0 = h[a].make_template(h.now);
-    (void)js.set_template(t0, pb::JobNetwork{});
+    (void)js.set_template(t0, kat_job_network());
     const std::string same = roots_now();
     // B's carrier on T reaches A within the pass
     h.tick_monero();
@@ -11509,7 +11519,7 @@ void statusroots() {
     const pb::Hash32 succ = h[a].tree().best().id;
     const pb::CarrierNode* sn = h[a].tree().find(succ);
     const pb::PathbTemplate t1 = h[a].make_template(h.now);
-    (void)js.set_template(t1, pb::JobNetwork{});
+    (void)js.set_template(t1, kat_job_network());
     const std::optional<pb::PathbTemplate> cur = js.current();
     const std::string moved = roots_now();
     const pb::PathbTemplate tb = h[b].make_template(h.now);
@@ -16493,11 +16503,22 @@ struct KatRxEngine final : pb::INodeRxEngine {
     }
 };
 
+// The seed each mined body's job carried, by body id (the KAT's mining step records it). A judge that reads it
+// passes a recorded body only under that seed (its miner hashed under no other) and judges any other body as before.
+struct KatMinedSeeds {
+    std::map<pb::Hash32, pb::Hash32> by_id;
+    void add(const pb::PathbJob& j, std::uint32_t nonce) {
+        if (j.seed) by_id[share_id(j, nonce)] = *j.seed;
+    }
+};
+
 struct KatRxNode {
     KatSeedRows rows;
     KatRxEngine eng;
     pb::NodeRxIo io;
     std::uint64_t judged = 0, judged_edge = 0;  // PoW words; with branch 2's seed at 3000320
+    const KatMinedSeeds* mined = nullptr;  // the mined seeds, read by the judge (none: the judge as before)
+    std::optional<std::uint64_t> mon_tip;  // the node's own Monero tip (none: the harness's, one for every node)
     // a leg's bound on the relay's residency reads (rx_wire; UINT64_MAX: none): past it a read records a failure and
     // answers "not keyed"
     std::atomic<std::uint64_t> res_reads{0};
@@ -16517,14 +16538,15 @@ struct KatRxNode {
 };
 
 // The node's I/O through make_node_rx_io; L: its template P_r on branch 2 from the seed edge; `manual`: the keyer
-// pumped by the KAT, else on its own thread.
+// pumped by the KAT, else on its own thread. The judge answers by the node's mined seeds when it has them; the Monero
+// tip is the node's own when it has one.
 std::function<void(pb::PathbNodeIo&)> rx_io(KatRxNode& k, const KatNet& net, bool manual = true) {
     return [&k, &net, manual](pb::PathbNodeIo& io) {
         pb::NodeRxWiring w;
         w.engine = &k.eng;
         w.rows = k.rows.hold();
         w.manual = manual;
-        w.judge = [&k, &net](const pb::Hash32& pow, std::uint64_t, const pb::HashingBlob& b, const pb::Hash32&) {
+        w.judge = [&k, &net](const pb::Hash32& pow, std::uint64_t, const pb::HashingBlob& b, const pb::Hash32& seed) {
             const pb::Hash32 s = branch_seed(net.rows, b.prev_id);
             ++k.judged;
             if (s == br2_block(kSeedEdge)) ++k.judged_edge;
@@ -16532,11 +16554,18 @@ std::function<void(pb::PathbNodeIo&)> rx_io(KatRxNode& k, const KatNet& net, boo
                 k.judge_at = 0;
                 std::exchange(k.on_judge, nullptr)();
             }
+            if (k.mined != nullptr)  // a recorded body passes only under the seed its job carried
+                if (const auto it = k.mined->by_id.find(pb::receipt_id(b)); it != k.mined->by_id.end())
+                    return it->second == seed;
             return pow == s;
         };
         k.io = pb::make_node_rx_io(std::move(w));
         io.seed_of = k.io.seed_of;
         io.verify = k.io.verify;
+        io.monero_tip = [&k, harness_tip = io.monero_tip]() -> std::optional<std::uint64_t> {
+            if (k.mon_tip) return k.mon_tip;
+            return harness_tip ? harness_tip() : std::nullopt;
+        };
         if (k.rows.br2_main)
             io.monero_block_at = [](std::uint64_t h) -> std::optional<pb::Hash32> {
                 return h >= kSeedEdge ? br2_block(h) : mon_block(h);
@@ -16572,13 +16601,14 @@ void add_branch2(KatNet& net) {
     for (std::uint64_t hh = kSeedEdge; hh <= kBr2Top; ++hh) p = net.rows.add(kBr2Tag, hh, p, mon_ts(hh), kMonDiff, rwt, false);
 }
 
-// L mines to h 3000420 or more on branch 2; the carriers mined (0: a mine stopped).
-std::uint32_t mine_br2(Harness& h, std::size_t l, std::uint32_t nonce0) {
+// L mines to h 3000420 or more on branch 2; the carriers mined (0: a mine stopped). rec: each job's seed recorded.
+std::uint32_t mine_br2(Harness& h, std::size_t l, std::uint32_t nonce0, KatMinedSeeds* rec = nullptr) {
     h.mon_tip = kBr2Top;
     std::uint32_t n = 0;
     bool mined = true;
     while (mined && h[l].tree().best().h < 3000420 && n < 400) {
         const std::optional<pb::PathbJob> j = h.job(l, n % 5, nonce0 + n);
+        if (j && rec != nullptr) rec->add(*j, nonce0 + n);
         mined = j && h[l].on_own_share(*j, nonce0 + n, pb::Hash32{}).action == pb::NodeAction::Placed;
         ++n;
     }
@@ -18584,7 +18614,7 @@ void jobslot() {
         std::uint32_t en = 0x01000000u;
         std::size_t followed = 0;
         for (std::uint64_t k = 0; k < 66; ++k) {
-            const std::uint32_t tid = js.set_template(slot_template(k), pb::JobNetwork{});
+            const std::uint32_t tid = js.set_template(slot_template(k), kat_job_network());
             for (int i = 0; i < 1000; ++i) {
                 js.bind(en, s);
                 ::v37::xmr::stratum::TemplateJob o;
@@ -18608,7 +18638,7 @@ void jobslot() {
             none = none && !js.get_job(e, o);
         }
         const std::size_t after_clear = js.sessions_held();
-        (void)js.set_template(slot_template(1), pb::JobNetwork{});
+        (void)js.set_template(slot_template(1), kat_job_network());
         fail = true;
         for (std::uint32_t e = 2000; e < 3000; ++e) {
             js.bind(e, s);
@@ -18622,11 +18652,11 @@ void jobslot() {
     }
     {  // an issued extra_nonce: its job again on the same template, a peek on the next
         pb::PathbJobSource js(slot_make(&fail));
-        const std::uint32_t t1 = js.set_template(slot_template(1), pb::JobNetwork{});
+        const std::uint32_t t1 = js.set_template(slot_template(1), kat_job_network());
         js.bind(9, s);
         ::v37::xmr::stratum::TemplateJob a, b, c;
         const bool ga = js.get_job(9, a), gb = js.get_job(9, b);
-        const std::uint32_t t2 = js.set_template(slot_template(2), pb::JobNetwork{});
+        const std::uint32_t t2 = js.set_template(slot_template(2), kat_job_network());
         const bool gc = js.get_job(9, c);
         check(ga && gb && gc && !a.blob.empty() && b.blob == a.blob && a.template_id == t1 && c.blob.empty()
                       && c.template_id == t2 && js.issued(t1, 9).has_value() && !js.issued(t2, 9).has_value(),
@@ -18641,7 +18671,7 @@ void jobslot() {
         std::size_t followed = 0, lines = 0, orphan_lines = 0;
         const std::size_t n = 30000;
         for (std::size_t k = 0; k < n; ++k) {
-            const std::uint32_t tid = js.set_template(slot_template(k), pb::JobNetwork{});
+            const std::uint32_t tid = js.set_template(slot_template(k), kat_job_network());
             for (int i = 0; i < 3; ++i) {
                 js.bind(en, s);
                 ::v37::xmr::stratum::TemplateJob o;
@@ -18682,14 +18712,14 @@ void minerwithdraw() {
     js.bind_own(M, s);
     pb::MinerSlot slot(M);
     const bool none_before = !slot.withdraw_due(js);
-    const std::uint32_t t1 = js.set_template(slot_template(1), pb::JobNetwork{});
+    const std::uint32_t t1 = js.set_template(slot_template(1), kat_job_network());
     const std::optional<::v37::xmr::stratum::TemplateJob> j1 = slot.next(js);
     if (j1) slot.pushed(j1->template_id);
     const bool none_current = !slot.withdraw_due(js);
     js.clear();
     const bool once = slot.withdraw_due(js);
     const bool not_twice = !slot.withdraw_due(js) && !slot.next(js) && !slot.settle();
-    const std::uint32_t t2 = js.set_template(slot_template(2), pb::JobNetwork{});
+    const std::uint32_t t2 = js.set_template(slot_template(2), kat_job_network());
     const std::optional<::v37::xmr::stratum::TemplateJob> j2 = slot.next(js);
     if (j2) slot.pushed(j2->template_id);
     check(none_before && j1 && j1->template_id == t1 && none_current && once && not_twice && slot.withdrawn() == 1,
@@ -18724,10 +18754,10 @@ void minerflush() {
     const std::uint32_t M = 0x00fffd00u;
     js.bind_own(M, s);
     const pb::PathbTemplate held = slot_template(11), gone = slot_template(12);
-    const std::uint32_t t_held = js.set_template(held, pb::JobNetwork{});
+    const std::uint32_t t_held = js.set_template(held, kat_job_network());
     ::v37::xmr::stratum::TemplateJob j1, j2;
     const bool g1 = js.get_job(M, j1);
-    const std::uint32_t t_gone = js.set_template(gone, pb::JobNetwork{});
+    const std::uint32_t t_gone = js.set_template(gone, kat_job_network());
     const bool g2 = js.get_job(M, j2);
     js.clear();   // the template withdrawn (a DEFER)
     std::vector<std::string> log;
@@ -18854,6 +18884,21 @@ struct RigHit {
     bool share = true;
 };
 constexpr std::uint32_t kRigMine = 0x00ff0000u;
+// The rig's word for a template status in its template lines (the serve loop has its own words).
+const char* status_word(pb::TemplateStatus s) {
+    switch (s) {
+        case pb::TemplateStatus::Ok: return "ok";
+        case pb::TemplateStatus::NoPathbPeer: return "no-pathb-peer";
+        case pb::TemplateStatus::CatchingUp: return "catching-up";
+        case pb::TemplateStatus::Poisoned: return "poisoned";
+        case pb::TemplateStatus::RestsOnClaims: return "rests-on-claims";
+        case pb::TemplateStatus::Hold: return "hold";
+        case pb::TemplateStatus::ForkFuse: return "fork-fuse";
+        case pb::TemplateStatus::Defer: return "defer";
+        case pb::TemplateStatus::NoTemplate: return "no-template";
+    }
+    return "?";
+}
 struct PassRig {
     Harness& h;
     std::size_t a;
@@ -18876,6 +18921,22 @@ struct PassRig {
     std::uint32_t tid_at_drain = 0;
     std::vector<pb::NodeEventResult> results;
     std::chrono::steady_clock::time_point drained_at{}, passed_at{};
+    // The template step's seed reads, through the template-network functions the serve loop calls: seed_of answers
+    // the harness's seed (kat_seed; branch: another id in its place) and none for a parent in no_seed; the index's
+    // by-height value is the harness's seed (main_seed: another id in its place).
+    std::set<pb::Hash32> no_seed;
+    std::optional<pb::Hash32> branch, main_seed;
+    // the source branch: the template step gives the writer a source snapshot of the template's own parent and
+    // height, with this seed (none: no snapshot, the else-branch)
+    std::optional<pb::Hash32> source_seed;
+    std::uint64_t seed_calls = 0;                                // seed_of calls
+    pb::TemplateStatus status = pb::TemplateStatus::NoTemplate;  // the last template step's status and reason
+    std::string reason;
+    pb::TemplateNetwork tnet;                                    // the last template step's decision
+    pb::TemplateSeedCounts seed_counts;
+    pb::TemplateLineState line_state;
+    std::vector<std::string> lines;                              // the template lines, as the serve loop prints them
+    std::function<void()> on_notify;                             // at each notify, after its count
 
     PassRig(Harness& hh, std::size_t node)
         : h(hh), a(node),
@@ -18905,9 +18966,15 @@ struct PassRig {
         }
         ++own_calls;
         if (const std::optional<pb::NodeEventResult> r =
-                    runner.submit(pb::OwnShare{x.template_id, kRigMine, j->job, x.nonce, pb::Hash32{}}))
+                    runner.submit(pb::own_share_of(x.template_id, kRigMine, *j, x.nonce, pb::Hash32{})))
             results.push_back(*r);
     }
+    std::optional<pb::Hash32> seed_read(const pb::Hash32& p_r) {
+        ++seed_calls;
+        if (no_seed.count(p_r) != 0) return std::nullopt;
+        return branch ? *branch : kat_seed();
+    }
+    std::optional<pb::Hash32> main_read(std::uint64_t) const { return main_seed ? *main_seed : kat_seed(); }
     pb::ServePassOps ops() {
         pb::ServePassOps o;
         o.reset_clock = [](pb::ServeDue) {};
@@ -18921,7 +18988,23 @@ struct PassRig {
                 t = h[a].make_template(h.now);
             }
             fork_fuse = t.status == pb::TemplateStatus::ForkFuse;
-            net = pb::JobNetwork{};
+            status = t.status;
+            reason.clear();
+            tnet = pb::TemplateNetwork{};
+            if (t.status == pb::TemplateStatus::Ok) {
+                ::c2pool::xmr::node::MinerData src;
+                if (source_seed) {
+                    src.prev_id = t.p_r;
+                    src.height = t.h;
+                    src.seed_hash = *source_seed;
+                    src.difficulty.lo = kMonDiff;
+                }
+                tnet = pb::template_network(
+                        t, source_seed ? &src : nullptr, [this](const pb::Hash32& p) { return seed_read(p); },
+                        [this](std::uint64_t hh) { return main_read(hh); });
+                reason = pb::template_network_reason(tnet);
+            }
+            net = tnet.net;
             return t;
         };
         o.clear = [this] {
@@ -18951,9 +19034,20 @@ struct PassRig {
             ++ticks;
             return h[a].carried_step(tip, hh);
         };
-        o.set_template = [this](const pb::PathbTemplate& t, const pb::JobNetwork& net) { return js.set_template(t, net); };
+        o.set_template = [this](const pb::PathbTemplate& t, const pb::JobNetwork& net) {
+            seed_counts.on_set(tnet);
+            return js.set_template(t, net);
+        };
         o.reissue = [this](const std::shared_ptr<const pb::CarriedSet>& s) { return js.reissue(s); };
-        o.notify = [this] { ++notifies; };
+        o.notify = [this] {
+            ++notifies;
+            if (on_notify) on_notify();
+        };
+        o.late_seed = [this](const pb::PathbTemplate& held) {
+            return pb::template_late_seed(
+                    js, held, [this](const pb::Hash32& p) { return seed_read(p); },
+                    [this](std::uint64_t hh) { return main_read(hh); }, seed_counts, status, reason);
+        };
         o.apply_gate = [this] {
             return ::c2pool::v37n::xmr::apply_lane_gate(gate, lane.suspended(), [this] {
                 if (gate_fresh) return *gate_fresh;
@@ -18969,6 +19063,8 @@ struct PassRig {
         pb::ServePassOps o = ops();
         const pb::ServePassOut out = pb::serve_pass(o, st, in);
         passed_at = std::chrono::steady_clock::now();
+        if (const std::optional<std::string> l = pb::template_change_line(line_state, status, reason, status_word(status)))
+            lines.push_back(*l);
         return out;
     }
     // Step 5: the hits found after the drain (the lane gate open).
@@ -19031,7 +19127,7 @@ void listwithdraw() {
     pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& s) { return n.make_job(t, s); });
     const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
     const std::uint64_t seq1 = n.carried_seq();
-    const std::uint32_t tid1 = js.set_template(t1, pb::JobNetwork{});
+    const std::uint32_t tid1 = js.set_template(t1, kat_job_network());
     js.bind(501, h.session(2, 501));
     ::v37::xmr::stratum::TemplateJob o1;
     const bool g1 = js.get_job(501, o1);
@@ -19076,7 +19172,7 @@ void listwithdraw() {
                   "): Placed, its list the tick's 3 in the ruled order");
     // the demoted receipt, carried by the next carrier: the watch ends live
     const pb::PathbTemplate t3 = listed(n, n.make_template(h.now));
-    const std::optional<pb::PathbJob> j3 = n.make_job(t3, h.session(2, 503));
+    const std::optional<pb::PathbJob> j3 = h.seeded(a, n.make_job(t3, h.session(2, 503)));
     const pb::NodeEventResult r3 = j3 ? n.on_own_share(*j3, 503, pb::Hash32{}) : pb::NodeEventResult{};
     const pb::PathbNode::DemotedCounts d3 = n.demoted_counts();
     check(t3.carried && holds_all(t3.carried->ids, {s1}) && r3.action == pb::NodeAction::Placed && !n.pending().holds(s1) &&
@@ -19104,7 +19200,7 @@ void listquiet() {
     h.q.clear();
     const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
     const std::uint64_t seq1 = n.carried_seq();
-    const std::optional<pb::PathbJob> j1 = n.make_job(t1, h.session(2, 501));
+    const std::optional<pb::PathbJob> j1 = h.seeded(a, n.make_job(t1, h.session(2, 501)));
     h.tick_monero();
     const GotReceipt g17 = receipt_to(h, b, a, 3, 650, 850);
     h.q.clear();
@@ -19193,8 +19289,8 @@ void oldjobshare() {
     const GotReceipt x = receipt_to(h, c, a, 3, 700, 900);
     h.pump();
     const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
-    const std::optional<pb::PathbJob> j1 = n.make_job(t1, h.session(2, 501));
-    const std::optional<pb::PathbJob> j1r = n.make_job(t1, h.session(2, 502));
+    const std::optional<pb::PathbJob> j1 = h.seeded(a, n.make_job(t1, h.session(2, 501)));
+    const std::optional<pb::PathbJob> j1r = h.seeded(a, n.make_job(t1, h.session(2, 502)));
     if (!(x.action == pb::NodeAction::Pending && j1 && j1r && j1->carried.size() == 1)) {
         check(false, "oldjobshare: setup (a receipt pending at A, two jobs carrying it)");
         return;
@@ -19230,7 +19326,7 @@ void oldjobshare() {
                     "on a second node (verdict %d)\n", rb.empty() ? -1 : static_cast<int>(rb[0].admit.verdict));
     check(admitted, "oldjobshare: that receipt (tip = best, h >= H) on a second node: AdmitPending");
     const pb::PathbTemplate t3 = listed(n, n.make_template(h.now));
-    const std::optional<pb::PathbJob> j3 = n.make_job(t3, h.session(2, 503));
+    const std::optional<pb::PathbJob> j3 = h.seeded(a, n.make_job(t3, h.session(2, 503)));
     const pb::NodeEventResult r3 = j3 ? n.on_own_share(*j3, 503, pb::Hash32{}) : pb::NodeEventResult{};
     const pb::Hash32 cid = j3 ? share_id(*j3, 503) : pb::Hash32{};
     const pb::CarrierBodyV3* cb = n.bodies().get(cid);
@@ -19854,12 +19950,12 @@ void listpins() {
     pb::PathbTemplate tB = n.make_template(h.now);
     const pb::PathbNode::CarriedStep sB = n.carried_step(tB.tip, tB.h);
     tB.carried = sB.set;
-    const std::optional<pb::PathbJob> jB = n.make_job(tB, h.session(2, 501));
+    const std::optional<pb::PathbJob> jB = h.seeded(a, n.make_job(tB, h.session(2, 501)));
     check(tA.carried && tA.carried->ids.empty() && tB.tip != A && sB.changed && sB.set && sB.set->tip == tB.tip &&
                   sB.set->ids.empty() && jB.has_value(),
           "listpins: two empty lists at two tips: changed at the second, its set at its own tip; a job there is made");
     // a list that returns to an earlier value
-    const std::optional<pb::PathbJob> j0 = n.make_job(tB, h.session(2, 502));
+    const std::optional<pb::PathbJob> j0 = h.seeded(a, n.make_job(tB, h.session(2, 502)));
     const std::uint64_t s0 = n.carried_seq();
     const GotReceipt r = receipt_to(h, b, a, 3, 700, 900);
     h.q.clear();
@@ -19963,7 +20059,7 @@ void demotedseal() {
         }
         pb::PathbNode& n = h[a];
         const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
-        const std::optional<pb::PathbJob> j1 = n.make_job(t1, h.session(2, 501));
+        const std::optional<pb::PathbJob> j1 = h.seeded(a, n.make_job(t1, h.session(2, 501)));
         const GotReceipt r = receipt_to(h, b, a, 3, 700, 900);
         h.q.clear();
         const pb::PathbNode::CarriedStep st = n.carried_step(t1.tip, t1.h);
@@ -20011,7 +20107,7 @@ void demotedseal() {
         }
         pb::PathbNode& n = h[a];
         const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
-        const std::optional<pb::PathbJob> j1 = n.make_job(t1, h.session(2, 501));
+        const std::optional<pb::PathbJob> j1 = h.seeded(a, n.make_job(t1, h.session(2, 501)));
         h.tick_monero();
         const GotReceipt r = receipt_to(h, b, a, 3, 700, 900);
         h.q.clear();
@@ -20046,7 +20142,7 @@ void demotedseal() {
         }
         pb::PathbNode& n = h[a];
         const pb::PathbTemplate t1 = listed(n, n.make_template(h.now));
-        const std::optional<pb::PathbJob> j1 = n.make_job(t1, h.session(2, 501));
+        const std::optional<pb::PathbJob> j1 = h.seeded(a, n.make_job(t1, h.session(2, 501)));
         const GotReceipt r = receipt_to(h, b, a, 3, 700, 900);
         h.q.clear();
         const pb::PathbNode::CarriedStep st = n.carried_step(t1.tip, t1.h);
@@ -20064,7 +20160,7 @@ void demotedseal() {
         const std::optional<std::uint64_t> Hn = n.best_record();
         const bool next = n.tree().best().id == h[b].tree().best().id && n.pending().holds(d1) && Hn && *Hn > origin;
         const pb::PathbTemplate t2 = listed(n, n.make_template(h.now));
-        const std::optional<pb::PathbJob> j2 = n.make_job(t2, h.session(2, 502));
+        const std::optional<pb::PathbJob> j2 = h.seeded(a, n.make_job(t2, h.session(2, 502)));
         const pb::NodeEventResult r2 = j2 ? n.on_own_share(*j2, 502, pb::Hash32{}) : pb::NodeEventResult{};
         const pb::CarrierBodyV3* c2 = j2 ? n.bodies().get(share_id(*j2, 502)) : nullptr;
         const bool carried = c2 != nullptr && holds_all(ids_of(c2->carried), {d1});
@@ -20076,6 +20172,670 @@ void demotedseal() {
               "carrier at the next position (record " + std::to_string(Hn.value_or(0)) + "): placed dead: dead + " +
               std::to_string(d2.dead - d0.dead) + " (1), live + " + std::to_string(d2.live - d0.live) + " (0), watched " +
               std::to_string(n.demoted_watch_size()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The seed of a template's jobs on the serve-pass rig, through the template-network functions the serve loop calls
+// (pathb_template_network.hpp). The rig's seed_of answers the harness's seed (kat_seed), none for a parent in its
+// no_seed set, or another id in place of kat_seed (branch); its by-height value is the harness's seed.
+//   seedjobnone  a template whose Monero parent has no seed: set, and get_job answers no job (the miner's slot, a
+//                bound session, a peek); the no-seed count + 1 and its line once (C1); a queued hit on
+//                the older id ends as with the second template seeded (C2); an older job answers issued() while the
+//                ring keeps its id, none kKeptTemplates ids after it (C3)
+//   seedjobmain  the writer's decision for a main parent: the else-branch gives the main chain's id at the seed
+//                height, with no branch-seed fact; the source branch gives the source's values with known = true
+//   seedlines    the no-seed count once per set; the template line once per change of reason; master's line for a
+//                Defer; a template with no seed built and dropped at the tick: its line once, no count; the line texts
+//                and the counts line by literal; the job's seed on a branch's seed is seed_of's
+
+// A node a with a state (four carriers mined on it) and its peer b (keptreissue's setup).
+struct SeedRigNet {
+    Harness h;
+    std::size_t a = 0, b = 0;
+    explicit SeedRigNet(const KatNet& net) : h(net) {
+        a = h.add(table0(net), true);
+        b = h.add(table0(net), true);
+        for (int i = 0; i < 4; ++i) {
+            h.tick_monero();
+            h.mine(a, 1, 20 + static_cast<std::uint32_t>(i));
+        }
+    }
+};
+
+// The miner's job (tid_old) on a template with a seed; then, by an attempt, a template whose Monero parent has no
+// seed (tid_none) set over it (no_seed false: the same two passes, the second template with a seed). False: a step of
+// the setup failed.
+bool seed_none_set(PassRig& rig, std::uint32_t& tid_old, std::uint32_t& tid_none, bool no_seed = true) {
+    const pb::ServePassOut p1 = rig.pass(in_attempt(false));
+    tid_old = rig.mine_job();
+    const std::optional<pb::PathbTemplate> t1 = rig.js.current();
+    if (p1.action != pb::TickAction::SetTemplate || tid_old != p1.tid || !t1) return false;
+    if (no_seed) rig.no_seed.insert(t1->p_r);
+    const pb::ServePassOut p2 = rig.pass(in_attempt(true));
+    tid_none = p2.tid;
+    const std::optional<pb::PathbTemplate> t2 = rig.js.current();
+    return p2.action == pb::TickAction::SetTemplate && t2 && t2->p_r == t1->p_r &&
+           rig.js.issued(tid_old, kRigMine).has_value();
+}
+
+void seedjobnone() {
+    const KatNet net;
+    SeedRigNet s(net);
+    PassRig rig(s.h, s.a);
+    std::uint32_t tid_old = 0, tid_none = 0;
+    if (!seed_none_set(rig, tid_old, tid_none)) {
+        check(false, "seedjobnone: setup (the miner's job on a template with a seed, then a template whose parent has "
+                     "no seed set)");
+        return;
+    }
+    // (C1) the template is set; get_job answers no job on each of its paths, and fills nothing
+    ::v37::xmr::stratum::TemplateJob own, bound, peek;
+    const bool g_own = rig.js.get_job(kRigMine, own);
+    rig.js.bind(7, s.h.session(1, 7));
+    const bool g_bound = rig.js.get_job(7, bound);
+    const bool g_peek = rig.js.get_job(7, peek);
+    const bool filled = own.template_id != 0 || !own.blob.empty() || bound.template_id != 0 || !bound.blob.empty() ||
+                        peek.template_id != 0 || !peek.blob.empty();
+    check(rig.js.has_template() && rig.js.template_id() == tid_none && !rig.js.has_template_seed() && !g_own &&
+                  !g_bound && !g_peek && !filled,
+          "seedjobnone (C1): the template is set and get_job answers no job (the miner's slot, a bound session, a "
+          "peek); no stratum job is filled, none with an all-zero seed");
+    const std::string l1 = std::string("template: built -- ") + pb::kTemplateNoSeedReason;
+    const pb::ServePassOut pc = rig.pass(in_check());
+    check(pc.due == pb::ServeDue::Check && rig.seed_counts.no_seed == 1 &&
+                  rig.seed_counts.branch_seed == 0 && rig.lines.size() == 1 && rig.lines.front() == l1,
+          "seedjobnone (C1): the no-seed count + 1 at the set; its line once over the set's pass and a check (" +
+                  std::to_string(rig.lines.size()) + " lines)");
+    // (C2) a queued hit on the older id while the no-seed template is held ends as on master: read against the same
+    // two passes in a rig whose second template holds a seed (the own-share path is master's here)
+    {
+        SeedRigNet sr(net), s0(net);
+        PassRig r(sr.h, sr.a), r0(s0.h, s0.a);
+        std::uint32_t old_r = 0, none_r = 0, old_0 = 0, seeded_0 = 0;
+        const bool setup = seed_none_set(r, old_r, none_r) && seed_none_set(r0, old_0, seeded_0, false) &&
+                           !r.js.has_template_seed() && r0.js.has_template_seed();
+        const bool before = r.js.issued(old_r, kRigMine).has_value();
+        r.queue.push_back(RigHit{old_r, 4001});
+        r0.queue.push_back(RigHit{old_0, 4001});
+        (void)r.pass(in_check());
+        (void)r0.pass(in_check());
+        const bool one = r.own_calls == 1 && r.stale == 0 && r.results.size() == 1 && r0.own_calls == 1 &&
+                         r0.stale == 0 && r0.results.size() == 1;
+        check(setup && before && one && r.results.front().action == r0.results.front().action &&
+                      r.n().tree().best().id == r0.n().tree().best().id,
+              "seedjobnone (C2): a queued hit on the older id while the no-seed template is held ends as with the "
+              "second template seeded: one own-share call each, none stale, one result each, the same action and "
+              "best tip");
+    }
+    // (C3) the older job answers issued() while the ring keeps its id; kKeptTemplates ids after it, none
+    bool lives = true;
+    for (std::size_t after = 1; after < pb::PathbJobSource::kKeptTemplates; ++after) {
+        lives = lives && rig.js.issued(tid_old, kRigMine).has_value();
+        lives = lives && rig.pass(in_attempt(true)).action == pb::TickAction::SetTemplate;
+    }
+    check(lives && !rig.js.issued(tid_old, kRigMine).has_value() && !rig.js.has_template_seed(),
+          "seedjobnone (C3): the older job answers issued() for kKeptTemplates - 1 ids after its own and none at the "
+          "kKeptTemplates-th (master's ring)");
+}
+
+void seedjobmain() {
+    const KatNet net;
+    KatSeedRows r;
+    r.rows = &net.rows;
+    KatRxEngine eng;
+    pb::NodeRxWiring wr;
+    wr.engine = &eng;
+    wr.rows = r.hold();
+    wr.manual = true;
+    const pb::NodeRxIo io = pb::make_node_rx_io(std::move(wr));
+    std::uint64_t calls = 0;
+    const auto seed_of = [&](const pb::Hash32& p) {
+        ++calls;
+        return io.seed_of(p);
+    };
+    const auto main_seed_at = [&r](std::uint64_t hh) { return r.seed_id_for(hh); };
+    pb::PathbTemplate t;
+    t.status = pb::TemplateStatus::Ok;
+    t.p_r = mon_block(kMonTop);
+    t.h = kMonTop + 1;
+    const pb::Hash32 main_seed = mon_block(::xmr::coin::rx_seedheight(t.h));
+    // the else-branch: no source snapshot; a source whose parent is not the template's
+    const pb::TemplateNetwork e = pb::template_network(t, nullptr, seed_of, main_seed_at);
+    ::c2pool::xmr::node::MinerData other;
+    other.prev_id = br2_block(kBr2Top);
+    other.height = t.h;
+    other.seed_hash = br2_block(kSeedEdge);
+    other.difficulty.lo = kMonDiff;
+    const pb::TemplateNetwork e2 = pb::template_network(t, &other, seed_of, main_seed_at);
+    pb::TemplateSeedCounts counts;
+    counts.on_set(e);
+    counts.on_set(e2);
+    check(e.net.seed && *e.net.seed == main_seed && !e.net.known && !e.no_seed && !e.branch_seed &&
+                  pb::template_network_reason(e).empty() && e2.net.seed && *e2.net.seed == main_seed &&
+                  !e2.net.known && !e2.no_seed && !e2.branch_seed && calls == 2 && counts.branch_seed == 0 &&
+                  counts.no_seed == 0,
+          "seedjobmain: a main parent on the else-branch: the seed is the main chain's id at the seed height; the "
+          "branch-seed count stays 0; no reason");
+    // the source branch: the source's parent is the template's
+    ::c2pool::xmr::node::MinerData src = other;
+    src.prev_id = t.p_r;
+    src.next_seed_hash = mon_block(kSeedEdge);
+    const pb::TemplateNetwork sb = pb::template_network(t, &src, seed_of, main_seed_at);
+    check(sb.net.known && sb.net.seed && *sb.net.seed == src.seed_hash && sb.net.next_seed == src.next_seed_hash &&
+                  sb.net.difficulty_lo == kMonDiff && !sb.no_seed && !sb.branch_seed && calls == 2,
+          "seedjobmain: the source branch: the source's seed, next seed and difficulty, known = true; seed_of not read");
+}
+
+void seedlines() {
+    const KatNet net;
+    SeedRigNet s(net);
+    PassRig rig(s.h, s.a);
+    const std::string l_none = std::string("template: built -- ") + pb::kTemplateNoSeedReason;
+    const std::string l_branch = std::string("template: built -- ") + pb::kTemplateBranchSeedReason;
+    check(l_none == "template: built -- no job: the RandomX seed of the template's Monero parent is not held" &&
+                  l_branch == "template: built -- jobs use the seed of the Monero parent's branch, not this node's "
+                              "main-chain seed",
+          "seedlines: the two template lines' texts, by literal");
+    const pb::ServePassOut p1 = rig.pass(in_attempt(false));
+    const std::uint32_t tid1 = rig.mine_job();
+    const std::optional<pb::PathbTemplate> t1 = rig.js.current();
+    if (!(p1.action == pb::TickAction::SetTemplate && tid1 == p1.tid && t1 && rig.lines.empty())) {
+        check(false, "seedlines: setup (a template with a seed set, the miner's job on it, no line)");
+        return;
+    }
+    // a template with no seed built and dropped at the tick (a drained Placed hit moves the best tip first)
+    rig.no_seed.insert(t1->p_r);
+    rig.queue.push_back(RigHit{tid1, 4001});
+    const pb::ServePassOut p2 = rig.pass(in_attempt(true));
+    check(p2.action == pb::TickAction::VoidDrop && rig.js.template_id() == tid1 && rig.seed_counts.no_seed == 0 &&
+                  rig.lines.size() == 1 && rig.lines.back() == l_none,
+          std::string("seedlines: a template with no seed built and dropped at the tick (") + action_name(p2.action) +
+                  "): its line once, the no-seed count unchanged");
+    // two templates with no seed set on two passes, one reason: the count + 1 at each set, no line more
+    const pb::ServePassOut p3 = rig.pass(in_none(true));  // the redo: an attempt
+    const pb::ServePassOut p4 = rig.pass(in_attempt(true));
+    check(p3.action == pb::TickAction::SetTemplate && p4.action == pb::TickAction::SetTemplate &&
+                  rig.seed_counts.no_seed == 2 && rig.lines.size() == 1,
+          "seedlines: two templates set with no seed: the no-seed count + 1 at each set; one reason over two passes: "
+          "one line (" + std::to_string(rig.lines.size()) + ")");
+    // a change of reason gives one line: a Defer, then a template on a branch's seed
+    rig.script = pb::TemplateStatus::Defer;
+    const pb::ServePassOut p5 = rig.pass(in_attempt(true));
+    const bool defer_line =
+            rig.lines.size() == 2 && rig.lines.back() == std::string("template: none -- ") + status_word(pb::TemplateStatus::Defer);
+    rig.no_seed.clear();
+    rig.branch = br2_block(kSeedEdge);
+    const pb::ServePassOut p6 = rig.pass(in_attempt(false));
+    check(p5.tmpl == pb::PassTemplate::Cleared && defer_line && p6.action == pb::TickAction::SetTemplate &&
+                  rig.seed_counts.branch_seed == 1 && rig.lines.size() == 3 && rig.lines.back() == l_branch,
+          "seedlines: a change of reason gives one line each (a Defer; a template on a branch's seed)");
+    // the miner's job of the template set on a branch's seed: its seed is seed_of's answer, not the by-height value
+    ::v37::xmr::stratum::TemplateJob j6;
+    const bool g6 = rig.js.get_job(kRigMine, j6) && !j6.blob.empty();
+    check(g6 && j6.template_id == p6.tid && j6.seed_hash == br2_block(kSeedEdge) && j6.seed_hash != kat_seed(),
+          "seedlines: the job's seed on a branch's seed is seed_of's (not the by-height value)");
+    // the status block's counts line by literal (two templates set with no seed, one on a branch's seed); none at
+    // zero counts
+    const std::optional<std::string> sl = pb::template_seeds_line(rig.seed_counts);
+    check(sl && *sl == "  template seeds: no-seed=2 branch-seed=1" && !pb::template_seeds_line(pb::TemplateSeedCounts{}),
+          "seedlines: the counts line by literal (no-seed=2 branch-seed=1); none at zero counts");
+    // master's template line for a Defer, byte-same ("template: none -- <status>[: <reason>]", with the serve loop's
+    // word for a Defer and its reason for a cold pool), once per change
+    const char* defer_word = "defer (a Monero input, a weight input or a bucket is missing)";
+    pb::TemplateLineState last;
+    const std::optional<std::string> d1 = pb::template_change_line(last, pb::TemplateStatus::Defer, "pool cold", defer_word);
+    const std::optional<std::string> d2 = pb::template_change_line(last, pb::TemplateStatus::Defer, "pool cold", defer_word);
+    const std::optional<std::string> d3 = pb::template_change_line(last, pb::TemplateStatus::Defer, "", defer_word);
+    check(d1 && *d1 == "template: none -- defer (a Monero input, a weight input or a bucket is missing): pool cold" && !d2 &&
+                  d3 && *d3 == "template: none -- defer (a Monero input, a weight input or a bucket is missing)",
+          "seedlines: master's template line for a Defer, byte-same, once per change");
+}
+
+// seedlate: a template set with no seed is given its parent's seed on a later pass whose tick subject is the held
+// template (a check, or an attempt that ends NoTemplate), when seed_of answers, under its own id (no new id); a seed
+// given on a pass whose tick ends Nothing or Void sends one notify, a re-issue its own; the branch-seed count and the
+// status reason move with the give. The in-process miner's slot on the no-seed template: one wait line, no skip
+// counted; after the give, the job of the template it waited on.
+// The miner's job of the current template: its id and seed (none: no job).
+std::optional<std::pair<std::uint32_t, pb::Hash32>> rig_job(PassRig& rig) {
+    ::v37::xmr::stratum::TemplateJob tj;
+    if (!rig.js.get_job(kRigMine, tj) || tj.blob.empty()) return std::nullopt;
+    return std::make_pair(tj.template_id, tj.seed_hash);
+}
+
+void seedlate() {
+    const KatNet net;
+    // (e), (a), (j), (h): one rig
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        std::uint32_t tid_old = 0, tid_none = 0;
+        if (!seed_none_set(rig, tid_old, tid_none)) {
+            check(false, "seedlate: setup (the miner's job on a template with a seed, then a template whose parent has "
+                         "no seed set)");
+            return;
+        }
+        // the in-process miner's slot on the template with no seed (its older job tid_old): a wait line once, no skip
+        // counted
+        pb::MinerSlot slot(kRigMine);
+        slot.pushed(tid_old);
+        const bool waits = !slot.next(rig.js);
+        const std::optional<std::string> w1 = slot.settle();
+        const std::optional<std::string> w2 = slot.settle();
+        check(waits && w1 &&
+                      *w1 == "template " + std::to_string(tid_none) +
+                                     ": waiting for the RandomX seed of the template's Monero parent (the miner stays "
+                                     "on template " +
+                                     std::to_string(tid_old) + ")" &&
+                      !w2 && slot.skipped() == 0,
+              "seedlate: the miner's slot on a template with no seed: one wait line naming the older job, by "
+              "literal; no second line; no skip counted (" + std::to_string(slot.skipped()) + ")");
+        rig.no_seed.clear();  // seed_of answers from here on: the by-height id (kat_seed)
+        // (e) a pass that is neither an attempt nor a check: no seed_of call
+        const std::uint64_t ce = rig.seed_calls;
+        const pb::ServePassOut pe = rig.pass(in_none(true));
+        check(pe.due == pb::ServeDue::None && !pe.late_seed && rig.seed_calls == ce && !rig.js.has_template_seed() &&
+                      !rig_job(rig),
+              "seedlate (e): a pass that is neither an attempt nor a check: no seed_of call, no seed given");
+        // (a) one check: the seed given under the template's own id
+        const std::uint64_t n0 = rig.notifies, k1 = rig.seed_counts.no_seed, k3 = rig.seed_counts.branch_seed;
+        const std::size_t l0 = rig.lines.size();
+        const pb::ServePassOut pa = rig.pass(in_check());
+        const auto ja = rig_job(rig);
+        check(pa.due == pb::ServeDue::Check && pa.subject == pb::TickSubject::Kept &&
+                      pa.action == pb::TickAction::Nothing && pa.late_seed && ja && ja->first == tid_none &&
+                      ja->second == kat_seed() && rig.js.template_id() == tid_none && rig.notifies == n0 + 1 &&
+                      rig.seed_counts.no_seed == k1 && rig.seed_counts.branch_seed == k3 &&
+                      rig.js.issued(tid_old, kRigMine).has_value(),
+              std::string("seedlate (a): one check (") + action_name(pa.action) +
+                      "): get_job answers, the job's seed is the by-height id, the template id unchanged, notifies + " +
+                      std::to_string(rig.notifies - n0) + " (1), the counts unchanged, the older job still issued");
+        // after the give the slot gets the job of the template it waited on
+        const std::optional<::v37::xmr::stratum::TemplateJob> sj = slot.next(rig.js);
+        check(sj && sj->template_id == tid_none && !sj->blob.empty(),
+              "seedlate: after the give the miner's slot gets the job of the template it waited on");
+        // (j) after the give the status reason no longer reads the no-seed text (and no line marks the end)
+        check(rig.status == pb::TemplateStatus::Ok && rig.reason.empty() && rig.lines.size() == l0,
+              "seedlate (j): after the give the status reason no longer reads the no-seed text: '" + rig.reason + "'");
+        // (h) a held template WITH a seed: no seed_of call; give_seed on it answers false and the seed stays
+        const std::uint64_t ch = rig.seed_calls;
+        const pb::ServePassOut ph = rig.pass(in_check());
+        const bool gave = rig.js.give_seed(br2_block(kSeedEdge));
+        const auto jh = rig_job(rig);
+        check(!ph.late_seed && rig.seed_calls == ch && !gave && jh && jh->second == kat_seed(),
+              "seedlate (h): a held template with a seed: no seed_of call; give_seed answers false; the seed stays");
+    }
+    // (b) seed_of answers another id: the job's seed is seed_of's, the branch-seed count + 1
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        std::uint32_t tid_old = 0, tid_none = 0;
+        const bool setup = seed_none_set(rig, tid_old, tid_none);
+        rig.no_seed.clear();
+        rig.branch = br2_block(kSeedEdge);
+        const std::uint64_t k3 = rig.seed_counts.branch_seed;
+        const pb::ServePassOut pb_ = rig.pass(in_check());
+        const auto jb = rig_job(rig);
+        check(setup && pb_.late_seed && jb && jb->first == tid_none && jb->second == br2_block(kSeedEdge) &&
+                      rig.seed_counts.branch_seed == k3 + 1 && rig.reason == pb::kTemplateBranchSeedReason &&
+                      !rig.lines.empty() &&
+                      rig.lines.back() == std::string("template: built -- ") + pb::kTemplateBranchSeedReason,
+              "seedlate (b): seed_of answers another id: the job's seed is seed_of's; the branch-seed count + 1; its "
+              "reason and line");
+    }
+    // (c) seed_of keeps answering none over three checks
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        std::uint32_t tid_old = 0, tid_none = 0;
+        const bool setup = seed_none_set(rig, tid_old, tid_none);
+        const std::uint64_t n0 = rig.notifies;
+        bool each = setup;
+        for (int k = 0; k < 3; ++k) {
+            const std::uint64_t c0 = rig.seed_calls;
+            const pb::ServePassOut pc = rig.pass(in_check());
+            each = each && !pc.late_seed && !rig_job(rig) && rig.seed_calls == c0 + 1 &&
+                   rig.js.template_id() == tid_none;
+        }
+        check(each && rig.notifies == n0 && !rig.js.has_template_seed(),
+              "seedlate (c): seed_of answers none over three checks: no job each time, one seed_of call per pass, "
+              "notifies unchanged, no id taken");
+    }
+    // (d) an attempt sets a new template before the answer: the step acts on the held one only
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        std::uint32_t tid_old = 0, tid_none = 0;
+        const bool setup = seed_none_set(rig, tid_old, tid_none);
+        const std::uint64_t c0 = rig.seed_calls;
+        const pb::ServePassOut pd = rig.pass(in_attempt(true));
+        const bool fresh = pd.subject == pb::TickSubject::Fresh && pd.action == pb::TickAction::SetTemplate &&
+                           !pd.late_seed && rig.seed_calls == c0 + 1 && pd.tid != tid_none;
+        rig.no_seed.clear();
+        const pb::ServePassOut pk = rig.pass(in_check());
+        const auto jd = rig_job(rig);
+        check(setup && fresh && pk.late_seed && jd && jd->first == pd.tid && jd->second == kat_seed() &&
+                      !rig.js.issued(tid_none, kRigMine).has_value(),
+              "seedlate (d): an attempt that sets a new template runs no step (the template's own seed read only); "
+              "the next check gives the seed to the template then held");
+    }
+    // (f) a check whose tick ends Reissue in the pass that gives the seed
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        std::uint32_t tid_old = 0, tid_none = 0;
+        const bool setup = seed_none_set(rig, tid_old, tid_none);
+        const GotReceipt r = receipt_to(s.h, s.b, s.a, 3, 700, 900);
+        s.h.q.clear();
+        rig.no_seed.clear();
+        std::vector<std::optional<std::pair<std::uint32_t, pb::Hash32>>> at_notify;
+        rig.on_notify = [&] { at_notify.push_back(rig_job(rig)); };
+        const std::uint64_t n0 = rig.notifies;
+        const pb::ServePassOut pf = rig.pass(in_check());
+        rig.on_notify = nullptr;
+        const auto jf = rig_job(rig);
+        check(setup && r.action == pb::NodeAction::Pending && pf.action == pb::TickAction::Reissue && pf.late_seed &&
+                      pf.tid != 0 && pf.tid != tid_none && rig.notifies == n0 + 1 && at_notify.size() == 1 &&
+                      at_notify[0] && at_notify[0]->first == pf.tid && at_notify[0]->second == kat_seed() && jf &&
+                      jf->first == pf.tid && jf->second == kat_seed(),
+              std::string("seedlate (f): a check whose tick ends ") + action_name(pf.action) +
+                      " in the pass that gives the seed: the re-issued id's job carries it; notifies + " +
+                      std::to_string(rig.notifies - n0) + " (1); at the notify get_job answers with the seed");
+    }
+    // (g) a check whose tick ends Void in the pass that gives the seed (b's carrier admitted after the drain)
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        Harness& h = s.h;
+        std::uint32_t tid_old = 0, tid_none = 0;
+        const bool setup = seed_none_set(rig, tid_old, tid_none);
+        h.pump();
+        h.cut = {{s.b, s.a}};
+        h.mine(s.b, 2, 4200);
+        h.cut.clear();
+        h.q.clear();
+        const std::vector<std::uint8_t> fc =
+                *pb::encode_fc_carrier(0, *h[s.b].bodies().get(h[s.b].tree().best().id), pb::kRuledLaneParams.r_max);
+        rig.no_seed.clear();
+        rig.on_drain = [&] { (void)rig.n().on_carrier(s.b, fc); };
+        const std::uint64_t n0 = rig.notifies;
+        const pb::ServePassOut pg = rig.pass(in_check());
+        rig.on_drain = nullptr;
+        const auto jg = rig_job(rig);
+        check(setup && pg.action == pb::TickAction::Void && pg.late_seed && jg && jg->first == tid_none &&
+                      jg->second == kat_seed() && rig.notifies == n0 + 1,
+              std::string("seedlate (g): a check whose tick ends ") + action_name(pg.action) +
+                      " in the pass that gives the seed: get_job answers with the given seed; notifies + " +
+                      std::to_string(rig.notifies - n0) + " (1)");
+    }
+    // (i) an attempt that ends NoTemplate with the no-seed template held and seed_of answering: the seed is given
+    {
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        std::uint32_t tid_old = 0, tid_none = 0;
+        const bool setup = seed_none_set(rig, tid_old, tid_none);
+        rig.no_seed.clear();
+        rig.script = pb::TemplateStatus::NoTemplate;
+        const pb::ServePassOut pi = rig.pass(in_attempt(true));
+        const auto ji = rig_job(rig);
+        check(setup && pi.due == pb::ServeDue::Attempt && pi.tmpl == pb::PassTemplate::NoTemplate &&
+                      pi.subject == pb::TickSubject::Kept && pi.late_seed && ji && ji->first == tid_none &&
+                      ji->second == kat_seed(),
+              "seedlate (i): an attempt that ends NoTemplate with the no-seed template held: the seed is given");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The own share checked under the seed its job was issued with.
+//   seedjobbranch  V caught up to L's chain on branch 2, V's own Monero tip below its best tip's parent: V's template
+//                  names a parent on branch 2; the writer's seed is branch 2's id at the seed height, not the main
+//                  chain's (the branch-seed count + 1); a source of that parent at another height is the else-branch; a
+//                  share of V on the writer's seed is placed at V and at L (no strike, no ban, the link kept), the
+//                  own-seed count 0
+//   ownseed        through an own-share runner: (a) the job's seed is the admission's: placed, its own hash used;
+//                  (b) another seed: hashed, refused, the count + 1, the first line once; (f) a check that ends before
+//                  the own id, then a share as (a): the second line once; (c) a receipt with another seed: refused,
+//                  nothing pended or sent; (d) a share of V on V's by-height seed: refused at V; (e) a job from
+//                  the source branch with a seed that is not the node's: refused; (a') a job from the job source as
+//                  issued: placed with no verify call
+
+// seedjobbranch's and ownseed (d)'s net: L on branch 2 (its main chain) and V on the main chain; L's chain mined on
+// branch 2, each job's seed recorded; V caught up to it. V's own Monero tip is the seed edge, below its best
+// tip's Monero parent, so V's template takes that parent (on branch 2).
+struct BranchJobNet {
+    KatNet net;
+    Harness h;
+    FakeWire w;
+    KatRxNode L, V;
+    KatMinedSeeds mined;
+    KatRelay l, v;
+    std::uint32_t n = 0;
+    bool ready = false;
+    BranchJobNet() : h(net) {
+        add_branch2(net);
+        L.rows.rows = &net.rows;
+        L.rows.br2_main = true;
+        L.rows.tip = kBr2Top;
+        V.rows.rows = &net.rows;
+        L.mined = &mined;
+        V.mined = &mined;
+        V.mon_tip = kSeedEdge;
+        l = kat_relay(h, w, table0(net), true, false, nullptr, nullptr, rx_io(L, net));
+        v = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, rx_io(V, net));
+        rx_wire(V, *v.relay);
+        n = mine_br2(h, l.node, 7000, &mined);
+        w.connect(0, 1);
+        (void)rx_catch_up(h, w, l, v, V, false);
+        for (int k = 0; k < 3 && !h[v.node].caught_up(); ++k) {  // the catch-up's end, at a tick after it
+            h.now += 1;
+            for (pb::PathbRelayNode* r : {l.relay.get(), v.relay.get()}) {
+                r->tick();
+                r->pump();
+            }
+            w.run();
+        }
+        ready = n > 0 && h[v.node].tree().best().id == h[l.node].tree().best().id && h[v.node].caught_up();
+    }
+};
+
+void seedjobbranch() {
+    BranchJobNet s;
+    Harness& h = s.h;
+    pb::PathbNode& nv = h[s.v.node];
+    if (!s.ready) {
+        check(false, "seedjobbranch: setup (L's chain mined on branch 2, V caught up to it)");
+        return;
+    }
+    const pb::PathbTemplate t = listed(nv, nv.make_template(h.now));
+    const std::optional<pb::BranchBlock> pr = s.net.rows.block(t.p_r);
+    const bool on_br2 = t.status == pb::TemplateStatus::Ok && pr && t.p_r == br2_block(pr->height);
+    // the writer's decision with V's seed_of and V's by-height read
+    const auto main_seed_at = [&s](std::uint64_t hh) { return s.V.rows.seed_id_for(hh); };
+    const pb::TemplateNetwork e = pb::template_network(t, nullptr, s.V.io.seed_of, main_seed_at);
+    pb::TemplateSeedCounts counts;
+    counts.on_set(e);
+    check(on_br2 && e.net.seed && *e.net.seed == br2_block(kSeedEdge) && *e.net.seed != mon_block(kSeedEdge) &&
+                  !e.no_seed && e.branch_seed && counts.branch_seed == 1,
+          "seedjobbranch: V's template names a parent on branch 2; the writer's seed is branch 2's id at the seed "
+          "height, not the main chain's; the branch-seed count + 1");
+    // the height half of the source test: a source of the template's parent at another height (V's own Monero tip)
+    ::c2pool::xmr::node::MinerData other;
+    other.prev_id = t.p_r;
+    other.height = kSeedEdge;
+    other.seed_hash = mon_block(kSeedEdge);
+    other.difficulty.lo = kMonDiff;
+    const pb::TemplateNetwork eh = pb::template_network(t, &other, s.V.io.seed_of, main_seed_at);
+    check(on_br2 && t.h != other.height && eh.net.seed && *eh.net.seed == br2_block(kSeedEdge) && !eh.net.known &&
+                  eh.branch_seed,
+          "seedjobbranch (seedjobmain's height half): a source of the template's parent at another height is not the "
+          "template's: the else-branch's seed, known = false");
+    // a share of V on a job with the writer's seed (the value the job source writes at issue)
+    std::vector<std::string> lines;
+    pb::OwnShareRunner runner([&nv](const pb::OwnShare& o) { return nv.on_own_share(o.job, o.nonce, o.pow_hash); },
+                              [](const pb::OwnShare&) { return true; },
+                              [&lines](const std::string& l) { lines.push_back(l); });
+    std::optional<pb::PathbJob> j = h.job(s.v.node, 3, 9000);
+    pb::OwnShare o;
+    if (j) {
+        j->seed = e.net.seed;
+        s.mined.add(*j, 9000);
+        o.job = *j;
+    }
+    o.nonce = 9000;
+    const std::optional<pb::NodeEventResult> r = j ? runner.submit(o) : std::nullopt;
+    s.w.run();
+    const pb::Hash32 id = j ? share_id(*j, 9000) : pb::Hash32{};
+    pb::PathbRelayNode& rl = *s.l.relay;
+    const std::uint64_t pv = s.w.id(s.l.node, s.v.node);  // V at L
+    check(r && r->action == pb::NodeAction::Placed && nv.tree().best().id == id && h[s.l.node].tree().best().id == id &&
+                  rl.strikes_of(pv) == 0 && rl.stats().bans.load() == 0 && s.v.relay->stats().bans.load() == 0 &&
+                  rl.hello_ok(pv) && runner.stats().seed_differs == 0 && lines.empty(),
+          "seedjobbranch: a share of V on the writer's seed: placed at V and at L, 0 strikes, 0 bans, the link kept; "
+          "the own-seed count stays 0");
+}
+
+void ownseed() {
+    const std::string first_line =
+            "own share: the job's RandomX seed is not its Monero parent's seed; the share's own hash is not used";
+    const std::string second_line = "own share: job seeds match their Monero parents' seeds again";
+    const auto own = [](const pb::PathbJob& j, std::uint32_t nonce) {
+        pb::OwnShare o;
+        o.job = j;
+        o.nonce = nonce;
+        return o;
+    };
+    const pb::Hash32 other = br2_block(kSeedEdge);  // another seed: branch 2's, not the harness's
+    // (a), (b), (f), (c): node a, whose seed_of can be made to answer no seed, and its peer b; three carriers mined
+    {
+        const KatNet net;
+        Harness h(net);
+        bool deny = false;
+        pb::PathbNodeIo io = h.io(0);
+        const auto inner = io.seed_of;
+        io.seed_of = [&deny, inner](const pb::Hash32& p_r) -> std::optional<pb::Hash32> {
+            if (deny) return std::nullopt;
+            return inner(p_r);
+        };
+        h.keep_seed_of(0, io.seed_of);
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(table0(net), true), std::move(io), nullptr));
+        const std::size_t a = 0;
+        (void)h.add(table0(net), true);
+        for (int i = 0; i < 3; ++i) {
+            h.tick_monero();
+            h.mine(a, 1, 50 + i);
+        }
+        std::vector<std::string> lines;
+        pb::OwnShareRunner runner(
+                [&h, a](const pb::OwnShare& o) { return h[a].on_own_share(o.job, o.nonce, o.pow_hash); },
+                [](const pb::OwnShare&) { return true; }, [&lines](const std::string& l) { lines.push_back(l); });
+        // (a)
+        const std::uint64_t c_a = h[a].verify_calls();
+        const std::optional<pb::PathbJob> ja = h.job(a, 1, 702);
+        const std::optional<pb::NodeEventResult> ra = ja ? runner.submit(own(*ja, 702)) : std::nullopt;
+        check(ja && ja->seed && *ja->seed == kat_seed() && ra && ra->action == pb::NodeAction::Placed &&
+                      h[a].verify_calls() == c_a && runner.stats().seed_differs == 0 && lines.empty(),
+              "ownseed (a): the job's seed is the admission's: placed, its own hash used (no verify call)");
+        h.pump();
+        // (b)
+        std::optional<pb::PathbJob> jb = h.job(a, 1, 703);
+        if (jb) {
+            jb->seed = other;
+            h.bad_pow.insert(share_id(*jb, 703));
+        }
+        const pb::Hash32 tip_b = h[a].tree().best().id;
+        const std::size_t q_b = h.q.size();
+        const std::uint64_t c_b = h[a].verify_calls();
+        const std::optional<pb::NodeEventResult> rb = jb ? runner.submit(own(*jb, 703)) : std::nullopt;
+        check(rb && rb->action == pb::NodeAction::Verdict && rb->admit.verdict == pb::AdmitVerdict::Ban &&
+                      h[a].verify_calls() == c_b + 1 && h[a].tree().best().id == tip_b && h.q.size() == q_b &&
+                      runner.stats().seed_differs == 1 && lines.size() == 1 && lines.front() == first_line &&
+                      !pb::PathbNodeTestAccess::own_pow_set(h[a]),
+              "ownseed (b): another seed: the own id hashed (one verify call), refused with a BAN; the best tip "
+              "unchanged, 0 frames sent; the own-seed count + 1, the first line once; no own hash kept");
+        // (f)
+        deny = true;
+        const std::optional<pb::PathbJob> jf = h.job(a, 1, 31);
+        const std::optional<pb::NodeEventResult> rf = jf ? runner.submit(own(*jf, 31)) : std::nullopt;
+        const bool ended = rf && rf->action == pb::NodeAction::Parked && rf->admit.missing &&
+                           *rf->admit.missing == pb::Missing::Seed && runner.stats().seed_differs == 1 &&
+                           lines.size() == 1;
+        deny = false;
+        const std::optional<pb::PathbJob> jf2 = h.job(a, 1, 41);
+        const std::optional<pb::NodeEventResult> rf2 = jf2 ? runner.submit(own(*jf2, 41)) : std::nullopt;
+        check(ended && rf2 && rf2->action == pb::NodeAction::Placed && runner.stats().seed_differs == 1 &&
+                      lines.size() == 2 && lines.back() == second_line,
+              "ownseed (f): a check that ends before the own id (no seed): the count unchanged, no second line; then a "
+              "share on its job's seed: the second line once");
+        h.pump();
+        // (c)
+        std::optional<pb::PathbJob> jc = h.job(a, 2, 500);
+        h.mine(a, 1, 30);
+        if (jc) {
+            jc->seed = other;
+            h.bad_pow.insert(share_id(*jc, 500));
+        }
+        const std::size_t pend_c = h[a].pending().size(), q_c = h.q.size();
+        const std::optional<pb::NodeEventResult> rc = jc ? runner.submit(own(*jc, 500)) : std::nullopt;
+        check(rc && rc->action == pb::NodeAction::Verdict && h[a].pending().size() == pend_c && h.q.size() == q_c,
+              "ownseed (c): a receipt of the own share with another seed: refused, nothing pended, nothing sent");
+    }
+    // (d) a share of V on V's by-height seed (the main chain's id at the seed height) while its parent is on branch 2
+    {
+        BranchJobNet s;
+        pb::PathbNode& nv = s.h[s.v.node];
+        std::optional<pb::PathbJob> j = s.ready ? s.h.job(s.v.node, 3, 9000) : std::nullopt;
+        pb::OwnShare o;
+        if (j) {
+            j->seed = s.V.rows.seed_id_for(j->h);
+            s.mined.add(*j, 9000);
+            o.job = *j;
+        }
+        o.nonce = 9000;
+        pb::OwnShareRunner runner([&nv](const pb::OwnShare& x) { return nv.on_own_share(x.job, x.nonce, x.pow_hash); },
+                                  [](const pb::OwnShare&) { return true; });
+        const pb::Hash32 tip_v = nv.tree().best().id;
+        const std::optional<pb::NodeEventResult> r = j ? runner.submit(o) : std::nullopt;
+        s.w.run();
+        check(j && j->seed && *j->seed == mon_block(kSeedEdge) && r && r->action == pb::NodeAction::Verdict &&
+                      nv.tree().best().id == tip_v && s.l.relay->stats().bans.load() == 0,
+              "ownseed (d): a share of V on V's by-height seed, its parent on branch 2: refused at V; L's bans stay 0");
+    }
+    // (e) the serve-pass rig: a job issued from the source branch, with the source's seed, while the node's
+    // seed_of for the template's parent is the harness's
+    {
+        const KatNet net;
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        rig.source_seed = other;
+        const pb::ServePassOut p = rig.pass(in_attempt(false));
+        const std::uint32_t tid = rig.mine_job();
+        const std::optional<pb::IssuedJob> ij = rig.js.issued(tid, kRigMine);
+        const std::optional<pb::Hash32> own_value = ij ? s.h.seed_ofs[s.a](ij->job.body.blob.prev_id) : std::nullopt;
+        if (ij) s.h.bad_pow.insert(share_id(ij->job, 4001));
+        const std::size_t q_e = s.h.q.size();
+        rig.on_hit(RigHit{tid, 4001});
+        check(p.action == pb::TickAction::SetTemplate && tid == p.tid && rig.tnet.net.known && ij && ij->job.seed &&
+                      *ij->job.seed == other && own_value && *own_value == kat_seed() && rig.results.size() == 1 &&
+                      rig.results.back().action == pb::NodeAction::Verdict && rig.runner.stats().seed_differs == 1 &&
+                      s.h.q.size() == q_e,
+              "ownseed (e): a job issued from the source branch with a seed that is not the node's (the template's "
+              "own value is): refused, the own-seed count + 1, 0 frames sent");
+    }
+    // (a') the serve-pass rig: a job taken from the job source and mined as issued
+    {
+        const KatNet net;
+        SeedRigNet s(net);
+        PassRig rig(s.h, s.a);
+        const pb::ServePassOut p = rig.pass(in_attempt(false));
+        const std::uint32_t tid = rig.mine_job();
+        const std::uint64_t c0 = s.h[s.a].verify_calls();
+        rig.on_hit(RigHit{tid, 4001});
+        check(p.action == pb::TickAction::SetTemplate && tid == p.tid && rig.results.size() == 1 &&
+                      rig.results.back().action == pb::NodeAction::Placed && s.h[s.a].verify_calls() == c0 &&
+                      rig.runner.stats().seed_differs == 0,
+              "ownseed (a'): a job from the job source mined as issued: placed with no verify call; the own-seed "
+              "count stays 0");
     }
 }
 
@@ -20674,6 +21434,7 @@ KatRelay kat_relay_vii(Harness& h, FakeWire& w, const pb::EpochTable& T, bool la
     if (pre_io) pre_io(io0);
     pb::PathbNodeIo io = k.relay->bind_io(std::move(io0));
     if (io_tweak) io_tweak(io);
+    h.keep_seed_of(k.node, io.seed_of);  // the seed_of the node is built with (its KATs' jobs take its answer)
     const pb::PathbNodeConfig cfg = h.config(T, launch);
     if (persist) {
         h.kvs.push_back(std::make_unique<MemoryKv>());
@@ -23265,6 +24026,12 @@ int main(int argc, char** argv) {
                                 {"askcost", askcost, 5},
                                 {"parkretry", parkretry, 0},
                                 {"seedmemo", seedmemo, 0},
+                                {"seedjobnone", seedjobnone, 0},
+                                {"seedjobmain", seedjobmain, 0},
+                                {"seedlines", seedlines, 0},
+                                {"seedlate", seedlate, 0},
+                                {"seedjobbranch", seedjobbranch, 0},
+                                {"ownseed", ownseed, 0},
                                 {"viins", viins, 1},
                                 {"viishort", viishort, 1},
                                 {"viibig", viibig, 1},

@@ -54,6 +54,7 @@
 #include "block_download.hpp"
 #include "idle_watchdog.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <optional>
@@ -62,6 +63,7 @@
 #include <boost/asio.hpp>
 
 #include <core/config.hpp>
+#include <core/log_text.hpp>
 #include <core/log.hpp>
 #include <core/random.hpp>
 #include <core/factory.hpp>
@@ -223,6 +225,23 @@ private:
     // share/PoW/handshake surface change.
     using PeerLostCallback = std::function<void(const NetService&, bool)>;
     PeerLostCallback m_peer_lost_cb;
+
+    // Pooled use (coin_peer_pool_p2p.hpp): the fetch filter is consulted before
+    // the getdata for an announced block (inv, a headers announcement of at
+    // most 3) or transaction (inv); false skips that item. With a fetch filter
+    // set the pool also asks for headers and bodies, so this driver sends no
+    // getheaders follow-up and queues no body in its download window. Unset:
+    // every announced item is fetched, as before.
+    using FetchFilter = std::function<bool(const uint256& hash, bool is_block)>;
+    FetchFilter m_fetch_filter;
+    // Called with the entry count of every headers message, an empty one
+    // included (new_headers fires only for a non-empty one). Unset: nothing.
+    using HeadersMessageCallback = std::function<void(size_t count)>;
+    HeadersMessageCallback m_on_headers_message;
+    // Called once per connection when the version/verack handshake completes.
+    std::function<void()> m_on_handshake;
+    // Called with the hash of each block the peer answered notfound for.
+    std::function<void(const uint256& hash)> m_on_not_found;
 
     // getaddr-on-handshake arm. When set (by the --coin-p2p-discover path), the
     // verack handler issues a getaddr so inbound addr records feed the address
@@ -439,13 +458,13 @@ public:
             result = m_handler.parse(rmsg);
         } catch (const std::runtime_error& ec)
         {
-            LOG_ERROR << "NodeP2P handle(" << rmsg->m_command << ", "
-                      << rmsg->m_data.size() << " bytes): " << ec.what();
+            LOG_ERROR << "NodeP2P handle(" << core::log_text(rmsg->m_command) << ", "
+                      << rmsg->m_data.size() << " bytes): " << core::log_text(ec.what(), 512);
             // todo: error
             return;
         } catch (const std::out_of_range& ec)
         {
-            LOG_ERROR << "NodeP2P: " << ec.what();
+            LOG_ERROR << "NodeP2P: " << core::log_text(ec.what(), 512);
             return;
         }
 
@@ -476,6 +495,37 @@ public:
     /// from error() with (dial target, was_handshaked) so the owner scores a
     /// post-handshake DISCONNECT vs a DEAD DIAL. No-op elsewhere (never set).
     void set_peer_lost_callback(PeerLostCallback cb) { m_peer_lost_cb = std::move(cb); }
+    /// Pooled use: the fetch filter for announced blocks and transactions.
+    void set_fetch_filter(FetchFilter f) { m_fetch_filter = std::move(f); }
+    bool pooled() const { return static_cast<bool>(m_fetch_filter); }
+    /// The entry count of every headers message (pooled use).
+    void set_on_headers_message(HeadersMessageCallback cb) { m_on_headers_message = std::move(cb); }
+    /// Fired once per connection when the handshake completes.
+    void set_on_handshake(std::function<void()> cb) { m_on_handshake = std::move(cb); }
+    /// Fired with each block hash the peer answers notfound for.
+    void set_on_not_found(std::function<void(const uint256&)> cb) { m_on_not_found = std::move(cb); }
+
+    /// Request a transaction (plain MSG_TX; BCH has no witness form).
+    void request_tx(const uint256& txid)
+    {
+        if (m_peer) {
+            auto msg = message_getdata::make_raw({inventory_type(inventory_type::tx, txid)});
+            m_peer->write(msg);
+        }
+    }
+
+    /// Request transactions in one getdata.
+    void request_tx(const std::vector<uint256>& txids)
+    {
+        if (!m_peer || txids.empty())
+            return;
+        std::vector<inventory_type> inv;
+        inv.reserve(txids.size());
+        for (const auto& id : txids)
+            inv.emplace_back(inventory_type::tx, id);
+        auto msg = message_getdata::make_raw(inv);
+        m_peer->write(msg);
+    }
     /// Arm getaddr-on-handshake so the verack path harvests the peer's address
     /// records into the address bank (via set_addr_callback). Idempotent.
     void enable_getaddr_on_handshake() { m_getaddr_on_handshake = true; }
@@ -628,35 +678,32 @@ public:
     /// Relay a pre-serialized block via P2P.
     /// Uses compact block format (BIP 152 v1) for peers that support it,
     /// falling back to full block otherwise.
-    void submit_block_raw(const std::vector<unsigned char>& block_bytes)
+    bool submit_block_raw(const std::vector<unsigned char>& block_bytes)
     {
-        if (!m_peer) return;
+        if (!m_peer) return false;
 
         // BCH negotiates compact block version 1 (txid short IDs); v2's
         // witness-txid keying never applies. Accept any peer advertising >= 1.
         if (m_peer_supports_cmpct && m_peer_cmpct_version >= 1) {
-            // Deserialize the block to build a compact representation
+            // The block and its compact form, parsed once per block (a pool
+            // relays the same bytes to every peer).
             try {
-                PackStream ps(block_bytes);
-                BlockType block;
-                ps >> block;
-                auto cb = BuildCompactBlock(
-                    static_cast<BlockHeaderType&>(block), block.m_txs);
+                const auto parsed = parsed_relay_block(block_bytes);
+                const auto& cb = parsed->cb;
                 auto rmsg = message_cmpctblock::make_raw(cb);
                 m_peer->write(rmsg);
 
-                auto packed_hdr = pack(static_cast<BlockHeaderType&>(block));
-                auto blockhash = Hash(packed_hdr.get_span());
+                const uint256 blockhash = parsed->hash;
 
                 // Cache the full block so we can serve getblocktxn requests.
-                m_sent_cmpct_block = std::move(block);
+                m_sent_cmpct_block = parsed->block;
                 m_sent_cmpct_hash  = blockhash;
 
                 LOG_INFO << "[" << m_chain_label << "] Sent compact block "
                          << blockhash.GetHex()
                          << " (" << cb.short_ids.size() << " short IDs, "
                          << cb.prefilled_txns.size() << " prefilled)";
-                return;
+                return true;
             } catch (const std::exception& e) {
                 LOG_WARNING << "[" << m_chain_label
                             << "] Compact block build failed (block_size=" << block_bytes.size()
@@ -671,6 +718,45 @@ public:
 
         // Fallback: send full block
         submit_block_full(block_bytes);
+        return true;
+    }
+
+    /// A won block parsed for relay: its bytes, the block, its hash and its
+    /// compact form (one nonce for every peer).
+    struct ParsedRelayBlock {
+        std::vector<unsigned char> bytes;
+        BlockType                  block;
+        uint256                    hash;
+        CompactBlock               cb;
+    };
+
+    /// The parse of `bytes`, shared by every driver on this thread: kept for
+    /// the last two distinct blocks, matched on the full bytes (two different
+    /// blocks never share a parse, the same block is parsed once).
+    static std::shared_ptr<const ParsedRelayBlock> parsed_relay_block(
+        const std::vector<unsigned char>& bytes)
+    {
+        thread_local std::shared_ptr<const ParsedRelayBlock> recent[2];
+        for (const auto& p : recent)
+            if (p && p->bytes == bytes)
+                return p;
+        auto p = std::make_shared<ParsedRelayBlock>();
+        p->bytes = bytes;
+        PackStream ps(bytes);
+        ps >> p->block;
+        p->hash = Hash(pack(static_cast<const BlockHeaderType&>(p->block)).get_span());
+        p->cb = BuildCompactBlock(static_cast<const BlockHeaderType&>(p->block), p->block.m_txs);
+        ++relay_block_parses();
+        recent[1] = std::move(recent[0]);
+        recent[0] = p;
+        return p;
+    }
+
+    /// Won-block parses done for relay (tests).
+    static std::atomic<uint64_t>& relay_block_parses()
+    {
+        static std::atomic<uint64_t> n{0};
+        return n;
     }
 
     /// Send a full block message (legacy relay).
@@ -705,6 +791,11 @@ private:
     {
         if (!m_ping_timer)
             m_ping_timer = std::make_unique<core::Timer>(m_context, true);
+    }
+
+    bool wants_fetch(const uint256& hash, bool is_block) const
+    {
+        return !m_fetch_filter || m_fetch_filter(hash, is_block);
     }
 
     void start_dial()
@@ -834,7 +925,7 @@ private:
         LOG_INFO << "[" << m_chain_label << "] version: " << msg->m_command
                  << " start_height=" << msg->m_start_height
                  << " services=0x" << std::hex << msg->m_services << std::dec
-                 << " subver=" << msg->m_subversion;
+                 << " subver=" << core::log_text(msg->m_subversion);
         // Notify header chain of peer's tip height.
         if (m_on_peer_height && msg->m_start_height > 0)
             m_on_peer_height(msg->m_start_height);
@@ -922,6 +1013,9 @@ private:
         // the wire is unchanged there.
         if (m_getaddr_on_handshake && m_peer)
             send_getaddr();
+
+        if (m_on_handshake)
+            m_on_handshake();
     }
 
     ADD_P2P_HANDLER(ping)
@@ -937,7 +1031,7 @@ private:
 
     ADD_P2P_HANDLER(alert)
     {
-        LOG_WARNING << "Handled message_alert signature: " << msg->m_signature;
+        LOG_WARNING << "Handled message_alert signature: " << core::log_text(msg->m_signature);
     }
 
     ADD_P2P_HANDLER(inv)
@@ -953,14 +1047,16 @@ private:
             case inventory_type::tx:
                 // BCH: request the plain transaction (MSG_TX). There is no
                 // witness serialization, so no MSG_WITNESS_TX / MSG_WTX path.
-                vinv.push_back(inventory_type(inventory_type::tx, inv.m_hash));
+                if (wants_fetch(inv.m_hash, false))
+                    vinv.push_back(inventory_type(inventory_type::tx, inv.m_hash));
                 break;
             case inventory_type::block:
                 m_coin->new_block.happened(inv.m_hash);
                 // BCH: getdata uses plain MSG_BLOCK (0x02) — no BIP 144
                 // witness-bearing block on BCH.
-                vinv.push_back(inventory_type(
-                    inventory_type::block, inv.m_hash));
+                if (wants_fetch(inv.m_hash, true))
+                    vinv.push_back(inventory_type(
+                        inventory_type::block, inv.m_hash));
                 break;
             case inventory_type::filtered_block:
             case inventory_type::cmpct_block:
@@ -1080,6 +1176,25 @@ private:
             vheaders.push_back(header);
         }
 
+        if (m_on_headers_message)
+            m_on_headers_message(vheaders.size());
+
+        if (!vheaders.empty() && pooled()) {
+            // Pooled: the pool asks for headers and bodies. Only an
+            // announcement (at most 3 headers) asks this peer for its blocks,
+            // where the fetch filter wants them (BIP 130).
+            m_coin->new_headers.happened(vheaders);
+            if (vheaders.size() <= 3 && m_peer) {
+                for (auto& hdr : vheaders) {
+                    auto packed = pack(hdr);
+                    const uint256 bhash = Hash(packed.get_span());
+                    if (wants_fetch(bhash, true))
+                        request_full_block(bhash);
+                }
+            }
+            return;
+        }
+
         if (!vheaders.empty()) {
             m_coin->new_headers.happened(vheaders);
 
@@ -1179,9 +1294,9 @@ private:
 
     ADD_P2P_HANDLER(reject)
     {
-        LOG_WARNING << "Peer rejected " << msg->m_message
+        LOG_WARNING << "Peer rejected " << core::log_text(msg->m_message)
                     << " (code=" << static_cast<int>(msg->m_ccode)
-                    << "): " << msg->m_reason
+                    << "): " << core::log_text(msg->m_reason)
                     << " hash=" << msg->m_data.GetHex();
     }
 
@@ -1212,6 +1327,8 @@ private:
                 // freed and it counts as a rejected body (requeued, bounded
                 // retries). Any other hash leaves the window unchanged.
                 m_block_dl.on_block_rejected(inv.m_hash);
+                if (m_on_not_found)
+                    m_on_not_found(inv.m_hash);
                 break;
             default:
                 break;

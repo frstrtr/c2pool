@@ -119,6 +119,7 @@ struct FetchNode : public ltc::NodeImpl
     void handle(std::unique_ptr<RawMessage>, const NetService&) override {}
 
     using ltc::NodeImpl::m_desired_pacer;
+    using ltc::NodeImpl::m_downloading_shares;
     using ltc::NodeImpl::m_peers;
     using ltc::NodeImpl::m_tracker;
 
@@ -285,6 +286,27 @@ TEST(LtcParentFetchRotation, AShareAlreadyHeldIsNotAskedAgain)
     pa.ioc.run_for(300ms);
     EXPECT_EQ(node.asked.size(), 1u) << "held: not asked of the other peer";
     EXPECT_EQ(node.m_desired_pacer.attempts(kWanted), 0);
+}
+
+// A share the node already holds is never requested (the version handler asks
+// for a peer's best share when its own read found the tracker busy; the share
+// may be held by then), and the hash is not left marked in flight: once the
+// share is gone it is requested.
+TEST(LtcParentFetchRotation, AHeldShareIsNeverRequested)
+{
+    SocketPair pa;
+    StubCommunicator stub;
+    FetchNode node(pa.ioc);
+    auto advertiser = node.attach_peer(pa, stub, 0xa1);
+    node.m_tracker.chain.add(new ltc::MergedMiningShare(kWanted, uint256()));
+
+    node.download_shares(advertiser, kWanted);
+    EXPECT_TRUE(node.asked.empty()) << "a held share was requested";
+    EXPECT_EQ(node.m_downloading_shares.count(kWanted), 0u) << "the hash stayed marked in flight";
+
+    node.m_tracker.chain.remove(kWanted);
+    node.download_shares(advertiser, kWanted);
+    EXPECT_EQ(node.asked.size(), 1u) << "a missing share is requested";
 }
 
 // ---- the policy -------------------------------------------------------------

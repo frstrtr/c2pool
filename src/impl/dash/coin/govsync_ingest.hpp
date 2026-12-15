@@ -49,6 +49,7 @@ wire_govobject_ingest(::dash::interfaces::Node& node,
             o.vch_sig           = r.vch_sig;
             o.sig_hash          = r.sig_hash;
             o.peer_key          = r.peer_key;
+            o.time              = r.time;
             maint.on_govobject(o);
         });
 }

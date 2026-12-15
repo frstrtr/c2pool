@@ -41,6 +41,7 @@
 // ---------------------------------------------------------------------------
 
 #include <atomic>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -268,8 +269,15 @@ int main()
             IoRunner run(dioc);
             on_io(dioc, [&] { node->connect(NetService("127.0.0.1", bh.port)); });
             std::this_thread::sleep_for(std::chrono::milliseconds(5500));
-            const int n = syn_sent_to(bh.port);
-            std::printf("  [info] (D) connects pending after 5 reconnect ticks: %d\n", n);
+            // Sampled 7 times over ~300 ms, the fewest counted: a reconnect
+            // handover can show a closing socket next to the pending one for
+            // an instant; stacked dials stay above 1 in every sample.
+            int n = syn_sent_to(bh.port);
+            for (int i = 0; i < 6; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                n = std::min(n, syn_sent_to(bh.port));
+            }
+            std::printf("  [info] (D) connects pending after 5 reconnect ticks (fewest of 7 samples): %d\n", n);
             expect_true("[D] reconnect ticks to an unanswering address leave one connect pending", n == 1);
             on_io(dioc, [&] { node->stop(); });
         }

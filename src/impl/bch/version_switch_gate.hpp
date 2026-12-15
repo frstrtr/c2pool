@@ -19,7 +19,11 @@
 // over at most CHAIN_LENGTH/10 shares, so total_weight*60 stays far below 2^288.
 //
 // Empty window (total_weight == 0) evaluates 0 < 0 == false -> admitted, same as
-// the oracle. Hardening that is a v37 change (#906), not a v36 one.
+// the oracle. The v37 predicate below rejects it instead (#906,
+// version_switch_rejects); every switch up to V36 keeps the oracle's answer.
+// The v37 predicate and its dispatch have NO caller yet: check_share keeps
+// calling version_switch_underweight until the v37 activation PR wires
+// version_switch_rejects in (a KAT pins that no production file names them).
 
 #pragma once
 
@@ -36,6 +40,33 @@ inline bool version_switch_underweight(const uint288& new_ver_weight,
 {
     const uint288 threshold = (total_weight * static_cast<uint32_t>(60)) / uint288(100);
     return new_ver_weight < threshold;
+}
+
+// The v37 share version. The v37 activation defines this number and adds the
+// successor entry 36 -> it in successor_version(); until then no share reaches
+// the v37 predicate below.
+inline constexpr int64_t kV37ShareVersion = 37;
+
+// v37 (#906): true <=> a boundary share switching to a v37 version must be
+// REJECTED. An empty window (total_weight == 0) rejects; otherwise the v36
+// floored 60% rule above.
+inline bool version_switch_underweight_v37(const uint288& new_ver_weight,
+                                           const uint288& total_weight)
+{
+    return total_weight.IsNull() || version_switch_underweight(new_ver_weight, total_weight);
+}
+
+// The predicate a boundary share (share_version == the parent's successor)
+// meets, picked by the SHARE's version, never the parent's: v37 and above ->
+// version_switch_underweight_v37, up to V36 -> version_switch_underweight.
+inline bool version_switch_rejects(int64_t parent_version, int64_t share_version,
+                                   const uint288& new_ver_weight,
+                                   const uint288& total_weight)
+{
+    (void)parent_version;   // the share's version decides (#906)
+    return share_version >= kV37ShareVersion
+        ? version_switch_underweight_v37(new_ver_weight, total_weight)
+        : version_switch_underweight(new_ver_weight, total_weight);
 }
 
 // Which share version may follow which.
