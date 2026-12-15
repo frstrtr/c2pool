@@ -1137,7 +1137,7 @@ TEST_F(LtcCleanDropTails, PassLineIsTimedAroundTheCleanPassLock)
     ASSERT_NE(timer, std::string::npos);
     EXPECT_EQ(src.find("best_at_entry = best_at_exit", lock) > timer, true)
         << "the timing guard comes right after the lock, before Step 1";
-    const size_t drop = src.find("ltc::drop_tails(m_tracker, m_supersede_hint, CL);", timer);
+    const size_t drop = src.find("ltc::drop_tails_hint(m_tracker, m_supersede_hint, m_best_share_hash), CL);", timer);
     ASSERT_NE(drop, std::string::npos);
     const size_t catch_all = src.find("LOG_ERROR << \"[CLEAN] failed on compute thread: unknown error\";", drop);
     ASSERT_NE(catch_all, std::string::npos);
