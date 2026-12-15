@@ -45,7 +45,8 @@ jobs:
   # skip reports as "Skipped" (never a false-green on a required gate) and
   # nothing needs: them, so no downstream cascade. (windows and
   # ci-platform-coverage need: this job but use !cancelled(), so a filter
-  # failure never skips them on push.) Required coin/consensus
+  # failure never skips them on push; windows-coin runs on pull requests only
+  # and needs this job to succeed.) Required coin/consensus
   # gates are deliberately NOT filtered here (tracked in ci-steward card).
   # ------------------------------------------------------------------------
   changes:
@@ -62,6 +63,7 @@ jobs:
       v37: ${{ steps.filter.outputs.v37 }}
       wincore: ${{ steps.filter.outputs.wincore }}
       bch: ${{ steps.bchscope.outputs.bch }}
+      wincoins: ${{ steps.wincoins.outputs.coins }}
     steps:
       - uses: actions/checkout@v6
       - uses: dorny/paths-filter@v3
@@ -134,6 +136,24 @@ jobs:
               - '!web-static/**'
               - '!ui/**'
               - '!**/*.md'
+      # Coins for the windows-coin job: the coins whose paths this pull
+      # request changes, or every coin when it changes shared core, build or
+      # CMake inputs (path rules: docstring of tools/ci/windows_coin_legs.py).
+      # Cross-coin includes are not followed here; the nightly release.yml
+      # Windows build compiles every coin. --ltc-covered when the windows job
+      # builds the c2pool target (main_ltc.cpp) in this run: the same
+      # PR_LINUX_ONLY / wincore clause as that job; both jobs have the same
+      # label gates. A failure here prints every coin (fail-open).
+      - name: Windows coin legs
+        id: wincoins
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          LTC_COVERED: ${{ (vars.PR_LINUX_ONLY != 'true' || steps.filter.outputs.wincore == 'true') && 'true' || 'false' }}
+        run: |
+          args=(--base "$PR_BASE")
+          if [ "$LTC_COVERED" = "true" ]; then args+=(--ltc-covered); fi
+          python3 tools/ci/windows_coin_legs.py "${args[@]}" >> "$GITHUB_OUTPUT"
   # ════════════════════════════════════════════════════════════════════════════
   # Test-allowlist drift-guard (fast, no build): every per-coin test executable
   # declared in src/impl/<coin>/test/CMakeLists.txt must appear in a build.yml
@@ -295,6 +315,13 @@ jobs:
           mkdir -p "${GITHUB_WORKSPACE}/ci-logs"
           cmake --build build_ci --target c2pool -j"${BUILD_J:-8}" 2>&1 | tee "${GITHUB_WORKSPACE}/ci-logs/build.log"
 
+      # Vendored secp256k1-zkp (src/impl/ltc/third_party/secp256k1-zkp): every
+      # file's sha256 and git blob id, and both git tree ids, against MANIFEST.
+      # Stdlib python3, under a second. Building ltc_secp256k1_zkp repeats the
+      # sha256 part (verify_manifest.cmake).
+      - name: Vendored secp256k1-zkp matches MANIFEST
+        run: python3 -I src/impl/ltc/third_party/secp256k1-zkp/verify.py
+
       - name: Build tests
         shell: bash          # pipefail: see the Build step note above
         run: |
@@ -436,6 +463,7 @@ jobs:
               header_chain_test \
               ltc_doge_regtest_net_kat \
               ltc_g3a_populated_test \
+              ltc_mweb_zkp_kat \
               ltc_walk_replay_test \
               multishield_v4_kat_test \
               nmc_auxpow_merkle_test \
@@ -581,6 +609,8 @@ jobs:
               v37_executor_test \
               v37_kfloor_laneparam_kat \
               v37_owed_event_mmr_kat \
+              v37_owed_retired_binary_kat \
+              v37_owed_retired_refusal_kat \
               v37_payout_carriage_kat \
               v37_payout_rule_l_kat \
               v37_r1_coinbase_budget_test \
@@ -1251,7 +1281,7 @@ jobs:
                     test_pplns_consensus \
                     test_v36_script_sorting test_v36_cross_impl_refhash \
                     test_phase4_embedded \
-                    test_mweb_builder ltc_g3a_populated_test ltc_doge_regtest_net_kat ltc_walk_replay_test \
+                    test_mweb_builder ltc_g3a_populated_test ltc_doge_regtest_net_kat ltc_walk_replay_test ltc_mweb_zkp_kat \
                     test_address_resolution test_compute_share_target test_web_honesty_regression test_ltc_work_target \
                     test_utxo test_dgb_subsidy test_dgb_coinbase_value dgb_share_test dgb_redistribute_test dgb_block_assembly_test dgb_witness_commitment_test dgb_header_sample_build_test dgb_header_ingest_test dgb_mempool_ingest_test \
                     dgb_gentx_coinbase_test dgb_connection_coinbase_test dgb_won_block_serialize_test dgb_pplns_payout_split_test nmc_auxpow_merkle_test nmc_template_builder_test nmc_underfill_guard_test nmc_auxpow_wire_test nmc_reconstruct_won_block_test nmc_mempool_name_test nmc_block_broadcast_test nmc_host_dualpath_test nmc_fallback_path_conformance_test nmc_header_sync_golden_test dgb_gentx_share_path_test dgb_conn_pplns_producer_test dgb_other_tx_resolver_test \
@@ -1269,6 +1299,7 @@ jobs:
                     v37_payout_carriage_kat \
                     v37_payout_rule_l_kat \
                     c2pool-v37-btc v37_btc_node_smoke v37_btc_digest_drift_kat f1_finalize_kat_btc \
+                    v37_owed_retired_refusal_kat v37_owed_retired_binary_kat \
                     v37_xmr_o2_live_submit_selfcheck v37_xmr_relay_native_feed_kat v37_xmr_lane_suspend_selfcheck v37_xmr_stratum_resume_kat v37_xmr_coldboot_follow_kat \
                     xmr_primitives_selfcheck xmr_x2_node_kat xmr_receipt_kat xmr_torsion_kat xmr_wire_dos_check xmr_stratum_selftest xmr_provenance_gate \
                     xmr_crypto_kats xmr_ed25519_derivation_kat xmr_difficulty_kat xmr_coinbase_kat xmr_goldens_kat xmr_e2e_kat \
@@ -1772,6 +1803,11 @@ jobs:
         # not green over an empty selection.
         run: ctest --output-on-failure --no-tests=error -j"${HEAVY_TEST_J:-8}" -R "^bch_"
 
+      - name: Upload ctest log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with: { name: ctest-log-coin-bch-asan, path: build_bch_asan/Testing/Temporary/LastTest.log, retention-days: 7, if-no-files-found: ignore }
+
       - name: Upload sanitizer test results on failure
         if: failure()
         uses: actions/upload-artifact@v7
@@ -2101,9 +2137,12 @@ jobs:
       - name: Build + run reward-safe launch and address-validator gates
         run: |
           cmake --build build-qt \
-            --target c2pool-qt_test_reward_safe_launch c2pool-qt_test_address_validator -j"${BUILD_J:-8}"
+            --target c2pool-qt_test_reward_safe_launch c2pool-qt_test_address_validator \
+                     c2pool-qt_test_node_stats c2pool-qt_test_api_reachability -j"${BUILD_J:-8}"
           ./build-qt/c2pool-qt_test_reward_safe_launch
           ./build-qt/c2pool-qt_test_address_validator
+          ./build-qt/c2pool-qt_test_node_stats
+          ./build-qt/c2pool-qt_test_api_reachability
 
       - name: Run leak harness under xvfb
         continue-on-error: true
@@ -2153,7 +2192,7 @@ jobs:
 
   # ════════════════════════════════════════════════════════════════════════════
   # macOS (matrix). Both arches run on the Apple Silicon build host
-  # (c2pool-mac-arm) on push/internal-branch PRs, with GitHub-hosted macos-14
+  # (c2pool-mac-arm) on push/internal-branch PRs, with GitHub-hosted macos-26
   # (also Apple Silicon) as the fork fallback. The Intel build runner is retired
   # (operator decision 2026-11-13): the x86_64 leg is a cross build on the same
   # host and its binary is started under Rosetta 2. sccache caches across
@@ -2171,20 +2210,32 @@ jobs:
     if: ${{ !cancelled() && github.event_name != 'merge_group' }}
     steps:
       - name: Report platform coverage
+        env:
+          WINCOINS: ${{ needs.changes.outputs.wincoins }}
         run: |
+          # windows-coin legs this PR selects (changes job, Windows coin legs).
+          wincoin_line=""
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            case "$WINCOINS" in
+              '') wincoin_line="- Windows per-coin builds: not computed (path filter did not finish)" ;;
+              '[]') wincoin_line="- Windows per-coin builds: none selected by the path rules" ;;
+              *) wincoin_line="- Windows per-coin builds: $WINCOINS (run once the PR carries serial-queue)" ;;
+            esac
+          fi
           if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ vars.PR_LINUX_ONLY }}" = "true" ]; then
             if [ "${{ needs.changes.outputs.wincore }}" = "true" ]; then
               win_line="- Windows x86_64: **covered** — PR touches core/build-system paths (wincore filter)"
               echo "::notice title=Windows leg ON::This PR touches src/core, CMake or conanfile paths, so Windows x86_64 is built despite PR_LINUX_ONLY=true."
             else
-              win_line="- Windows x86_64: **NOT covered on PRs** — deferred to release.yml"
+              win_line="- Windows x86_64 (c2pool target): **NOT covered on this PR** — deferred to release.yml"
             fi
-            echo "::warning title=PR is LINUX-ONLY::macOS is NOT built on this PR (PR_LINUX_ONLY=true); Windows only when core/build-system paths change. The full architecture sweep runs at RELEASE time only. A green rollup here does NOT mean macOS compiles."
+            echo "::warning title=PR is LINUX-ONLY::macOS is NOT built on this PR (PR_LINUX_ONLY=true); Windows only when core/build-system paths change (c2pool target) or a coin's Windows build inputs change (per-coin legs). The full architecture sweep runs at RELEASE time only. A green rollup here does NOT mean macOS compiles."
             {
               echo "### PR platform coverage"
               echo "- Linux x86_64 (incl. AsAN/UBSan, per-coin gates): **covered**"
               echo "- macOS arm64 / x86_64: **NOT covered on PRs** — deferred to release.yml"
               echo "$win_line"
+              echo "$wincoin_line"
               echo ""
               echo "Restore full PR coverage: \`gh variable delete PR_LINUX_ONLY --repo frstrtr/c2pool\`"
             } >> "$GITHUB_STEP_SUMMARY"
@@ -2194,6 +2245,7 @@ jobs:
               echo "- macOS arm64: built and started natively on the Apple Silicon build host"
               echo "- macOS x86_64: cross-built on the Apple Silicon build host, started under Rosetta 2 (no Intel hardware in CI)"
               echo "- Linux + Windows: covered"
+              if [ -n "$wincoin_line" ]; then echo "$wincoin_line"; fi
             } >> "$GITHUB_STEP_SUMMARY"
           fi
   macos:
@@ -2208,7 +2260,7 @@ jobs:
     # (c2pool-mac-intel) is retired; nothing targets its labels any more, and
     # the old MAC_INTEL_OFFLINE / MAC_INTEL_PAUSED repo variables are no longer
     # read by any workflow.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","ARM64","c2pool-mac-arm"]') || 'macos-14' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","ARM64","c2pool-mac-arm"]') || 'macos-26' }}
     # Pinned minimum macOS, same value as release.yml and os.version in
     # ci/conan/macos-clang.profile (provision-macos-deps fails otherwise).
     env:
@@ -2510,6 +2562,137 @@ jobs:
         with:
           name: windows-x86_64
           path: c2pool-*-windows-x86_64.zip*
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Windows per-coin builds (pull requests only). The windows job above builds
+  # the `c2pool` target alone, so a Windows-only compile error in another coin
+  # binary showed first in release.yml (v0.2.12.19: main_dgb.cpp, #2555). This
+  # job compiles c2pool-<coin> with MSVC, configured as release.yml's windows
+  # job configures that coin, for each coin the changes job lists (its
+  # "Windows coin legs" step; ltc is left out when the windows job runs).
+  # Same label gates as the windows job: runs once the PR carries
+  # serial-queue, never with dash-linux-only. PR_LINUX_ONLY does not apply:
+  # the path rules bound the legs. Compile only, no tests or packaging.
+  # Pushes, tags and the merge queue skip it; the nightly release.yml run
+  # builds every coin on Windows. Not a required check.
+  # ════════════════════════════════════════════════════════════════════════════
+  windows-coin:
+    name: ${{ matrix.coin }} build (Windows x86_64)
+    needs: changes
+    if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.wincoins != '' && needs.changes.outputs.wincoins != '[]' && !contains(github.event.pull_request.labels.*.name, 'dash-linux-only') && contains(github.event.pull_request.labels.*.name, 'serial-queue') }}
+    # Same runner selection as the windows job: internal PRs on the
+    # self-hosted Windows build runner, fork PRs on GitHub-hosted windows-2022.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Windows","X64","c2pool-build"]') || 'windows-2022' }}
+    defaults:
+      run:
+        # ExecutionPolicy-Bypass PowerShell, as in the windows job; cmd steps
+        # override locally.
+        shell: powershell -ExecutionPolicy Bypass -Command ". '{0}'"
+    strategy:
+      fail-fast: false
+      matrix:
+        coin: ${{ fromJSON(needs.changes.outputs.wincoins) }}
+    steps:
+      - uses: actions/checkout@v6
+
+      # Same Conan home as the windows job: persistent per runner on
+      # self-hosted (one job at a time per runner), per job on github-hosted.
+      - name: Set per-job Conan home
+        run: |
+          if ("${{ runner.environment }}" -eq "github-hosted") {
+            $conanHome = "$env:RUNNER_TEMP/conan2"
+          } else {
+            $runnerRoot = Split-Path -Parent (Split-Path -Parent $env:RUNNER_TEMP)
+            $conanHome = "$runnerRoot/.conan2-ci/$env:RUNNER_NAME"
+          }
+          Write-Host "Conan home: $conanHome"
+          echo "CONAN_HOME=$conanHome" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - uses: actions/setup-python@v6
+        if: ${{ runner.environment == 'github-hosted' }}
+        with: { python-version: '3.12' }
+
+      - name: Install Conan 2
+        run: |
+          # The runner-service PATH has neither conan nor a bare python on the
+          # self-hosted runner: resolve py -> python3 -> python, pip-install
+          # conan and export its Scripts dir(s) through GITHUB_PATH.
+          $py = $null
+          foreach ($cand in @('py','python3','python')) {
+            if (Get-Command $cand -ErrorAction SilentlyContinue) { $py = $cand; break }
+          }
+          if (-not $py) {
+            Write-Host "No Python interpreter on PATH. Diagnostics:"
+            & where.exe python 2>&1; & where.exe py 2>&1; & where.exe python3 2>&1
+            Write-Host "PATH=$env:PATH"
+            throw "no Python interpreter on the runner-service PATH"
+          }
+          Write-Host "Using interpreter: $py"
+          & $py -m pip install "conan>=2.0,<3.0"
+          $scripts = & $py -c "import sysconfig; print(sysconfig.get_path('scripts'))"
+          $userScripts = & $py -c "import sysconfig; print(sysconfig.get_path('scripts','nt_user'))"
+          $env:PATH = "$scripts;$userScripts;$env:PATH"
+          Add-Content -Path $env:GITHUB_PATH -Value $scripts
+          Add-Content -Path $env:GITHUB_PATH -Value $userScripts
+          conan --version
+
+      - name: Restore Conan cache (github-hosted only)
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/conan2
+          key: conan2-windows-msvc194-${{ hashFiles('conanfile.txt', 'ci/conan/windows-msvc.profile', 'conan.lock') }}
+
+      # Written after the cache restore, as in the windows job.
+      - name: Raise Conan download retries
+        run: |
+          @(
+            'core.net.http:max_retries=4',
+            'core.download:retry=10',
+            'core.download:retry_wait=30',
+            'tools.files.download:retry=10',
+            'tools.files.download:retry_wait=30'
+          ) | Set-Content -Path "$env:CONAN_HOME/global.conf" -Encoding ascii
+          conan config show "*retry*"
+
+      # The committed profile and lockfile release.yml uses.
+      - name: Conan install
+        run: conan install . -pr:a=ci/conan/windows-msvc.profile --lockfile=conan.lock --build=missing --output-folder=build_ci
+
+      - name: Build secp256k1
+        run: |
+          # Bounded retry + shallow: survive a stalled fetch on the lossy
+          # WAN uplink (GIT_HTTP_LOW_SPEED_* aborts the stall in ~20s).
+          for ($i = 1; $i -le 3; $i++) {
+            git clone --depth 1 https://github.com/bitcoin-core/secp256k1 secp256k1-src
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($i -eq 3) { Write-Host "::error::secp256k1 clone failed after 3 attempts"; exit 1 }
+            Write-Host "::warning::secp256k1 clone attempt $i/3 stalled; retrying"
+            Remove-Item -Recurse -Force secp256k1-src -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds ($i * 5)
+          }
+          # The recovery module is OFF upstream; spork.hpp needs it.
+          cmake -B secp256k1-src/build -S secp256k1-src -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${env:GITHUB_WORKSPACE}/secp256k1" -DSECP256K1_ENABLE_MODULE_RECOVERY=ON -DSECP256K1_BUILD_TESTS=OFF -DSECP256K1_BUILD_EXHAUSTIVE_TESTS=OFF -DSECP256K1_BUILD_BENCHMARK=OFF -DSECP256K1_BUILD_EXAMPLES=OFF
+          cmake --build secp256k1-src/build --config Release
+          cmake --install secp256k1-src/build --config Release
+
+      # DASH only: c2pool_dashbls.dll, built once per runner per key (exports
+      # DASHBLS_ROOT), as in release.yml.
+      - name: Provision dashbls (DASH only)
+        if: matrix.coin == 'dash'
+        uses: ./.github/actions/provision-dashbls-win64
+
+      # Configure flags per coin as in release.yml's windows job.
+      # DGB: -DAUX_DOGE=ON. DASH: -DC2POOL_DASH_BLS=ON (FATAL_ERROR without the DLL).
+      - name: Configure
+        shell: cmd
+        run: cmake -S . -B build_ci -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=build_ci/conan_toolchain.cmake -DCMAKE_PREFIX_PATH="%GITHUB_WORKSPACE%/secp256k1" -DCMAKE_CXX_FLAGS="/D_WIN32_WINNT=0x0A00" ${{ matrix.coin == 'dgb' && '-DAUX_DOGE=ON' || '' }} ${{ matrix.coin == 'dash' && '-DC2POOL_DASH_BLS=ON -DDASHBLS_ROOT="%DASHBLS_ROOT%"' || '' }}
+
+      # -j 8 as in release.yml: the self-hosted runner's fixed pagefile does
+      # not carry a 16-way MSVC build of the heavy coin TU sets.
+      - name: Build c2pool-${{ matrix.coin }}
+        shell: cmd
+        run: cmake --build build_ci --target c2pool-${{ matrix.coin }} --config Release -j 8
 
   # ════════════════════════════════════════════════════════════════════════════
   # COIN_DGB + AUX_DOGE=ON (dual-parent stretch seam, phase DA) — keeps the

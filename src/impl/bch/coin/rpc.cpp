@@ -36,6 +36,9 @@ NodeRPC::NodeRPC(io::io_context* context, bch::interfaces::Node* coin, bool test
 
 void NodeRPC::connect(NetService address, std::string userpass)
 {
+	// The request and the stream are shared with Send() (a won-block
+	// submitblock may run on its own thread).
+	std::lock_guard<std::recursive_mutex> lock(m_send_mutex);
 	m_address = address;
 	m_userpass = userpass;
 
@@ -70,6 +73,7 @@ void NodeRPC::connect(NetService address, std::string userpass)
                 return;
             }
             boost::asio::ip::tcp::endpoint endpoint = *results.begin();
+            std::lock_guard<std::recursive_mutex> lock(m_send_mutex);
             m_stream.async_connect(endpoint,
                 [this](boost::system::error_code ec)
                 {
@@ -98,7 +102,10 @@ void NodeRPC::connect(NetService address, std::string userpass)
 
                     LOG_INFO << "Retry after 15 seconds...";
                     m_connected = false;
-                    m_stream.close();
+                    {
+                        std::lock_guard<std::recursive_mutex> lock(m_send_mutex);
+                        m_stream.close();
+                    }
                     m_reconnect_timer = std::make_unique<core::Timer>(m_context, false);
                     m_reconnect_timer->start(15, [this]() { connect(m_address, m_userpass); });
                 }
@@ -122,13 +129,17 @@ void NodeRPC::reconnect()
 		return;  // already reconnecting or never connected
 	m_connected = false;
 	LOG_WARNING << "RPC connection lost — reconnecting in 15 seconds...";
-	m_stream.close();
+	{
+		std::lock_guard<std::recursive_mutex> lock(m_send_mutex);
+		m_stream.close();
+	}
 	m_reconnect_timer = std::make_unique<core::Timer>(m_context, false);
 	m_reconnect_timer->start(15, [this]() { connect(m_address, m_userpass); });
 }
 
 void NodeRPC::sync_reconnect()
 {
+	std::lock_guard<std::recursive_mutex> lock(m_send_mutex);
 	beast::error_code ec;
 	m_stream.socket().shutdown(io::ip::tcp::socket::shutdown_both, ec);
 	m_stream.close();
@@ -149,6 +160,7 @@ void NodeRPC::sync_reconnect()
 
 std::string NodeRPC::Send(const std::string &request)
 {
+	std::lock_guard<std::recursive_mutex> lock(m_send_mutex);
 	// Retry once after synchronous reconnect on write/read failure
 	for (int attempt = 0; attempt < 2; ++attempt)
 	{
@@ -495,6 +507,11 @@ nlohmann::json NodeRPC::getblocktemplate(std::vector<std::string> rules)
 nlohmann::json NodeRPC::getnetworkinfo()
 {
 	return CallAPIMethod("getnetworkinfo");
+}
+
+nlohmann::json NodeRPC::getpeerinfo()
+{
+	return CallAPIMethod("getpeerinfo");
 }
 
 nlohmann::json NodeRPC::getblockchaininfo()

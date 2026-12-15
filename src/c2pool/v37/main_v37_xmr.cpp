@@ -98,6 +98,7 @@
 #include "xmr/pathb/pathb_job_source.hpp"
 #include "xmr/pathb/pathb_own_share.hpp"
 #include "xmr/pathb/pathb_serve_pass.hpp"
+#include "xmr/pathb/pathb_template_network.hpp"
 #include "xmr/pathb/xmr_pathb_store.hpp"
 
 #include "impl/xmr/pathb/pathb_pool_identity.hpp"
@@ -302,7 +303,7 @@ public:
                               std::uint32_t extra_nonce) override {
         m_calls.fetch_add(1, std::memory_order_relaxed);
         const std::optional<pb::IssuedJob> j = m_jobs.network_job(template_id, extra_nonce);
-        if (!j || !j->net.known || j->nonce_offset + strat::NONCE_SIZE > j->hashing_blob.size()) {
+        if (!j || !j->net.known || !j->net.seed || j->nonce_offset + strat::NONCE_SIZE > j->hashing_blob.size()) {
             m_stale.fetch_add(1, std::memory_order_relaxed);
             set_last("template " + std::to_string(template_id) + " gone (stale)");
             return;
@@ -318,7 +319,7 @@ public:
         }
         o2::Hash32 pow{};
         const o2::NetworkVerdict v = m_rx.verify_network_block(
-            blob.data(), blob.size(), j->net.seed, o2::NetworkDifficulty{j->net.difficulty_lo, j->net.difficulty_hi}, pow);
+            blob.data(), blob.size(), *j->net.seed, o2::NetworkDifficulty{j->net.difficulty_lo, j->net.difficulty_hi}, pow);
         if (v != o2::NetworkVerdict::Accept) {
             m_rejected.fetch_add(1, std::memory_order_relaxed);
             set_last(std::string("exact network gate: ") + o2::to_string(v) + " (no submit)");
@@ -1408,7 +1409,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         }
         own_shares.fetch_add(1, std::memory_order_relaxed);
         if (const std::optional<pb::NodeEventResult> r =
-                    own_runner.submit(pb::OwnShare{s.template_id, s.extra_nonce, j->job, s.nonce, s.pow_hash}))
+                    own_runner.submit(pb::own_share_of(s.template_id, s.extra_nonce, *j, s.nonce, s.pow_hash)))
             count_own(*r);
     });
 
@@ -1561,11 +1562,13 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     pb::ServePassState serve_state;  // the serve pass's state across passes (pathb_serve_pass.hpp)
     native::MinerDataEpoch last_epoch{};
     std::uint64_t last_refresh_s = 0, last_prune_s = 0, last_save_s = 0, last_status_s = 0, last_web_s = 0;
-    pb::TemplateStatus tstatus = pb::TemplateStatus::NoTemplate, last_tstatus = pb::TemplateStatus::Ok;
-    std::string tstatus_why, last_tstatus_why;
+    pb::TemplateStatus tstatus = pb::TemplateStatus::NoTemplate;
+    std::string tstatus_why;
+    pb::TemplateLineState tline;  // the status and reason the template line last changed to (template_change_line)
     bool last_unverified_claims = false;
     bool template_kept = false, fork_fuse = false;
     std::uint64_t templates = 0, tip_extends = 0, tip_reorgs = 0, tip_orphans = 0, prunes = 0;
+    pb::TemplateSeedCounts seed_counts;  // templates set with no seed, and on a branch's seed
     pb::PathbNode::PruneReport last_prune{};
     std::optional<pb::PathbNode::PruneFloors> floors_now;  // the floors of the last prune step that computed them
     std::uint64_t last_rows_recorded = rows.recorded();
@@ -1732,6 +1735,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         din.epoch_moved = epoch_moved;
         din.held = jobs.has_template();
         din.thr = now >= last_refresh_s + refresh_every_s;
+        pb::TemplateNetwork tnet;  // this pass's template-network decision (the counts read it at the set)
         pb::ServePassOps ops;
         ops.reset_clock = [&](pb::ServeDue d) {
             last_refresh_s = now;
@@ -1754,15 +1758,13 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             tstatus_why.clear();
             fork_fuse = t.status == pb::TemplateStatus::ForkFuse;
             if (t.status == pb::TemplateStatus::Ok) {
-                if (md->prev_id == t.p_r && md->height == t.h) {
-                    net.known = true;
-                    net.difficulty_lo = md->difficulty.lo;
-                    net.difficulty_hi = md->difficulty.hi;
-                    net.seed = md->seed_hash;
-                    net.next_seed = md->next_seed_hash;
-                } else if (const auto sd = nn->index().seed_hash_for_height(t.h)) {
-                    net.seed = *sd;
-                }
+                // the source's values when its parent is the template's; else the seed of the parent's branch
+                // (seed_of), or none: the template is set and no job is built from it
+                tnet = pb::template_network(t, &*md, rxio.seed_of, [&](std::uint64_t hh) {
+                    return nn->index().seed_hash_for_height(hh);
+                });
+                net = tnet.net;
+                tstatus_why = pb::template_network_reason(tnet);
             } else if (t.status == pb::TemplateStatus::NoTemplate) {
                 template_kept = jobs.has_template();   // the previous template stays (E2 step 8)
             }
@@ -1785,6 +1787,12 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         ops.view_best = [&] { return nv.best; };
         ops.has_template = [&] { return jobs.has_template(); };
         ops.current = [&] { return jobs.current(); };
+        ops.late_seed = [&](const pb::PathbTemplate& held) {
+            return pb::template_late_seed(
+                    jobs, held, rxio.seed_of,
+                    [&](std::uint64_t hh) { return nn->index().seed_hash_for_height(hh); }, seed_counts, tstatus,
+                    tstatus_why);
+        };
         ops.drain = [&](bool closed) {
 #if defined(V37_XMR_O2_WITH_RANDOMX)
             if (!cpu_miner) return;
@@ -1811,6 +1819,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             const std::uint32_t tid = jobs.set_template(t, net);
             template_kept = false;
             ++templates;
+            seed_counts.on_set(tnet);
             if (const auto b = pbs::stratum_budget_of(t.d, g_stratum_min_diff_shift))
                 listener.set_stratum_budget(b->min_diff, b->refill_per_t);
             std::printf("template %u: tip=%s x=%llu h=%llu hf=%u d=%llu R=%llu n_tx=%zu cb=%llu P_r=%s list=%zu seq=%llu%s\n",
@@ -1860,13 +1869,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 if (uc) std::printf("catch-up: a peer's tip is not held; no verified header wins: templates continue\n");
             }
         }
-        if (tstatus != last_tstatus || tstatus_why != last_tstatus_why) {
-            if (tstatus != pb::TemplateStatus::Ok)
-                std::printf("template: none -- %s%s%s\n", template_status_name(tstatus), tstatus_why.empty() ? "" : ": ",
-                            tstatus_why.c_str());
-            last_tstatus = tstatus;
-            last_tstatus_why = tstatus_why;
-        }
+        if (const std::optional<std::string> tl =
+                    pb::template_change_line(tline, tstatus, tstatus_why, template_status_name(tstatus)))
+            std::printf("%s\n", tl->c_str());
 
         last_best = nv.best;
         have_state = true;
@@ -1978,6 +1983,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                             fork_fuse ? " fork-fuse" : "", template_kept ? " template-kept" : "",
                             nv.coinbase_internal ? (" coinbase-internal=" + std::to_string(nv.coinbase_internal)).c_str() : "",
                             nv.hold.hold ? " hold" : "");
+            if (const std::optional<std::string> sl = pb::template_seeds_line(seed_counts)) std::printf("%s\n", sl->c_str());
             std::printf("  switches: re-pended=%llu carried=%llu sealed-pending=%llu evicted=%llu watched=%zu lost=%llu "
                         "joiner-switches=%llu joiner-lost=%llu joiner-adopted=%llu own-carriers=%llu own-orphaned=%llu "
                         "carry-bins=%llu/%llu/%llu/%llu carry-bins-max=%llu repend-skipped=%llu\n",
@@ -2067,7 +2073,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 const auto alt_peak = nn->index().alt_class_bytes_peak();
                 std::printf("  soak: p15_drops=%llu reoffer_paused=%llu queued_bytes_hwm=%zu queue_full_drops=%llu "
                             "reoffer_queue_full_drops=%llu live_queue_full_drops=%llu "
-                            "rx_failures=%llu own_rx_failures=%llu own_kept=%zu own_stale=%llu stale_events=%llu owner_waits=%llu "
+                            "rx_failures=%llu own_rx_failures=%llu own_kept=%zu own_stale=%llu own_seed_differs=%llu "
+                            "stale_events=%llu owner_waits=%llu "
                             "owner_queue_hwm=%llu reoffer_done=%llu reoffer_last_ms=%llu reoffer_max_ms=%llu "
                             "claim_alarms=%llu claim_alarm_drops=%llu join_waits=%llu ctx_wants=%zu ctx_want_bytes=%zu ctx_wanted=%llu "
                             "ctx_resolved=%llu ctx_gave_up=%llu parked_reruns=%llu repend_offers=%llu repend_offered=%llu "
@@ -2084,6 +2091,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                             static_cast<unsigned long long>(rs.rx_failures.load()),
                             static_cast<unsigned long long>(os.rx_failures), own_runner.kept(),
                             static_cast<unsigned long long>(os.stale),
+                            static_cast<unsigned long long>(os.seed_differs),
                             static_cast<unsigned long long>(rs.stale_events.load()),
                             static_cast<unsigned long long>(rs.owner_waits.load()),
                             static_cast<unsigned long long>(rs.owner_queue_hwm.load()),
