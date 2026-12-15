@@ -1794,6 +1794,30 @@ void DASHWorkSource::resource_template_now(CoinStateArm arm) const
         }
     }
 
+    // ── THE SERVED ARM, published once per re-source ────────────────────────
+    // Every path above reaches this line: the resolve_threw branch, the
+    // sourcing catch, a re-source with no arm armed, and every selected arm.
+    // So the dashboard never keeps the arm of an earlier template after a
+    // re-source that serves nothing. The facts are final here: `work` is what
+    // the store below keeps or drops, and work_is_embedded is the arm after
+    // the GBT-xcheck swap. No mineable work (the store's own predicate) is the
+    // None arm whichever arm was selected. The safety-brake skip below keeps a
+    // cached template of this same arm, so this publication holds for it too.
+    // Display only: outside template_mutex_, served_arm_mutex_ is a leaf lock,
+    // the bound callee is an atomic store, and nothing it does can change or
+    // stop what is served.
+    {
+        const bool no_work_final =
+            (work.m_bits == 0 || work.m_previous_block.IsNull());
+        try {
+            std::lock_guard<std::mutex> lk(served_arm_mutex_);
+            if (on_served_arm_fn_) on_served_arm_fn_(work_is_embedded, no_work_final);
+        } catch (...) {
+            // The re-source must finish (the rpc_pool job clears its
+            // single-flight flag after this function returns).
+        }
+    }
+
     // One tx-hex vector for every job this template will serve, set here,
     // once per store, outside the template lock. `work` is a local no other
     // thread can see; after the store below it is the immutable cached
@@ -3436,6 +3460,12 @@ void DASHWorkSource::set_on_found_block_fn(FoundBlockFn fn)
 {
     std::lock_guard<std::mutex> lk(found_block_mutex_);
     on_found_block_fn_ = std::move(fn);
+}
+
+void DASHWorkSource::set_on_served_arm_fn(ServedArmFn fn)
+{
+    std::lock_guard<std::mutex> lk(served_arm_mutex_);
+    on_served_arm_fn_ = std::move(fn);
 }
 
 void DASHWorkSource::set_mint_share_fn(MintShareFn fn)
