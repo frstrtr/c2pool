@@ -11,7 +11,10 @@
 //   [3] the cap holds across messages; forget_tx gives back exactly what was
 //       charged, and forgetting a hash never remembered gives back nothing;
 //   [4] send side: remember_cap_prefix keeps one remember_tx strictly under
-//       the cap, and a remember_tx it allows never trips the receiver.
+//       the cap, and a remember_tx it allows never trips the receiver;
+//   [5] the dashboard's peer snapshot reports what the peer has remembered,
+//       in bytes, as txpool_size (#2601; p2pool web.py peer_txpool_sizes =
+//       peer.remembered_txs_size).
 //
 // Drives the real bip110::pool::Actual handlers with a loopback socket peer
 // and a private data dir. Rides bip110_peer_info_snapshot_kat, which compiles
@@ -118,6 +121,13 @@ public:
         this->m_known_txs.emplace(hash, bc::Transaction(tx));
     }
     bool knows(const uint256& hash) const { return this->m_known_txs.contains(hash); }
+
+    // Hold `peer` as a handshaken peer, keyed by its nonce as the IO thread
+    // keys m_peers; the peer-info snapshot lists m_peers.
+    void adopt(std::uint64_t nonce, const bp::NodeImpl::peer_ptr& peer)
+    {
+        this->m_peers[nonce] = peer;
+    }
 
     std::vector<NetService> closed;
 };
@@ -305,6 +315,43 @@ void ForgettingHashesNeverRememberedGivesNothingBack()
     check(node.closed.size() == 1, "30 remembered txs (~29.7 MB) cross the cap");
 }
 
+// [5]
+void TheSnapshotReportsTheRememberedBytes()
+{
+    PrivateDataDir dir;
+    SocketPeer p;   // outlives the node, which holds the peer in m_peers
+    CapProbe node;
+    node.adopt(1, p.peer);
+    const auto txs = make_txs(700, 3);
+
+    // What the dashboard reads for this peer: -1 when the snapshot does not
+    // list it with an integer txpool_size.
+    const auto reported = [&]() -> std::int64_t {
+        node.publish_peer_info_snapshot();
+        const auto snap = node.get_peer_info_json();
+        if (!snap.is_array() || snap.size() != 1 || !snap[0].contains("txpool_size")
+            || !snap[0]["txpool_size"].is_number_integer())
+            return -1;
+        return snap[0]["txpool_size"].get<std::int64_t>();
+    };
+
+    check(reported() == 0, "a peer that remembered nothing reports 0");
+
+    node.handle(remember_bodies(txs.begin(), txs.end()), p.peer);
+    check(node.closed.empty(), "harness: 3 txs stay under the cap");
+    const std::int64_t all = txs[0].charge + txs[1].charge + txs[2].charge;
+    check(p.peer->m_remembered_txs_size == all, "harness: the handler charges packed + 100 each");
+    const std::int64_t got = reported();
+    check(got == all, "txpool_size is the bytes remembered: got " + std::to_string(got)
+                          + ", expected " + std::to_string(all));
+
+    node.handle(forget(txs.begin(), txs.begin() + 1), p.peer);
+    const std::int64_t rest = txs[1].charge + txs[2].charge;
+    const std::int64_t after = reported();
+    check(after == rest, "forget_tx lowers it by what it gave back: got "
+                             + std::to_string(after) + ", expected " + std::to_string(rest));
+}
+
 // ---- send side ----------------------------------------------------------
 
 // [4]
@@ -400,6 +447,7 @@ int run_bip110_remembered_txs_cap_checks()
     run_case("ForgetGivesTheBudgetBack", ForgetGivesTheBudgetBack);
     run_case("ForgettingHashesNeverRememberedGivesNothingBack",
              ForgettingHashesNeverRememberedGivesNothingBack);
+    run_case("TheSnapshotReportsTheRememberedBytes", TheSnapshotReportsTheRememberedBytes);
     run_case("SendKeepsTheLongestPrefixStrictlyUnderTheCap",
              SendKeepsTheLongestPrefixStrictlyUnderTheCap);
     run_case("SendRememberTheSenderAllowsNeverTripsTheReceiver",

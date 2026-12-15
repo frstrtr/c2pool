@@ -21,6 +21,7 @@
 #include <impl/ltc/work_target.hpp>
 #include <core/stratum_username.hpp>
 
+#include <optional>
 #include <string>
 
 using namespace ltc::stratum;
@@ -182,5 +183,91 @@ TEST(LtcWorkTarget, LoginDiffParseAcceptsWhatDifficultyToTargetDoes)
         SCOPED_TRACE(c.n);
         EXPECT_EQ(core::stratum_username::parse_login_diff(c.n).has_value(), c.python_takes);
         EXPECT_EQ(chain::difficulty_to_target(std::stod(c.n)).has_value(), c.python_takes);
+    }
+}
+
+// ---- Stale-tip serve clamp: p2pool-merged-v36 work.py 2110-2180 ------------
+// Every row is the oracle's own output: work.py lines 2110-2180
+// (_serve_stale_tip_max_age, _tip_is_stale, _stale_tip_serve_max_easing,
+// _clamp_stale_tip_serve_target) executed unchanged in a stub class with a
+// fixed time.time(); p2pool-merged-v36 3c96a7935538ee89dfc4c80ee9e56aff503287b6,
+// work.py sha256 105307ee2360b4cffd4dfead719ec6cbecba164df36192344bc802e008843d9c.
+// Columns: desired target, tip target (nullptr: no tip), tip timestamp,
+// time.time(), _tip_is_stale(), _clamp_stale_tip_serve_target().
+namespace {
+struct StaleTipRow {
+    const char* name;
+    const char* desired;
+    const char* tip_target;
+    uint32_t    tip_timestamp;
+    double      now;
+    bool        stale;
+    const char* served;
+};
+const StaleTipRow kStaleTipRows[] = {
+        {"FreshTip",
+         "00000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+         "000000010624dd2f1a9fbe76c8b4395810624dd2f1a9fbe76c8b4395810624dd", 1765280000u, 1765280030.0, false,
+         "00000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"},
+        {"AgeExactly600",
+         "00000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+         "000000010624dd2f1a9fbe76c8b4395810624dd2f1a9fbe76c8b4395810624dd", 1765280000u, 1765280600.0, false,
+         "00000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"},
+        {"AgeJustOver600",
+         "00000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+         "000000010624dd2f1a9fbe76c8b4395810624dd2f1a9fbe76c8b4395810624dd", 1765280000u, 1765280600.25, true,
+         "00000004189374bc6a7ef9db22d0e5604189374bc6a7ef9db22d0e5604189374"},
+        {"StaleDesiredHarder",
+         "0000000083126e978d4fdf3b645a1cac083126e978d4fdf3b645a1cac083126e",
+         "000000010624dd2f1a9fbe76c8b4395810624dd2f1a9fbe76c8b4395810624dd", 1765280000u, 1765283600.0, true,
+         "0000000083126e978d4fdf3b645a1cac083126e978d4fdf3b645a1cac083126e"},
+        {"StaleDesiredEqualsCap",
+         "00000004189374bc6a7ef9db22d0e5604189374bc6a7ef9db22d0e5604189374",
+         "000000010624dd2f1a9fbe76c8b4395810624dd2f1a9fbe76c8b4395810624dd", 1765280000u, 1765283600.0, true,
+         "00000004189374bc6a7ef9db22d0e5604189374bc6a7ef9db22d0e5604189374"},
+        {"StaleCapAbove2Pow256",
+         "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+         "4000000000000000000000000000000000000000000000000000000000000005", 1765280000u, 1765283600.0, true,
+         "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"},
+        {"StaleCapJustBelowMax",
+         "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+         "3fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", 1765280000u, 1765283600.0, true,
+         "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc"},
+        {"NoTip",
+         "00000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+         nullptr, 0, 1765283600.0, false,
+         "00000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"},
+        {"TipInTheFuture",
+         "00000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+         "000000010624dd2f1a9fbe76c8b4395810624dd2f1a9fbe76c8b4395810624dd", 1765280000u, 1765279500.0, false,
+         "00000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"},
+        {"StaleOneDay",
+         "00000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+         "000000010624dd2f1a9fbe76c8b4395810624dd2f1a9fbe76c8b4395810624dd", 1765280000u, 1765366400.0, true,
+         "00000004189374bc6a7ef9db22d0e5604189374bc6a7ef9db22d0e5604189374"},
+};
+uint256 hex256(const char* h)
+{
+    uint256 v;
+    v.SetHex(h);
+    return v;
+}
+} // namespace
+
+TEST(LtcStaleTipServeClamp, OracleConstants)
+{
+    EXPECT_EQ(SERVE_STALE_TIP_MAX_AGE, 600.0);
+    EXPECT_EQ(STALE_TIP_SERVE_MAX_EASING, 4u);
+}
+
+TEST(LtcStaleTipServeClamp, OracleVectors)
+{
+    for (const auto& r : kStaleTipRows) {
+        SCOPED_TRACE(r.name);
+        std::optional<ServeTip> tip;
+        if (r.tip_target)
+            tip = ServeTip{hex256(r.tip_target), r.tip_timestamp};
+        EXPECT_EQ(tip_is_stale(tip, r.now), r.stale);
+        EXPECT_EQ(clamp_stale_tip_serve_target(hex256(r.desired), tip, r.now).GetHex(), std::string(r.served));
     }
 }

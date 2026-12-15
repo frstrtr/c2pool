@@ -16,10 +16,11 @@
 //
 // wire_mempool_ingest subscribes the pool to that feed. Each announced
 // transaction is converted to the Mempool's MutableTransaction form and handed
-// to Mempool::add_tx, which is the single insertion SSOT: it computes the txid,
-// rejects duplicates, weighs the tx (BIP141) and enforces the byte cap. This
-// connector adds NO policy of its own -- it is the tx analog of
-// wire_header_ingest (coin/header_ingest.hpp) for the new_headers feed.
+// to Mempool::accept_relayed_tx: Core's CheckTransaction and the standard size
+// rules, then Mempool::add_tx, the single insertion SSOT (txid, duplicates,
+// BIP141 weight, the count and byte caps, the unpriced bound). This connector
+// adds NO policy of its own -- it is the tx analog of wire_header_ingest
+// (coin/header_ingest.hpp) for the new_headers feed.
 //
 // FEE POSTURE: add_tx accepts an OPTIONAL UTXOViewCache. When the caller
 // passes nullptr (the default, and every pre-existing call site), fees stay
@@ -33,6 +34,11 @@
 // is eligible for the fee-bearing template; a tx that does not remains excluded
 // (never overstated). This is the tx analog of BTC main_btc.cpp new_tx ->
 // add_tx(mtx, &utxo_cache).
+//
+// PEER KEY: new_tx carries the tx alone (as for every coin). The announce
+// quorum (a tx announced by at least 2 peers in distinct netgroups) takes
+// each sender's key from the coin peer pool (CoinPoolHost::on_tx_from), and
+// records the peers per wtxid (of the copy each peer sent).
 //
 // LIFETIME: the handler captures `pool` by reference, so `pool` MUST outlive
 // `node`. The returned EventDisposable lets a caller tear the subscription down
@@ -72,7 +78,7 @@ wire_mempool_ingest(::dgb::interfaces::Node& node, ::dgb::coin::Mempool& pool,
     return node.new_tx.subscribe(
         [&pool, utxo](const ::dgb::coin::Transaction& tx)
         {
-            pool.add_tx(::dgb::coin::MutableTransaction(tx), utxo);
+            pool.accept_relayed_tx(::dgb::coin::MutableTransaction(tx), utxo);
         });
 }
 

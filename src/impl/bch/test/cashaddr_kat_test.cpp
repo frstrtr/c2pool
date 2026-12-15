@@ -28,6 +28,10 @@
 using namespace bch::coin::cashaddr;
 using bytes = std::vector<uint8_t>;
 
+// The window's my_addresses (window_self_addresses_kat_test.cpp); run after
+// the encoder and decoder are registered below.
+int run_window_self_addresses_checks();
+
 namespace {
 
 bytes parse_hex(const std::string& h) {
@@ -159,6 +163,8 @@ int main() {
         check(core::address_to_script("1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu") == p2pkh, "lookup legacy");
         check(core::address_to_script("3CWFddi6m4ndiGyKqzYvsFYagqDLPVMTzC") == p2sh, "lookup legacy p2sh");
     }
+
+    check(run_window_self_addresses_checks() == 0, "window my_addresses");
 
     std::cout << "cashaddr KAT: ALL " << checks << " checks PASS\n";
     return 0;

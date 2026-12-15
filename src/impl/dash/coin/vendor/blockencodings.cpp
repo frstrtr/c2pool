@@ -41,7 +41,10 @@ namespace vendor {
 static constexpr size_t MIN_TRANSACTION_SIZE = 10;
 
 CBlockHeaderAndShortTxIDs::CBlockHeaderAndShortTxIDs(const CBlock& block) :
-        nonce(::core::random::random_nonce()),
+        CBlockHeaderAndShortTxIDs(block, ::core::random::random_nonce()) {}
+
+CBlockHeaderAndShortTxIDs::CBlockHeaderAndShortTxIDs(const CBlock& block, uint64_t nonce_in) :
+        nonce(nonce_in),
         shorttxids(block.m_txs.size() - 1), prefilledtxn(1), header(block) {
     FillShortTxIDSelector();
     // TODO (post-Phase-M): use our mempool prior to block acceptance to

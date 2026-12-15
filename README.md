@@ -16,6 +16,7 @@ Original forum thread: <https://bitcointalk.org/index.php?topic=18313>
 
 ## Latest releases
 
+- **[v0.2.12.20](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.20)** — Received shares: on LTC, DGB, BIP110 and DASH a share's contents end where the share ends, and on BTC, BCH, DGB, BIP110 and DASH a received share the share chain does not adopt is freed. LTC/DOGE: the merged-mining coinbase check stays enforced by default; a synced DOGE header chain keeps a peer's block announcements after an empty headers reply; the explorer is on by default (`--no-explorer` turns it off). BTC + BIP110: the remembered-transaction cap holds on the IO thread. DASH: a tip masternode list diff is applied only when its coinbase transaction is proven against the best-chain header (`--coin-sml-auth strict`, the default). Web: the `/control/mining/*` routes and `/ban_stats` are removed.
 - **[v0.2.12.19](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.19)** — All coins: a stratum login whose payout address (or a merged-chain address) pays a key whose private key is public, or the all-zero hash, is refused; the JSON-RPC methods getwork, submitwork, getblocktemplate, getblockcandidate, submitblock, mining.submit and setmessageblob answer direct local clients only (remote miners use stratum). Embedded header chains (BTC, BIP110, NMC, BCH, LTC, DOGE, DASH) store a header only if its chain has at least the tip's total work less the work of 144 of the tip's blocks; BCH, LTC, DOGE and DASH also store a header only if its time is later than the median time past and at most 7200 s ahead of the clock (BTC: both rules; BIP110: the 7200 s rule). LTC + DOGE: a relayed transaction joins a template only after Core's CheckTransaction and its script checks pass; LTC with no daemon RPC: `submitblock` checks the block's proof of work before it records or relays it. DASH: verified InstantSend locks are kept until the confirming block is ChainLocked. BIP110: a v2 header whose flags set bit 4 has the block time nTime + time_offset. DGB: share versions 35 (36 with `--v36-ratchet`). LTC, BTC, BCH, DGB, BIP110: one share-chain link per peer node; BTC + BIP110: up to 20 coin peers, one outbound per network group (BTC: without `--bitcoind`).
 - **[v0.2.12.18](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.18)** — All coins: stratum logins parse as in p2pool; an optional TLS stratum port (`--stratum-tls`, Linux packages); faster SHA-256 on x86-64 Linux and macOS where the CPU supports it. LTC + DASH: work with no usable payout address pays 50% node owner / 50% donation by default (`--redistribute split`; `--redistribute pplns` keeps the PPLNS spread). DASH: a node that runs with `--coin-rpc` must be on this release or later before Dash Core v24 activates. DGB: shares match the python DigiByte (Scrypt) P2Pool network; BCH: shares follow the BCH P2Pool network, and a won block with transactions carries the right merkle root; upgrade every DGB node together, and every BCH node together. BTC + BIP110: up to 8 coin peers (BTC: without `--bitcoind`).
 - **[v0.2.12.16](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.16)** — BTC + BIP110: header requests carry a full block locator, and header sync recovers when the peer stops relaying blocks (BTC: without `--bitcoind`). Dashboard: the BTC coin-peer card shows the connected peer and the other public candidates; a found block with no known miner (LTC, DOGE, BTC, Dash) shows under the donation address; a multi-pool deployment can list its stratum endpoints by region.
@@ -51,11 +52,11 @@ deterministic masternode list, LLMQ quorums, ChainLocks and the DIP-4 coinbase
 are reconstructed inside c2pool. No Dash Core node is required on the serve path.
 Dash Core 24 (hard fork) is supported from v0.2.11.1: the v24 rules are built
 into the node, so a daemon-less pool has no dashd to upgrade. A node that runs
-with `--coin-rpc` must be on v0.2.12.18 or later before v24 activates. v24
-signalling started at block 2,576,448: the first window did not lock in, so the
-earliest lock-in is block 2,584,512 and the earliest activation block 2,588,544;
-the date depends on miner signalling. c2pool is compatible with Dash Core 24.0.2
-peers.
+with `--coin-rpc` must be on v0.2.12.18 or later before v24 activates, and its
+dashd should run Dash Core 24.0.6: Dash Core asks miners, masternodes and nodes
+that follow governance to upgrade to 24.0.6 before v24 activates. v24 locked in
+at block 2,584,512 and activates at block 2,588,544. c2pool is compatible with
+Dash Core 24.0.6 peers.
 Blocks built this way have been accepted on Dash mainnet, including the pool
 development-fee split. A bare `c2pool-dash --run` is daemonless: with no
 `--coin-rpc` given, every embedded serving lever defaults ON
@@ -490,6 +491,12 @@ signed binaries from
 build (`build_type=Debug` + `--preset conan-debug`) is several times larger
 and slower and is meant for development only.
 
+**Linux (Ubuntu 22.04)** — the 24.04 steps above apply, except libsecp256k1:
+Ubuntu 22.04's `libsecp256k1-dev` (0.1) is too old. Build libsecp256k1 v0.8.0
+from source first, with the recovery module on, and point CMake at it:
+[Ubuntu 22.04: build libsecp256k1 from source](doc/build-unix.md#ubuntu-2204-build-libsecp256k1-from-source).
+The release Linux packages need glibc 2.38 or newer, so they do not run on 22.04.
+
 **Linux (Ubuntu 26.04 LTS)** — *theoretical: CI builds on 24.04, so the 26.04 path below is documented from known toolchain deltas, not yet exercised in the CI matrix. Report any gotcha via an issue.*
 
 The 24.04 steps above apply unchanged; the build is Conan-managed, so it is largely toolchain-version agnostic. Expect only these deltas on 26.04:
@@ -516,7 +523,7 @@ cmake --build . --target c2pool-ltc -j$(sysctl -n hw.ncpu)
 Download `c2pool-ltc-VERSION-windows-x86_64-setup.exe` from [Releases](https://github.com/frstrtr/c2pool/releases) and run the installer. Or build from source — see [doc/build-windows.md](doc/build-windows.md).
 
 That's it. No litecoind, no dogecoind, no config file. The node starts in
-**integrated P2P pool mode** with embedded LTC and DOGE SPV nodes, connects
+**integrated P2P pool mode** with embedded LTC and DOGE template nodes, connects
 to p2pool sharechain peers via hardcoded bootstrap hosts, and waits for
 shares before opening stratum to miners.
 
@@ -591,7 +598,7 @@ c2pool has four operating modes. The default is a full P2P pool — no flags req
 > extranonce, so every block they found was invalid while the shares were
 > accepted. Use the integrated (default) mode.
 
-Legacy `--standalone` mode (minimal stratum + RPC daemon, no embedded SPV) is available for backwards compatibility.
+Legacy `--standalone` mode (minimal stratum + RPC daemon, no embedded node) is available for backwards compatibility.
 
 ### DASH daemonless masternode-set checkpoint — trust anchor
 
@@ -720,7 +727,7 @@ digest `a2fbc0b51258f8cf479a3035887c6927ae6e3c425f1b3eabdd16f212b6c9a6fc`.
 ### Startup examples
 
 ```bash
-# Default: full P2P pool, embedded SPV, wait for peers
+# Default: full P2P pool, embedded nodes, wait for peers
 ./c2pool
 
 # Same, with explicit address for node-owner fee
@@ -733,7 +740,7 @@ digest `a2fbc0b51258f8cf479a3035887c6927ae6e3c425f1b3eabdd16f212b6c9a6fc`.
 # Custodial pool (all coinbase to operator, stratum for accounting)
 ./c2pool --custodial --address YOUR_LTC_ADDRESS
 
-# With external LTC daemon instead of embedded SPV
+# With external LTC daemon instead of the embedded node
 ./c2pool --no-embedded-ltc \
   --coind-address 127.0.0.1 --coind-rpc-port 9332 \
   --rpcuser user --rpcpassword pass
@@ -752,8 +759,8 @@ digest `a2fbc0b51258f8cf479a3035887c6927ae6e3c425f1b3eabdd16f212b6c9a6fc`.
 
 | Feature | Integrated | Solo | Custodial | Sharechain |
 |---------|:---:|:---:|:---:|:---:|
-| Embedded LTC SPV | on | on | on | -- |
-| Embedded DOGE SPV | on | on | on | -- |
+| Embedded LTC node | on | on | on | -- |
+| Embedded DOGE node | on | on | on | -- |
 | Stratum server | yes | yes | yes | -- |
 | VARDIFF | yes | yes | yes | -- |
 | P2P share exchange | yes | -- | -- | yes |
@@ -769,6 +776,36 @@ digest `a2fbc0b51258f8cf479a3035887c6927ae6e3c425f1b3eabdd16f212b6c9a6fc`.
 | ShareTracker / LevelDB | yes | -- | -- | yes |
 | Think loop / monitoring | yes | -- | -- | -- |
 
+### What the embedded LTC and DOGE nodes check
+
+The embedded LTC and DOGE nodes are template nodes, not SPV clients: each rebuilds its own mempool and block template from the coin's P2P network. Headers start at a pinned checkpoint (height:hash), and the DOGE UTXO build follows a pinned hash schedule that must link into that checkpoint.
+
+Each embedded node follows headers from a checkpoint (LTC 3,088,000, DOGE 6,160,000), checking proof of work, difficulty and how each header connects, and keeps its own mempool. A template takes a mempool transaction only when all of these pass:
+
+- Core `CheckTransaction`; no coinbase; weight at most 400,000 (DOGE: below 400,000); sigop cost at most 16,000.
+- Final in the next block (`IsFinalTx` at the tip's height + 1 and median time past). LTC: BIP68 relative lock-times of the next block. DOGE: no witness data and no BIP68.
+- Inputs: each spent coin is in the UTXO view or is an output of an in-pool parent, with coinbase maturity, money range and outputs not above inputs (Core `CheckTxInputs`). A transaction with an input the view does not hold has no known fee and is never selected.
+- Scripts: every input passes the vendored Bitcoin Core v27.2 interpreter under the next block's consensus flags, on one worker thread per pool. A failure under P2SH alone disconnects the sender and its address is not dialed for 24 h; a failure under the block's other flags refuses the transaction. A pool without script flags gives templates no transactions.
+- Relay: the local daemon, or peers in at least 2 network groups, announced the transaction. A `tx` message is taken only as the answer to a `getdata`.
+- Bounds: up to 50,000 refused wtxids are kept until the tip changes; at most 5,000 script checks wait; the pool holds up to 300 MiB (witness bytes counted) and 200,000 transactions, each for up to 14 days.
+
+UTXO view: by default DOGE builds its set from genesis and connects every block strictly (each input an unspent coin). LTC by default keeps a partial view built forward from where it started; `--ltc-utxo-full` builds the LTC set from genesis the same way.
+
+Measured on 2026-12-14 on a node holding both full UTXO sets: DOGE UTXO set 13.0 GiB, LTC UTXO set 3.0 GiB, LTC and DOGE headers 0.9 GiB on disk, and 2.8 GiB resident memory.
+
+Received blocks: the transactions match the header's Merkle root, the tree is not mutated, and the coinbase is first and the only one. DOGE blocks carry no witness data.
+
+MWEB (LTC): a template carries c2pool's own HogEx, which spends output 0 of the previous HogEx, and an empty `mw::Block` that carries the previous block's MWEB roots forward. It carries no MWEB transaction, peg-in or peg-out. Of a received block's MWEB data the node checks that its last transaction is its only HogEx, that the HogEx commits to the MWEB header, and that the MWEB header height is the block height. While the tip's MWEB data is missing, the node keeps the previous template. With `--ltc-mweb-ext litecoind`, a template carries the local litecoind's MWEB extension (its peg-ins, HogEx and `mw::Block`) when it matches the node's own MWEB state, and the empty body otherwise.
+
+Block relay: in embedded mode a block the pool finds on LTC or DOGE is sent as a full `block` message to every connected peer of that coin's P2P network, with no local daemon needed. Outbound peers are spread across network groups: at most 2 per IPv4 /16 or IPv6 /32, and up to 20 peers per coin.
+
+Not checked:
+
+- Scripts of the transactions inside a received block.
+- Headers below the checkpoint.
+- MWEB kernels, range proofs and signatures. The vendored `secp256k1-zkp` is not linked into the node.
+- With the default LTC view, coins it does not hold: transactions spending them stay out of templates.
+
 ### Payout model by mode
 
 | Mode | Who gets paid | How amounts are calculated |
@@ -776,6 +813,8 @@ digest `a2fbc0b51258f8cf479a3035887c6927ae6e3c425f1b3eabdd16f212b6c9a6fc`.
 | **Integrated** | All miners in PPLNS window | Share weight from sharechain (decentralized consensus) |
 | **Solo** | Connected stratum miners | Proportional to real-time hashrate from RateMonitor |
 | **Custodial** | Node operator only | 100% of block reward to `--address`; miners tracked in `/stratum_stats` |
+
+LTC PPLNS (share version 36): a share's coinbase is split over the 8,640 shares before it (`REAL_CHAIN_LENGTH`; about 36 h at the 15 s share period). A share at depth d counts its work times (1 - ln 2 / 2,160)^d, about 2^(-d/2,160): the weight halves every 2,160 shares (`CHAIN_LENGTH / 4`, about 9 h). The window has no work cap and no finder bonus: each payout script gets the coinbase value times its weight divided by the total weight, and the donation script gets the rest. The dashboard's «Expected» tile is the expected time to a block at the pool's hashrate.
 
 In **integrated** and **solo** modes, miners set their payout address as
 their stratum username (e.g., `LcAddress.worker1`). The address appears
@@ -844,8 +883,8 @@ Running `c2pool` with no arguments is equivalent to:
 | Setting | Default | Override |
 |---------|---------|----------|
 | Operating mode | Integrated P2P pool | `--solo`, `--custodial`, `--sharechain`, `--standalone` |
-| LTC backend | Embedded SPV (DNS seeds) | `--no-embedded-ltc` (requires RPC daemon) |
-| DOGE backend | Embedded SPV | `--no-embedded-doge` (disables merged mining) |
+| LTC backend | Embedded node (DNS seeds) | `--no-embedded-ltc` (requires RPC daemon) |
+| DOGE backend | Embedded node | `--no-embedded-doge` (disables merged mining) |
 | LTC bootstrap | Block 3,088,000 | `--header-checkpoint HEIGHT:HASH` |
 | DOGE bootstrap | Block 6,160,000 | `--doge-header-checkpoint HEIGHT:HASH` |
 | Startup mode | Wait for peers (persist=true) | `--genesis` or `--startup-mode auto` |
@@ -865,7 +904,7 @@ Running `c2pool` with no arguments is equivalent to:
 
 ### Testnet overrides
 
-On `--testnet`, mainnet SPV checkpoints are automatically cleared (testnet
+On `--testnet`, mainnet header checkpoints are automatically cleared (testnet
 uses a different chain). Ports shift to testnet defaults (P2P 19326,
 stratum 19327).
 
@@ -895,12 +934,12 @@ shares before opening stratum. This matches p2pool's `PERSIST=True` behavior.
 
 ## Merged mining
 
-LTC and DOGE have built-in embedded SPV nodes (enabled by default).
+LTC and DOGE have built-in embedded nodes (enabled by default).
 Other chains need their daemon running externally.
 
 | Coin | chain_id | Backend | `--merged` example |
 |------|----------|---------|---------------------|
-| DOGE | 98 | **Embedded SPV** | auto-configured |
+| DOGE | 98 | **Embedded node** | auto-configured |
 | PEP | 63 | External | `PEP:63:127.0.0.1:29377:user:pass` |
 | BELLS | 16 | External | `BELLS:16:127.0.0.1:19918:user:pass` |
 | LKY | 8211 | External | `LKY:8211:127.0.0.1:9916:user:pass` |
@@ -1318,10 +1357,10 @@ legacy YAML key set.
 | `--solo` | `solo` | false | Solo pool (no sharechain) |
 | `--custodial` | `custodial` | false | Custodial pool (single-address coinbase) |
 | `--sharechain` | `sharechain` | false | P2P node only (no mining) |
-| `--standalone` | -- | false | Legacy solo (RPC daemon, no embedded SPV) |
-| `--embedded-ltc` | `embedded_ltc` | **true** | Embedded LTC SPV node |
+| `--standalone` | -- | false | Legacy solo (RPC daemon, no embedded node) |
+| `--embedded-ltc` | `embedded_ltc` | **true** | Embedded LTC template node |
 | `--no-embedded-ltc` | | | Disable embedded LTC, use RPC daemon |
-| `--embedded-doge` | `embedded_doge` | **true** | Embedded DOGE SPV for merged mining |
+| `--embedded-doge` | `embedded_doge` | **true** | Embedded DOGE template node for merged mining |
 | `--no-embedded-doge` | | | Disable embedded DOGE: no DOGE P2P connection or DNS seed lookup, also when a `--merged DOGE:...` RPC spec is given (DOGE is then mined over that RPC only) |
 | `--net` | -- | litecoin | LTC-binary chain selector (`--net CHAIN`; alias `--blockchain`). Not the way to run DGB/BTC/BCH/DASH pools — those are separate binaries |
 | `--testnet` | `testnet` | false | Enable testnet mode |
@@ -1341,8 +1380,8 @@ legacy YAML key set.
 | `--startup-mode` | `startup_mode` | **wait** | Bootstrap: `wait`, `genesis`, `auto` |
 | `--genesis` | | | Shortcut for `--startup-mode genesis` |
 | `--wait-for-peers` | | | Shortcut for `--startup-mode wait` |
-| `--header-checkpoint` | `header_checkpoint` | mainnet default | LTC SPV starting point (`HEIGHT:HASH`) |
-| `--doge-header-checkpoint` | `doge_header_checkpoint` | mainnet default | DOGE SPV starting point |
+| `--header-checkpoint` | `header_checkpoint` | mainnet default | LTC header-chain starting point (`HEIGHT:HASH`) |
+| `--doge-header-checkpoint` | `doge_header_checkpoint` | mainnet default | DOGE header-chain starting point |
 | `--p2pool-port` | `port` | 9326 | P2P sharechain port |
 | `-w` / `--worker-port` | `stratum_port` | 9327 | Stratum mining port |
 | `--web-port` | `web_port` | 8080 | HTTP API / dashboard port |
@@ -1384,8 +1423,9 @@ legacy YAML key set.
 | -- | `address_explorer_prefix` | Blockchair | Custom address explorer URL prefix |
 | -- | `block_explorer_prefix` | Blockchair | Custom block explorer URL prefix |
 | -- | `tx_explorer_prefix` | Blockchair | Custom tx explorer URL prefix |
-| -- | `explorer` | false | Enable lite block explorer (stores recent blocks + REST API) |
-| -- | `explorer_url` | -- | Explorer URL injected into dashboard nav (e.g. `http://localhost:9090`) |
+| `--explorer` / `--no-explorer` | `explorer` | true | Lite block explorer: `/api/explorer` (direct local requests only) + recent-block store (`explorer: false` or `--no-explorer` turns it off; the command line wins); TOML `web.explorer` |
+| -- | `explorer_host` | 127.0.0.1 | `start.sh` / `start.bat`: the address `explorer.py` binds for c2pool-ltc (`0.0.0.0` = every interface). While it is `127.x`, `localhost` or `::1`, the dashboard shows its Explorer link to a visitor on the node's host only |
+| -- | `explorer_url` | -- | Explorer URL injected into dashboard nav (e.g. `http://localhost:9090`); set, it is shown to every visitor |
 | -- | `explorer_depth_ltc` | 288 | LTC blocks to keep in explorer store |
 | -- | `explorer_depth_doge` | 1440 | DOGE blocks to keep in explorer store |
 | `--coinbase-text` | `coinbase_text` | see below | Custom coinbase scriptSig text |
@@ -1421,7 +1461,7 @@ Common conventions:
 
 | Binary | Sharechain P2P | Stratum | Web dashboard | Coin P2P (embedded) |
 |--------|---------------:|--------:|--------------:|--------------------:|
-| `c2pool-ltc` | 9326 (`--p2pool-port`) | 9327 (`-w`) | 8080 (`--web-port`) | embedded LTC + DOGE SPV (DNS seeds) |
+| `c2pool-ltc` | 9326 (`--p2pool-port`) | 9327 (`-w`) | 8080 (`--web-port`) | embedded LTC + DOGE template nodes (DNS seeds) |
 | `c2pool-btc` | 9333 (`--sharechain-port`) | off (`--stratum`) | off (`--http`) | 8333 (`--coin-p2p-discover`) |
 | `c2pool-dgb` | 5024 (`--sharechain-port`) | off (`--stratum`) | off (`--http`) | 12024 (`--coin-p2p-discover` / `--coin-daemon`) |
 | `c2pool-bch` | 9349 (fixed) | off (`--stratum`) | off (`--http`) | 8333 (`--peer`, or seed ladder when `--peer` port is 0) |
@@ -1504,7 +1544,8 @@ Only the daemonless trust anchor applies to a daemonless node — see
 | `--embedded-asn-diversity[=false]` | off | Require the racing set to span ≥2 ASNs. |
 | `--embedded-peer-latency-score[=false]` | off | Latency tie-breaker inside the eligible peer set. |
 | `--embedded-proactive-rotate` | off | Low-rate proactive coin-peer rotation (default is stall-only). |
-| `--embedded-compact-blocks[=false]` | on | BIP 152 compact-block receive: a new tip body is asked for as `getdata(MSG_CMPCT_BLOCK)` and rebuilt from the mempool. `=false` fetches every body whole. |
+| `--embedded-compact-blocks[=false]` | on | BIP 152 compact-block receive: a new tip body is asked for as `getdata(MSG_CMPCT_BLOCK)` and rebuilt from the mempool. `=false` fetches every body whole and also turns `--embedded-compact-announce` off. |
+| `--embedded-compact-announce[=false]` | on | BIP 152 announce of blocks this node finds: `sendcmpct(0,1)` at verack; every found block goes as the full block to every peer, and when its parent is this node's best block it first goes, once per height and after a local rebuild check, as `cmpctblock` to peers that sent `sendcmpct(1,1)`; `getblocktxn` is answered only for the last announced block, only to a peer that block was sent to as a compact block, and at most once per peer and block. `=false` sends no `sendcmpct` and no `cmpctblock`. |
 
 **Embedded serving levers** (all daemonless-default ON, `=false` opts out;
 dashd-attached default OFF)
@@ -1572,7 +1613,7 @@ dashd-attached default OFF)
 | `--dashboard-dir PATH` | `web-static` | Static dashboard root. |
 | `--analytics-id ID` | off | GA4 page views after the visitor accepts the consent bar, addresses and query strings stripped ([Google Analytics tag](#google-analytics-tag)); settings key `web.analytics_id`. |
 | `--external-ip ADDR` (aliases `--stratum-advertise`, `--public-host`) | auto-detect | Miner-facing host shown in the dashboard Stratum URL (NAT). |
-| `--explorer` / `--no-explorer` | on | Loopback-only `/api/explorer` surface + raw-block retention. |
+| `--explorer` / `--no-explorer` | on | `/api/explorer` surface (direct local requests only) + raw-block retention. |
 | `--give-author PCT` (alias `--dev-donation`) | 0.1 | Author donation percent. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent. |
 | `--node-owner-address ADDR` | — | Fee destination. |
@@ -1666,7 +1707,8 @@ destination.
 | `--give-author PCT` (alias `--dev-donation`) | 0.1 | Author donation percent. |
 | `--merged SYMBOL:CHAIN_ID[:HOST:PORT:USER:PASS[:P2P_PORT]]` (repeatable) | — | Embedded DOGE aux backend (`-DAUX_DOGE` build; DOGE chain_id 98, P2P 22556). |
 | `--doge-p2p-address HOST`, `--doge-p2p-port PORT`, `--embedded-doge` | — | DOGE peer overrides; `--embedded-doge` forces the embedded path. |
-| `--embedded-serve-mempool-txs[=true\|=false]` | posture default | Arm / opt out of the embedded UTXO fee-proof lane. CLI wins over the settings file. |
+| `--embedded-serve-mempool-txs[=true\|=false]` | on | Arm / opt out of the embedded UTXO fee-proof lane (S1): a fee-bearing advisory template. It does not put mempool txs in the stratum jobs. CLI wins over the settings file. |
+| `--embedded-serve-mempool-body[=true\|=false]` | off | S2: the stratum jobs carry the fee-proven mempool body (settings key `embedded.serve_mempool_body`). Needs the fee-proof lane; only an explicit `true` arms it. No tx is served until the announce quorum is wired (every tx is refused). CLI wins over the settings file. |
 
 ### c2pool-bch — Bitcoin Cash (SHA256d)
 
@@ -1737,7 +1779,7 @@ cd /opt/c2pool-bip110 && ./c2pool-bip110 --run --coin-p2p-discover \
 | `--serve-mempool-txs` / `--no-serve-mempool-txs` | on | Include real network txs in served templates (M3 good-citizen); the `--no-` form is the coinbase-only escape hatch. |
 | `--bip110-sharechain` | off | Arm the M3 sharechain mint on `:9337` and dial the federation sharechain. First outbound is irreversible (params-freeze checkpoint). Absent → M2 header-follower only. |
 | `--sharechain-addnode HOST:PORT` (repeatable) | beacon list | Override the default sharechain bootstrap beacons. |
-| `--explorer` / `--no-explorer` | on | Loopback-only `/api/explorer` + raw-block retention. |
+| `--explorer` / `--no-explorer` | on | `/api/explorer` (direct local requests only) + raw-block retention. |
 | `--node-owner-address ADDR` (alias `--donation`) | — | Node-owner fee destination and subsidy fallback when a miner's username has no resolvable address. |
 | `--give-author PCT` (alias `--dev-donation`) | 0.1 (catalog `money.give_author_pct`) | Author donation percent. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent. |
@@ -1868,9 +1910,9 @@ curl -s https://bch.voidbind.com/recent_blocks -o bch-blocks.json
 | `/current_merged_payouts` | Current merged mining payouts |
 | `/recent_merged_blocks` | Recent merged-mined blocks |
 | `/broadcaster_status` | Parent chain broadcaster status |
-| `/api/explorer/getblockchaininfo` | Chain info (loopback-only, requires `explorer: true`) |
-| `/api/explorer/getblockhash` | Block hash by height (loopback-only) |
-| `/api/explorer/getblock` | Full block JSON by hash or height (loopback-only) |
+| `/api/explorer/getblockchaininfo` | Chain info (direct local requests only; off with `explorer: false` / `--no-explorer`) |
+| `/api/explorer/getblockhash` | Block hash by height (direct local requests only) |
+| `/api/explorer/getblock` | Full block JSON by hash or height (direct local requests only) |
 
 See [docs/DASHBOARD_INTEGRATION.md](docs/DASHBOARD_INTEGRATION.md) for the
 complete REST API reference and dashboard/explorer integration guide (and
@@ -1885,9 +1927,11 @@ xdg-open http://localhost:8080/
 **Lite block explorer** — bundled Python app in `explorer/` for browsing recent blocks:
 
 ```yaml
-# Enable in config to store blocks + serve REST API
-explorer: true
+# On by default (stores recent blocks + serves the REST API); "explorer: false" turns it off
+# (without a YAML config: web.explorer = false in the TOML settings file)
 explorer_url: "http://localhost:9090"
+# start.sh / start.bat bind explorer.py to 127.0.0.1; name another address to open it
+# explorer_host: 0.0.0.0
 ```
 
 ```bash
@@ -2020,8 +2064,8 @@ cd build && ctest --output-on-failure -j$(nproc)
 | Daemonless per-coin nodes (BTC, BCH) | Running — public voidbind nodes with no coin daemon on the serve path |
 | DASH (`c2pool-dash`) | Production on mainnet, daemonless by default (embedded coin state; `--coin-rpc` optional fallback) |
 | Merged mining | DOGE in production (embedded); PEP, LKY, SHIC through external daemons, not production-tested; BELLS, JKC (segwit) not supported yet |
-| Embedded LTC SPV node | Working |
-| Embedded DOGE SPV node | Working |
+| Embedded LTC node | Working |
+| Embedded DOGE node | Working |
 | Embedded BIP-110 daemonless pool (BLAKE2b fork) | Experimental (live on bip110.voidbind.com; fork-follow + Stratum mining + reward-safe mempool-serving on `master` #1439) |
 | Coin daemon RPC/P2P | Hardened |
 | Stratum mining server | Working |
