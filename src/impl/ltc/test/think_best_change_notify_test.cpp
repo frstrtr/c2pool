@@ -43,6 +43,16 @@
 //     by a think: the clean's IO phase re-pushes the head walk
 //     (readvertise_best_share) to a connected peer, here a real loopback
 //     socket. RED before: nothing reached the peer.
+//   - Peers before miners: on a best change the head walk is on the peer's
+//     socket before the work refresh runs, in the think and in the clean IO
+//     phase (the oracle's watcher order: the P2P broadcast is registered at
+//     P2P start, p2pool node.py:240 / main.py:376, ahead of the
+//     WorkerBridge's new_work_event trigger, work.py:1099 / main.py:523).
+//     The refresh callback reads the peer's socket: RED before, it ran first
+//     and the peer had nothing. (The head walk is the first packet on an
+//     idle socket here; behind a queued packet it is queued, not yet sent.)
+//   - The push is advertise-only: when it throws (a throwing clock seam),
+//     the work refresh after it still runs.
 //
 // Folded into the EXISTING allowlisted `share_test` target (the #769 trap).
 // ---------------------------------------------------------------------------
@@ -124,6 +134,16 @@ struct ThinkNode : public ltc::NodeImpl
     using ltc::NodeImpl::m_think_watchdog_fired;
     using ltc::NodeImpl::m_think_deadline_ns;
     using ltc::NodeImpl::m_peers;
+
+    /// While set, the clock seam throws: readvertise_best_share() reads it
+    /// before its send loop, so the push to the peers throws.
+    std::atomic<bool> clock_throws{false};
+    std::chrono::steady_clock::time_point reject_mark_now() const override
+    {
+        if (clock_throws.load())
+            throw std::runtime_error("clock seam");
+        return ltc::NodeImpl::reject_mark_now();
+    }
 
     /// A verified share on `prev` (the caller holds the tracker lock, or no
     /// cycle is running).
@@ -870,4 +890,66 @@ TEST(LtcThinkBestChangeNotify, RunThinkMoveReadvertisesTheNewBest)
     EXPECT_EQ(f.node->best_locked(), tip);
     EXPECT_EQ(f.notified.load(), 1);
     EXPECT_TRUE(carries_shares(f.wire()));
+}
+
+// Peers before miners. The refresh callback reads what the peer holds at
+// the moment the miners' work is rebuilt: the head walk must be there.
+TEST(LtcThinkBestChangeNotify, RunThinkPushesTheNewBestBeforeTheWorkRefresh)
+{
+    QuietLog quiet;
+    PeerFixture f;
+    const uint256 tip = f.node->build_trunk(12);
+    f.node->m_best_share_hash = H(11);
+    std::string at_refresh;
+    f.node->set_on_best_share_changed([&] {
+        f.notified.fetch_add(1);
+        at_refresh = f.wire();
+    });
+
+    f.node->run_think();
+    ASSERT_TRUE(settle(*f.node, f.ioc));
+    EXPECT_EQ(f.node->best_locked(), tip);
+    EXPECT_EQ(f.notified.load(), 1);
+    EXPECT_TRUE(carries_shares(at_refresh))
+        << "run_think's IO phase must push the new best share to the peers before "
+           "the work refresh runs (the peer had nothing when the miners' work was rebuilt)";
+}
+
+// The push to the peers is advertise-only: when it throws, the work refresh
+// after it still runs.
+TEST(LtcThinkBestChangeNotify, CleanPushThatThrowsStillRunsTheWorkRefresh)
+{
+    QuietLog quiet;
+    PeerFixture f;
+    const uint256 tip = f.node->build_trunk(12);
+    f.node->m_best_share_hash = H(11);
+    f.node->clock_throws = true;
+
+    f.node->clean_tracker();
+    ASSERT_TRUE(settle(*f.node, f.ioc));
+    EXPECT_EQ(f.node->best_locked(), tip);
+    EXPECT_EQ(f.notified.load(), 1)
+        << "the work refresh runs although the push to the peers threw";
+    EXPECT_FALSE(carries_shares(f.wire()));
+}
+
+TEST(LtcThinkBestChangeNotify, CleanPushesTheNewBestBeforeTheWorkRefresh)
+{
+    QuietLog quiet;
+    PeerFixture f;
+    const uint256 tip = f.node->build_trunk(12);
+    f.node->m_best_share_hash = H(11);
+    std::string at_refresh;
+    f.node->set_on_best_share_changed([&] {
+        f.notified.fetch_add(1);
+        at_refresh = f.wire();
+    });
+
+    f.node->clean_tracker();
+    ASSERT_TRUE(settle(*f.node, f.ioc));
+    EXPECT_EQ(f.node->best_locked(), tip);
+    EXPECT_EQ(f.notified.load(), 1);
+    EXPECT_TRUE(carries_shares(at_refresh))
+        << "clean_tracker's IO phase must push the new best share to the peers before "
+           "the work refresh runs (the peer had nothing when the miners' work was rebuilt)";
 }

@@ -362,7 +362,7 @@ TEST(DashRatchetCrossing, SuccessorGateIsWeightedNotFlatCount) {
 namespace {
 const NetService SELF{};                         // locally minted (default, localhost:0)
 const NetService SELF_ZERO{"0.0.0.0", 0};        // the other local marker
-const NetService RESTORED{"database", 0};        // loaded from LevelDB (node.cpp)
+const NetService RESTORED{"database", 0};        // loaded from the share store (node.cpp)
 const NetService PEER_A{"10.0.0.1", 8999};
 const NetService PEER_A_NEW_PORT{"10.0.0.1", 51234};  // PEER_A after a reconnect
 const NetService PEER_B{"10.0.0.2", 8999};
@@ -376,15 +376,30 @@ std::vector<dash::VoteOrigin> yes_window(int n, const NetService& from) {
 TEST(DashRatchetDistinctOrigin, SelfMarkersCollapseToOneOrigin) {
     EXPECT_TRUE(dash::is_self_origin(SELF));
     EXPECT_TRUE(dash::is_self_origin(SELF_ZERO));
-    EXPECT_TRUE(dash::is_self_origin(RESTORED));
     EXPECT_FALSE(dash::is_self_origin(PEER_A));
     EXPECT_FALSE(dash::is_self_origin(PEER_A_NEW_PORT));
     auto w = yes_window(5, SELF);
     auto z = yes_window(5, SELF_ZERO);
-    auto r = yes_window(5, RESTORED);
     w.insert(w.end(), z.begin(), z.end());
-    w.insert(w.end(), r.begin(), r.end());
     EXPECT_EQ(dash::count_distinct_yes_origins(w, 36), 1);
+}
+
+// The restored marker is the loader's one value, and it is neither self nor a
+// peer.
+TEST(DashRatchetDistinctOrigin, RestoredMarkerIsNeitherSelfNorPeer) {
+    EXPECT_EQ(dash::restored_share_origin(), RESTORED);
+    EXPECT_TRUE(dash::is_restored_origin(RESTORED));
+    EXPECT_FALSE(dash::is_self_origin(RESTORED));
+    EXPECT_FALSE(dash::is_restored_origin(SELF));
+    EXPECT_FALSE(dash::is_restored_origin(SELF_ZERO));
+    EXPECT_FALSE(dash::is_restored_origin(PEER_A));
+    // Same host string on a real port: a peer, not the marker.
+    EXPECT_FALSE(dash::is_restored_origin(NetService{"database", 8999}));
+}
+
+// A window restored from the store alone has no origin at all.
+TEST(DashRatchetDistinctOrigin, RestoredOnlyWindowHasNoOrigin) {
+    EXPECT_EQ(dash::count_distinct_yes_origins(yes_window(CL / 10, RESTORED), 36), 0);
 }
 
 TEST(DashRatchetDistinctOrigin, OnlyYesVotesCount) {
@@ -401,9 +416,10 @@ TEST(DashRatchetDistinctOrigin, OnlyYesVotesCount) {
 }
 
 // RESTART: a node alone on its chain restarts. The older part of the window was
-// restored from LevelDB (peer_addr "database":0), the newer part minted since.
-// Both parts are this node: exactly ONE origin, and the floor does not lift.
-TEST(DashRatchetDistinctOrigin, RestoredSharesCountAsSelf) {
+// restored from the share store (peer_addr "database":0), the newer part minted
+// since. The restored part adds no origin; the new mints are self: ONE origin,
+// and the floor does not lift.
+TEST(DashRatchetDistinctOrigin, RestoredSharesPlusOwnMintsAreOneOrigin) {
     auto window = yes_window(CL / 20, RESTORED);
     auto minted = yes_window(CL / 20, SELF);
     window.insert(window.end(), minted.begin(), minted.end());
@@ -414,11 +430,42 @@ TEST(DashRatchetDistinctOrigin, RestoredSharesCountAsSelf) {
     EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, w, 36, COLD, TARGET, origins), COLD);
 }
 
-// COMPANION: the same restarted node with one real peer voting YES still lifts.
-TEST(DashRatchetDistinctOrigin, RestoredSharesPlusOnePeerLift) {
+// RESTART of a node that does not vote YES itself: every YES-vote in its window
+// came from ONE peer. The older part is the restored copy of that peer's shares,
+// the newer part the same peer's new shares. One author: ONE origin, the floor
+// does not lift (the store keeps no origin, so the restored part is not self).
+TEST(DashRatchetDistinctOrigin, RestoredSharesPlusSamePeerDoNotLift) {
     auto window = yes_window(CL / 20, RESTORED);
     auto other  = yes_window(CL / 20, PEER_A);
     window.insert(window.end(), other.begin(), other.end());
+    auto w = std::map<uint64_t, uint288>{{36, u(100)}};
+    const int origins = dash::count_distinct_yes_origins(window, 36);
+    EXPECT_EQ(origins, 1);
+    EXPECT_EQ(dash::ratchet_min_protocol_version(w, 36, COLD, TARGET), TARGET);  // weight alone would
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, w, 36, COLD, TARGET, origins), COLD);
+}
+
+// COMPANION: after a restart, a fresh mint (self) and one peer still lift; the
+// restored part neither helps nor blocks.
+TEST(DashRatchetDistinctOrigin, RestoredSharesPlusSelfPlusOnePeerLift) {
+    auto window = yes_window(CL / 20, RESTORED);
+    auto minted = yes_window(1, SELF);
+    auto other  = yes_window(CL / 20, PEER_A);
+    window.insert(window.end(), minted.begin(), minted.end());
+    window.insert(window.end(), other.begin(), other.end());
+    auto w = std::map<uint64_t, uint288>{{36, u(100)}};
+    const int origins = dash::count_distinct_yes_origins(window, 36);
+    EXPECT_EQ(origins, 2);
+    EXPECT_EQ(dash::apply_min_protocol_ratchet_decision(CL, CL, w, 36, COLD, TARGET, origins), TARGET);
+}
+
+// COMPANION: two peers behind a restored part also lift.
+TEST(DashRatchetDistinctOrigin, RestoredSharesPlusTwoPeersLift) {
+    auto window = yes_window(CL / 20, RESTORED);
+    auto a = yes_window(CL / 40, PEER_A);
+    auto b = yes_window(CL / 40, PEER_B);
+    window.insert(window.end(), a.begin(), a.end());
+    window.insert(window.end(), b.begin(), b.end());
     auto w = std::map<uint64_t, uint288>{{36, u(100)}};
     const int origins = dash::count_distinct_yes_origins(window, 36);
     EXPECT_EQ(origins, 2);

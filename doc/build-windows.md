@@ -68,6 +68,7 @@ cd secp256k1
 cmake -B build -G "Visual Studio 17 2022" -A x64 ^
     -DCMAKE_BUILD_TYPE=Release ^
     -DCMAKE_INSTALL_PREFIX=C:\secp256k1 ^
+    -DSECP256K1_ENABLE_MODULE_RECOVERY=ON ^
     -DSECP256K1_BUILD_TESTS=OFF ^
     -DSECP256K1_BUILD_EXHAUSTIVE_TESTS=OFF ^
     -DSECP256K1_BUILD_BENCHMARK=OFF ^
@@ -75,6 +76,9 @@ cmake -B build -G "Visual Studio 17 2022" -A x64 ^
 cmake --build build --config Release
 cmake --install build --config Release
 ```
+
+`SECP256K1_ENABLE_MODULE_RECOVERY=ON` is required: upstream leaves the recovery
+module off by default, and c2pool does not build without it.
 
 ### Build c2pool
 
