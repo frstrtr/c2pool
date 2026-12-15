@@ -490,7 +490,8 @@ int run_coin_peer_pool_p2p_kat()
         const auto ra = src.find("fh.reanchor = [&utxo_cache, &mempool, &utxo_consistent]() -> bool {");
         CHECK(near_after(src, ra, "if (!utxo_cache.reanchor())", 200),
               "[F] the re-anchor wipes the view (UTXOViewCache::reanchor)");
-        CHECK(has(src, "coin_pool->fetch_bodies(ids);"), "[F] the follower's bodies come through the pool");
+        CHECK(has(src, "coin_pool->fetch_bodies(ids, bip110::coin::serves_all_blocks);"),
+              "[F] the follower's bodies come through the pool, from NODE_NETWORK peers only");
         const auto connect_fn = src.find("auto utxo_connect_block = [utxo_follower](const bip110::coin::BlockType& block) {");
         CHECK(near_after(src, connect_fn, "utxo_follower->on_body(block);", 200),
               "[F] a body goes to the follower (connect, else keep)");

@@ -7,6 +7,8 @@
 #include "stratum_username.hpp"  // pure login-field parsers
 #include "merged_chain_addr.hpp"  // merged chains' address versions (SSOT: aux_chain_params)
 #include "known_key_payout.hpp"   // payouts whose private key is public (login policy)
+#include "segwit_login.hpp"       // the segwit checksum / version rule at the door (login policy)
+#include "log_text.hpp"           // miner-supplied strings stay on one log line
 
 #include <core/hash.hpp>
 #include <core/target_utils.hpp>
@@ -302,6 +304,18 @@ size_t StratumServer::get_http_handoff_keys() const
 }
 
 namespace {
+// A C0 control byte (0x00..0x1f) or DEL (0x7f): never part of an address, a
+// worker name, a job id this server issued or a hex field.
+bool has_control_byte(const std::string& s)
+{
+    for (const char ch : s) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (c < 0x20 || c == 0x7f)
+            return true;
+    }
+    return false;
+}
+
 // Printable ASCII only, at most `max` bytes.
 std::string printable(const std::string& in, std::size_t max)
 {
@@ -1621,7 +1635,7 @@ void StratumSession::process_message(std::size_t bytes_read)
             line.pop_back();  // Remove \r if present
         }
         
-        LOG_TRACE << "[Stratum] Received: " << line;
+        LOG_TRACE << "[Stratum] Received: " << core::log_text(line, kMaxStratumLineBytes);
         
         auto request = nlohmann::json::parse(line);
         std::string method = request.value("method", "");
@@ -1675,7 +1689,7 @@ void StratumSession::process_message(std::size_t bytes_read)
         }
         
     } catch (const std::exception& e) {
-        LOG_ERROR << "Error processing Stratum message: " << e.what();
+        LOG_ERROR << "Error processing Stratum message: " << core::log_text(e.what(), 1024);
         send_error(-2, "Invalid JSON", nlohmann::json{});
     }
 }
@@ -1855,11 +1869,26 @@ nlohmann::json StratumSession::handle_subscribe(const nlohmann::json& params, co
 
 nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, const nlohmann::json& request_id)
 {
+    if (params.size() >= 1 && params[0].is_string()
+        && has_control_byte(params[0].get<std::string>())) {
+        // A login with a control byte is refused: it is logged here and by the
+        // work source on every lane, one line per record.
+        LOG_WARNING << "[Stratum] REJECTED mining.authorize: login "
+                    << core::log_text(params[0].get<std::string>())
+                    << " has a control byte";
+        authorized_ = false;
+        arm_handshake_timer_if_disarmed();
+        nlohmann::json response;
+        response["id"] = request_id;
+        response["result"] = false;
+        response["error"] = nlohmann::json::array({24, "Unauthorized: login has a control byte", nullptr});
+        return response;
+    }
     if (params.size() >= 1 && params[0].is_string()) {
         // Whether this connection already mined for an identity: a re-authorize
         // to another one (even an empty login) gets new work at once.
         const bool had_identity = !username_.empty() || !merged_addresses_.empty();
-        username_ = params[0];
+        username_ = params[0].get<std::string>();
         // The login key goes with the login: a re-authorize to a keyless login
         // (empty, P2WSH, P2TR) must not keep the previous login's key, which
         // its pseudoshares would be recorded under and its jobs sized by.
@@ -1991,6 +2020,25 @@ nlohmann::json StratumSession::handle_authorize(const nlohmann::json& params, co
             }
             if (!known_key.empty()) {
                 const std::string why = core::known_key_payout_refusal(known_key);
+                LOG_WARNING << "[Stratum] REJECTED mining.authorize: " << why;
+                authorized_ = false;
+                nlohmann::json response;
+                response["id"] = request_id;
+                response["result"] = false;
+                response["error"] = nlohmann::json::array({24, "Unauthorized: " + why, nullptr});
+                return response;
+            }
+        }
+
+        // ─── A segwit address against the BIP350 rule (core/segwit_login.hpp) ─
+        // The checksum constant is the witness version's, and the version is
+        // 0, or 1 with a 32-byte program. Refused on every lane, for the
+        // primary and every merged address.
+        {
+            std::string why = core::segwit_login_refusal(username_);
+            for (auto it = merged_addresses_.begin(); why.empty() && it != merged_addresses_.end(); ++it)
+                why = core::segwit_login_refusal(it->second);
+            if (!why.empty()) {
                 LOG_WARNING << "[Stratum] REJECTED mining.authorize: " << why;
                 authorized_ = false;
                 nlohmann::json response;
@@ -2322,7 +2370,7 @@ nlohmann::json StratumSession::handle_configure(const nlohmann::json& params, co
             try {
                 miner_mask = static_cast<uint32_t>(std::stoul(miner_mask_hex, nullptr, 16));
             } catch (...) {
-                LOG_WARNING << "[Stratum] Invalid version-rolling.mask from miner: " << miner_mask_hex;
+                LOG_WARNING << "[Stratum] Invalid version-rolling.mask from miner: " << core::log_text(miner_mask_hex);
                 miner_mask = 0;
             }
 
@@ -2554,6 +2602,22 @@ nlohmann::json StratumSession::handle_set_merged_addresses(const nlohmann::json&
         }
     }
 
+    // A segwit address against the BIP350 rule (core/segwit_login.hpp): the
+    // whole request is refused and nothing in it is stored.
+    for (auto& [key, val] : params[0].items()) {
+        if (!val.is_string())
+            continue;
+        const std::string why = core::segwit_login_refusal(val.get<std::string>());
+        if (!why.empty()) {
+            LOG_WARNING << "[Stratum] REJECTED mining.set_merged_addresses: " << why;
+            nlohmann::json response;
+            response["id"] = request_id;
+            response["result"] = false;
+            response["error"] = nlohmann::json::array({24, "Unauthorized: " + why, nullptr});
+            return response;
+        }
+    }
+
     for (auto& [key, val] : params[0].items()) {
         if (val.is_string()) {
             try {
@@ -2563,7 +2627,7 @@ nlohmann::json StratumSession::handle_set_merged_addresses(const nlohmann::json&
                                                             addr).empty()) {
                     // Pays nothing (bad checksum, not an address): not stored,
                     // the chain keeps what it had.
-                    LOG_WARNING << "[Stratum] mining.set_merged_addresses: " << addr << " for chain_id="
+                    LOG_WARNING << "[Stratum] mining.set_merged_addresses: " << core::log_text(addr) << " for chain_id="
                                 << chain_id << " is not a valid address: ignored";
                     continue;
                 }
@@ -2647,6 +2711,25 @@ nlohmann::json StratumSession::handle_submit(const nlohmann::json& params, const
     std::string version_bits;
     if (params.size() >= 6 && params[5].is_string())
         version_bits = params[5].get<std::string>();
+
+    // A submit field with a control byte is refused (error 20): these fields
+    // are logged here and by the work source, and neither a job id this server
+    // issued nor a hex field has one.
+    if (has_control_byte(job_id) || has_control_byte(extranonce2) || has_control_byte(ntime)
+        || has_control_byte(nonce) || has_control_byte(version_bits)) {
+        ++rejected_shares_;
+        auto now_lg = std::chrono::steady_clock::now();
+        if (now_lg - last_badparams_log_ >= REJECT_LOG_INTERVAL) {
+            last_badparams_log_ = now_lg;
+            LOG_INFO << "[Stratum] REJECT control byte in submit fields user=" << username_
+                     << " job=" << core::log_text(job_id, 64);
+        }
+        nlohmann::json response;
+        response["id"] = request_id;
+        response["result"] = false;
+        response["error"] = nlohmann::json::array({20, "Invalid parameters", nullptr});
+        return response;
+    }
 
     // With duplicate submits refused, one header must have one spelling: the
     // coin parsers are lenient ("1", "0x1", "00000001zz" and 300 leading

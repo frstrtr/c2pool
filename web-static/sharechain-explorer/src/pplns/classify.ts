@@ -4,6 +4,7 @@
 
 import type {
   PplnsMiner,
+  PplnsSnapshot,
   VersionBadgeConfig,
   CoinPplnsDescriptor,
 } from './types.js';
@@ -43,32 +44,39 @@ export const LTC_COIN_PPLNS_DESCRIPTOR: CoinPplnsDescriptor = {
 };
 
 // ── Dash family ──────────────────────────────────────────────────────
-// c2pool-dash uses share v16 as its current tip (reference_dash_implementation.md
-// + p2pool-dash protocol v1700). No signalling boundary is active in the
-// Dash family right now — there's no pending version upgrade like the LTC
-// V35→V36 transition — so the classifier reduces to two states: current
-// (v16+) vs stale (anything below). If/when the next boundary lands, extend
-// the palette with a 'v16-to-vXX' signaling key and update classify().
+// DASH's share version is the network's: V16 on the p2pool-dash network,
+// V36 on the v36 network (impl/dash/share_check.hpp: the chain admits the
+// one type CoinParams::current_share_version names). No signalling
+// boundary is active, so the badges are two states named after the live
+// version: current (>= live) and below it. The live version is the one the
+// node reports for the snapshot's miners (coinForSnapshot); V16 until one
+// is reported. Same labels as dashboard.html liveShareVersionDescriptor.
 
-export const DASH_VERSION_BADGES: VersionBadgeConfig = {
-  palette: Object.freeze({
-    v16:     { label: 'V16',      color: '#66bb6a', severity: 'ok' },
-    stale:   { label: 'STALE',    color: '#ff6b6b', severity: 'warn' },
-    unknown: { label: '?',        color: '#555577', severity: 'muted' },
-  }),
-  classify(miner: Pick<PplnsMiner, 'version' | 'desiredVersion'>): string {
-    const v = miner.version;
-    if (typeof v !== 'number') return 'unknown';
-    if (v >= 16) return 'v16';
-    return 'stale';
-  },
-};
+/** Badges named after the live share version `live`. Keys do not depend
+ *  on `live`, so a version filter survives a relabel. */
+export function liveVersionBadges(live: number): VersionBadgeConfig {
+  return {
+    palette: Object.freeze({
+      current: { label: `V${live}`,       color: '#66bb6a', severity: 'ok' },
+      stale:   { label: `BELOW V${live}`, color: '#ff6b6b', severity: 'warn' },
+      unknown: { label: '?',              color: '#555577', severity: 'muted' },
+    }),
+    classify(miner: Pick<PplnsMiner, 'version' | 'desiredVersion'>): string {
+      const v = miner.version;
+      if (typeof v !== 'number') return 'unknown';
+      return v >= live ? 'current' : 'stale';
+    },
+  };
+}
+
+export const DASH_VERSION_BADGES: VersionBadgeConfig = liveVersionBadges(16);
 
 export const DASH_COIN_PPLNS_DESCRIPTOR: CoinPplnsDescriptor = {
   // Dash is solo-merged or stand-alone; no auxiliary chains feed back
   // into its PPLNS payouts under c2pool-dash.
   mergedChains: [],
   versionBadges: DASH_VERSION_BADGES,
+  liveVersionBadges,
   formatHashrate: formatHashrate,
   addressExplorer: 'https://blockchair.com/dash/address/',
 };
@@ -146,6 +154,34 @@ export const GENERIC_COIN_PPLNS_DESCRIPTOR: CoinPplnsDescriptor = {
   versionBadges: STANDALONE_VERSION_BADGES,
   formatHashrate: formatHashrate,
 };
+
+/** The share version the node reports for a snapshot: the highest
+ *  `version` any miner carries. Undefined when none carries one. */
+export function reportedShareVersion(
+  snapshot: Pick<PplnsSnapshot, 'miners'> | null | undefined,
+): number | undefined {
+  let live: number | undefined;
+  for (const m of snapshot?.miners ?? []) {
+    const v = m.version;
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0 && (live === undefined || v > live)) {
+      live = v;
+    }
+  }
+  return live;
+}
+
+/** The descriptor a snapshot renders with: a coin whose badges follow the
+ *  live share version (DASH) gets them named after the version the node
+ *  reports; every other descriptor is returned unchanged. */
+export function coinForSnapshot(
+  coin: CoinPplnsDescriptor,
+  snapshot: Pick<PplnsSnapshot, 'miners'> | null | undefined,
+): CoinPplnsDescriptor {
+  if (coin.liveVersionBadges === undefined) return coin;
+  const live = reportedShareVersion(snapshot);
+  if (live === undefined) return coin;
+  return { ...coin, versionBadges: coin.liveVersionBadges(live) };
+}
 
 /** Default hashrate formatter: pick unit so the mantissa is ∈ [1,1000).
  *  Caps at P (petahash). Returns "0" for non-positive input. */

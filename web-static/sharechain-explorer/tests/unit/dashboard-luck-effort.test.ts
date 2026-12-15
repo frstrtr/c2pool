@@ -1,6 +1,6 @@
 // The inline dashboard's block pace (dashboard.html, the c2pLuck block): the
 // effort of each /recent_blocks and /recent_merged_blocks row, its fast /
-// slow tag and the duplets. effort = time taken / expected time of the round
+// slow tag, the duplets and the back-to-back pairs. effort = time taken / expected time of the round
 // that ends at the block; under 1 the round was faster than expected. The
 // node serves it per row; an older node serves only time_to_find and
 // expected_time, and the effort is then their ratio, or unknown when either
@@ -22,12 +22,14 @@ interface Row {
   network_difficulty?: number; pool_hashrate_at_find?: number;
 }
 interface Duplet { with: string; withHeight: number; gap: number; prevEffort: number | null; kind: 'plain' | 'dry' | 'triple' }
+interface Seq { with: string; withHeight: number; gap: number | null }
 interface Pace {
   hash: string; chain: string; ts: number; height: number; offChain: boolean;
   effort: number | null; offEffort: number | null; luck: number | null; first: boolean; source: string | null; method: string | null;
   coverage: number | null; lowCoverage: boolean; covered: number | null; measured: boolean; gap: number | null; expected: number | null;
   gapFixed: boolean;
   tier: string; tag: string; prev: string | null; duplet: Duplet | null; dupletOpen: string | null;
+  seq: Seq | null; seqOpen: string | null;
 }
 interface Round {
   ts: number; effort: number; first: boolean; hash: string; height: number; gap: number | null;
@@ -47,6 +49,8 @@ interface Luck {
   c2pRoundTimes(b: Row, p: Pace | null): { actual: number; expected: number };
   c2pPaceTip(p: Pace): string;
   c2pDupletTip(p: Pace): string;
+  c2pBackToBackTip(p: Pace, period: number | null): string;
+  c2pPoolBlockShare(p: Pace, period: number | null): number | null;
   c2pEffortTip(p: Pace): string;
   c2pEffortCellTip(b: Row, p: Pace | null): string;
   c2pLowCoverage(method: string | null, coverage: number | null): boolean;
@@ -314,9 +318,76 @@ test('duplet: a fast block and the main-chain block before it', () => {
   assert.deepEqual(paceOf(set, 6).duplet, { with: 'h5', withHeight: 5, gap: 3 * H, prevEffort: 2.5, kind: 'dry' });
   assert.deepEqual([1, 2, 3, 4, 5, 6].map(h => paceOf(set, h).dupletOpen), [null, 'h3', 'h4', null, 'h6', null]);
   // The bracket down the first cell: a tick on the later and the earlier row.
-  assert.deepEqual([1, 2, 3, 4, 5, 6].map(h => L.c2pDupletEdgeClass(paceOf(set, h))),
+  // Heights 1-6 are also back-to-back, whose bracket comes first, so the
+  // duplet brackets are read on the same rounds two heights apart.
+  const spaced = L.c2pBlockPace(olderNode([row(1, 0), row(3, 10), row(5, 12), row(7, 12.5), row(9, 37.5), row(11, 40.5)]), 'DASH');
+  assert.deepEqual([1, 3, 5, 7, 9, 11].map(h => paceOf(spaced, h).seq), [null, null, null, null, null, null]);
+  assert.deepEqual([1, 3, 5, 7, 9, 11].map(h => L.c2pDupletEdgeClass(paceOf(spaced, h))),
                    [null, 'duplet-edge duplet-bottom', 'duplet-edge', 'duplet-edge duplet-top',
                     'duplet-edge duplet-bottom', 'duplet-edge duplet-top']);
+  assert.deepEqual([1, 2, 3, 4, 5, 6].map(h => L.c2pDupletEdgeClass(paceOf(set, h))),
+                   ['seq-edge seq-bottom', 'seq-edge', 'seq-edge', 'seq-edge', 'seq-edge', 'seq-edge seq-top']);
+});
+
+test('back-to-back: main-chain rows of one chain at heights N and N+1, whatever their effort', () => {
+  // efforts: 1st, 0.9 (no tag, no duplet), 0.05 (a duplet with 11, height 12 is not ours), 1.05
+  const set = L.c2pBlockPace(olderNode([row(10, 0), row(11, 9), row(13, 9.5), row(14, 20)]), 'DASH');
+  assert.deepEqual([10, 11, 13, 14].map(h => paceOf(set, h).tag), ['', '', '⚡⚡', '']);
+  assert.deepEqual(paceOf(set, 11).seq, { with: 'h10', withHeight: 10, gap: 9 * H });
+  assert.equal(paceOf(set, 11).duplet, null, 'back-to-back needs no fast block');
+  assert.equal(paceOf(set, 13).seq, null, 'height 12 is not in the ledger');
+  assert.equal(paceOf(set, 13).duplet!.with, 'h11');
+  assert.deepEqual(paceOf(set, 14).seq, { with: 'h13', withHeight: 13, gap: 10.5 * H });
+  assert.deepEqual([10, 11, 13, 14].map(h => paceOf(set, h).seqOpen), ['h11', null, 'h14', null]);
+  // Its bracket comes before a duplet's on the same row.
+  assert.deepEqual([10, 11, 13, 14].map(h => L.c2pDupletEdgeClass(paceOf(set, h))),
+                   ['seq-edge seq-bottom', 'seq-edge seq-top', 'seq-edge seq-bottom', 'seq-edge seq-top']);
+
+  // A row off the chain between them, or at N+1, makes no pair.
+  const off = L.c2pBlockPace([row(20, 0, { effort: 1, effort_method: 'first_block' }),
+                              row(21, 1, { status: 'orphaned', main_chain: false }),
+                              row(22, 2, { effort: 0.2, effort_method: 'integrated' }),
+                              row(31, 3, { status: 'stale', main_chain: false })], 'DASH');
+  assert.deepEqual([20, 21, 22, 31].map(h => [paceOf(off, h).seq, paceOf(off, h).seqOpen]),
+                   [[null, null], [null, null], [null, null], [null, null]]);
+  // Chains are never mixed.
+  const mixed = L.c2pBlockPace([row(40, 0, { chain: 'DASH' }), { ...row(41, 1, { chain: 'DOGE' }), hash: 'd41' }], 'DASH');
+  assert.deepEqual([mixed.byHash['h40']!.seqOpen, mixed.byHash['d41']!.seq], [null, null]);
+  // Three in a row: the middle row is in both pairs and has no tick.
+  const run = L.c2pBlockPace(olderNode([row(50, 0), row(51, 1), row(52, 2)]), 'DASH');
+  assert.deepEqual([50, 51, 52].map(h => L.c2pDupletEdgeClass(paceOf(run, h))),
+                   ['seq-edge seq-bottom', 'seq-edge', 'seq-edge seq-top']);
+});
+
+test('back-to-back field case: DASH #2587709 and #2587710, 226 s apart (2026-12-13)', () => {
+  const h9 = '000000000000001fd03eaf3550ba36dae6fd5f9fca68de37787a38fc067807c9';
+  const h10 = '00000000000000024e36f25cc6015255b5c8f1b1e9718bcc35610aa4132f8abf';
+  const rows: Row[] = [
+    { hash: h9, number: 2587709, height: 2587709, ts: 1797112690, chain: 'DASH', status: 'confirmed', main_chain: true,
+      effort: 0.6977854056723675, effort_method: 'integrated', time_to_find: 4701, expected_time: 6737.028263682645,
+      history_coverage: 1, prev_block_hash: '00000000000000072837d9708121a6b3d32e47bfca1c9cd3fdd23110ff2f4aa6' },
+    { hash: h10, number: 2587710, height: 2587710, ts: 1797112916, chain: 'DASH', status: 'confirmed', main_chain: true,
+      effort: 0.024685295539835214, effort_method: 'integrated', time_to_find: 226, expected_time: 9155.247893844282,
+      history_coverage: 1, prev_block_hash: h9 },
+  ];
+  const set = L.c2pBlockPace(rows, 'DASH');
+  const p = set.byHash[h10]!;
+  assert.deepEqual(p.seq, { with: h9, withHeight: 2587709, gap: 226 });
+  assert.equal(set.byHash[h9]!.seqOpen, h10);
+  assert.deepEqual([p.tag, p.duplet!.with, p.duplet!.kind], ['⚡⚡', h9, 'plain'], 'a duplet as well');
+  assert.equal(L.c2pDupletEdgeClass(p), 'seq-edge seq-top');
+  // The pool's share of the chain's blocks: 150 s / its 9155 s expected time.
+  assert.equal(L.c2pPoolBlockShare(p, 150)!.toFixed(4), (150 / 9155.247893844282).toFixed(4));
+  assert.equal(L.c2pPoolBlockShare(p, null), null);
+  const tip = L.c2pBackToBackTip(p, 150);
+  assert.equal(tip, 'Back-to-back: the pool found #2587709 and #2587710, with no other block between them (3m 46s apart). ' +
+                    'The pool finds the next block with a chance equal to its share of the network hashrate: about 1.6 % here, 1 in 61. ' +
+                    'It does not predict the next block.');
+  assert.equal(L.c2pBackToBackTip(p, null), 'Back-to-back: the pool found #2587709 and #2587710, with no other block between them ' +
+                    '(3m 46s apart). The pool finds the next block with a chance equal to its share of the network hashrate. ' +
+                    'It does not predict the next block.');
+  assert.equal(L.c2pBackToBackTip(set.byHash[h9]!, 150), '', 'the earlier row has no tip');
+  assert.doesNotMatch(tip, /streak|overdue|catch(es|ing)? up|hot|pattern|more likely|due/i);
 });
 
 test('duplets skip orphaned, stale, relayed and first rows', () => {
