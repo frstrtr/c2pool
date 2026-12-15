@@ -49,6 +49,10 @@ if(BUILD_TESTING)
             btclibs)
         add_test(NAME bch_${t} COMMAND bch_${t})
     endforeach()
+    # Seed lists per network (seed_tier_kat_test section 6): the pin reads
+    # the daemon's two seed callers.
+    target_compile_definitions(bch_seed_tier_kat_test PRIVATE
+        BCH_EMBEDDED_DAEMON_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/coin/embedded_daemon.hpp")
     # Cold-start catch-up KAT (backfill gates / cap / bucket, tip-follow lane,
     # best-chain-only fold, reorg rewind + record fallback) rides the allowlisted
     # bch_abla_block_feed_gap_test; its main() calls run_abla_catchup_kat_checks().
