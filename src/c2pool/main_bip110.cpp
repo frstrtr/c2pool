@@ -952,10 +952,12 @@ int run_embedded(bool coin_p2p_discover,
                            " from new blocks)";
             return true;
         };
-        // The bodies come through the coin peer pool (built below).
+        // The bodies come through the coin peer pool (built below), asked
+        // only of peers that serve every block (NODE_NETWORK): a catch-up
+        // body can be deeper than the 288 a NODE_NETWORK_LIMITED peer keeps.
         fh.fetch = [&coin_pool](const std::vector<uint256>& ids) {
             if (coin_pool)
-                coin_pool->fetch_bodies(ids);
+                coin_pool->fetch_bodies(ids, bip110::coin::serves_all_blocks);
         };
         // The best height the pooled peers reported (their version height):
         // the below-the-view deadline counts only while it is below the view.
@@ -1880,10 +1882,13 @@ int run_embedded(bool coin_p2p_discover,
         // card then shows 0.0.0.0:port). The operator-supplied --coin-externalip
         // (the reachable public IP of this host, e.g. 203.0.113.10) is the same
         // address the sharechain :9337 + coin-p2p :8333 listeners bind on; surface
-        // it. Auto-detect from peer echoes still fills it later when unset. LTC
-        // ref main_ltc.cpp:1778.
+        // it. LTC ref main_ltc.cpp:1778.
         if (!coin_externalip.empty())
             mi->set_external_ip(coin_externalip);
+        // Unset: the core public-IP probe (one lookup on a detached thread, as
+        // main_ltc / main_dash); a host name: its address. Off under --offline.
+        if (bip110::coin::plan_network({false, offline, 0, 0}).public_ip_probe)
+            mi->auto_detect_external_info();
         // Payout/owner address for the dashboard: powers the sharechain-window
         // "mine" highlight (my_address), the Node-Fee card's own-entitlement line
         // (/payout_addrs ∩ /current_merged_payouts) and the explorer's fee-share

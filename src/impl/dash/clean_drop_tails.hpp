@@ -70,6 +70,17 @@ inline int clean_drop_tails_effective_cap() {
         : kCleanDropTailsMaxPerPassCached;
 }
 
+/// The restart-reorg exemption clean_tracker passes to drop_tails: while the
+/// supersede hint is active, the tail whose key equals hint.target_segment_last
+/// keeps its children. get_tails() is keyed by each segment's missing parent,
+/// the value compute_supersede_hint stores (chain.get_last(target_head)), so the
+/// tail key is the segment id. The earlier check required
+/// chain.contains(tail_hash), which a missing parent never is, so it never
+/// fired (#2263; the LTC rule of #2242).
+inline bool supersede_exempts_tail(const SupersedeHint& hint, const uint256& tail_hash) {
+    return hint.active && tail_hash == hint.target_segment_last;
+}
+
 /// `exempt_tail(tail_hash)` -> true keeps that tail's children this pass (the
 /// restart-reorg challenger segment). `removed_out`, when given, receives the
 /// removed hashes in removal order (tests).

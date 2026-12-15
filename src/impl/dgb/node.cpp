@@ -2,6 +2,7 @@
 #include "node.hpp"
 #include <impl/dgb/network_plan.hpp>
 #include "known_txs_retention.hpp"  // dgb::all_txs_backable / partition_backable / broadcast_and_mark (F2/F3)
+#include "clean_drop_tails.hpp"  // dgb::drop_tails -- clean_tracker Step 3
 
 #include <core/reloaded_block_flag.hpp>   // core::restore_block_flag (a reloaded share keeps its block flag)
 #include <core/common.hpp>
@@ -17,6 +18,7 @@
 #include <impl/dgb/coin/binomial_conf_interval.hpp>
 #include <impl/dgb/coin/share_tx_relay_refs.hpp>  // SSOT: per-share new-tx-ref probe (#905)
 #include <impl/dgb/stored_share_filter.hpp>
+#include <impl/dgb/auto_ratchet_origin.hpp>  // dgb::restored_share_origin
 
 #include <algorithm>
 #include <filesystem>
@@ -1104,6 +1106,15 @@ void NodeImpl::apply_min_protocol_ratchet()
     // once the best share's VERSION holds >=95% of the work-weighted desired-version
     // tally. Runtime sibling of the 60% version-switch gate (share_check.hpp step 2),
     // reading the SAME window. MUST be called under exclusive m_tracker_mutex.
+    //
+    // No distinct-origin gate here (#920): the target is the current share
+    // version's own protocol floor (data.py:81, 3500), which the current
+    // release (3501) already meets, so the lift does not shut out a peer of
+    // the current version.
+    // If the target ever moves to the successor version's protocol number,
+    // the lift turns away the old version's peers and needs the same rule as
+    // the share-version step (auto_ratchet_origin.hpp): YES-votes from at
+    // least MIN_DISTINCT_ORIGINS origins, restored shares adding none.
     const uint32_t target  = PoolConfig::SHARE_MINIMUM_PROTOCOL_VERSION;  // 3500
     const uint32_t current =
         m_runtime_min_protocol_version.load(std::memory_order_relaxed);
@@ -1734,7 +1745,10 @@ void NodeImpl::load_persisted_shares()
             std::vector<unsigned char> share_bytes(data.begin() + 8, data.end());
             PackStream ps(share_bytes);
 
-            auto share = dgb::load_share(static_cast<int64_t>(ver), ps, NetService{"database", 0});
+            // The restored marker: the AutoRatchet origin rule counts a share
+            // restored here as no origin (auto_ratchet_origin.hpp).
+            auto share = dgb::load_share(static_cast<int64_t>(ver), ps,
+                                         dgb::restored_share_origin());
             // m_hash is not part of the serialized format — it's computed
             // during share_check validation.  Restore it from the LevelDB key.
             share.ACTION({ obj->m_hash = hash; });
@@ -2746,92 +2760,20 @@ void NodeImpl::clean_tracker()
         }
     }
 
-    // Step 3: Drop tails — remove ALL children of qualifying tails.
-    // C++ implementation of the p2pool tail-dropping step.
-    // p2pool has NO best-chain protection — the 2*CHAIN_LENGTH+10 threshold
-    // ensures only shares far beyond the PPLNS window are removed.
+    // Step 3: Drop tails — remove ALL children of qualifying tails
+    // (clean_drop_tails.hpp). p2pool has NO best-chain protection — the
+    // 2*CHAIN_LENGTH+10 threshold ensures only shares well beyond the PPLNS
+    // window are removed. While the supersede hint is active, the challenger
+    // segment's tail (keyed by its segment id) is not trimmed.
     {
-        int total_dropped = 0;
-        for (int iter = 0; iter < 1000; ++iter)
-        {
-            std::vector<uint256> to_remove;
-            auto tails_copy = m_tracker.chain.get_tails();
-            for (auto& [tail_hash, head_hashes] : tails_copy)
-            {
-                // Restart-reorg: never drop the tail of the converging challenger
-                // segment (needs its FULL ~2*CL depth). Matched by segment id.
-                if (m_supersede_hint.active) {
-                    try {
-                        if (m_tracker.chain.contains(tail_hash) &&
-                            m_tracker.chain.get_last(tail_hash) == m_supersede_hint.target_segment_last)
-                            continue;
-                    } catch (...) {}
-                }
-
-                int32_t min_height = 0;  // default 0 → skip if no valid heads
-                for (auto& hh : head_hashes) {
-                    if (!m_tracker.chain.contains(hh)) continue;
-                    auto h = m_tracker.chain.get_height(hh);
-                    if (min_height == 0 || h < min_height)
-                        min_height = h;
-                }
-                if (min_height < 2 * CL + 10) continue;
-
-                if (iter == 0) {
-                    LOG_WARNING << "[drop-tails-QUALIFY] tail=" << tail_hash.GetHex().substr(0,16)
-                                << " min_height=" << min_height << " threshold=" << (2*CL+10)
-                                << " n_heads=" << head_hashes.size()
-                                << " chain_size=" << m_tracker.chain.size();
-                }
-
-                // p2pool node.py:386: to_remove.update(tracker.reverse.get(tail, set()))
-                auto& rev = m_tracker.chain.get_reverse();
-                auto rev_it = rev.find(tail_hash);
-                if (rev_it != rev.end()) {
-                    for (const auto& child : rev_it->second)
-                        to_remove.push_back(child);
-                }
-            }
-
-            if (to_remove.empty()) break;
-
-            // p2pool node.py:392-398
-            size_t _drop_idx = 0;
-            for (const auto& aftertail : to_remove)
-            {
-                try {
-                    // DIAG: a stall inside unordered_map::contains() on an
-                    // aftertail leaves this as the last line flushed: the
-                    // iter index, the aftertail that triggered it, and the
-                    // queue size to correlate with the stall.
-                    std::fprintf(stderr,
-                        "[drop-tails-PRE] iter=%d drop_idx=%zu/%zu aftertail=%.16s "
-                        "chain_size=%zu\n",
-                        iter, _drop_idx, to_remove.size(),
-                        aftertail.GetHex().c_str(),
-                        m_tracker.chain.size());
-                    std::fflush(stderr);
-                    ++_drop_idx;
-
-                    if (!m_tracker.chain.contains(aftertail)) continue;
-                    // p2pool node.py:393: if items[aftertail].previous_hash not in tails: continue
-                    auto* idx = m_tracker.chain.get_index(aftertail);
-                    if (!idx) continue;
-                    if (!m_tracker.chain.get_tails().count(idx->tail)) {
-                        continue;
-                    }
-                    if (m_tracker.verified.contains(aftertail))
-                        m_tracker.verified.remove(aftertail, /*owns_data=*/false);
-                    m_tracker.chain.remove(aftertail);
-                    ++total_dropped;
-                } catch (...) {}
-            }
-        }
+        const auto dropped = dgb::drop_tails(m_tracker, m_supersede_hint, CL);
+        const int total_dropped = dropped.total_dropped;
         clean_tails_dropped = total_dropped > 0;
-        if (total_dropped > 0)
+        if (total_dropped > 0 || dropped.exempted > 0)
             LOG_INFO << "[clean-drop-tails] dropped " << total_dropped << " shares"
                      << " chain_size=" << m_tracker.chain.size()
-                     << " heads=" << m_tracker.chain.get_heads().size();
+                     << " heads=" << m_tracker.chain.get_heads().size()
+                     << " exempted=" << dropped.exempted;
     }
 
     // Step 4: re-score after pruning (inline, already holding lock)

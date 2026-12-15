@@ -319,6 +319,16 @@ int main()
     std::filesystem::remove_all(tmp, ec);
     std::filesystem::create_directories(tmp, ec);
     core::filesystem::set_data_dir(tmp);
+    // Removed on exit, after every node below (declared later, destroyed
+    // first) has closed its store; every per-node dir lies under it.
+    struct RemoveOnExit {
+        std::filesystem::path dir;
+        ~RemoveOnExit()
+        {
+            std::error_code e;
+            std::filesystem::remove_all(dir, e);
+        }
+    } remove_tmp{tmp};
 
     // Loopback pairs MUST outlive the node (the node owns the peers that own the
     // core::Sockets that own the moved boost sockets; the ioc lives here).

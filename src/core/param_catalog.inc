@@ -461,10 +461,13 @@ C2P_PARAM("web.host", WebOps, STRING, RESTART, C_DASH|C_LTC, LIT, "0.0.0.0", NON
   C2P_ALIAS("web.host", BIN_DASH, "--web-host", VALUE)
   C2P_ALIAS("web.host", BIN_LTC, "--http-host", VALUE)
 
-C2P_PARAM("web.external_ip", WebOps, STRING, LIVE, C_DASH|C_LTC, LIT, "", NONE, "miner-facing host for stratum URL")
+C2P_PARAM("web.external_ip", WebOps, STRING, LIVE, C_DASH|C_LTC|C_BTC|C_DGB|C_BCH, LIT, "", NONE, "miner-facing host for stratum URL")
   C2P_ALIAS("web.external_ip", BIN_DASH, "--external-ip", VALUE)
   C2P_ALIAS("web.external_ip", BIN_DASH, "--public-host", VALUE)
   C2P_ALIAS("web.external_ip", BIN_LTC, "--external-ip", VALUE)
+  C2P_ALIAS("web.external_ip", BIN_BTC, "--external-ip", VALUE)
+  C2P_ALIAS("web.external_ip", BIN_DGB, "--external-ip", VALUE)
+  C2P_ALIAS("web.external_ip", BIN_BCH, "--external-ip", VALUE)
 
 C2P_PARAM("web.dashboard_dir", WebOps, PATH, RESTART, C_DASH|C_LTC, LIT, "web-static", NONE, "dashboard static asset dir")
   C2P_ALIAS("web.dashboard_dir", BIN_DASH, "--dashboard-dir", VALUE)
@@ -795,6 +798,9 @@ C2P_PARAM("embedded.getmnlistd_tracker", Embedded, TRISTATE_BOOL, LIVE, C_DASH, 
 C2P_PARAM("embedded.compact_blocks", Embedded, TRISTATE_BOOL, RESTART, C_DASH, NONE, "", NONE, "BIP 152 compact-block receive for new tip bodies (default ON; =false fetches every body whole)")
   C2P_ALIAS("embedded.compact_blocks", BIN_DASH, "--embedded-compact-blocks", FLAG_OPT_EQFALSE)
 
+C2P_PARAM("embedded.compact_announce", Embedded, TRISTATE_BOOL, RESTART, C_DASH, NONE, "", NONE, "BIP 152: sendcmpct(0,1); a found block goes as cmpctblock first to peers that sent sendcmpct(1,1), then whole to every peer (default ON; needs embedded.compact_blocks)")
+  C2P_ALIAS("embedded.compact_announce", BIN_DASH, "--embedded-compact-announce", FLAG_OPT_EQFALSE)
+
 C2P_PARAM("embedded.asn_diversity", Embedded, TRISTATE_BOOL, LIVE, C_DASH, NONE, "", NONE, "require >=2 ASNs in racing set")
   C2P_ALIAS("embedded.asn_diversity", BIN_DASH, "--embedded-asn-diversity", FLAG_OPT_EQFALSE)
 
@@ -889,6 +895,7 @@ C2P_PARAM("embedded.utxo_fold_expect", Embedded, HEX, RESTART, C_DASH, LIT, "", 
 
 C2P_PARAM("embedded.creditpool_publish_at_serve_tip", Embedded, BOOL, MONEY_RESTART, C_DASH, LIT, "false", NONE, "PR-5 creditpool publish (MONEY)")
   C2P_ALIAS("embedded.creditpool_publish_at_serve_tip", BIN_DASH, "--embedded-mined-commitment-index", FLAG)
+  C2P_ALIAS("embedded.creditpool_publish_at_serve_tip", BIN_DASH, "--embedded-publish-at-serve-tip", FLAG)
 
 C2P_PARAM("embedded.no_dashd_mn_seed", Embedded, BOOL, RESTART, C_DASH, LIT, "false", NONE, "cut E2c protx-list seed")
   C2P_ALIAS("embedded.no_dashd_mn_seed", BIN_DASH, "--embedded-no-dashd-mn-seed", FLAG)

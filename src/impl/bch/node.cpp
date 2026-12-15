@@ -1542,20 +1542,25 @@ std::optional<bool> NodeImpl::chain_contains_try(const uint256& hash)
 void NodeImpl::defer_tracker_busy(const uint256& hash)
 {
     const uint64_t busy = ++m_download_busy_deferrals;
-    if (m_download_retry_pending.size() >= kDownloadRetryPendingCap
-        && !m_download_retry_pending.contains(hash))
-        ++m_download_retry_dropped;
-    else
-        m_download_retry_pending.insert(hash);
+    // A hash parked again keeps its slot; a new one goes to the back, and at
+    // the cap the oldest is dropped (the policy of every lane's retry queue).
+    if (m_download_retry_pending.insert(hash).second) {
+        m_download_retry_order.push_back(hash);
+        if (m_download_retry_order.size() > kDownloadRetryPendingCap) {
+            m_download_retry_pending.erase(m_download_retry_order.front());
+            m_download_retry_order.pop_front();
+            ++m_download_retry_dropped;
+        }
+    }
     if (busy % 100 == 1)
         LOG_INFO << "[Pool] download step deferred (tracker busy): deferrals=" << busy
-                 << " queued=" << m_download_retry_pending.size()
+                 << " queued=" << m_download_retry_order.size()
                  << " dropped=" << m_download_retry_dropped;
 }
 
 void NodeImpl::run_download_retries()
 {
-    if (m_download_retry_pending.empty() || m_peers.empty())
+    if (m_download_retry_order.empty() || m_peers.empty())
         return;   // no peers: keep the queue (p2pool: no peers, sleep and retry)
     std::vector<uint256> todo;
     {
@@ -1564,10 +1569,11 @@ void NodeImpl::run_download_retries()
             ++m_download_busy_deferrals;
             return;   // keep the queue for the next IO phase
         }
-        for (const auto& h : m_download_retry_pending)
+        for (const auto& h : m_download_retry_order)   // oldest first
             if (!m_chain->contains(h))
                 todo.push_back(h);
     }
+    m_download_retry_order.clear();
     m_download_retry_pending.clear();
     for (const auto& h : todo)
         download_shares(nullptr, h);   // picks a random peer itself

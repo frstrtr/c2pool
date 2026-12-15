@@ -2,7 +2,8 @@
 // core::BlockRelays (core/block_relays.hpp): the threads that relay a block
 // taken on an embedded node, and their drain at shutdown. Also the public-IP
 // probe's thread (MiningInterface::auto_detect_external_info), which holds
-// the probe's state and not the MiningInterface.
+// the probe's state and not the MiningInterface, the lookup of a configured
+// host name, and the order of the /node_info external_ip value.
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -288,6 +289,188 @@ TEST(ExternalIpProbe, AnAnswerAfterTheStopIsNotWrittenOrLogged)
     ASSERT_TRUE(within_5s([&] { return answered->load(); }));
     std::this_thread::sleep_for(200ms);
     EXPECT_FALSE(logs.has("Public IP detected"));
+}
+
+// --external-ip given as a host name: /node_info external_ip is the address
+// the name resolves to, external_host the name. "localhost" is resolved from
+// the hosts file: no network.
+TEST(ExternalIpProbe, AConfiguredHostNameShowsItsAddress)
+{
+    core::MiningInterface mi(/*testnet=*/true);
+    auto probes = std::make_shared<std::atomic<int>>(0);
+    mi.set_external_ip_probe([probes] { ++*probes; return std::string("203.0.113.7"); });
+    mi.set_external_ip("localhost");
+    EXPECT_EQ(mi.external_host(), "localhost");
+    EXPECT_EQ(mi.external_ip(), "0.0.0.0");
+    mi.auto_detect_external_info();
+    EXPECT_TRUE(within_5s([&] { return mi.external_ip() == "127.0.0.1"; })) << mi.external_ip();
+    const auto ni = mi.rest_node_info();
+    EXPECT_EQ(ni["external_ip"], "127.0.0.1");
+    EXPECT_EQ(ni["external_host"], "localhost");
+    std::this_thread::sleep_for(100ms);
+    EXPECT_EQ(*probes, 0);
+    EXPECT_EQ(mi.external_ip(), "127.0.0.1");
+}
+
+TEST(ExternalIpProbe, ResolveHostAddressTakesIpv4First)
+{
+    EXPECT_EQ(core::MiningInterface::resolve_host_address("localhost"), "127.0.0.1");
+    EXPECT_EQ(core::MiningInterface::resolve_host_address("127.0.0.1"), "127.0.0.1");
+    EXPECT_EQ(core::MiningInterface::resolve_host_address("::1"), "::1");
+    EXPECT_EQ(core::MiningInterface::resolve_host_address(""), "");
+}
+
+// external_host is in /node_info only for a configured host name.
+TEST(ExternalIpProbe, ExternalHostOnlyForAName)
+{
+    for (const char* v : {"", "0.0.0.0", "198.51.100.1", "2001:db8::1"}) {
+        core::MiningInterface mi(/*testnet=*/true);
+        mi.set_external_ip(v);
+        EXPECT_EQ(mi.external_host(), "") << v;
+        EXPECT_FALSE(mi.rest_node_info().contains("external_host")) << v;
+    }
+}
+
+// /node_info external_ip: the configured address, else the address of the
+// configured host name, else (nothing configured) the probe's, else 0.0.0.0.
+// A configured name that does not resolve shows 0.0.0.0, not the probe's.
+TEST(ExternalIpProbe, TheValueOrder)
+{
+    struct Case {
+        const char* configured;
+        const char* resolved;   // the configured name's lookup answer
+        const char* probed;     // the public-IP probe's answer
+        const char* shown;
+        int lookups;            // name lookups run
+        int probes;             // probes run
+    };
+    const Case cases[] = {
+        {"",             "",          "",            "0.0.0.0",      0, 1},
+        {"",             "",          "203.0.113.7", "203.0.113.7",  0, 1},
+        {"0.0.0.0",      "",          "203.0.113.7", "203.0.113.7",  0, 1},
+        {"198.51.100.1", "192.0.2.5", "203.0.113.7", "198.51.100.1", 0, 0},
+        {"2001:db8::1",  "192.0.2.5", "203.0.113.7", "2001:db8::1",  0, 0},
+        {"pool.example", "192.0.2.5", "203.0.113.7", "192.0.2.5",    1, 0},
+        {"pool.example", "",          "203.0.113.7", "0.0.0.0",      1, 0},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(std::string("configured=\"") + c.configured + "\" resolved=\"" + c.resolved
+                     + "\" probed=\"" + c.probed + "\"");
+        core::MiningInterface mi(/*testnet=*/true);
+        auto probes = std::make_shared<std::atomic<int>>(0);
+        auto lookups = std::make_shared<std::atomic<int>>(0);
+        auto asked = std::make_shared<std::string>();
+        const std::string probed = c.probed, resolved = c.resolved;
+        mi.set_external_ip_probe([probes, probed] { ++*probes; return probed; });
+        mi.set_external_host_resolver([lookups, asked, resolved](const std::string& host) {
+            *asked = host;
+            ++*lookups;
+            return resolved;
+        });
+        mi.set_external_ip(c.configured);
+        mi.auto_detect_external_info();
+        if (c.lookups + c.probes > 0)
+            ASSERT_TRUE(within_5s([&] { return *lookups + *probes > 0; }));
+        std::this_thread::sleep_for(200ms);
+        EXPECT_EQ(mi.external_ip(), c.shown);
+        EXPECT_EQ(mi.rest_node_info()["external_ip"], c.shown);
+        EXPECT_EQ(*lookups, c.lookups);
+        EXPECT_EQ(*probes, c.probes);
+        if (c.lookups > 0)
+            EXPECT_EQ(*asked, c.configured);
+    }
+}
+
+// The probe's answer is kept only when it is an IPv4 address; anything else
+// (empty, a page, an IPv6 address) leaves 0.0.0.0 and logs the warning.
+TEST(ExternalIpProbe, AnAnswerThatIsNotIpv4IsDroppedAndLogged)
+{
+    for (const char* answer : {"", "<html>portal.example</html>", "2001:db8::1", "203.0.113.7.example"}) {
+        SCOPED_TRACE(answer);
+        ProbeLogCapture logs;
+        core::MiningInterface mi(/*testnet=*/true);
+        const std::string a = answer;
+        mi.set_external_ip_probe([a] { return a; });
+        mi.auto_detect_external_info();
+        EXPECT_TRUE(within_5s([&] { return logs.has("Public IP detection failed: no IPv4 address in the answer"); }));
+        EXPECT_EQ(mi.external_ip(), "0.0.0.0");
+        EXPECT_EQ(mi.external_ip_state(), "failed");
+        EXPECT_FALSE(logs.has("Public IP detected"));
+    }
+}
+
+TEST(ExternalIpProbe, ANameThatDoesNotResolveIsLogged)
+{
+    ProbeLogCapture logs;
+    core::MiningInterface mi(/*testnet=*/true);
+    mi.set_external_host_resolver([](const std::string&) { return std::string(); });
+    mi.set_external_ip("pool.example");
+    mi.auto_detect_external_info();
+    EXPECT_TRUE(within_5s([&] { return logs.has("External host pool.example does not resolve"); }));
+    EXPECT_EQ(mi.external_ip(), "0.0.0.0");
+    EXPECT_EQ(mi.external_ip_state(), "failed");
+    const auto ni = mi.rest_node_info();
+    EXPECT_EQ(ni["external_ip_state"], "failed");
+    EXPECT_EQ(ni["external_host"], "pool.example");
+}
+
+// /node_info external_ip_state: offline (no lookup started, nothing
+// configured), pending (the lookup runs), ok (an address), failed (the
+// lookup ended with none).
+TEST(ExternalIpProbe, TheStateField)
+{
+    {
+        core::MiningInterface mi(/*testnet=*/true);
+        EXPECT_EQ(mi.external_ip_state(), "offline");
+        EXPECT_EQ(mi.rest_node_info()["external_ip_state"], "offline");
+        mi.set_external_ip("pool.example");
+        EXPECT_EQ(mi.external_ip_state(), "offline") << "a name no lookup resolved";
+    }
+    {
+        core::MiningInterface mi(/*testnet=*/true);
+        mi.set_external_ip("198.51.100.1");
+        EXPECT_EQ(mi.external_ip_state(), "ok");
+        mi.auto_detect_external_info();
+        EXPECT_EQ(mi.external_ip_state(), "ok");
+    }
+    {
+        auto asked = std::make_shared<Latch>();
+        auto answer = std::make_shared<Latch>();
+        core::MiningInterface mi(/*testnet=*/true);
+        mi.set_external_ip_probe([asked, answer] {
+            asked->release();
+            answer->wait();
+            return std::string("203.0.113.7");
+        });
+        mi.auto_detect_external_info();
+        ASSERT_TRUE(asked->wait());
+        EXPECT_EQ(mi.external_ip_state(), "pending");
+        EXPECT_EQ(mi.rest_node_info()["external_ip_state"], "pending");
+        answer->release();
+        EXPECT_TRUE(within_5s([&] { return mi.external_ip_state() == "ok"; }));
+        EXPECT_EQ(mi.external_ip(), "203.0.113.7");
+    }
+    {
+        core::MiningInterface mi(/*testnet=*/true);
+        mi.set_external_ip_probe([] { return std::string(); });
+        mi.auto_detect_external_info();
+        EXPECT_TRUE(within_5s([&] { return mi.external_ip_state() == "failed"; }));
+    }
+}
+
+// The address picked from a lookup's answer: the first IPv4 one in the
+// answer's order, else the first IPv6 one.
+TEST(ExternalIpProbe, PickHostAddressTakesTheFirstIpv4)
+{
+    using boost::asio::ip::make_address;
+    using core::MiningInterface;
+    EXPECT_EQ(MiningInterface::pick_host_address({make_address("2001:db8::1"), make_address("192.0.2.1"),
+                                                  make_address("192.0.2.2")}), "192.0.2.1");
+    EXPECT_EQ(MiningInterface::pick_host_address({make_address("192.0.2.9"), make_address("2001:db8::1")}),
+              "192.0.2.9");
+    EXPECT_EQ(MiningInterface::pick_host_address({make_address("2001:db8::2"), make_address("2001:db8::1")}),
+              "2001:db8::2");
+    EXPECT_EQ(MiningInterface::pick_host_address({}), "");
 }
 
 } // namespace

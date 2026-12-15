@@ -44,6 +44,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # NodeImpl + real loopback peer. Same folding rule: into the existing
     # allowlisted target.
     #
+    # send_shares_lock_test.cpp: send_shares runs under its caller's shared
+    # tracker lock and takes none of its own (a std::shared_mutex must not be
+    # locked twice by one thread). REAL NodeImpl + real loopback peer. Same
+    # folding rule: into the existing allowlisted target.
+    #
     # restart_reload_window_test.cpp: the 2026-11-13 restart stall — a restart
     # reloads the whole persisted window (the store's height index keeps every
     # share of a height; the loader reads the share records). REAL store and
@@ -483,6 +488,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # to the pre-fix bytes; every tracker copy takes the cache lock. Same
     # folding rule.
     #
+    # gentx_mismatch_dump_test.cpp: a share whose coinbase does not match
+    # the PPLNS payouts is refused with a few log lines; the window-sized
+    # dump runs only with C2POOL_LTC_GENTX_DUMP=1, at most 5 times a
+    # process. Same folding rule.
+    #
     # share_v3601_flag_day_test.cpp: share version 3601, the flag day: the
     # version follows from the share's timestamp (not the ratchet), the
     # boundary skips the 60% switch gate (V35 -> V36 keeps it), straddling
@@ -581,6 +591,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # NodeImpl::clean_tracker pass, and (C2POOL_REPLAY_STORE_LTC set) a
     # recorded store. Same folding rule.
     #
+    # drop_tails_hint_test.cpp (#2263): the supersede hint Step 3 hands to
+    # drop_tails keeps the challenger's bottom only for a non-null key that
+    # is not the incumbent's own segment (the incumbent taken after Step 1's
+    # think), with real compute_supersede_hint hints at CHAIN_LENGTH 400; and
+    # source pins on the Step 3 call and the hint's key. Same folding rule.
+    #
     # script_flags_test.cpp: the LTC/DOGE consensus script-flag tables
     # (impl/{ltc,doge}/coin/script_flags.hpp) pinned on both sides of every
     # activation height against litecoind's GetBlockScriptFlags and dogecoind's
@@ -606,6 +622,13 @@ if (BUILD_TESTING AND GTest_FOUND)
     # verify_input_script driven with spends signed here by libsecp256k1
     # (P2PKH, P2WPKH, P2TR key path, P2SH multisig, malformed requests).
     # Same folding rule.
+    # utxo_write_watch_test.cpp: the c2pool-ltc watchdog rule for a silent io
+    # thread (abort past 30 s outside marked UTXO writes or past 300 s in all;
+    # a stall line per check while it waits), writes held open by a test
+    # thread, and main_ltc.cpp's wiring of the mark at each write to the LTC
+    # UTXO store, in the io pulse and in the external watchdog. Reads
+    # main_ltc.cpp through C2POOL_IMPL_DIR. Same folding rule.
+    #
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     add_executable(share_test
         auto_ratchet_blocked_by_test.cpp
@@ -616,6 +639,11 @@ if (BUILD_TESTING AND GTest_FOUND)
         # ThreadSanitizer.
         auto_ratchet_shared_lock_test.cpp
         auto_ratchet_sim_test.cpp
+        # auto_ratchet_state_file_test.cpp (#920): every save writes
+        # "min_distinct_origins": 2; a file without it loads its ACTIVATED as
+        # VOTING (count cleared) and keeps its CONFIRMED; a file is read whole
+        # or not at all.
+        auto_ratchet_state_file_test.cpp
         auto_ratchet_tail_guard_test.cpp
         auxpow_tree_slot_test.cpp
         best_share_hash_lock_test.cpp
@@ -648,6 +676,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         doge_utxo_full_test.cpp
         doge_utxo_full_wiring_test.cpp
         doge_utxo_lane_test.cpp
+        drop_tails_hint_test.cpp
         emergency_decay_overflow_test.cpp
         explorer_self_addresses_test.cpp
         f11_donation_invariance_test.cpp
@@ -657,6 +686,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         found_block_rpc_view_test.cpp
         found_block_verify_test.cpp
         found_block_wiring_test.cpp
+        gentx_mismatch_dump_test.cpp
         head_retention_test.cpp
         head_gc_test.cpp
         head_score_block_solution_test.cpp
@@ -742,7 +772,12 @@ if (BUILD_TESTING AND GTest_FOUND)
         segwit_none_value_test.cpp
         self_connection_ban_test.cpp
         one_link_per_peer_test.cpp
+        # loopback_self_dial_test.cpp: a real node dials its own 127.0.0.1
+        # listen address, once, 20 times, two at once; nothing is left and the
+        # node links to another node after (a case for AddressSanitizer).
+        loopback_self_dial_test.cpp
         serve_marked_shares_test.cpp
+        send_shares_lock_test.cpp
         bootstrap_hosts_test.cpp
         share_address_all_upper_test.cpp
         share_contents_end_test.cpp
@@ -767,6 +802,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         tip_age_synced_test.cpp
         utxo_order_test.cpp
         utxo_view_stats_test.cpp
+        utxo_write_watch_test.cpp
         version_switch_floor_test.cpp
         wirecompat_runtime_test.cpp
     )

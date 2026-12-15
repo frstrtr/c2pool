@@ -19,8 +19,8 @@ if (BUILD_TESTING AND GTest_FOUND)
         ${Boost_LIBRARIES}
     )
     # DISCOVERY_TIMEOUT 60 on every gtest_discover_tests() in this file: PRE_TEST
-    # discovery runs at ctest startup, where the 5s default expired under VM905
-    # oversubscription and failed the ASAN leg before any test ran (#898).
+    # discovery runs at ctest startup, where the 5s default expired under build
+    # host oversubscription and failed the ASAN leg before any test ran (#898).
     gtest_discover_tests(test_dgb_subsidy DISCOVERY_MODE PRE_TEST DISCOVERY_TIMEOUT 60)
 
     # DGB embedded-path coinbasevalue SSOT (forward-only #82 wiring TODO):
@@ -383,7 +383,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # test_dash_pool_rate_head_select.cpp: the dashboard pool-rate HEAD-SELECTION
     # KAT (coin/pool_rate_head_select.hpp) -- verified best-share head verbatim
     # when present, else the tallest RAW chain head so the pool-rate graph
-    # populates on a node running ZERO local miners (contabo/dash.voidbind.com
+    # populates on a node running ZERO local miners (relay-node
     # bootstrap). FOLDED in as a second TU on this already-allowlisted target
     # rather than a standalone executable: a fresh target would need a build.yml
     # --target edit and would trip CI's NOT_BUILT sentinel until it had one
@@ -1504,7 +1504,8 @@ if (BUILD_TESTING AND GTest_FOUND)
     add_executable(test_dash_coin_state_maintainer test_dash_coin_state_maintainer.cpp
                    test_dash_mn_gap_repair.cpp
                    test_dash_payee_fold_feeder.cpp    # ordered connect (payee + UTXO lanes)
-                   test_dash_tip_mnlistdiff_auth.cpp) # tip mnlistdiff cbTx proof + root checks
+                   test_dash_tip_mnlistdiff_auth.cpp  # tip mnlistdiff cbTx proof + root checks
+                   test_dash_startup_tip_event.cpp)   # one startup tip event for a restored tip
     target_link_libraries(test_dash_coin_state_maintainer PRIVATE
         GTest::gtest_main GTest::gtest
         dash_x11 core
@@ -1584,7 +1585,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # primitives (coin/lane_diag.hpp) plus the two lane-level properties they
     # exist for: the progress throttle never degenerates to a per-block flood,
     # and the stall watchdog fires from a path pump() CANNOT skip (the
-    # 2026-08-04 11-12 minute silent freeze on .211 and contabo, where the
+    # 11-12 minute silent freeze on two live nodes, where the
     # probe sat below the early-return that the freeze itself produced). Also
     # pins masternode-list SOURCE attribution end-to-end through the leg-4
     # event. FOLDED into this EXISTING allowlisted target for the same reason
@@ -1717,7 +1718,8 @@ if (BUILD_TESTING AND GTest_FOUND)
     # requests, first body folded once, duplicates and caps, the stall fallback.
     add_executable(test_dash_p2p_node test_dash_p2p_node.cpp test_dash_coin_p2p_client.cpp test_dash_coin_peer_manager.cpp test_dash_coin_p2p_pool.cpp test_dash_qrinfo_wire.cpp test_dash_coin_peer_rearm.cpp test_dash_replay_bulk_fetch.cpp test_dash_spork.cpp test_dash_bulk_local_primary_kat.cpp test_dash_restart_reorg_supersede_kat.cpp test_dash_supersede_hint_equivalence.cpp test_dash_clean_drop_tails.cpp test_dash_drop_tails_bench.cpp test_dash_cmpct_client.cpp test_dash_tip_body_fanout.cpp)
     target_compile_definitions(test_dash_p2p_node PRIVATE
-        DASH_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+        DASH_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+        DASH_NODE_CPP_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/impl/dash/node.cpp")
     target_link_libraries(test_dash_p2p_node PRIVATE
         GTest::gtest_main GTest::gtest
         dash_block_replay   # E1: coin/vendor/blockencodings.cpp — the full p2p Handler
@@ -2198,5 +2200,18 @@ if (BUILD_TESTING AND GTest_FOUND)
                      bash ${CMAKE_CURRENT_SOURCE_DIR}/kr1z1s/kr1z1s_droptail_guard.sh)
     set_tests_properties(LtcKr1z1sDropTailGuard PROPERTIES
         TIMEOUT 180 LABELS "ltc;threading;asan-stand-in")
+
+    # #957 DASH node watcher self-test (tools/monitor/dash_watch.py): fixture
+    # log lines per class; a REJECT low-diff share line is INFO and never
+    # pages, a bad-cb block reject pages. Stdlib python3, no build target, so
+    # it stays off the build.yml --target allowlist (#143).
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME monitor_dash_watch_selftest
+                 COMMAND ${Python3_EXECUTABLE} -I
+                         ${CMAKE_SOURCE_DIR}/tools/monitor/test_dash_watch.py)
+        set_tests_properties(monitor_dash_watch_selftest PROPERTIES
+            TIMEOUT 60 LABELS "dash;monitor;python")
+    endif()
 endif()
 

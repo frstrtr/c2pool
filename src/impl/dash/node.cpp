@@ -1513,18 +1513,11 @@ void NodeImpl::clean_tracker()
         // (clean_drop_tails.hpp).
         {
             // Restart-reorg: never drop the tail of the converging challenger
-            // segment. An unrooted challenger needs its FULL ~2*CL depth to
-            // reach CHAIN_LENGTH verified shares; trimming its bottom
-            // mid-verification silently restarts convergence. The exemption
-            // lifts once it verifies to CHAIN_LENGTH and the hint deactivates.
-            // Matched by segment id.
+            // segment while the supersede hint is active. The exemption lifts
+            // once the hint deactivates. Matched by segment id: the tail key
+            // is the segment's missing parent (supersede_exempts_tail).
             auto exempt_tail = [this](const uint256& tail_hash) -> bool {
-                if (!m_supersede_hint.active) return false;
-                try {
-                    return m_tracker.chain.contains(tail_hash) &&
-                           m_tracker.chain.get_last(tail_hash) == m_supersede_hint.target_segment_last;
-                } catch (...) {}
-                return false;
+                return dash::supersede_exempts_tail(m_supersede_hint, tail_hash);
             };
             // 512 per pass while the head-height cache is on, 32 once the
             // safety net has switched it off (clean_drop_tails_effective_cap).
