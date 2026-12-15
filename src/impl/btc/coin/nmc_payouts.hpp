@@ -108,9 +108,9 @@ NmcPayouts nmc_merged_payouts(TrackerT& tracker, const uint256& best, uint32_t c
 // under a non-blocking tracker read guard; `mint_version` is the version
 // policy's (AutoRatchet::mint_version_peek). NodeT: best_share_hash() and
 // read_tracker() (a guard that tests false when the tracker is busy). The
-// guard is taken first and the best share read under it, as on the DGB lane:
-// btc::NodeImpl::best_share_hash reads the tracker's verified chain and takes
-// no lock of its own, and this runs on the merged-mining thread.
+// guard is taken first and the best share elected under it
+// (best_share_hash(guard): a std::shared_mutex must not be locked twice by
+// one thread), as on the DGB lane; this runs on the merged-mining thread.
 // A busy tracker is a "tracker_busy" miss: the manager keeps the last block
 // built on the same parent, and `on_busy` (main_btc: mark the payouts dirty
 // again) makes the next poll retry instead of keeping that split until the
@@ -135,7 +135,7 @@ make_nmc_payout_provider(NodeT* node, std::function<int64_t()> mint_version,
                 on_busy();
             return {};
         }
-        const auto best = node->best_share_hash();
+        const auto best = node->best_share_hash(guard);
         if (best.IsNull()) {
             MergedMiningManager::note_payout_miss("no_best_share");
             return {};
