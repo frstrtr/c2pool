@@ -1105,6 +1105,59 @@ TEST(CoinPeerManager, ConnectOnlyDialsTheGivenPeersAndNoOther)
     std::filesystem::remove_all(dir);
 }
 
+// ─── Seed paths with discovery off (--offline) ──────────────────────────────
+// disable_discovery closes every seed path in the manager itself: no DNS round,
+// no fixed or HTTP fallback, no getpeerinfo bootstrap, whatever seeds were set.
+// Without it the same start() runs them (control). Seeds are local: localhost
+// for DNS and HTTP (the HTTP fallback is only armed, never fired here).
+namespace {
+struct SeedRun { int paths = 0; int getpeerinfo = 0; bool closed = false; };
+
+SeedRun start_with_all_seeds(PeerManagerConfig cfg, const std::string& tag)
+{
+    boost::asio::io_context ioc;
+    const auto dir = std::filesystem::temp_directory_path()
+                   / ("c2pool-seedpaths-" + tag + "-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    SeedRun r;
+    {
+        CoinPeerManager pm(ioc, "TEST", dir.string(), cfg);
+        pm.set_dns_seeds({{"localhost", 19333}});
+        pm.set_fixed_seeds({NetService("8.8.8.8", 19333)});
+        pm.set_http_peer_seeds({{"localhost", 1}});
+        pm.set_getpeerinfo_fn([&r]() { ++r.getpeerinfo; return std::vector<NetService>{}; });
+        pm.start();
+        pm.arm_emergency_fallbacks();
+        r.paths = pm.seed_paths_run();
+        r.closed = pm.seed_paths_closed();
+        pm.stop();
+    }
+    ioc.restart();
+    ioc.poll();
+    std::filesystem::remove_all(dir);
+    return r;
+}
+} // namespace
+
+TEST(CoinPeerManagerSeedPaths, DiscoveryOffRunsNoSeedPath)
+{
+    PeerManagerConfig cfg;
+    cfg.disable_discovery = true;
+    const auto r = start_with_all_seeds(cfg, "off");
+    EXPECT_TRUE(r.closed);
+    EXPECT_EQ(r.paths, 0) << "a seed path ran with discovery off";
+    EXPECT_EQ(r.getpeerinfo, 0) << "getpeerinfo bootstrap ran with discovery off";
+}
+
+TEST(CoinPeerManagerSeedPaths, DiscoveryOnRunsTheSeedPaths)
+{
+    const auto r = start_with_all_seeds(PeerManagerConfig{}, "on");
+    EXPECT_FALSE(r.closed);
+    EXPECT_GE(r.paths, 4) << "DNS round, fixed and HTTP fallback armed, getpeerinfo";
+    EXPECT_EQ(r.getpeerinfo, 1);
+}
+
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
