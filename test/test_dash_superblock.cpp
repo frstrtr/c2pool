@@ -56,6 +56,8 @@
 #include <impl/dash/coin/mempool.hpp>
 #include <impl/dash/coin/node_coin_state.hpp>
 #include <impl/dash/coin/coin_state_maintainer.hpp>
+#include <impl/dash/coin/govsync_ingest.hpp>         // wire_govobject_ingest (creation time carried)
+#include <impl/dash/coin/trigger_rate_check.hpp>
 #include <impl/dash/coin/block_producer.hpp>        // compute_merkle_root (block binding)
 
 #include <core/uint256.hpp>
@@ -63,7 +65,9 @@
 
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -1115,10 +1119,17 @@ TEST(DashSuperblock, MaintainerGovSyncCompleteGatesServe) {
     m.set_object_verifier([](const CoinStateMaintainer::GovObjectContext&) {
         return CoinStateMaintainer::GovSigCheck::Valid;
     });
-    m.on_govobject(hash_of(98), GOVERNANCE_OBJECT_TRIGGER,
-                   plain_bytes(trigger_json(static_cast<int>(SBH) + 24,
-                                            "yeRZBWYfeNE4yVUHV4ZLs83Ppn9aMRH57A",
-                                            "5.0", kPropHash)));
+    // The trigger carries its creation time (nTime): a verified trigger passes
+    // the per-masternode rate check only when created within two superblock
+    // cycles of the clock, so it is created at the injected clock's now.
+    CoinStateMaintainer::GovObjectContext next;
+    next.object_hash = hash_of(98);
+    next.object_type = GOVERNANCE_OBJECT_TRIGGER;
+    next.vch_data    = plain_bytes(trigger_json(static_cast<int>(SBH) + 24,
+                                                "yeRZBWYfeNE4yVUHV4ZLs83Ppn9aMRH57A",
+                                                "5.0", kPropHash));
+    next.time        = now;
+    m.on_govobject(next);
     ASSERT_TRUE(m.gov_store().has_trigger(hash_of(98)));
     EXPECT_FALSE(m.gov_sync_complete()) << "an accepted trigger must re-arm R5";
     EXPECT_FALSE(st.make_embedded_work_inputs().viable())
@@ -1438,11 +1449,16 @@ std::string trig_plain(int32_t h, const char* amt = "5.0") {
     return trigger_json(h, "yeRZBWYfeNE4yVUHV4ZLs83Ppn9aMRH57A", amt, kPropHash);
 }
 
+// Each trigger has its own masternode and is created at the shared test clock
+// base, so the per-masternode trigger rate check passes it.
+constexpr int64_t kTrigTime = 1'700'000'000;
 CoinStateMaintainer::GovObjectContext trig_obj(uint64_t id, const std::string& plain) {
     CoinStateMaintainer::GovObjectContext o;
     o.object_hash = hash_of(id);
     o.object_type = GOVERNANCE_OBJECT_TRIGGER;
     o.vch_data    = plain_bytes(plain);
+    o.mn_outpoint_hash = hash_of(0x7000000000000000ULL + id);
+    o.time        = kTrigTime;
     return o;
 }
 
@@ -2490,6 +2506,433 @@ TEST(DashSuperblockTriState, HeldRecordWithOrphanYesBecomesOrphanYesParentMEDC) 
     });
     m.on_govobject(trig_obj(99, trig_plain(static_cast<int32_t>(SBH))));
     EXPECT_EQ(m.gov_store().outstanding_kind(hash_of(99)), GovOutstandingKind::OrphanYesVote);
+}
+
+// ── Trigger height admission (Dash Core v24.0.6) ────────────────────────────
+// dashd stores a trigger only when its event height is a valid superblock
+// height (CSuperblock::IsValidBlockHeight, governance/superblock.cpp:122-127,
+// checked by the constructor at :96-98) and is at most two cycles ahead of the
+// tip (CSuperblock::IsExpired, :370-373, applied by AddTrigger at :479 with the
+// tip height). Mainnet: start 614,820, cycle 16,616; testnet: 4,200 / 24;
+// regtest values are taken from dash_superblock_start_block/_cycle.
+namespace {
+
+constexpr int32_t kMainSb    = 2'592'096;   // 156 x 16,616: a mainnet superblock
+constexpr int32_t kMainCycle = DASH_SUPERBLOCK_CYCLE_MAINNET;
+
+// A maintainer with the network's governance params, every trigger signature
+// verifying, and (tip >= 0) a serve tip at height `tip`. Regtest rides the
+// testnet identity (testnet true, regtest true), as main_dash passes it.
+struct AdmitRig {
+    NodeCoinState st;
+    CoinStateMaintainer m{st};
+    bool testnet;
+
+    explicit AdmitRig(bool tn, int64_t tip = -1, bool regtest = false) : testnet(tn) {
+        m.set_now_fn([]() { return kTrigTime; });   // the triggers' creation time
+        m.set_gov_params(testnet, testnet ? DASH_GOV_MIN_QUORUM_TESTNET
+                                          : DASH_GOV_MIN_QUORUM_MAINNET, regtest);
+        m.set_object_verifier([](const CoinStateMaintainer::GovObjectContext&) {
+            return CoinStateMaintainer::GovSigCheck::Valid;
+        });
+        m.on_mn_list_update(single_mn(p2pkh_script(0x30)));
+        if (tip >= 0) set_tip(static_cast<uint32_t>(tip));
+    }
+    void set_tip(uint32_t h) {
+        m.on_new_tip(h, raw256(0xAB), 0x1e0ffff0u, 1'700'000'000u,
+                     testnet ? 140 : 76, testnet ? 19 : 16, 1'700'000'100u, 0x20000000u);
+    }
+    // Deliver a verified trigger for `h` as object `id`; true when it was stored.
+    bool offer(uint64_t id, int32_t h) {
+        const std::string addr = testnet ? "yeRZBWYfeNE4yVUHV4ZLs83Ppn9aMRH57A" : kDashP2PkhMain;
+        m.on_govobject(trig_obj(id, trigger_json(h, addr, "5.0", kPropHash)));
+        return m.gov_store().has_trigger(hash_of(id));
+    }
+};
+
+} // namespace
+
+// A verified mainnet trigger at 2,592,097 (one past a superblock height) is
+// not stored and leaves no record; the superblock height itself is; a cycle
+// multiple below the start block is not.
+TEST(DashSuperblockTriState, TriggerAtNonSuperblockHeightNotAdmitted) {
+    AdmitRig r(/*testnet=*/false, /*tip=*/kMainSb - 2'096);   // tip 2,590,000
+    EXPECT_FALSE(r.offer(1101, kMainSb + 1)) << "a verified trigger at 2,592,097 was stored";
+    EXPECT_EQ(r.m.gov_store().outstanding_count(), 0u) << "a trigger not admitted must not block";
+    EXPECT_FALSE(r.m.gov_store().is_erased(hash_of(1101)));
+    EXPECT_EQ(r.m.gov_triggers_height_refused(), 1u);
+    EXPECT_TRUE(r.offer(1102, kMainSb)) << "the superblock height itself is admitted";
+    EXPECT_EQ(r.m.gov_triggers_height_refused(), 1u);
+    // No tip: only IsValidBlockHeight applies.
+    AdmitRig n(/*testnet=*/false);
+    EXPECT_FALSE(n.offer(1103, 37 * kMainCycle)) << "614,792: a cycle multiple below 614,820";
+    EXPECT_TRUE(n.offer(1104, 38 * kMainCycle)) << "631,408: the first mainnet superblock";
+}
+
+// h == tip + 2 cycles is admitted (IsExpired's comparison is strict); one
+// block less of tip rejects it. The rule is checked against the tip at
+// delivery, so the same object delivered again once the tip has moved is
+// admitted.
+TEST(DashSuperblockTriState, TriggerMoreThanTwoCyclesAheadNotAdmitted) {
+    AdmitRig at(/*testnet=*/false, kMainSb - 2 * kMainCycle);
+    EXPECT_TRUE(at.offer(1111, kMainSb)) << "tip + 2 cycles exactly must be admitted";
+    AdmitRig past(/*testnet=*/false, kMainSb - 2 * kMainCycle - 1);
+    EXPECT_FALSE(past.offer(1112, kMainSb)) << "tip + 2 cycles + 1 must not be admitted";
+    EXPECT_EQ(past.m.gov_store().outstanding_count(), 0u);
+    AdmitRig tip(/*testnet=*/false, kMainSb);
+    EXPECT_TRUE(tip.offer(1113, kMainSb + 2 * kMainCycle));
+    EXPECT_FALSE(tip.offer(1114, kMainSb + 3 * kMainCycle));
+    past.set_tip(kMainSb - 2 * kMainCycle);
+    EXPECT_TRUE(past.offer(1112, kMainSb)) << "an ahead-of-tip rejection must not be final";
+}
+
+// Testnet uses its own start block and cycle (4,200 / 24).
+TEST(DashSuperblockTriState, TriggerHeightAdmissionUsesTestnetParams) {
+    AdmitRig r(/*testnet=*/true, /*tip=*/TSH - 48);
+    EXPECT_TRUE(r.offer(1121, TSH)) << "tip + 2 testnet cycles is admitted";
+    EXPECT_FALSE(r.offer(1122, TSH + 24)) << "tip + 3 testnet cycles is too far ahead";
+    EXPECT_FALSE(r.offer(1123, TSH - 12)) << "not a multiple of the testnet cycle";
+    AdmitRig past(/*testnet=*/true, TSH - 49);
+    EXPECT_FALSE(past.offer(1124, TSH));
+    AdmitRig n(/*testnet=*/true);
+    EXPECT_FALSE(n.offer(1125, 4'176)) << "a cycle multiple below the testnet start block";
+    EXPECT_TRUE(n.offer(1126, 4'200)) << "the testnet start block is a superblock height";
+}
+
+// Regtest uses its own start block and cycle (set_gov_params' regtest flag).
+TEST(DashSuperblockTriState, TriggerHeightAdmissionUsesRegtestParams) {
+    const int start = dash_superblock_start_block(/*testnet=*/true, /*regtest=*/true);
+    const int cycle = dash_superblock_cycle(/*testnet=*/true, /*regtest=*/true);
+    AdmitRig r(/*testnet=*/true, /*tip=*/start, /*regtest=*/true);
+    EXPECT_TRUE(r.offer(1151, start + cycle)) << "a regtest superblock height was not admitted";
+    EXPECT_TRUE(r.offer(1152, start + 2 * cycle)) << "tip + 2 regtest cycles is admitted";
+    EXPECT_FALSE(r.offer(1153, start + 3 * cycle)) << "tip + 3 regtest cycles is too far ahead";
+    EXPECT_FALSE(r.offer(1154, start + cycle + 1)) << "not a multiple of the regtest cycle";
+    EXPECT_FALSE(r.offer(1155, start - cycle)) << "a cycle multiple below the regtest start block";
+    EXPECT_EQ(r.m.gov_triggers_height_refused(), 3u);
+}
+
+// The ahead-of-tip rule keeps the last serve tip height after the serve tip
+// is invalidated; it is skipped only before the first serve tip.
+TEST(DashSuperblockTriState, TriggerAheadOfLastTipNotAdmittedAfterInvalidate) {
+    AdmitRig r(/*testnet=*/false, kMainSb - 2 * kMainCycle);
+    r.m.on_invalidate();
+    ASSERT_FALSE(r.m.have_tip());
+    EXPECT_FALSE(r.offer(1161, kMainSb + kMainCycle))
+        << "a trigger three cycles ahead of the last tip was stored";
+    EXPECT_EQ(r.m.gov_triggers_height_refused(), 1u);
+    EXPECT_TRUE(r.offer(1162, kMainSb)) << "two cycles ahead of the last tip is admitted";
+}
+
+// What a trigger that is not admitted leaves behind.
+TEST(DashSuperblockTriState, NotAdmittedTriggerRecords) {
+    using Sig = CoinStateMaintainer::GovSigCheck;
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    int64_t now = 1'700'000'000;
+    m.on_mn_list_update(single_mn(p2pkh_script(0x30)));
+    arm_tristate(m, now);
+    Sig answer = Sig::CannotVerify;
+    m.set_object_verifier([&answer](const CoinStateMaintainer::GovObjectContext&) {
+        return answer;
+    });
+    // Held before the first serve tip (the ahead-of-tip rule needs one) ...
+    m.on_govobject(trig_obj(1131, trig_plain(static_cast<int32_t>(SBH) + 240)));
+    ASSERT_EQ(m.gov_pending_objects(), 1u);
+    ASSERT_EQ(m.gov_store().outstanding_count(), 1u);
+    // ... and dropped, held copy and record, when delivered again once the tip
+    // puts it more than two cycles ahead.
+    m.on_new_tip(SBH - 10, raw256(0xAB), 0x1e0ffff0u, 1'700'000'000u,
+                 140, 19, 1'700'000'100u, 0x20000000u);
+    m.on_govobject(trig_obj(1131, trig_plain(static_cast<int32_t>(SBH) + 240)));
+    EXPECT_EQ(m.gov_pending_objects(), 0u);
+    EXPECT_EQ(m.gov_store().outstanding_count(), 0u);
+    // A not-yet-verifiable trigger at a non-superblock height is never held.
+    m.on_govobject(trig_obj(1132, trig_plain(static_cast<int32_t>(SBH) + 1)));
+    EXPECT_EQ(m.gov_pending_objects(), 0u);
+    EXPECT_EQ(m.gov_store().outstanding_count(), 0u);
+    // A masternode YES already buffered for the object keeps the unfunded
+    // verdict unprovable, as for an invalid signature.
+    m.set_vote_verifier([](const CoinStateMaintainer::GovVoteContext&) { return true; });
+    auto v = fund_vote(hash_of(1133), VOTE_OUTCOME_YES);
+    v.vote_id = hash_of(11331);
+    m.on_govvote(v, "mn-1");
+    answer = Sig::Valid;
+    m.on_govobject(trig_obj(1133, trig_plain(static_cast<int32_t>(SBH) + 1)));
+    EXPECT_FALSE(m.gov_store().has_trigger(hash_of(1133)));
+    EXPECT_EQ(m.gov_store().outstanding_kind(hash_of(1133)), GovOutstandingKind::OrphanYesVote);
+    EXPECT_EQ(m.superblock_resolution(SBH).reason, "trigger-orphan-votes");
+    // An invalid height is final: delivered again it is a processed object,
+    // not news (no R5 re-arm).
+    now += 100;
+    ASSERT_TRUE(m.gov_sync_complete());
+    const uint64_t seen_before = m.gov_triggers_seen();
+    m.on_govobject(trig_obj(1132, trig_plain(static_cast<int32_t>(SBH) + 1)));
+    EXPECT_EQ(m.gov_triggers_seen(), seen_before) << "an invalid height was processed again";
+    EXPECT_TRUE(m.gov_sync_complete()) << "a processed object re-armed R5";
+    EXPECT_EQ(m.gov_triggers_height_refused(), 3u);
+}
+
+// ── Per-masternode trigger rate check (Dash Core v24.0.6) ───────────────────
+// dashd keeps the creation times of the last 5 triggers it took from each
+// masternode (CRateCheckBuffer, governance/governance.h:63-150) and takes a new
+// one only if its time is within [now - 2 cycles, now + 1 h] and the rate of
+// the buffer with it added stays below 2 * 1.1 / cycle seconds
+// (MasternodeRateCheck, governance.cpp:754-816). The time of every trigger with
+// a valid signature that passed is added before the trigger store's rules run
+// (MasternodeRateUpdate, governance.cpp:353-356 and 719-730).
+namespace {
+
+using RateKey = TriggerRateLimiter::Key;
+constexpr int64_t kTnCycleSecs = int64_t{DASH_SUPERBLOCK_CYCLE_TESTNET} * 150;   // 3,600 s
+
+RateKey rate_mn(uint64_t n) { return {hash_of(0x7100000000000000ULL + n), static_cast<uint32_t>(n)}; }
+
+// Times held for masternode `mn`, or -1 when it has no buffer.
+int held(const TriggerRateLimiter& l, const RateKey& mn) {
+    const TriggerRateBuffer* b = l.find(mn);
+    return b ? b->count() : -1;
+}
+
+// A trigger for `h` from masternode `mn` created at `time`, as object `id`.
+CoinStateMaintainer::GovObjectContext rate_obj(uint64_t id, int32_t h, const RateKey& mn,
+                                               int64_t time, bool testnet) {
+    const std::string addr = testnet ? "yeRZBWYfeNE4yVUHV4ZLs83Ppn9aMRH57A" : kDashP2PkhMain;
+    auto o = trig_obj(id, trigger_json(h, addr, "5.0", kPropHash));
+    o.mn_outpoint_hash  = mn.first;
+    o.mn_outpoint_index = mn.second;
+    o.time              = time;
+    return o;
+}
+
+} // namespace
+
+// CRateCheckBuffer: count, min, max and rate, with the oldest time dropped
+// once 5 are held.
+TEST(DashTriggerRate, BufferMatchesCore) {
+    TriggerRateBuffer b;
+    EXPECT_EQ(b.count(), 0);
+    EXPECT_EQ(b.rate(), 0.0);
+    EXPECT_EQ(b.min_time(), std::numeric_limits<int64_t>::max());
+    EXPECT_EQ(b.max_time(), 0);
+    for (int64_t t : {130, 100, 140, 110}) b.add(t);
+    EXPECT_EQ(b.count(), 4);
+    EXPECT_EQ(b.rate(), 0.0) << "fewer than 5 times: rate 0";
+    b.add(120);
+    EXPECT_EQ(b.count(), 5);
+    EXPECT_EQ(b.min_time(), 100);
+    EXPECT_EQ(b.max_time(), 140);
+    EXPECT_EQ(b.rate(), 5.0 / 40.0);
+    b.add(1000);   // drops 130, the oldest added, not the smallest
+    EXPECT_EQ(b.count(), 5);
+    EXPECT_EQ(b.min_time(), 100);
+    EXPECT_EQ(b.max_time(), 1000);
+    b.add(1000);   // drops 100
+    EXPECT_EQ(b.min_time(), 110);
+    TriggerRateBuffer eq;
+    for (int i = 0; i < 5; ++i) eq.add(7);
+    EXPECT_EQ(eq.rate(), 1.0e10) << "equal times: infinite rate";
+    static_assert(superblock_cycle_seconds(DASH_SUPERBLOCK_CYCLE_MAINNET) == 2'492'400);
+    static_assert(superblock_cycle_seconds(DASH_SUPERBLOCK_CYCLE_TESTNET) == 3'600);
+}
+
+// MasternodeRateCheck: the time window edges, a masternode with no buffer, and
+// the rate edge (5 times over 8,182 s pass, over 8,181 s do not, on testnet).
+TEST(DashTriggerRate, CheckTimeWindowAndRate) {
+    const int64_t now = kTrigTime;
+    TriggerRateLimiter l;
+    const auto a = rate_mn(1);
+    EXPECT_EQ(l.check(a, now - 2 * kTnCycleSecs, now, kTnCycleSecs), TriggerRateVerdict::Ok);
+    EXPECT_EQ(l.check(a, now - 2 * kTnCycleSecs - 1, now, kTnCycleSecs), TriggerRateVerdict::TooOld);
+    EXPECT_EQ(l.check(a, now + 3600, now, kTnCycleSecs), TriggerRateVerdict::Ok);
+    EXPECT_EQ(l.check(a, now + 3601, now, kTnCycleSecs), TriggerRateVerdict::TooNew);
+    // Four at the same second: the fifth makes 5 equal times.
+    for (uint64_t i = 0; i < 4; ++i) {
+        ASSERT_EQ(l.check(a, now, now, kTnCycleSecs), TriggerRateVerdict::Ok) << i;
+        l.note(a, now, hash_of(9000 + i));
+    }
+    EXPECT_EQ(l.check(a, now, now, kTnCycleSecs), TriggerRateVerdict::RateTooHigh);
+    EXPECT_EQ(l.check(a, now, now, kTnCycleSecs), TriggerRateVerdict::RateTooHigh)
+        << "check() must not change the buffer";
+    EXPECT_EQ(held(l, a), 4);
+    EXPECT_EQ(l.check(rate_mn(2), now, now, kTnCycleSecs), TriggerRateVerdict::Ok)
+        << "another masternode has its own buffer";
+    // Rate edge: max rate 2.2 / 3,600; 5 / 8,182 is below it, 5 / 8,181 is not.
+    const int64_t t0 = now - 2 * kTnCycleSecs;
+    TriggerRateLimiter e;
+    const auto b = rate_mn(3);
+    for (uint64_t i = 0; i < 4; ++i) e.note(b, t0 + 1000 * static_cast<int64_t>(i), hash_of(9100 + i));
+    EXPECT_EQ(e.check(b, t0 + 8182, now, kTnCycleSecs), TriggerRateVerdict::Ok);
+    EXPECT_EQ(e.check(b, t0 + 8181, now, kTnCycleSecs), TriggerRateVerdict::RateTooHigh);
+    // An object is counted once.
+    e.note(b, t0 + 8182, hash_of(9100));
+    EXPECT_EQ(held(e, b), 4) << "an object already counted was counted again";
+    EXPECT_TRUE(e.counted(hash_of(9103)));
+    EXPECT_FALSE(e.counted(hash_of(9104)));
+}
+
+// A masternode's fifth trigger inside the rate window is not stored and leaves
+// no record; another masternode's trigger still is.
+TEST(DashTriggerRate, FifthTriggerFromOneMasternodeNotAdmitted) {
+    AdmitRig r(/*testnet=*/false, /*tip=*/kMainSb - 2'096);
+    const auto a = rate_mn(10);
+    for (uint64_t i = 0; i < 4; ++i) {
+        r.m.on_govobject(rate_obj(1201 + i, kMainSb, a, kTrigTime + static_cast<int64_t>(i), false));
+        ASSERT_TRUE(r.m.gov_store().has_trigger(hash_of(1201 + i))) << i;
+    }
+    r.m.on_govobject(rate_obj(1205, kMainSb, a, kTrigTime + 4, false));
+    EXPECT_FALSE(r.m.gov_store().has_trigger(hash_of(1205)))
+        << "a masternode's fifth trigger inside the rate window was stored";
+    EXPECT_EQ(r.m.gov_store().outstanding_count(), 0u) << "a refused trigger must not block";
+    EXPECT_EQ(r.m.gov_triggers_rate_refused(), 1u);
+    EXPECT_EQ(held(r.m.gov_trigger_rate(), a), 4) << "a refused trigger was counted";
+    r.m.on_govobject(rate_obj(1206, kMainSb, rate_mn(11), kTrigTime + 4, false));
+    EXPECT_TRUE(r.m.gov_store().has_trigger(hash_of(1206)));
+    EXPECT_EQ(r.m.gov_triggers_rate_refused(), 1u);
+}
+
+// The time window at the maintainer (testnet cycle: 2 cycles = 7,200 s).
+TEST(DashTriggerRate, CreationTimeOutsideTheWindowNotAdmitted) {
+    AdmitRig r(/*testnet=*/true, /*tip=*/TSH - 48);
+    r.m.on_govobject(rate_obj(1211, TSH, rate_mn(20), kTrigTime - 2 * kTnCycleSecs - 1, true));
+    EXPECT_FALSE(r.m.gov_store().has_trigger(hash_of(1211))) << "too old";
+    r.m.on_govobject(rate_obj(1212, TSH, rate_mn(21), kTrigTime + 3601, true));
+    EXPECT_FALSE(r.m.gov_store().has_trigger(hash_of(1212))) << "more than 1 h ahead";
+    EXPECT_EQ(r.m.gov_triggers_rate_refused(), 2u);
+    EXPECT_EQ(r.m.gov_trigger_rate().size(), 0u);
+    r.m.on_govobject(rate_obj(1213, TSH, rate_mn(22), kTrigTime - 2 * kTnCycleSecs, true));
+    EXPECT_TRUE(r.m.gov_store().has_trigger(hash_of(1213)));
+    r.m.on_govobject(rate_obj(1214, TSH, rate_mn(23), kTrigTime + 3600, true));
+    EXPECT_TRUE(r.m.gov_store().has_trigger(hash_of(1214)));
+}
+
+// A trigger the event height rule refuses still counts (dashd counts it before
+// AddTrigger), so after four of them the fifth, at a valid height, is refused.
+TEST(DashTriggerRate, TriggerRefusedForItsHeightStillCounts) {
+    AdmitRig r(/*testnet=*/false, /*tip=*/kMainSb - 2'096);
+    const auto a = rate_mn(30);
+    for (uint64_t i = 0; i < 4; ++i)
+        r.m.on_govobject(rate_obj(1221 + i, kMainSb + 1, a, kTrigTime, false));
+    ASSERT_EQ(r.m.gov_triggers_height_refused(), 4u);
+    EXPECT_EQ(held(r.m.gov_trigger_rate(), a), 4);
+    r.m.on_govobject(rate_obj(1225, kMainSb, a, kTrigTime, false));
+    EXPECT_FALSE(r.m.gov_store().has_trigger(hash_of(1225)));
+    EXPECT_EQ(r.m.gov_triggers_rate_refused(), 1u);
+}
+
+// A trigger delivered again is counted once and not checked again: four
+// triggers from one masternode are refused for being more than two cycles
+// ahead (the first five times), and once the tip moves all four are admitted
+// when delivered again; a fifth is refused.
+TEST(DashTriggerRate, TriggerDeliveredAgainCountsOnce) {
+    AdmitRig r(/*testnet=*/false, kMainSb - 2 * kMainCycle - 1);
+    const auto a = rate_mn(40);
+    for (int i = 0; i < 5; ++i)
+        r.m.on_govobject(rate_obj(1231, kMainSb, a, kTrigTime, false));
+    ASSERT_EQ(r.m.gov_triggers_height_refused(), 5u);
+    EXPECT_EQ(held(r.m.gov_trigger_rate(), a), 1) << "one object counted more than once";
+    for (uint64_t i = 0; i < 3; ++i)
+        r.m.on_govobject(rate_obj(1232 + i, kMainSb, a, kTrigTime, false));
+    ASSERT_EQ(held(r.m.gov_trigger_rate(), a), 4);
+    r.set_tip(kMainSb - 2 * kMainCycle);
+    for (uint64_t i = 0; i < 4; ++i) {
+        r.m.on_govobject(rate_obj(1231 + i, kMainSb, a, kTrigTime, false));
+        EXPECT_TRUE(r.m.gov_store().has_trigger(hash_of(1231 + i)))
+            << i << ": a counted trigger delivered again was checked again";
+    }
+    EXPECT_EQ(r.m.gov_triggers_rate_refused(), 0u);
+    r.m.on_govobject(rate_obj(1235, kMainSb, a, kTrigTime, false));
+    EXPECT_FALSE(r.m.gov_store().has_trigger(hash_of(1235)));
+    EXPECT_EQ(r.m.gov_triggers_rate_refused(), 1u);
+}
+
+// What a refused trigger leaves: it is not remembered as processed (delivered
+// again it is checked again), a held copy and its record are dropped, and a
+// masternode YES already buffered for it keeps the unfunded verdict
+// unprovable. A trigger whose signature cannot be checked is not counted.
+TEST(DashTriggerRate, RefusedTriggerRecords) {
+    using Sig = CoinStateMaintainer::GovSigCheck;
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    int64_t now = kTrigTime;
+    m.on_mn_list_update(single_mn(p2pkh_script(0x30)));
+    arm_tristate(m, now);
+    Sig answer = Sig::Valid;
+    m.set_object_verifier([&answer](const CoinStateMaintainer::GovObjectContext&) {
+        return answer;
+    });
+    const auto a = rate_mn(50);
+    const int32_t h = static_cast<int32_t>(SBH);
+    for (uint64_t i = 0; i < 4; ++i)
+        m.on_govobject(rate_obj(1241 + i, h, a, now, true));
+    ASSERT_EQ(m.gov_store().trigger_count(), 4u);
+    // Not yet verifiable: held, not counted, not refused.
+    answer = Sig::CannotVerify;
+    m.on_govobject(rate_obj(1245, h, a, now, true));
+    ASSERT_EQ(m.gov_pending_objects(), 1u);
+    ASSERT_EQ(m.gov_store().outstanding_count(), 1u);
+    EXPECT_EQ(m.gov_triggers_rate_refused(), 0u);
+    EXPECT_EQ(held(m.gov_trigger_rate(), a), 4);
+    // Verifiable on a later delivery: refused, held copy and record dropped.
+    answer = Sig::Valid;
+    m.on_govobject(rate_obj(1245, h, a, now, true));
+    EXPECT_FALSE(m.gov_store().has_trigger(hash_of(1245)));
+    EXPECT_EQ(m.gov_pending_objects(), 0u);
+    EXPECT_EQ(m.gov_store().outstanding_count(), 0u);
+    EXPECT_EQ(m.gov_triggers_rate_refused(), 1u);
+    // Not final: delivered again, it is checked again.
+    m.on_govobject(rate_obj(1245, h, a, now, true));
+    EXPECT_EQ(m.gov_triggers_rate_refused(), 2u) << "a rate refusal was remembered as processed";
+    // A masternode YES already buffered for a refused trigger.
+    m.set_vote_verifier([](const CoinStateMaintainer::GovVoteContext&) { return true; });
+    auto v = fund_vote(hash_of(1246), VOTE_OUTCOME_YES);
+    v.vote_id = hash_of(12461);
+    m.on_govvote(v, "mn-1");
+    m.on_govobject(rate_obj(1246, h, a, now, true));
+    EXPECT_FALSE(m.gov_store().has_trigger(hash_of(1246)));
+    EXPECT_EQ(m.gov_store().outstanding_kind(hash_of(1246)), GovOutstandingKind::OrphanYesVote);
+    EXPECT_EQ(m.superblock_resolution(SBH).reason, "trigger-orphan-votes");
+}
+
+// The creation time reaches the maintainer from the governance feed, and the
+// coin P2P client puts the message's nTime into the feed record.
+TEST(DashTriggerRate, CreationTimeCarriedFromTheWire) {
+    ::dash::interfaces::Node node;
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    m.set_now_fn([]() { return kTrigTime; });
+    m.set_gov_params(/*testnet=*/false, DASH_GOV_MIN_QUORUM_MAINNET);
+    m.set_object_verifier([](const CoinStateMaintainer::GovObjectContext&) {
+        return CoinStateMaintainer::GovSigCheck::Valid;
+    });
+    auto sub = c2pool::dash::wire_govobject_ingest(node, m);
+    ::dash::interfaces::Node::GovObjectRecord r;
+    r.object_hash = hash_of(1251);
+    r.object_type = GOVERNANCE_OBJECT_TRIGGER;
+    r.vch_data = plain_bytes(trigger_json(kMainSb, kDashP2PkhMain, "5.0", kPropHash));
+    r.mn_outpoint_hash = rate_mn(60).first;
+    r.time = kTrigTime;
+    node.new_govobject.happened(r);
+    EXPECT_TRUE(m.gov_store().has_trigger(hash_of(1251)))
+        << "the feed record's creation time did not reach the maintainer";
+    EXPECT_EQ(m.gov_triggers_rate_refused(), 0u);
+
+    std::ifstream in(DASH_P2P_CLIENT_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_P2P_CLIENT_SRC;
+    std::stringstream buf;
+    buf << in.rdbuf();
+    std::string code;
+    std::istringstream lines(buf.str());
+    for (std::string line; std::getline(lines, line);) {
+        const auto c = line.find("//");
+        code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    const auto at = code.find("ADD_P2P_HANDLER(govobj)");
+    ASSERT_NE(at, std::string::npos);
+    const auto end = code.find("ADD_P2P_HANDLER(", at + 1);
+    const std::string handler = code.substr(at, end == std::string::npos ? std::string::npos : end - at);
+    EXPECT_NE(handler.find("rec.time        = msg->m_time;"), std::string::npos)
+        << "the govobj handler does not put nTime into the feed record";
 }
 
 // ── Dash Core 24.0.6 parity: only ACCEPTED items re-arm govsync quiescence,

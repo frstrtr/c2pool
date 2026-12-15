@@ -41,7 +41,8 @@ struct MempoolTestAccess {
         e.time_added = std::time(nullptr);
         m.m_pool[e.txid] = e;
         m.m_time_index.emplace(e.time_added, e.txid);
-        m.m_total_bytes += e.base_size;
+        m.m_total_bytes += size_t(e.base_size) + e.witness_size;
+        m.m_base_bytes  += e.base_size;
         m.m_feerate_index.emplace(m.m_pool[e.txid].feerate(), e.txid);
     }
 };

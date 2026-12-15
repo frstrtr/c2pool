@@ -62,7 +62,8 @@ uint64_t all_16(uint32_t) { return 16u; }
 // A chain of `n` shares of type ShareT. Share i has desired_version vote_of(i);
 // peer_addr alternates between VT_PEER_A and VT_PEER_B.
 template <typename ShareT>
-uint256 build_chain(dash::ShareChain& ch, uint32_t n, uint64_t (*vote_of)(uint32_t))
+uint256 build_chain(dash::ShareChain& ch, uint32_t n, uint64_t (*vote_of)(uint32_t),
+                    NetService (*origin_of)(uint32_t) = nullptr)
 {
     uint256 prev;
     for (uint32_t i = 0; i < n; ++i) {
@@ -71,11 +72,23 @@ uint256 build_chain(dash::ShareChain& ch, uint32_t n, uint64_t (*vote_of)(uint32
         s->m_prev_hash = prev;
         s->m_bits = s->m_max_bits = VT_BITS;
         s->m_desired_version = vote_of(i);
-        s->peer_addr = (i % 2 == 0) ? VT_PEER_A : VT_PEER_B;
+        s->peer_addr = origin_of ? origin_of(i) : ((i % 2 == 0) ? VT_PEER_A : VT_PEER_B);
         ch.add(s);
         prev = s->m_hash;
     }
     return prev;
+}
+
+// Every other share restored from the store, the rest received from VT_PEER_A.
+NetService restored_or_peer_a(uint32_t i)
+{
+    return (i % 2 == 0) ? dash::restored_share_origin() : VT_PEER_A;
+}
+// Every other share restored, the rest received from VT_PEER_A or VT_PEER_B.
+NetService restored_or_two_peers(uint32_t i)
+{
+    if (i % 2 == 0) return dash::restored_share_origin();
+    return (i % 4 == 1) ? VT_PEER_A : VT_PEER_B;
 }
 
 int64_t tip_desired(dash::ShareChain& ch, const uint256& tip)
@@ -159,6 +172,59 @@ TEST(DashVoteTypeRules, V36TypeWindowDesired37LiftsTo3600)
     node.set_best(tip);
     node.apply_min_protocol_ratchet();
     EXPECT_EQ(node.runtime_min_protocol_version(), TARGET);
+}
+
+// v36-type window after a restart: half the shares restored from the store,
+// the other half received from ONE peer. The restored shares add no origin, so
+// the window has one origin and the floor stays at 1700, although the weights
+// (restored votes included) pass the 95% gate.
+TEST(DashVoteTypeRules, V36RestoredPlusOnePeerStaysAt1700)
+{
+    IdentityGuard guard;
+    RatchetNode node;
+    auto& ch = node.tracker().chain;
+    ASSERT_EQ(node.runtime_min_protocol_version(), COLD);
+    const uint256 tip = build_chain<dash::DashV36Share>(ch, full_chain_size(), mostly_36, restored_or_peer_a);
+    node.set_best(tip);
+    node.apply_min_protocol_ratchet();
+    EXPECT_EQ(node.runtime_min_protocol_version(), COLD);
+}
+
+// COMPANION: the same restored half with two peers in the other half lifts:
+// restored votes keep their weight, and the two peers are two origins.
+TEST(DashVoteTypeRules, V36RestoredPlusTwoPeersLiftsTo3600)
+{
+    IdentityGuard guard;
+    RatchetNode node;
+    auto& ch = node.tracker().chain;
+    ASSERT_EQ(node.runtime_min_protocol_version(), COLD);
+    const uint256 tip = build_chain<dash::DashV36Share>(ch, full_chain_size(), mostly_36, restored_or_two_peers);
+    node.set_best(tip);
+    node.apply_min_protocol_ratchet();
+    EXPECT_EQ(node.runtime_min_protocol_version(), TARGET);
+}
+
+// Restored votes keep their weight: the tally over a window whose shares are all
+// restored equals the tally over the same votes received from a peer.
+TEST(DashVoteTypeRules, RestoredVotesKeepTheirWeight)
+{
+    namespace vn = dash::version_negotiation;
+    IdentityGuard guard;
+    RatchetNode restored, received;
+    auto all_restored = [](uint32_t) { return dash::restored_share_origin(); };
+    auto all_peer_a   = [](uint32_t) { return VT_PEER_A; };
+    const uint256 tr = build_chain<dash::DashV36Share>(restored.tracker().chain, full_chain_size(), mostly_36, all_restored);
+    const uint256 tp = build_chain<dash::DashV36Share>(received.tracker().chain, full_chain_size(), mostly_36, all_peer_a);
+    ASSERT_EQ(tr, tp);
+    const uint64_t CL = SharechainConfig::chain_length();
+    const auto wr = vn::get_desired_version_weights(restored.tracker().chain, tr, CL);
+    const auto wp = vn::get_desired_version_weights(received.tracker().chain, tp, CL);
+    ASSERT_FALSE(wr.empty());
+    EXPECT_EQ(wr, wp);
+    EXPECT_EQ(dash::count_distinct_yes_origins(
+                  vn::get_desired_version_origins(restored.tracker().chain, tr, CL), 36), 0);
+    EXPECT_EQ(dash::count_distinct_yes_origins(
+                  vn::get_desired_version_origins(received.tracker().chain, tp, CL), 36), 1);
 }
 
 // Isolated v36 chain: 3601 before and after, for either window.
