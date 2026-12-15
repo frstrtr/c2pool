@@ -45,6 +45,7 @@
 using c2pool::storage::FoundBlockRecord;
 using c2pool::storage::FoundBlockStore;
 using c2pool::storage::MergedBlockRecord;
+using c2pool::storage::RoundSplitStore;
 using c2pool::storage::MergedBlockStore;
 
 namespace {
@@ -1196,4 +1197,39 @@ TEST(MergedBlockStoreKat, MblkRecordsInteroperateWithThe2e6db7b5fSerializer)
     EXPECT_DOUBLE_EQ(nd_back.difficulty, 0.0);
     EXPECT_DOUBLE_EQ(nd_back.pool_hashrate, 1.48e11);
     EXPECT_DOUBLE_EQ(O::MergedBlockRecord::deserialize(nd_bytes).difficulty, 0.0);
+}
+
+// ── rwrk / rwacc (#1830 round splits) ────────────────────────────────────────
+
+TEST(FoundBlockStoreKat, RoundSplitSegmentsAndAccumulatorPersistUnderTheirOwnKeys)
+{
+    namespace luck = core::luck;
+    const auto seg = luck::RoundSegment::make("0014aa", {{"0014aa", 3.0}, {"a914bb", 1.0}}, 8.0);
+    luck::RoundAccumulator acc;
+    acc.add("0014aa", 2.0);
+    TempDb t("rwrk_roundtrip");
+    ASSERT_TRUE(t.db.open());
+    {
+        RoundSplitStore rs(t.db);
+        ASSERT_TRUE(rs.store_segment("BIP110", kHashA, seg));
+        ASSERT_TRUE(rs.store_accumulator("BIP110", acc));
+    }
+    t.db.close();
+    ASSERT_TRUE(t.db.open());   // a restart
+    RoundSplitStore rs(t.db);
+    const auto back = rs.load_segment("BIP110", kHashA);
+    ASSERT_TRUE(back.has_value());
+    EXPECT_EQ(back->finder_script, "0014aa");
+    EXPECT_EQ(back->work, seg.work);
+    EXPECT_EQ(back->needed, 8.0);
+    EXPECT_EQ(rs.load_accumulator("BIP110").work(), acc.work());
+    EXPECT_FALSE(rs.load_segment("BIP110", kHashB).has_value());
+    EXPECT_FALSE(rs.load_segment("LTC", kHashA).has_value());
+    EXPECT_TRUE(rs.load_accumulator("LTC").empty());
+    // Own keys: no fblk: record appears, and a damaged record reads as none.
+    EXPECT_TRUE(t.db.list_keys("fblk:", 10).empty());
+    ASSERT_TRUE(t.db.put(RoundSplitStore::segment_key("BIP110", kHashB), std::vector<uint8_t>{1, 2, 3}));
+    EXPECT_FALSE(rs.load_segment("BIP110", kHashB).has_value());
+    ASSERT_TRUE(t.db.put(RoundSplitStore::accumulator_key("DASH"), std::vector<uint8_t>{9}));
+    EXPECT_TRUE(rs.load_accumulator("DASH").empty());
 }
