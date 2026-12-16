@@ -1065,6 +1065,12 @@ public:
     nlohmann::json getmessageblob(const std::string& request_id = "");
     void set_pool_payout_address(const std::string& address);
     void set_pool_fee_percent(double fee_percent);
+    // The author fee (--give-author) of the shares this node mints, kept as
+    // the share's donation field: core::donation_percent_to_u16(pct); a
+    // --redistribute split share carries its own (kSplitShareDonation,
+    // author_fee.hpp:39). Display only: /local_stats author_fee_percent,
+    // donation_percent and donation_proportion. Unset: 0.
+    void set_author_fee_percent(double pct);
 
     // /local_stats pool-stats-site fields (p2pool forks' network_height,
     // payment_scheme, last_block_found, miner_count, min_payout_threshold).
@@ -1941,6 +1947,10 @@ public:
     /// Remember the payee addresses of a PPLNS distribution (bounded) so a
     /// pre-fix pubkey-hash row can be shown under its address.
     void note_pplns_payees(const std::vector<std::pair<std::string, uint64_t>>& outputs);
+    /// /global_stats pool_author_fee_percent: the donation script's share of
+    /// the outputs /current_payouts serves, in percent. null when there are
+    /// no outputs, or no donation script to find among them.
+    nlohmann::json pool_author_fee_percent();
     /// Block-explorer prefix for a merged (aux) chain label ("" = none known,
     /// emitted as null). The parent prefix (block_explorer_prefix) must never
     /// link an aux hash: blockchair/litecoin answers "not found" for a DOGE id.
@@ -2832,6 +2842,9 @@ private:
 
     // Pool fee percent (set via set_pool_fee_percent)
     double m_pool_fee_percent{0.0};
+    // The share donation field the author fee is committed as (set via
+    // set_author_fee_percent), out of 65535.
+    std::atomic<uint16_t> m_author_fee_u16{0};
 
     // set_payment_scheme / set_min_payout_threshold_sat (-1: unset).
     mutable std::mutex m_local_stats_meta_mutex;

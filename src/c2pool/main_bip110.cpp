@@ -1908,8 +1908,18 @@ int run_embedded(bool coin_p2p_discover,
         // web-static copied from THIS commit next to the binary/CWD.
         web_server->set_dashboard_dir("web-static");
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
-        // Node fee card — configured node-owner fee percent.
-        mi->set_pool_fee_percent(node_owner_fee_pct);
+        // Fees for the Node fee card and local_stats.author_fee_percent.
+        // With --bip110-sharechain the shares carry the donation 66 whatever
+        // --give-author says (sharechain_wiring.hpp, WIRE-GENESIS freeze);
+        // the node fee is --fee. Without it no share is minted, and the
+        // donation script is the --node-owner-address (above): --give-author
+        // is paid to the node owner, in one output with --fee
+        // (work_source.cpp build_connection_coinbase). The author gets
+        // nothing there, and the node owner gets --fee plus --give-author.
+        // With no --node-owner-address there is no owner output (no owner
+        // script, no donation script): nobody is paid a node fee.
+        mi->set_pool_fee_percent(sharechain_enabled ? node_owner_fee_pct : (donation_address.empty() ? 0.0 : node_owner_fee_pct + give_author_pct));
+        mi->set_author_fee_percent(sharechain_enabled ? 66 * 100.0 / 65535.0 : 0.0);
 
         // Node topology card: embedded SPV follower state + the old StatusHttp
         // fork fields (blake2b_height / on_blake2b_chain) find their honest new

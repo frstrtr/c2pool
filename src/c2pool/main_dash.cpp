@@ -5212,6 +5212,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // (consensus-safe). --redistribute -> broken-credential policy.
         dash::mint::MintFeePolicy fee_policy;
         fee_policy.donation_u16       = dash::mint::donation_percent_to_u16(dev_donation);
+        // /local_stats author_fee_percent: the same donation field.
+        if (web_server)
+            web_server->get_mining_interface()->set_author_fee_percent(dev_donation);
         fee_policy.node_owner_fee_pct = node_owner_fee;
         fee_policy.redistribute =
             dash::mint::MintFeePolicy::parse_redistribute(redistribute_mode);
