@@ -522,6 +522,20 @@ if (BUILD_TESTING AND GTest_FOUND)
         DASH_NODE_CPP_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/impl/dash/node.cpp"
         DASH_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/c2pool/main_dash.cpp")
 
+    # test_dash_round_segment_wiring.cpp: the round segment of each DASH found
+    # block (#1830, impl/dash/round_segment_wiring.hpp). A record site only
+    # reports to the lane's ordered round-record queue; the queue's drain
+    # walks the reports oldest first under the tracker's read guard and
+    # writes after releasing it; a busy tracker and a win's share not held
+    # yet are tried again by a timer; a block without a share has no finder;
+    # every reported block gets a segment. REAL NodeImpl, share chain and
+    # LevelDB; the record sites, the queue and the shutdown drain of
+    # main_dash.cpp through C2POOL_IMPL_DIR. Same harness and link set;
+    # folded in for the same reason.
+    target_sources(test_dash_node PRIVATE test_dash_round_segment_wiring.cpp)
+    target_compile_definitions(test_dash_node PRIVATE
+        C2POOL_IMPL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../src/impl")
+
     # DASH S8 per-miner work-target MODULATION KAT (work.py:308-326 oracle pin):
     # pool-share cap (1.67%) + dust-threshold ease + average_attempts_to_target.
     # Header-only (stratum/work_target.hpp over core/target_utils + config_pool);

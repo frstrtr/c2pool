@@ -173,6 +173,9 @@
 #include <impl/dash/deferred_mint_dash.hpp>    // dash::mint::DeferredSolve / mint_solve_once — deferred-mint queue binding
 #include <impl/dash/share_messages.hpp>        // dash::validate_message_data — operator message-blob validation (EMIT side, mirrors main_ltc.cpp)
 #include <c2pool/storage/found_block_store.hpp>  // FoundBlockStore/Record + LevelDBStore + MergedBlockStore (persistence, main_ltc parity)
+#include <c2pool/storage/round_record_queue.hpp>    // #1830 the ordered queue of the round records (display only)
+#include <c2pool/storage/round_split_recorder.hpp>  // #1830 round segments of found blocks (display only)
+#include <impl/dash/round_segment_wiring.hpp>     // #1830 the DASH round queue, removal watcher, save timer
 #include <c2pool/storage/the_checkpoint.hpp>   // TheCheckpointStore — #159 (G9) DASH parity wiring (inert until merged mining)
 #include <core/analytics_tag.hpp>              // --analytics-id / web.analytics_id
 #include <core/web_server.hpp>                 // core::WebServer — the EXISTING c2pool dashboard (same wiring main_ltc.cpp uses)
@@ -1838,6 +1841,18 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     dash::Node& p2p_node = *p2p_node_holder;
     p2p_node_holder->set_lifetime(p2p_node_holder);
     assert(p2p_node_holder->lifetime_armed() && "DASH sharechain node dial/accept lifetime failed to arm");
+    // #1830 round segments of found blocks (display only;
+    // impl/dash/round_segment_wiring.hpp). Set with the found-block store
+    // below; null when that store does not open. Every round record of the
+    // recorder goes through its one queue
+    // (c2pool/storage/round_record_queue.hpp). Declared after ioc and the
+    // node: the queue's timer lives on ioc, and the tasks and timers that
+    // carry the node's address live in ioc's queue, run only inside the run
+    // loop below, and are dropped unrun when ioc is destroyed, after the
+    // node. The queue's owners are this scope and its own tasks on ioc; the
+    // record sites hold it weakly.
+    std::shared_ptr<c2pool::storage::RoundSplitRecorder> round_split;
+    dash::round_segments::RoundQueuePtr<dash::Node> round_queue;
 
     // ── Mint slice 3/3: consensus params + sharechain persistence ────────
     // The tracker's CoinParams carry the X11 pow_func + targets every
@@ -2345,6 +2360,26 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 );
                 mi->load_persisted_found_blocks();
                 LOG_INFO << "[Pool] DASH found-block persistence enabled at " << fblk_db_path;
+
+                // #1830 round segments: the keys rwrk:/rwacc:/rwmrk: of the
+                // chain "DASH" in this LevelDB. The held window is the prune
+                // depth of clean_tracker's drop-tails. The removal watcher of
+                // the round accumulator goes on the tracker's chain here, on
+                // this thread, before the run loop starts: the compute thread
+                // starts with the first think, which the run loop posts.
+                // The recorder's one queue is made with it, on the default
+                // timing. Display only.
+                try {
+                    round_split = std::make_shared<c2pool::storage::RoundSplitRecorder>(
+                        fblk_leveldb, dash::round_segments::kChainLabel,
+                        dash::round_segments::held_window_now());
+                    dash::round_segments::watch_round_removals(&p2p_node, round_split);
+                    round_queue = dash::round_segments::make_round_queue(ioc, &p2p_node, round_split);
+                } catch (...) {
+                    round_queue.reset();
+                    round_split.reset();
+                    LOG_WARNING << "[Pool] DASH round segments disabled: the stored state did not load";
+                }
 
                 // #159 (G6): seed the network-difficulty series from the restored
                 // found-block rows so the long-horizon diff curve is rebuildable
@@ -4680,7 +4715,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             dash::dashboard::make_on_block_found(
                 won_node, testnet,
                 [&ioc](std::function<void()> work) { boost::asio::post(ioc, std::move(work)); },
-                [won_ws](const dash::dashboard::FoundBlockRow& row) {
+                [won_ws, round_weak = std::weak_ptr<dash::round_segments::RoundQueue<dash::Node>>(round_queue)](
+                    const dash::dashboard::FoundBlockRow& row) {
                     auto* mi = won_ws->get_mining_interface();
                     LOG_INFO << "[DASH] GOT BLOCK FROM POOL! height=" << row.height
                              << " hash=" << row.block_hash.GetHex().substr(0, 16)
@@ -4693,6 +4729,26 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         /*pool_hashrate=*/0.0,
                         row.subsidy,
                         core::MiningInterface::BlockAuthorship::sharechain_peer);
+                    // #1830: the row's round record, from the share the
+                    // tracker hook fired for (the row's block hash is that
+                    // share's hash): it is the start and the finder, and it
+                    // is not waited for. The report is the row's hash and
+                    // four constants, handed to the queue, which puts it on
+                    // its pending list under the list's own mutex: nothing
+                    // here reads the tracker or takes its lock, and nothing
+                    // thrown leaves this handler.
+                    try {
+                        if (const auto queue = round_weak.lock()) {
+                            c2pool::storage::RoundReport seg_report;
+                            seg_report.block_hash = row.block_hash.GetHex();
+                            seg_report.start = row.block_hash;
+                            seg_report.start_is_finder = true;
+                            seg_report.share_tries = 0;
+                            seg_report.absent_walks_from_best = false;
+                            queue->report(seg_report);
+                        }
+                    } catch (...) {
+                    }
                     mi->schedule_block_verification(row.block_hash.GetHex());
                 });
 
@@ -5238,7 +5294,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             // appeared on the recent-blocks card (main_ltc.cpp:2970 parity).
             // Display only; the callback runs after dispatch, never gates it.
             work_source->set_on_found_block_fn(
-                [ws](uint32_t height, const uint256& block_hash,
+                [ws, round_weak = std::weak_ptr<dash::round_segments::RoundQueue<dash::Node>>(round_queue)](
+                     uint32_t height, const uint256& block_hash,
                      const std::string& miner, bool reached_network,
                      uint64_t subsidy) {
                     auto* mi = ws->get_mining_interface();
@@ -5265,6 +5322,28 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         // Local dispatch: THIS node built the template and
                         // sent the block. Whatever we pinned rode it.
                         core::MiningInterface::BlockAuthorship::this_node);
+                    // #1830: the row's round record, handed to the queue,
+                    // which puts it on its pending list under the list's
+                    // own mutex: no tracker lock, no store write and no
+                    // wait here, and nothing thrown reaches the submit. The
+                    // win is minted as a share after this
+                    // callback, under the block's own hash: the queue waits
+                    // for that share, 10 drains at most, and it is the start
+                    // and the finder. A win that is not minted has no share
+                    // of its own: its walk starts at the best share and it
+                    // has no finder, whatever address its row shows.
+                    try {
+                        if (const auto queue = round_weak.lock()) {
+                            c2pool::storage::RoundReport seg_report;
+                            seg_report.block_hash = block_hash.GetHex();
+                            seg_report.start = block_hash;
+                            seg_report.start_is_finder = true;
+                            seg_report.share_tries = 10;
+                            seg_report.absent_walks_from_best = true;
+                            queue->report(seg_report);
+                        }
+                    } catch (...) {
+                    }
                     // Arm the post-broadcast confirm/orphan poller so this local
                     // win flips off "pending" (main_ltc.cpp:4258 parity).
                     // Telemetry only; runs after dispatch, never gates it.
@@ -6008,6 +6087,12 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     };
     think_timer->expires_after(std::chrono::seconds(15));
     think_timer->async_wait(*think_tick);
+
+    // #1830: save the round accumulator every 30 s (the recorder's own store
+    // mutex, no tracker lock).
+    auto round_flush_timer = std::make_shared<io::steady_timer>(ioc);
+    if (round_split)
+        dash::round_segments::arm_round_flush(round_flush_timer, round_split);
 
     // ── D-MINER.7: alert-relay tick (IO thread, every 5 s) ─────────────────
     // Samples the SAME per-session stratum registry /local_stats reads
@@ -13484,6 +13569,25 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // the in-flight tail against still-live state. Any post-back to the stopped
     // ioc simply never executes. Idempotent with the ~NodeImpl belt below.
     p2p_node.join_compute_pools();
+
+    // #1830: the round records still pending get their segments now: every
+    // report made before this line is on the queue's list, whether or not
+    // the IO context ran after it. The run
+    // loop has returned and the compute thread is joined, so nothing reports
+    // to the queue, no other drain runs and the tracker's lock is free.
+    // drain_now() waits 1 s at most for that lock (20 tries, 50 ms apart) and
+    // lets nothing out.
+    if (round_queue)
+        round_queue->drain_now();
+
+    // #1830: the round accumulator (its own mutex, no tracker lock; the
+    // compute thread is joined by here, and the run loop has returned).
+    if (round_split) {
+        try {
+            round_split->flush();
+        } catch (...) {
+        }
+    }
 
     // Tear the acceptor + sessions down while the work source and node_coin_state
     // it references are still alive -- explicit reset keeps destruction order safe
