@@ -257,18 +257,41 @@ inline std::vector<NetService> bch_testnet4_fixed_seeds()
     return bch_fixed_seed_services(kBchTestnet4FixedSeeds);
 }
 
-/// Get DNS seeds for the appropriate BCH network.
-/// (testnet currently routes to testnet3 — switch to bch_testnet4_dns_seeds()
-/// in the M3 live-validation step if testnet4 is the integration target.)
-inline std::vector<c2pool::dns::DnsSeed> bch_dns_seeds(bool testnet)
+/// The network whose seed lists a node uses.
+enum class BchSeedNet { Mainnet, Testnet3, Testnet4, Regtest };
+
+/// The seed network from the node's flags. main_bch sets the testnet flag for
+/// testnet4 and regtest too, so regtest and testnet4 are tested first.
+constexpr BchSeedNet bch_seed_net(bool regtest, bool testnet4, bool testnet)
 {
-    return testnet ? bch_testnet_dns_seeds() : bch_mainnet_dns_seeds();
+    return regtest  ? BchSeedNet::Regtest
+         : testnet4 ? BchSeedNet::Testnet4
+         : testnet  ? BchSeedNet::Testnet3
+         :            BchSeedNet::Mainnet;
 }
 
-/// Get fixed fallback seeds for the appropriate BCH network.
-inline std::vector<NetService> bch_fixed_seeds(bool testnet)
+/// DNS seeds of the network. Regtest has none (BCHN clears them).
+inline std::vector<c2pool::dns::DnsSeed> bch_dns_seeds(BchSeedNet net)
 {
-    return testnet ? bch_testnet_fixed_seeds() : bch_mainnet_fixed_seeds();
+    switch (net) {
+    case BchSeedNet::Mainnet:  return bch_mainnet_dns_seeds();
+    case BchSeedNet::Testnet3: return bch_testnet_dns_seeds();
+    case BchSeedNet::Testnet4: return bch_testnet4_dns_seeds();
+    case BchSeedNet::Regtest:  return {};
+    }
+    return {};
+}
+
+/// Fixed fallback seeds of the network. Regtest has none (BCHN clears them).
+inline std::vector<NetService> bch_fixed_seeds(BchSeedNet net)
+{
+    switch (net) {
+    case BchSeedNet::Mainnet:  return bch_mainnet_fixed_seeds();
+    case BchSeedNet::Testnet3: return bch_testnet_fixed_seeds();
+    case BchSeedNet::Testnet4: return bch_testnet4_fixed_seeds();
+    case BchSeedNet::Regtest:  return {};
+    }
+    return {};
 }
 
 } // namespace coin

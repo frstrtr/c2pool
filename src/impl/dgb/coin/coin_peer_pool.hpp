@@ -61,6 +61,13 @@ struct DgbPoolCoin {
 
     static uint256 txid(const Tx& tx) { return compute_txid(MutableTransaction(tx)); }
     static uint256 wtxid(const Tx& tx) { return compute_wtxid(MutableTransaction(tx)); }
+
+    /// Its serialized size, witness included (a peer's delivered bytes).
+    static size_t tx_bytes(const Tx& tx)
+    {
+        MutableTransaction mtx(tx);
+        return pack(TX_WITH_WITNESS(mtx)).size();
+    }
 };
 
 using PoolPeer         = btc::coin::PoolPeer;

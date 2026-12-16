@@ -406,6 +406,11 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # (impl/dash/dashboard_best_share.hpp, header-only over core) raises the
     # Best Share legs only; the per-miner hashrate ring keeps the share-target
     # rate. Same fold-into-core_test reasoning as every TU here.
+    # thread_stack_floor_test.cpp: core::ensure_thread_stack_floor
+    # (core/thread_stack_floor.hpp): a 2 MiB process default for thread
+    # stacks is raised to 8 MiB and a std::thread started afterwards gets
+    # it; a larger or equal default is kept and nothing is logged. Same
+    # fold-into-core_test reasoning as every TU here.
     add_executable(core_test
         http_get_bounded_test.cpp
         accepted_payout_script_test.cpp
@@ -417,6 +422,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         stratum_job_branches_test.cpp
         stratum_suppressed_job_test.cpp
         stratum_handshake_deadline_test.cpp
+        thread_stack_floor_test.cpp
         stratum_empty_login_refusal_test.cpp
         log_text_test.cpp
         stratum_duplicate_submit_test.cpp
