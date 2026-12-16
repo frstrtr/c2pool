@@ -423,8 +423,8 @@ endif()
 # (src/impl/bip110/pow.hpp) at Blake2bHeight=961640 and caps block weight (RDTS).
 # M1 is the daemonless SPV header-follower: main_bip110.cpp --run --coin-p2p-
 # discover dials NODE_BLAKE2B (bit 28) peers, downloads v2 headers, and follows
-# the BLAKE2b fork chain past 961640 (NO Knots/bitcoind daemon), exactly as
-# btc.voidbind runs embedded today. --selftest keeps the live BLAKE2b KAT arm.
+# the BLAKE2b fork chain past 961640 (NO Knots/bitcoind daemon), like the
+# embedded BTC lane. --selftest keeps the live BLAKE2b KAT arm.
 # It links the bip110_coin SPV lane (cloned from btc/coin) on top of the shared
 # core/pool/sharechain base — the same core OBJECT-lib web_server/stratum symbol
 # tangle that forces c2pool-btc to pull ltc/payout/merged is resolved by
@@ -552,7 +552,8 @@ add_test(NAME bip110_m2_workshape_kat COMMAND bip110_m2_workshape_kat)
 # the submit accepted.
 # Also (18r) and (22): the round segments of found blocks (#1830) -- the seams
 # of sharechain_wiring.hpp on the real Node, the sharechain walk against a fake
-# lookup, and the recorder against a fake chain and a LevelDB.
+# lookup, and the recorder against a fake chain and a LevelDB; (23): the
+# ordered round-record queue over a test node and a LevelDB recorder.
 add_executable(bip110_m3_serving_kat
     bip110_m3_serving_kat.cpp
     bip110_relay_template_kat.cpp

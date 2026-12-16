@@ -549,6 +549,7 @@ add_executable(bip110_peer_info_snapshot_kat
     test/bip110_version_gate_kat.cpp        # share-version transition (core rule)
     test/bip110_best_share_lock_kat.cpp     # best_share_hash reader discipline
     test/bip110_think_slot_kat.cpp          # think slot: released only by its cycle
+    test/bip110_send_shares_lock_kat.cpp    # send_shares under the caller's lock
     node.cpp
     protocol_actual.cpp
     ${CMAKE_SOURCE_DIR}/src/impl/bip110/crypto/blake2b.c
