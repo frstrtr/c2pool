@@ -859,6 +859,15 @@ if(UNIX)
   set_tests_properties(ltc_regtest_flag_parses PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+# Behaviour: c2pool-bch --pool stopped by SIGTERM or SIGINT exits 0 through the
+# shutdown flush in bch::standup_pool_run (the stat log is written). Regtest,
+# loopback only; the coin peer is a closed port.
+if(UNIX)
+  add_test(NAME bch_stop_signal_flush
+           COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/bch_stop_signal_flush.sh $<TARGET_FILE:c2pool-bch>)
+  set_tests_properties(bch_stop_signal_flush PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
+endif()
+
 # ── c2pool-ltc explorer on by default; off by config or --no-explorer ──
 # The resolution and the main_ltc.cpp pins are in share_test
 # (src/impl/ltc/test/ltc_explorer_setting_test.cpp).
