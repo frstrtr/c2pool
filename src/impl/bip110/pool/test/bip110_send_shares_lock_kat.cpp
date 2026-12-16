@@ -7,8 +7,11 @@
 // std::shared_mutex twice, so send_shares takes the caller's lock and locks
 // nothing itself.
 //
+//   [0] the caller's shared lock on m_tracker_mutex: the tip is reported
+//       sent and its bytes reach a real loopback peer;
 //   [1] a lock not owned: nothing sent;
-//   [2] a lock on another mutex: nothing sent;
+//   [2] a lock on another mutex: nothing sent; with [1], no bytes reach the
+//       peer;
 //   [3] source: send_shares' code names m_tracker_mutex only in the guard
 //       and calls no locking tracker accessor (read_tracker,
 //       tracker_shared_lock);
@@ -20,18 +23,23 @@
 // ---------------------------------------------------------------------------
 
 #include "../node.hpp"
+#include "../peer.hpp"
 #include "../share.hpp"
 
+#include <core/socket.hpp>
 #include <core/uint256.hpp>
 
+#include <boost/asio.hpp>
 #include <boost/log/core.hpp>
 
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <memory>
 #include <shared_mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifndef BIP110_POOL_NODE_SRC
@@ -56,6 +64,65 @@ struct SendNode : public bip110::pool::NodeImpl
     void add(const uint256& hash, const uint256& prev)
     {
         m_tracker.chain.add(new bip110::pool::MergedMiningShare(hash, prev));
+    }
+    bool holds(const uint256& hash) { return m_chain && m_chain->contains(hash); }
+};
+
+struct StubCommunicator : public core::ICommunicator
+{
+    void error(const message_error_type&, const NetService&,
+               const std::source_location = std::source_location::current()) override {}
+    void error(const boost::system::error_code&, const NetService&,
+               const std::source_location = std::source_location::current()) override {}
+    void handle(std::unique_ptr<RawMessage>, const NetService&) override {}
+    const std::vector<std::byte>& get_prefix() const override
+    {
+        static const std::vector<std::byte> p{
+            std::byte{0xfc}, std::byte{0xc1}, std::byte{0xb7}, std::byte{0xdc}};
+        return p;
+    }
+};
+
+// A peer over a loopback socket pair; its io_context runs only in received().
+struct SocketPeer
+{
+    boost::asio::io_context ioc;
+    std::unique_ptr<boost::asio::ip::tcp::acceptor> acceptor;
+    std::unique_ptr<boost::asio::ip::tcp::socket> theirs;
+    StubCommunicator stub;
+    bip110::pool::NodeImpl::peer_ptr peer;
+
+    SocketPeer()
+    {
+        using boost::asio::ip::tcp;
+        acceptor = std::make_unique<tcp::acceptor>(
+            ioc, tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0));
+        acceptor->listen();
+        auto ours = std::make_unique<tcp::socket>(ioc);
+        ours->connect(acceptor->local_endpoint());
+        theirs = std::make_unique<tcp::socket>(acceptor->accept());
+        auto sock = std::make_shared<core::Socket>(
+            std::move(ours), core::outgoing, &stub,
+            std::weak_ptr<core::INetwork>{}, /*was_managed=*/false);
+        sock->init();
+        peer = std::make_shared<bip110::pool::NodeImpl::peer_t>(sock);
+    }
+
+    // Runs the writes our side has queued and returns the bytes the other end
+    // holds by now; waits up to `wait` for the first byte.
+    std::size_t received(std::chrono::milliseconds wait)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + wait;
+        for (;;) {
+            if (ioc.stopped())
+                ioc.restart();
+            ioc.poll();
+            boost::system::error_code ec;
+            const std::size_t n = theirs->available(ec);
+            if (n > 0 || std::chrono::steady_clock::now() >= deadline)
+                return ec ? 0 : n;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
 };
 
@@ -87,17 +154,31 @@ int run_bip110_send_shares_lock_checks()
     std::printf("bip110 send_shares: runs under its caller's tracker lock\n");
     QuietLog quiet;
     {
+        SocketPeer sent_to;    // the peers outlive the node
+        SocketPeer refused;
         SendNode node;
         const uint256 tip(7);
         node.add(tip, uint256());
         const std::vector<uint256> batch{tip};
 
+        {
+            std::shared_lock<std::shared_mutex> held(node.tracker_mutex(), std::try_to_lock);
+            sexpect("[0] precondition: the chain holds the tip and the caller's lock is owned",
+                    node.holds(tip) && held.owns_lock());
+            sexpect("[0] the caller's lock: the tip is reported sent",
+                    node.send_shares(sent_to.peer, batch, held) == batch);
+        }
+        sexpect("[0] the caller's lock: the tip's bytes reach the peer",
+                sent_to.received(std::chrono::seconds(5)) > 0);
+
         std::shared_lock<std::shared_mutex> not_owned(node.tracker_mutex(), std::defer_lock);
-        sexpect("[1] a lock not owned: nothing sent", node.send_shares(nullptr, batch, not_owned).empty());
+        sexpect("[1] a lock not owned: nothing sent", node.send_shares(refused.peer, batch, not_owned).empty());
 
         std::shared_mutex other;
         std::shared_lock<std::shared_mutex> other_lock(other);
-        sexpect("[2] a lock on another mutex: nothing sent", node.send_shares(nullptr, batch, other_lock).empty());
+        sexpect("[2] a lock on another mutex: nothing sent", node.send_shares(refused.peer, batch, other_lock).empty());
+        sexpect("[2] without the caller's lock ([1], [2]) no bytes reach the peer",
+                refused.received(std::chrono::milliseconds(50)) == 0);
     }
     {
         std::ifstream in(BIP110_POOL_NODE_SRC);
