@@ -10,6 +10,12 @@
 #include <string>
 #include <vector>
 
+// std::string and std::vector cross this boundary, so both sides need the
+// same container layout; the libmw object is not built in debug mode.
+#if defined(_GLIBCXX_DEBUG)
+#error "mweb_native: std containers cross this boundary; _GLIBCXX_DEBUG changes their layout"
+#endif
+
 #if defined(__GNUC__)
 #define LTC_MWEB_NATIVE_API __attribute__((visibility("default")))
 #else
@@ -27,10 +33,17 @@ enum class Verdict { Ok, Bad, Fault };
 constexpr int kRuleError = 1;   // a libmw consensus rule refused;
                                 // `message` names the rule
 constexpr int kParseError = 2;  // not exactly one whole object
+constexpr int kCryptoError = 3; // a libmw crypto primitive refused the
+                                // bytes: a commitment, key or signature
+                                // does not decode, or a sum is the point
+                                // at infinity
+// Fault: any other exception. litecoind refuses a block on every
+// exception its MWEB checks throw (libmw node/BlockValidator.cpp:13-20).
 
 struct Result {
     Verdict verdict = Verdict::Fault;
-    int code = 0;          // kRuleError or kParseError when Bad, else 0
+    int code = 0;          // kRuleError, kParseError or kCryptoError when
+                           // Bad, else 0
     std::string message;   // the exception text; empty when Ok
 };
 
@@ -47,8 +60,9 @@ struct BlockInfo {
 // filled whenever the bytes parse.
 LTC_MWEB_NATIVE_API Result check_block(const uint8_t* data, size_t size, BlockInfo* info) noexcept;
 
-// Parses an mw::Block and checks its kernel sums against the previous
-// block's cumulative kernel offset (all zero before the first MWEB block).
+// Runs check_block's checks, then checks the block's kernel sums against
+// the previous block's cumulative kernel offset (all zero before the
+// first MWEB block).
 LTC_MWEB_NATIVE_API Result check_block_sums(const uint8_t* data, size_t size,
                         const std::array<uint8_t, 32>& prev_kernel_offset) noexcept;
 
@@ -64,7 +78,8 @@ struct BlockIds {
     std::vector<Id> spent_ids;   // the output id each input spends
 };
 
-// Parses an mw::Block and lists its ids. Does not validate.
+// Runs check_block's checks, then lists the block's ids. `out` is
+// written only when the verdict is Ok.
 LTC_MWEB_NATIVE_API Result block_ids(const uint8_t* data, size_t size, BlockIds* out) noexcept;
 
 } // namespace native

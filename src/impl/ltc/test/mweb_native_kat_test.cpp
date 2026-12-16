@@ -10,7 +10,11 @@
 //     that differs from the header, and bytes missing or left over;
 //   - check_block_sums is ok against the previous block's kernel offset
 //     and refuses another offset;
-//   - check_tx and block_ids on known values.
+//   - check_tx and block_ids on known values;
+//   - check_block_sums and block_ids refuse a block check_block refuses;
+//   - every prefix of each block and each block with one byte changed
+//     give a verdict from every block entry; libmw's asserts are on in
+//     the object, so an input that reaches one ends this binary.
 // This binary also links c2pool's btclibs, which defines functions with the
 // same names and signatures as Litecoin code inside the libmw object
 // (HexStr, EncodeBase64). Both sides run their own code.
@@ -29,6 +33,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -341,6 +346,11 @@ TEST(LtcMwebNative, KernelSumsAgainstThePreviousBlock)
         expect_rule(mwn::check_block_sums(p.block.data(), p.block.size(), Hash32{}),
                     "BLOCK_SUMS", "zero offset");
     }
+
+    // A signature is not part of the sums; the block checks run first.
+    const Bytes bad = flipped(b3200572, layout(b3200572).outputs.at(0).sig + 10);
+    expect_rule(mwn::check_block_sums(bad.data(), bad.size(), info_of(b3200571).kernel_offset),
+                "INVALID_SIG", "sums of a block with a changed signature");
 }
 
 // One output and one kernel (3172640, 3200572), one input and one kernel
@@ -454,6 +464,82 @@ TEST(LtcMwebNative, BlockIds)
     EXPECT_TRUE(ids.kernel_ids.empty());
     EXPECT_TRUE(ids.output_ids.empty());
     EXPECT_TRUE(ids.spent_ids.empty());
+
+    // No ids for a block the block checks refuse; `out` keeps its values.
+    const Bytes bad = flipped(b3200572, layout(b3200572).kernels.at(0).sig + 10);
+    ids.kernel_ids.assign(1, Hash32{});
+    expect_rule(mwn::block_ids(bad.data(), bad.size(), &ids), "INVALID_SIG", "ids of a refused block");
+    EXPECT_EQ(ids.kernel_ids.size(), 1u);
+}
+
+// Prefixes are parse errors for every entry. A changed byte (low or high
+// bit) is Ok or Bad, never Fault, through all three block entries; a
+// changed commitment prefix byte is kCryptoError. The counts are the
+// verdicts of libmw at ec1b6489 on these bytes.
+TEST(LtcMwebNative, MalformedBytesNeverAbort)
+{
+    std::vector<Bytes> blocks;
+    for (const auto& blk : fx::kBlocks) blocks.push_back(from_hex(blk.mweb_hex));
+    for (const char* h : {tx::kBlock3200603MwebRawHex, tx::kBlock3200604MwebRawHex,
+                          tx::kBlock3200424MwebRawHex, tx::kGbt3200605MwebHex}) {
+        blocks.push_back(from_hex(h));
+    }
+    const Hash32 zero{};
+    mwn::BlockIds ids;
+    size_t bytes = 0, ok = 0, bad = 0, crypto = 0, faults = 0;
+    size_t ok_by[3] = {0, 0, 0};  // check_block, check_block_sums, block_ids
+    size_t differ = 0;            // check_block and block_ids disagree
+    std::string first_faults;
+    for (const Bytes& b : blocks) {
+        bytes += b.size();
+        for (size_t n = 0; n < b.size(); ++n) {
+            const std::string what = "first " + std::to_string(n) + " of " + std::to_string(b.size());
+            expect_parse_error(mwn::check_block(b.data(), n, nullptr), what);
+            expect_parse_error(mwn::check_block_sums(b.data(), n, zero), what);
+            expect_parse_error(mwn::block_ids(b.data(), n, &ids), what);
+        }
+        Bytes m = b;
+        for (size_t at = 0; at < m.size(); ++at) {
+            for (const uint8_t bit : {uint8_t{0x01}, uint8_t{0x80}}) {
+                m[at] ^= bit;
+                mwn::BlockInfo info;
+                const mwn::Result rs[] = {mwn::check_block(m.data(), m.size(), &info),
+                                          mwn::check_block_sums(m.data(), m.size(), zero),
+                                          mwn::block_ids(m.data(), m.size(), &ids)};
+                m[at] ^= bit;
+                if (rs[0].verdict != rs[2].verdict || rs[0].code != rs[2].code) ++differ;
+                for (size_t e = 0; e < 3; ++e) {
+                    const mwn::Result& r = rs[e];
+                    if (r.verdict == mwn::Verdict::Fault) {
+                        if (faults++ < 5) {
+                            first_faults += "\nbyte " + std::to_string(at) + " of " +
+                                            std::to_string(b.size()) + " ^ " + std::to_string(bit) +
+                                            ": " + r.message;
+                        }
+                        continue;
+                    }
+                    if (r.verdict == mwn::Verdict::Ok) {
+                        ++ok;
+                        ++ok_by[e];
+                    } else {
+                        ++bad;
+                    }
+                    if (r.code == mwn::kCryptoError) ++crypto;
+                }
+            }
+        }
+    }
+    EXPECT_EQ(faults, 0u) << first_faults;
+    // check_block and block_ids run the same checks, so each changed byte
+    // gets the same verdict and code from both.
+    EXPECT_EQ(differ, 0u);
+    EXPECT_EQ(bytes, 7742u);
+    EXPECT_EQ(ok, 5700u);
+    EXPECT_EQ(bad, 40752u);
+    EXPECT_EQ(crypto, 2831u);
+    std::printf("MalformedBytesNeverAbort: %zu blocks, %zu bytes, changed bytes: "
+                "ok %zu (check_block %zu, sums %zu, ids %zu) bad %zu (kCryptoError %zu) fault %zu\n",
+                blocks.size(), bytes, ok, ok_by[0], ok_by[1], ok_by[2], bad, crypto, faults);
 }
 
 // HexStr(Span<const uint8_t>) and EncodeBase64(Span<const unsigned char>)

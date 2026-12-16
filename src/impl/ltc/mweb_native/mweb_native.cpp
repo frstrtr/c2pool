@@ -2,6 +2,7 @@
 #include "mweb_native.hpp"
 
 #include <mw/consensus/KernelSumValidator.h>
+#include <mw/exceptions/CryptoException.h>
 #include <mw/exceptions/DeserializationException.h>
 #include <mw/exceptions/ValidationException.h>
 #include <mw/models/block/Block.h>
@@ -35,6 +36,17 @@ std::shared_ptr<const T> parse(const uint8_t* data, size_t size)
     return obj;
 }
 
+// libmw computes kernel sums and ids only for blocks that passed
+// Block::Validate (node/BlockValidator.cpp:14, then
+// node/CoinsViewCache.cpp:56), and its asserts are on in this object, so
+// those entries validate first too.
+std::shared_ptr<const mw::Block> valid_block(const uint8_t* data, size_t size)
+{
+    auto block = parse<mw::Block>(data, size);
+    block->Validate();
+    return block;
+}
+
 Result ok() { return Result{Verdict::Ok, 0, {}}; }
 
 template <typename F>
@@ -44,6 +56,8 @@ Result guarded(F&& f) noexcept
         return f();
     } catch (const ValidationException& e) {
         return Result{Verdict::Bad, kRuleError, e.what()};
+    } catch (const CryptoException& e) {
+        return Result{Verdict::Bad, kCryptoError, e.what()};
     } catch (const DeserializationException& e) {
         return Result{Verdict::Bad, kParseError, e.what()};
     } catch (const std::ios_base::failure& e) {
@@ -82,7 +96,7 @@ Result check_block_sums(const uint8_t* data, size_t size,
                         const std::array<uint8_t, 32>& prev_kernel_offset) noexcept
 {
     return guarded([&] {
-        auto block = parse<mw::Block>(data, size);
+        auto block = valid_block(data, size);
         KernelSumValidator::ValidateForBlock(block->GetTxBody(),
                                              block->GetKernelOffset(),
                                              BlindingFactor(prev_kernel_offset));
@@ -102,7 +116,7 @@ Result check_tx(const uint8_t* data, size_t size) noexcept
 Result block_ids(const uint8_t* data, size_t size, BlockIds* out) noexcept
 {
     return guarded([&] {
-        auto block = parse<mw::Block>(data, size);
+        auto block = valid_block(data, size);
         if (out) {
             const auto copy_ids = [](const std::vector<mw::Hash>& in, std::vector<Id>& to) {
                 to.clear();
