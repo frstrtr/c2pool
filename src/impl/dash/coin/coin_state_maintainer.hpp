@@ -4477,13 +4477,17 @@ private:
         }
     };
 
-    /// The verdict serve_resolution gives the next height, while the serve tip
-    /// is set and the next height is a superblock height; nullopt otherwise.
+    /// The verdict the next build gets for the next height, while the serve
+    /// tip is set and the next height is a superblock height; nullopt
+    /// otherwise. That is serve_resolution behind the R5 gate that
+    /// NodeCoinState::resolve_superblock puts on BOTH verdicts: while R5 is
+    /// incomplete the build refuses H, Triggered included.
     std::optional<NextSuperblockVerdict> next_superblock_verdict() const {
         if (!m_have_tip || !m_sb_is_fn) return std::nullopt;
         const uint32_t next = m_prev_height + 1;
         if (!m_sb_is_fn(next)) return std::nullopt;
-        auto r = serve_resolution(next);
+        auto r = gov_sync_complete() ? serve_resolution(next)
+                                     : SuperblockResolution::unknown("govsync-incomplete");
         return NextSuperblockVerdict{next, r.verdict, std::move(r.payments)};
     }
 
@@ -4496,10 +4500,11 @@ private:
     /// compare its verdict (verdict and payments) with the one recorded when
     /// the serve tip moved, or at the last re-issue. When they differ, record
     /// the new one and re-issue work (notify_state_dirty).
-    /// - The verdict is the one the serve path gets, so it includes the R5
-    ///   completeness gate and the mainnet NotTriggered gate. Only an R5
-    ///   change that changes what H serves re-issues work; on mainnet, with
-    ///   NotTriggered off, an R5 change never does.
+    /// - The verdict is the one the next build gets, so it includes the R5
+    ///   completeness gate (on both verdicts, as NodeCoinState applies it)
+    ///   and the mainnet NotTriggered gate. Only an R5 change that changes
+    ///   what H serves re-issues work: with a funded trigger at H it always
+    ///   does; without one, on mainnet with NotTriggered off, it never does.
     /// - The check runs once per tick, not per vote, so a vote burst costs at
     ///   most one resolution per second. It runs only at tip H-1, one block
     ///   per superblock cycle.

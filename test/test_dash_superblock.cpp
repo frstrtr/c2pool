@@ -3196,6 +3196,7 @@ TEST(DashSuperblockReissue, LateYesFundsHAndReissuesOnce) {
     r.vote(101, 1, VOTE_OUTCOME_YES);
     ASSERT_EQ(r.m.superblock_resolution(SBH).verdict, SuperblockVerdict::Triggered);
     EXPECT_EQ(r.dirty, 0) << "re-issued per vote, not per tick";
+    r.settle();   // the vote re-armed R5; the build serves H once it quiesces
     r.m.on_clock_tick();
     EXPECT_EQ(r.dirty, 1) << "the funded verdict must reach the miners now";
     EXPECT_EQ(r.m.gov_sb_verdict_reissues(), 1u);
@@ -3209,6 +3210,7 @@ TEST(DashSuperblockReissue, LateNoVotesUnfundHAndReissue) {
     ReissueRig r;
     r.trigger(102, SBH, "4.0");
     r.vote(102, 1, VOTE_OUTCOME_YES);
+    r.settle();
     r.tip(SBH - 1);
     ASSERT_EQ(r.m.superblock_resolution(SBH).verdict, SuperblockVerdict::Triggered);
     r.m.on_clock_tick();
@@ -3229,6 +3231,7 @@ TEST(DashSuperblockReissue, WinnerFlipReissues) {
     r.vote(103, 1, VOTE_OUTCOME_YES);
     r.vote(103, 2, VOTE_OUTCOME_YES);
     r.vote(104, 3, VOTE_OUTCOME_YES);
+    r.settle();
     r.tip(SBH - 1);
     auto res = r.m.superblock_resolution(SBH);
     ASSERT_EQ(res.verdict, SuperblockVerdict::Triggered);
@@ -3240,6 +3243,7 @@ TEST(DashSuperblockReissue, WinnerFlipReissues) {
     ASSERT_EQ(res.verdict, SuperblockVerdict::Triggered);
     ASSERT_EQ(res.payments.size(), 1u);
     ASSERT_EQ(res.payments[0].amount, 400'000'000LL);
+    r.settle();
     r.m.on_clock_tick();
     EXPECT_EQ(r.dirty, 1) << "the served coinbase pays the old winner";
 }
@@ -3253,6 +3257,7 @@ TEST(DashSuperblockReissue, FlipBetweenEqualPaymentsDoesNotReissue) {
     r.vote(105, 1, VOTE_OUTCOME_YES);
     r.vote(105, 2, VOTE_OUTCOME_YES);
     r.vote(106, 3, VOTE_OUTCOME_YES);
+    r.settle();
     r.tip(SBH - 1);
     auto best = r.m.gov_store().get_best_superblock(static_cast<int32_t>(SBH));
     ASSERT_TRUE(best.has_value());
@@ -3262,6 +3267,7 @@ TEST(DashSuperblockReissue, FlipBetweenEqualPaymentsDoesNotReissue) {
     best = r.m.gov_store().get_best_superblock(static_cast<int32_t>(SBH));
     ASSERT_TRUE(best.has_value());
     ASSERT_EQ(best->object_hash, hash_of(106));
+    r.settle();
     r.m.on_clock_tick();
     EXPECT_EQ(r.dirty, 0);
 }
@@ -3662,4 +3668,35 @@ TEST(DashTriggerRate, RateRefusedListDropsTheOldestAndCountsIt) {
         << "a dropped trigger was admitted without being delivered again";
     r.vote(hash_of(14501), "mn-2", VOTE_OUTCOME_YES, 100);
     EXPECT_TRUE(r.m.gov_store().has_trigger(hash_of(14501))) << "a held trigger was not admitted";
+}
+
+// A funded trigger at H, mainnet posture. The build refuses H while R5 is
+// incomplete, Triggered included (NodeCoinState's R5 gate covers both
+// verdicts). The vote that funds H re-arms R5, so the funded work can be
+// served only once R5 quiesces: that tick re-issues work. A later R5 re-arm
+// makes the build refuse H again, and R5 quiescing serves it again; each
+// change re-issues work.
+TEST(DashSuperblockReissue, FundedVerdictReissuesWhenR5Quiesces) {
+    ReissueRig r(/*not_triggered_enabled=*/false);
+    r.trigger(110, SBH, "4.0");
+    r.trigger(111, SBH + DASH_SUPERBLOCK_CYCLE_TESTNET, "4.0");
+    r.tip(SBH - 1);
+    r.vote(110, 1, VOTE_OUTCOME_YES);
+    ASSERT_EQ(r.m.superblock_resolution(SBH).verdict, SuperblockVerdict::Triggered);
+    ASSERT_FALSE(r.m.gov_sync_complete()) << "an accepted vote re-arms R5";
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 0) << "R5 is incomplete: the build still refuses H";
+    r.settle();
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 1) << "R5 quiesced: the funded verdict must reach the miners now";
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 1) << "an unchanged verdict re-issues nothing";
+    r.vote(111, 2, VOTE_OUTCOME_YES);
+    ASSERT_FALSE(r.m.gov_sync_complete()) << "an accepted vote re-arms R5";
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 2) << "the build refuses H again";
+    r.settle();
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 3) << "the funded verdict is served again";
+    EXPECT_EQ(r.m.gov_sb_verdict_reissues(), 3u);
 }
