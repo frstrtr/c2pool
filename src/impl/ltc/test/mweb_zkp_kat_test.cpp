@@ -24,9 +24,10 @@
 // Any change to the proof, the commitment or the message bytes makes the
 // verify return 0 (cases below).
 
-#include "secp256k1_bulletproofs.h"
-#include "secp256k1_commitment.h"
-#include "secp256k1_generator.h"
+// The secp256k1_* names below are the c2pool_zkp_* copy (the library's
+// c2pool_zkp_prefix.h). mweb_zkp_two_library_test.cpp checks that the system
+// libsecp256k1, linked into this same binary, keeps its own.
+#include "ltc_secp256k1_zkp.h"
 
 #include "ltc_mweb_tx_fixtures.hpp"
 
