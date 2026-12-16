@@ -25,6 +25,8 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdlib>     // network-share rule under node (std::system)
+#include <filesystem>  // network-share rule under node (temp script)
 #include <memory>
 #include <fstream>   // folded merged-gating KAT (#912)
 #include <regex>     // #926 pool-tab link rules
@@ -2603,4 +2605,164 @@ TEST(DashboardPoolTabs, LinkRulesAcceptOnlyHttpUrls) {
                                   std::string("DASH\n"), std::string("-DASH"), std::string(".DASH"),
                                   std::string(17, 'D'), std::string("D\"ASH")})
         EXPECT_FALSE(std::regex_search(bad, coin_re)) << bad;
+}
+
+// ===========================================================================
+// Network share (pool_hash_rate / global_stats.network_hashrate) on the
+// dashboard's c2pool Hash Rate card and dual.html's tile, display only. One
+// formatter, c2pNetShareText, the same copy in both pages: two decimals from
+// 0.1% up, below it rounded at the second significant digit (LTC 0.0038%,
+// which dual.html's toFixed(2) showed as 0.00%); null without a network rate
+// above 0, and the card's line is then hidden.
+// ===========================================================================
+namespace {
+// A page's c2pNetShare block, each line without its indent; "" if absent.
+std::string net_share_block(const std::string& page) {
+    const auto b = page.find("// BEGIN c2pNetShare");
+    const auto e = page.find("// END c2pNetShare");
+    if (b == std::string::npos || e == std::string::npos || e < b) return {};
+    std::string out;
+    bool line_start = true;
+    for (char c : page.substr(b, e - b)) {
+        if (line_start && (c == ' ' || c == '\t')) continue;
+        line_start = c == '\n';
+        out += c;
+    }
+    return out;
+}
+
+// `head ... }` in `src`, braces matched, with every space and newline removed.
+std::string squeezed_js_function(const std::string& src, const std::string& head) {
+    const auto at = src.find(head);
+    if (at == std::string::npos) return {};
+    int depth = 0;
+    for (std::size_t i = src.find('{', at); i < src.size(); ++i) {
+        if (src[i] == '{') {
+            ++depth;
+        } else if (src[i] == '}' && --depth == 0) {
+            std::string out;
+            for (char c : src.substr(at, i + 1 - at))
+                if (c != ' ' && c != '\n' && c != '\t' && c != '\r') out += c;
+            return out;
+        }
+    }
+    return {};
+}
+
+const char* const kNetShareRule =
+    "function c2pNetShareText(poolRate, networkRate) {\n"
+    "if (typeof networkRate !== 'number' || !isFinite(networkRate) || networkRate <= 0) return null;\n"
+    "if (typeof poolRate !== 'number' || !isFinite(poolRate) || poolRate < 0) return null;\n"
+    "var pct = poolRate / networkRate * 100;\n"
+    "if (pct === 0 || pct >= 0.1) return pct.toFixed(2) + '%';\n"
+    "return pct.toFixed(Math.min(20, 1 - Math.floor(Math.log10(pct)))) + '%';\n"
+    "}\n";
+} // namespace
+
+TEST(DashboardNetShare, OneFormatterInBothPages) {
+    const auto dash = net_share_block(read_web_static("dashboard.html"));
+    const auto dual = net_share_block(read_web_static("dual.html"));
+    ASSERT_FALSE(dash.empty()) << "dashboard.html has no c2pNetShare block";
+    ASSERT_FALSE(dual.empty()) << "dual.html has no c2pNetShare block";
+    EXPECT_EQ(dash, dual) << "the c2pNetShare blocks of the two pages differ";
+    EXPECT_NE(dash.find(kNetShareRule), std::string::npos)
+        << "c2pNetShareText is exactly the rule above:\n" << dash;
+}
+
+TEST(DashboardNetShare, HashRateCardShowsTheLineOnlyWithANetworkRate) {
+    const auto html = read_web_static("dashboard.html");
+    const auto card = html.find("<h3>c2pool Hash Rate</h3>");
+    ASSERT_NE(card, std::string::npos);
+    const auto next = html.find("<div class=\"stat-card kpi\">", card);
+    ASSERT_NE(next, std::string::npos);
+    const std::string body = html.substr(card, next - card);
+    EXPECT_NE(body.find("<div class=\"stat-detail\" id=\"pool_net_share_line\" style=\"display: none;\""),
+              std::string::npos) << "the line is in the card and starts hidden:\n" << body;
+    EXPECT_NE(body.find(">Network share: <span id=\"pool_net_share\">-</span> of "
+                        "<span id=\"pool_net_rate\">-</span></div>"),
+              std::string::npos) << body;
+    for (const std::string id : {"id=\"pool_net_share_line\"", "id=\"pool_net_share\"", "id=\"pool_net_rate\""}) {
+        std::size_t n = 0;
+        for (auto p = html.find(id); p != std::string::npos; p = html.find(id, p + 1)) ++n;
+        EXPECT_EQ(n, 1u) << id;
+    }
+    const auto fn = squeezed_js_function(html, "function renderGlobalStats(local_stats, global_stats) {");
+    ASSERT_FALSE(fn.empty()) << "renderGlobalStats() is gone";
+    EXPECT_NE(fn.find("varnetShare=c2pNetShareText(global_stats.pool_hash_rate,global_stats.network_hashrate);"
+                      "if(netShare!==null){d3.select('#pool_net_share').text(netShare);"
+                      "d3.select('#pool_net_rate').text(format_hashrate(global_stats.network_hashrate));"
+                      "d3.select('#pool_net_share_line').style('display',null);}"
+                      "else{d3.select('#pool_net_share_line').style('display','none');}"),
+              std::string::npos)
+        << "the line shows the share and the network rate, and is hidden when there is no share:\n" << fn;
+}
+
+TEST(DashboardNetShare, DualTileUsesTheSameFormatter) {
+    const auto html = read_web_static("dual.html");
+    const auto fn = squeezed_js_function(html, "function renderStats(p, ls, gs, blocks) {");
+    ASSERT_FALSE(fn.empty()) << "renderStats() is gone";
+    EXPECT_NE(fn.find("varshare=c2pNetShareText(pr,nr);"), std::string::npos) << fn;
+    EXPECT_NE(fn.find("box.appendChild(tile('Networkshare',share===null?'-':share,"
+                      "share===null?'':'of'+fmtHash(nr)));"),
+              std::string::npos) << fn;
+    EXPECT_EQ(fn.find("toFixed(2)"), std::string::npos)
+        << "the 2-decimal format showed LTC's 0.0038% as 0.00%";
+}
+
+// The rule itself, run under node (when installed) for each page's copy.
+TEST(DashboardNetShare, RuleUnderNode) {
+#ifdef _WIN32
+    GTEST_SKIP() << "no node harness on Windows";
+#else
+    if (std::system("node -e 'process.exit(0)' >/dev/null 2>&1") != 0)
+        GTEST_SKIP() << "node not installed";
+    std::string js = "var fns = [\n";
+    for (const char* page : {"dashboard.html", "dual.html"}) {
+        const auto block = net_share_block(read_web_static(page));
+        ASSERT_FALSE(block.empty()) << page;
+        js += "(function () {\n" + block + "return c2pNetShareText;\n})(),\n";
+    }
+    js += R"JS(];
+// [pool rate, network rate, text]. The first four are live (2026-12-16):
+// LTC, DASH c2pool chain, DASH p2pool-dash chain, DGB.
+var cases = [
+    [86.6e9, 2.259e15, '0.0038%'],
+    [59.5e12, 2.849e15, '2.09%'],
+    [6.89e12, 2.849e15, '0.24%'],
+    [2.9e5, 1.06e13, '0.0000027%'],
+    [1, 1000, '0.10%'],
+    [99, 1e5, '0.099%'],
+    [999, 1e6, '0.100%'],
+    [3, 1e5, '0.0030%'],
+    [0, 1e15, '0.00%'],
+    [5, 1, '500.00%'],
+    [1, 0, null], [1, -5, null], [1, null, null], [1, undefined, null],
+    [1, NaN, null], [1, Infinity, null], [1, '1e3', null],
+    [null, 1e15, null], [undefined, 1e15, null], [-1, 1e15, null],
+    [NaN, 1e15, null], [Infinity, 1e15, null], ['5', 1e15, null],
+];
+var bad = 0;
+fns.forEach(function (f, i) {
+    cases.forEach(function (c) {
+        var got = f(c[0], c[1]);
+        if (got !== c[2]) {
+            console.log('page ' + i + ': ' + String(c[0]) + ' / ' + String(c[1]) + ' -> '
+                        + JSON.stringify(got) + ', want ' + JSON.stringify(c[2]));
+            ++bad;
+        }
+    });
+});
+process.exit(bad ? 1 : 0);
+)JS";
+    const auto tmp = std::filesystem::temp_directory_path()
+        / ("c2pool_net_share_rule_"
+           + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".js");
+    {
+        std::ofstream f(tmp, std::ios::binary);
+        f << js;
+    }
+    const int rc = std::system(("node '" + tmp.string() + "'").c_str());
+    std::filesystem::remove(tmp);
+    EXPECT_EQ(rc, 0) << "a page's c2pNetShareText answers a case wrongly (see stdout)";
+#endif
 }

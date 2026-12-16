@@ -2217,6 +2217,7 @@
                 <div class="kpi-meta">
                     <div class="stat-sub" title="Pool sharechain stale-share rate (orphan + dead shares). High at low share-difficulty and does NOT reduce miner reward -- true lost work is the hashrate DOA meter. Sourced from share counts.">Stale shares: <span id="pool_stale">-</span></div>
                     <div class="stat-detail">Share Difficulty: <span id="difficulty">-</span></div>
+                    <div class="stat-detail" id="pool_net_share_line" style="display: none;" title="c2pool hash rate / network hash rate. Both are estimates: the pool rate from the sharechain's work, the network rate from the coin's difficulty or chain work.">Network share: <span id="pool_net_share">-</span> of <span id="pool_net_rate">-</span></div>
                 </div>
             </div>
             <div class="stat-card kpi">
@@ -2950,6 +2951,21 @@
             return period + ' s block time';
         }
         // END c2pDiffPeriod
+
+        // BEGIN c2pNetShare (same copy in dashboard.html and dual.html)
+        // The pool's share of the network hash rate, as percent text: two
+        // decimals from 0.1% up (2.09%), below it rounded at the second
+        // significant digit (0.0038%, not 0.00%). null, and nothing is shown,
+        // when the network rate is missing or not above 0 or the pool rate is
+        // not a number >= 0.
+        function c2pNetShareText(poolRate, networkRate) {
+            if (typeof networkRate !== 'number' || !isFinite(networkRate) || networkRate <= 0) return null;
+            if (typeof poolRate !== 'number' || !isFinite(poolRate) || poolRate < 0) return null;
+            var pct = poolRate / networkRate * 100;
+            if (pct === 0 || pct >= 0.1) return pct.toFixed(2) + '%';
+            return pct.toFixed(Math.min(20, 1 - Math.floor(Math.log10(pct)))) + '%';
+        }
+        // END c2pNetShare
 
         // A block's difficulty SHOWN as the hashrate it implies (difficulty x 2^32 /
         // block period), so miners can compare it with their own PH/s. The block
@@ -4385,6 +4401,14 @@
             var local = d3.sum(values(local_stats.miner_hash_rates));
             populateActiveMiners(local_stats, global_stats);
             d3.select('#pool_rate').text(format_hashrate(global_stats.pool_hash_rate));
+            var netShare = c2pNetShareText(global_stats.pool_hash_rate, global_stats.network_hashrate);
+            if (netShare !== null) {
+                d3.select('#pool_net_share').text(netShare);
+                d3.select('#pool_net_rate').text(format_hashrate(global_stats.network_hashrate));
+                d3.select('#pool_net_share_line').style('display', null);
+            } else {
+                d3.select('#pool_net_share_line').style('display', 'none');
+            }
             d3.select('#pool_stale').text(d3.format('.2p')(global_stats.pool_stale_prop));
             // min_difficulty is null when the coin has no measurable share-difficulty
             // floor yet (young chain / stats hook not wired). Say so rather than
