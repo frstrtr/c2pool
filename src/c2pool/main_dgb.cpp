@@ -82,6 +82,7 @@
 #include <impl/dgb/auto_ratchet_wire.hpp>          // DgbVersionPolicy (step_at_best) + DGB_BASE/TARGET_VERSION (#884)
 #include <impl/dgb/conn_pplns_producer.hpp>        // make_conn_pplns_inputs (ref-hash bind SSOT)
 #include <impl/dgb/conn_job_producer.hpp>          // build_conn_job_inputs (the job producer SSOT)
+#include <impl/dgb/stale_report.hpp>               // mint::LocalStaleLedger (the job's stale_info byte, #2250)
 #include <impl/dgb/coin/pplns_weight_walk.hpp>   // compute_pplns_weight_walk (PPLNS step-1 SSOT)
 #include <core/target_utils.hpp>                 // chain::bits_to_target / target_to_average_attempts
 #include <core/version_gate.hpp>                 // core::version_gate::is_v36_active
@@ -103,6 +104,7 @@
 #include <core/web_server.hpp>     // H-STATS.944: operator dashboard + graph_db persist
 #include <core/analytics_tag.hpp>  // --analytics-id / web.analytics_id
 #include <core/sha256_init.hpp>    // core::init_sha256 (SHA-256 implementation + self-test)
+#include <core/thread_stack_floor.hpp>  // core::ensure_thread_stack_floor (8 MiB thread stacks)
 #include <btclibs/util/strencodings.h>
 
 #include <boost/asio.hpp>
@@ -204,7 +206,7 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "       [--stratum-tls [HOST:]PORT --stratum-tls-cert FILE --stratum-tls-key FILE]\n"
         << "       [--stratum-tls-rate-per-ip R] [--stratum-tls-burst-per-ip N]\n"
         << "       [--stratum-tls-handshakes N] [--stratum-tls-handshakes-per-ip N]\n"
-        << "       [--analytics-id ID]\n"
+        << "       [--analytics-id ID] [--external-ip ADDR]\n"
         << "       [--data-dir PATH] [--dev-relax-algo-softforks]\n"
         << "       [--coin-p2p-discover] [--coin-p2p-exclusive] [--offline|--no-discovery]\n"
         << "       [--explorer|--no-explorer]\n\n"
@@ -252,6 +254,9 @@ void print_banner(const char* argv0, const core::CoinParams& p)
         << "        back to back (default 5 and 20); --stratum-tls-handshakes N /\n"
         << "        --stratum-tls-handshakes-per-ip N: TLS handshakes in progress at\n"
         << "        once, in total and from one address (default 32 and 8); 0 = no limit.\n"
+        << "        --external-ip ADDR: public IP or host name for /node_info and the\n"
+        << "        dashboard stratum URL (settings key web.external_ip); default: looked\n"
+        << "        up once at start (not with --offline or --regtest).\n"
         << "        --analytics-id ID (Google Analytics GA4, G-XXXXXXXXXX), off by default:\n"
         << "        every HTML page --http serves shows a consent bar; only after a visitor\n"
         << "        accepts are GA4 page views sent, with addresses and query strings\n"
@@ -1646,6 +1651,21 @@ int run_node(const core::CoinParams& params, bool testnet,
                   << " peers, " << pin_text
                   << (coin_pool_pins_only ? " (pins only)" : " + discovered peers")
                   << ", magic=" << HexStr(magic) << std::endl;
+
+        // The dashboard's live node (embedded_coin.live_status(): the DGB row
+        // of /api/node_topology, /api/spv_progress): live is the coin side's
+        // handshake as the work gate reads it (the pin's with a pin, else
+        // any pooled peer's), height the header tip, synced the pool's
+        // caught-up flag. Read on the HTTP thread, so from the pool's
+        // snapshots, never from the chain.
+        embedded_coin.set_live_node_probe([&coin_p2p]() { return coin_p2p && coin_p2p->is_handshake_complete(); });
+        embedded_coin.set_live_node_readings(
+            [&coin_p2p]() -> std::optional<uint32_t> {
+                if (!coin_p2p)
+                    return std::nullopt;
+                return coin_p2p->tip_height();
+            },
+            [&coin_p2p]() { return coin_p2p && coin_p2p->caught_up(); });
     }
 
     // The stratum won-block arm (stratum_won_block.hpp): the block goes to the
@@ -1976,10 +1996,18 @@ int run_node(const core::CoinParams& params, bool testnet,
     //
     // The version policy (dgb_versions) is made above, before the DOGE
     // wiring: the V35 DOGE payout rule reads it.
+    //
+    // #2250: the job's stale_info byte (p2pool-dgb work.py get_work): the
+    // node's own shares off the best chain that no on-chain share of ours
+    // announced yet, orphan before doa (stale_report.hpp). The producer picks
+    // it under the tracker guard against the job's previous share; the ref
+    // commits to it, the job carries it, the mint stamps it and records the
+    // share in the ledger.
+    auto stale_ledger = std::make_shared<dgb::mint::LocalStaleLedger>();
     {
         auto& pplns_tracker = p2p_node.tracker();
         work_source->set_pplns_inputs_fn(
-            [&pplns_tracker, &p2p_node, &params, give_author_pct, dgb_versions](
+            [&pplns_tracker, &p2p_node, &params, give_author_pct, dgb_versions, stale_ledger](
                 const uint256& prev_share_hash,
                 const std::string& /*extranonce1_hex*/,
                 const std::vector<unsigned char>& payout_script,
@@ -2013,6 +2041,10 @@ int run_node(const core::CoinParams& params, bool testnet,
                 // the ref_hash commits to it.
                 req.donation          = core::job_share_donation(block.share_donation, give_author_pct);
                 req.aux_mm_scriptsig  = aux_mm_scriptsig;
+                // #2250: the node's orphan/DOA report. job_stale_info does not
+                // throw: a ledger error gives none, never a held job.
+                req.stale_info        = static_cast<uint8_t>(
+                    dgb::mint::job_stale_info(*stale_ledger, guard->chain, prev_share_hash));
                 return dgb::build_conn_job_inputs(
                     pplns_tracker, params, req,
                     [&]() -> std::pair<int64_t, uint64_t> {
@@ -2053,7 +2085,7 @@ int run_node(const core::CoinParams& params, bool testnet,
     // (the producer emits a non-segwit coinbase).
     {
         work_source->set_mint_share_fn(
-            [&p2p_node, &params, give_author_pct, &ioc, &template_capture, parent_rules](
+            [&p2p_node, &params, give_author_pct, &ioc, &template_capture, parent_rules, stale_ledger](
                 const dgb::stratum::DGBWorkSource::MintShareInputs& in) -> uint256
             {
                 // in.coinbase_bytes is the coinbase scriptSig (BIP34 height +
@@ -2074,8 +2106,8 @@ int run_node(const core::CoinParams& params, bool testnet,
                 // frozen fields, so a later mint makes the same share. The lock
                 // is released BEFORE broadcast_share / notify_local_share,
                 // which take their own locks / post to io.
-                auto attempt = [&p2p_node, &params, give_author_pct, &template_capture, parent_rules, in,
-                                hdr = *min_header]() -> std::optional<uint256> {
+                auto attempt = [&p2p_node, &params, give_author_pct, &template_capture, parent_rules, stale_ledger,
+                                in, hdr = *min_header]() -> std::optional<uint256> {
                     std::unique_lock<std::shared_mutex> lk(p2p_node.tracker_mutex(), std::try_to_lock);
                     if (!lk.owns_lock())
                         return std::nullopt;
@@ -2090,6 +2122,10 @@ int run_node(const core::CoinParams& params, bool testnet,
                         LOG_WARNING << "[DGB-MINT] create_local_share threw: " << e.what();
                         return uint256();
                     }
+                    // #2250: every minted share, with its DOA verdict (read by
+                    // mining_submit before this lock) and the byte it carries.
+                    if (!share_hash.IsNull())
+                        stale_ledger->record_mint(share_hash, in.solve_doa, static_cast<dgb::StaleInfo>(in.stale_info));
                     // Our own block: the found-block hook always dispatches it
                     // (parent_rules.hpp).
                     if (!share_hash.IsNull() && in.won_block)
@@ -2134,6 +2170,15 @@ int run_node(const core::CoinParams& params, bool testnet,
                      "create_local_share at the job's AutoRatchet version -> broadcast_share + "
                      "notify_local_share)" << std::endl;
     }
+    // #2250: the stale ledger also settles once a minute without jobs (no
+    // miner, no job build), so a share pruned while on the best chain is
+    // folded as on it. settle_tick reads the best share before it takes the
+    // guard, and does not throw (a throw is logged and the timer stays armed).
+    std::function<void()> stop_stale_settle = dgb::start_periodic(ioc, std::chrono::seconds(60),
+        [&p2p_node, cell = stratum_best_share, stale_ledger]() {
+            dgb::mint::settle_tick(*stale_ledger, [&cell]() { return cell->get(); },
+                                   [&p2p_node]() { return p2p_node.read_tracker(); });
+        });
 
     // -- --redistribute: node-local payout policy (Redistribute V2, #307) ------
     // Opt-in ONLY. Chooses the pubkey this node stamps onto shares minted from
@@ -2573,6 +2618,14 @@ int run_node(const core::CoinParams& params, bool testnet,
         // sharechain listen (--sharechain-port aware, 5024 default) -> p2p_port.
         mi->set_worker_port(stratum_port);
         mi->set_p2p_port(effective_p2p_port);
+        // /node_info external_ip: --external-ip (an address, or a name that
+        // is resolved), else the core public-IP probe (one lookup on a
+        // detached thread, as main_ltc / main_dash); off under --offline and
+        // --regtest (net_plan).
+        if (!core::external_ip_setting().empty())
+            mi->set_external_ip(core::external_ip_setting());
+        if (net_plan.public_ip_probe)
+            mi->auto_detect_external_info();
 
         // Cross-coin dashboard parity: serve the shared refined web-static
         // dashboard over --http (same UI as LTC/DASH). NULL IMiningNode here
@@ -2628,7 +2681,8 @@ int run_node(const core::CoinParams& params, bool testnet,
             dgb_e["peers"]    = coin_p2p ? coin_p2p->live_count() : 0;
             // D-DGB.LIVEADAPTER: honest live-node status. No live embedded node
             // => live:false, state:"no live node", null height/synced (never a
-            // fake zero). Flips to real readings once the M3 node handle lands.
+            // fake zero); with the coin side handshaked, the pool's readings
+            // (set_live_node_probe, where the coin peer pool starts).
             const nlohmann::json st = embedded_coin.live_status();
             dgb_e["live"]     = st["live"];
             dgb_e["state"]    = st["state"];
@@ -3312,6 +3366,7 @@ int run_node(const core::CoinParams& params, bool testnet,
     if (found_block_report) *found_block_report = nullptr;  // #995: unbind before mi dies
     if (stop_job_push) stop_job_push();   // before the server it pushes to goes
     if (stop_work_gate) stop_work_gate(); // it closes the server's sessions
+    if (stop_stale_settle) stop_stale_settle();
     // The owner drops the coin peer pool: every slot dropped, each driver
     // stopped, so a connect still pending (it pins the driver) is closed
     // unused, never adopted. The HTTP functions still running read an empty
@@ -3357,6 +3412,10 @@ int run_node(const core::CoinParams& params, bool testnet,
 
 int main(int argc, char** argv)
 {
+    // Thread stacks of at least 8 MiB, before any thread starts:
+    // core/thread_stack_floor.hpp (an unlimited RLIMIT_STACK soft limit
+    // otherwise gives every thread 2 MiB).
+    core::ensure_thread_stack_floor();
     // SHA-256 implementation (SSE4 / AVX2 / SHA-NI when the CPU has them),
     // self-tested, before any thread starts: core/sha256_init.hpp.
     core::init_sha256();
@@ -3482,6 +3541,9 @@ int main(int argc, char** argv)
                 http_addr = ep.substr(0, colon);
                 http_port = static_cast<uint16_t>(std::stoi(ep.substr(colon + 1)));
             }
+        }
+        else if (std::strcmp(argv[i], "--external-ip") == 0 && i + 1 < argc) {
+            core::external_ip_setting() = argv[++i];   // web.external_ip
         }
         else if (std::strcmp(argv[i], "--analytics-id") == 0 && i + 1 < argc) {
             if (!core::parse_analytics_id(argv[++i], core::analytics_id_setting())) {
@@ -3672,6 +3734,8 @@ int main(int argc, char** argv)
             c2pool::catalog::C_DGB, path);
         // Apply file-sourced (L1) values into the locals the node consumes.
         if (rc.file_set("web.port"))                 http_port = static_cast<uint16_t>(rc.get_u16("web.port").value_or(http_port));
+        if (rc.file_set("web.external_ip"))   // --external-ip
+            core::external_ip_setting() = rc.get_string("web.external_ip").value_or(core::external_ip_setting());
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
             core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
                                              core::analytics_id_setting());

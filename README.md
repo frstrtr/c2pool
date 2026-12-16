@@ -1,7 +1,131 @@
-# c2pool — P2Pool rebirth in C++
+# c2pool: decentralized mining pool (P2Pool in C++)
 
 [![CI](https://github.com/frstrtr/c2pool/actions/workflows/build.yml/badge.svg)](https://github.com/frstrtr/c2pool/actions/workflows/build.yml)
 [![Claude for Open Source](https://img.shields.io/badge/Claude%20for%20Open%20Source-supported-D97757?logo=claude&logoColor=white)](https://claude.com/contact-sales/claude-for-oss)
+
+Mine Dash or Litecoin + Dogecoin with no pool operator holding your coins.
+Every block pays miners directly in the coinbase. No account, no sign-up, no
+coin daemon needed.
+
+Release notes for every version: [CHANGELOG.md](CHANGELOG.md#release-summaries).
+
+## Quick start
+
+### Mine now (no install)
+
+Point your miner at a public c2pool node. The username is your payout
+address. The password is `x`.
+
+| Coin | Stratum URL | Share chain | Username |
+|---|---|---|---|
+| Dash (X11) | `stratum+tcp://dash.voidbind.com:7913` | c2pool Dash share chain | `DASH_ADDRESS.worker` |
+| Dash (X11) | `stratum+tcp://dash.voidbind.com:7903` | p2pool-dash compatible share chain | `DASH_ADDRESS.worker` |
+| Litecoin + Dogecoin (Scrypt) | `stratum+tcp://ltc.voidbind.com:9327` | LTC share chain, DOGE merged | `LTC_ADDRESS.worker` |
+
+- **Fee: 0%.** These public nodes take no node fee and no dev donation.
+- **Dash address:** use a standard Dash address (it starts with `X`). The
+  node pays only that address type.
+- **Litecoin address:** use a single-key address: legacy (`L...`) or native
+  segwit (`ltc1q...`). Dogecoin is paid to the key behind that address, so
+  you need no DOGE address. The same private key spends the DOGE. Details:
+  [Who is paid on a merged chain](#who-is-paid-on-a-merged-chain-c2pool-ltc-sharechain-mode).
+- **Worker name:** the `.worker` part is optional. It names the rig.
+- **Singapore:** both Dash pools also run at
+  `stratum+tcp://109.123.238.32:7913` and `stratum+tcp://109.123.238.32:7903`.
+- **Difficulty:** there are no separate difficulty ports. Each connection
+  gets its own difficulty (vardiff, between a floor and a ceiling). To pick a
+  start difficulty, set the password to `d=N` or send
+  `mining.suggest_difficulty`. See
+  [Stratum difficulty](#stratum-difficulty-n-dn-miningsuggest_difficulty).
+- **Stats:** <https://dash.voidbind.com> and <https://ltc.voidbind.com>. The
+  stats pages are https only. The stratum ports serve no web pages.
+- **Help:** [Telegram](https://t.me/c2pooldev) or
+  [Discord](https://discord.gg/yb6ujsPRsv).
+
+### Run your own node (recommended)
+
+A node of your own is the decentralized way to mine: your rigs depend on no
+one else's server, and you set the fee.
+
+1. Download the package for your coin and `SHA256SUMS` from the
+   [latest release](https://github.com/frstrtr/c2pool/releases/latest), and
+   [verify them](#verify-downloads). Linux packages need Ubuntu 24.04+ or
+   Debian 13+ (glibc 2.38 or later). For macOS and Windows packages, see
+   [Download](#download).
+2. Unpack the package and start the node. The commands below are for Linux.
+
+**Dash.** This command joins the c2pool Dash share chain, the one behind
+port 7913 above:
+
+```bash
+tar xzf c2pool-dash-*-linux-x86_64.tar.gz
+cd c2pool-dash-*-linux-x86_64/
+./c2pool-dash --run \
+  --network-id 82488c0699193a07 --prefix 9ec80c40b2250cb4 \
+  --addnode dash.voidbind.com:8996 --addnode 109.123.238.32:8996 \
+  --listen 8996 --stratum 7913 \
+  --node-owner-address YOUR_DASH_ADDRESS
+```
+
+- `--run` starts the node. Without `--coin-rpc` it needs no dashd: it syncs
+  the Dash chain over the Dash peer-to-peer network itself.
+- `--network-id` and `--prefix` select the c2pool Dash share chain.
+- `--addnode` names the first share-chain peers. Dash has no built-in
+  share-chain seed list, so keep these flags.
+- `--listen 8996` is the share-chain port (default 8999). `--stratum 7913`
+  opens stratum for your miners; stratum is off unless you set it. The
+  dashboard is on port 8080 (`--web-port`).
+- `--node-owner-address` is your own Dash address (`X...`). It receives the
+  node fee (`--fee`). By default it also receives half of the payout of work
+  whose login has no usable address (`--redistribute split`).
+
+To join the p2pool-dash compatible share chain (port 7903 above) instead,
+leave out `--network-id`, `--prefix` and `--listen`, and use
+`--addnode dash.voidbind.com:8999 --addnode 109.123.238.32:8999 --stratum 7903`.
+
+**Litecoin + Dogecoin.**
+
+```bash
+tar xzf c2pool-ltc-*-linux-x86_64.tar.gz
+cd c2pool-ltc-*-linux-x86_64/
+./c2pool-ltc
+```
+
+With no flags the node:
+
+- runs embedded Litecoin and Dogecoin nodes, so it needs no litecoind and no
+  dogecoind;
+- finds the LTC share chain through its built-in list of bootstrap nodes;
+- opens stratum on port 9327 once share-chain peers have sent it shares. The
+  share chain uses port 9326 and the dashboard port 8080.
+
+`--node-owner-address YOUR_LTC_ADDRESS` works as on Dash.
+
+**Fees on your node.** The node fee is `--fee PERCENT` (default 0). The dev
+donation to the c2pool developers is `--give-author PERCENT` (default 0.1).
+
+**Point your miners** at `stratum+tcp://YOUR_NODE_IP:7913` (Dash) or
+`stratum+tcp://YOUR_NODE_IP:9327` (Litecoin), with the same username and
+password as above. Open the stratum port to your miners. Open the share-chain
+port (8996 for Dash with the command above, 9326 for Litecoin) so that other
+nodes can reach yours.
+
+Every flag: [Per-binary launch reference](#per-binary-launch-reference). For
+Litecoin, also [Operating modes](#operating-modes) and
+[Configuration reference](#configuration-reference-ltc-binary).
+
+### c2pool and a hosted pool
+
+| | c2pool | Hosted (custodial) pool |
+|---|---|---|
+| Who holds the mined coins | Nobody. Each block pays the miners in its coinbase. | The pool, until it pays you out. |
+| Sign-up | None. Your payout address is your username. | Depends on the pool. |
+| Fee | Set by each node operator. 0% on the public nodes above. | Set by the pool operator. |
+| Who runs it | Anyone can run a node. The nodes of a share chain work as one pool. | One operator. |
+
+---
+
+## About c2pool
 
 C++ reimplementation of [forrestv/p2pool](https://github.com/p2pool/p2pool) targeting the **V36 share format**, with **per-coin binaries** for six parent chains and their merged-mining children. Two of them are in production use:
 
@@ -16,30 +140,211 @@ Original forum thread: <https://bitcointalk.org/index.php?topic=18313>
 
 c2pool announcement thread on Bitcointalk: <https://bitcointalk.org/index.php?topic=5601060.0>
 
-## Latest releases
+The Python p2pool implementations ([p2pool-dash](https://github.com/frstrtr/p2pool-dash), [p2pool-merged-v36](https://github.com/frstrtr/p2pool-merged-v36)) are no longer maintained. All updates, including security fixes and Dash Core 24 support, ship only in c2pool.
 
-- **[v0.2.12.19](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.19)** — All coins: a stratum login whose payout address (or a merged-chain address) pays a key whose private key is public, or the all-zero hash, is refused; the JSON-RPC methods getwork, submitwork, getblocktemplate, getblockcandidate, submitblock, mining.submit and setmessageblob answer direct local clients only (remote miners use stratum). Embedded header chains (BTC, BIP110, NMC, BCH, LTC, DOGE, DASH) store a header only if its chain has at least the tip's total work less the work of 144 of the tip's blocks; BCH, LTC, DOGE and DASH also store a header only if its time is later than the median time past and at most 7200 s ahead of the clock (BTC: both rules; BIP110: the 7200 s rule). LTC + DOGE: a relayed transaction joins a template only after Core's CheckTransaction and its script checks pass; LTC with no daemon RPC: `submitblock` checks the block's proof of work before it records or relays it. DASH: verified InstantSend locks are kept until the confirming block is ChainLocked. BIP110: a v2 header whose flags set bit 4 has the block time nTime + time_offset. DGB: share versions 35 (36 with `--v36-ratchet`). LTC, BTC, BCH, DGB, BIP110: one share-chain link per peer node; BTC + BIP110: up to 20 coin peers, one outbound per network group (BTC: without `--bitcoind`).
-- **[v0.2.12.18](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.18)** — All coins: stratum logins parse as in p2pool; an optional TLS stratum port (`--stratum-tls`, Linux packages); faster SHA-256 on x86-64 Linux and macOS where the CPU supports it. LTC + DASH: work with no usable payout address pays 50% node owner / 50% donation by default (`--redistribute split`; `--redistribute pplns` keeps the PPLNS spread). DASH: a node that runs with `--coin-rpc` must be on this release or later before Dash Core v24 activates. DGB: shares match the python DigiByte (Scrypt) P2Pool network; BCH: shares follow the BCH P2Pool network, and a won block with transactions carries the right merkle root; upgrade every DGB node together, and every BCH node together. BTC + BIP110: up to 8 coin peers (BTC: without `--bitcoind`).
-- **[v0.2.12.16](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.16)** — BTC + BIP110: header requests carry a full block locator, and header sync recovers when the peer stops relaying blocks (BTC: without `--bitcoind`). Dashboard: the BTC coin-peer card shows the connected peer and the other public candidates; a found block with no known miner (LTC, DOGE, BTC, Dash) shows under the donation address; a multi-pool deployment can list its stratum endpoints by region.
-- **[v0.2.12.15](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.15)** — LTC/DOGE miner page: the merged-mining panel lists the miner's merged blocks, and LTC blocks recorded before v0.2.12.7 count for their miner. BTC: found blocks are kept across restarts, and `--import-found-blocks` as on LTC. DASH: previous-cycle InstantSend locks keep verifying through a reorg.
-- **[v0.2.12.14](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.14)** — All coins: the read-only web API can also answer on the stratum port (`--stratum-http`, off by default), and the web port answers `HEAD`. Dashboard: local hashrate counts only sessions that are currently submitting. DASH: the superblock payment total is checked against the budget at every step.
-- **[v0.2.12.13](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.13)** — DASH: the masternode list resumes after a header-store reset (the first start on this version is a cold start); the mainnet header chain follows the built-in anchor; share-chain block solutions below the network's minimum time are not relayed. LTC/DOGE: imported found blocks take the source node's measured effort.
-- **[v0.2.12.12.2](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.12.2)** — LTC + DOGE: the embedded header chains accept the genesis header only into a header store that has no tip yet; check the LTC and DOGE header stores once after upgrading (steps in the release notes). Dashboard: Discovered Merged Blocks links the parent hash to the parent-chain explorer only when its parent height is known. Recommended for every LTC/DOGE node.
-- **[v0.2.12.12.1](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.12.1)** — DASH: a header-chain robustness fix. Recommended for every Dash node.
-- **[v0.2.12.12](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.12)** — DASH: InstantSend locks are checked against recently rotated quorums, and templates follow InstantSend locks; lower CPU with provider transactions in the template; share-chain block solutions are relayed at the network's difficulty only; a won block is not held back when the local Dash Core does not answer.
-- **[v0.2.12.11](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.11)** — DASH: lower CPU and no io-loop stalls when serving masternode special transactions; a found block recorded without a height no longer stays "pending"; chainz links on the dashboard.
-- **[v0.2.12.10](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.10)** — Stratum (all coins): no difficulty runaway after a restart, and the `d=N` / `+N` miner password options. LTC: dead stratum connections no longer fill the miner cap; `--import-found-blocks` restores the found-block history from another node. DASH: `--listen HOST:PORT` binds HOST; shorter tracker lock holds.
-- **[v0.2.12.9](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.9)** — All coins: dashboard luck is based on effort, and pool luck over a period is blocks found ÷ blocks expected with a 95% interval. LTC: Best Share shows your own miners' best hash. DASH: a new node keeps working through the Dash Core v24 activation; `--connect` is connect-only; `c2pool-dash` now requires dashbls.
-- **[v0.2.12.8](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.8)** — All coins: a fresh node no longer aborts while it looks up DNS seeds; source-archive builds show their real version; `--version` on LTC and BTC. Dashboard: an interactive PPLNS view.
-- **[v0.2.12.7](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.7)** — LTC: `--fee` pays the node owner the configured fee (v0.2.12–v0.2.12.6 paid about 1/12 of it), and a smaller miner's shares count at their full weight next to a bigger miner. DASH: on a node with several miners, each submission is judged by its own job's share target (a smaller miner could keep as little as 1/30 of its shares). LTC dashboard: one found block shows as the same row on every node, and merged blocks appear only under Merged Mining Blocks. Linux packages run without `start.sh`.
-- **[v0.2.12.6](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.6)** — LTC + DASH: a share that solves a block wins its head race against an equal-work sibling, as in p2pool. Dashboard fixes.
-- **[v0.2.12.5](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.5)** — DASH: superblock trigger votes are re-synced right before the superblock, for the Dash Core 24.0.1 voting change. Upgrade before superblock 2,575,480.
-- **[v0.2.12.4](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.4)** — LTC: a restarted node reconnects to the live share chain; share-store fixes for all coins; the dashboard shows whether each merged (DOGE) payout address was given by the miner or derived from the LTC address; universal macOS packages again (Apple Silicon + Intel).
-- **[v0.2.12.3](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.3)** — LTC: a node serves every share it holds (no gaps for peers after a dropped connection); the node fee is taken at exactly the configured rate. DASH: compact-block (BIP 152) receive, superblock governance sync, block bodies checked against the header including the v24 asset-unlock root. macOS packages in this release are Apple Silicon only; universal again from the next release.
-- **[v0.2.12.2](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.2)** — LTC: the built-in bootstrap list holds V36 share-chain nodes only.
-- **[v0.2.12.1](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.1)** — LTC + merged mining: [share version 3601](#share-version-3601-flag-day), active since 2026-11-13 00:00:00 UTC. Nodes older than v0.2.12.1 and Python p2pool are no longer on the LTC share chain. Several aux chains at once, job-time payouts. (v0.2.12 had an earlier date, 2026-11-11 12:00 UTC: do not run it.)
-- **[v0.2.11.1](https://github.com/frstrtr/c2pool/releases/tag/v0.2.11.1)** — DASH: Dash Core 24 hard fork support in the daemon-less node (every v24 transaction type in templates); LTC fix for a coinbase that could burn the block reward under load.
-- The Python p2pool implementations ([p2pool-dash](https://github.com/frstrtr/p2pool-dash), [p2pool-merged-v36](https://github.com/frstrtr/p2pool-merged-v36)) are no longer maintained. All updates, including security fixes and Dash Core 24 support, ship only in c2pool.
+## Supported chains
+
+c2pool builds one binary per **parent chain** (`c2pool-<coin>`). Several parents also merge-mine **AuxPoW child chains** in the same coinbase.
+
+| Parent chain | Algorithm | Merged-mining children | Status |
+|---|---|---|---|
+| **Litecoin** (LTC) | Scrypt | DOGE (embedded); PEP, LKY, SHIC via external daemons (untested); BELLS, JKC not yet (segwit) | **Production** (V36; live LTC+DOGE blocks) — `c2pool-ltc` |
+| **Dash** (DASH) | X11 | — | **Production**, daemonless (`c2pool-dash --run`; dash.voidbind.com): v24-ready, compact blocks, superblock governance, full UTXO set; dashd-attached posture via `--coin-rpc` still supported |
+| **Bitcoin** (BTC) | SHA256d | Namecoin (NMC) | Live, daemonless (`c2pool-btc --coin-p2p-discover`; btc.voidbind.com); NMC embedded merged mining in development |
+| **DigiByte** (DGB) | Scrypt¹ | DOGE (embedded, `-DAUX_DOGE`) | Live, daemonless (`c2pool-dgb --run --coin-p2p-discover`; dgb.voidbind.com) — mainnet only, no testnet mode |
+| **Bitcoin Cash** (BCH) | SHA256d | — | Live, daemonless (`c2pool-bch --pool`; bch.voidbind.com) |
+| **BIP-110** (Knots BLAKE2b fork) | BLAKE2b² (SHA256d until height 961640) | — | **Experimental** (new fork; daemonless embedded; live on bip110.voidbind.com) — `c2pool-bip110 --run` |
+| **Monero** (XMR) | RandomX | none | **Experimental** (v37 lane, Path B payouts; `c2pool-v37-xmr`, can run daemonless; not built by the release workflow): regtest, stagenet and testnet run a pool; mainnet runs only `--follow-only` and needs `--i-understand-mainnet` even for that; see [docs/xmr-lane](docs/xmr-lane/README.md) |
+
+"Live" means a public voidbind node runs that per-coin binary with no coin
+daemon on the serve path. It is not a production-maturity claim: only the LTC
+and Dash lines are in production use (LTC with the V35→V36 crossing-soak record,
+Dash as a daemonless node finding mainnet blocks). Each binary's real flag surface is
+in [Per-binary launch reference](#per-binary-launch-reference).
+
+¹ DigiByte is a MultiAlgo chain; c2pool runs its **Scrypt** algorithm as a standalone parent — it is **not** an AuxPoW child of Litecoin.
+
+² BIP-110 is a minority Bitcoin hard fork (Bitcoin Knots): its proof-of-work switches SHA256d→BLAKE2b at block height 961640 with a one-off difficulty reset, and it uses a reduced block weight of 800000 WU (RDTS). It shares Bitcoin mainnet's network magic and port until the fork; fork peers advertise `NODE_BLAKE2B` (service bit 28).
+
+---
+
+## Tested platforms
+
+| OS | Version | Compiler | Boost | Arch | Status |
+|----|---------|----------|-------|------|--------|
+| Ubuntu | 24.04.4 LTS | GCC 13.3 | 1.90 (Conan) | x86_64 | Working |
+| macOS | 26.6 (Tahoe) | Apple Clang 21.0 | 1.90 (Conan) | arm64; x86_64 cross-compiled, run under Rosetta 2 | Working |
+| Windows | 11 (26100) | MSVC 2022 | 1.90 (Conan) | x86_64 | Working |
+
+---
+
+## Download
+
+Pre-built binaries are available on the [Releases page](https://github.com/frstrtr/c2pool/releases). The current release line is **v0.2.x** (V36). Packages are built **per parent chain** and named `c2pool-<coin>-<version>-<platform>` (`ltc`, `btc`, `dgb`, `dash`, `bch`, `bip110` — the coin matrix in `.github/workflows/release.yml`).
+
+| Platform | Package | Notes |
+|----------|---------|-------|
+| Linux x86_64 | `.tar.gz` | Extract and run `./c2pool-<coin>` (or `./start.sh`); requires glibc 2.38 and libstdc++ from GCC 13 or later (Ubuntu 24.04+, Debian 13+). The packages do not start on older distributions (Ubuntu 22.04, Debian 11/12); build from source there (see doc/build-unix.md; tested on Ubuntu 24.04). |
+| macOS (universal) | `.dmg` or `.zip` | One universal binary for Apple Silicon and Intel Macs; requires macOS 26.0 or later; no Homebrew needed |
+| Windows x86_64 | `.zip` or `setup.exe` | Installer bundles VC++ Runtime + firewall rules |
+
+macOS packages are built on an Apple Silicon build host. The arm64 slice is a
+native build; the x86_64 slice is cross-compiled there and started under
+Rosetta 2 before the package is published. Both slices link the same pinned
+libraries, statically. Intel Macs remain a supported target through the
+x86_64 slice. Details: [docs/ci-macos.md](docs/ci-macos.md).
+
+### Verify downloads
+
+Each release includes a `SHA256SUMS` file, and recent releases also include a
+detached signature `SHA256SUMS.asc` (from v0.2.7; added to v0.2.8 on 2026-10-03).
+Check the signature with the maintainer key published at
+<https://github.com/frstrtr.gpg> (key fingerprint `99556F8DE6AD66057A1A10EC50AB1379285EFE76`):
+
+```bash
+curl -s https://github.com/frstrtr.gpg | gpg --import
+gpg --verify SHA256SUMS.asc SHA256SUMS
+```
+
+Then verify the files:
+
+```bash
+# Linux / macOS
+sha256sum -c --ignore-missing SHA256SUMS
+
+# Windows (PowerShell)
+Get-FileHash c2pool-*-setup.exe -Algorithm SHA256
+# Compare with the hash in SHA256SUMS
+```
+
+### Reproducible builds
+
+All release binaries are built from the tagged git commit. To verify a binary matches the source:
+
+1. Check the git tag: `git log <tag> --oneline -1`, where `<tag>` is `v` followed by the version in the package name
+2. Build from that tag following the platform-specific guide
+3. Compare the SHA256 of your binary with the release `SHA256SUMS`
+
+> Exact binary reproducibility depends on compiler version and build environment.
+> The `SHA256SUMS` file in each release documents the official build output.
+
+---
+
+## Build from source
+
+**Linux (Ubuntu 24.04)**
+```bash
+sudo apt-get update
+sudo apt-get install -y g++ cmake make git libleveldb-dev libsecp256k1-dev python3-pip
+pip install "conan>=2.0,<3.0" --break-system-packages
+export PATH="$PATH:$HOME/.local/bin"   # so `conan` is on PATH (add to ~/.bashrc to persist)
+conan profile detect --force
+
+git clone https://github.com/frstrtr/c2pool.git
+cd c2pool && git checkout v0.2.12.20     # or the newest tag on the Releases page; omit to build master
+mkdir build && cd build
+conan install .. --build=missing --output-folder=. --settings=build_type=Release
+cmake .. -DCMAKE_TOOLCHAIN_FILE=conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release
+cmake --build . --target c2pool-ltc -j$(nproc)
+./src/c2pool/c2pool-ltc
+```
+
+This builds the LTC node (`c2pool-ltc`). Every coin has its own target
+(`c2pool-dash`, `c2pool-btc`, … — see [Build targets](#build-targets)), and the
+release packages ship one binary per coin (`c2pool-<coin>-VERSION-…`). The
+target `c2pool` is a dev alias of the LTC node. **For Dash, build with BLS** —
+see [Dash: build with BLS](#dash-build-with-bls) below; the plain
+`--target c2pool-dash` build is BLS-dark. For a production node, prefer the
+signed binaries from
+[Releases](https://github.com/frstrtr/c2pool/releases) (see
+[Verify downloads](#verify-downloads)), or build **Release** as above: a Debug
+build (`build_type=Debug` + `--preset conan-debug`) is several times larger
+and slower and is meant for development only.
+
+**Linux (Ubuntu 22.04)** — the 24.04 steps above apply, except libsecp256k1:
+Ubuntu 22.04's `libsecp256k1-dev` (0.1) is too old. Build libsecp256k1 v0.8.0
+from source first, with the recovery module on, and point CMake at it:
+[Ubuntu 22.04: build libsecp256k1 from source](doc/build-unix.md#ubuntu-2204-build-libsecp256k1-from-source).
+The release Linux packages need glibc 2.38 or newer, so they do not run on 22.04.
+
+**Linux (Ubuntu 26.04 LTS)** — *theoretical: CI builds on 24.04, so the 26.04 path below is documented from known toolchain deltas, not yet exercised in the CI matrix. Report any gotcha via an issue.*
+
+The 24.04 steps above apply unchanged; the build is Conan-managed, so it is largely toolchain-version agnostic. Expect only these deltas on 26.04:
+- **Newer default compiler.** 26.04 LTS ships a newer default GCC (15.x) / libstdc++. No action needed — `conan profile detect --force` picks up the system toolchain, and `conan install --build=missing` builds the C++ dependencies (Boost 1.90, etc.) against it. If the newer compiler turns a dependency warning into an error, `--build=missing` already rebuilds that dependency from source with your toolchain.
+- **Externally-managed pip (PEP 668).** As on 24.04, install Conan with `pip install "conan>=2.0,<3.0" --break-system-packages`, or prefer an isolated `pipx install "conan>=2.0,<3.0"` (`sudo apt-get install -y pipx`) so the tool does not touch the system Python. (Conan is c2pool's **C++** dependency manager — a pip-distributed tool — and is unrelated to any Python component of a pool.)
+- **apt package names are unchanged**: `g++ cmake make libleveldb-dev libsecp256k1-dev python3-pip`.
+
+Everything else — `conan install` → `cmake` (Release toolchain) → `cmake --build` — is identical to 24.04.
+
+**macOS (Intel & Apple Silicon)**
+```bash
+xcode-select --install
+brew install cmake boost leveldb secp256k1 nlohmann-json yaml-cpp
+
+git clone https://github.com/frstrtr/c2pool.git
+cd c2pool && mkdir build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release
+cmake --build . --target c2pool-ltc -j$(sysctl -n hw.ncpu)
+./src/c2pool/c2pool-ltc
+```
+
+**Windows (setup.exe or build from source)**
+
+Download `c2pool-ltc-VERSION-windows-x86_64-setup.exe` from [Releases](https://github.com/frstrtr/c2pool/releases) and run the installer. Or build from source — see [doc/build-windows.md](doc/build-windows.md).
+
+That's it. No litecoind, no dogecoind, no config file. The node starts in
+**integrated P2P pool mode** with embedded LTC and DOGE template nodes, connects
+to p2pool sharechain peers via hardcoded bootstrap hosts, and waits for
+shares before opening stratum to miners.
+
+Miners connect to stratum and set their LTC payout address as the username
+(p2pool convention). No `--address` flag needed.
+
+### Dash: build with BLS
+
+`c2pool-dash` verifies Dash quorum commitments, ChainLocks, InstantSend locks
+and governance votes with **dashbls** — the BLS12-381 library dashd itself
+links. It is not on ConanCenter, so it is built once from dash's own
+`src/dashbls` subtree by `scripts/build_dashbls.sh`. Continue from the Linux
+build above (still inside `build/`):
+
+```bash
+sudo apt-get install -y autoconf automake libtool libgmp-dev
+../scripts/build_dashbls.sh "$HOME/.c2pool-deps/dashbls"
+cmake .. -DCMAKE_TOOLCHAIN_FILE=conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release \
+  -DC2POOL_DASH_BLS=ON -DDASHBLS_ROOT="$HOME/.c2pool-deps/dashbls"
+cmake --build . --target c2pool-dash -j$(nproc)
+./src/c2pool/c2pool-dash --version   # the last line must end in: bls=dashbls
+```
+
+Check the last line of `--version`:
+
+| `--version` ends in | Meaning |
+|---|---|
+| `bls=dashbls` | BLS verification armed. This is what the release packages ship. |
+| `bls=stub` | Built with `-DC2POOL_DASH_ALLOW_NO_BLS=ON` (see below). Quorum/ChainLock/InstantSend/governance verification is inert, and the daemonless posture (a bare `c2pool-dash --run`) **refuses to start** with `[BLS-STUB] refusing to start` (exit 2). Only a dashd-attached node (`--coin-rpc`) runs on a stub build. `--allow-stub-bls` overrides the refusal for testing only — never in production. |
+
+**dashbls is found automatically** on a fresh configure (one that does not pass
+`-DC2POOL_DASH_BLS` at all) when it is installed under `$DASHBLS_ROOT`,
+`$HOME/.c2pool-deps/dashbls` (where the command above puts it), `/usr/local`
+or `/opt/dashbls`; configure then prints `dashbls auto-detected at <prefix>`.
+**Without dashbls the `c2pool-dash` target fails to build** with a message that
+says how to fix it; every other binary builds as usual. A stub build is only
+for a node attached to its own dashd, or for CI: configure with
+`-DC2POOL_DASH_ALLOW_NO_BLS=ON`.
+
+`-DC2POOL_DASH_BLS=ON` with the library missing is a configure-time error, not
+a silent fallback. The script builds the `src/dashbls` subtree of the dash
+release tag pinned in it (`DASH_REF`, currently `v23.1.7`) — dashd's own BLS
+code, not the standalone bls-signatures repo. It clones into
+`/tmp/dashbls-build`, so `git` and network access are needed. On macOS install the same tools with
+`brew install autoconf automake libtool gmp`.
+
+Full step-by-step guides: [Linux](doc/build-unix.md) | [macOS](doc/build-macos.md) | [Windows](doc/build-windows.md)
+
+Common operator questions (merged coins, payouts, dashboard): [docs/FAQ.md](docs/FAQ.md)
+
+---
 
 ## Dashboard
 
@@ -59,11 +364,11 @@ deterministic masternode list, LLMQ quorums, ChainLocks and the DIP-4 coinbase
 are reconstructed inside c2pool. No Dash Core node is required on the serve path.
 Dash Core 24 (hard fork) is supported from v0.2.11.1: the v24 rules are built
 into the node, so a daemon-less pool has no dashd to upgrade. A node that runs
-with `--coin-rpc` must be on v0.2.12.18 or later before v24 activates. v24
-signalling started at block 2,576,448: the first window did not lock in, so the
-earliest lock-in is block 2,584,512 and the earliest activation block 2,588,544;
-the date depends on miner signalling. c2pool is compatible with Dash Core 24.0.2
-peers.
+with `--coin-rpc` must be on v0.2.12.18 or later before v24 activates, and its
+dashd should run Dash Core 24.0.6: Dash Core asks miners, masternodes and nodes
+that follow governance to upgrade to 24.0.6 before v24 activates. v24 locked in
+at block 2,584,512 and activates at block 2,588,544. c2pool is compatible with
+Dash Core 24.0.6 peers.
 Blocks built this way have been accepted on Dash mainnet, including the pool
 development-fee split. A bare `c2pool-dash --run` is daemonless: with no
 `--coin-rpc` given, every embedded serving lever defaults ON
@@ -193,30 +498,6 @@ public pools that run with no coin daemon on the serve path:
 and `bip110.voidbind.com`.
 
 Mining (experimental, live): point a BLAKE2b (Sia-algorithm) miner at `stratum+tcp://bip110.voidbind.com:9336` with username `<BIP-110-address>.<worker>` and any password. Daemonless standalone node on the BLAKE2b fork; block reward is effectively zero today (coin unlisted) — a decentralized-pool proof, not a revenue venue.
-
-## Supported chains
-
-c2pool builds one binary per **parent chain** (`c2pool-<coin>`). Several parents also merge-mine **AuxPoW child chains** in the same coinbase.
-
-| Parent chain | Algorithm | Merged-mining children | Status |
-|---|---|---|---|
-| **Litecoin** (LTC) | Scrypt | DOGE (embedded); PEP, LKY, SHIC via external daemons (untested); BELLS, JKC not yet (segwit) | **Production** (V36; live LTC+DOGE blocks) — `c2pool-ltc` |
-| **Dash** (DASH) | X11 | — | **Production**, daemonless (`c2pool-dash --run`; dash.voidbind.com): v24-ready, compact blocks, superblock governance, full UTXO set; dashd-attached posture via `--coin-rpc` still supported |
-| **Bitcoin** (BTC) | SHA256d | Namecoin (NMC) | Live, daemonless (`c2pool-btc --coin-p2p-discover`; btc.voidbind.com); NMC embedded merged mining in development |
-| **DigiByte** (DGB) | Scrypt¹ | DOGE (embedded, `-DAUX_DOGE`) | Live, daemonless (`c2pool-dgb --run --coin-p2p-discover`; dgb.voidbind.com) — mainnet only, no testnet mode |
-| **Bitcoin Cash** (BCH) | SHA256d | — | Live, daemonless (`c2pool-bch --pool`; bch.voidbind.com) |
-| **BIP-110** (Knots BLAKE2b fork) | BLAKE2b² (SHA256d until height 961640) | — | **Experimental** (new fork; daemonless embedded; live on bip110.voidbind.com) — `c2pool-bip110 --run` |
-| **Monero** (XMR) | RandomX | none | **Experimental** (v37 lane, Path B payouts; `c2pool-v37-xmr`, can run daemonless; not built by the release workflow): regtest, stagenet and testnet run a pool; mainnet runs only `--follow-only` and needs `--i-understand-mainnet` even for that; see [docs/xmr-lane](docs/xmr-lane/README.md) |
-
-"Live" means a public voidbind node runs that per-coin binary with no coin
-daemon on the serve path. It is not a production-maturity claim: only the LTC
-and Dash lines are in production use (LTC with the V35→V36 crossing-soak record,
-Dash as a daemonless node finding mainnet blocks). Each binary's real flag surface is
-in [Per-binary launch reference](#per-binary-launch-reference).
-
-¹ DigiByte is a MultiAlgo chain; c2pool runs its **Scrypt** algorithm as a standalone parent — it is **not** an AuxPoW child of Litecoin.
-
-² BIP-110 is a minority Bitcoin hard fork (Bitcoin Knots): its proof-of-work switches SHA256d→BLAKE2b at block height 961640 with a one-off difficulty reset, and it uses a reduced block weight of 800000 WU (RDTS). It shares Bitcoin mainnet's network magic and port until the fork; fork peers advertise `NODE_BLAKE2B` (service bit 28).
 
 ## Status & Maturity — read this before evaluating
 
@@ -405,184 +686,6 @@ Found by the c2pool project: an overflow in Dash Core's superblock payment check
 
 ---
 
-## Tested platforms
-
-| OS | Version | Compiler | Boost | Arch | Status |
-|----|---------|----------|-------|------|--------|
-| Ubuntu | 24.04.4 LTS | GCC 13.3 | 1.90 (Conan) | x86_64 | Working |
-| macOS | 26.6 (Tahoe) | Apple Clang 21.0 | 1.90 (Conan) | arm64; x86_64 cross-compiled, run under Rosetta 2 | Working |
-| Windows | 11 (26100) | MSVC 2022 | 1.90 (Conan) | x86_64 | Working |
-
----
-
-## Download
-
-Pre-built binaries are available on the [Releases page](https://github.com/frstrtr/c2pool/releases). The current release line is **v0.2.x** (V36). Packages are built **per parent chain** and named `c2pool-<coin>-<version>-<platform>` (`ltc`, `btc`, `dgb`, `dash`, `bch`, `bip110` — the coin matrix in `.github/workflows/release.yml`).
-
-| Platform | Package | Notes |
-|----------|---------|-------|
-| Linux x86_64 | `.tar.gz` | Extract and run `./c2pool-<coin>` (or `./start.sh`); requires glibc 2.38 and libstdc++ from GCC 13 or later (Ubuntu 24.04+, Debian 13+). The packages do not start on older distributions (Ubuntu 22.04, Debian 11/12); build from source there (see doc/build-unix.md; tested on Ubuntu 24.04). |
-| macOS (universal) | `.dmg` or `.zip` | One universal binary for Apple Silicon and Intel Macs; requires macOS 26.0 or later; no Homebrew needed |
-| Windows x86_64 | `.zip` or `setup.exe` | Installer bundles VC++ Runtime + firewall rules |
-
-macOS packages are built on an Apple Silicon build host. The arm64 slice is a
-native build; the x86_64 slice is cross-compiled there and started under
-Rosetta 2 before the package is published. Both slices link the same pinned
-libraries, statically. Intel Macs remain a supported target through the
-x86_64 slice. Details: [docs/ci-macos.md](docs/ci-macos.md).
-
-### Verify downloads
-
-Each release includes a `SHA256SUMS` file, and recent releases also include a
-detached signature `SHA256SUMS.asc` (from v0.2.7; added to v0.2.8 on 2026-10-03).
-Check the signature with the maintainer key published at
-<https://github.com/frstrtr.gpg> (key fingerprint `99556F8DE6AD66057A1A10EC50AB1379285EFE76`):
-
-```bash
-curl -s https://github.com/frstrtr.gpg | gpg --import
-gpg --verify SHA256SUMS.asc SHA256SUMS
-```
-
-Then verify the files:
-
-```bash
-# Linux / macOS
-sha256sum -c --ignore-missing SHA256SUMS
-
-# Windows (PowerShell)
-Get-FileHash c2pool-*-setup.exe -Algorithm SHA256
-# Compare with the hash in SHA256SUMS
-```
-
-### Reproducible builds
-
-All release binaries are built from the tagged git commit. To verify a binary matches the source:
-
-1. Check the git tag: `git log <tag> --oneline -1` (for example `v0.2.12.12.2`)
-2. Build from that tag following the platform-specific guide
-3. Compare the SHA256 of your binary with the release `SHA256SUMS`
-
-> Exact binary reproducibility depends on compiler version and build environment.
-> The `SHA256SUMS` file in each release documents the official build output.
-
----
-
-## Quick start
-
-**Linux (Ubuntu 24.04)**
-```bash
-sudo apt-get update
-sudo apt-get install -y g++ cmake make git libleveldb-dev libsecp256k1-dev python3-pip
-pip install "conan>=2.0,<3.0" --break-system-packages
-export PATH="$PATH:$HOME/.local/bin"   # so `conan` is on PATH (add to ~/.bashrc to persist)
-conan profile detect --force
-
-git clone https://github.com/frstrtr/c2pool.git
-cd c2pool && git checkout v0.2.12.12.2   # or the newest tag on the Releases page; omit to build master
-mkdir build && cd build
-conan install .. --build=missing --output-folder=. --settings=build_type=Release
-cmake .. -DCMAKE_TOOLCHAIN_FILE=conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release
-cmake --build . --target c2pool-ltc -j$(nproc)
-./src/c2pool/c2pool-ltc
-```
-
-This builds the LTC node (`c2pool-ltc`). Every coin has its own target
-(`c2pool-dash`, `c2pool-btc`, … — see [Build targets](#build-targets)), and the
-release packages ship one binary per coin (`c2pool-<coin>-VERSION-…`). The
-target `c2pool` is a dev alias of the LTC node. **For Dash, build with BLS** —
-see [Dash: build with BLS](#dash-build-with-bls) below; the plain
-`--target c2pool-dash` build is BLS-dark. For a production node, prefer the
-signed binaries from
-[Releases](https://github.com/frstrtr/c2pool/releases) (see
-[Verify downloads](#verify-downloads)), or build **Release** as above: a Debug
-build (`build_type=Debug` + `--preset conan-debug`) is several times larger
-and slower and is meant for development only.
-
-**Linux (Ubuntu 22.04)** — the 24.04 steps above apply, except libsecp256k1:
-Ubuntu 22.04's `libsecp256k1-dev` (0.1) is too old. Build libsecp256k1 v0.8.0
-from source first, with the recovery module on, and point CMake at it:
-[Ubuntu 22.04: build libsecp256k1 from source](doc/build-unix.md#ubuntu-2204-build-libsecp256k1-from-source).
-The release Linux packages need glibc 2.38 or newer, so they do not run on 22.04.
-
-**Linux (Ubuntu 26.04 LTS)** — *theoretical: CI builds on 24.04, so the 26.04 path below is documented from known toolchain deltas, not yet exercised in the CI matrix. Report any gotcha via an issue.*
-
-The 24.04 steps above apply unchanged; the build is Conan-managed, so it is largely toolchain-version agnostic. Expect only these deltas on 26.04:
-- **Newer default compiler.** 26.04 LTS ships a newer default GCC (15.x) / libstdc++. No action needed — `conan profile detect --force` picks up the system toolchain, and `conan install --build=missing` builds the C++ dependencies (Boost 1.90, etc.) against it. If the newer compiler turns a dependency warning into an error, `--build=missing` already rebuilds that dependency from source with your toolchain.
-- **Externally-managed pip (PEP 668).** As on 24.04, install Conan with `pip install "conan>=2.0,<3.0" --break-system-packages`, or prefer an isolated `pipx install "conan>=2.0,<3.0"` (`sudo apt-get install -y pipx`) so the tool does not touch the system Python. (Conan is c2pool's **C++** dependency manager — a pip-distributed tool — and is unrelated to any Python component of a pool.)
-- **apt package names are unchanged**: `g++ cmake make libleveldb-dev libsecp256k1-dev python3-pip`.
-
-Everything else — `conan install` → `cmake` (Release toolchain) → `cmake --build` — is identical to 24.04.
-
-**macOS (Intel & Apple Silicon)**
-```bash
-xcode-select --install
-brew install cmake boost leveldb secp256k1 nlohmann-json yaml-cpp
-
-git clone https://github.com/frstrtr/c2pool.git
-cd c2pool && mkdir build && cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release
-cmake --build . --target c2pool-ltc -j$(sysctl -n hw.ncpu)
-./src/c2pool/c2pool-ltc
-```
-
-**Windows (setup.exe or build from source)**
-
-Download `c2pool-ltc-VERSION-windows-x86_64-setup.exe` from [Releases](https://github.com/frstrtr/c2pool/releases) and run the installer. Or build from source — see [doc/build-windows.md](doc/build-windows.md).
-
-That's it. No litecoind, no dogecoind, no config file. The node starts in
-**integrated P2P pool mode** with embedded LTC and DOGE SPV nodes, connects
-to p2pool sharechain peers via hardcoded bootstrap hosts, and waits for
-shares before opening stratum to miners.
-
-Miners connect to stratum and set their LTC payout address as the username
-(p2pool convention). No `--address` flag needed.
-
-### Dash: build with BLS
-
-`c2pool-dash` verifies Dash quorum commitments, ChainLocks, InstantSend locks
-and governance votes with **dashbls** — the BLS12-381 library dashd itself
-links. It is not on ConanCenter, so it is built once from dash's own
-`src/dashbls` subtree by `scripts/build_dashbls.sh`. Continue from the Linux
-quick start above (still inside `build/`):
-
-```bash
-sudo apt-get install -y autoconf automake libtool libgmp-dev
-../scripts/build_dashbls.sh "$HOME/.c2pool-deps/dashbls"
-cmake .. -DCMAKE_TOOLCHAIN_FILE=conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release \
-  -DC2POOL_DASH_BLS=ON -DDASHBLS_ROOT="$HOME/.c2pool-deps/dashbls"
-cmake --build . --target c2pool-dash -j$(nproc)
-./src/c2pool/c2pool-dash --version   # the last line must end in: bls=dashbls
-```
-
-Check the last line of `--version`:
-
-| `--version` ends in | Meaning |
-|---|---|
-| `bls=dashbls` | BLS verification armed. This is what the release packages ship. |
-| `bls=stub` | Built with `-DC2POOL_DASH_ALLOW_NO_BLS=ON` (see below). Quorum/ChainLock/InstantSend/governance verification is inert, and the daemonless posture (a bare `c2pool-dash --run`) **refuses to start** with `[BLS-STUB] refusing to start` (exit 2). Only a dashd-attached node (`--coin-rpc`) runs on a stub build. `--allow-stub-bls` overrides the refusal for testing only — never in production. |
-
-**dashbls is found automatically** on a fresh configure (one that does not pass
-`-DC2POOL_DASH_BLS` at all) when it is installed under `$DASHBLS_ROOT`,
-`$HOME/.c2pool-deps/dashbls` (where the command above puts it), `/usr/local`
-or `/opt/dashbls`; configure then prints `dashbls auto-detected at <prefix>`.
-**Without dashbls the `c2pool-dash` target fails to build** with a message that
-says how to fix it; every other binary builds as usual. A stub build is only
-for a node attached to its own dashd, or for CI: configure with
-`-DC2POOL_DASH_ALLOW_NO_BLS=ON`.
-
-`-DC2POOL_DASH_BLS=ON` with the library missing is a configure-time error, not
-a silent fallback. The script builds the `src/dashbls` subtree of the dash
-release tag pinned in it (`DASH_REF`, currently `v23.1.7`) — dashd's own BLS
-code, not the standalone bls-signatures repo. It clones into
-`/tmp/dashbls-build`, so `git` and network access are needed. On macOS install the same tools with
-`brew install autoconf automake libtool gmp`.
-
-Full step-by-step guides: [Linux](doc/build-unix.md) | [macOS](doc/build-macos.md) | [Windows](doc/build-windows.md)
-
-Common operator questions (merged coins, payouts, dashboard): [docs/FAQ.md](docs/FAQ.md)
-
----
-
 ## Operating modes
 
 > The **Operating modes**, **Defaults**, **Peer discovery**, **Merged mining**,
@@ -605,7 +708,7 @@ c2pool has four operating modes. The default is a full P2P pool — no flags req
 > extranonce, so every block they found was invalid while the shares were
 > accepted. Use the integrated (default) mode.
 
-Legacy `--standalone` mode (minimal stratum + RPC daemon, no embedded SPV) is available for backwards compatibility.
+Legacy `--standalone` mode (minimal stratum + RPC daemon, no embedded node) is available for backwards compatibility.
 
 ### DASH daemonless masternode-set checkpoint — trust anchor
 
@@ -734,7 +837,7 @@ digest `a2fbc0b51258f8cf479a3035887c6927ae6e3c425f1b3eabdd16f212b6c9a6fc`.
 ### Startup examples
 
 ```bash
-# Default: full P2P pool, embedded SPV, wait for peers
+# Default: full P2P pool, embedded nodes, wait for peers
 ./c2pool
 
 # Same, with explicit address for node-owner fee
@@ -747,7 +850,7 @@ digest `a2fbc0b51258f8cf479a3035887c6927ae6e3c425f1b3eabdd16f212b6c9a6fc`.
 # Custodial pool (all coinbase to operator, stratum for accounting)
 ./c2pool --custodial --address YOUR_LTC_ADDRESS
 
-# With external LTC daemon instead of embedded SPV
+# With external LTC daemon instead of the embedded node
 ./c2pool --no-embedded-ltc \
   --coind-address 127.0.0.1 --coind-rpc-port 9332 \
   --rpcuser user --rpcpassword pass
@@ -766,8 +869,8 @@ digest `a2fbc0b51258f8cf479a3035887c6927ae6e3c425f1b3eabdd16f212b6c9a6fc`.
 
 | Feature | Integrated | Solo | Custodial | Sharechain |
 |---------|:---:|:---:|:---:|:---:|
-| Embedded LTC SPV | on | on | on | -- |
-| Embedded DOGE SPV | on | on | on | -- |
+| Embedded LTC node | on | on | on | -- |
+| Embedded DOGE node | on | on | on | -- |
 | Stratum server | yes | yes | yes | -- |
 | VARDIFF | yes | yes | yes | -- |
 | P2P share exchange | yes | -- | -- | yes |
@@ -783,6 +886,36 @@ digest `a2fbc0b51258f8cf479a3035887c6927ae6e3c425f1b3eabdd16f212b6c9a6fc`.
 | ShareTracker / LevelDB | yes | -- | -- | yes |
 | Think loop / monitoring | yes | -- | -- | -- |
 
+### What the embedded LTC and DOGE nodes check
+
+The embedded LTC and DOGE nodes are template nodes, not SPV clients: each rebuilds its own mempool and block template from the coin's P2P network. Headers start at a pinned checkpoint (height:hash), and the DOGE UTXO build follows a pinned hash schedule that must link into that checkpoint.
+
+Each embedded node follows headers from a checkpoint (LTC 3,088,000, DOGE 6,160,000), checking proof of work, difficulty and how each header connects, and keeps its own mempool. A template takes a mempool transaction only when all of these pass:
+
+- Core `CheckTransaction`; no coinbase; weight at most 400,000 (DOGE: below 400,000); sigop cost at most 16,000.
+- Final in the next block (`IsFinalTx` at the tip's height + 1 and median time past). LTC: BIP68 relative lock-times of the next block. DOGE: no witness data and no BIP68.
+- Inputs: each spent coin is in the UTXO view or is an output of an in-pool parent, with coinbase maturity, money range and outputs not above inputs (Core `CheckTxInputs`). A transaction with an input the view does not hold has no known fee and is never selected.
+- Scripts: every input passes the vendored Bitcoin Core v27.2 interpreter under the next block's consensus flags, on one worker thread per pool. A failure under P2SH alone disconnects the sender and its address is not dialed for 24 h; a failure under the block's other flags refuses the transaction. A pool without script flags gives templates no transactions.
+- Relay: the local daemon, or peers in at least 2 network groups, announced the transaction. A `tx` message is taken only as the answer to a `getdata`.
+- Bounds: up to 50,000 refused wtxids are kept until the tip changes; at most 5,000 script checks wait; the pool holds up to 300 MiB (witness bytes counted) and 200,000 transactions, each for up to 14 days.
+
+UTXO view: by default DOGE builds its set from genesis and connects every block strictly (each input an unspent coin). LTC by default keeps a partial view built forward from where it started; `--ltc-utxo-full` builds the LTC set from genesis the same way.
+
+Measured on 2026-12-14 on a node holding both full UTXO sets: DOGE UTXO set 13.0 GiB, LTC UTXO set 3.0 GiB, LTC and DOGE headers 0.9 GiB on disk, and 2.8 GiB resident memory.
+
+Received blocks: the transactions match the header's Merkle root, the tree is not mutated, and the coinbase is first and the only one. DOGE blocks carry no witness data.
+
+MWEB (LTC): a template carries c2pool's own HogEx, which spends output 0 of the previous HogEx, and an empty `mw::Block` that carries the previous block's MWEB roots forward. It carries no MWEB transaction, peg-in or peg-out. Of a received block's MWEB data the node checks that its last transaction is its only HogEx, that the HogEx commits to the MWEB header, and that the MWEB header height is the block height. While the tip's MWEB data is missing, the node keeps the previous template. With `--ltc-mweb-ext litecoind`, a template carries the local litecoind's MWEB extension (its peg-ins, HogEx and `mw::Block`) when it matches the node's own MWEB state, and the empty body otherwise.
+
+Block relay: in embedded mode a block the pool finds on LTC or DOGE is sent as a full `block` message to every connected peer of that coin's P2P network, with no local daemon needed. Outbound peers are spread across network groups: at most 2 per IPv4 /16 or IPv6 /32, and up to 20 peers per coin.
+
+Not checked:
+
+- Scripts of the transactions inside a received block.
+- Headers below the checkpoint.
+- MWEB kernels, range proofs and signatures. The vendored `secp256k1-zkp` is not linked into the node.
+- With the default LTC view, coins it does not hold: transactions spending them stay out of templates.
+
 ### Payout model by mode
 
 | Mode | Who gets paid | How amounts are calculated |
@@ -790,6 +923,8 @@ digest `a2fbc0b51258f8cf479a3035887c6927ae6e3c425f1b3eabdd16f212b6c9a6fc`.
 | **Integrated** | All miners in PPLNS window | Share weight from sharechain (decentralized consensus) |
 | **Solo** | Connected stratum miners | Proportional to real-time hashrate from RateMonitor |
 | **Custodial** | Node operator only | 100% of block reward to `--address`; miners tracked in `/stratum_stats` |
+
+LTC PPLNS (share version 36): a share's coinbase is split over the 8,640 shares before it (`REAL_CHAIN_LENGTH`; about 36 h at the 15 s share period). A share at depth d counts its work times (1 - ln 2 / 2,160)^d, about 2^(-d/2,160): the weight halves every 2,160 shares (`CHAIN_LENGTH / 4`, about 9 h). The window has no work cap and no finder bonus: each payout script gets the coinbase value times its weight divided by the total weight, and the donation script gets the rest. The dashboard's «Expected» tile is the expected time to a block at the pool's hashrate.
 
 In **integrated** and **solo** modes, miners set their payout address as
 their stratum username (e.g., `LcAddress.worker1`). The address appears
@@ -858,8 +993,8 @@ Running `c2pool` with no arguments is equivalent to:
 | Setting | Default | Override |
 |---------|---------|----------|
 | Operating mode | Integrated P2P pool | `--solo`, `--custodial`, `--sharechain`, `--standalone` |
-| LTC backend | Embedded SPV (DNS seeds) | `--no-embedded-ltc` (requires RPC daemon) |
-| DOGE backend | Embedded SPV | `--no-embedded-doge` (disables merged mining) |
+| LTC backend | Embedded node (DNS seeds) | `--no-embedded-ltc` (requires RPC daemon) |
+| DOGE backend | Embedded node | `--no-embedded-doge` (disables merged mining) |
 | LTC bootstrap | Block 3,088,000 | `--header-checkpoint HEIGHT:HASH` |
 | DOGE bootstrap | Block 6,160,000 | `--doge-header-checkpoint HEIGHT:HASH` |
 | Startup mode | Wait for peers (persist=true) | `--genesis` or `--startup-mode auto` |
@@ -879,7 +1014,7 @@ Running `c2pool` with no arguments is equivalent to:
 
 ### Testnet overrides
 
-On `--testnet`, mainnet SPV checkpoints are automatically cleared (testnet
+On `--testnet`, mainnet header checkpoints are automatically cleared (testnet
 uses a different chain). Ports shift to testnet defaults (P2P 19326,
 stratum 19327).
 
@@ -909,12 +1044,12 @@ shares before opening stratum. This matches p2pool's `PERSIST=True` behavior.
 
 ## Merged mining
 
-LTC and DOGE have built-in embedded SPV nodes (enabled by default).
+LTC and DOGE have built-in embedded nodes (enabled by default).
 Other chains need their daemon running externally.
 
 | Coin | chain_id | Backend | `--merged` example |
 |------|----------|---------|---------------------|
-| DOGE | 98 | **Embedded SPV** | auto-configured |
+| DOGE | 98 | **Embedded node** | auto-configured |
 | PEP | 63 | External | `PEP:63:127.0.0.1:29377:user:pass` |
 | BELLS | 16 | External | `BELLS:16:127.0.0.1:19918:user:pass` |
 | LKY | 8211 | External | `LKY:8211:127.0.0.1:9916:user:pass` |
@@ -1332,10 +1467,10 @@ legacy YAML key set.
 | `--solo` | `solo` | false | Solo pool (no sharechain) |
 | `--custodial` | `custodial` | false | Custodial pool (single-address coinbase) |
 | `--sharechain` | `sharechain` | false | P2P node only (no mining) |
-| `--standalone` | -- | false | Legacy solo (RPC daemon, no embedded SPV) |
-| `--embedded-ltc` | `embedded_ltc` | **true** | Embedded LTC SPV node |
+| `--standalone` | -- | false | Legacy solo (RPC daemon, no embedded node) |
+| `--embedded-ltc` | `embedded_ltc` | **true** | Embedded LTC template node |
 | `--no-embedded-ltc` | | | Disable embedded LTC, use RPC daemon |
-| `--embedded-doge` | `embedded_doge` | **true** | Embedded DOGE SPV for merged mining |
+| `--embedded-doge` | `embedded_doge` | **true** | Embedded DOGE template node for merged mining |
 | `--no-embedded-doge` | | | Disable embedded DOGE: no DOGE P2P connection or DNS seed lookup, also when a `--merged DOGE:...` RPC spec is given (DOGE is then mined over that RPC only) |
 | `--net` | -- | litecoin | LTC-binary chain selector (`--net CHAIN`; alias `--blockchain`). Not the way to run DGB/BTC/BCH/DASH pools — those are separate binaries |
 | `--testnet` | `testnet` | false | Enable testnet mode |
@@ -1355,8 +1490,8 @@ legacy YAML key set.
 | `--startup-mode` | `startup_mode` | **wait** | Bootstrap: `wait`, `genesis`, `auto` |
 | `--genesis` | | | Shortcut for `--startup-mode genesis` |
 | `--wait-for-peers` | | | Shortcut for `--startup-mode wait` |
-| `--header-checkpoint` | `header_checkpoint` | mainnet default | LTC SPV starting point (`HEIGHT:HASH`) |
-| `--doge-header-checkpoint` | `doge_header_checkpoint` | mainnet default | DOGE SPV starting point |
+| `--header-checkpoint` | `header_checkpoint` | mainnet default | LTC header-chain starting point (`HEIGHT:HASH`) |
+| `--doge-header-checkpoint` | `doge_header_checkpoint` | mainnet default | DOGE header-chain starting point |
 | `--p2pool-port` | `port` | 9326 | P2P sharechain port |
 | `-w` / `--worker-port` | `stratum_port` | 9327 | Stratum mining port |
 | `--web-port` | `web_port` | 8080 | HTTP API / dashboard port |
@@ -1436,7 +1571,7 @@ Common conventions:
 
 | Binary | Sharechain P2P | Stratum | Web dashboard | Coin P2P (embedded) |
 |--------|---------------:|--------:|--------------:|--------------------:|
-| `c2pool-ltc` | 9326 (`--p2pool-port`) | 9327 (`-w`) | 8080 (`--web-port`) | embedded LTC + DOGE SPV (DNS seeds) |
+| `c2pool-ltc` | 9326 (`--p2pool-port`) | 9327 (`-w`) | 8080 (`--web-port`) | embedded LTC + DOGE template nodes (DNS seeds) |
 | `c2pool-btc` | 9333 (`--sharechain-port`) | off (`--stratum`) | off (`--http`) | 8333 (`--coin-p2p-discover`) |
 | `c2pool-dgb` | 5024 (`--sharechain-port`) | off (`--stratum`) | off (`--http`) | 12024 (`--coin-p2p-discover` / `--coin-daemon`) |
 | `c2pool-bch` | 9349 (fixed) | off (`--stratum`) | off (`--http`) | 8333 (`--peer`, or seed ladder when `--peer` port is 0) |
@@ -1519,7 +1654,8 @@ Only the daemonless trust anchor applies to a daemonless node — see
 | `--embedded-asn-diversity[=false]` | off | Require the racing set to span ≥2 ASNs. |
 | `--embedded-peer-latency-score[=false]` | off | Latency tie-breaker inside the eligible peer set. |
 | `--embedded-proactive-rotate` | off | Low-rate proactive coin-peer rotation (default is stall-only). |
-| `--embedded-compact-blocks[=false]` | on | BIP 152 compact-block receive: a new tip body is asked for as `getdata(MSG_CMPCT_BLOCK)` and rebuilt from the mempool. `=false` fetches every body whole. |
+| `--embedded-compact-blocks[=false]` | on | BIP 152 compact-block receive: a new tip body is asked for as `getdata(MSG_CMPCT_BLOCK)` and rebuilt from the mempool. `=false` fetches every body whole and also turns `--embedded-compact-announce` off. |
+| `--embedded-compact-announce[=false]` | on | BIP 152 announce of blocks this node finds: `sendcmpct(0,1)` at verack; every found block goes as the full block to every peer, and when its parent is this node's best block it first goes, once per height and after a local rebuild check, as `cmpctblock` to peers that sent `sendcmpct(1,1)`; `getblocktxn` is answered only for the last announced block, only to a peer that block was sent to as a compact block, and at most once per peer and block. `=false` sends no `sendcmpct` and no `cmpctblock`. |
 
 **Embedded serving levers** (all daemonless-default ON, `=false` opts out;
 dashd-attached default OFF)
@@ -1719,6 +1855,7 @@ loop. Unknown argument → `unknown argument: …`, exit 1. The pool mode is
 | `--give-author PCT` (alias `--dev-donation`) | 0.1 | Author donation percent. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent; needs `--node-owner-address`. |
 | `--node-owner-address ADDR` | — | Node-owner fee destination. |
+| `--import-found-blocks FILE` (repeatable, or `A,B`) | — | Restore the pool's found-block history from another node's `/recent_blocks` or a list of block hashes, each validated against the embedded BCH header chain; needs `--http` (see [Restore found-block history](#restore-found-block-history)). The ledger is kept across restarts in `<data-dir>/bitcoincash/found_blocks_db` (`bitcoincash_testnet`, `bitcoincash_testnet4`, `bitcoincash_regtest` on the test networks). |
 
 ### c2pool-bip110 — Bitcoin Knots BLAKE2b fork
 
@@ -1851,6 +1988,19 @@ LIST
 
 The rows are then kept in `<data-dir>/bitcoin/found_blocks_db` like the
 node's own finds, so the flag is needed once.
+
+`c2pool-bch` takes the same flag (no YAML key): each row is checked against
+the embedded BCH header chain under the `BCH` label, with no merged chain and
+no coinbase check, and the node needs `--http`. On mainnet that chain starts
+at the built-in cold-start anchor (height 955,700). An older block with a
+height in the file is skipped as `below_header_chain`; one given by hash
+only is skipped as `not_on_chain`. The ledger is kept in
+`<data-dir>/bitcoincash/found_blocks_db`:
+
+```bash
+curl -s https://bch.voidbind.com/recent_blocks -o bch-blocks.json
+./c2pool-bch <your usual options> --import-found-blocks bch-blocks.json
+```
 
 ---
 
@@ -2024,8 +2174,8 @@ cd build && ctest --output-on-failure -j$(nproc)
 | Daemonless per-coin nodes (BTC, BCH) | Running — public voidbind nodes with no coin daemon on the serve path |
 | DASH (`c2pool-dash`) | Production on mainnet, daemonless by default (embedded coin state; `--coin-rpc` optional fallback) |
 | Merged mining | DOGE in production (embedded); PEP, LKY, SHIC through external daemons, not production-tested; BELLS, JKC (segwit) not supported yet |
-| Embedded LTC SPV node | Working |
-| Embedded DOGE SPV node | Working |
+| Embedded LTC node | Working |
+| Embedded DOGE node | Working |
 | Embedded BIP-110 daemonless pool (BLAKE2b fork) | Experimental (live on bip110.voidbind.com; fork-follow + Stratum mining + reward-safe mempool-serving on `master` #1439) |
 | Coin daemon RPC/P2P | Hardened |
 | Stratum mining server | Working |

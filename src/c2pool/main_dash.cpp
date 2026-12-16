@@ -54,6 +54,7 @@
 #include <impl/dash/coin/subsidy.hpp>
 #include <btclibs/crypto/sha256.h>   // SHA256AutoDetect (CPU-dispatched SIMD/SHA-NI transform)
 #include <core/sha256_init.hpp>      // core::init_sha256 (implementation choice + self-test + C2POOL_SHA256)
+#include <core/thread_stack_floor.hpp>  // core::ensure_thread_stack_floor (8 MiB thread stacks)
 
 #include <core/coin_params.hpp>
 #include <core/coinbase_builder.hpp>       // c2pool::MAX_OPERATOR_TEXT_SOLO (--coinbase-text budget SSOT)
@@ -108,6 +109,7 @@
 #include <impl/dash/coin/sml_quorum_db.hpp>      // dash::coin::SMLDb / QuorumDb — SML+quorum persistence (incremental restart)
 #include <impl/dash/coin/credit_pool_db.hpp>     // dash::coin::CreditPoolDb — credit-pool tip persistence (E2 restart resume)
 #include <impl/dash/coin/live_feed.hpp>          // E2a live-feed bridge (raw wire events -> derived ingest events)
+#include <impl/dash/coin/startup_tip_event.hpp>  // one startup tip event for a restored tip
 #include <impl/dash/coin/payee_fold_feeder.hpp>  // ordered connect for the payee + UTXO lanes
 #include <impl/dash/coin/mempool_ingest.hpp>     // wire_mempool_ingest (leg 1)
 #include <impl/dash/coin/tip_ingest.hpp>         // wire_tip_ingest (leg 2)
@@ -171,6 +173,9 @@
 #include <impl/dash/deferred_mint_dash.hpp>    // dash::mint::DeferredSolve / mint_solve_once — deferred-mint queue binding
 #include <impl/dash/share_messages.hpp>        // dash::validate_message_data — operator message-blob validation (EMIT side, mirrors main_ltc.cpp)
 #include <c2pool/storage/found_block_store.hpp>  // FoundBlockStore/Record + LevelDBStore + MergedBlockStore (persistence, main_ltc parity)
+#include <c2pool/storage/round_record_queue.hpp>    // #1830 the ordered queue of the round records (display only)
+#include <c2pool/storage/round_split_recorder.hpp>  // #1830 round segments of found blocks (display only)
+#include <impl/dash/round_segment_wiring.hpp>     // #1830 the DASH round queue, removal watcher, save timer
 #include <c2pool/storage/the_checkpoint.hpp>   // TheCheckpointStore — #159 (G9) DASH parity wiring (inert until merged mining)
 #include <core/analytics_tag.hpp>              // --analytics-id / web.analytics_id
 #include <core/web_server.hpp>                 // core::WebServer — the EXISTING c2pool dashboard (same wiring main_ltc.cpp uses)
@@ -802,7 +807,11 @@ void print_banner(const char* argv0)
         << "           [--embedded-fresh-datum-race] [--embedded-fresh-datum-race-k N]\n"
         << "           [--embedded-getmnlistd-tracker]\n"
         << "           [--embedded-compact-blocks[=false]]  (BIP 152 compact-block receive for new\n"
-        << "              tip bodies, default ON; =false fetches every body whole)\n"
+        << "              tip bodies, default ON; =false fetches every body whole and turns\n"
+        << "              --embedded-compact-announce off too)\n"
+        << "           [--embedded-compact-announce[=false]]  (BIP 152: send sendcmpct(0,1); a found\n"
+        << "              block goes as cmpctblock first to peers that sent sendcmpct(1,1), then\n"
+        << "              as the full block to every peer; default ON)\n"
         << "           [--embedded-fold-live PATH] [--embedded-fold-live-expect HASH]\n"
         << "           [--embedded-fold-checkscripts[=false]]\n"
         << "           [--embedded-tx-inject] [--embedded-tx-inject-hex FILE]\n"
@@ -1369,15 +1378,18 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
              // decision. See coin/serve_staleness.hpp for why report-only was
              // chosen over a detector that can stop serving.
              bool serve_staleness_sentinel = true,
-// --embedded-creditpool-publish-at-serve-tip: publish the derived
+// --embedded-publish-at-serve-tip (alias
+             // --embedded-creditpool-publish-at-serve-tip): publish the derived
              // DIP-0027 credit pool AT THE SERVE TIP instead of at the folded
              // body height (dashd derives the pool for the block you ask
              // about -- creditpool.cpp:224 GetCreditPool(block_index), read at
-             // pindexPrev by both the template and validation paths). Removes
-             // the `creditpool-stale value=threshold+1` window that opens when
-             // the fourth-axis conjunct holds promotion. MONEY PATH: it makes
-             // the arm SERVE where it previously refused, so default false.
-             // Only meaningful on the body-first (coin-P2P daemonless) arm.
+             // pindexPrev by both the template and validation paths), and the
+             // block-committed ChainLock with it. Removes the
+             // `creditpool-stale` and `bestcl-tip-cbtx-stale`
+             // value=threshold+1 windows that open while promotion is held.
+             // MONEY PATH: it makes the arm SERVE where it previously
+             // refused, so default false. Only meaningful on the body-first
+             // (coin-P2P daemonless) arm.
              bool embedded_creditpool_publish_at_serve_tip = false,
              // --pin-splice-xcheck-arm: let the pinned txs ride a template the
              // GBT cross-check SWAPPED IN. DEFAULT OFF -- money path.
@@ -1829,6 +1841,18 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     dash::Node& p2p_node = *p2p_node_holder;
     p2p_node_holder->set_lifetime(p2p_node_holder);
     assert(p2p_node_holder->lifetime_armed() && "DASH sharechain node dial/accept lifetime failed to arm");
+    // #1830 round segments of found blocks (display only;
+    // impl/dash/round_segment_wiring.hpp). Set with the found-block store
+    // below; null when that store does not open. Every round record of the
+    // recorder goes through its one queue
+    // (c2pool/storage/round_record_queue.hpp). Declared after ioc and the
+    // node: the queue's timer lives on ioc, and the tasks and timers that
+    // carry the node's address live in ioc's queue, run only inside the run
+    // loop below, and are dropped unrun when ioc is destroyed, after the
+    // node. The queue's owners are this scope and its own tasks on ioc; the
+    // record sites hold it weakly.
+    std::shared_ptr<c2pool::storage::RoundSplitRecorder> round_split;
+    dash::round_segments::RoundQueuePtr<dash::Node> round_queue;
 
     // ── Mint slice 3/3: consensus params + sharechain persistence ────────
     // The tracker's CoinParams carry the X11 pow_func + targets every
@@ -2336,6 +2360,26 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 );
                 mi->load_persisted_found_blocks();
                 LOG_INFO << "[Pool] DASH found-block persistence enabled at " << fblk_db_path;
+
+                // #1830 round segments: the keys rwrk:/rwacc:/rwmrk: of the
+                // chain "DASH" in this LevelDB. The held window is the prune
+                // depth of clean_tracker's drop-tails. The removal watcher of
+                // the round accumulator goes on the tracker's chain here, on
+                // this thread, before the run loop starts: the compute thread
+                // starts with the first think, which the run loop posts.
+                // The recorder's one queue is made with it, on the default
+                // timing. Display only.
+                try {
+                    round_split = std::make_shared<c2pool::storage::RoundSplitRecorder>(
+                        fblk_leveldb, dash::round_segments::kChainLabel,
+                        dash::round_segments::held_window_now());
+                    dash::round_segments::watch_round_removals(&p2p_node, round_split);
+                    round_queue = dash::round_segments::make_round_queue(ioc, &p2p_node, round_split);
+                } catch (...) {
+                    round_queue.reset();
+                    round_split.reset();
+                    LOG_WARNING << "[Pool] DASH round segments disabled: the stored state did not load";
+                }
 
                 // #159 (G6): seed the network-difficulty series from the restored
                 // found-block rows so the long-horizon diff curve is rebuildable
@@ -3044,7 +3088,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // ── ZERO-LOCAL-MINER / BOOTSTRAP FALLBACK ─────────────────
                 // With no local mint the VERIFIED chain has no heads, so
                 // best_share_hash() is null even though peers have filled the
-                // RAW sharechain (the contabo / dash.voidbind.com relay case:
+                // RAW sharechain (the relay-node case:
                 // a node carrying the whole pool's shares but running zero
                 // rigs). p2pool's pool-rate graph is fed unconditionally from
                 // the tracker every 5s regardless of local miners (web.py
@@ -4671,7 +4715,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             dash::dashboard::make_on_block_found(
                 won_node, testnet,
                 [&ioc](std::function<void()> work) { boost::asio::post(ioc, std::move(work)); },
-                [won_ws](const dash::dashboard::FoundBlockRow& row) {
+                [won_ws, round_weak = std::weak_ptr<dash::round_segments::RoundQueue<dash::Node>>(round_queue)](
+                    const dash::dashboard::FoundBlockRow& row) {
                     auto* mi = won_ws->get_mining_interface();
                     LOG_INFO << "[DASH] GOT BLOCK FROM POOL! height=" << row.height
                              << " hash=" << row.block_hash.GetHex().substr(0, 16)
@@ -4684,6 +4729,26 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         /*pool_hashrate=*/0.0,
                         row.subsidy,
                         core::MiningInterface::BlockAuthorship::sharechain_peer);
+                    // #1830: the row's round record, from the share the
+                    // tracker hook fired for (the row's block hash is that
+                    // share's hash): it is the start and the finder, and it
+                    // is not waited for. The report is the row's hash and
+                    // four constants, handed to the queue, which puts it on
+                    // its pending list under the list's own mutex: nothing
+                    // here reads the tracker or takes its lock, and nothing
+                    // thrown leaves this handler.
+                    try {
+                        if (const auto queue = round_weak.lock()) {
+                            c2pool::storage::RoundReport seg_report;
+                            seg_report.block_hash = row.block_hash.GetHex();
+                            seg_report.start = row.block_hash;
+                            seg_report.start_is_finder = true;
+                            seg_report.share_tries = 0;
+                            seg_report.absent_walks_from_best = false;
+                            queue->report(seg_report);
+                        }
+                    } catch (...) {
+                    }
                     mi->schedule_block_verification(row.block_hash.GetHex());
                 });
 
@@ -5229,7 +5294,8 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             // appeared on the recent-blocks card (main_ltc.cpp:2970 parity).
             // Display only; the callback runs after dispatch, never gates it.
             work_source->set_on_found_block_fn(
-                [ws](uint32_t height, const uint256& block_hash,
+                [ws, round_weak = std::weak_ptr<dash::round_segments::RoundQueue<dash::Node>>(round_queue)](
+                     uint32_t height, const uint256& block_hash,
                      const std::string& miner, bool reached_network,
                      uint64_t subsidy) {
                     auto* mi = ws->get_mining_interface();
@@ -5256,6 +5322,28 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                         // Local dispatch: THIS node built the template and
                         // sent the block. Whatever we pinned rode it.
                         core::MiningInterface::BlockAuthorship::this_node);
+                    // #1830: the row's round record, handed to the queue,
+                    // which puts it on its pending list under the list's
+                    // own mutex: no tracker lock, no store write and no
+                    // wait here, and nothing thrown reaches the submit. The
+                    // win is minted as a share after this
+                    // callback, under the block's own hash: the queue waits
+                    // for that share, 10 drains at most, and it is the start
+                    // and the finder. A win that is not minted has no share
+                    // of its own: its walk starts at the best share and it
+                    // has no finder, whatever address its row shows.
+                    try {
+                        if (const auto queue = round_weak.lock()) {
+                            c2pool::storage::RoundReport seg_report;
+                            seg_report.block_hash = block_hash.GetHex();
+                            seg_report.start = block_hash;
+                            seg_report.start_is_finder = true;
+                            seg_report.share_tries = 10;
+                            seg_report.absent_walks_from_best = true;
+                            queue->report(seg_report);
+                        }
+                    } catch (...) {
+                    }
                     // Arm the post-broadcast confirm/orphan poller so this local
                     // win flips off "pending" (main_ltc.cpp:4258 parity).
                     // Telemetry only; runs after dispatch, never gates it.
@@ -6000,6 +6088,12 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     think_timer->expires_after(std::chrono::seconds(15));
     think_timer->async_wait(*think_tick);
 
+    // #1830: save the round accumulator every 30 s (the recorder's own store
+    // mutex, no tracker lock).
+    auto round_flush_timer = std::make_shared<io::steady_timer>(ioc);
+    if (round_split)
+        dash::round_segments::arm_round_flush(round_flush_timer, round_split);
+
     // ── D-MINER.7: alert-relay tick (IO thread, every 5 s) ─────────────────
     // Samples the SAME per-session stratum registry /local_stats reads
     // (DASHWorkSource::get_stratum_workers, copied under its lock), keyed
@@ -6079,6 +6173,13 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // FIRST at return (after ioc.run() has stopped and no further events fire):
     // subscription handles -> maintainer -> header_chain, all torn down before
     // node_coin_state / coin_state (declared earlier) they reference.
+    //
+    // The header tip-changed callback, named so the startup tip event
+    // (startup_tip_event.hpp) can run it once for a restored tip, and the
+    // once-only latch that check uses. Declared BEFORE header_chain so both
+    // outlive the chain that calls them.
+    dash::coin::StartupTipEvent startup_tip;
+    std::shared_ptr<dash::coin::HeaderChain::TipChangedCallback> on_header_tip;
     std::unique_ptr<dash::coin::HeaderChain> header_chain;
     std::unique_ptr<dash::coin::CoinStateMaintainer> maintainer;
     // #91: the MN-CKPT bridge's resumable replay cursor. Declared BEFORE the
@@ -8841,8 +8942,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // #968a: BIP 152 compact blocks need the header chain (the cmpctblock
         // gate: parent known, PoW, header connected before the body) and the
         // mempool (short ids, bound above). With both wired, a new tip body is
-        // requested as MSG_CMPCT_BLOCK and up to three peers that served us
-        // tips are asked to push cmpctblock (p2p_client.hpp).
+        // requested as MSG_CMPCT_BLOCK (p2p_client.hpp). The best body this
+        // feeds is also the tip a block we find must build on to go out as
+        // cmpctblock (#968, compact_announce.hpp).
         cmpct_chain_binding.bind(coin_p2p, *header_chain);
 
         // ── PR-C1 (embedded-fold-live) LIVE tip-tracking wiring ──────────────
@@ -9185,18 +9287,21 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             require_fresh_mn_payee,
             maintainer->body_first_serve_tip());
         // PR-5 publication height (default OFF; money path). With body-first
-        // on, the credit pool derived for a block ABOVE the serve tip is held
-        // and published atomically with the promotion that makes that block
-        // the serve tip -- so the pool the template is built from is the pool
-        // at the block it builds ON, which is what dashd does by construction
-        // (GetCreditPool(pindexPrev)).
+        // on, the credit pool and the block-committed ChainLock derived for a
+        // block ABOVE the serve tip are held and published atomically with
+        // the promotion that makes that block the serve tip -- so the values
+        // the template is built and judged from are those at the block it
+        // builds ON, which is what dashd does by construction (both derived
+        // at pindexPrev).
         maintainer->set_credit_pool_publish_at_serve_tip(
             embedded_creditpool_publish_at_serve_tip);
-        std::cout << "[run] embedded credit-pool publication height: "
+        std::cout << "[run] embedded credit-pool and committed-ChainLock"
+                     " publication height: "
                   << (embedded_creditpool_publish_at_serve_tip
-                          ? "SERVE TIP (--embedded-creditpool-publish-at-serve-tip)"
-                          : "body height (default; creditpool-stale windows "
-                            "possible while promotion is held)")
+                          ? "SERVE TIP (--embedded-publish-at-serve-tip)"
+                          : "block height (default; creditpool-stale and "
+                            "bestcl-tip-cbtx-stale windows possible while "
+                            "promotion is held)")
                   << "\n";
         maintainer->set_full_block_buffer(true);
         maintainer->set_chain_hash_at_height_fn(
@@ -9592,7 +9697,10 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 });
         }
 
-        header_chain->set_on_tip_changed(
+        // The body of the header tip-changed callback. HeaderChain calls it
+        // through the wrapper set below; the startup tip event calls it once
+        // directly (startup_tip_event.hpp).
+        on_header_tip = std::make_shared<dash::coin::HeaderChain::TipChangedCallback>(
             [&coin_state, &stratum_server, hc = header_chain.get(),
              // Dash Core v24: block version (ComputeBlockVersion) of the next
              // block -- bit 13 / 14 while a deployment is STARTED or LOCKED_IN.
@@ -9775,6 +9883,14 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     ws->bump_work_generation();
                 }
                 if (stratum_server) stratum_server->notify_all();
+            });
+        header_chain->set_on_tip_changed(
+            [cb = on_header_tip, st = &startup_tip]
+            (const uint256& old_tip, uint32_t old_height, const uint256& new_tip,
+             uint32_t new_height, bool branch_switch) {
+                // A real tip change: the startup tip event is not needed.
+                st->note_tip_change();
+                (*cb)(old_tip, old_height, new_tip, new_height, branch_switch);
             });
 
         // E2b UTXO bootstrap window-refill seam: request historical block
@@ -10491,6 +10607,15 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     [cp](bool stalled) {
                         cp->note_stateful_stall(stalled);
                     });
+                // RESUME FOLD gate: the handshaked coin-P2P peer count. A
+                // restored cursor that stands on the header tip asks for the
+                // masternode list at that height once this is non-zero
+                // (checked on every pump and every 3 s service tick), so the
+                // restored set is falsified by a DIP-4-authenticated fold
+                // instead of waiting for the next block. Same io thread as
+                // every other read of the pool.
+                mn_ckpt_lane->set_ready_peers_fn(
+                    [cp]() -> size_t { return cp->handshaked_peer_count(); });
                 // DEMUX (reward-critical): the reply comes back on the SAME
                 // mnlistdiff message the tip sync uses. Routed here it is
                 // consumed as historical and the LIVE tip SML is never
@@ -10593,7 +10718,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             // branch above answers it with a fresh `protx list registered`. This
             // branch used to answer it with NOTHING — the ask went into a void.
             //
-            // MEASURED, contabo daemonless soak: the ask fired THREE times in
+            // MEASURED, daemonless soak: the ask fired THREE times in
             // one run (h=2513168, 2513261, 2515266). The last is ABOVE the
             // bridge's own failure height, i.e. it fires on LIVE TIP ADVANCES,
             // independently of any bridge replay. Nothing answered, so the
@@ -11449,7 +11574,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 // Everything above proves a masternode list. Nothing above
                 // ever handed it to the thing that gates serving.
                 //
-                // MEASURED on contabo (pure daemonless, no dashd, cold
+                // MEASURED on a live node (pure daemonless, no dashd, cold
                 // start): the fold reconstructed the DML to tip in 264 s,
                 // 4690/4690 byte-exact roots, DIVERGED=none — while the
                 // serve gate sat on
@@ -11605,7 +11730,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                  " whichever job they get to first\n";
 
                     // CHAIN, do not replace. The maintainer's payee-desync
-                    // re-seed ask fired THREE times in one contabo daemonless
+                    // re-seed ask fired THREE times in one daemonless
                     // run (h=2513168, 2513261, 2515266) — the last one on a
                     // LIVE tip advance, i.e. independently of any bridge
                     // replay. Answer it from the fold when the fold is still
@@ -12761,7 +12886,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // Everything below exists because of a specific incident on 2026-08-04/05
     // where the answer was in the node's head and not in its log:
     //
-    //   • [LANE-WATCHDOG] — the MN-CKPT bridge froze on BOTH .211 and contabo
+    //   • [LANE-WATCHDOG] — the MN-CKPT bridge froze on two live nodes
     //     right after a completed on-demand PoSe fold (h=2514874, h=2516862)
     //     for 11-12 minutes with NO warning, because the stall probe lived
     //     inside pump() below its own early returns and was driven by tip
@@ -13068,11 +13193,51 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // the rigs hashed on the old tip meanwhile (orphan h=2584571, 2026-12-07).
     // Timing only: the watchdog is time-based, so a tick never adds a request
     // that an event at the same moment would not have sent.
+    //
+    // The startup tip event (startup_tip_event.hpp) is checked here once, on
+    // the first tick with a handshaked coin peer, so the getmnlistd the
+    // callback sends has a peer to go to. A header tip change before that
+    // tick skips it: that change already ran the callback.
+    auto startup_tip_check = [&]() {
+        if (startup_tip.checked() || !on_header_tip || !header_chain || !maintainer
+            || !coin_p2p || coin_p2p->handshaked_peer_count() == 0)
+            return;
+        const dash::coin::NodeCoinState& cs = node_coin_state;
+        dash::coin::StartupTipLegs legs;
+        if (auto t = header_chain->tip())
+            legs.header_tip = dash::coin::StartupBlockRef{t->hash, t->height};
+        // The handshake completes after the peer's version, which carries its
+        // start height; a peer that sent none leaves 0, and 0 does not fire.
+        legs.peer_tip_height = header_chain->peer_tip_height();
+        if (utxo_lane.live() && utxo_lane.cache())
+            legs.utxo_best = dash::coin::StartupBlockRef{
+                utxo_lane.cache()->get_best_block(),
+                utxo_lane.cache()->get_best_height()};
+        if (!cs.sml_current_hash().IsNull() && maintainer->sml_height_paired())
+            legs.sml = dash::coin::StartupBlockRef{
+                cs.sml_current_hash(), maintainer->sml_current_height()};
+        if (!cs.credit_pool_current_hash().IsNull() && cs.credit_pool_height() > 0)
+            legs.credit_pool = dash::coin::StartupBlockRef{
+                cs.credit_pool_current_hash(),
+                static_cast<uint32_t>(cs.credit_pool_height())};
+        if (!cs.mnstates().entries().empty())
+            legs.payee_cursor = cs.mnstates().last_applied_height();
+        else if (mn_ckpt_lane && mn_ckpt_lane->cursor_restored())
+            legs.payee_cursor = mn_ckpt_lane->restored_at();
+        const dash::coin::StartupTipDecision d = startup_tip.take(legs);
+        LOG_INFO << "[EMB-DASH] startup tip event "
+                 << (d.fire ? "FIRED" : "skipped") << " (" << d.reason << "): "
+                 << dash::coin::describe_startup_legs(legs);
+        if (d.fire)
+            (*on_header_tip)(legs.header_tip->hash, legs.header_tip->height,
+                             legs.header_tip->hash, legs.header_tip->height,
+                             /*branch_switch=*/false);
+    };
     io::steady_timer maint_clock_timer(ioc);
     auto maint_clock_tick =
         std::make_shared<std::function<void(const boost::system::error_code&)>>();
     *maint_clock_tick =
-        [&maint_clock_timer, maint_clock_tick, &maintainer](
+        [&maint_clock_timer, maint_clock_tick, &maintainer, &startup_tip_check](
             const boost::system::error_code& ec) {
             if (ec) return;   // cancelled at shutdown
             // Re-arm FIRST: if the tick throws, the run loop logs it and goes
@@ -13080,6 +13245,7 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             maint_clock_timer.expires_after(std::chrono::seconds(1));
             maint_clock_timer.async_wait(*maint_clock_tick);
             if (maintainer) maintainer->on_clock_tick();
+            startup_tip_check();
         };
     maint_clock_timer.expires_after(std::chrono::seconds(1));
     maint_clock_timer.async_wait(*maint_clock_tick);
@@ -13404,6 +13570,25 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
     // ioc simply never executes. Idempotent with the ~NodeImpl belt below.
     p2p_node.join_compute_pools();
 
+    // #1830: the round records still pending get their segments now: every
+    // report made before this line is on the queue's list, whether or not
+    // the IO context ran after it. The run
+    // loop has returned and the compute thread is joined, so nothing reports
+    // to the queue, no other drain runs and the tracker's lock is free.
+    // drain_now() waits 1 s at most for that lock (20 tries, 50 ms apart) and
+    // lets nothing out.
+    if (round_queue)
+        round_queue->drain_now();
+
+    // #1830: the round accumulator (its own mutex, no tracker lock; the
+    // compute thread is joined by here, and the run loop has returned).
+    if (round_split) {
+        try {
+            round_split->flush();
+        } catch (...) {
+        }
+    }
+
     // Tear the acceptor + sessions down while the work source and node_coin_state
     // it references are still alive -- explicit reset keeps destruction order safe
     // (stratum_server was declared before them, so it would otherwise outlive them).
@@ -13564,6 +13749,10 @@ int run_mine_block(bool testnet, const std::string& rpc_endpoint,
 
 int main(int argc, char** argv)
 {
+    // Thread stacks of at least 8 MiB, before any thread starts:
+    // core/thread_stack_floor.hpp (an unlimited RLIMIT_STACK soft limit
+    // otherwise gives every thread 2 MiB).
+    core::ensure_thread_stack_floor();
     // One BLS mode per binary (vendor/bls_mode_guard.hpp): a translation unit
     // compiled without C2POOL_DASH_BLS beside one compiled with it would leave
     // the linker free to keep a fail-closed stub of the provider-tx checks.
@@ -13766,11 +13955,13 @@ int main(int argc, char** argv)
     // exactly --embedded-include-v24-provider-txs=false; any other value is an
     // unknown argument and the node refuses to start.
     bool embedded_include_v24_provider_txs = true;
-    // --embedded-creditpool-publish-at-serve-tip: publish the derived credit
-    // pool AT THE SERVE TIP rather than at the folded body height (PR-5,
-    // dashd GetCreditPool(pindexPrev) parity). MONEY PATH -> default OFF: it
-    // makes the body-first arm SERVE serve-tip-based work in windows where it
-    // currently refuses with `creditpool-stale`.
+    // --embedded-publish-at-serve-tip (alias
+    // --embedded-creditpool-publish-at-serve-tip): publish the derived credit
+    // pool and the block-committed ChainLock AT THE SERVE TIP rather than at
+    // the folded block's height (PR-5, dashd derives both at pindexPrev).
+    // MONEY PATH -> default OFF: it makes the body-first arm SERVE
+    // serve-tip-based work in windows where it currently refuses with
+    // `creditpool-stale` or `bestcl-tip-cbtx-stale`.
     bool embedded_creditpool_publish_at_serve_tip = false;
     std::string pin_local_tx_hex_path;
     bool pin_splice_xcheck_arm = false;
@@ -14115,6 +14306,16 @@ int main(int argc, char** argv)
             dash::coin::set_embedded_compact_blocks_enabled(true);
         else if (std::strcmp(argv[i], "--embedded-compact-blocks=false") == 0)
             dash::coin::set_embedded_compact_blocks_enabled(false);
+        // #968 --embedded-compact-announce[=false] (default ON): sendcmpct(0, 1)
+        // at verack; a block we find goes as cmpctblock first to the peers that
+        // asked for high-bandwidth announcements, then whole to every peer;
+        // one getblocktxn per such peer is answered. =false: no sendcmpct, no
+        // cmpctblock, the won block goes out exactly as before. Process-wide
+        // flag (compact_announce.hpp).
+        else if (std::strcmp(argv[i], "--embedded-compact-announce") == 0)
+            dash::coin::set_embedded_compact_announce_enabled(true);
+        else if (std::strcmp(argv[i], "--embedded-compact-announce=false") == 0)
+            dash::coin::set_embedded_compact_announce_enabled(false);
         else if (std::strcmp(argv[i], "--embedded-asn-diversity") == 0)
             embedded_asn_diversity = true;   // PR-4: require racing set to span >=2 ASNs
         else if (std::strcmp(argv[i], "--embedded-asn-diversity=false") == 0)
@@ -14146,7 +14347,8 @@ int main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--embedded-peer-latency-score=false") == 0)
             dash::coin::set_peer_latency_score_enabled(false);  // PR-1: explicit OFF
         else if (std::strcmp(argv[i],
-                             "--embedded-creditpool-publish-at-serve-tip") == 0)
+                             "--embedded-creditpool-publish-at-serve-tip") == 0
+                 || std::strcmp(argv[i], "--embedded-publish-at-serve-tip") == 0)
             embedded_creditpool_publish_at_serve_tip = true;
         else if (std::strcmp(argv[i], "--dash-v24-activation-height") == 0 && i + 1 < argc) {
             // Validated against the network in run_node (window boundary).

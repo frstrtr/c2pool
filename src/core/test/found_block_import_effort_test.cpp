@@ -82,6 +82,7 @@ struct FakeChain {
         fbi::ChainLookup l;
         l.header = [this](const std::string& hash) {
             fbi::Header h;
+            h.tip_height = tip;   // also when !known (fbi::Header)
             auto it = entries.find(hash);
             if (it == entries.end()) return h;
             h.known = true;

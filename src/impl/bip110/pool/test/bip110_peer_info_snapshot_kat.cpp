@@ -303,6 +303,7 @@ int run_bip110_download_stops_lock_checks(); // bip110_download_stops_lock_kat.c
 int run_bip110_version_gate_checks();        // bip110_version_gate_kat.cpp
 int run_bip110_best_share_lock_checks();     // bip110_best_share_lock_kat.cpp
 int run_bip110_think_slot_checks();          // bip110_think_slot_kat.cpp
+int run_bip110_send_shares_lock_checks();    // bip110_send_shares_lock_kat.cpp
 
 int main()
 {
@@ -319,6 +320,16 @@ int main()
     std::filesystem::remove_all(tmp, ec);
     std::filesystem::create_directories(tmp, ec);
     core::filesystem::set_data_dir(tmp);
+    // Removed on exit, after every node below (declared later, destroyed
+    // first) has closed its store; every per-node dir lies under it.
+    struct RemoveOnExit {
+        std::filesystem::path dir;
+        ~RemoveOnExit()
+        {
+            std::error_code e;
+            std::filesystem::remove_all(dir, e);
+        }
+    } remove_tmp{tmp};
 
     // Loopback pairs MUST outlive the node (the node owns the peers that own the
     // core::Sockets that own the moved boost sockets; the ioc lives here).
@@ -702,6 +713,7 @@ int main()
     g_fail += run_bip110_version_gate_checks();
     g_fail += run_bip110_best_share_lock_checks();
     g_fail += run_bip110_think_slot_checks();
+    g_fail += run_bip110_send_shares_lock_checks();
 
     if (g_fail == 0) std::printf("RESULT: PASS — peer-info feed reflects live "
                                  "sharechain peers; empty only when genuinely none.\n");

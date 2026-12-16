@@ -2,6 +2,7 @@
 #include "node.hpp"
 #include <impl/dgb/network_plan.hpp>
 #include "known_txs_retention.hpp"  // dgb::all_txs_backable / partition_backable / broadcast_and_mark (F2/F3)
+#include "clean_drop_tails.hpp"  // dgb::drop_tails -- clean_tracker Step 3
 
 #include <core/reloaded_block_flag.hpp>   // core::restore_block_flag (a reloaded share keeps its block flag)
 #include <core/common.hpp>
@@ -17,6 +18,7 @@
 #include <impl/dgb/coin/binomial_conf_interval.hpp>
 #include <impl/dgb/coin/share_tx_relay_refs.hpp>  // SSOT: per-share new-tx-ref probe (#905)
 #include <impl/dgb/stored_share_filter.hpp>
+#include <impl/dgb/auto_ratchet_origin.hpp>  // dgb::restored_share_origin
 
 #include <algorithm>
 #include <filesystem>
@@ -805,23 +807,26 @@ std::vector<dgb::ShareType> NodeImpl::handle_get_share(std::vector<uint256> hash
 }
 
 std::vector<uint256> NodeImpl::send_shares(peer_ptr peer,
-                                           const std::vector<uint256>& share_hashes)
+                                           const std::vector<uint256>& share_hashes,
+                                           const std::shared_lock<std::shared_mutex>& held)
 {
     // Returns the hashes of the shares actually WRITTEN to this peer (F2). The
     // caller marks only those as broadcast, so a share skipped here — by the
-    // try_to_lock miss below or by the F3 tx-completeness gate — is re-offered
-    // on the next broadcast instead of being silently dropped forever.
-    // try_to_lock per the architectural rule (node.hpp:67) — see freeze
-    // analysis in handle_get_share above.  If we can't acquire NOW, skip
-    // this batch.  The shares are still in our chain; the next broadcast
-    // cycle (or the next think() result) picks them up.
-    std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);
-    if (!lock.owns_lock())
+    // F3 tx-completeness gate, or all of them without the caller's lock — is
+    // re-offered on the next broadcast instead of being silently dropped
+    // forever.
+    //
+    // Runs under the caller's shared tracker lock (broadcast_share,
+    // readvertise_best_share took it without blocking, per the architectural
+    // rule, node.hpp:67). Taking the tracker lock again here would lock a
+    // std::shared_mutex twice on one thread, which is undefined. Without the
+    // caller's lock nothing is sent.
+    if (!held.owns_lock() || held.mutex() != &m_tracker_mutex)
     {
-        static int defer_log = 0;
-        if (defer_log++ % 50 == 0)
-            LOG_INFO << "[send_shares] tracker busy — skipping send to "
-                     << peer->addr().to_string() << " (will retry next cycle)";
+        static int unheld_log = 0;
+        if (unheld_log++ % 50 == 0)
+            LOG_WARNING << "[send_shares] called without the caller's tracker lock — nothing sent"
+                        << " (" << share_hashes.size() << " share(s) stay un-marked)";
         return {};
     }
 
@@ -1008,12 +1013,11 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer,
     return sent;
 }
 
-// PRE-WIRING — NOT REACHED ON DGB TODAY (#884). main_dgb.cpp binds no
-// create/mint-share fn, so this function and notify_local_share have zero
-// callers repo-wide: DGB never mints a local share. The F2 mark-after-send fix
-// below is applied so the seam is correct on the day #884 binds the mint path,
-// and so btc/dgb/bch stay symmetric — it protects nothing at runtime yet. DGB's
-// LIVE send path is readvertise_best_share() above.
+// Called for every locally minted share: the main_dgb.cpp mint path (#884)
+// calls broadcast_share and notify_local_share once the tracker lock it minted
+// under is released. The F2 mark-after-send rule below decides which of the
+// minted shares stay un-marked for the next broadcast. readvertise_best_share()
+// above is the other send path (peer-received heads, de-dup set bypassed).
 void NodeImpl::broadcast_share(const uint256& share_hash)
 {
     // try_to_lock per the architectural rule (node.hpp:67) — see freeze
@@ -1037,10 +1041,10 @@ void NodeImpl::broadcast_share(const uint256& share_hash)
     // Walk the chain back from share_hash, collecting un-broadcast shares.
     //
     // F2: do NOT mark them shared here. send_shares can abandon the whole batch
-    // — the tx-completeness gate skipped it, its tracker try_to_lock missed, or
-    // there are zero peers — and a share marked before that never gets another
-    // chance: the next walk breaks on the first marked hash, so the tip is
-    // permanently withheld from the sharechain and its PPLNS credit is lost.
+    // — the tx-completeness gate skipped it, or there are zero peers — and a
+    // share marked before that never gets another chance: the next walk breaks
+    // on the first marked hash, so the tip is permanently withheld from the
+    // sharechain and its PPLNS credit is lost.
     // We mark only what actually reached >= 1 peer, below.
     std::vector<uint256> to_send;
     int32_t height = m_chain->get_height(share_hash);
@@ -1060,7 +1064,7 @@ void NodeImpl::broadcast_share(const uint256& share_hash)
 
     auto now = std::chrono::steady_clock::now();
     broadcast_and_mark(m_shared_share_hashes, m_peers, to_send, [&](peer_ptr& peer) {
-        std::vector<uint256> sent = send_shares(peer, to_send);
+        std::vector<uint256> sent = send_shares(peer, to_send, lock);
         // Record what we ACTUALLY wrote, not what we offered: a peer that drops
         // within 10s marks this record's hashes rejected, and a rejected hash is
         // never re-broadcast. Blaming a share we withheld would turn a transient
@@ -1104,6 +1108,15 @@ void NodeImpl::apply_min_protocol_ratchet()
     // once the best share's VERSION holds >=95% of the work-weighted desired-version
     // tally. Runtime sibling of the 60% version-switch gate (share_check.hpp step 2),
     // reading the SAME window. MUST be called under exclusive m_tracker_mutex.
+    //
+    // No distinct-origin gate here (#920): the target is the current share
+    // version's own protocol floor (data.py:81, 3500), which the current
+    // release (3501) already meets, so the lift does not shut out a peer of
+    // the current version.
+    // If the target ever moves to the successor version's protocol number,
+    // the lift turns away the old version's peers and needs the same rule as
+    // the share-version step (auto_ratchet_origin.hpp): YES-votes from at
+    // least MIN_DISTINCT_ORIGINS origins, restored shares adding none.
     const uint32_t target  = PoolConfig::SHARE_MINIMUM_PROTOCOL_VERSION;  // 3500
     const uint32_t current =
         m_runtime_min_protocol_version.load(std::memory_order_relaxed);
@@ -1329,12 +1342,12 @@ void NodeImpl::readvertise_best_share()
     // marked here. But record only what was ACTUALLY written — a share the F3
     // completeness gate withheld must not be blamed for a later peer drop, which
     // would mark it rejected and make the walk above `continue` past it forever.
-    // This is DGB's LIVE reward-critical marking path; broadcast_share below is
-    // dead until the mint seam is bound (#884).
+    // This and broadcast_share below (the mint path's, #884) are DGB's two
+    // marking paths.
     auto now = std::chrono::steady_clock::now();
     readvertise_and_record(
         m_peers, to_send,
-        [&](peer_ptr& peer) { return send_shares(peer, to_send); },
+        [&](peer_ptr& peer) { return send_shares(peer, to_send, lock); },
         [&](peer_ptr& peer, const std::vector<uint256>& sent) {
             m_last_broadcast_to[peer->addr()] = {sent, now};
         });
@@ -1734,7 +1747,10 @@ void NodeImpl::load_persisted_shares()
             std::vector<unsigned char> share_bytes(data.begin() + 8, data.end());
             PackStream ps(share_bytes);
 
-            auto share = dgb::load_share(static_cast<int64_t>(ver), ps, NetService{"database", 0});
+            // The restored marker: the AutoRatchet origin rule counts a share
+            // restored here as no origin (auto_ratchet_origin.hpp).
+            auto share = dgb::load_share(static_cast<int64_t>(ver), ps,
+                                         dgb::restored_share_origin());
             // m_hash is not part of the serialized format — it's computed
             // during share_check validation.  Restore it from the LevelDB key.
             share.ACTION({ obj->m_hash = hash; });
@@ -2746,92 +2762,20 @@ void NodeImpl::clean_tracker()
         }
     }
 
-    // Step 3: Drop tails — remove ALL children of qualifying tails.
-    // C++ implementation of the p2pool tail-dropping step.
-    // p2pool has NO best-chain protection — the 2*CHAIN_LENGTH+10 threshold
-    // ensures only shares far beyond the PPLNS window are removed.
+    // Step 3: Drop tails — remove ALL children of qualifying tails
+    // (clean_drop_tails.hpp). p2pool has NO best-chain protection — the
+    // 2*CHAIN_LENGTH+10 threshold ensures only shares well beyond the PPLNS
+    // window are removed. While the supersede hint is active, the challenger
+    // segment's tail (keyed by its segment id) is not trimmed.
     {
-        int total_dropped = 0;
-        for (int iter = 0; iter < 1000; ++iter)
-        {
-            std::vector<uint256> to_remove;
-            auto tails_copy = m_tracker.chain.get_tails();
-            for (auto& [tail_hash, head_hashes] : tails_copy)
-            {
-                // Restart-reorg: never drop the tail of the converging challenger
-                // segment (needs its FULL ~2*CL depth). Matched by segment id.
-                if (m_supersede_hint.active) {
-                    try {
-                        if (m_tracker.chain.contains(tail_hash) &&
-                            m_tracker.chain.get_last(tail_hash) == m_supersede_hint.target_segment_last)
-                            continue;
-                    } catch (...) {}
-                }
-
-                int32_t min_height = 0;  // default 0 → skip if no valid heads
-                for (auto& hh : head_hashes) {
-                    if (!m_tracker.chain.contains(hh)) continue;
-                    auto h = m_tracker.chain.get_height(hh);
-                    if (min_height == 0 || h < min_height)
-                        min_height = h;
-                }
-                if (min_height < 2 * CL + 10) continue;
-
-                if (iter == 0) {
-                    LOG_WARNING << "[drop-tails-QUALIFY] tail=" << tail_hash.GetHex().substr(0,16)
-                                << " min_height=" << min_height << " threshold=" << (2*CL+10)
-                                << " n_heads=" << head_hashes.size()
-                                << " chain_size=" << m_tracker.chain.size();
-                }
-
-                // p2pool node.py:386: to_remove.update(tracker.reverse.get(tail, set()))
-                auto& rev = m_tracker.chain.get_reverse();
-                auto rev_it = rev.find(tail_hash);
-                if (rev_it != rev.end()) {
-                    for (const auto& child : rev_it->second)
-                        to_remove.push_back(child);
-                }
-            }
-
-            if (to_remove.empty()) break;
-
-            // p2pool node.py:392-398
-            size_t _drop_idx = 0;
-            for (const auto& aftertail : to_remove)
-            {
-                try {
-                    // DIAG: a stall inside unordered_map::contains() on an
-                    // aftertail leaves this as the last line flushed: the
-                    // iter index, the aftertail that triggered it, and the
-                    // queue size to correlate with the stall.
-                    std::fprintf(stderr,
-                        "[drop-tails-PRE] iter=%d drop_idx=%zu/%zu aftertail=%.16s "
-                        "chain_size=%zu\n",
-                        iter, _drop_idx, to_remove.size(),
-                        aftertail.GetHex().c_str(),
-                        m_tracker.chain.size());
-                    std::fflush(stderr);
-                    ++_drop_idx;
-
-                    if (!m_tracker.chain.contains(aftertail)) continue;
-                    // p2pool node.py:393: if items[aftertail].previous_hash not in tails: continue
-                    auto* idx = m_tracker.chain.get_index(aftertail);
-                    if (!idx) continue;
-                    if (!m_tracker.chain.get_tails().count(idx->tail)) {
-                        continue;
-                    }
-                    if (m_tracker.verified.contains(aftertail))
-                        m_tracker.verified.remove(aftertail, /*owns_data=*/false);
-                    m_tracker.chain.remove(aftertail);
-                    ++total_dropped;
-                } catch (...) {}
-            }
-        }
+        const auto dropped = dgb::drop_tails(m_tracker, m_supersede_hint, CL);
+        const int total_dropped = dropped.total_dropped;
         clean_tails_dropped = total_dropped > 0;
-        if (total_dropped > 0)
+        if (total_dropped > 0 || dropped.exempted > 0)
             LOG_INFO << "[clean-drop-tails] dropped " << total_dropped << " shares"
                      << " chain_size=" << m_tracker.chain.size()
-                     << " heads=" << m_tracker.chain.get_heads().size();
+                     << " heads=" << m_tracker.chain.get_heads().size()
+                     << " exempted=" << dropped.exempted;
     }
 
     // Step 4: re-score after pruning (inline, already holding lock)

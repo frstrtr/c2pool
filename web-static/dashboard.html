@@ -4019,10 +4019,17 @@
         
         // Load node info for miner configuration (non-blocking, server responds instantly)
         d3.json('../node_info', function(nodeInfo) {
+            function stratumHostOf(ni) {
+                // The configured host name, else external_ip when it is an address
+                // (not 0.0.0.0), else the page's own host.
+                if (ni && typeof ni.external_host === 'string' && ni.external_host)
+                    return ni.external_host;
+                if (ni && typeof ni.external_ip === 'string' && ni.external_ip && ni.external_ip !== '0.0.0.0')
+                    return ni.external_ip;
+                return window.location.hostname;
+            }
             if (nodeInfo) {
-                // Use configured external_ip, or fall back to browser hostname
-                var host = (nodeInfo.external_ip && nodeInfo.external_ip !== '0.0.0.0')
-                    ? nodeInfo.external_ip : window.location.hostname;
+                var host = stratumHostOf(nodeInfo);
                 // worker_port 0/absent = this node has no stratum listener
                 // (e.g. c2pool-dash without --stratum): say so, never show
                 // another coin's default port.
@@ -5272,9 +5279,9 @@
                 
                 d3.select('#blocks_count').text(blocks.length);
                 
-                // Store only 10 most recent blocks for table display
+                // Store only the 10 most recent blocks (newest first by time) for table display
                 // (graph chart fetches recent_blocks separately and gets full history)
-                window.allBlocks = blocks.slice().sort(function(a,b){var ha=(a.height!=null?a.height:a.number)||0,hb=(b.height!=null?b.height:b.number)||0;return hb-ha;}).slice(0, 10);
+                window.allBlocks = blocks.slice().sort(function(a,b){var ta=a.ts||0,tb=b.ts||0;if(tb!==ta)return tb-ta;var ha=(a.height!=null?a.height:a.number)||0,hb=(b.height!=null?b.height:b.number)||0;return hb-ha;}).slice(0, 10);
                 window.blocksDisplayCount = Math.min(10, window.allBlocks.length);
                 
                 // Function to render blocks
@@ -5457,8 +5464,8 @@
                 var mergedPace = c2pBlockPace(blocks, '');
                 var mergedPaceOf = function(b) { return mergedPace.byHash[c2pRowHash(b)] || null; };
 
-                // Store only 10 most recent merged blocks for table display
-                window.allMergedBlocks = blocks.slice().sort(function(a,b){var ha=(a.height!=null?a.height:a.number)||0,hb=(b.height!=null?b.height:b.number)||0;return hb-ha;}).slice(0, 10);
+                // Store only the 10 most recent merged blocks (newest first by time) for table display
+                window.allMergedBlocks = blocks.slice().sort(function(a,b){var ta=a.ts||0,tb=b.ts||0;if(tb!==ta)return tb-ta;var ha=(a.height!=null?a.height:a.number)||0,hb=(b.height!=null?b.height:b.number)||0;return hb-ha;}).slice(0, 10);
                 window.mergedBlocksDisplayCount = Math.min(10, window.allMergedBlocks.length);
                 
                 // Function to render merged blocks
@@ -12020,7 +12027,7 @@
          are unchanged for default users. -->
     <script type="module">
         if (window.__c2pBundledExplorer) {
-            import('./sharechain-explorer/dist/sharechain-explorer.js?v=10b8f190')
+            import('./sharechain-explorer/dist/sharechain-explorer.js?v=36130eea')
                 .then(function(mod) {
                     var canvas = document.getElementById('defrag-canvas');
                     var wrap = canvas && canvas.parentElement;
