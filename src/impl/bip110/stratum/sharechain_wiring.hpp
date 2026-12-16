@@ -368,8 +368,8 @@ inline core::stratum::RefHashResult job_ref_hash(bip110::pool::Node* node_raw,
 // (c2pool/storage/round_split_recorder.hpp), stored under the block's identity
 // hash, the key of its found-block row.
 //
-// Threads: report_block_share runs on the won-block arm and only posts. The
-// record runs on the IO context through the lane's one RoundRecordQueue
+// Threads: report_block_share runs on the won-block arm and only queues the
+// report. The record runs on the IO context through the lane's one RoundRecordQueue
 // (c2pool/storage/round_record_queue.hpp): its drain walks under the tracker's
 // read guard (a try-lock) and writes after the guard is released. The flush
 // runs as an IO-context task. The removal watcher runs inside chain.remove(),
@@ -427,15 +427,18 @@ inline std::string round_split_db_dir(const bip110::pool::Config& cfg)
 }
 
 /// The body of Bip110WorkSource::set_block_share_fn. Runs on the won-block
-/// arm: it copies its arguments and posts one task to `ioc`, nothing else --
-/// no tracker lock, no store write, no wait. The task reads the block's
-/// identity off the header and puts the block's report on `queue`'s pending
-/// list itself (RoundRecordQueue::report_on_io; `ioc` is the queue's context):
+/// arm: it reads the block's identity off the header and puts the block's
+/// report on `queue`'s pending list in this call (RoundRecordQueue::report:
+/// the list's own mutex, then one posted arm task) -- no tracker lock, no
+/// store write, no wait. The report is pending when this returns, so a
+/// shutdown's drain_now() records it even if the IO context never runs
+/// again. The report:
 ///   {id, minted ? the share minted on the block : the share its job was
 ///    built on, minted, 0 share tries, no walk from the best share}.
 /// A block without a minted share has no finder. A block whose job was built
 /// on no share (a null start share) gets an empty segment (RoundBestShare).
-inline void report_block_share(boost::asio::io_context& ioc, RoundQueuePtr queue,
+/// `ioc` is the queue's context; the queue posts to it itself.
+inline void report_block_share(boost::asio::io_context& /*ioc*/, RoundQueuePtr queue,
                                const std::vector<unsigned char>& header_164b,
                                const core::stratum::JobSnapshot& job,
                                const uint256& share_hash)
@@ -443,24 +446,22 @@ inline void report_block_share(boost::asio::io_context& ioc, RoundQueuePtr queue
     if (!queue) return;
     const bool minted = !share_hash.IsNull();
     const uint256 start = minted ? share_hash : job.prev_share_hash;
-    boost::asio::post(ioc, [queue = std::move(queue), header = header_164b, start, minted]() mutable {
-        bip110::coin::BlockHeaderType hdr;
-        try {
-            PackStream ps(header);
-            ps >> hdr;
-        } catch (const std::exception&) {
-            return;
-        }
-        const uint256 id = bip110::coin::block_hash(hdr);
-        if (id == uint256::ZERO) return;
-        c2pool::storage::RoundReport report;
-        report.block_hash = id.GetHex();
-        report.start = start;
-        report.start_is_finder = minted;
-        report.share_tries = 0;
-        report.absent_walks_from_best = false;
-        queue->report_on_io(report);   // this task runs on the IO context
-    });
+    bip110::coin::BlockHeaderType hdr;
+    try {
+        PackStream ps(header_164b);
+        ps >> hdr;
+    } catch (const std::exception&) {
+        return;
+    }
+    const uint256 id = bip110::coin::block_hash(hdr);
+    if (id == uint256::ZERO) return;
+    c2pool::storage::RoundReport report;
+    report.block_hash = id.GetHex();
+    report.start = start;
+    report.start_is_finder = minted;
+    report.share_tries = 0;
+    report.absent_walks_from_best = false;
+    queue->report(report);   // pending now; any thread
 }
 
 /// Feed the recorder's accumulator from the chain's removed signal. Call it
