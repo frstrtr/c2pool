@@ -944,16 +944,25 @@ void refuse_vectors() {
         check(!sr.pending && sr.struck.empty() && !sr.adopted,
               "refuse: at's carried ids held: resolve_s strikes nobody (A holds its one token) and adopts nothing from A");
     }
-    // an honest S pending, then a refusal: nothing adopted from the refused server
+    // an honest S pending, then a refusal: nothing adopted from the refused server. The S is the fixture's tip-form
+    // twin (levels within kLevelNext, y2 zero) and at's receipts_root folds over it: resolve_s would adopt it from a
+    // server whose S the refusal did not reset
     {
-        pb::BucketsReply x = r;
+        pb::RatchetState tw = s_at();
+        tw.levels.back() = pb::kLevelNext;
+        pb::BucketsAnchor ta = anchor_of(a.s, at);
+        ta.receipts_root = pb::carrier_receipts_root_over(kCarried, tw);
+        pb::BucketsAnchor ti = anchor_of(a.s, at, true);
+        ti.receipts_root = ta.receipts_root;
+        const std::vector<std::uint8_t> tf = pb::serve_buckets(a.s, req, pb::encode_ratchet_state(tw), kFrame, kNoServeCap).at(0);
+        pb::BucketsReply x = dec(tf);
         x.entries.pop_back();
         pb::BucketsAssembly as(req, kB0, F, kFrame);
-        const pb::FrameOutcome o1 = as.add_frame(kServerA, enc(x), an);
-        std::vector<std::uint8_t> bad = f;
+        const pb::FrameOutcome o1 = as.add_frame(kServerA, enc(x), ta);
+        std::vector<std::uint8_t> bad = tf;
         bad[0] = 0x54;
-        const pb::FrameOutcome o2 = as.add_frame(kServerA, bad, an);
-        const pb::SResolution sr = as.resolve_s(anchor_of(a.s, at, true));
+        const pb::FrameOutcome o2 = as.add_frame(kServerA, bad, ta);
+        const pb::SResolution sr = as.resolve_s(ti);
         check(o1.verdict == pb::BucketsFrameVerdict::Accepted && refused(o2, pb::BucketsFault::Wire) && !sr.pending &&
                       sr.struck.empty() && !sr.adopted,
               "refuse: a server refused after an accepted frame: its S is neither adopted nor struck again");
