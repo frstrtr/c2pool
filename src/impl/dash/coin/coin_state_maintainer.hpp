@@ -4154,6 +4154,9 @@ public:
 
 private:
     void notify_state_dirty() {
+        // The re-issued work is built on the current superblock verdict for
+        // the next height; record it, so the tick compares against it.
+        m_sb_next_verdict = next_superblock_verdict();
         if (m_on_state_dirty) m_on_state_dirty();
         // PHASE 3 of a commit made inside the promotion step: the persist
         // (and an owed re-seed ask) run after the new-tip notify.
@@ -4498,7 +4501,8 @@ private:
     ///
     /// Rule: on each clock tick while the next height is a superblock height,
     /// compare its verdict (verdict and payments) with the one recorded when
-    /// the serve tip moved, or at the last re-issue. When they differ, record
+    /// the serve tip moved, or at the last re-issue of work for any cause
+    /// (notify_state_dirty records it). When they differ, record
     /// the new one and re-issue work (notify_state_dirty).
     /// - The verdict is the one the next build gets, so it includes the R5
     ///   completeness gate (on both verdicts, as NodeCoinState applies it)
@@ -5809,7 +5813,7 @@ private:
     // (written from the serve path's const call, read on block connect).
     mutable std::atomic<uint32_t> m_sb_not_triggered_served{0};
     // The next height's superblock verdict as of the serve-tip move or the
-    // last re-issue (reissue_on_superblock_verdict_change).
+    // last re-issue of work (notify_state_dirty).
     std::optional<NextSuperblockVerdict> m_sb_next_verdict;
     uint64_t m_sb_verdict_reissues{0};
     // C3 held objects / votes awaiting a verifiable signer; C4 orphans.

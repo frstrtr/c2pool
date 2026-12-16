@@ -63,6 +63,7 @@
 #include <core/uint256.hpp>
 #include <core/address_utils.hpp>                   // core::address_to_script (R1 KAT)
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -3699,4 +3700,25 @@ TEST(DashSuperblockReissue, FundedVerdictReissuesWhenR5Quiesces) {
     r.m.on_clock_tick();
     EXPECT_EQ(r.dirty, 3) << "the funded verdict is served again";
     EXPECT_EQ(r.m.gov_sb_verdict_reissues(), 3u);
+}
+
+// Work re-issued for another cause (here a fresher ChainLock) is built on the
+// verdict for H at that moment, so that verdict becomes the recorded one. A
+// YES that funded H before the ChainLock re-issued work must not re-issue it
+// a second time on the next tick.
+TEST(DashSuperblockReissue, OtherReissueRebasesTheRecordedVerdict) {
+    ReissueRig r;
+    r.m.set_chainlock_verify_fn(
+        [](int32_t, const uint256&, const std::array<uint8_t, 96>&) { return true; });
+    r.trigger(112, SBH, "4.0");
+    r.tip(SBH - 1);
+    r.vote(112, 1, VOTE_OUTCOME_YES);
+    r.settle();
+    ASSERT_EQ(r.m.superblock_resolution(SBH).verdict, SuperblockVerdict::Triggered);
+    std::array<uint8_t, 96> sig{}; sig[0] = 0x11;
+    r.m.on_new_chainlock(static_cast<int32_t>(SBH - 1), raw256(0xAB), sig);
+    ASSERT_EQ(r.dirty, 1) << "a fresher ChainLock re-issues work";
+    r.m.on_clock_tick();
+    EXPECT_EQ(r.dirty, 1) << "the ChainLock's work already carries the funded verdict";
+    EXPECT_EQ(r.m.gov_sb_verdict_reissues(), 0u);
 }
