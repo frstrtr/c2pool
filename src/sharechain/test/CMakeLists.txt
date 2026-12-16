@@ -9,9 +9,12 @@ if (BUILD_TESTING AND GTest_FOUND)
     # prepared_list_same_hash_test.cpp: PreparedList keeps one node per hash
     # (the same share twice in a batch), checked against a verbatim copy of
     # the previous header (prepared_list_master_ref.hpp).
+    # chain_generation_test.cpp: ShareChain::generation() changes on every
+    # structure change (each mutator, random forests) and only then; a source
+    # pin on the members that write the share maps.
     add_executable(sharechain_test share_test.cpp share_variants_clone_ownership_test.cpp
         get_chain_bound_test.cpp merged_payout_hash_memo_test.cpp
-        share_variants_load_throw_test.cpp prepared_list_same_hash_test.cpp)
+        share_variants_load_throw_test.cpp prepared_list_same_hash_test.cpp chain_generation_test.cpp)
     target_link_libraries(sharechain_test PRIVATE
         GTest::gtest_main GTest::gtest
         core ltc

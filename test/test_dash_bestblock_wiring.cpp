@@ -98,17 +98,34 @@ bool block_open_at(const std::string& code, size_t guard, size_t pos)
 }
 
 // The code of the coin header chain's tip-change callback, comments blanked:
-// from the set_on_tip_changed call to the C-2 reorg block that follows the
-// tip-advance step inside it. strip_comments keeps byte offsets, so the end is
-// found by its comment in the raw text.
+// from the start of the on_header_tip body (the callback HeaderChain runs
+// through the set_on_tip_changed wrapper) to the C-2 reorg block that follows
+// the tip-advance step inside it. strip_comments keeps byte offsets, so the
+// end is found by its comment in the raw text.
 std::string tip_callback_head(const std::string& raw, const std::string& code)
+{
+    const auto at = code.find(
+        "on_header_tip = std::make_shared<dash::coin::HeaderChain::TipChangedCallback>(");
+    EXPECT_NE(at, std::string::npos) << "the coin-p2p tip callback body is not on_header_tip";
+    if (at == std::string::npos)
+        return {};
+    const auto end = raw.find("// C-2 reorg wiring", at);
+    EXPECT_NE(end, std::string::npos) << "the tip callback lost its reorg block";
+    if (end == std::string::npos)
+        return {};
+    return code.substr(at, end - at);
+}
+
+// The comment-blanked wrapper HeaderChain calls on a tip change, from the
+// set_on_tip_changed call to the end of that statement.
+std::string tip_callback_wrapper(const std::string& code)
 {
     const auto at = code.find("header_chain->set_on_tip_changed(");
     EXPECT_NE(at, std::string::npos) << "the coin-p2p tip callback is not wired";
     if (at == std::string::npos)
         return {};
-    const auto end = raw.find("// C-2 reorg wiring", at);
-    EXPECT_NE(end, std::string::npos) << "the tip callback lost its reorg block";
+    const auto end = code.find("\n            });", at);
+    EXPECT_NE(end, std::string::npos);
     if (end == std::string::npos)
         return {};
     return code.substr(at, end - at);
@@ -135,6 +152,13 @@ TEST(DashBestblockWiring, CoinP2pTipChangeAnnouncesBestblock)
     const auto post = cb.find("boost::asio::post(ioc", pick);
     ASSERT_NE(post, std::string::npos);
     EXPECT_LT(post, send) << "broadcast_bestblock must run inside the ioc post";
+
+    // The header chain's tip-changed callback runs that body.
+    const std::string wrapper = tip_callback_wrapper(strip_comments(raw));
+    ASSERT_FALSE(wrapper.empty());
+    EXPECT_NE(wrapper.find("cb = on_header_tip"), std::string::npos);
+    EXPECT_NE(wrapper.find("(*cb)("), std::string::npos)
+        << "set_on_tip_changed must forward each tip change to on_header_tip";
 }
 
 // The two arms never both announce: the header chain (and with it the tip
