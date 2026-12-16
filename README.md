@@ -1075,7 +1075,7 @@ Details per binary:
   share (`absheight = 1`), and the node builds on its own head, logging
   `[best_share] using RAW head (genesis, no peers)` (src:
   src/impl/bch/node.cpp:1245-1277, src/impl/bch/pool_entrypoint.hpp:392-393,
-  539). Once a peer connects it logs `[best_share] waiting for verified chain`
+  543). Once a peer connects it logs `[best_share] waiting for verified chain`
   until a verified head exists (src: src/impl/bch/node.cpp:1251-1258). While
   the headers sync, the log reads `[BCH-STRATUM] header IBD (height X of Y) --
   jobs held until the headers catch up` (src:
