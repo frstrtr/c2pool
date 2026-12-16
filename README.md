@@ -138,6 +138,8 @@ Bitcoin wiki: <https://en.bitcoin.it/wiki/P2Pool>
 
 Original forum thread: <https://bitcointalk.org/index.php?topic=18313>
 
+c2pool announcement thread on Bitcointalk: <https://bitcointalk.org/index.php?topic=5601060.0>
+
 The Python p2pool implementations ([p2pool-dash](https://github.com/frstrtr/p2pool-dash), [p2pool-merged-v36](https://github.com/frstrtr/p2pool-merged-v36)) are no longer maintained. All updates, including security fixes and Dash Core 24 support, ship only in c2pool.
 
 ## Supported chains
@@ -343,6 +345,12 @@ Full step-by-step guides: [Linux](doc/build-unix.md) | [macOS](doc/build-macos.m
 Common operator questions (merged coins, payouts, dashboard): [docs/FAQ.md](docs/FAQ.md)
 
 ---
+
+## Dashboard
+
+![DASH pool dashboard, 2026-12-14](doc/images/dashboard-dash-20261214.png)
+
+DASH node dashboard, 2026-12-14: pool-wide 51.84 TH/s and 1-day pool luck 221% (95% interval 140–331%, 23 blocks); the chart notes that blocks came faster than the reported hashrate predicts.
 
 ## Daemonless Dash
 
