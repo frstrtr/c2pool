@@ -512,7 +512,6 @@ if (BUILD_TESTING AND GTest_FOUND)
     # dash_x11 btclibs json boost secp256k1) are already on this line or come in
     # transitively; nothing outside src/impl/dash is added.
     target_link_libraries(test_dash_node PRIVATE dash sharechain)
-    gtest_add_tests(test_dash_node "" AUTO)
 
     # #1133 teardown-order guard reads the shipped node.hpp + main_dash.cpp
     # source (dgb RACE913 DGB_NODE_SRC idiom) so the fix-site assertions are
@@ -535,6 +534,20 @@ if (BUILD_TESTING AND GTest_FOUND)
     target_sources(test_dash_node PRIVATE test_dash_round_segment_wiring.cpp)
     target_compile_definitions(test_dash_node PRIVATE
         C2POOL_IMPL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../src/impl")
+
+    # Registered last: gtest_add_tests(... AUTO) reads the target's SOURCES
+    # when it is called, so the TESTs of a file added to test_dash_node after
+    # this line compile but never reach ctest. Every source of the target
+    # goes above it.
+    gtest_add_tests(test_dash_node "" AUTO)
+    # Guard for that rule: ctest must list the DashRoundSegments cases
+    # (test_dash_round_segment_wiring.cpp). With that file added after
+    # gtest_add_tests, ctest lists none of them and this test fails.
+    add_test(NAME test_dash_node_lists_round_segment_tests
+             COMMAND ${CMAKE_CTEST_COMMAND} -N -R "^DashRoundSegments\\."
+             WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    set_tests_properties(test_dash_node_lists_round_segment_tests PROPERTIES
+        PASS_REGULAR_EXPRESSION "Total Tests: [1-9]")
 
     # DASH S8 per-miner work-target MODULATION KAT (work.py:308-326 oracle pin):
     # pool-share cap (1.67%) + dust-threshold ease + average_attempts_to_target.
