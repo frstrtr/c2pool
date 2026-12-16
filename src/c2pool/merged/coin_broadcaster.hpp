@@ -342,12 +342,17 @@ public:
         m_peers.clear();
     }
 
-    /// Broadcast full block to ALL connected peers in parallel (parent chain).
+    /// Broadcast full block to ALL handshaked peers in parallel (parent
+    /// chain). A slot without a completed handshake (a dial in flight, or a
+    /// peer that has not answered version/verack) is skipped and not
+    /// counted: the block never reaches it.
     void submit_block(ltc::coin::BlockType& block)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         int sent = 0, failed = 0;
         for (auto& [key, peer] : m_peers) {
+            if (!peer->node_p2p.is_handshake_complete())
+                continue;
             try {
                 peer->node_p2p.submit_block(block);
                 m_peer_manager.record_broadcast_success(key);
@@ -363,16 +368,23 @@ public:
                  << sent << "/" << (sent + failed) << " peers";
     }
 
-    /// Broadcast raw block bytes to ALL connected peers (parent chain).
-    /// Relay a raw block to every connected peer. Returns the number of peers
-    /// the block was successfully sent to (0 => NOT broadcast). Embedded aux
-    /// backends rely on this count to honour the never-silent-drop invariant
-    /// (#162): a found block that reached 0 peers must surface as a failure.
+    /// Broadcast raw block bytes to ALL handshaked peers (parent chain).
+    /// Relay a raw block to every peer with a completed handshake: a slot
+    /// without one (a dial in flight, or a peer that has not answered
+    /// version/verack) is skipped and not counted. Returns the number of
+    /// peers the block was successfully sent to (0 => NOT broadcast).
+    /// Embedded aux backends rely on this count to honour the
+    /// never-silent-drop invariant (#162): a found block that reached 0
+    /// peers must surface as a failure.
     size_t submit_block_raw(const std::vector<unsigned char>& block_bytes)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        int sent = 0, failed = 0;
+        int sent = 0, failed = 0, no_handshake = 0;
         for (auto& [key, peer] : m_peers) {
+            if (!peer->node_p2p.is_handshake_complete()) {
+                ++no_handshake;
+                continue;
+            }
             try {
                 peer->node_p2p.submit_block_raw(block_bytes);
                 m_peer_manager.record_broadcast_success(key);
@@ -385,8 +397,10 @@ public:
             }
         }
         if (sent + failed == 0) {
-            LOG_WARNING << "[" << m_symbol << "] Raw block broadcast: NO PEERS connected!"
-                        << " Block (" << block_bytes.size() << " bytes) NOT relayed.";
+            LOG_WARNING << "[" << m_symbol << "] Raw block broadcast: NO PEERS to relay to ("
+                        << m_peers.size() << " slot(s), " << no_handshake
+                        << " without a handshake). Block (" << block_bytes.size()
+                        << " bytes) NOT relayed.";
         } else {
             LOG_INFO << "[" << m_symbol << "] Raw block broadcast to "
                      << sent << "/" << (sent + failed) << " peers ("
@@ -395,12 +409,16 @@ public:
         return static_cast<size_t>(sent);
     }
 
-    /// Send inv announcement to ALL connected peers (merged chain relay).
+    /// Send inv announcement to ALL handshaked peers (merged chain relay).
+    /// A slot without a completed handshake is skipped and not counted
+    /// (the rule of the block sends above).
     void send_block_inv(const uint256& block_hash)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         int sent = 0;
         for (auto& [key, peer] : m_peers) {
+            if (!peer->node_p2p.is_handshake_complete())
+                continue;
             try {
                 peer->node_p2p.send_block_inv(block_hash);
                 m_peer_manager.record_broadcast_success(key);
