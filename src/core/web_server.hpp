@@ -2170,6 +2170,29 @@ private:
     /// (no lookup, a header chain rooted later, an RPC or header outage
     /// however long) is KEPT.
     static bool found_block_luck_main_chain(const FoundBlock& b);
+    /// The height of the block the parent-chain template builds (the tip
+    /// + 1): the cached template's "height", else the coin-work summary's
+    /// (`coin_work` when the caller has read it, else m_coin_work_fn); 0 =
+    /// not known. /local_stats serves it as network_height.
+    /// NO LOCK MAY BE HELD: it takes m_work_mutex, and m_coin_work_fn
+    /// takes its own locks.
+    uint64_t parent_template_height(const CoinWorkInfo* coin_work = nullptr);
+    /// The newest block of the node's own chain in the found-block ledger:
+    /// the highest-height row that is
+    ///   - of the parent chain (is_primary_found_block; never a merged row),
+    ///   - a main-chain row (found_block_luck_main_chain: the rows
+    ///     /recent_blocks lists as main_chain: confirmed rows, and pending
+    ///     rows with no evidence against them),
+    ///   - at a height that is not 0 and, when `parent_height` (the
+    ///     parent_template_height; 0 = not known) is known, at most it.
+    /// One rule for /global_stats last_block / last_block_ts and
+    /// /local_stats last_block_found. {0, 0} = no such row.
+    /// CALLER MUST HOLD m_blocks_mutex.
+    struct LastParentBlock {
+        uint64_t height{0};
+        uint64_t ts{0};
+    };
+    LastParentBlock last_parent_block_locked(uint64_t parent_height) const;
     /// Positive evidence that a pending block is not on the chain: the
     /// by-hash header lookup does not hold `hash`, AND the chain it reads
     /// demonstrably spans the block's time `ts` by kChainSpanMargin on each
