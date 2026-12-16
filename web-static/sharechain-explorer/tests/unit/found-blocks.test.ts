@@ -879,3 +879,37 @@ test('rule: the coinbase txid shows on LTC and DOGE rows, linked through the tx 
   assert.deepEqual(parseFoundBlocks([ltcRow(H('e73'), 1, 1, { coinbase_txid: 'xyz' })]), []);
   assert.deepEqual(parseMergedBlocks([dogeRow(H('e74'), 1, 1, { coinbase_txid: 7 })]), []);
 });
+
+// ── low findings on #2640 ─────────────────────────────────────────
+
+test('a time past JS Date range is malformed, and the strip still renders the rest', () => {
+  // 1e15 is a microsecond stamp sent as seconds; new Date(1e18) is invalid.
+  assert.equal(parseFoundBlocks([ltcRow(H('f1'), 5, 1e15)])!.length, 0, 'row dropped');
+  assert.equal(parseMergedBlocks([dogeRow(H('f2'), 5, 1e13)])!.length, 0, 'merged row dropped');
+  assert.equal(parseFoundBlocks([ltcRow(H('f3'), 5, 8.64e12)])!.length, 1, 'the last valid second is kept');
+  const doc = new FakeDoc();
+  const box = doc.createElement('section');
+  const strip = buildFoundBlockStrip([
+    parseFoundBlocks([ltcRow(H('f4'), 6, 1_700_000_000), ltcRow(H('f5'), 5, 1e13)]),
+  ]);
+  assert.doesNotThrow(() => renderFoundBlockStrip(box as unknown as HTMLElement, strip));
+  assert.equal(box.children.length, 1);
+});
+
+test('a null or empty first field falls back to the alternative field', () => {
+  const [m1] = parseMergedBlocks([dogeRow(H('f6'), 7, 1, { symbol: null, network: 'DOGE' })])!;
+  assert.equal(m1!.chain, 'DOGE');
+  const [m2] = parseMergedBlocks([dogeRow(H('f7'), 7, 1, { symbol: '', network: 'DOGE' })])!;
+  assert.equal(m2!.chain, 'DOGE');
+  const [p1] = parseFoundBlocks([ltcRow(H('f8'), 123, 1, { height: null })])!;
+  assert.equal(p1!.height, 123);
+});
+
+test('render: a non-finite hashChars falls back to the 12-character tail', () => {
+  const doc = new FakeDoc();
+  const box = doc.createElement('section');
+  const strip = buildFoundBlockStrip([parseFoundBlocks([ltcRow(H('f9'), 1, 1)])]);
+  renderFoundBlockStrip(box as unknown as HTMLElement, strip, { hashChars: Number.NaN });
+  const shown = (box.children[0] as FakeEl).find('c2p-fb-hash')!.textContent;
+  assert.equal(shown, '…' + H('f9').slice(-12));
+});
