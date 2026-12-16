@@ -22,7 +22,18 @@ address. The password is `x`.
 | Dash (X11) | `stratum+tcp://dash.voidbind.com:7903` | p2pool-dash compatible share chain | `DASH_ADDRESS.worker` |
 | Litecoin + Dogecoin (Scrypt) | `stratum+tcp://ltc.voidbind.com:9327` | LTC share chain, DOGE merged | `LTC_ADDRESS.worker` |
 
-- **Fee: 0%.** These public nodes take no node fee and no dev donation.
+- **TLS:** each of these ports has a TLS twin at port + 10000:
+  `stratum+ssl://dash.voidbind.com:17913`,
+  `stratum+ssl://dash.voidbind.com:17903` and
+  `stratum+ssl://ltc.voidbind.com:19327`.
+- **Asia server:** the same pools also run at
+  `stratum+tcp://sg.dash.voidbind.com:7913`,
+  `stratum+tcp://sg.dash.voidbind.com:7903` and
+  `stratum+tcp://sg.ltc.voidbind.com:9327` (no TLS there yet). It is a
+  second server of the same pool: the same share chain and the same
+  payouts.
+- **Fee:** no node fee. Shares mined on these nodes carry the default 0.1%
+  author donation (`--give-author`).
 - **Dash address:** use a standard Dash address (it starts with `X`). The
   node pays only that address type.
 - **Litecoin address:** use a single-key address: legacy (`L...`) or native
@@ -30,8 +41,6 @@ address. The password is `x`.
   you need no DOGE address. The same private key spends the DOGE. Details:
   [Who is paid on a merged chain](#who-is-paid-on-a-merged-chain-c2pool-ltc-sharechain-mode).
 - **Worker name:** the `.worker` part is optional. It names the rig.
-- **Singapore:** both Dash pools also run at
-  `stratum+tcp://109.123.238.32:7913` and `stratum+tcp://109.123.238.32:7903`.
 - **Difficulty:** there are no separate difficulty ports. Each connection
   gets its own difficulty (vardiff, between a floor and a ceiling). To pick a
   start difficulty, set the password to `d=N` or send
@@ -1242,8 +1251,8 @@ the DGB pool. See [c2pool-dgb](#c2pool-dgb--digibyte-scrypt) below.
 | 8080 | Web dashboard + REST API |
 
 **The REST API on the stratum port.** python p2pool served its web API on
-the worker port, and p2pool-aware trackers (miningpoolstats and others) poll
-`http://host:9327/global_stats`. When `--stratum-http` is on, c2pool answers
+the worker port, and tools written for p2pool may read
+`http://host:9327/global_stats` there. When `--stratum-http` is on, c2pool answers
 such a request on the stratum port too: the stratum server looks at the first
 line of a connection, and an
 HTTP request line hands the connection to the web server's own request

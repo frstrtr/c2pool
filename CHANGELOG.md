@@ -106,8 +106,8 @@ its page under [Releases](https://github.com/frstrtr/c2pool/releases).
   build without TLS refuses the three flags.
 
 ### With --stratum-http on, the REST API answers on the stratum port too
-- python p2pool served its web API on the worker port, and p2pool-aware
-  trackers (miningpoolstats and others) poll `http://host:<worker port>/global_stats`.
+- python p2pool served its web API on the worker port, and tools written
+  for p2pool may read `http://host:<worker port>/global_stats` there.
   c2pool's stratum port answered such a request with a stratum "Invalid JSON"
   error and logged `Error processing Stratum message: ... parse_error`.
 - When `--stratum-http` is on, the stratum port hands a connection whose
