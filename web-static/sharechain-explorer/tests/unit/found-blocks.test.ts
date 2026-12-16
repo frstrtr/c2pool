@@ -913,3 +913,39 @@ test('render: a non-finite hashChars falls back to the 12-character tail', () =>
   const shown = (box.children[0] as FakeEl).find('c2p-fb-hash')!.textContent;
   assert.equal(shown, '…' + H('f9').slice(-12));
 });
+
+test('stop() during start() leaves no ledger timer and no stream running', async () => {
+  let release: () => void = () => {};
+  const transport = makeTransport({ window: () => ({ shares: [] }) });
+  transport.fetchRecentBlocks = async () => { await new Promise<void>((r) => { release = r; }); return []; };
+  let subscribed = 0;
+  const sub = transport.subscribeStream.bind(transport);
+  transport.subscribeStream = (a, b, c) => { subscribed++; return sub(a, b, c); };
+  const realSet = globalThis.setInterval;
+  const realClear = globalThis.clearInterval;
+  const live = new Set<unknown>();
+  globalThis.setInterval = ((fn: () => void, ms?: number) => {
+    const t = realSet(fn, ms); live.add(t); return t;
+  }) as typeof setInterval;
+  globalThis.clearInterval = ((t: Parameters<typeof clearInterval>[0]) => {
+    live.delete(t); realClear(t);
+  }) as typeof clearInterval;
+  try {
+    const o = new RealtimeOrchestrator({
+      transport, userContext: CONTEXT, containerWidth: () => 800,
+      foundBlocks: true, foundBlocksRefreshMs: 20,
+    });
+    const started = o.start();
+    await settle();
+    await o.stop();
+    release();
+    await started;
+    await settle();
+    assert.equal(live.size, 0, 'no ledger timer after stop()');
+    assert.equal(subscribed, 0, 'no stream subscription after stop()');
+    for (const t of live) realClear(t as Parameters<typeof clearInterval>[0]);
+  } finally {
+    globalThis.setInterval = realSet;
+    globalThis.clearInterval = realClear;
+  }
+});
