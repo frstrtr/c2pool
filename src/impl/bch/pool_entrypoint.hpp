@@ -1095,20 +1095,11 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             r["bch"] = bch_arr;
             return r;
         });
-        //   The transport's connected peer and the configured --peer target:
-        //   /api/coin_peers never lists them for a viewer that is not direct
-        //   local (MiningInterface::rest_coin_peers).
-        mi->set_coin_peers_in_use_fn([&daemon, &config]() {
-            nlohmann::json connected = nlohmann::json::array();
-            if (const auto peer = daemon.connected_peer())
-                connected.push_back(peer->to_string());
-            nlohmann::json pinned = nlohmann::json::array();
-            const auto& target = config.coin()->m_p2p.address;
-            if (target.port() != 0)
-                pinned.push_back(target.to_string());
-            return nlohmann::json{{"bch", {{"connected", std::move(connected)},
-                                           {"pinned", std::move(pinned)}}}};
-        });
+        //   Every connected coin peer (each pool row, or the single
+        //   transport's peer), the configured --peer target and each address
+        //   it resolved to: /api/coin_peers never lists them for a viewer
+        //   that is not direct local (MiningInterface::rest_coin_peers).
+        mi->set_coin_peers_in_use_fn([&daemon]() { return daemon.coin_peers_in_use(); });
         //   /broadcaster_status header-sync fields -- the embedded BCH
         //   header-chain tip + single-peer startingheight (display-only; the
         //   core merge computes sync_percent/synced/connected_peers from it).

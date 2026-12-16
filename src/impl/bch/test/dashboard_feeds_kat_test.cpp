@@ -124,12 +124,14 @@ void snapshot_and_coin_peers_are_wired() {
     CHECK(fn != std::string::npos);
     if (fn != std::string::npos)
         CHECK(ep.find("daemon.connected_peer()", fn) < ep.find("set_coin_sync_status_fn(", fn));
-    // The in-use hook reports that connected peer, so /api/coin_peers leaves
-    // it out for a viewer that is not direct local.
+    // The in-use hook reports the daemon's in-use sets (every connected peer
+    // and the resolved pins; coin_peer_pool_kat_test.cpp,
+    // InUseListsEveryPooledPeerAndTheResolvedPin), so /api/coin_peers leaves
+    // them out for a viewer that is not direct local.
     const auto in_use = ep.find("set_coin_peers_in_use_fn(");
     CHECK(in_use != std::string::npos);
     if (in_use != std::string::npos)
-        CHECK(ep.find("daemon.connected_peer()", in_use) < ep.find("set_coin_sync_status_fn(", in_use));
+        CHECK(ep.find("daemon.coin_peers_in_use()", in_use) < ep.find("set_coin_sync_status_fn(", in_use));
 }
 
 struct TestConfig {

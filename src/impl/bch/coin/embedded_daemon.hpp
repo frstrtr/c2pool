@@ -52,6 +52,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <limits>       // std::numeric_limits (found-block RPC-fallback sentinel)
 #include <string>
@@ -1271,6 +1272,53 @@ public:
         return p2p->target_address();
     }
 
+    /// Every coin peer the node is connected to now: in pool mode each row of
+    /// the pool (CoinPeerPool::rows(), any thread), otherwise the single
+    /// transport's peer (connected_peer()).
+    std::vector<NetService> connected_peers() {
+        std::vector<NetService> out;
+        if (m_coin_pool) {
+            for (const auto& row : m_coin_pool->rows())
+                if (auto peer = parse_host_port(row.addr, coin_p2p_port()))
+                    out.push_back(*peer);
+            return out;
+        }
+        if (auto peer = connected_peer())
+            out.push_back(*peer);
+        return out;
+    }
+
+    /// The addresses the pool dials as pins: an IP --peer as given, a
+    /// host-name --peer as each address it last resolved to (any thread).
+    std::vector<NetService> resolved_pins() const {
+        std::lock_guard<std::mutex> lock(m_pin_snapshot_mutex);
+        return m_pin_snapshot;
+    }
+
+    /// The /api/coin_peers in-use sets of the BCH lane (any thread). The route
+    /// never lists them to a viewer that is not direct local
+    /// (MiningInterface::rest_coin_peers):
+    ///   "connected": every coin peer connected now (connected_peers());
+    ///   "pinned": the --peer target as given, and each address it resolved
+    ///   to (resolved_pins()). The pool reports its pins to the peer manager
+    ///   like any other peer, so they reach its tried set, the lane's feed.
+    nlohmann::json coin_peers_in_use() {
+        nlohmann::json connected = nlohmann::json::array();
+        for (const auto& peer : connected_peers())
+            connected.push_back(peer.to_string());
+        nlohmann::json pinned = nlohmann::json::array();
+        const auto& target = m_config->coin()->m_p2p.address;
+        if (target.port() != 0)
+            pinned.push_back(target.to_string());
+        for (const auto& pin : resolved_pins()) {
+            const auto key = pin.to_string();
+            if (std::find(pinned.begin(), pinned.end(), nlohmann::json(key)) == pinned.end())
+                pinned.push_back(key);
+        }
+        return nlohmann::json{{"bch", {{"connected", std::move(connected)},
+                                       {"pinned", std::move(pinned)}}}};
+    }
+
     nlohmann::json dashboard_topology() {
         const bool     emb_p2p  = m_node.has_p2p();
         const bool     ext_rpc  = (m_coin_node && m_coin_node->has_rpc());
@@ -1452,6 +1500,7 @@ private:
             else
                 pin_resolves = true;   // a hostname: resolved below, then dialed
         }
+        publish_pin_snapshot(*m_pool_pins);
         w.pin_source = [pins = m_pool_pins]() { return *pins; };
         w.exclusive = m_pool_exclusive;
         if (m_peer_mgr) {
@@ -1517,6 +1566,13 @@ private:
         });
     }
 
+    /// The pins as the pool dials them, copied for other threads
+    /// (resolved_pins()).
+    void publish_pin_snapshot(const std::vector<NetService>& pins) {
+        std::lock_guard<std::mutex> lock(m_pin_snapshot_mutex);
+        m_pin_snapshot = pins;
+    }
+
     void resolve_pin(const NetService& peer) {
         auto resolver = std::make_shared<boost::asio::ip::tcp::resolver>(*m_context);
         std::weak_ptr<char> alive = m_alive;
@@ -1553,6 +1609,7 @@ private:
                     LOG_INFO << "[EMB-BCH] coin peer pool: pin " << peer.to_string() << " -> " << list;
                     m_pin_list = list;
                 }
+                publish_pin_snapshot(v4);
                 *m_pool_pins = std::move(v4);
             });
     }
@@ -1812,6 +1869,8 @@ private:
     std::unique_ptr<core::Timer>        m_pin_timer;          // hostname pin resolution
     std::chrono::steady_clock::time_point m_pin_resolved_at{};
     std::string                         m_pin_list;           // the resolved pins, as logged
+    mutable std::mutex                  m_pin_snapshot_mutex;
+    std::vector<NetService>             m_pin_snapshot;       // *m_pool_pins, for any thread
     std::map<uint256, uint64_t>         m_pool_backfill_asked;   // backfill body -> asked at (ms)
     std::function<std::unique_ptr<PoolPeer>(const NetService&, PoolPeerHooks)> m_pool_dial_override;
     std::function<std::vector<PeerEndpoint>(const std::set<std::string>&)> m_pool_candidates_override;
