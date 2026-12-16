@@ -513,7 +513,8 @@ int main() {
         full.y2 = limbs(9, 10, 11, 12);
         full.levels = {0, 1, 2, 1};
         const pb::RatchetStateBytes fb = pb::encode_ratchet_state(full);
-        check(hex(fb.data(), fb.size()) == kFullStateHex, "S bytes: u16 and U256 limbs little-endian, levels oldest first");
+        check(hex(fb.data(), fb.size()) == kFullStateHex, "S bytes: u16 and U256 limbs little-endian, levels oldest first: "
+              "the layout of every field, on a constructed S (no node takes one at join adoption or store load)");
         const pb::Hash32 frs = pb::rs_root(full);
         check(hex(frs.data(), frs.size()) == kFullRsRootHex, "golden rs_root of a state with every field set");
 

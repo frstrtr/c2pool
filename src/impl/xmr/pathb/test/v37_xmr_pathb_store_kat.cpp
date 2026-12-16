@@ -143,6 +143,7 @@ const char* fault_name(pb::StoreFault f) {
         case pb::StoreFault::Scan: return "Scan";
         case pb::StoreFault::Poisoned: return "Poisoned";
         case pb::StoreFault::Work: return "Work";
+        case pb::StoreFault::State: return "State";
     }
     return "?";
 }
@@ -504,6 +505,30 @@ void faults() {
         kv3.data[pb::store_keys::pcarrier(0, x)] = pb::encode_pcarrier(c3);
         check(reload(net, kv3, 64).r.fault == pb::StoreFault::Records, "(5) a broken parent link: Records");
     }
+    // a stored S at q0 - 1 that is not takeable, a constructed S (no node takes one at join adoption or store load): a
+    // level above 1 alone, or y2 != 0 alone; the state is refused and the load fails at that position (the joiner path)
+    {
+        MemoryKv kv0 = sn.kv;
+        const Reloaded clean = reload(net, kv0, 64);
+        const std::uint64_t x = clean.r.state ? clean.r.state->q0 - 1 : 0;
+        for (const bool level : {true, false}) {
+            MemoryKv kv = sn.kv;
+            pb::CarrierRecord c = *pb::decode_pcarrier(kv.data[pb::store_keys::pcarrier(0, x)]);
+            pb::RatchetState s = pb::decode_ratchet_state(*c.state);
+            const bool before = s.y2.is_zero() && !s.all.is_zero();
+            if (level)
+                s.levels.back() = pb::kLevelNextButOne;
+            else
+                s.y2 = s.all;
+            c.state = pb::encode_ratchet_state(s);
+            kv.data[pb::store_keys::pcarrier(0, x)] = pb::encode_pcarrier(c);
+            const Reloaded r = reload(net, kv, 64);
+            check(clean.r.fault == pb::StoreFault::None && x > 0 && before && r.r.fault == pb::StoreFault::State && r.r.at == x
+                          && !r.n,
+                  std::string("a stored S at q0 - 1 with ") + (level ? "a level above 1" : "y2 != 0")
+                          + ": the state is refused, the load fails at that position: " + why(r.r));
+        }
+    }
     // (6) a torn K_PCARRIER, a stale K_AR row, the anchor
     {
         MemoryKv kv = sn.kv;
@@ -814,6 +839,29 @@ void side_torn() {
     check(r2.fault == pb::StoreFault::None && r2.state && r2.state->side_loaded == 1 && r2.state->side_aside == 0
                   && kv.data.count(aside + k1.substr(prefix.size())) == 1,
           "sidetorn: the next load moves nothing and keeps the aside rows: " + why(r2));
+    // a K_PSIDE row without placements (restored from its values) whose S is not takeable, a constructed S (no node
+    // takes one at join adoption or store load) with y2 != 0: the row is skipped, the load goes on
+    {
+        const std::string k0 = pb::store_keys::pside(0, side[0]);
+        MemoryKv k3 = sn.kv;
+        pb::CarrierRecord c = *pb::decode_pside(k3.data.at(k0));
+        c.placements.clear();
+        k3.data[k0] = pb::encode_pside(c);
+        MemoryKv k4 = k3;
+        pb::RatchetState s = pb::decode_ratchet_state(*c.state);
+        const bool before = s.y2.is_zero() && !s.all.is_zero();
+        s.y2 = s.all;
+        c.state = pb::encode_ratchet_state(s);
+        k4.data[k0] = pb::encode_pside(c);
+        const pb::LoadResult base = pb::pathb_load(k3, net.pool_id, net.rules_g, inputs(probe, 64));
+        const pb::LoadResult r4 = pb::pathb_load(k4, net.pool_id, net.rules_g, inputs(probe, 64));
+        check(before && base.fault == pb::StoreFault::None && base.state && base.state->tree.find(side[0]) != nullptr
+                      && r4.fault == pb::StoreFault::None && r4.state && r4.state->tree.find(side[0]) == nullptr
+                      && r4.state->side_skipped == base.state->side_skipped + 1
+                      && r4.state->side_loaded + 1 == base.state->side_loaded,
+              "a K_PSIDE row restored from its values whose S has y2 != 0: the row is skipped (one more), the load "
+              "goes on: " + why(r4));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -973,6 +1021,22 @@ void pruned() {
                           && r.n->tree.best().id == n.tree.best().id && r.n->tree.best().rs == n.tree.best().rs
                           && r.n->tree.genesis().pos == root && r.n->ar.rows().size() == 1 && r.n->ar.joiner_p0() == 2301,
                   "(10) the pruned joined store: the live window and roots, S at the tip, AR = the joiner seed below the root");
+        }
+        // its root's S not takeable, a constructed S (no node takes one at join adoption or store load) with a level
+        // above 1: the state is refused and the load fails at the root (phase 1 starts above root + 1: no fold reads it)
+        {
+            MemoryKv k2 = kv;
+            const pb::StoreHead hk = *pb::decode_phead(*k2.get(pb::store_keys::phead(0)));
+            pb::CarrierRecord c = *pb::decode_pcarrier(k2.data[pb::store_keys::pcarrier(0, hk.root_pos)]);
+            pb::RatchetState s = pb::decode_ratchet_state(*c.state);
+            s.levels.back() = pb::kLevelNextButOne;
+            c.state = pb::encode_ratchet_state(s);
+            k2.data[pb::store_keys::pcarrier(0, hk.root_pos)] = pb::encode_pcarrier(c);
+            const Reloaded rr = reload(net, k2, 64);
+            check(r.r.state && r.r.state->phase1_from > hk.root_pos + 1 && hk.root_pos == root
+                          && rr.r.fault == pb::StoreFault::State && rr.r.at == hk.root_pos && !rr.n,
+                  "a pruned joined store whose root S has a level above 1: the state is refused, the load fails at the "
+                  "root: " + why(rr.r));
         }
     }
 }

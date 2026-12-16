@@ -35,7 +35,8 @@
 //                   [bin_lo, bin_hi]; a server may stop after any entry.
 //   S_parent(at)  the 134-byte ratchet state at at's parent, checked against
 //                   the receipts_root in at's header once at's carried ids are
-//                   held.
+//                   held; one that folds is adopted only when it is takeable
+//                   (ratchet_state_takeable), else refused, the server not struck.
 //   not served    n = 0, leaf_count = 0, no peaks, S zero, no references.
 //
 // Serving rule: `at` on the server's best chain at or below its tip (an `at`
@@ -565,7 +566,7 @@ struct ServedBin {
 
 struct SResolution {
     bool pending = true;                      // at's carried ids not held
-    std::optional<RatchetState> adopted;      // the S of a server whose S folds
+    std::optional<RatchetState> adopted;      // the S of a server whose S folds and is takeable
     std::vector<std::uint64_t> struck;        // servers whose S does not fold (one token each)
 };
 
@@ -726,7 +727,8 @@ public:
 
     // S_parent(at) of the servers whose frames were accepted, once at's carried
     // ids are held: a server whose S does not fold with at's receipts_root is
-    // struck once.
+    // struck once; an S that folds but is not takeable (ratchet_state_takeable)
+    // is refused: neither adopted nor struck.
     SResolution resolve_s(const BucketsAnchor& a) {
         SResolution out;
         if (!a.carried_ids) return out;
@@ -735,7 +737,10 @@ public:
             if (!s.s || s.s_judged) continue;
             s.s_judged = true;
             if (s_folds(a, *s.s)) {
-                if (!out.adopted) out.adopted = decode_ratchet_state(*s.s);
+                if (!out.adopted) {
+                    const RatchetState st = decode_ratchet_state(*s.s);
+                    if (ratchet_state_takeable(st)) out.adopted = st;
+                }
             } else {
                 out.struck.push_back(id);
             }

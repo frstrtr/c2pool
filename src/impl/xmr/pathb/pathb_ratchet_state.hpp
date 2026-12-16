@@ -209,6 +209,15 @@ inline RatchetState decode_ratchet_state(const RatchetStateBytes& b) noexcept {
     return s;
 }
 
+// A state a node takes from a peer or from its own store (join adoption,
+// store load): no level above kLevelNext and y2 zero, as every state rs_step
+// steps from genesis. A state that fails it is refused, never stepped.
+inline bool ratchet_state_takeable(const RatchetState& s) noexcept {
+    for (std::uint8_t l : s.levels)
+        if (l > kLevelNext) return false;
+    return s.y2.is_zero();
+}
+
 // ---------------------------------------------------------------------------
 // rs_step
 // ---------------------------------------------------------------------------

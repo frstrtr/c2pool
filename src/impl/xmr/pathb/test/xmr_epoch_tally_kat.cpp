@@ -145,6 +145,7 @@ void step1_vectors() {
     s.levels = {0, 1, 2, 1};
     const pb::RatchetPlacement pl[2] = {{5, 1}, {7, 3}};
     const pb::RatchetState a = pb::rs_step(P, s, 10, pl, true, kR1);
+    // act on a constructed S with y2 and a level-2 slot (no node takes one at join adoption or store load):
     // step 1: epoch 1, rules_cur kR1, y1 <- y2 (30), y2 <- 0, J -> {0,0,1,0}; then the loop at above = 2:
     // all += 12; ballot 1 and ballot 3 do not name 2: both count as no; y2 counts nothing
     check(a.epoch_cur == 1 && a.rules_cur == kR1, "3 step 1: epoch_cur += 1, rules_cur <- act_digest");
@@ -516,7 +517,7 @@ void next_only_tally() {
               "9 A2-7: at an activation the vote restarts: ballots naming 2 before it were no and are not carried; from it on they are yes");
         check((a.levels == std::array<std::uint8_t, 4>{0, 0, 0, 0}), "9 A2-7: no level survives an activation (no pipelined lock-in)");
     }
-    // window_level reads y1 only, whatever S holds (a state taken from elsewhere may carry y2)
+    // window_level reads y1 only, whatever S holds; y2 is set on a constructed S (no node takes one at join adoption or store load)
     {
         pb::RatchetState t = g;
         t.all = pb::RsWork(4);

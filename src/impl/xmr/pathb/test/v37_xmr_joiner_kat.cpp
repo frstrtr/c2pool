@@ -614,6 +614,26 @@ void buckets() {
         check(j.adopted() && digest_of(*j.adopted(), at_pos(a, L)) == digest_of(a, at_pos(a, L)),
               "at-header claims: J reaches A's digest from the honest server");
     }
+    // fetch A whose only S folds with c_x0's receipts_root but is not takeable: a server whose chain stands on a
+    // constructed S at position 0 (no node takes one at join adoption or store load) with a level above 1, kept to
+    // x0 - 1 (no window end before it). The state is refused: the attempt ends not served, with no strike and no
+    // exclusion; the server stays a peer
+    {
+        const std::uint64_t L = 4600;
+        KatNode b(net, kJ0);
+        pb::RatchetState s0 = pb::genesis_ratchet_state(net.rules_g);
+        s0.levels.back() = pb::kLevelNextButOne;
+        b.tree = pb::CarrierTree::joined(b.P, net.pool_id, 0, kLaneB0, s0, b.T, {}, b.RP);
+        grow(b, L);
+        KatServer sb(b, 66);
+        OneJoin o = join_at(net, sb, L);
+        const bool kept = o.r && !o.r->span.young && o.r->span.x0 > 1
+                          && b.node(at_pos(b, o.r->span.x0 - 1)).rs.levels.back() == pb::kLevelNextButOne;
+        check(kept && o.r->end == pb::AttemptEnd::NotServed && o.r->what == "fetch A: no peaks or S" && o.r->strike == 0
+                      && !pb::attempt_excludes(o.r->end) && !o.j->queue().excluded(sb.id) && !o.j->adopted(),
+              "fetch A: an S that folds but has a level above 1 is refused; the attempt ends not served, the server is not "
+              "struck and stays a peer" + (o.r ? ": " + rep_desc(*o.r) : ""));
+    }
     // the re-ask scope (3.4): the claimed leaves whose at header (id and digest) is not a bound carrier of the
     // heavier chain, and those a claim-leaf mismatch entered; each at a carrier of that chain whose leaf_count
     // covers the bin; a seal below the journal base -> the joiner path

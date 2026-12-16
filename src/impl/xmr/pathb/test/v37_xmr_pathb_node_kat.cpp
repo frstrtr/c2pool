@@ -3316,6 +3316,35 @@ void prune_young() {
                                                       h.kvs.back().get(), pb::PathbNode::LoadFailed{}));
     const pb::PathbNode::PruneReport rf = h.nodes.back()->prune(h.now);
     check(!rf.floors_set && !rf.written, "prune young: after a load failure no floors are computed (floors_set 0)");
+    // a store whose S at q0 - 1 is not takeable, a constructed S (no node takes one at join adoption or store load)
+    // with a level above 1: the load fails there; the node started as after any load failure takes the joiner path
+    // (position 0 in memory, resting on claims, no template, the failed store kept; a restart fails the same way)
+    {
+        pb::LoadInputs in;
+        in.T = kat_table(c.net);
+        in.journal_depth = kPruneJ;
+        MemoryKv probe = c.young_kv;
+        const pb::LoadResult clean = pb::pathb_load(probe, c.net.pool_id, c.net.rules_g, in);
+        const std::uint64_t x = clean.state ? clean.state->q0 - 1 : 0;
+        h.kvs.push_back(std::make_unique<MemoryKv>(c.young_kv));
+        MemoryKv& kv = *h.kvs.back();
+        pb::CarrierRecord rec = *pb::decode_pcarrier(kv.data[pb::store_keys::pcarrier(0, x)]);
+        pb::RatchetState s = pb::decode_ratchet_state(*rec.state);
+        s.levels.back() = pb::kLevelNextButOne;
+        rec.state = pb::encode_ratchet_state(s);
+        kv.data[pb::store_keys::pcarrier(0, x)] = pb::encode_pcarrier(rec);
+        const pb::LoadResult lr = pb::pathb_load(kv, c.net.pool_id, c.net.rules_g, in);
+        const std::size_t j = h.nodes.size();
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(kat_table(c.net), false, kPruneJ), h.io(j), &kv,
+                                                          pb::PathbNode::LoadFailed{}));
+        const pb::LaneKv failed = kv.data;
+        const bool rests = h[j].rests_on_claims() && h[j].make_template(h.now).status == pb::TemplateStatus::RestsOnClaims;
+        const pb::LoadResult again = pb::pathb_load(kv, c.net.pool_id, c.net.rules_g, in);
+        check(clean.fault == pb::StoreFault::None && x > 0 && lr.fault == pb::StoreFault::State && lr.at == x && !lr.state
+                      && rests && kv.data == failed && again.fault == lr.fault && again.at == x,
+              "a store whose S at q0 - 1 has a level above 1: the load fails there and the node takes the joiner path "
+              "(resting on claims, no template, the failed store kept; the restart fails the same way)");
+    }
 }
 
 // ---------------------------------------------------------------------------

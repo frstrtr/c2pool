@@ -412,9 +412,43 @@ void honest_vectors() {
           "FR-B1 reply: the reference of the one identity");
     check(as.s_pending(), "FR-B1 reply: S pending until at's carried ids are held");
     const pb::SResolution sr = as.resolve_s(anchor_of(a.s, at, true));
-    check(!sr.pending && sr.adopted == std::optional<pb::RatchetState>(s_at()) && sr.struck.empty() && !as.s_pending(),
-          "FR-B1 reply: S folds with at's receipts_root and is adopted");
+    check(!sr.pending && !sr.adopted && sr.struck.empty() && !as.s_pending(),
+          "FR-B1 reply: S folds with at's receipts_root and carries a level-2 slot: not adopted, not struck");
     check(as.rows_allocated() == 2, "FR-B1 reply: 2 rows allocated");
+    // the same reply over the fixture's tip-form twin (levels within kLevelNext, y2 zero): its S folds and is adopted
+    {
+        pb::RatchetState tw = s_at();
+        tw.levels.back() = pb::kLevelNext;
+        pb::BucketsAnchor ta = anchor_of(a.s, at, true);
+        ta.receipts_root = pb::carrier_receipts_root_over(kCarried, tw);
+        const std::vector<std::uint8_t> tf = pb::serve_buckets(a.s, req, pb::encode_ratchet_state(tw), kFrame, kNoServeCap).at(0);
+        pb::BucketsAssembly ts(req, kB0, F, kFrame);
+        const pb::FrameOutcome to = ts.add_frame(kServerA, tf, ta);
+        const pb::SResolution tr = ts.resolve_s(ta);
+        check(to.verdict == pb::BucketsFrameVerdict::Accepted && to.strike == 0 && !tr.pending
+                      && tr.adopted == std::optional<pb::RatchetState>(tw) && tr.struck.empty(),
+              "the reply over a state with no level above 1 and y2 zero: S folds with at's receipts_root and is adopted");
+    }
+    // a folding S with one level above 1 alone, or with y2 != 0 alone: the state is refused; the server is not struck
+    // and stays a peer (its bins are kept)
+    for (const bool level : {true, false}) {
+        pb::RatchetState t = s_at();
+        t.levels.back() = pb::kLevelNext;
+        if (level)
+            t.levels.front() = pb::kLevelNextButOne;
+        else
+            t.y2 = t.all;
+        pb::BucketsAnchor ta = anchor_of(a.s, at, true);
+        ta.receipts_root = pb::carrier_receipts_root_over(kCarried, t);
+        const std::vector<std::uint8_t> tf = pb::serve_buckets(a.s, req, pb::encode_ratchet_state(t), kFrame, kNoServeCap).at(0);
+        pb::BucketsAssembly ts(req, kB0, F, kFrame);
+        const pb::FrameOutcome to = ts.add_frame(kServerA, tf, ta);
+        const pb::SResolution tr = ts.resolve_s(ta);
+        check(to.verdict == pb::BucketsFrameVerdict::Accepted && to.strike == 0 && !tr.pending && !tr.adopted
+                      && tr.struck.empty() && !ts.s_pending() && ts.complete() && ts.bins().size() == 3,
+              std::string("a folding S with ") + (level ? "a level above 1" : "y2 != 0")
+                      + ": the state is refused; the server is not struck and stays a peer");
+    }
 
     // Bin b0 + 3 seals at `at` (c4) itself: leaf_count(at) = 4 = leaf_count(tip(at)) + 1. The reply is bound to
     // at's own header (ruling 38): 3 leaves, at's header mmr_root.

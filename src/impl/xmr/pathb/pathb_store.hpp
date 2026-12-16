@@ -103,6 +103,8 @@
 //        an unpruned joined store) or a position in (root_pos, s2) whose row
 //        holds one is a Phase1 fault; the store restored with entry_floor f
 //        (after phase 2 at most entry_floor_limit(), else a Phase2 fault);
+//        the tree restored at root_pos .. q0 - 1 with each stored S, which
+//        must be takeable (ratchet_state_takeable; else a State fault there);
 //        phase 2 (q0 .. tip): every position placed again
 //        as a live node places it (tree, BinStore, rs_step_at, AR), its
 //        stored S, d, cum_work, H, live flags, mmr_root and AR row compared
@@ -118,7 +120,8 @@
 //        row whose parent the tree holds is placed as a side carrier (the
 //        tree, the BinStore while its fork is at or above the journal base,
 //        the body), its stored d, H, cum_work and S compared; a row that does
-//        not place is skipped.
+//        not place is skipped, and so is a row restored from its values whose
+//        S is not takeable.
 //
 // Header-only. Not included by any running component; included by its KATs only.
 // ---------------------------------------------------------------------------
@@ -812,6 +815,7 @@ enum class StoreFault : std::uint8_t {
     Poisoned,   // the store's poison mark: a write failed before the last stop
     Work,       // a K_BWORK / K_BCLAIM record torn, not under its key or (K_BCLAIM) out of range; a K_BLO torn, out of
                 // range, or absent (joined); a K_CAUGHT torn
+    State,      // a restored position's S is not takeable (a level above kLevelNext, or y2 != 0): refused
 };
 
 struct LoadInputs {
@@ -846,7 +850,7 @@ inline constexpr std::uint8_t kPhase1Root = 1;
 
 struct LoadResult {
     StoreFault fault = StoreFault::None;
-    std::uint64_t at = 0;    // the position a Records / Phase1 / Phase2 fault names
+    std::uint64_t at = 0;    // the position a Records / Phase1 / Phase2 / State fault names
     // the check of that position that failed; of Phase1: 1 (kPhase1Root) the tree root can hold a placement of a bin
     // >= f, 2 a row below s2 holds one, 3 the body, its id or its parent link, 4 the receipts_root fold, 5 the number
     // of stored placements
@@ -884,7 +888,8 @@ inline Placement placement_from(const ReceiptBodyV3& r, const StoredPlacement& s
 //     while its fork is at or above the journal base); the tree only otherwise, or when the BinStore cannot place it
 //     again, as a running node holds a side carrier once BinStore::prune dropped its delta;
 //   - a row without them (written once its delta had left the BinStore): restored in the tree from its values.
-// A row that does not place, or would become the best tip, is skipped (its partial placement undone).
+// A row that does not place, or would become the best tip, is skipped (its partial placement undone); so is a row
+// without placements whose S is not takeable (ratchet_state_takeable): the state is refused, the load goes on.
 inline bool load_side_carriers(PathbKv& kv, std::uint32_t chain, const LaneParams& p, LoadedState& st) {
     std::vector<std::pair<std::string, std::string>> rows;
     if (!kv.for_each_prefix(store_keys::pside_prefix(chain), [&rows](const std::string& k, const std::string& v) {
@@ -960,6 +965,10 @@ inline bool load_side_carriers(PathbKv& kv, std::uint32_t chain, const LaneParam
             rn.receipts_root = b->own.side.receipts_root;
             rn.ballot = b->own.side.ballot;
             rn.rs = decode_ratchet_state(*c.state);
+            if (!ratchet_state_takeable(rn.rs)) {
+                ++st.side_skipped;
+                continue;
+            }
             ok = tree.restore_side(rn);
         }
         const CarrierNode* n = ok ? tree.find(c.id) : nullptr;
@@ -1242,6 +1251,7 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
         n.d = c.d;
         n.cum_work = c.cum_work;
         n.rs = decode_ratchet_state(*c.state);
+        if (!ratchet_state_takeable(n.rs)) return fail(StoreFault::State, x);
         if (const CarrierBodyV3* b = bodies.get(c.id)) {
             n.receipts_root = b->own.side.receipts_root;
             n.ballot = b->own.side.ballot;
