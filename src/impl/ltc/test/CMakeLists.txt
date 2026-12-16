@@ -630,6 +630,17 @@ if (BUILD_TESTING AND GTest_FOUND)
     # main_ltc.cpp through C2POOL_IMPL_DIR. Same folding rule.
     #
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
+    # round_segment_wiring_test.cpp: the round segment of each LTC found block
+    # (#1830, impl/ltc/round_segment_wiring.hpp) through the ordered
+    # round-record queue. A record site only queues a report; the queue's drain
+    # walks under the tracker's read guard, oldest start share first, and
+    # writes after releasing it; a busy tracker and a minted share not held
+    # yet are tried again by a timer; a block without a share has no finder;
+    # every reported block gets a segment; drain_now() records what is
+    # pending. REAL NodeImpl, share chain and LevelDB; the record sites, the
+    # queue and the shutdown drain of main_ltc.cpp through C2POOL_IMPL_DIR.
+    # Same folding rule.
+    #
     add_executable(share_test
         auto_ratchet_blocked_by_test.cpp
         # auto_ratchet_shared_lock_test.cpp: get_share_version from several
@@ -650,6 +661,10 @@ if (BUILD_TESTING AND GTest_FOUND)
         broadcast_lock_discipline_test.cpp
         broadcast_tx_completeness_test.cpp
         build_stops_test.cpp
+        # chain_generation_paths_test.cpp: the LTC paths that change the share
+        # chains (add, verified add, drop tails, head GC, bad-share removal,
+        # clear_unowned) change their generation(), on that chain only.
+        chain_generation_paths_test.cpp
         chain_topology_endpoints_kat_test.cpp
         chain_walk_window_test.cpp
         clean_drop_tails_test.cpp
@@ -765,6 +780,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         remembered_txs_cap_test.cpp
         restart_reload_window_test.cpp
         restart_reorg_supersede_test.cpp
+        round_segment_wiring_test.cpp
         script_flags_test.cpp
         script_spend_fixtures.cpp
         script_vectors_test.cpp

@@ -156,6 +156,9 @@ struct ConnCoinbasePplnsInputs
     uint32_t frozen_bits{0};
     uint32_t frozen_timestamp{0};
     uint256  frozen_merged_payout_hash;
+    // #2250: the stale_info byte the ref_hash commits to (0 none, 253 orphan,
+    // 254 doa); frozen on the job (frozen_ref.stale_info), the share carries it.
+    uint8_t  frozen_stale_info{0};
 
     // DGB-as-DOGE-parent merged-mining commitment (-DAUX_DOGE=ON path only).
     // The pre-built 44-byte AuxPoW MM tag (magic fabe6d6d || aux_merkle_root32 BE

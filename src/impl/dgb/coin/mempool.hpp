@@ -307,10 +307,11 @@ public:
         m_feerate_index.emplace(it->second.feerate(), txid);
     }
 
-    /// Post-block maintenance, under one lock: drop mined and conflicting
-    /// txs, price newly provable txs, drop priced txs whose inputs the block
-    /// spent, then the 14-day expiry, the unpriced expiry and the unpriced
-    /// bound. Call once the UTXO view is at `block` (`utxo` may be null).
+    /// Post-block maintenance, under one lock: drop mined txs, and
+    /// conflicting txs with their descendants, price newly provable txs,
+    /// drop priced txs whose inputs the block spent, then the 14-day
+    /// expiry, the unpriced expiry and the unpriced bound. Call once the
+    /// UTXO view is at `block` (`utxo` may be null).
     void on_block_connected(const BlockType& block, uint32_t height,
                             core::coin::UTXOViewCache* utxo) {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -338,7 +339,8 @@ public:
     ///
     /// Phase 1: remove txs whose txid appears in the block.
     /// Phase 2: remove mempool txs that spend the same outputs as block txs
-    ///          (double-spend / conflict detection via m_spent_outputs).
+    ///          (double-spend / conflict detection via m_spent_outputs),
+    ///          each with its in-pool descendants at any depth.
     void remove_for_block(const BlockType& block) {
         std::lock_guard<std::mutex> lock(m_mutex);
         remove_for_block_locked(block);
@@ -387,6 +389,12 @@ public:
     size_t total_bytes() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_total_bytes;
+    }
+
+    /// Nodes in the feerate index: one per priced entry.
+    size_t feerate_index_size() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_feerate_index.size();
     }
 
     /// The unpriced set: its entry count and its total serialized bytes.
@@ -806,8 +814,8 @@ private:
     }
 
     void remove_for_block_locked(const BlockType& block) {
-        const time_t now = now_locked();
         int removed = 0, conflicts = 0;
+        size_t descendants = 0;
 
         // Phase 1: remove confirmed txs by txid
         for (const auto& mtx : block.m_txs) {
@@ -816,63 +824,33 @@ private:
             remove_tx_locked(txid);
         }
 
-        // Phase 2: remove mempool txs that conflict with block txs
-        // (spend the same input as a confirmed tx)
+        // Phase 2: remove mempool txs that conflict with block txs (spend
+        // the same input as a confirmed tx), each with its in-pool
+        // descendants at any depth: they spend an output that no longer
+        // exists, so they can never confirm on this chain.
+        // Reference: DigiByte Core txmempool.cpp removeForBlock ->
+        // removeConflicts -> removeRecursive.
+        // A tx spending a confirmed coin is not a descendant: it keeps its
+        // fee and its feerate index node.
         for (const auto& mtx : block.m_txs) {
             for (const auto& vin : mtx.vin) {
                 auto key = std::make_pair(vin.prevout.hash, vin.prevout.index);
                 auto it = m_spent_outputs.find(key);
-                if (it != m_spent_outputs.end()) {
-                    // A mempool tx spends the same output — it's now invalid
-                    auto conflict_txid = it->second;
-                    if (m_pool.count(conflict_txid)) {
-                        LOG_INFO << "[EMB-BTC] Mempool: removing conflict tx "
-                                 << conflict_txid.GetHex().substr(0, 16)
-                                 << " (spends same input as confirmed tx)";
-                        ++conflicts;
-                    }
-                    remove_tx_locked(conflict_txid);
-                }
-            }
-        }
-
-        // Phase 3: remove orphaned children of conflict-removed txs.
-        // When a mempool tx is removed due to double-spend conflict (Phase 2),
-        // any child mempool tx that spends its outputs becomes orphaned.
-        // Reference: LTC txmempool.cpp removeRecursive()
-        int orphans = 0;
-        if (conflicts > 0) {
-            // Collect orphaned children: mempool txs whose inputs reference
-            // a txid that was just removed (no longer in m_pool).
-            std::vector<uint256> orphan_txids;
-            for (auto& [txid, entry] : m_pool) {
-                for (const auto& vin : entry.tx.vin) {
-                    // If input references a tx NOT in UTXO and NOT in mempool,
-                    // then this tx is orphaned (parent was conflict-removed).
-                    // Quick check: if prevout.hash was a conflict victim.
-                    if (!m_pool.count(vin.prevout.hash)) {
-                        // Parent not in mempool — check if it was a removed conflict
-                        // by testing if this output is in m_spent_outputs
-                        // (it won't be, since the parent was erased from m_spent_outputs
-                        // during Phase 2). So just check: is the parent hash absent?
-                        // This is conservative — could false-positive for confirmed txs,
-                        // but those are fine (child remains valid, input is in UTXO).
-                        // We only mark as orphan if fee computation would fail.
-                        if (entry.fee_known) {
-                            // Fee was known → inputs were valid before this block.
-                            // Re-check by attempting fee recompute next cycle
-                            // (on_block_connected re-prices before it bounds
-                            // the unpriced set).
-                            unprice_locked(entry, now);
-                        }
-                    }
-                }
+                if (it == m_spent_outputs.end()) continue;
+                const uint256 conflict_txid = it->second;
+                if (!m_pool.count(conflict_txid)) continue;
+                LOG_INFO << "[EMB-BTC] Mempool: removing conflict tx "
+                         << conflict_txid.GetHex().substr(0, 16)
+                         << " (spends same input as confirmed tx)";
+                ++conflicts;
+                descendants += remove_with_descendants_locked(conflict_txid) - 1;
             }
         }
 
         if (removed > 0 || conflicts > 0) {
             LOG_INFO << "[EMB] Mempool: block cleanup removed=" << removed
                      << " conflicts=" << conflicts
+                     << " descendants=" << descendants
                      << " remaining=" << m_pool.size();
         }
     }
@@ -1029,15 +1007,6 @@ private:
         if (it == m_unpriced.end()) return;
         m_unpriced_bytes -= it->second.bytes;
         m_unpriced.erase(it);
-    }
-
-    /// A priced entry whose fee no longer holds becomes unpriced at `since`.
-    void unprice_locked(MempoolEntry& e, time_t since) {
-        if (!e.fee_known) return;
-        erase_feerate_locked(e);
-        e.fee = 0;
-        e.fee_known = false;
-        add_unpriced_locked(e.txid, size_t(e.base_size) + e.witness_size, since);
     }
 
     /// Remove `txid` and every in-pool tx that spends its outputs, at any

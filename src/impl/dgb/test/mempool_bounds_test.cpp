@@ -11,6 +11,9 @@
 //     each dropped 20 minutes after it became unpriced with its in-pool
 //     descendants, re-priced when its inputs appear;
 //   - the post-block step runs the 14-day expiry;
+//   - a block conflict goes with its in-pool descendants at any depth, a tx
+//     spending a confirmed coin keeps its fee, and the feerate index holds
+//     one node per priced entry after it;
 //   - no unpriced entry, and no child of one, is selected into a template.
 
 #include <gtest/gtest.h>
@@ -548,6 +551,84 @@ TEST(DgbMempoolBounds, ThePostBlockStepEvictsAnEntryWhoseInputLeftTheView)
     r.block();
     EXPECT_FALSE(r.pool.contains(compute_txid(gone))) << "an entry whose input left the view stayed";
     EXPECT_TRUE(r.pool.contains(other));
+}
+
+// ── A block conflict goes with its descendants; the index stays exact ─────
+
+TEST(DgbMempoolBounds, ABlockConflictGoesWithItsDescendantsOnly)
+{
+    Rig r;
+    const Outpoint x = r.seed(), z = r.seed();
+    // c spends x, d spends c, e spends d: the block's rival dooms all three.
+    const MutableTransaction c = make_tx({x}, {950'000});
+    const MutableTransaction d = make_tx({Outpoint(compute_txid(c), 0)}, {900'000});
+    const MutableTransaction e = make_tx({Outpoint(compute_txid(d), 0)}, {850'000});
+    // m is mined; k spends m's output, a confirmed coin once the block is in.
+    const MutableTransaction m = make_tx({z}, {950'000});
+    const MutableTransaction k = make_tx({Outpoint(compute_txid(m), 0)}, {900'000});
+    for (const MutableTransaction* t : {&c, &d, &e, &m, &k}) {
+        ASSERT_TRUE(r.pool.add_tx(*t, &r.view));
+        ASSERT_FALSE(r.pool.is_unpriced(compute_txid(*t)));
+    }
+    const uint256 u = r.add_priced();   // spends a confirmed coin, unrelated
+    const MutableTransaction rival = make_tx({x}, {940'000});
+
+    BlockType b;
+    b.m_txs = {m, rival};
+    r.pool.remove_for_block(b);   // the public entry: nothing re-prices after it
+
+    EXPECT_FALSE(r.pool.contains(compute_txid(c))) << "the conflict stayed";
+    EXPECT_FALSE(r.pool.contains(compute_txid(d))) << "the conflict's child stayed";
+    EXPECT_FALSE(r.pool.contains(compute_txid(e))) << "the conflict's grandchild stayed";
+    EXPECT_FALSE(r.pool.contains(compute_txid(m))) << "the mined tx stayed";
+    const uint256 kid = compute_txid(k);
+    EXPECT_TRUE(r.pool.contains(kid));
+    EXPECT_FALSE(r.pool.is_unpriced(kid)) << "a child of a mined tx lost its fee";
+    EXPECT_TRUE(r.pool.contains(u));
+    EXPECT_FALSE(r.pool.is_unpriced(u)) << "a tx spending a confirmed coin lost its fee";
+    EXPECT_EQ(r.pool.size(), 2u);
+    EXPECT_EQ(r.pool.unpriced_count(), 0u);
+    EXPECT_EQ(r.pool.feerate_index_size(), 2u) << "an index node outlived its entry";
+}
+
+TEST(DgbMempoolBounds, AfterAConflictBlockTheIndexHoldsOneNodePerPricedEntry)
+{
+    Rig r;
+    const Outpoint x = r.seed();
+    const MutableTransaction c = make_tx({x}, {950'000});
+    const MutableTransaction d = make_tx({Outpoint(compute_txid(c), 0)}, {900'000});
+    ASSERT_TRUE(r.pool.add_tx(c, &r.view));
+    ASSERT_TRUE(r.pool.add_tx(d, &r.view));
+    const uint256 p = r.add_priced(60'000);
+    // w waits on an output the block creates: the same step re-prices it.
+    const Outpoint later(uint256(4'000'000), 0);
+    const MutableTransaction w = make_tx({later}, {930'000});
+    const uint256 wid = compute_txid(w);
+    ASSERT_TRUE(r.pool.add_tx(w, &r.view));
+    ASSERT_TRUE(r.pool.is_unpriced(wid));
+    EXPECT_EQ(r.pool.feerate_index_size(), r.pool.size() - r.pool.unpriced_count());
+
+    // The block spends x (its rival to c) and creates `later`.
+    const MutableTransaction rival = make_tx({x}, {940'000});
+    ASSERT_TRUE(r.view.spend_coin(x));
+    r.view.add_coin(later, Coin(1'000'000, script_of(Bytes(25, 0x76)), 100, false));
+    r.block({rival});
+
+    EXPECT_FALSE(r.pool.contains(compute_txid(c)));
+    EXPECT_FALSE(r.pool.contains(compute_txid(d)));
+    EXPECT_FALSE(r.pool.is_unpriced(wid)) << "not re-priced";
+    EXPECT_EQ(r.pool.size(), 2u);
+    EXPECT_EQ(r.pool.unpriced_count(), 0u);
+    EXPECT_EQ(r.pool.feerate_index_size(), 2u) << "not one index node per priced entry";
+
+    const auto [sel, fees] = r.pool.get_sorted_txs_with_fees(4'000'000);
+    std::multiset<uint256> picked;
+    for (const auto& s : sel)
+        picked.insert(compute_txid(s.tx));
+    EXPECT_EQ(picked.count(wid), 1u) << "the re-priced entry is not selected once";
+    EXPECT_EQ(picked.count(p), 1u);
+    EXPECT_EQ(picked.size(), 2u);
+    EXPECT_EQ(fees, 60'000u + 70'000u);
 }
 
 // ── A-K4b: no unpriced entry, and no child of one, is selected ─────────────
