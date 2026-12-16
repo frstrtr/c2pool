@@ -18,7 +18,11 @@
 //   - the real peer manager's candidates reach new network groups;
 //   - with a pin, the coin side's handshake (the work gate) is the pin's;
 //   - a pin gets won blocks in full, a public peer compact;
-//   - a hostname pin is one address.
+//   - a hostname pin is one address;
+//   - the dashboard's readings (the header tip, caught up) are the values
+//     the io thread stores after a headers batch and at each tick;
+//   - a delivered transaction counts on its peer's row with its bytes,
+//     witness included.
 // Rides dgb_work_source_test.
 // ---------------------------------------------------------------------------
 
@@ -574,5 +578,91 @@ TEST(DgbCoinPool, AHostnamePinIsOneAddress)
     const auto pin = PeerEndpoint::from(pins.front());
     ASSERT_TRUE(pin);
     EXPECT_TRUE(r.pool->is_pin(pin->to_string()));
+    r.pool->stop();
+}
+
+// The dashboard's readings, read on the HTTP thread: the header tip and the
+// caught-up flag the io thread stores after a headers batch and at each
+// tick, never the chain itself.
+TEST(DgbCoinPool, TheDashboardReadsTheStoredTipAndCaughtUp)
+{
+    Rig r;
+    r.offered = {ep("203.0.113.5")};
+    r.start(r.wiring(/*target=*/1));
+    auto* pool = r.pool.get();
+    c2pool::dgb::HeaderIngestOptions opts;
+    opts.genesis = u_of(genesis());
+    opts.fork = r.fork;
+    opts.state = std::make_shared<c2pool::dgb::HeaderIngestState>();
+    opts.peer = [pool]() { return pool->current_peer(); };
+    auto sub = c2pool::dgb::wire_header_ingest(r.node, r.chain, opts);
+    EXPECT_EQ(pool->tip_height(), std::nullopt) << "an empty chain";
+    EXPECT_FALSE(pool->caught_up());
+
+    std::vector<BlockHeaderType> batch;
+    uint256 prev = genesis();
+    for (int i = 0; i < 3; ++i) {
+        batch.push_back(header_on(prev, 1790000000u + 15u * static_cast<uint32_t>(i)));
+        prev = id_of(batch.back());
+    }
+    auto* peer = r.peer("203.0.113.5:12024");
+    ASSERT_NE(peer, nullptr);
+    peer->hooks.headers(batch);
+    ASSERT_TRUE(r.chain.tip_height().has_value()) << "the batch was taken";
+    EXPECT_EQ(pool->tip_height(), r.chain.tip_height()) << "stored after the batch";
+    EXPECT_TRUE(pool->caught_up()) << "a batch short of a full one";
+
+    // A header the chain took outside a batch: read from the next tick on.
+    const auto before = pool->tip_height();
+    const auto next = header_on(prev, 1790000045u);
+    ASSERT_EQ(c2pool::dgb::ingest_linked(r.chain, *r.fork, c2pool::dgb::make_header_sample(next), u_of(genesis())),
+              LinkResult::APPENDED);
+    EXPECT_EQ(pool->tip_height(), before);
+    r.t += std::chrono::seconds(btc::coin::kCoinPoolTickSec);
+    pool->poll();
+    EXPECT_EQ(pool->tip_height(), r.chain.tip_height());
+    EXPECT_NE(pool->tip_height(), before);
+    sub->dispose();
+}
+
+// A transaction asked of a peer and delivered counts on that peer's row, with
+// its serialized bytes, witness included (DgbPoolCoin::tx_bytes; without it
+// the shared pool leaves the byte count at 0).
+TEST(DgbCoinPool, ADeliveredTxCountsItsBytesWitnessIncluded)
+{
+    Rig r;
+    r.offered = {ep("203.0.113.5")};
+    r.start(r.wiring(/*target=*/1));
+    FakePeer* p = r.peer("203.0.113.5:12024");
+    ASSERT_NE(p, nullptr);
+
+    MutableTransaction mtx;
+    mtx.version = 2;
+    mtx.locktime = 0;
+    dgb::coin::TxIn in;
+    in.prevout.hash = hash_of(77);
+    in.prevout.index = 1;
+    in.sequence = 0xfffffffe;
+    in.scriptWitness.stack = {std::vector<unsigned char>(72, 0x30),
+                              std::vector<unsigned char>(33, 0x02)};
+    mtx.vin.push_back(in);
+    dgb::coin::TxOut out;
+    out.value = 50'000;
+    out.scriptPubKey.m_data = std::vector<unsigned char>(22, 0x00);
+    mtx.vout.push_back(out);
+    const dgb::coin::Transaction tx(mtx);
+    ASSERT_TRUE(tx.HasWitness());
+    const size_t full = pack(dgb::coin::TX_WITH_WITNESS(mtx)).size();
+    const size_t base = pack(dgb::coin::TX_NO_WITNESS(mtx)).size();
+    ASSERT_GT(full, base);
+
+    ASSERT_TRUE(p->hooks.fetch(dgb::coin::DgbPoolCoin::txid(tx), /*is_block=*/false));
+    p->hooks.tx(tx);
+    r.pool->pool()->tick();   // the rows are published at a tick
+    const auto rows = r.pool->rows();
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].tx_delivered, 1u);
+    EXPECT_EQ(rows[0].tx_delivered_bytes, full) << "the witness bytes are not counted";
+    EXPECT_EQ(rows[0].tx_asks_in_flight, 0u);
     r.pool->stop();
 }

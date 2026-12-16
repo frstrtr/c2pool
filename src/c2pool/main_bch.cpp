@@ -43,6 +43,7 @@
 #include <impl/bch/coin/rpc.hpp>
 #include <impl/bch/coin/node.hpp>
 #include <impl/bch/pool_entrypoint.hpp>
+#include <impl/bch/found_block_ledger.hpp>   // found_blocks_db persistence + --import-found-blocks
 #include <btclibs/util/strencodings.h>   // ParseHexBytes (sharechain prefix)
 
 #include <core/core_util.hpp>
@@ -69,6 +70,7 @@
 #include <string>
 #include <vector>
 #include <core/sha256_init.hpp>
+#include <core/thread_stack_floor.hpp>  // core::ensure_thread_stack_floor (8 MiB thread stacks)
 
 #ifndef C2POOL_VERSION
 #define C2POOL_VERSION "dev"
@@ -100,6 +102,11 @@ void print_banner(const char* argv0)
         << "  --peer HOST:PORT          explicit BCHN coin-network peer to dial. No\n"
         << "                            default -- a public deploy must set this or\n"
         << "                            --coin-p2p-discover (never a hardcoded LAN IP).\n"
+        << "  --coin-p2p-exclusive      the coin peer pool dials only the --peer pin\n"
+        << "                            (default: the pin, kept connected outside the\n"
+        << "                            target, and up to 20 peers from the peer\n"
+        << "                            manager; a won block goes to all;\n"
+        << "                            --regtest: the pin only unless --coin-p2p-discover)\n"
         << "  --coin-p2p-discover       network-standalone discovery: reach the BCH\n"
         << "                            network via a scored, group-diverse CoinAddrMan\n"
         << "                            peer set bootstrapped from DNS/fixed/HTTP seeds\n"
@@ -112,6 +119,10 @@ void print_banner(const char* argv0)
         << "Pool / sharechain:\n"
         << "  --stratum [HOST:]PORT     bind the stratum miner endpoint (else disabled)\n"
         << "  --http [HOST:]PORT        bind the dashboard/HTTP endpoint (else disabled)\n"
+        << "  --external-ip ADDR        public IP or host name for /node_info and the\n"
+        << "                            dashboard stratum URL (settings key\n"
+        << "                            web.external_ip); default: looked up once at\n"
+        << "                            start (not with --regtest).\n"
         << "  --analytics-id ID         Google Analytics (GA4) measurement ID, G-XXXXXXXXXX;\n"
         << "                            off by default. Every HTML page --http serves then\n"
         << "                            shows a consent bar; only after a visitor accepts\n"
@@ -166,6 +177,21 @@ void print_banner(const char* argv0)
         << "  --rpc-conf PATH           external BCHN-RPC fallback creds (host:port+auth)\n"
         << "  --data-dir PATH           root all per-instance state here (default\n"
         << "                            ~/.c2pool); isolates co-located instances\n"
+        << "  --import-found-blocks FILE  restore the pool's found-block history\n"
+        << "                            (Recent Blocks, luck, effort) from FILE: another\n"
+        << "                            node's /recent_blocks JSON, or block hashes one\n"
+        << "                            per line. Repeatable or FILE,FILE; imported in\n"
+        << "                            order, e.g.\n"
+        << "                              curl http://NODE:WEBPORT/recent_blocks > blocks.json\n"
+        << "                              --import-found-blocks blocks.json\n"
+        << "                            Each block is validated against this node's own\n"
+        << "                            embedded BCH header chain once it is synced; rows\n"
+        << "                            already held only gain missing fields. Needs\n"
+        << "                            --http (the ledger is the dashboard's). The ledger\n"
+        << "                            is kept across restarts in\n"
+        << "                            <data-dir>/bitcoincash/found_blocks_db\n"
+        << "                            (bitcoincash_testnet, bitcoincash_testnet4,\n"
+        << "                            bitcoincash_regtest on the test networks).\n"
         << "Control-plane / config:\n"
         << "  --settings PATH           load an L1 settings file\n"
         << "  --dump-resolved-config    print the resolved launch config and exit\n"
@@ -739,6 +765,8 @@ int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
              const std::string& node_owner_address,
              bool coin_p2p_discover,
              uint32_t abla_backfill_kbps,
+             bool coin_p2p_exclusive,
+             const std::vector<std::string>& import_found_blocks,
              bool explorer_enabled)
 {
     bch::PoolConfig::is_testnet = testnet;
@@ -834,7 +862,8 @@ int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
                               stratum_addr, stratum_port, testnet || testnet4 || regtest, regtest,
                               http_addr, http_port, sharechain_addnodes.size(),
                               dev_donation, node_owner_fee, node_owner_address,
-                              coin_p2p_discover, abla_backfill_kbps, explorer_enabled);
+                              coin_p2p_discover, abla_backfill_kbps, coin_p2p_exclusive,
+                              import_found_blocks, explorer_enabled);
     } catch (const std::exception& e) {
         std::cout << "[pool] FATAL: " << e.what() << "\n";
         return 1;
@@ -846,6 +875,10 @@ int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
 
 int main(int argc, char** argv)
 {
+    // Thread stacks of at least 8 MiB, before any thread starts:
+    // core/thread_stack_floor.hpp (an unlimited RLIMIT_STACK soft limit
+    // otherwise gives every thread 2 MiB).
+    core::ensure_thread_stack_floor();
     // SHA-256 implementation (SSE4 / AVX2 / SHA-NI when the CPU has them),
     // self-tested, before any thread starts: core/sha256_init.hpp.
     core::init_sha256();
@@ -874,6 +907,7 @@ int main(int argc, char** argv)
     std::string host;
     uint16_t port = 8333;   // default coin P2P port (mainnet); --testnet/4/regtest + --peer override it
     bool coin_p2p_discover = false;   // --coin-p2p-discover: CoinAddrMan-backed network-standalone coin-peer discovery (no explicit --peer needed)
+    bool coin_p2p_exclusive = false;  // --coin-p2p-exclusive: the coin peer pool dials the --peer pin only
     bool explorer_enabled = true;     // --explorer (default on) / --no-explorer: /api/explorer, direct local requests only
     uint32_t max_seconds = 600;
     std::string settings_path;       // --settings PATH (M0b; empty => default probe)
@@ -895,7 +929,23 @@ int main(int argc, char** argv)
     // else-if chain with a trailing else, so an unknown flag is rejected with a
     // nonzero exit (matching LTC/BTC) instead of being silently ignored. Every
     // strcmp is a disjoint literal, so the known-flag behaviour is unchanged.
+    // --import-found-blocks FILE[,FILE...]: taken out of argv here, before
+    // the parse loop below (which skips the values taken). Every value is
+    // refused or canonicalized now, before anything starts
+    // (core::found_block_import::open_import_file): a value must not swallow
+    // the next option (--import-found-blocks --testnet would start a MAINNET
+    // node), and a missing / non-regular / over-cap file must not surface
+    // only after the header sync.
+    const bch::found_block_ledger::ImportFlags import_found_blocks =
+        bch::found_block_ledger::take_import_flags(argc, argv);
+    if (!import_found_blocks.error.empty()) {
+        std::cerr << "error: " << import_found_blocks.error << "\n";
+        return 1;
+    }
+
     for (int i = 1; i < argc; ++i) {
+        if (import_found_blocks.is_value(i))
+            continue;   // an --import-found-blocks value (the pass above)
         if (std::strcmp(argv[i], "--version") == 0) {
             // tls=: the TLS stratum listener is built in (on) or not.
             std::cout << "c2pool-bch " << C2POOL_VERSION
@@ -924,6 +974,7 @@ int main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--with-peer-verify") == 0) want_with_peer_verify = true;
         else if (std::strcmp(argv[i], "--pool") == 0)     want_pool = true;
         else if (std::strcmp(argv[i], "--coin-p2p-discover") == 0) coin_p2p_discover = true;
+        else if (std::strcmp(argv[i], "--coin-p2p-exclusive") == 0) coin_p2p_exclusive = true;
         else if (std::strcmp(argv[i], "--explorer") == 0)    explorer_enabled = true;
         else if (std::strcmp(argv[i], "--no-explorer") == 0) explorer_enabled = false;
         else if (std::strcmp(argv[i], "--regtest") == 0)  { regtest = true; testnet = true; port = 18444; }
@@ -950,6 +1001,9 @@ int main(int argc, char** argv)
             } else {
                 http_port = static_cast<uint16_t>(std::stoul(hp));
             }
+        }
+        else if (std::strcmp(argv[i], "--external-ip") == 0 && i + 1 < argc) {
+            core::external_ip_setting() = argv[++i];   // web.external_ip
         }
         else if (std::strcmp(argv[i], "--analytics-id") == 0 && i + 1 < argc) {
             if (!core::parse_analytics_id(argv[++i], core::analytics_id_setting())) {
@@ -1044,6 +1098,10 @@ int main(int argc, char** argv)
             node_owner_fee = std::atof(argv[++i]);  // node-owner fee percent (default 0 = off)
         else if (std::strcmp(argv[i], "--node-owner-address") == 0 && i + 1 < argc)
             node_owner_address = argv[++i];         // node-owner fee destination address
+        else if (std::strcmp(argv[i], "--import-found-blocks") == 0) {
+            // Taken, checked and canonicalized by the pass before this loop
+            // (its value is skipped above).
+        }
         else {
             std::cerr << "unknown argument: " << argv[i] << "\n";
             return 1;
@@ -1086,6 +1144,8 @@ int main(int argc, char** argv)
         // web.explorer: --explorer / --no-explorer.
         if (rc.file_set("web.explorer"))
             explorer_enabled = rc.get_tri("web.explorer") != cs::TriBool::False;
+        if (rc.file_set("web.external_ip"))   // --external-ip
+            core::external_ip_setting() = rc.get_string("web.external_ip").value_or(core::external_ip_setting());
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
             core::apply_analytics_id_setting("web.analytics_id", rc.get_string("web.analytics_id").value_or(""),
                                              core::analytics_id_setting());
@@ -1117,6 +1177,7 @@ int main(int argc, char** argv)
             }
         }
         if (rc.file_set("coin_p2p.discover") && rc.get_string("coin_p2p.discover").value_or("") == "true") coin_p2p_discover = true;
+        if (rc.file_set("coin_p2p.exclusive") && rc.get_string("coin_p2p.exclusive").value_or("") == "true") coin_p2p_exclusive = true;
         if (rc.file_set("embedded.anchor")) anchor_height = static_cast<uint32_t>(rc.get_i64("embedded.anchor").value_or(anchor_height));
         if (rc.file_set("embedded.abla_backfill_kbps"))
             abla_backfill_kbps = clamp_backfill_kbps(
@@ -1147,9 +1208,33 @@ int main(int argc, char** argv)
     // returned (the golden gate + help paths must still exit 0 with no --peer).
     // --pool accepts discovery; the single-peer --ibd / --with-peer-verify
     // harnesses require an explicit --peer (discovery does not apply there).
+    // --coin-p2p-exclusive (the coin peer pool dials the pin only) needs --peer.
     if (want_pool && host.empty() && !coin_p2p_discover) {
         std::cerr << "error: no coin peer configured: pass --peer HOST:PORT or --coin-p2p-discover\n";
         return 1;
+    }
+    if (want_pool && coin_p2p_exclusive && (host.empty() || port == 0)) {
+        std::cerr << "error: --coin-p2p-exclusive needs an explicit --peer HOST:PORT\n";
+        return 1;
+    }
+    if (want_pool && coin_p2p_exclusive && coin_p2p_discover) {
+        std::cerr << "error: --coin-p2p-exclusive (the --peer pin only) and --coin-p2p-discover"
+                     " exclude each other\n";
+        return 1;
+    }
+    // A pin must be a dialable address: 0.0.0.0:0 means no pin; an
+    // unspecified address with a port is refused.
+    if (port != 0 && !host.empty()) {
+        boost::system::error_code aec;
+        std::string h = host;
+        if (h.size() > 2 && h.front() == '[' && h.back() == ']')
+            h = h.substr(1, h.size() - 2);
+        const auto a = boost::asio::ip::make_address(h, aec);
+        if (!aec && a.is_unspecified()) {
+            std::cerr << "error: --peer " << host << ":" << port
+                      << " is not a dialable address (0.0.0.0:0 = no pin)\n";
+            return 1;
+        }
     }
     if ((want_ibd || want_with_peer_verify) && host.empty()) {
         std::cerr << "error: --ibd/--with-peer-verify require an explicit --peer HOST:PORT\n";
@@ -1176,7 +1261,7 @@ int main(int argc, char** argv)
         return run_pool(host, port, testnet, testnet4, regtest, anchor_height, stratum_addr, stratum_port, rpc_conf,
                         http_addr, http_port, sharechain_addnodes,
                         dev_donation, node_owner_fee, node_owner_address, coin_p2p_discover,
-                        abla_backfill_kbps, explorer_enabled);
+                        abla_backfill_kbps, coin_p2p_exclusive, import_found_blocks.paths, explorer_enabled);
 
     if (want_with_peer_verify)
         return run_with_peer_verify(host, port, testnet, max_seconds);

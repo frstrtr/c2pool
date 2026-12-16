@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <cmath>       // gate #133 KATs: independent dashd CFeeRate::GetFee ceil reference
 #include <cstdint>
+#include <random>
 #include <set>
 #include <vector>
 
@@ -2275,4 +2276,406 @@ TEST(DashMempool, FeeFoldLiveOnChainSpentInputNotPricedNotSelected)
         << "a double-spend of an already-confirmed pre-window coin is NOT "
            "selected — dashd's tip cache would refuse the same input";
     EXPECT_EQ(total_fees, 0u);
+}
+
+// ── Pool limits (Dash Core parity) ───────────────────────────────────────────
+//
+// Entry cap (FIFO by time added), tx-size (MAX_STANDARD_TX_SIZE, >=),
+// bad-txns-in-belowout, the unknown-input class (TxOrphanage limits: 10 MB,
+// random eviction, 20 min expiry swept in 5 min batches), the compact-block
+// extra ring (100 txs), and the gauges that report them.
+
+namespace {
+
+// A 1-in/1-out spend of mint_hash(seed):0 whose serialized size is exactly
+// `target` bytes (the output script is padded with OP_0).
+MutableTransaction spend_of_size(uint32_t seed, int64_t out, size_t target) {
+    auto tx = make_spend(mint_hash(seed), 0, out, seed);
+    size_t pad = 0;
+    for (int i = 0; i < 4; ++i) {
+        tx.vout[0].scriptPubKey.m_data.assign(pad, 0x00);
+        const size_t got = ::pack(tx).get_span().size();
+        if (got == target) return tx;
+        pad = pad + target - got;   // the varint length may grow by 2 once
+    }
+    tx.vout[0].scriptPubKey.m_data.assign(pad, 0x00);
+    EXPECT_EQ(::pack(tx).get_span().size(), target);
+    return tx;
+}
+
+size_t ser_size(const MutableTransaction& tx) { return ::pack(tx).get_span().size(); }
+
+} // namespace
+
+TEST(DashMempoolLimits, EntryCapEvictsTheOldestAndCounts)
+{
+    static_assert(Mempool::DEFAULT_MAX_ENTRIES == 200000,
+                  "the entry cap default is 200,000");
+    int64_t now = 1'700'000'000;
+    Mempool mp;
+    mp.set_clock_for_test([&] { return now; });
+    mp.set_max_entries(8);
+    std::vector<uint256> ids;
+    for (uint32_t i = 0; i < 8; ++i, ++now) {
+        auto tx = make_empty(0x7a000000u + i);
+        ids.push_back(dash_txid(tx));
+        ASSERT_TRUE(mp.add_tx(tx));
+    }
+    EXPECT_EQ(mp.limit_stats().count_cap_evicted, 0u);
+    ASSERT_TRUE(mp.add_tx(make_empty(0x7a0000ffu)));
+    EXPECT_EQ(mp.size(), 8u);
+    EXPECT_FALSE(mp.contains(ids[0])) << "the oldest entry makes room";
+    EXPECT_TRUE(mp.contains(ids[1]));
+    EXPECT_EQ(mp.limit_stats().count_cap_evicted, 1u);
+    EXPECT_EQ(mp.limit_stats().max_entries, 8u);
+}
+
+TEST(DashMempoolLimits, TxSizeRefusedAtOneHundredThousandBytes)
+{
+    Mempool mp;
+    const auto under = spend_of_size(0x7b01, 1'000, 99'999);
+    const auto at = spend_of_size(0x7b02, 1'000, 100'000);
+    ASSERT_EQ(ser_size(under), 99'999u);
+    ASSERT_EQ(ser_size(at), 100'000u);
+    EXPECT_TRUE(mp.add_tx(under));
+    EXPECT_FALSE(mp.add_tx(at)) << "Dash Core tx-size: size >= 100000 is refused";
+    EXPECT_FALSE(mp.contains(dash_txid(at)));
+    EXPECT_FALSE(mp.add_dstx(spend_of_size(0x7b03, 1'000, 100'000)))
+        << "the DSTX intake applies the same size rule";
+    EXPECT_EQ(mp.limit_stats().refused_tx_size, 2u);
+    EXPECT_TRUE(mp.extra_txn_snapshot().empty())
+        << "a tx at or over the size bound is not kept in the extra ring";
+}
+
+TEST(DashMempoolLimits, InputsBelowOutputsRefusedOnRelay)
+{
+    UTXOViewCache utxo(nullptr);
+    Mempool mp; mp.set_utxo(&utxo);
+    const uint256 prev = mint_hash(0x7c01);
+    utxo.add_coin(Outpoint(prev, 0), Coin(1'000, {}, 1, false));
+    const auto tx = make_spend(prev, 0, 5'000, 0x7c01);
+    EXPECT_FALSE(mp.add_tx(tx));
+    EXPECT_FALSE(mp.contains(dash_txid(tx)));
+    EXPECT_EQ(mp.limit_stats().refused_in_belowout, 1u);
+    ASSERT_EQ(mp.extra_txn_snapshot().size(), 1u);
+    EXPECT_EQ(mp.extra_txn_snapshot()[0].first, dash_txid(tx));
+}
+
+TEST(DashMempoolLimits, UnknownInputClassJoinsAndLeavesOnResolve)
+{
+    UTXOViewCache utxo(nullptr);
+    Mempool mp; mp.set_utxo(&utxo);
+    const auto a = make_spend(mint_hash(0x7d01), 0, 9'000, 0x7d01);
+    const auto b = make_spend(mint_hash(0x7d02), 0, 9'000, 0x7d02);
+    const auto c = make_spend(mint_hash(0x7d03), 0, 9'000, 0x7d03);
+    for (const auto& tx : {a, b, c}) ASSERT_TRUE(mp.add_tx(tx));
+    EXPECT_EQ(mp.limit_stats().unknown_entries, 3u);
+    EXPECT_EQ(mp.limit_stats().unknown_bytes, 3 * ser_size(a));
+    EXPECT_EQ(mp.extra_txn_snapshot().size(), 3u)
+        << "an unknown-input tx goes to the extra ring too";
+
+    EXPECT_TRUE(mp.unknown_class_consistent_for_test());
+
+    // Removing the first member moves the last into its slot.
+    mp.remove_tx(dash_txid(a));
+    EXPECT_EQ(mp.limit_stats().unknown_entries, 2u);
+    EXPECT_TRUE(mp.in_unknown_class(dash_txid(c)));
+    EXPECT_TRUE(mp.unknown_class_consistent_for_test());
+
+    // b's input appears: b is priced and leaves the class.
+    utxo.add_coin(Outpoint(mint_hash(0x7d02), 0), Coin(10'000, {}, 2, false));
+    EXPECT_EQ(mp.recompute_unknown_fees(&utxo), 1);
+    EXPECT_FALSE(mp.in_unknown_class(dash_txid(b)));
+    EXPECT_EQ(mp.get_entry(dash_txid(b))->fee, 1'000u);
+    EXPECT_TRUE(mp.in_unknown_class(dash_txid(c)));
+    EXPECT_EQ(mp.limit_stats().unknown_entries, 1u);
+    EXPECT_EQ(mp.limit_stats().unknown_bytes, ser_size(c));
+    EXPECT_TRUE(mp.unknown_class_consistent_for_test());
+
+    // c's input appears worth less than its output: c leaves the pool.
+    utxo.add_coin(Outpoint(mint_hash(0x7d03), 0), Coin(1'000, {}, 2, false));
+    EXPECT_EQ(mp.recompute_unknown_fees(&utxo), 0);
+    EXPECT_FALSE(mp.contains(dash_txid(c)));
+    EXPECT_EQ(mp.limit_stats().unknown_entries, 0u);
+    EXPECT_EQ(mp.limit_stats().unknown_bytes, 0u);
+    EXPECT_EQ(mp.limit_stats().refused_in_belowout, 1u);
+    EXPECT_TRUE(mp.unknown_class_consistent_for_test());
+}
+
+TEST(DashMempoolLimits, NoViewIsNotTheUnknownInputClass)
+{
+    Mempool mp;   // no UTXO view: nothing can be said about the inputs
+    ASSERT_TRUE(mp.add_tx(make_spend(mint_hash(0x7e01), 0, 9'000, 0x7e01)));
+    EXPECT_EQ(mp.limit_stats().unknown_entries, 0u);
+    EXPECT_TRUE(mp.extra_txn_snapshot().empty());
+}
+
+TEST(DashMempoolLimits, UnknownInputClassExpiresInSweepBatches)
+{
+    int64_t now = 1'700'000'000;
+    const int64_t t0 = now;
+    UTXOViewCache utxo(nullptr);
+    Mempool mp; mp.set_utxo(&utxo);
+    mp.set_clock_for_test([&] { return now; });
+    const auto a = make_spend(mint_hash(0x7f01), 0, 9'000, 0x7f01);
+    const auto b = make_spend(mint_hash(0x7f02), 0, 9'000, 0x7f02);
+    ASSERT_TRUE(mp.add_tx(a));            // t0: a expires at t0+1200
+    now = t0 + 100;
+    ASSERT_TRUE(mp.add_tx(b));            // b expires at t0+1300
+
+    now = t0 + 1199;
+    mp.maintain_unknown_class();
+    EXPECT_TRUE(mp.contains(dash_txid(a)));
+    now = t0 + 1200;
+    mp.maintain_unknown_class();
+    EXPECT_FALSE(mp.contains(dash_txid(a))) << "20 min after it was added";
+    EXPECT_TRUE(mp.contains(dash_txid(b)));
+    // The next sweep is due 5 min after the next member expires (t0+1600).
+    now = t0 + 1300;
+    mp.maintain_unknown_class();
+    EXPECT_TRUE(mp.contains(dash_txid(b))) << "expiry is swept in batches";
+    now = t0 + 1600;
+    mp.maintain_unknown_class();
+    EXPECT_FALSE(mp.contains(dash_txid(b)));
+    EXPECT_EQ(mp.limit_stats().unknown_expired, 2u);
+    EXPECT_EQ(mp.limit_stats().expired_ids_held, 2u);
+
+    // A block that carries an expired tx counts it once.
+    dash::coin::BlockType blk;
+    blk.m_txs = {make_empty(0x7f0000ffu), a};
+    mp.remove_for_block(blk);
+    EXPECT_EQ(mp.limit_stats().expired_then_mined, 1u);
+    EXPECT_EQ(mp.limit_stats().expired_ids_held, 1u);
+    mp.remove_for_block(blk);
+    EXPECT_EQ(mp.limit_stats().expired_then_mined, 1u);
+}
+
+TEST(DashMempoolLimits, UnknownInputClassEvictsAtRandomOverTenMegabytes)
+{
+    // 102 x 99,000 B = 10,098,000 B > 10,000,000 B: one member goes.
+    std::vector<MutableTransaction> txs;
+    std::vector<uint256> ids;
+    for (uint32_t i = 0; i < 102; ++i) {
+        txs.push_back(spend_of_size(0x800000u + i, 1'000, 99'000));
+        ids.push_back(dash_txid(txs.back()));
+    }
+    std::set<size_t> picked;
+    for (uint64_t seed = 1; seed <= 6; ++seed) {
+        UTXOViewCache utxo(nullptr);
+        Mempool mp; mp.set_utxo(&utxo);
+        mp.seed_rng_for_test(seed);
+        for (const auto& tx : txs) mp.add_tx(tx);
+        const auto st = mp.limit_stats();
+        EXPECT_LE(st.unknown_bytes, Mempool::UNKNOWN_INPUTS_MAX_BYTES);
+        EXPECT_EQ(st.unknown_evicted, 1u);
+        EXPECT_EQ(st.unknown_entries, 101u);
+        EXPECT_EQ(mp.size(), 101u);
+        size_t gone = 0;
+        for (size_t i = 0; i < ids.size(); ++i)
+            if (!mp.contains(ids[i])) { ++gone; picked.insert(i); }
+        EXPECT_EQ(gone, 1u) << "seed " << seed;
+        EXPECT_TRUE(mp.unknown_class_consistent_for_test()) << "seed " << seed;
+    }
+    // Random, not by age: six seeds do not all pick the same member.
+    EXPECT_GT(picked.size(), 1u);
+}
+
+TEST(DashMempoolLimits, ForcedDstxLeavesTheClassWhenPriced)
+{
+    UTXOViewCache utxo(nullptr);
+    Mempool mp; mp.set_utxo(&utxo);
+    const auto tx = make_spend(mint_hash(0x8101), 0, 9'000, 0x8101);
+    ASSERT_TRUE(mp.add_dstx(tx));
+    auto e = mp.get_entry(dash_txid(tx));
+    ASSERT_TRUE(e.has_value());
+    EXPECT_TRUE(e->fee_known);
+    EXPECT_EQ(e->fee, 0u);
+    EXPECT_TRUE(mp.in_unknown_class(dash_txid(tx)));
+
+    // Still unknown at recompute: keeps its fee-0 admission.
+    EXPECT_EQ(mp.recompute_unknown_fees(&utxo), 0);
+    EXPECT_TRUE(mp.in_unknown_class(dash_txid(tx)));
+    EXPECT_TRUE(mp.get_entry(dash_txid(tx))->fee_known);
+
+    utxo.add_coin(Outpoint(mint_hash(0x8101), 0), Coin(10'000, {}, 2, false));
+    EXPECT_EQ(mp.recompute_unknown_fees(&utxo), 1);
+    EXPECT_FALSE(mp.in_unknown_class(dash_txid(tx)));
+    e = mp.get_entry(dash_txid(tx));
+    EXPECT_EQ(e->fee, 1'000u);
+    EXPECT_TRUE(e->fee_fold_proven);
+    auto [sel, fees] = mp.get_sorted_txs_with_fees(1u << 20);
+    ASSERT_EQ(sel.size(), 1u);
+    EXPECT_EQ(fees, 1'000u);
+}
+
+TEST(DashMempoolLimits, ExtraRingHoldsTheLastHundred)
+{
+    UTXOViewCache utxo(nullptr);
+    Mempool mp; mp.set_utxo(&utxo);
+    std::vector<uint256> ids;
+    for (uint32_t i = 0; i < 105; ++i) {
+        auto tx = make_spend(mint_hash(0x820000u + i), 0, 9'000, 0x820000u + i);
+        ids.push_back(dash_txid(tx));
+        ASSERT_TRUE(mp.add_tx(tx));
+    }
+    const auto ring = mp.extra_txn_snapshot();
+    ASSERT_EQ(ring.size(), Mempool::EXTRA_TXN_RING);
+    EXPECT_EQ(ring.front().first, ids[5]);
+    EXPECT_EQ(ring.back().first, ids[104]);
+    // A pool duplicate is not added again.
+    EXPECT_FALSE(mp.add_tx(make_spend(mint_hash(0x820000u + 104), 0, 9'000, 0x820000u + 104)));
+    EXPECT_EQ(mp.extra_txn_snapshot().back().first, ids[104]);
+    EXPECT_EQ(mp.extra_txn_snapshot().front().first, ids[5]);
+}
+
+TEST(DashMempoolLimits, StatsLineAndClear)
+{
+    UTXOViewCache utxo(nullptr);
+    Mempool mp; mp.set_utxo(&utxo);
+    ASSERT_TRUE(mp.add_tx(make_spend(mint_hash(0x8301), 0, 9'000, 0x8301)));
+    const std::string line = mp.limit_stats_line();
+    for (const char* f : {"entries=1/200000", "unknown_inputs=1/", "unknown_expired=0",
+                          "unknown_evicted=0", "count_cap_evicted=0",
+                          "refused(tx_size/in_belowout)=0/0", "cmpct_extra_hits=0",
+                          "extra_ring=1", "expired_then_mined=0"})
+        EXPECT_NE(line.find(f), std::string::npos) << f << " in " << line;
+    mp.clear();
+    EXPECT_EQ(mp.limit_stats().unknown_entries, 0u);
+    EXPECT_EQ(mp.limit_stats().unknown_bytes, 0u);
+    ASSERT_TRUE(mp.add_tx(make_spend(mint_hash(0x8302), 0, 9'000, 0x8302)));
+    EXPECT_EQ(mp.limit_stats().unknown_entries, 1u);
+}
+
+namespace {
+
+// Σ base_size over the pool's own entry list.
+size_t summed_bytes(const Mempool& mp) {
+    size_t sum = 0;
+    for (const auto& e : mp.get_summary().entries) sum += e.base_size;
+    return sum;
+}
+
+} // namespace
+
+TEST(DashMempoolLimits, ByteSumMatchesTheEntriesThroughEveryPath)
+{
+    UTXOViewCache utxo(nullptr);
+    Mempool mp(/*max_bytes=*/40'000);
+    mp.set_utxo(&utxo);
+    mp.set_max_entries(64);
+    std::mt19937 rng(11);
+    std::vector<uint256> ids;
+    for (uint32_t step = 0; step < 600; ++step) {
+        const uint32_t op = rng() % 10;
+        const uint32_t seed = 0x900000u + step;
+        if (op < 5) {                          // priced add (may evict)
+            utxo.add_coin(Outpoint(mint_hash(seed), 0), Coin(100'000, {}, 1, false));
+            auto tx = make_spend_padded(mint_hash(seed), 0, 90'000, seed, rng() % 900);
+            if (mp.add_tx(tx)) ids.push_back(dash_txid(tx));
+        } else if (op < 7) {                   // unknown-input add (class)
+            auto tx = make_spend_padded(mint_hash(seed), 0, 90'000, seed, rng() % 900);
+            if (mp.add_tx(tx)) ids.push_back(dash_txid(tx));
+        } else if (op < 8 && !ids.empty()) {   // remove
+            mp.remove_tx(ids[rng() % ids.size()]);
+        } else if (op < 9 && !ids.empty()) {   // a block carries one
+            dash::coin::BlockType blk;
+            blk.m_txs = {make_empty(0x9f000000u + step)};
+            if (auto e = mp.get_entry(ids[rng() % ids.size()])) blk.m_txs.push_back(e->tx);
+            mp.remove_for_block(blk);
+        } else if (step % 150 == 149) {
+            mp.clear();
+        }
+        ASSERT_EQ(mp.byte_size(), summed_bytes(mp)) << "step " << step;
+        ASSERT_LE(mp.size(), 64u) << "step " << step;
+        ASSERT_TRUE(mp.unknown_class_consistent_for_test()) << "step " << step;
+    }
+    mp.clear();
+    EXPECT_EQ(mp.byte_size(), 0u);
+}
+
+TEST(DashMempoolLimits, EntryCapNeverExceededOneByOne)
+{
+    Mempool mp;
+    mp.set_max_entries(3);
+    for (uint32_t i = 0; i < 4; ++i) ASSERT_TRUE(mp.add_tx(make_empty(0x7a100000u + i)));
+    EXPECT_EQ(mp.size(), 3u) << "the 4th entry evicts one; the cap is never exceeded";
+    EXPECT_EQ(mp.limit_stats().count_cap_evicted, 1u);
+}
+
+TEST(DashMempoolLimits, ClassEvictionNeverTakesAPricedEntry)
+{
+    UTXOViewCache utxo(nullptr);
+    Mempool mp; mp.set_utxo(&utxo);
+    std::vector<uint256> priced;
+    for (uint32_t i = 0; i < 3; ++i) {
+        utxo.add_coin(Outpoint(mint_hash(0x840000u + i), 0), Coin(100'000, {}, 1, false));
+        auto tx = make_spend(mint_hash(0x840000u + i), 0, 90'000, 0x840000u + i);
+        ASSERT_TRUE(mp.add_tx(tx));
+        priced.push_back(dash_txid(tx));
+    }
+    for (uint32_t i = 0; i < 102; ++i)
+        mp.add_tx(spend_of_size(0x850000u + i, 1'000, 99'000));
+    EXPECT_EQ(mp.limit_stats().unknown_evicted, 1u);
+    for (const auto& id : priced) EXPECT_TRUE(mp.contains(id));
+}
+
+TEST(DashMempoolLimits, ParentArrivalPricesTheChildAndItLeavesTheClass)
+{
+    UTXOViewCache utxo(nullptr);
+    Mempool mp; mp.set_utxo(&utxo);
+    utxo.add_coin(Outpoint(mint_hash(0x8601), 0), Coin(100'000, {}, 1, false));
+    const auto parent = make_spend(mint_hash(0x8601), 0, 95'000, 0x8601);
+    const auto child = make_spend(dash_txid(parent), 0, 94'000, 0x8602);
+    ASSERT_TRUE(mp.add_tx(child));          // parent not seen yet
+    EXPECT_TRUE(mp.in_unknown_class(dash_txid(child)));
+    ASSERT_TRUE(mp.add_tx(parent));         // parent arrives
+    EXPECT_EQ(mp.recompute_unknown_fees(&utxo), 1);
+    EXPECT_FALSE(mp.in_unknown_class(dash_txid(child)));
+    EXPECT_EQ(mp.get_entry(dash_txid(child))->fee, 1'000u);
+    EXPECT_EQ(mp.limit_stats().unknown_entries, 0u);
+}
+
+TEST(DashMempoolLimits, RefusedUnderTheSizeBoundIsKeptInTheRing)
+{
+    UTXOViewCache utxo(nullptr);
+    Mempool mp; mp.set_utxo(&utxo);
+    auto tx = spend_of_size(0x8701, 5'000, 99'999);   // input 1,000 < output 5,000
+    utxo.add_coin(Outpoint(mint_hash(0x8701), 0), Coin(1'000, {}, 1, false));
+    ASSERT_EQ(ser_size(tx), 99'999u);
+    EXPECT_FALSE(mp.add_tx(tx));
+    EXPECT_EQ(mp.limit_stats().refused_in_belowout, 1u);
+    ASSERT_EQ(mp.extra_txn_snapshot().size(), 1u);
+    EXPECT_EQ(mp.extra_txn_snapshot()[0].first, dash_txid(tx));
+}
+
+// A relayed tx refused by the min relay fee or by the dust rule is kept for
+// compact block reconstruction like every other refused relayed tx, and both
+// refusals are counted in the pool gauges.
+TEST(DashMempoolLimits, MinRelayFeeAndDustRefusalsAreKeptInTheRingAndCounted)
+{
+    UTXOViewCache utxo(nullptr);
+    Mempool mp; mp.set_utxo(&utxo);
+    mp.set_min_relay_tx_fee(Mempool::DEFAULT_MIN_RELAY_TX_FEE);
+    mp.set_dust_relay_fee(Mempool::DUST_RELAY_TX_FEE);
+
+    // Priced at 10 duff for ~60 bytes: below 1000 duff/kB.
+    utxo.add_coin(Outpoint(mint_hash(0x8711), 0), Coin(10'000, {}, 1, false));
+    const auto cheap = make_spend(mint_hash(0x8711), 0, 9'990, 0x8711);
+    EXPECT_FALSE(mp.add_tx(cheap));
+    // One output of 1 duff, below its dust threshold; its input is unknown,
+    // and the dust rule is checked before any input is read.
+    const auto dust = make_spend(mint_hash(0x8712), 0, 1, 0x8712);
+    EXPECT_FALSE(mp.add_tx(dust));
+    EXPECT_EQ(mp.size(), 0u);
+
+    const auto s = mp.limit_stats();
+    EXPECT_EQ(s.refused_min_fee, 1u);
+    EXPECT_EQ(s.refused_dust, 1u);
+    const auto ring = mp.extra_txn_snapshot();
+    ASSERT_EQ(ring.size(), 2u);
+    EXPECT_EQ(ring[0].first, dash_txid(cheap));
+    EXPECT_EQ(ring[1].first, dash_txid(dust));
+    const std::string line = mp.limit_stats_line();
+    EXPECT_NE(line.find("refused_min_fee=1"), std::string::npos) << line;
+    EXPECT_NE(line.find("refused_dust=1"), std::string::npos) << line;
 }

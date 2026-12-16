@@ -21,6 +21,7 @@
 #include "share_chain.hpp"
 #include "share_tracker.hpp"
 #include "share_precheck.hpp"        // #1828 per-message caps on incoming shares
+#include "unadopted_shares.hpp"      // frees received shares dropped before adoption
 #include "peer_misbehaviour.hpp"     // #1829 graded misbehaviour score + IP ban
 #include "peer.hpp"
 #include "min_protocol_gate.hpp"
@@ -127,7 +128,28 @@ protected:
     // Store a tx a peer sent in a remember_tx body, charged `charge` bytes.
     void learn_peer_tx(const uint256& hash, const coin::Transaction& tx, std::size_t charge);
     // True while a connected peer remembers `hash` or a retained template lists it.
-    bool tx_held_by_peer_or_template(const uint256& hash) const;
+    bool tx_held_by_peer_or_template(const uint256& hash) const
+    {
+        for (const auto& set : m_recent_template_tx_sets)
+            if (set.count(hash))
+                return true;
+        for (const auto& [addr, p] : m_connections)
+            if (p && p->m_remembered_txs.count(hash))
+                return true;
+        return false;
+    }
+    // Bring m_peer_known_txs back within MAX_PEER_KNOWN_TXS_BYTES: drop the
+    // oldest peer-learned entries that no connected peer remembers and no
+    // retained template lists (#1948). IO thread only. Runs on every
+    // learn_peer_tx, in the clean cycle's IO phase, and after every peer
+    // removal (error / close_connection), so entries a departed peer held
+    // leave without waiting for the next remember_tx. INLINE: the error() and
+    // close_connection() overrides call it and must stay link-free.
+    void shrink_peer_known_txs()
+    {
+        m_peer_known_txs.evict_to_cap(m_known_txs, MAX_PEER_KNOWN_TXS_BYTES,
+                                      [this](const uint256& h) { return tx_held_by_peer_or_template(h); });
+    }
 
     // Embedded coin-state (S8 embedded_gbt live-wire capstone). The node-held
     // bundle build_embedded_workdata() consumes (MN list + mempool + tip
@@ -338,6 +360,10 @@ protected:
         NetService addr;
     };
     std::vector<PendingShareBatch> m_pending_adds;
+    // Received shares freed without adoption on the two drop paths: a batch
+    // dropped at the MAX_PENDING_ADDS cap and a sharereply with no pending
+    // request (unadopted_shares.hpp).
+    std::atomic<uint64_t> m_unadopted_shares_freed{0};
     // Deferred mint drain hook (set_deferred_mint_drain). IO-thread-only.
     std::function<void()> m_deferred_mint_drain;
 
@@ -519,19 +545,79 @@ protected:
     // start_outbound_connections() (both node.cpp) drain the queue into
     // download_shares — the oracle p2p.py handle_version →
     // node.handle_share_hashes join trigger, one hop later.
-    // TODO(dash-async, follow-up): bound this queue with a drop-oldest cap
-    // (mirror MAX_PENDING_ADDS). Today the busy-download path in
-    // download_shares re-enqueues continuations here when the tracker lock is
-    // held, so a sustained think()-busy window could grow it; a cap keeps it
-    // bounded like m_pending_adds. Not a crash risk (drained every 2s).
-    std::vector<std::pair<std::weak_ptr<peer_t>, uint256>> m_peer_best_adverts;
+    //
+    // Keyed by share hash: any number of peers naming one share make one
+    // entry. Each entry holds the peer it waits on and an age (seq; the lowest
+    // is the oldest). The queue also holds the checks parked because the
+    // tracker was busy: a backfill step whose chain read found it busy, and a
+    // request whose stops build found it busy (park_best_advert,
+    // request_or_park). At most kPeerBestAdvertCap entries. IO thread only.
+    struct ParkedAdvert {
+        std::weak_ptr<peer_t> peer;
+        uint64_t seq = 0;
+    };
+    std::map<uint256, ParkedAdvert> m_peer_best_adverts;
+    uint64_t m_peer_best_advert_seq = 0;
+    static constexpr std::size_t kPeerBestAdvertCap = 256;
+    // Checks parked because the tracker was busy, and drains that found it
+    // busy (each counts); entries the cap dropped (the oldest live one); and
+    // entries dropped because their peer had gone.
+    uint64_t m_advert_busy_deferrals = 0;
+    uint64_t m_advert_cap_dropped = 0;
+    uint64_t m_advert_peer_gone = 0;
+
+    /// Parks `hash`, named by `peer`, for the next drain. One entry per hash.
+    /// A peer naming a parked hash again takes the entry over only when the
+    /// peer it waited on has gone, so a later namer leaving does not end a
+    /// check that an earlier, still connected namer is waiting on. Age: seq 0
+    /// is a new naming, which makes the entry the newest (a share that peers
+    /// keep naming stays young); a re-park from the drain passes the entry's
+    /// seq and keeps its age. At kPeerBestAdvertCap entries, room comes first
+    /// from entries whose peer has gone (m_advert_peer_gone), and only then
+    /// from the oldest live entry (m_advert_cap_dropped); the new share is
+    /// never the one turned away. Inline: handle_version calls it and must
+    /// stay link-free. IO thread.
+    void park_best_advert(const uint256& hash, std::weak_ptr<peer_t> peer, uint64_t seq = 0)
+    {
+        auto it = m_peer_best_adverts.find(hash);
+        if (it == m_peer_best_adverts.end()) {
+            const bool full = m_peer_best_adverts.size() >= kPeerBestAdvertCap;
+            if (full) {
+                for (auto e = m_peer_best_adverts.begin(); e != m_peer_best_adverts.end(); ) {
+                    if (e->second.peer.expired()) {
+                        e = m_peer_best_adverts.erase(e);
+                        ++m_advert_peer_gone;
+                    } else {
+                        ++e;
+                    }
+                }
+            }
+            if (full && m_peer_best_adverts.size() >= kPeerBestAdvertCap) {
+                auto oldest = m_peer_best_adverts.begin();
+                for (auto e = std::next(oldest); e != m_peer_best_adverts.end(); ++e)
+                    if (e->second.seq < oldest->second.seq)
+                        oldest = e;
+                m_peer_best_adverts.erase(oldest);
+                if (++m_advert_cap_dropped % 100 == 1)
+                    LOG_WARNING << "[Pool] best-share check dropped at the cap of "
+                                << kPeerBestAdvertCap << " (oldest first): dropped="
+                                << m_advert_cap_dropped;
+            }
+            it = m_peer_best_adverts.emplace(hash, ParkedAdvert{}).first;
+            it->second.peer = std::move(peer);
+        } else if (it->second.peer.expired()) {
+            it->second.peer = std::move(peer);
+        }
+        it->second.seq = seq ? seq : ++m_peer_best_advert_seq;
+    }
 
     // ── Peer-count mirror ───────────────────────────────────────────────
     // m_peers (pool/node.hpp base) is IO-thread-owned and has no lock; the
     // best-share election needs only "any peers?" and is reachable from the
     // WebServer HTTP thread + the compute thread (via best_share_hash), so
     // it reads this atomic mirror instead of touching the map. Updated at
-    // the two mutation sites (handle_version insert, error() erase).
+    // the two mutation sites (handle_version insert, erase_peer_nonce_entries
+    // from error() and close_connection()).
     std::atomic<size_t> m_peer_count{0};
 
     // ── Outbound dialing (btc/ltc start_outbound_connections port) ──────
@@ -877,12 +963,17 @@ public:
     // from m_peers (without this, reconnects are rejected as false
     // duplicates), and clear the outbound tracking. INLINE (vtable bodies must
     // stay link-free for the rig-free KAT targets).
-    using base_t::error;   // keep the error_code overload visible
-    void error(const message_error_type& err, const NetService& service,
-               const std::source_location where =
-                   std::source_location::current()) override
+    //
+    // Both peer-removal paths run it: error() and close_connection() (the
+    // remembered-tx cap, a duplicate or self connection). The base BaseNode
+    // keeps m_peers in neither, so a link closed
+    // without this keeps its nonce and every later connection of that peer
+    // is refused as a duplicate (handle_version) until a restart. Same rule
+    // as the ltc/btc/bch/dgb/bip110 close_connection.
+    void erase_peer_nonce_entries(const NetService& service)
     {
-        cancel_peer_share_requests(service);
+        // Keyed by the endpoint, not by the nonce: closing a second link that
+        // presents a nonce another link already holds leaves the holder's entry.
         for (auto it = m_peers.begin(); it != m_peers.end(); )
         {
             if (it->second && it->second->addr() == service)
@@ -891,21 +982,31 @@ public:
                 ++it;
         }
         m_peer_count.store(m_peers.size(), std::memory_order_relaxed);
+    }
+
+    using base_t::error;   // keep the error_code overload visible
+    void error(const message_error_type& err, const NetService& service,
+               const std::source_location where =
+                   std::source_location::current()) override
+    {
+        cancel_peer_share_requests(service);
+        erase_peer_nonce_entries(service);
         m_pending_outbound.erase(service);
         m_outbound_addrs.erase(service);
         publish_peer_info_snapshot();   // IO thread: refresh the display snapshot
         base_t::error(err, service, where);
+        shrink_peer_known_txs();        // #1948: what only this peer held may go now
     }
 
     void close_connection(const NetService& service) override
     {
         cancel_peer_share_requests(service);
+        erase_peer_nonce_entries(service);
         m_pending_outbound.erase(service);
         m_outbound_addrs.erase(service);
-        // base close may drop the peer from m_peers; refresh AFTER so the
-        // snapshot reflects the post-close map (IO thread).
         base_t::close_connection(service);
-        publish_peer_info_snapshot();
+        publish_peer_info_snapshot();   // IO thread: refresh after the close
+        shrink_peer_known_txs();        // #1948: what only this peer held may go now
     }
 
     // ── Socket-less dial failure (#1835) ────────────────────────────────
@@ -1183,7 +1284,7 @@ public:
                      << " advertises best share "
                      << msg->m_best_share.ToString().substr(0, 16)
                      << (known ? " (known)" : " (unknown — queued for download)");
-            m_peer_best_adverts.emplace_back(peer, msg->m_best_share);
+            park_best_advert(msg->m_best_share, peer);
         }
 
         // Legacy/actual split for the G2 dual-pool: only once the operator has
@@ -1307,7 +1408,12 @@ public:
                 {"incoming", incoming},
                 {"uptime", uptime_sec},
                 {"downtime", 0},
-                {"web_port", 0}
+                {"web_port", 0},
+                // /peer_txpool_sizes (#2601): the bytes of txs this peer told
+                // us to remember (100 + packed size each), the canonical
+                // web.py peer_txpool_sizes = remembered_txs_size. IO thread,
+                // where remember_tx / forget_tx change it.
+                {"txpool_size", peer->m_remembered_ledger.total}
             });
         }
         std::lock_guard<std::mutex> lock(m_snapshot_mutex);
@@ -1607,11 +1713,31 @@ public:
     /// Request `target_hash` (+ a random 0..499-parent chunk, stops-bounded)
     /// from a peer; on reply, feed the shares into processing_shares and
     /// continue backfilling from the oldest parent. Body in node.cpp (ltc
-    /// node.cpp:968-1105 port).
-    void download_shares(peer_ptr peer, const uint256& target_hash);
+    /// node.cpp:968-1105 port). Returns false only when its stops build found
+    /// the tracker busy and nothing was sent; true otherwise (sent, already in
+    /// flight, failed out this think() cycle, or no peer to ask).
+    bool download_shares(peer_ptr peer, const uint256& target_hash);
 
-    /// Drain the handle_version best-share advert queue into
-    /// download_shares (unknown) / run_think (known). Body in node.cpp.
+    /// Asks for `hash` (download_shares); when its stops build finds the
+    /// tracker busy, parks it for the next drain instead, with `seq` passed
+    /// on to park_best_advert. An entry whose peer has gone is dropped and
+    /// counted. IO thread; call it with no tracker lock held. Body in node.cpp.
+    void request_or_park(std::weak_ptr<peer_t> peer, const uint256& hash, uint64_t seq = 0);
+
+    /// Counts a best-share check parked, or a drain kept, because the tracker
+    /// was busy (m_advert_busy_deferrals); logs the first and every 100th.
+    /// Body in node.cpp.
+    void note_advert_busy();
+
+    /// Drains the best-share queue: run from the IO phase of think() and from
+    /// the 2 s advert timer. An entry whose peer has gone is dropped and
+    /// counted; with no peers the queue is kept. One shared try-lock reads the
+    /// chain for every entry and is released before any request or think();
+    /// busy: counted, every entry kept. Free: a share the chain holds is done
+    /// (think() runs again); any other is asked for (request_or_park), and a
+    /// busy stops build parks it again with the age it had. While parked, a
+    /// check leaves the queue only when its peer leaves or the cap drops it,
+    /// both counted. Body in node.cpp.
     void drain_peer_best_adverts();
 
     /// Dial outbound peers from the AddrStore (--addnode/--connect seeds) and
@@ -1813,10 +1939,20 @@ public:
 
     // Completes a pending async share request when a sharereply arrives.
     // Inline (mirrors dgb) so the reply-matcher plumbing needs no node.cpp.
+    // A reply whose request already ended (timed out or cancelled) reaches no
+    // handler: its parsed shares are freed here.
     void got_share_reply(uint256 id, dash::ShareReplyData shares)
     {
-        try { m_share_getter.got_response(id, shares); }
-        catch (const std::invalid_argument&) { /* request already timed out */ }
+        m_unadopted_shares_freed.fetch_add(
+            deliver_share_reply(m_share_getter, id, std::move(shares)),
+            std::memory_order_relaxed);
+    }
+
+    /// Received shares freed without adoption (cap-dropped batches and
+    /// sharereplies with no pending request).
+    uint64_t unadopted_shares_freed() const
+    {
+        return m_unadopted_shares_freed.load(std::memory_order_relaxed);
     }
 
     // Register a callback fired when a bestblock message is received from a
@@ -1893,6 +2029,17 @@ public:
         return TrackerReadGuard(m_tracker_mutex, m_tracker, is_compute_thread(),
                                 urgency);
     }
+
+    /// best_share_hash() for a caller that holds `held`, a read_tracker()
+    /// guard: the same election, read through that guard, with no lock taken
+    /// here (best_share_hash() locks the tracker itself, and a thread must not
+    /// lock a std::shared_mutex it already holds). A guard that is not held
+    /// gives the last published election. The overload is for IO-side
+    /// guards: callers pass this node's own read_tracker() guard. The compute
+    /// thread holds the exclusive lock and reads the tracker directly (its
+    /// read_tracker() is truthy and takes no lock), so it never calls this
+    /// (asserted). Body in node.cpp.
+    uint256 best_share_hash(const TrackerReadGuard& held);
 
     /// Acquire shared (reader) lock on the tracker mutex — BLOCKING. Only for
     /// consensus-critical paths (share creation) where skipping is unacceptable.
