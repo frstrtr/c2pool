@@ -21,7 +21,9 @@
 //       node.cpp NodeImpl function that takes the tracker lock, directly or
 //       through another such function;
 //   [4] source: broadcast_share and readvertise_best_share each take the
-//       shared lock with try_to_lock and pass it to send_shares.
+//       shared lock with try_to_lock and pass it to send_shares;
+//   [5] a null peer under the caller's lock: nothing sent (it used to be
+//       dereferenced at the write; no production caller passes one).
 //
 // Rides bip110_peer_info_snapshot_kat (BIP110_POOL_NODE_SRC); its main() calls
 // run_bip110_send_shares_lock_checks().
@@ -335,6 +337,15 @@ int run_bip110_send_shares_lock_checks()
                 bcast.find(take) != std::string::npos && bcast.find(pass) != std::string::npos);
         sexpect("[4] readvertise_best_share takes the shared lock and passes it down",
                 readv.find(take) != std::string::npos && readv.find(pass) != std::string::npos);
+    }
+    {
+        SendNode node;
+        const uint256 tip(7);
+        node.add(tip, uint256());
+        std::shared_lock<std::shared_mutex> held(node.tracker_mutex(), std::try_to_lock);
+        sexpect("[5] a null peer under the caller's lock: nothing sent",
+                node.holds(tip) && held.owns_lock()
+                    && node.send_shares(nullptr, std::vector<uint256>{tip}, held).empty());
     }
     return g_sfail;
 }

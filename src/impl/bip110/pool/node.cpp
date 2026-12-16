@@ -913,6 +913,10 @@ std::vector<uint256> NodeImpl::send_shares(peer_ptr peer, const std::vector<uint
         return {};
     }
 
+    // No peer, nothing to write to: the code below dereferences it.
+    if (!peer)
+        return {};
+
     // Collect shares that exist in our chain (skip rejected)
     std::vector<ShareType> shares;
     for (const auto& hash : share_hashes)
