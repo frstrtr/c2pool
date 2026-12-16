@@ -49,6 +49,10 @@ if(BUILD_TESTING)
             btclibs)
         add_test(NAME bch_${t} COMMAND bch_${t})
     endforeach()
+    # Seed lists per network (seed_tier_kat_test section 6): the pin reads
+    # the daemon's two seed callers.
+    target_compile_definitions(bch_seed_tier_kat_test PRIVATE
+        BCH_EMBEDDED_DAEMON_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/coin/embedded_daemon.hpp")
     # Cold-start catch-up KAT (backfill gates / cap / bucket, tip-follow lane,
     # best-chain-only fold, reorg rewind + record fallback) rides the allowlisted
     # bch_abla_block_feed_gap_test; its main() calls run_abla_catchup_kat_checks().
@@ -399,7 +403,8 @@ if(BUILD_TESTING)
     # Its teardown source-order guard reads the entrypoint and main_bch.cpp.
     target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
         BCH_POOL_ENTRYPOINT_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/pool_entrypoint.hpp"
-        BCH_MAIN_BCH_SRC="${CMAKE_SOURCE_DIR}/src/c2pool/main_bch.cpp")
+        BCH_MAIN_BCH_SRC="${CMAKE_SOURCE_DIR}/src/c2pool/main_bch.cpp"
+        BCH_FOUND_BLOCK_LEDGER_SRC="${CMAKE_SOURCE_DIR}/src/impl/bch/found_block_ledger.hpp")
     # Stratum latency refresh KAT (stratum_worker_rtt_test.cpp, BCH half of the
     # DASH fix in #2033) rides the same EXISTING allowlisted target: it drives
     # the real BCHWorkSource worker registry, which this target already compiles
@@ -424,6 +429,12 @@ if(BUILD_TESTING)
     # fetch filter, notfound, relay result; main() calls
     # run_coin_pool_driver_checks()).
     target_sources(bch_embedded_block_broadcast_test PRIVATE coin_pool_driver_kat_test.cpp)
+    # Found-block ledger KAT (found_block_ledger_kat_test.cpp): found_blocks_db
+    # across a restart, the --import-found-blocks argv pass, the import against
+    # the anchored BCH header chain, and the main_bch / pool_entrypoint wiring
+    # (reads the two sources named above); main() calls
+    # run_found_block_ledger_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE found_block_ledger_kat_test.cpp)
     # /api/explorer KAT (explorer_api_kat_test.cpp): explorer.py C2PoolClient
     # method parity over loopback HTTP, off = 404, getblock round trip on a
     # fixture block (real v35 gentx) and the body-store bounds. Same target;
