@@ -3841,6 +3841,38 @@ TEST(DashCoinP2PServiceFlags, after_initial_block_download_a_limited_only_peer_i
     EXPECT_EQ(rig.client.no_block_service_disconnects(), 1u);
 }
 
+// main_dash's header tip-changed callback, read from the shipped source. The
+// body is the shared on_header_tip callback; HeaderChain runs it through the
+// thin wrapper passed to header_chain->set_on_tip_changed(), and the startup
+// tip event (startup_tip_event.hpp) runs it once directly. These helpers cut
+// out the body and the wrapper, so the pins below read the code that runs on a
+// tip change, not the wrapper around it.
+namespace {
+std::string read_main_dash()
+{
+    std::ifstream in(DASH_MAIN_SRC);
+    EXPECT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+constexpr const char* kTipBodyHead =
+    "on_header_tip = std::make_shared<dash::coin::HeaderChain::TipChangedCallback>(";
+constexpr const char* kTipWrapperHead = "header_chain->set_on_tip_changed(";
+constexpr const char* kStatementEnd = "\n            });";
+
+// [begin, end) of the statement that starts at `head`, or {npos, npos}.
+std::pair<size_t, size_t> statement_at(const std::string& src, const char* head)
+{
+    const auto at = src.find(head);
+    if (at == std::string::npos) return {std::string::npos, std::string::npos};
+    const auto end = src.find(kStatementEnd, at);
+    if (end == std::string::npos) return {std::string::npos, std::string::npos};
+    return {at, end};
+}
+} // namespace
+
 // main_dash feeds the flag the way PeerManagerImpl::UpdatedBlockTip does
 // (net_processing.cpp:2281, SetServiceFlagsIBDCache(!fInitialDownload)): on
 // every header tip change, from the latched HeaderChain::is_initial_block_
@@ -3848,15 +3880,10 @@ TEST(DashCoinP2PServiceFlags, after_initial_block_download_a_limited_only_peer_i
 // test_dash_header_chain.cpp, DashHeaderChainIbd).
 TEST(DashCoinP2PServiceFlags, main_dash_feeds_the_ibd_flag_on_every_header_tip_change)
 {
-    std::ifstream in(DASH_MAIN_SRC);
-    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
-    std::stringstream ss;
-    ss << in.rdbuf();
-    const std::string src = ss.str();
+    const std::string src = read_main_dash();
 
-    const auto at = src.find("header_chain->set_on_tip_changed(");
-    ASSERT_NE(at, std::string::npos);
-    const auto end = src.find("\n            });", at);
+    const auto [at, end] = statement_at(src, kTipBodyHead);
+    ASSERT_NE(at, std::string::npos) << "the tip-changed body is not on_header_tip";
     ASSERT_NE(end, std::string::npos);
     const std::string body = src.substr(at, end - at);
     EXPECT_NE(body.find("cp = coin_p2p.get()"), std::string::npos);
@@ -3865,20 +3892,29 @@ TEST(DashCoinP2PServiceFlags, main_dash_feeds_the_ibd_flag_on_every_header_tip_c
                   "if (cp) cp->set_initial_block_download_completed(!hc->is_initial_block_download());"),
               std::string::npos)
         << "the tip-changed callback must feed !is_initial_block_download() to the coin client";
+
+    // HeaderChain's callback is the wrapper, and the wrapper runs that body.
+    const auto [w_at, w_end] = statement_at(src, kTipWrapperHead);
+    ASSERT_NE(w_at, std::string::npos);
+    ASSERT_NE(w_end, std::string::npos);
+    const std::string wrapper = src.substr(w_at, w_end - w_at);
+    EXPECT_NE(wrapper.find("cb = on_header_tip"), std::string::npos);
+    EXPECT_NE(wrapper.find("(*cb)(old_tip, old_height, new_tip, new_height, branch_switch);"),
+              std::string::npos)
+        << "the header chain's tip-changed callback must run on_header_tip";
 }
 
-// main_dash sets the flag nowhere else: not at startup and not after
-// HeaderChain::init() loads the store. Dash Core's only
-// SetServiceFlagsIBDCache caller is UpdatedBlockTip (net_processing.cpp:2281),
-// which is sent only when blocks were connected (validation.cpp:3826 and
-// 3833-3836); PeerManagerImpl has no InitializeCurrentBlockTip handler.
+// main_dash sets the flag nowhere else: not at startup from HeaderChain::init()
+// and not after the store loads. Dash Core's only SetServiceFlagsIBDCache
+// caller is UpdatedBlockTip (net_processing.cpp:2281), which is sent only when
+// blocks were connected (validation.cpp:3826 and 3833-3836); PeerManagerImpl
+// has no InitializeCurrentBlockTip handler. The one writer is the
+// on_header_tip body, and that body has two callers: the header chain's
+// tip-changed wrapper, and the startup tip event (startup_tip_event.hpp),
+// which runs it once when a restored leg lags the stored header tip.
 TEST(DashCoinP2PServiceFlags, main_dash_sets_the_ibd_flag_only_on_a_header_tip_change)
 {
-    std::ifstream in(DASH_MAIN_SRC);
-    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
-    std::stringstream ss;
-    ss << in.rdbuf();
-    const std::string src = ss.str();
+    const std::string src = read_main_dash();
 
     const std::string setter = "set_initial_block_download_completed(";
     size_t setters = 0;
@@ -3886,18 +3922,35 @@ TEST(DashCoinP2PServiceFlags, main_dash_sets_the_ibd_flag_only_on_a_header_tip_c
         ++setters;
     EXPECT_EQ(setters, 1u) << "the tip-changed callback is the only writer";
 
-    const auto cb = src.find("header_chain->set_on_tip_changed(");
+    const auto [cb, end] = statement_at(src, kTipBodyHead);
     ASSERT_NE(cb, std::string::npos);
-    const auto end = src.find("\n            });", cb);
     ASSERT_NE(end, std::string::npos);
     const auto set = src.find(setter);
-    EXPECT_TRUE(cb < set && set < end) << "and that writer is inside the callback";
+    EXPECT_TRUE(cb < set && set < end) << "and that writer is inside the on_header_tip body";
+
+    // The body's callers: the wrapper's (*cb)(...) and the startup tip
+    // event's (*on_header_tip)(...), once each.
+    const auto [w_at, w_end] = statement_at(src, kTipWrapperHead);
+    ASSERT_NE(w_at, std::string::npos);
+    ASSERT_NE(w_end, std::string::npos);
+    EXPECT_NE(src.substr(w_at, w_end - w_at).find("(*cb)("), std::string::npos);
+    const std::string direct = "(*on_header_tip)(";
+    const auto first = src.find(direct);
+    ASSERT_NE(first, std::string::npos);
+    EXPECT_EQ(src.find(direct, first + 1), std::string::npos)
+        << "the startup tip event is the only direct caller of on_header_tip";
+    const auto check = src.rfind("auto startup_tip_check = [&]() {", first);
+    ASSERT_NE(check, std::string::npos);
+    const auto check_end = src.find("\n    };", check);
+    ASSERT_NE(check_end, std::string::npos);
+    EXPECT_GT(check_end, first) << "the direct call sits inside startup_tip_check";
 }
 
 // ── warm restart: the flag waits for the first header tip change ─────────
 //
 // A restarted process starts with the flag false (protocol.cpp:12), and only
-// a header tip change sets it (the two pins above). So after a restart, until
+// the on_header_tip body sets it (the two pins above): on a header tip change,
+// or once from the startup tip event when a restored leg lags the stored tip. So after a restart, until
 // the first header tip change, an outbound non-protected peer that offers
 // only NODE_NETWORK_LIMITED is disconnected, even when the stored tip is fresh
 // and HeaderChain::is_initial_block_download() would already answer false
