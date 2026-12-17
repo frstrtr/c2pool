@@ -29,8 +29,9 @@
 (*    every node rewinds S from its journal of the last JR snapshots.       *)
 (*  - Lockstep: every node that builds verifies each new position when it   *)
 (*    is appended; a holding node stays at H_hold - 1 and defers.           *)
-(*  - The joiner adopts S_{p0-1} from a live peer at any p0 >= 1 and then   *)
-(*    behaves as a follower (its first fold check is against the adopted S).*)
+(*  - The joiner adopts S_{p0-1} from a live peer at any p0 >= 1 when that  *)
+(*    state is takeable (no kept level above 1, y2 = 0) and then behaves    *)
+(*    as a follower (its first fold check is against the adopted S).        *)
 (*  - R2 is released only once R1's attempt has failed and the failed       *)
 (*    boundary is below the reorg horizon; before that the R2 node replays  *)
 (*    the chain dormant.  Layout "P" (premature) drops that discipline.     *)
@@ -125,22 +126,27 @@ ASSUME Layout = "MT" => SpacedAcross(UsedRels)
 (* The committed ratchet state S and rs_step.                              *)
 SInit == [ec |-> 0, rc |-> "G", all |-> 0, y1 |-> 0, y2 |-> 0, J |-> [i \in 1..WR |-> 0]]
 
+\* step (1) of rs_step at an activation (ST:267-277; the y1 carry ST:273-274): y1 = y2, which is 0 under the
+\* next-only tally, y2 = 0, every level lowered by one
 Step1(s, act, rd) ==
   IF ~act THEN s
   ELSE [s EXCEPT !.ec = s.ec + 1,
                  !.rc = IF Ctl = "NoRulesCur" THEN s.rc ELSE rd,
                  !.y1 = s.y2, !.y2 = 0,
                  !.J  = [i \in 1..WR |-> Max(s.J[i] - 1, 0)]]
+\* the tally of rs_step (ST:250-252): only a ballot naming ec + 1 is a yes; a ballot naming any other epoch is a
+\* no, counted in all only; y2 is never added to
 AddP(s, w, b) == [s EXCEPT !.all = s.all + w,
-                           !.y1  = s.y1 + (IF b >= s.ec + 1 THEN w ELSE 0),
-                           !.y2  = s.y2 + (IF b >= s.ec + 2 THEN w ELSE 0)]
+                           !.y1  = s.y1 + (IF b = s.ec + 1 THEN w ELSE 0)]
 Step2(s, P) == LET s1 == AddP(s, P[1].w, P[1].b) IN IF Len(P) = 2 THEN AddP(s1, P[2].w, P[2].b) ELSE s1
-Lvl(s) == IF s.all > 0 /\ 4 * s.y2 >= 3 * s.all THEN 2
-          ELSE IF s.all > 0 /\ 4 * s.y1 >= 3 * s.all THEN 1 ELSE 0
+\* window_level (ST:233-236): 1 when all > 0 and 4 y1 >= 3 all, else 0; no window stepped by rs_step reaches 2
+Lvl(s) == IF s.all > 0 /\ 4 * s.y1 >= 3 * s.all THEN 1 ELSE 0
 Step3(s, y) == IF (y + 1) % L = 0
                THEN [s EXCEPT !.J = [i \in 1..WR |-> IF i < WR THEN s.J[i + 1] ELSE Lvl(s)],
                               !.all = 0, !.y1 = 0, !.y2 = 0]
                ELSE s
+\* the state a node takes (ratchet_state_takeable, ST:212-219): no kept level above 1 and y2 = 0
+Takeable(s) == (\A i \in 1..WR : s.J[i] <= 1) /\ s.y2 = 0
 
 \* in S_{y-1}, J[i] is the level of grid window KK(y, i)
 KK(y, i) == y \div L - WR + (i - 1)
@@ -402,7 +408,9 @@ Extend ==
                       ELSE gc
              /\ UNCHANGED <<rel2, jr, jp0, lrn, gab>>
 
-(* A joiner adopts S_{p0-1} from a live peer at p0 = pos.                  *)
+(* A joiner adopts S_{p0-1} from a live peer at p0 = pos, only when that    *)
+(* state is takeable (BW resolve_s); otherwise no adoption happens on that  *)
+(* step, with no strike and no exclusion.                                   *)
 Join ==
   /\ Joiners # {} /\ jr = "none" /\ pos >= 1 /\ pos < MaxPos
   /\ \E r \in Joiners, p \in LiveSet \ {JN} :
@@ -410,7 +418,8 @@ Join ==
        /\ LET sAd == IF Ctl = "JoinerIgnoresS"
                      THEN [S[p] EXCEPT !.all = 0, !.y1 = 0, !.y2 = 0, !.J = [i \in 1..WR |-> 0]]
                      ELSE S[p]
-          IN /\ jr' = r /\ jp0' = pos
+          IN /\ Takeable(sAd)
+             /\ jr' = r /\ jp0' = pos
              /\ S' = [S EXCEPT ![JN] = sAd]
              /\ h' = [h EXCEPT ![JN] = pos]
              /\ jnl' = [jnl EXCEPT ![JN] = << >>]
@@ -618,7 +627,8 @@ Sc4a == ~( jr = "R0" /\ \E a \in acts : a.ep = 1 /\ a.rd = "r1" /\ jp0 - 1 >= a.
 Sc4b == ~( jr = "R1" /\ \E a \in acts : a.ep = 1 /\ a.rd = "r1" /\ jp0 - 1 >= a.at - GRACE /\ jp0 <= a.at
            /\ pos > a.at /\ h[JN] = pos /\ S[JN] = S["n1"] /\ S[JN].ec = 1 /\ NoFork )
 \* supermajority for an unpublished epoch: window 0 (outside every range) at level 2, i.e. at least 3/4 of its
-\* work votes above every published epoch (ballots 2 and 3); every node holds at h_L + GRACE - 1, nothing activates
+\* work votes above every published epoch (ballots 2 and 3); every node holds at h_L + GRACE - 1, nothing activates.
+\* Under the next-only tally Lvl is never 2, so Sc5 is not reachable (W_sc5 finds no error).
 Sc5 == ~( acts = {} /\ pos = 3 + GRACE /\ NoFork
           /\ \A n \in ActiveSet : S[n].J[1] = 2 /\ Held(n) /\ HHoldN(n) = 3 + GRACE )
 \* junk: dead receipts with every ballot value in one window; no HOLD, S in its fixed shape

@@ -32,6 +32,9 @@
 //         4 y1 >= 3 all; else 0; no window stepped by rs_step reaches
 //         level 2), drop the oldest; all = y1 = y2 = 0
 //   With every ballot 0 only `all` moves and every level is 0.
+//   No node holds a level above 1 or a nonzero y2: rs_step makes neither, and
+//   a state taken at join adoption or store load with one is refused
+//   (ratchet_state_takeable).
 //
 //   rs_root(S)    = sha256d("c2pool-v37-rs1" || S)
 //   receipts_root = sha256d("c2pool-v37-carry" || carried_root || rs_root(S at pos(tip)))
@@ -116,7 +119,8 @@ static_assert(ratchet_vote_windows(kRuledRatchetParams) == kVoteWindows);
 inline constexpr std::uint64_t kLockInYes = 4;
 inline constexpr std::uint64_t kLockInAll = 3;
 
-// Window levels.
+// Window levels. kLevelNextButOne is held by no node: rs_step does not reach
+// it (only epoch_cur + 1 counts) and a taken state with it is refused.
 inline constexpr std::uint8_t kLevelNone = 0;
 inline constexpr std::uint8_t kLevelNext = 1;        // ballots naming epoch_cur + 1
 inline constexpr std::uint8_t kLevelNextButOne = 2;  // not reached by rs_step: only epoch_cur + 1 counts

@@ -418,6 +418,9 @@ inline std::uint64_t h_hold(const RatchetParams& p, const RatchetState& s, std::
     // No own attempt for epoch_cur + 1: kept levels set no hold.
     if (d == nullptr) return kNoHold;
     const std::uint32_t need = std::uint32_t{ei.value} - std::uint32_t{s.epoch_cur} + 1;
+    // need is 2 while the own attempt is open or locked at x. Under the next-only tally no window stepped by
+    // rs_step reaches level 2, so then no kept window matches on a chain stepped from genesis; a taken state
+    // with a level above 1 is refused at join adoption and store load before it reaches here.
     std::uint64_t h = kNoHold;
     const KeptWindows kw = kept_windows(p, s, x);
     for (std::size_t i = 0; i < kw.n; ++i)

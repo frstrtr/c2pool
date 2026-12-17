@@ -13,13 +13,15 @@
 #                                                C07b C07c C07e C09 C10 C10b C11 C12a C12b
 #                                                C12c C12c_sa C13 C14
 #   control without a reachable activation (no error): C04
+#   no error since the next-only tally (no window reaches level 2):
+#                                                P_supermajority_A W_sc5
 #   finding probes (the encoded text is not the rule, so it stays violated):
 #                                                P_strict_A_n22 P_strict_long_T
 #                                                P_tipconv_T_adv2 P_overlap28_MS
-#                                                P_supermajority_A R5_B_n24
+#                                                R5_B_n24
 #   witnesses (the scenario is reachable, so the witness invariant is violated):
 #                                                W_rp_A W_rp_MT W_rp_S W_ep2_M W_sc1
-#                                                W_sc3 W_sc4a W_sc4b W_sc5 W_sc6 W_sc7
+#                                                W_sc3 W_sc4a W_sc4b W_sc6 W_sc7
 #                                                W_sc8 W_sc9 W_sc10
 # Extended (TLC_LONG=1; about 95 minutes in all on 4 workers, GREEN with floors):
 #                                                G_T_adv2_n18 G_M_n38 G_MT_n40; witness W_sc2
@@ -99,13 +101,13 @@ run P_strict_A_n22;       expect P_strict_A_n22       'Invariant NoSpuriousHold 
 run P_strict_long_T;      expect P_strict_long_T      'Invariant NoSpuriousHold is violated'
 run P_tipconv_T_adv2;     expect P_tipconv_T_adv2     'Invariant NoSpuriousHold is violated'
 run P_overlap28_MS;       expect P_overlap28_MS       'Invariant ActiveEqualsHoldTrigger is violated'
-run P_supermajority_A;    expect P_supermajority_A    'Invariant NoSpuriousHold is violated'
+run P_supermajority_A;    expect P_supermajority_A    "$OK"
 run R5_B_n24;             expect R5_B_n24             'Invariant ActiveEqualsHoldTrigger is violated'
 
 run W_rp_A;               expect W_rp_A               'Invariant RPWitness is violated'
 run W_rp_MT;              expect W_rp_MT              'Invariant RPWitness is violated'
 run W_sc1;                expect W_sc1                'Invariant Sc1 is violated'
-run W_sc5;                expect W_sc5                'Invariant Sc5 is violated'
+run W_sc5;                expect W_sc5                "$OK"
 run W_sc10;               expect W_sc10               'Invariant Sc10 is violated'
 run W_rp_S;               expect W_rp_S               'Invariant RPWitness is violated'
 run W_ep2_M;              expect W_ep2_M              'Invariant WEp2 is violated'
