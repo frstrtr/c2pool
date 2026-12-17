@@ -1179,14 +1179,16 @@ jobs:
   # ════════════════════════════════════════════════════════════════════════════
   checksums:
     name: SHA256SUMS + draft release
-    runs-on: ${{ inputs.force-github-hosted != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","c2pool-build"]') || 'ubuntu-24.04' }}
+    # GitHub-hosted always: the job builds nothing, and its 7-Zip (APFS .dmg
+    # reader) then comes from the image's apt, not from a build host.
+    runs-on: ubuntu-24.04
     needs: [linux, macos-universal, windows]
     if: always() && github.event_name != 'schedule'
     permissions:
       contents: write
     steps:
-      # The contents script and the setup.exe file list it checks against.
-      # Checked out into .ci-src, not the workspace root: a root checkout
+      # The contents script. Checked out into .ci-src, not the workspace
+      # root: a root checkout
       # would clean dist/ (see the .github/actions checkout before Prune).
       - name: Check out the package contents script
         uses: actions/checkout@v6
@@ -1194,7 +1196,6 @@ jobs:
           path: .ci-src
           sparse-checkout: |
             scripts/ci
-            installer/windows
           sparse-checkout-cone-mode: true
           fetch-depth: 1
           persist-credentials: false
@@ -1217,10 +1218,10 @@ jobs:
         with: { python-version: '3.12' }
 
       # 7-Zip reads the .dmg packages (an APFS volume in a UDZO image);
-      # 7-Zip 23.01 from Ubuntu 24.04 does. github-hosted: install it if the
-      # image lacks it. Self-hosted (no passwordless sudo, see the linux job):
-      # it must already be on the host, and the job stops here if it is not,
-      # rather than ship a contents list without the macOS installers.
+      # 7-Zip 23.01 from Ubuntu 24.04 does. This job runs on GitHub-hosted
+      # ubuntu-24.04, which gets it from apt if the image lacks it. On any
+      # other runner without 7z the job stops here rather than ship a
+      # contents list without the macOS installers.
       - name: Provision 7-Zip (reads the .dmg packages)
         run: |
           if ! ls dist/*.dmg >/dev/null 2>&1; then
@@ -1239,13 +1240,12 @@ jobs:
 
       # One line per file inside each package: "<sha256>  <package>/<path>",
       # <package> as named in SHA256SUMS. Runs after SHA256SUMS, so
-      # SHA256SUMS still lists the packages only. setup.exe lines come from
-      # the portable .zip of the same coin through the c2pool-setup.iss
-      # [Files] mapping; see the script header.
+      # SHA256SUMS still lists the packages only. setup.exe is not listed:
+      # no released tool on Linux reads its Inno Setup data (SHA256SUMS
+      # lists the installer itself).
       - name: Generate SHA256SUMS-CONTENTS
         run: |
-          python3 -I .ci-src/scripts/ci/package_contents_sha256.py \
-            dist .ci-src/installer/windows/c2pool-setup.iss \
+          python3 -I .ci-src/scripts/ci/package_contents_sha256.py dist \
             > "${RUNNER_TEMP}/SHA256SUMS-CONTENTS"
           mv "${RUNNER_TEMP}/SHA256SUMS-CONTENTS" dist/SHA256SUMS-CONTENTS
           echo "SHA256SUMS-CONTENTS: $(wc -l < dist/SHA256SUMS-CONTENTS) files"

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Write SHA256SUMS-CONTENTS: the sha256 of every file inside every release package.
 
-Usage: package_contents_sha256.py <dist-dir> <c2pool-setup.iss>  > SHA256SUMS-CONTENTS
+Usage: package_contents_sha256.py <dist-dir>  > SHA256SUMS-CONTENTS
 
 One line per file, in the sha256sum text format:
 
@@ -14,15 +14,10 @@ One line per file, in the sha256sum text format:
   .tar.gz      the member path, top-level directory included
   .zip         the entry path, top-level directory included ('\\' written as '/')
   .dmg         the path from the root of the disk image volume (read with 7z)
-  -setup.exe   the path under the install directory ({app}). No released tool
-               on Linux reads Inno Setup 6 data, so these lines are the files
-               setup.exe compiles in, hashed from the portable .zip of the same
-               coin, which is the same staged directory ISCC packs (release.yml
-               windows job, /DPACKAGE_DIR). Inno Setup installs them unchanged.
-               The mapping is c2pool-setup.iss [Files]; this script stops when
-               that section no longer matches the table below. The bundled VC++
-               runtime ({tmp}\\vc_redist.x64.exe) is not in the .zip and is not
-               listed.
+
+A -setup.exe package is not listed: no released tool on Linux reads its Inno
+Setup 6 data, and a line under its name would claim a file nobody read.
+SHA256SUMS lists the installer itself.
 
 Only regular files are listed; directories and symbolic links are not.
 Lines are sorted by package, then path. Every package in <dist-dir> must be
@@ -43,19 +38,6 @@ import zlib
 CHUNK = 1 << 20
 PKG_RE = re.compile(r'^c2pool-([a-z0-9]+)-(.+?)-(linux|macos|windows)-[a-z0-9_]+(-setup\.exe|\.tar\.gz|\.zip|\.dmg)$')
 SKIP = {'SHA256SUMS', 'SHA256SUMS-CONTENTS'}
-
-# c2pool-setup.iss [Files] entries that take from the package directory, as
-# (source under PACKAGE_DIR, DestDir). Keep in step with the .iss.
-ISS_FILES = [
-    ('{#MyAppExeName}', '{app}'),
-    ('lib\\*', '{app}'),
-    ('web-static\\*', '{app}\\web-static'),
-    ('explorer\\*', '{app}\\explorer'),
-    ('config\\*', '{app}\\config'),
-    ('start.bat', '{app}'),
-    ('transition_messages\\*', '{app}\\transition_messages'),
-]
-
 
 def die(msg):
     print(f'::error::package contents: {msg}', file=sys.stderr)
@@ -125,40 +107,10 @@ def read_dmg(fp, pkg):
     return entries
 
 
-def check_iss(iss_path):
-    text = open(iss_path, encoding='utf-8-sig').read()
-    m = re.search(r'^\[Files\]\s*$(.*?)^\[', text, re.M | re.S)
-    if not m:
-        die(f'{iss_path}: no [Files] section')
-    found = re.findall(r'^Source:\s*"\{#PACKAGE_DIR\}\\([^"]+)";\s*DestDir:\s*"([^"]+)"', m.group(1), re.M)
-    if found != ISS_FILES:
-        die(f'{iss_path} [Files] no longer matches the setup.exe mapping in {os.path.basename(__file__)}: '
-            f'found {found}, expected {ISS_FILES}')
-
-
-def setup_from_zip(zip_entries, exe_name):
-    """Map the portable .zip's files to the paths c2pool-setup.iss installs them at."""
-    out = {}
-    for path, digest in zip_entries.items():
-        top, _, rel = path.partition('/')
-        if rel == exe_name or rel == 'start.bat':
-            dest = rel
-        elif rel.startswith('lib/'):
-            dest = rel[len('lib/'):]
-        elif rel.split('/')[0] in ('web-static', 'explorer', 'config', 'transition_messages') and '/' in rel:
-            dest = rel
-        else:
-            continue  # in the .zip only (e.g. the DLL copies next to the exe)
-        if dest in out and out[dest] != digest:
-            die(f'setup.exe mapping: two different files install to {dest}')
-        out[dest] = digest
-    return out
-
-
 def main():
-    if len(sys.argv) != 3:
-        die('usage: package_contents_sha256.py <dist-dir> <c2pool-setup.iss>')
-    dist, iss = sys.argv[1], sys.argv[2]
+    if len(sys.argv) != 2:
+        die('usage: package_contents_sha256.py <dist-dir>')
+    dist = sys.argv[1]
     names = sorted(n for n in os.listdir(dist)
                    if os.path.isfile(os.path.join(dist, n)) and n not in SKIP and not n.endswith('.asc'))
     if not names:
@@ -171,7 +123,6 @@ def main():
         parsed[n] = m.groups()
 
     contents = {}
-    setups = []
     for n in names:
         coin, version, plat, kind = parsed[n]
         fp = os.path.join(dist, n)
@@ -183,21 +134,14 @@ def main():
             elif kind == '.dmg':
                 contents[n] = read_dmg(fp, n)
             else:
-                setups.append(n)
+                print(f'{n}: not listed (installer; SHA256SUMS lists it)', file=sys.stderr)
         except (tarfile.TarError, zipfile.BadZipFile, zlib.error, EOFError, OSError) as e:
             die(f'{n}: cannot read the package: {type(e).__name__}: {e}')
 
-    if setups:
-        check_iss(iss)
-    for n in setups:
-        coin, version, plat, _ = parsed[n]
-        zname = n[:-len('-setup.exe')] + '.zip'
-        if zname not in contents:
-            die(f'{n}: its portable package {zname} is not in {dist}, so its contents cannot be listed')
-        contents[n] = setup_from_zip(contents[zname], f'c2pool-{coin}.exe')
-
     lines = []
     for n in names:
+        if n not in contents:
+            continue  # an installer
         coin, _, plat, kind = parsed[n]
         exe = f'c2pool-{coin}.exe' if plat == 'windows' else f'c2pool-{coin}'
         entries = contents[n]

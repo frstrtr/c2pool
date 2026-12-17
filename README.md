@@ -278,10 +278,11 @@ inside every package (the binary, its libraries, `start.sh` or `start.bat`,
 ```
 
 `<package>` is the package file name as in `SHA256SUMS`. `<path>` is the path
-inside the `.tar.gz` or `.zip` (top-level directory included), from the root
-of the `.dmg` volume, or under the install directory for `setup.exe`. The
-`setup.exe` lines are hashed from the portable `.zip` of the same coin, which
-holds the files the installer copies; the bundled VC++ runtime is not listed.
+inside the `.tar.gz` or `.zip` (top-level directory included), or from the
+root of the `.dmg` volume. The Windows installer (`setup.exe`) is listed in
+`SHA256SUMS` only: the release build packs it from the same files as the
+portable `.zip` of the same coin, so look a file it installed up under that
+`.zip`'s lines (the VC++ runtime it bundles is not in the `.zip`).
 The file carries its own detached signature, `SHA256SUMS-CONTENTS.asc`.
 Check it first, with the key imported above:
 
@@ -317,9 +318,11 @@ p=c2pool-dash-0.2.12.20-linux-x86_64.tar.gz
 grep -F "  $p/" SHA256SUMS-CONTENTS | sed "s|  $p/|  |" | sha256sum -c
 ```
 
-On Windows, `gpg` comes with [Gpg4win](https://www.gpg4win.org); import the
-key in PowerShell with `curl.exe -s https://github.com/frstrtr.gpg | gpg --import`
-and run the same `gpg --verify` commands.
+On Windows, `gpg` comes with [Gpg4win](https://www.gpg4win.org). In
+PowerShell, fetch and import the release key with
+`curl.exe -fsSLO https://raw.githubusercontent.com/frstrtr/c2pool/master/docs/keys/release-key-99556F8D.asc`
+and `gpg --import release-key-99556F8D.asc`, then run the same
+`gpg --fingerprint` and `gpg --verify` commands.
 
 ### Reproducible builds
 
