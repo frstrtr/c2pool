@@ -3,7 +3,8 @@ name: Release matrix
 # V36 ship packaging (integrator dispatch 2026-06-10): one workflow builds
 # every coin binary on every platform at tag time and emits a single
 # SHA256SUMS, matching the v0.1.x-alpha release shape
-# (c2pool-<coin>-<version>-<platform>.{tar.gz,zip} + SHA256SUMS).
+# (c2pool-<coin>-<version>-<platform>.{tar.gz,zip} + SHA256SUMS), and
+# SHA256SUMS-CONTENTS, the sha256 of every file inside every package.
 #
 # Coins: btc, ltc (carries doge merged-mining aux — no separate doge
 # binary), dgb, dash, bch, bip110 (Bitcoin Knots BLAKE2b hard fork —
@@ -36,7 +37,10 @@ name: Release matrix
 #
 # Publishing: the checksums job assembles all packages and, on tags,
 # creates a DRAFT GitHub release. Publishing the draft is a manual
-# operator action — CI never publishes.
+# operator action — CI never publishes. CI holds no signing key: before
+# publishing, the operator signs SHA256SUMS and SHA256SUMS-CONTENTS offline
+# (gpg --detach-sign --armor, one .asc per file) and uploads both .asc files
+# to the draft.
 
 on:
   push:
@@ -1166,8 +1170,10 @@ jobs:
           if-no-files-found: warn
 
   # ════════════════════════════════════════════════════════════════════════════
-  # Aggregate: single SHA256SUMS over every produced package; on tags,
-  # attach everything to a DRAFT release (operator publishes manually).
+  # Aggregate: single SHA256SUMS over every produced package, and
+  # SHA256SUMS-CONTENTS over every file inside them; on tags, attach
+  # everything to a DRAFT release (operator signs both lists offline and
+  # publishes manually).
   # if: always() — runs even when some coin cells are red or skipped, so a
   # red btc never blocks the other coins' packages from shipping.
   # ════════════════════════════════════════════════════════════════════════════
@@ -1179,6 +1185,20 @@ jobs:
     permissions:
       contents: write
     steps:
+      # The contents script and the setup.exe file list it checks against.
+      # Checked out into .ci-src, not the workspace root: a root checkout
+      # would clean dist/ (see the .github/actions checkout before Prune).
+      - name: Check out the package contents script
+        uses: actions/checkout@v6
+        with:
+          path: .ci-src
+          sparse-checkout: |
+            scripts/ci
+            installer/windows
+          sparse-checkout-cone-mode: true
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Download all packages
         uses: actions/download-artifact@v7
         with:
@@ -1193,11 +1213,54 @@ jobs:
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
 
+      - uses: actions/setup-python@v6
+        with: { python-version: '3.12' }
+
+      # 7-Zip reads the .dmg packages (an APFS volume in a UDZO image);
+      # 7-Zip 23.01 from Ubuntu 24.04 does. github-hosted: install it if the
+      # image lacks it. Self-hosted (no passwordless sudo, see the linux job):
+      # it must already be on the host, and the job stops here if it is not,
+      # rather than ship a contents list without the macOS installers.
+      - name: Provision 7-Zip (reads the .dmg packages)
+        run: |
+          if ! ls dist/*.dmg >/dev/null 2>&1; then
+            echo "No .dmg in dist; 7-Zip not needed."
+          elif command -v 7z >/dev/null 2>&1 || command -v 7zz >/dev/null 2>&1; then
+            { 7z i 2>/dev/null || 7zz i; } | sed -n '2p'
+          elif [ "${{ runner.environment }}" = "github-hosted" ]; then
+            exec {lockfd}>/tmp/c2pool-apt.lock
+            flock "$lockfd"
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends 7zip
+          else
+            echo "::error::7z is not installed on ${RUNNER_NAME:-this runner}; SHA256SUMS-CONTENTS needs it to read the .dmg packages (Ubuntu 24.04: apt-get install 7zip)."
+            exit 1
+          fi
+
+      # One line per file inside each package: "<sha256>  <package>/<path>",
+      # <package> as named in SHA256SUMS. Runs after SHA256SUMS, so
+      # SHA256SUMS still lists the packages only. setup.exe lines come from
+      # the portable .zip of the same coin through the c2pool-setup.iss
+      # [Files] mapping; see the script header.
+      - name: Generate SHA256SUMS-CONTENTS
+        run: |
+          python3 -I .ci-src/scripts/ci/package_contents_sha256.py \
+            dist .ci-src/installer/windows/c2pool-setup.iss \
+            > "${RUNNER_TEMP}/SHA256SUMS-CONTENTS"
+          mv "${RUNNER_TEMP}/SHA256SUMS-CONTENTS" dist/SHA256SUMS-CONTENTS
+          echo "SHA256SUMS-CONTENTS: $(wc -l < dist/SHA256SUMS-CONTENTS) files"
+          grep -E '/c2pool-[a-z0-9]+(\.exe)?$' dist/SHA256SUMS-CONTENTS
+          echo "Sign offline before publishing, then upload both .asc files to the draft:"
+          echo "  gpg --detach-sign --armor SHA256SUMS"
+          echo "  gpg --detach-sign --armor SHA256SUMS-CONTENTS"
+
       - name: Upload SHA256SUMS
         uses: actions/upload-artifact@v7
         with:
           name: SHA256SUMS
-          path: dist/SHA256SUMS
+          path: |
+            dist/SHA256SUMS
+            dist/SHA256SUMS-CONTENTS
 
       # Idempotent draft assembly: a v-tag draft may already exist from a prior
       # re-run of this job. gh release create is NOT idempotent -- it spawns a
