@@ -469,9 +469,10 @@ C2P_PARAM("web.external_ip", WebOps, STRING, LIVE, C_DASH|C_LTC|C_BTC|C_DGB|C_BC
   C2P_ALIAS("web.external_ip", BIN_DGB, "--external-ip", VALUE)
   C2P_ALIAS("web.external_ip", BIN_BCH, "--external-ip", VALUE)
 
-C2P_PARAM("web.dashboard_dir", WebOps, PATH, RESTART, C_DASH|C_LTC, LIT, "web-static", NONE, "dashboard static asset dir")
+C2P_PARAM("web.dashboard_dir", WebOps, PATH, RESTART, C_DASH|C_LTC|C_BIP110, LIT, "web-static", NONE, "dashboard static asset dir")
   C2P_ALIAS("web.dashboard_dir", BIN_DASH, "--dashboard-dir", VALUE)
   C2P_ALIAS("web.dashboard_dir", BIN_LTC, "--dashboard-dir", VALUE)
+  C2P_ALIAS("web.dashboard_dir", BIN_BIP110, "--dashboard-dir", VALUE)
 
 C2P_PARAM("web.mempool_entry_probe", WebOps, BOOL, RESTART, C_DASH, LIT, "false", NONE, "direct-local GET /mempool_entry probe (fee-parity shadow tooling)")
   C2P_ALIAS("web.mempool_entry_probe", BIN_DASH, "--mempool-entry-probe", FLAG)
