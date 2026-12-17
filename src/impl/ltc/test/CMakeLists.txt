@@ -289,6 +289,10 @@ if (BUILD_TESTING AND GTest_FOUND)
     # CAuxPow::check, a root or chain that is not known fails closed, and the
     # one-chain (DOGE) bytes are pinned to the pre-fix path. Same folding rule.
     #
+    # node_share_stats_test.cpp: the /local_stats node_shares counts (p2pool
+    # get_stale_counts) and the V36 pplns_window, its half-life checked
+    # against the payout decay table. Same folding rule.
+    #
     # stale_report_test.cpp (#2250): the node's own orphan/DOA report in the
     # stale_info byte of its minted shares (p2pool work.py get_stale_counts /
     # get_work), the ledger over a real LTC chain, the job's ref_hash
@@ -770,6 +774,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         mweb_state_hash_binding_test.cpp
         mweb_tx_wire_test.cpp
         node_fee_job_target_test.cpp
+        node_share_stats_test.cpp
         own_share_reject_marks_test.cpp
         parent_fetch_rotation_test.cpp
         peer_block_pow_carry_test.cpp

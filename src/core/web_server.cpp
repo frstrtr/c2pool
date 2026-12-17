@@ -7911,6 +7911,21 @@ nlohmann::json MiningInterface::rest_local_stats()
         };
     }
 
+    // Coin-provided display objects, copied verbatim when the coin's stats fn
+    // publishes them (absent on every other coin, so its payload is
+    // unchanged):
+    //   node_shares  this node's own shares since it started, p2pool
+    //                get_stale_counts: {total, orphan, dead, stale_rate,
+    //                orphan_announced, dead_announced};
+    //   pplns_window the payout window and its decay: {window_shares,
+    //                share_period, window_seconds, half_life_shares,
+    //                half_life_seconds}.
+    for (const char* key : {"node_shares", "pplns_window"}) {
+        auto it = cached_sc.find(key);
+        if (it != cached_sc.end() && it->is_object())
+            result[key] = *it;
+    }
+
     // efficiency = valid / total (null if no shares)
     if (total_shares > 0) {
         int valid = total_shares - orphan_shares - dead_shares;
