@@ -2996,8 +2996,9 @@ int main(int argc, char** argv)
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--version") {   // tls=: the TLS stratum listener is built in (on) or not
-            std::printf("c2pool-bip110 %s tls=%s\n", C2POOL_VERSION, core::stratum_tls_supported() ? "on" : "off");
+        if (arg == "--version") {   // tls=: the TLS stratum listener is built in (on) or not; openssl=: the OpenSSL it links
+            std::printf("c2pool-bip110 %s tls=%s openssl=%s\n", C2POOL_VERSION, core::stratum_tls_supported() ? "on" : "off",
+                        core::stratum_tls_openssl_version().c_str());
             return 0;
         }
         if (arg == "--help" || arg == "-h") { print_banner(argv[0]); return 0; }

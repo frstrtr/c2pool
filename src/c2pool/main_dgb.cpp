@@ -3513,9 +3513,11 @@ int main(int argc, char** argv)
     // a disjoint literal, so the known-flag behaviour is unchanged.
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--version") == 0) {
-            // tls=: the TLS stratum listener is built in (on) or not.
+            // tls=: the TLS stratum listener is built in (on) or not;
+            // openssl=: the OpenSSL it links (none without TLS).
             std::cout << "c2pool-dgb " << C2POOL_VERSION
-                      << " tls=" << (core::stratum_tls_supported() ? "on" : "off") << "\n";
+                      << " tls=" << (core::stratum_tls_supported() ? "on" : "off")
+                      << " openssl=" << core::stratum_tls_openssl_version() << "\n";
             return 0;
         }
         else if (std::strcmp(argv[i], "--help") == 0)     want_help = true;
