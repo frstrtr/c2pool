@@ -61,6 +61,17 @@
 //   DeepBodiesOnlyFromFullNodes: of 3 pooled peers 2 are NODE_NETWORK_LIMITED;
 //     a backfill body more than 288 blocks below the tip is asked only of the
 //     NODE_NETWORK peer.
+//   TxAnnouncementsAndDeliveriesReachTheRelaySink: a txid announcement is
+//     noted with the announcer's key (BCH peers do not relay by wtxid) and
+//     asked of it once; a delivery from the peer it was asked of reaches
+//     on_tx_from with that peer's key; an unasked delivery does not; a txid
+//     tx_wanted refuses is noted and not asked.
+//   DaemonRelayedTxReachesTheMempool (EmbeddedDaemon in pool mode): a tx
+//     announced and delivered by one peer is admitted by the admission
+//     worker, its sender noted at the delivery (the announcement's record
+//     pushed out first), and is not eligible (one group); another /16
+//     announcing it makes it eligible; a refused tx is not asked again; a
+//     txid in the refusal cache or in the mempool is not asked for.
 // Headers are synthetic and mined on test-only params; no chain data is read.
 //
 // Rides the allowlisted bch_embedded_block_broadcast_test executable (its
@@ -71,6 +82,7 @@
 #include <atomic>
 #include <chrono>
 #include <ctime>
+#include <functional>
 #include <future>
 #include <mutex>
 #include <iostream>
@@ -151,6 +163,7 @@ struct FakePeer final : PoolPeer {
     }
     void request_block(const uint256& h) override { blocks_asked.push_back(h); }
     void request_tx(const uint256&) override {}
+    std::vector<uint256> txs_asked;   // the getdata the driver sends for a tx
 
     // As the driver: a headers message, then (an announcement) the getdata
     // the pool's fetch filter allows.
@@ -168,7 +181,35 @@ struct FakePeer final : PoolPeer {
             }
     }
     void deliver(const BlockType& b) { if (hooks.full_block) hooks.full_block(b); }
+    // As the driver: a tx inv, then the getdata the pool's fetch filter allows.
+    bool announce_tx(const uint256& id)
+    {
+        const bool ask = hooks.fetch && hooks.fetch(id, false);
+        if (ask)
+            txs_asked.push_back(id);
+        return ask;
+    }
+    void deliver_tx(const bch::coin::Transaction& tx) { if (hooks.tx) hooks.tx(tx); }
 };
+
+// A relayable tx (65+ bytes, push-only scriptSig), distinct per tag.
+bch::coin::Transaction relay_tx(uint32_t tag, int32_t version = 2)
+{
+    bch::coin::MutableTransaction m;
+    m.version = version;
+    m.locktime = 0;
+    bch::coin::TxIn in;
+    in.prevout.hash = uint256S("cd00000000000000000000000000000000000000000000000000000000000000");
+    in.prevout.index = tag;
+    in.sequence = 0xffffffff;
+    in.scriptSig.m_data = {0x04, 1, 2, 3, 4};
+    m.vin.push_back(in);
+    bch::coin::TxOut out;
+    out.value = 1000;
+    out.scriptPubKey.m_data.assign(25, 0x51);
+    m.vout.push_back(out);
+    return bch::coin::Transaction(m);
+}
 
 // The dial hook every test installs: a FakePeer for the address, returned as
 // the pool's PoolPeer (a named function, so the conversion is one return).
@@ -204,7 +245,8 @@ struct Rig {
     // A chain on test params rooted at the anchor record's height (time
     // `root_time`: old = not caught up), `pre` mined headers on it.
     Rig(size_t target, std::vector<PeerEndpoint> cands, uint32_t rtime, uint32_t pre,
-        std::vector<NetService> pins = {}, bool exclusive = false)
+        std::vector<NetService> pins = {}, bool exclusive = false,
+        std::function<void(bch::coin::BchPoolWiring<PoolConfig>&)> extra = {})
         : chain(bch::test::minable_params(Rec::height, uint256S(std::string(Rec::hash)), rtime,
                                           rtime - 600)),
           root(uint256S(std::string(Rec::hash))), root_time(rtime)
@@ -235,6 +277,8 @@ struct Rig {
             delivered.push_back(bch::coin::block_hash(static_cast<const BlockHeaderType&>(b)));
         };
         w.now = []() { return g_now; };
+        if (extra)
+            extra(w);
         auto host = bch::coin::make_pool_host(std::move(w));
         host.dial = [](const NetService& addr, PoolPeerHooks hooks) -> std::unique_ptr<PoolPeer> {
             return dial_fake_peer(addr, std::move(hooks));
@@ -1029,6 +1073,133 @@ void InUseListsEveryPooledPeerAndTheResolvedPin()
         d.stop();
     }
 }
+
+void TxAnnouncementsAndDeliveriesReachTheRelaySink()
+{
+    std::vector<std::pair<uint256, std::string>> announced;
+    std::vector<std::pair<std::string, uint256>> from;
+    std::set<uint256> unwanted;
+    Rig r(2, endpoints(2), Rec::time, 0, {}, false, [&](bch::coin::BchPoolWiring<PoolConfig>& w) {
+        w.on_tx_announced = [&](const uint256& id, const std::string& k) { announced.emplace_back(id, k); };
+        w.on_tx_from = [&](const std::string& k, const bch::coin::Transaction& tx) {
+            from.emplace_back(k, bch::coin::BchPoolCoin::txid(tx));
+        };
+        w.tx_wanted = [&](const uint256& id) { return !unwanted.count(id); };
+    });
+    r.pool->tick();
+    r.handshake_all(Rec::height);
+    advance(1);
+    r.pool->tick();
+    CHECK(g_peers.size() == 2);
+    if (g_peers.size() != 2)
+        return;
+    FakePeer* a = g_peers.begin()->second;
+    FakePeer* b = std::next(g_peers.begin())->second;
+    const auto tx = relay_tx(1);
+    const uint256 id = bch::coin::BchPoolCoin::txid(tx);
+    CHECK(!a->wtxidrelay());   // a BCH peer announces by txid
+    CHECK(a->announce_tx(id));
+    CHECK(announced.size() == 1 && announced[0].first == id && announced[0].second == a->key);
+    CHECK(!b->announce_tx(id));   // asked of `a` already
+    CHECK(announced.size() == 2 && announced[1].second == b->key);
+    a->deliver_tx(tx);
+    CHECK(from.size() == 1 && from[0].first == a->key && from[0].second == id);
+    a->deliver_tx(tx);
+    CHECK(from.size() == 1);   // passed on once
+    const auto tx2 = relay_tx(2);
+    const uint256 id2 = bch::coin::BchPoolCoin::txid(tx2);
+    unwanted.insert(id2);
+    CHECK(!b->announce_tx(id2));
+    CHECK(announced.size() == 3 && announced[2].first == id2 && announced[2].second == b->key);
+    b->deliver_tx(tx2);   // never asked for
+    CHECK(from.size() == 1);
+}
+
+void DaemonRelayedTxReachesTheMempool()
+{
+    const uint32_t now_s = static_cast<uint32_t>(std::time(nullptr));
+    const uint32_t rtime = now_s - 20 * 600;
+    const uint256 anchor = uint256S(std::string(Rec::hash));
+    using Daemon = bch::coin::EmbeddedDaemon<DaemonConfig>;
+    boost::asio::io_context ioc;   // never run: the pool is ticked by hand
+    DaemonConfig cfg;
+    Daemon d(&ioc, &cfg, 0,
+             Daemon::TestChainParams{bch::test::minable_params(Rec::height, anchor, rtime, rtime - 600)});
+    d.enable_coin_pool();
+    const auto cands = endpoints(2, 210);   // 1.210.0.1, 1.211.0.1: two /16 groups
+    d.set_coin_pool_candidates([cands](const std::set<std::string>& ex) {
+        std::vector<PeerEndpoint> out;
+        for (const auto& ep : cands)
+            if (!ex.count(ep.to_string())) out.push_back(ep);
+        return out;
+    });
+    d.set_coin_pool_dial([](const NetService& addr, PoolPeerHooks hooks) -> std::unique_ptr<PoolPeer> {
+        return dial_fake_peer(addr, std::move(hooks));
+    });
+    CHECK(d.arm_p2p_no_rpc());
+    CHECK(d.coin_pool() != nullptr);
+    if (!d.coin_pool()) {
+        d.stop();
+        return;
+    }
+    for (auto& [k, p] : g_peers) {
+        p->hs = true;
+        p->height = Rec::height;
+    }
+    d.coin_pool()->tick();
+    FakePeer* a = peer(cands[0].to_string());
+    FakePeer* b = peer(cands[1].to_string());
+    CHECK(a && b);
+    if (!a || !b) {
+        d.stop();
+        return;
+    }
+    auto& pool = d.mempool();
+    CHECK(pool.relay_quorum_enabled());
+    // Waits for the admission worker (at most 5 s).
+    auto settle = [&](auto&& done) {
+        for (int i = 0; i < 500 && !done(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return done();
+    };
+
+    const auto tx = relay_tx(3);
+    const uint256 id = bch::coin::BchPoolCoin::txid(tx);
+    CHECK(a->announce_tx(id));
+    CHECK(pool.relay_quorum().group_count(id) == 1);
+    // 5000 more ids first noted by `a` push the announcement's record out
+    // (max_pending_per_peer): the delivery notes its sender again.
+    for (uint32_t i = 0; i < 5000; ++i)
+        pool.note_relay(bch::coin::BchPoolCoin::txid(relay_tx(1000 + i)), a->key);
+    CHECK(pool.relay_quorum().group_count(id) == 0);
+    a->deliver_tx(tx);
+    CHECK(settle([&] { return pool.contains(id); }));
+    CHECK(d.relay_admit_count(bch::coin::RelayAdmit::added) == 1);
+    CHECK(pool.relay_quorum().group_count(id) == 1);
+    CHECK(!pool.relay_eligible(id));
+    CHECK(!b->announce_tx(id));   // tracked: noted, not asked
+    CHECK(pool.relay_eligible(id));   // a second /16
+
+    const auto bad = relay_tx(4, /*version=*/3);
+    const uint256 bad_id = bch::coin::BchPoolCoin::txid(bad);
+    CHECK(b->announce_tx(bad_id));
+    b->deliver_tx(bad);
+    CHECK(settle([&] { return pool.refused(bad_id); }));
+    CHECK(d.relay_admit_count(bch::coin::RelayAdmit::refused) == 1);
+    CHECK(!pool.contains(bad_id));
+
+    // A txid the pool does not track yet is asked for only if the mempool
+    // wants it (tx_wanted): not one in the refusal cache, not one it holds.
+    const auto bad2 = relay_tx(5, /*version=*/3);
+    CHECK(pool.add_relayed_tx(bch::coin::MutableTransaction(bad2), nullptr) == bch::coin::RelayAdmit::refused);
+    CHECK(!a->announce_tx(bch::coin::BchPoolCoin::txid(bad2)));
+    const auto held = relay_tx(6);
+    CHECK(pool.add_tx(bch::coin::MutableTransaction(held)));
+    CHECK(!a->announce_tx(bch::coin::BchPoolCoin::txid(held)));
+    CHECK(a->announce_tx(bch::coin::BchPoolCoin::txid(relay_tx(7))));   // a new txid is asked
+    CHECK(d.relay_queue_depth() == 0 && d.relay_queue_dropped() == 0);
+    d.stop();
+}
 } // namespace
 
 int run_coin_peer_pool_checks()
@@ -1055,6 +1226,8 @@ int run_coin_peer_pool_checks()
     PoolBackfillRunsFromTheTick();
     DeepBodiesOnlyFromFullNodes();
     InUseListsEveryPooledPeerAndTheResolvedPin();
+    TxAnnouncementsAndDeliveriesReachTheRelaySink();
+    DaemonRelayedTxReachesTheMempool();
     if (failures == 0)
         std::cout << "coin_peer_pool_kat_test: ALL PASS\n";
     else
