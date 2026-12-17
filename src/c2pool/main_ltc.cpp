@@ -304,6 +304,7 @@ static void segfault_handler(int sig) {
 #include <impl/ltc/coin/utxo_view_stats.hpp>
 #include <impl/ltc/coin/found_block_verify.hpp>
 #include <impl/ltc/coin/found_block_rpc_view.hpp>
+#include <impl/ltc/coin/mweb_advisor_json.hpp>
 #include <impl/doge/coin/body_gate.hpp>
 #include <impl/ltc/coin/relay_note.hpp>
 #include <impl/ltc/coin/header_sync.hpp>
@@ -725,6 +726,9 @@ void print_help() {
     std::cout << "  --no-ltc-mweb-fetch-retry Fetch each announced LTC block from every announcing peer\n";
     std::cout << "                            (pre-retry behaviour) instead of the tip's block once\n";
     std::cout << "  --ltc-mweb-cmpct-provisional  Reserved; not implemented in this build\n";
+    std::cout << "  --ltc-mweb-check-bin PATH The MWEB check helper (advisory libmw verdict on copies\n";
+    std::cout << "                            of MWEB blocks; default: c2pool-ltc-mweb-check beside\n";
+    std::cout << "                            this binary; missing = the check is off)\n";
     std::cout << "  --template-tx-check MODE  LTC template transaction check: strict (refuse /\n";
     std::cout << "                            HOLD, default) or warn (log and count only)\n";
     std::cout << "  --ltc-mweb-ext MODE       LTC MWEB extension: none (default: empty body, no daemon)\n";
@@ -1051,6 +1055,8 @@ int main(int argc, char* argv[]) {
     //   ltc_utxo_full_dir  its LevelDB (default <data>/litecoin/utxo_full_leveldb)
     bool        ltc_utxo_full = false;
     std::string ltc_utxo_full_dir;
+    // The MWEB check helper (#2137): empty = beside this binary.
+    std::string ltc_mweb_check_bin;
     // Core's -connect for the coin P2P: the LTC / DOGE peers to dial and no
     // other (no peer DB, DNS / fixed / HTTP seeds, addr gossip). HOST[:PORT].
     std::vector<std::string> ltc_connect;
@@ -1551,6 +1557,11 @@ int main(int argc, char* argv[]) {
         if (arg == "--ltc-utxo-full-dir" && i + 1 < argc) {
             ltc_utxo_full_dir = argv[++i];
             cli_explicit.insert("ltc_utxo_full_dir");
+            continue;
+        }
+        if (arg == "--ltc-mweb-check-bin" && i + 1 < argc) {
+            ltc_mweb_check_bin = argv[++i];
+            cli_explicit.insert("ltc_mweb_check_bin");
             continue;
         }
         if (arg == "--ltc-connect" && i + 1 < argc) {
@@ -2909,6 +2920,9 @@ int main(int argc, char* argv[]) {
             // The pools' script checks drop a peer on the io_context
             // (Mempool::set_on_drop_peer); none once shutdown has begun.
             auto script_drop_alive = std::make_shared<std::atomic<bool>>(true);
+            // The advisory libmw check of MWEB block copies (#2137). Declared
+            // before the tracker, which holds a pointer to it: it outlives it.
+            std::unique_ptr<ltc::coin::MwebAdvisor>     mweb_advisor;
             std::unique_ptr<ltc::coin::MWEBTracker>     mweb_tracker;
             std::unique_ptr<ltc::coin::EmbeddedCoinNode> embedded_node;
             // The header-validation pools (LTC, DOGE, NMC): their tasks use the
@@ -3002,6 +3016,10 @@ int main(int argc, char* argv[]) {
                 web_server.get_mining_interface()->stop_background();
                 if (embedded_broadcaster)
                     embedded_broadcaster->stop();
+                // The MWEB check (#2137): a running helper is killed and reaped,
+                // queued checks end not checked; a post after this starts none.
+                if (mweb_advisor)
+                    mweb_advisor->stop();
                 if (shutdown_stop_merged)
                     shutdown_stop_merged();
                 ltc_full->stopping = true;
@@ -3493,6 +3511,31 @@ int main(int argc, char* argv[]) {
                     }
                 }
                 mweb_tracker    = std::make_unique<ltc::coin::MWEBTracker>();
+                // Advisory libmw verdict on the MWEB block copies the tracker
+                // takes (#2137): a helper process per check, so nothing libmw
+                // does can end this process. The verdict is logged and counted
+                // (/local_stats "ltc_mweb"."libmw_copies"); it changes no
+                // result, state or template.
+                {
+                    ltc::coin::MwebAdvisor::Config acfg;
+                    acfg.helper_path = ltc_mweb_check_bin.empty()
+                        ? ltc::coin::MwebAdvisor::default_helper_path() : ltc_mweb_check_bin;
+                    acfg.saved_dir = (core::filesystem::config_path() / "mweb_not_ok").string();
+                    try {
+                        mweb_advisor = std::make_unique<ltc::coin::MwebAdvisor>(std::move(acfg));
+                    } catch (const std::exception& e) {
+                        LOG_WARNING << "[MWEB-V1] libmw check not started: " << e.what();
+                    }
+                    if (mweb_advisor) {
+                        mweb_tracker->set_advisor(mweb_advisor.get());
+                        const auto st = mweb_advisor->snapshot();
+                        if (st.available)
+                            LOG_INFO << "[MWEB-V1] libmw check of MWEB block copies on (advisory)";
+                        else
+                            LOG_INFO << "[MWEB-V1] libmw check of MWEB block copies off: "
+                                     << st.disabled_reason;
+                    }
+                }
                 embedded_node   = std::make_unique<ltc::coin::EmbeddedCoinNode>(
                     *embedded_chain, *embedded_pool, settings->m_testnet, mweb_tracker.get());
                 embedded_node->set_template_tx_check_strict(template_tx_check_strict);
@@ -4622,8 +4665,12 @@ int main(int argc, char* argv[]) {
                      utxo = ltc_utxo_cache.get(), chain = embedded_chain.get(), ltc_view_anchor,
                      full_lane = std::weak_ptr<core::coin::UtxoLane>(ltc_full_lane),
                      full_cache = ltc_full_cache.get(), full = ltc_full,
-                     ext = ltc_mweb_ext_src.get()]() {
+                     ext = ltc_mweb_ext_src.get(), advisor = mweb_advisor.get()]() {
                         nlohmann::json j = mweb_stats->to_json();
+                        // The advisory libmw verdicts, per copy (#2137).
+                        j["libmw_copies"] = advisor
+                            ? ltc::coin::mweb_advisor_stats_json(advisor->snapshot())
+                            : nlohmann::json(nullptr);
                         j["config"] = {
                             {"cmpct_v3", ltc_cmpct_v3},
                             {"cmpct_hb_peers", ltc_cmpct_hb_peers},
@@ -4905,8 +4952,10 @@ int main(int argc, char* argv[]) {
                                         if (tip_now && tip_now->block_hash == block_hash) {
                                             if (pool)
                                                 pool->remove_for_block(block);
+                                            const ltc::coin::MwebAdviceTag tip_tag{
+                                                ltc::coin::MwebSource::Tip, peer};
                                             if (tracker && tracker->state_hash() != block_hash
-                                                && tracker->update(block, height, block.m_mweb_raw)) {
+                                                && tracker->update(block, height, block.m_mweb_raw, &tip_tag)) {
                                                 on_mweb_state(block_hash, state_source());
                                                 web_server.trigger_work_refresh(core::RefreshCause::mweb);
                                             }
@@ -5094,12 +5143,23 @@ int main(int argc, char* argv[]) {
                             if (seen_blocks->contains(block_hash)
                                 && !(utxo && height > utxo->get_best_height())) {
                                 mweb_stats->block_dups.fetch_add(1, std::memory_order_relaxed);
+                                const ltc::coin::MwebAdviceTag dup_tag{
+                                    ltc::coin::MwebSource::Dup, peer};
                                 if (tracker && on_best_chain && tracker->state_hash() != block_hash
-                                    && tracker->update(block, height, block.m_mweb_raw)) {
+                                    && tracker->update(block, height, block.m_mweb_raw, &dup_tag)) {
                                     LOG_INFO << "[EMB-LTC] MWEB state updated from " << peer
                                              << " h=" << height << " (repeat delivery)";
                                     on_mweb_state(block_hash, state_source());
                                     web_server.trigger_work_refresh(core::RefreshCause::mweb);
+                                }
+                                // A later copy of a block whose first checked copy
+                                // was not Ok: one recheck, from another peer
+                                // (#2137). Its own statement, never part of the
+                                // condition above.
+                                if (tracker && on_best_chain) {
+                                    if (auto* advisor = tracker->advisor())
+                                        advisor->maybe_recheck(ltc::coin::to_mweb_hash(block_hash),
+                                                               peer, block.m_mweb_raw);
                                 }
                                 auto pit = pending_merged_resolve->find(block_hash);
                                 if (pit != pending_merged_resolve->end()
@@ -5135,7 +5195,9 @@ int main(int argc, char* argv[]) {
                                     // stays the set's until the drain reaches it.
                                     if (pool)
                                         pool->remove_for_block(block);
-                                    if (tracker && tracker->update(block, height, block.m_mweb_raw)) {
+                                    const ltc::coin::MwebAdviceTag gap_tag{
+                                        ltc::coin::MwebSource::Gap, peer};
+                                    if (tracker && tracker->update(block, height, block.m_mweb_raw, &gap_tag)) {
                                         on_mweb_state(block_hash, state_source());
                                         web_server.trigger_work_refresh(core::RefreshCause::mweb);
                                     }
@@ -5230,8 +5292,10 @@ int main(int argc, char* argv[]) {
                                 }
                             }
 
+                            const ltc::coin::MwebAdviceTag normal_tag{
+                                ltc::coin::MwebSource::Normal, peer};
                             if (tracker && on_best_chain
-                                && tracker->update(block, height, block.m_mweb_raw)) {
+                                && tracker->update(block, height, block.m_mweb_raw, &normal_tag)) {
                                 LOG_INFO << "[EMB-LTC] MWEB state updated from " << peer
                                          << " h=" << height
                                          << " mweb=" << block.m_mweb_raw.size() << "B";

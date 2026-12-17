@@ -48,6 +48,7 @@
 
 #include "transaction.hpp"
 #include "block.hpp"
+#include "mweb_advisor.hpp"
 
 #include <core/pack.hpp>
 #include <core/hash.hpp>
@@ -58,6 +59,7 @@
 #include <crypto/blake3/blake3.h>
 
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -497,9 +499,22 @@ public:
 
 // ─── Thread-safe MWEB State Tracker ─────────────────────────────────────────
 
+/// uint256 bytes as the MWEB advisor keys them.
+inline MwebHash to_mweb_hash(const uint256& h)
+{
+    MwebHash out{};
+    std::memcpy(out.data(), h.data(), out.size());
+    return out;
+}
+
 /// Tracks the latest MWEB state, updated when full blocks are received.
 class MWEBTracker {
 public:
+    /// The advisory libmw check of MWEB block copies (#2137); set once at
+    /// startup, nullptr for none. It outlives the tracker's callers.
+    void set_advisor(MwebAdvisor* advisor) { m_advisor.store(advisor); }
+    MwebAdvisor* advisor() const { return m_advisor.load(); }
+
     /// Update state from a full block.
     /// Called when a new block is received via P2P. The caller has checked
     /// the header (it is in the header chain: PoW, difficulty, connects) and
@@ -512,8 +527,13 @@ public:
     /// captured_block_hash, set by extract_state).
     /// Only accepts blocks that advance the state — bootstrap/historical blocks
     /// are silently ignored to prevent stale HogEx references.
+    ///
+    /// With `tag` and an advisor set, a block taken as the new state is
+    /// posted for the advisory libmw check, after the state is taken. The
+    /// post never throws and never changes the result or the state.
     bool update(const BlockType& block, uint32_t height,
-                const std::vector<unsigned char>& mweb_raw) {
+                const std::vector<unsigned char>& mweb_raw,
+                const MwebAdviceTag* tag = nullptr) {
         if (mweb_raw.empty()) {
             LOG_WARNING << "[MWEB] Block has no MWEB raw data — cannot extract header roots";
             return false;
@@ -536,16 +556,35 @@ public:
                         << " (mweb header height=" << new_state.prev_header.height << ")";
             return false;
         }
-        std::lock_guard<std::mutex> lock(m_mutex);
-        // Only accept blocks that advance or match current height.
-        // Bootstrap delivers hundreds of old blocks whose HogEx references
-        // are long spent — accepting them would produce invalid templates.
-        if (m_state.valid && height < m_state.captured_at_height) {
-            return false;
+        MwebPost post;
+        post.block_hash = to_mweb_hash(new_state.captured_block_hash);
+        post.height = height;
+        // The header hash the HogEx commits to (check_commitment above).
+        std::memcpy(post.expected_header_hash.data(),
+                    block.m_txs.back().vout[0].scriptPubKey.m_data.data() + 2, 32);
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            // Only accept blocks that advance or match current height.
+            // Bootstrap delivers hundreds of old blocks whose HogEx references
+            // are long spent — accepting them would produce invalid templates.
+            if (m_state.valid && height < m_state.captured_at_height) {
+                return false;
+            }
+            // Parent rule for the kernel sums: the previous kernel offset is
+            // sent only when the state held before this block is its parent.
+            // A sibling, a gap or a reorg is checked without sums.
+            if (m_state.valid && m_state.captured_block_hash == block.m_previous_block) {
+                post.has_prev_offset = true;
+                post.prev_kernel_offset = m_state.prev_header.kernel_offset;
+            }
+            m_state = std::move(new_state);
+            if (height > m_seen_height)
+                m_seen_height = height;
         }
-        m_state = std::move(new_state);
-        if (height > m_seen_height)
-            m_seen_height = height;
+        if (tag != nullptr) {
+            if (MwebAdvisor* advisor = m_advisor.load())
+                advisor->post(post, *tag, mweb_raw);
+        }
         return true;
     }
 
@@ -616,6 +655,7 @@ private:
     mutable std::mutex m_mutex;
     MWEBState m_state;
     uint32_t  m_seen_height{0};
+    std::atomic<MwebAdvisor*> m_advisor{nullptr};
 };
 
 } // namespace coin
