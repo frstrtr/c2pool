@@ -6490,6 +6490,9 @@ int main(int argc, char* argv[]) {
             web_server.get_mining_interface()->set_payment_scheme(
                 (solo_mode || custodial_mode) ? "SOLO" : "PPLNS");
             web_server.get_mining_interface()->set_min_payout_threshold_sat(ltc::PoolConfig::dust_threshold());
+            // /local_stats author_fee_percent: the --give-author donation this
+            // node's shares carry (core::job_share_donation of dev_donation).
+            web_server.get_mining_interface()->set_author_fee_percent(dev_donation);
 
             // V36-compatible node fee: probabilistic address replacement at share
             // creation time.  The node operator's address accumulates PPLNS weight

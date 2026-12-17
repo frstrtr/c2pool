@@ -7,7 +7,21 @@ Mine Dash or Litecoin + Dogecoin with no pool operator holding your coins.
 Every block pays miners directly in the coinbase. No account, no sign-up, no
 coin daemon needed.
 
-Release notes for every version: [CHANGELOG.md](CHANGELOG.md#release-summaries).
+Current release: [v0.2.12.20](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.20) (2026-12-12).
+Downloads: [GitHub Releases](https://github.com/frstrtr/c2pool/releases). History: [CHANGELOG.md](CHANGELOG.md#release-summaries).
+
+## Running on mainnet
+
+| Coin | Node | Credentials on the server | Example |
+|---|---|---|---|
+| Litecoin + Dogecoin (merged) | `c2pool-ltc` runs embedded Litecoin and Dogecoin nodes: no litecoind, no dogecoind. Share chain: LTC, share version 3601. | No coin daemon, so no daemon RPC password. | Twin block LTC [#3223422](https://blockchair.com/litecoin/block/3223422) + DOGE [#6482529](https://blockchair.com/dogecoin/block/6482529) (2026-12-03); [Credits](#credits) |
+| Dash | `c2pool-dash --run` runs an embedded Dash node: no dashd on the serve path. | No RPC credentials, no wallet access, no daemon admin access ([Daemonless Dash](#daemonless-dash)). | Blocks [#2579253](https://blockchair.com/dash/block/2579253) and [#2579254](https://blockchair.com/dash/block/2579254) (2026-11-27), built with no Dash Core node on the serve path |
+| Dash, signed transactions | A running node can carry an already-signed transaction in its template. The node holds no keys; transactions are signed on an offline machine (`c2wallet-qt-signer`, [details](#runtime-transaction-injection-and-the-offline-signer)). | Control token on loopback only. | Block [#2577188](https://blockchair.com/dash/block/2577188) carries a zero-fee transaction with 242 inputs signed this way |
+| Bitcoin, DigiByte, Bitcoin Cash | Public nodes run with no coin daemon on the serve path (btc, dgb and bch.voidbind.com). Running; less tested than LTC and Dash. | No coin daemon. | [Supported chains](#supported-chains) |
+| BIP-110 (Knots BLAKE2b fork) | Embedded node, experimental (bip110.voidbind.com). | No coin daemon. | [Daemonless BIP-110](#daemonless-bip-110) |
+
+Monero is not on mainnet as a pool: its node runs mainnet only in
+`--follow-only` mode ([Supported chains](#supported-chains)).
 
 ## Quick start
 
@@ -129,8 +143,28 @@ Litecoin, also [Operating modes](#operating-modes) and
 |---|---|---|
 | Who holds the mined coins | Nobody. Each block pays the miners in its coinbase. | The pool, until it pays you out. |
 | Sign-up | None. Your payout address is your username. | Depends on the pool. |
-| Fee | Set by each node operator. 0% on the public nodes above. | Set by the pool operator. |
+| Fee | Set by each node operator. 0% on the Dash and Litecoin nodes in [Mine now](#mine-now-no-install). | Set by the pool operator. |
 | Who runs it | Anyone can run a node. The nodes of a share chain work as one pool. | One operator. |
+
+### p2pool (Python) and c2pool (C++)
+
+| | p2pool (Python) | c2pool (C++) |
+|---|---|---|
+| Updates | The Python implementations (p2pool-dash, p2pool-merged-v36) are no longer updated. | Releases on the v0.2.x line. |
+| Coin daemon | Older P2Pool forks need RPC credentials to a local coin daemon (for Dash, Dash Core). | Embedded nodes for LTC, DOGE, Dash, BTC, DGB, BCH and BIP-110; a coin daemon is optional. |
+| LTC share chain | Not on it since 2026-11-13 00:00:00 UTC (share version 3601). | On it from v0.2.12.1. |
+| LTC share format | V36 is the last one shared with c2pool. | V36 now; v37 is C++ only, at design and prototype stage. |
+| Default author donation | 1% in p2pool and p2pool-dash; 0% in p2pool-merged-v36 | 0.1% (`--give-author`) |
+| Web API on the stratum port | Served on the worker port. | Off by default; `--stratum-http` turns it on. |
+
+### Security
+
+- To report a vulnerability, encrypt it to the release key and send it by direct message to the bot https://t.me/c2pool_dev_bot; [SECURITY.md](SECURITY.md) has the steps. Please don't open a public issue.
+- Release checksums are signed (`SHA256SUMS.asc`), key
+  `99556F8DE6AD66057A1A10EC50AB1379285EFE76` ([Verify downloads](#verify-downloads)).
+- Minimum test counts per CI lane: [test-floors.json](test-floors.json), enforced by
+  [scripts/ci/test_floor_guard.sh](scripts/ci/test_floor_guard.sh). A lane that runs no tests fails.
+- Required checks before a merge to `master`: [CI / repo state](#ci--repo-state).
 
 ---
 
@@ -207,13 +241,20 @@ x86_64 slice. Details: [docs/ci-macos.md](docs/ci-macos.md).
 
 Each release includes a `SHA256SUMS` file, and recent releases also include a
 detached signature `SHA256SUMS.asc` (from v0.2.7; added to v0.2.8 on 2026-10-03).
-Check the signature with the maintainer key published at
-<https://github.com/frstrtr.gpg> (key fingerprint `99556F8DE6AD66057A1A10EC50AB1379285EFE76`):
+Check the signature with the release key,
+[docs/keys/release-key-99556F8D.asc](docs/keys/release-key-99556F8D.asc)
+(fingerprint `99556F8DE6AD66057A1A10EC50AB1379285EFE76`):
 
 ```bash
-curl -s https://github.com/frstrtr.gpg | gpg --import
+curl -fsSLO https://raw.githubusercontent.com/frstrtr/c2pool/master/docs/keys/release-key-99556F8D.asc
+gpg --import release-key-99556F8D.asc
+gpg --fingerprint 99556F8DE6AD66057A1A10EC50AB1379285EFE76
 gpg --verify SHA256SUMS.asc SHA256SUMS
 ```
+
+The fingerprint gpg prints must match the one above, and `gpg --verify` must
+say `Good signature`. gpg may add that the key is not certified with a trusted
+signature; that is expected for a key you have not signed yourself.
 
 Then verify the files:
 
@@ -1627,7 +1668,7 @@ legacy YAML key set.
 | `--ack-money-settings` | -- | -- | Print the money-ack hash for the settings file, exit |
 | `--config FILE` | -- | -- | **Deprecated** legacy YAML overlay (LTC only); takes precedence over TOML this release |
 | `--address` | `solo_address` | -- | Node operator payout address (optional) |
-| `--give-author` | `donation_percentage` | 0.1 | Developer fee % (p2pool default: 0.5%) |
+| `--give-author` | `donation_percentage` | 0.1 | Developer fee % (p2pool and p2pool-dash default: 1%) |
 | `-f` / `--fee` | `node_owner_fee` | 0 | Node owner fee %: with that probability a job (decided when it is built, as p2pool does) is the owner's, on LTC and on every merged chain |
 | `--node-owner-address` | `node_owner_address` | -- | Node owner payout address |
 | `--redistribute` | `redistribute` | split | Mode: split/pplns/fee/boost/donate — where the shares of an empty, invalid or other-coin login (and of the job built before the login) go, on the parent and every merged chain (accepted, not refused; see [Who is paid on a merged chain](#who-is-paid-on-a-merged-chain-c2pool-ltc-sharechain-mode)). `split`: 50% node owner / 50% donation (each such share pays the owner with donation 32768/65535); pplns without a node-owner address |
@@ -2184,7 +2225,8 @@ runs an XMR node (src: scripts/xmr-node/c2pool-xmr.service:15). The units
 below start each binary with the flags `start.sh` gives it (src:
 start.sh:59-99), plus `--data-dir` and `--node-owner-address`, which
 `start.sh` passes through from its own arguments (src: start.sh:16, 146,
-218); `c2pool-dash` also gets an `--addnode` peer (see its unit). Every flag used is parsed by that binary's `main_<coin>.cpp` (cited per
+218); `c2pool-dash` also gets an `--addnode` peer (see its unit), and the
+dashboard is bound to the loopback address (see **Dashboard** below). Every flag used is parsed by that binary's `main_<coin>.cpp` (cited per
 unit).
 
 What the units take from the source:
@@ -2238,6 +2280,26 @@ What the units take from the source:
   (`--ltc-utxo-full`) was measured at 2.8 GiB resident (src:
   README.md:894-896); by the same rule, give it `6G`. A node that goes over
   its cap is killed by the kernel.
+- **Dashboard.** The units bind the dashboard to the loopback address, so
+  it stays off the internet: `--http 127.0.0.1:8080` on `c2pool-btc`,
+  `-bch`, `-dgb` and `-bip110` (`HOST:PORT` binds one interface), and
+  `--web-host 127.0.0.1` on `c2pool-dash` (src:
+  src/c2pool/main_btc.cpp:447-452, src/c2pool/main_bch.cpp:993-997,
+  src/c2pool/main_dgb.cpp:3541-3546, src/c2pool/main_bip110.cpp:3011-3012,
+  src/c2pool/main_dash.cpp:14630-14631). In these five binaries the
+  dashboard's own stratum port is 0, and stratum is a separate listener on
+  the `--stratum` address, so a loopback dashboard leaves the stratum port
+  open to miners (src: src/c2pool/main_btc.cpp:3027-3028, 3103;
+  src/impl/bch/pool_entrypoint.hpp:966-967, 1069;
+  src/c2pool/main_dgb.cpp:2288-2289, 2617;
+  src/c2pool/main_dash.cpp:5754-5755, 2495;
+  src/c2pool/main_bip110.cpp:800-801, 1885;
+  src/core/web_server.cpp:15718-15720). `c2pool-ltc` differs: its web
+  server opens stratum itself, on the `--http-host` address (src:
+  src/c2pool/main_ltc.cpp:1004, 2950, 3237;
+  src/core/web_server.cpp:16233-16237), so a loopback `--http-host` would
+  close stratum to miners too. Its unit keeps the default (0.0.0.0); keep
+  port 8080 closed in the firewall.
 - **Explorer.** `start.sh` also starts `explorer/explorer.py` for `ltc`,
   `dash` and `bip110` (src: start.sh:156-160, 271-273); these units do not.
   To keep it, set `ExecStart=/opt/c2pool-<coin>/start.sh <extra flags>`
@@ -2283,7 +2345,9 @@ WantedBy=multi-user.target
 With a YAML config, `start.sh` passes `--config FILE --dashboard-dir DIR`
 instead of `--integrated --net litecoin` (src: start.sh:65-69;
 src/c2pool/main_ltc.cpp:1704). Stratum 9327 and web 8080 are the defaults
-(src: start.sh:22, 64).
+(src: start.sh:22, 64). `--http-host` (default 0.0.0.0) binds both, so the
+unit keeps the default; keep port 8080 closed in the firewall (see
+**Dashboard** above).
 
 **`/etc/systemd/system/c2pool-btc.service`** (flags: `--coin-p2p-discover`,
 `--stratum`, `--http`, `--data-dir`, `--node-owner-address`; src:
@@ -2300,7 +2364,7 @@ User=c2pool
 WorkingDirectory=/opt/c2pool-btc
 Environment=LD_LIBRARY_PATH=/opt/c2pool-btc/lib
 ExecStart=/opt/c2pool-btc/c2pool-btc --coin-p2p-discover \
-    --stratum 9332 --http 8080 \
+    --stratum 9332 --http 127.0.0.1:8080 \
     --data-dir /var/lib/c2pool/btc \
     --node-owner-address <your-BTC-address>
 Restart=on-failure
@@ -2326,7 +2390,7 @@ User=c2pool
 WorkingDirectory=/opt/c2pool-bch
 Environment=LD_LIBRARY_PATH=/opt/c2pool-bch/lib
 ExecStart=/opt/c2pool-bch/c2pool-bch --pool --coin-p2p-discover \
-    --stratum 9348 --http 8080 \
+    --stratum 9348 --http 127.0.0.1:8080 \
     --data-dir /var/lib/c2pool/bch \
     --node-owner-address <your-BCH-address>
 Restart=on-failure
@@ -2352,7 +2416,7 @@ User=c2pool
 WorkingDirectory=/opt/c2pool-dgb
 Environment=LD_LIBRARY_PATH=/opt/c2pool-dgb/lib
 ExecStart=/opt/c2pool-dgb/c2pool-dgb --run --coin-p2p-discover \
-    --stratum 5025 --http 8080 \
+    --stratum 5025 --http 127.0.0.1:8080 \
     --data-dir /var/lib/c2pool/dgb \
     --node-owner-address <your-DGB-address>
 Restart=on-failure
@@ -2363,8 +2427,8 @@ WantedBy=multi-user.target
 ```
 
 **`/etc/systemd/system/c2pool-dash.service`** (flags: `--run`, `--addnode`, `--stratum`,
-`--dashboard-dir`, `--data-dir`, `--node-owner-address`; src:
-src/c2pool/main_dash.cpp:14104, 14123, 14671, 14662, 14094, 14581)
+`--web-host`, `--dashboard-dir`, `--data-dir`, `--node-owner-address`; src:
+src/c2pool/main_dash.cpp:14104, 14123, 14671, 14630, 14662, 14094, 14581)
 
 ```ini
 [Unit]
@@ -2378,7 +2442,7 @@ WorkingDirectory=/opt/c2pool-dash
 Environment=LD_LIBRARY_PATH=/opt/c2pool-dash/lib
 ExecStart=/opt/c2pool-dash/c2pool-dash --run \
     --addnode dash.voidbind.com:8999 --stratum 7903 \
-    --dashboard-dir /opt/c2pool-dash/web-static \
+    --web-host 127.0.0.1 --dashboard-dir /opt/c2pool-dash/web-static \
     --data-dir /var/lib/c2pool/dash \
     --node-owner-address <your-DASH-address>
 Restart=on-failure
@@ -2388,7 +2452,8 @@ MemoryMax=2G
 WantedBy=multi-user.target
 ```
 
-The dashboard is on port 8080 by default (src: start.sh:74). A daemonless
+The dashboard is on port 8080 by default (src: start.sh:74), here on
+127.0.0.1 only. A daemonless
 start of a build without BLS exits with status 2 unless `--allow-stub-bls`
 is given (src: src/c2pool/main_dash.cpp:15188-15205). `c2pool-dash` has no
 compiled share-chain seeds, so the unit names a public peer of the
@@ -2412,7 +2477,7 @@ User=c2pool
 WorkingDirectory=/opt/c2pool-bip110
 Environment=LD_LIBRARY_PATH=/opt/c2pool-bip110/lib
 Environment=HOME=/var/lib/c2pool/bip110
-ExecStart=/opt/c2pool-bip110/c2pool-bip110 --run --http 8080 \
+ExecStart=/opt/c2pool-bip110/c2pool-bip110 --run --http 127.0.0.1:8080 \
     --node-owner-address <your-BTC-address>
 Restart=on-failure
 MemoryMax=2G

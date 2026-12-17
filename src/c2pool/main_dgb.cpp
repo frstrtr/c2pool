@@ -1782,6 +1782,8 @@ int run_node(const core::CoinParams& params, bool testnet,
     // DISABLED (never armed) rather than paid to a wrong-coin script. Default
     // (fee 0 / no owner) leaves the coinbase byte-identical. --node-owner-address
     // is now double-duty: it also feeds the --redistribute fee identity below.
+    // armed_node_owner_fee: the fee armed here (0 when not), for the dashboard.
+    double armed_node_owner_fee = 0.0;
     if (node_owner_fee > 0.0 && !node_owner_address.empty()) {
         std::vector<unsigned char> owner_script;
         auto owner_match = core::classify_address_for_coin(
@@ -1790,6 +1792,7 @@ int run_node(const core::CoinParams& params, bool testnet,
                 && owner_match != core::AddressCoinMatch::Invalid
                 && !owner_script.empty()) {
             work_source->set_node_owner_fee(node_owner_fee, std::move(owner_script));
+            armed_node_owner_fee = node_owner_fee;
             std::cout << "[DGB] node-owner fee ARMED: " << node_owner_fee
                       << "% -> " << node_owner_address << std::endl;
         } else {
@@ -2638,6 +2641,10 @@ int run_node(const core::CoinParams& params, bool testnet,
         mi->set_dashboard_always_ready(true);
         web_server->set_dashboard_dir("web-static");
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
+        // Fees for /local_stats and /fee: the node-owner fee armed above, and
+        // the --give-author donation the shares carry (give_author_pct).
+        mi->set_pool_fee_percent(armed_node_owner_fee);
+        mi->set_author_fee_percent(give_author_pct);
 
         // ── D-DGB dashboard data hooks (extend the #1051 WebServer seam) ──
         // Isolation: every source is a main_dgb-scope handle; NO src/core edit.

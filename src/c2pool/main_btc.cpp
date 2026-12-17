@@ -3236,11 +3236,14 @@ int main(int argc, char* argv[])
         // raw head until the separate verify-backfill (to_get=0) fix lands; our
         // own payout address stays absent from any payout view until then.
 
-        // §6 Node fee — /fee and local_stats.fee_percent/donation_percent read
+        // §6 Node fee — /fee and local_stats.fee/fee_percent read
         // m_pool_fee_percent, which main_btc parsed into the coinbase path but
         // never handed to the web MI (LTC does). Feed the parsed --fee value so
         // the "Node fee" card shows the configured 0.1% instead of 0.0.
         mi->set_pool_fee_percent(node_owner_fee);
+        // local_stats.author_fee_percent: the --give-author donation the shares
+        // carry (donation_u16 above).
+        mi->set_author_fee_percent(dev_donation);
 
         // §7 Best-share tip — mirror the work_source hook (main_btc.cpp:1727)
         // onto the web MI so /web/best_share_hash returns the REAL verified

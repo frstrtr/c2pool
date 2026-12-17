@@ -19,10 +19,11 @@
 ///       stored hash back, and the .changed Event fires the new value to a
 ///       subscriber (the broadcaster watches this to learn the tip moved).
 ///
-///   (c) the ChainLock seam — new_chainlock drives chainlocked_blocks so a
-///       block-find submit handler can ask "is this won block now irreversible?"
-///       A subscribed handler populates the map on fire; we assert the
-///       {block_hash -> height} mapping lands and is queryable.
+///   (c) the ChainLock seam — new_chainlock delivers {block_hash, height}
+///       exactly as received, and the Node keeps NO store of received
+///       ChainLocks (the signature is unverified when the event fires, and a
+///       store keyed by block hash would grow with every distinct ChainLock a
+///       peer relays). The absence is pinned at compile time.
 ///
 ///   plus known_txs as a plain lookup the broadcaster dedupes against.
 ///
@@ -40,6 +41,7 @@
 #include <core/uint256.hpp>
 
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -106,23 +108,37 @@ TEST(DashNodeInterfaceKat, BestBlockHashVariableTracksTip)
     EXPECT_EQ(changes, 2);
 }
 
-// (c) ChainLock seam: new_chainlock drives chainlocked_blocks; a found block
-//     can then be queried for irreversibility.
-TEST(DashNodeInterfaceKat, ChainLockSeamPopulatesMap)
+// (c) ChainLock seam: new_chainlock delivers the payload exactly as received,
+//     and the Node has no per-message ChainLock store a peer could grow.
+template <typename T, typename = void>
+struct HasChainlockedBlocks : std::false_type {};
+template <typename T>
+struct HasChainlockedBlocks<T, std::void_t<decltype(std::declval<T&>().chainlocked_blocks)>>
+    : std::true_type {};
+static_assert(!HasChainlockedBlocks<dash::interfaces::Node>::value,
+              "dash::interfaces::Node must not keep a store of received "
+              "ChainLocks: they are unverified when new_chainlock fires and a "
+              "peer can relay any number of distinct ones");
+
+TEST(DashNodeInterfaceKat, ChainLockSeamDeliversPayloadAndKeepsNoStore)
 {
     dash::interfaces::Node node;
 
+    std::vector<std::pair<uint256, int32_t>> seen;
     node.new_chainlock.subscribe([&](std::pair<uint256, int32_t> cl){
-        node.chainlocked_blocks[cl.first] = cl.second;
+        seen.push_back(cl);
     });
 
     const uint256 won = id_of(0x7E);
-    EXPECT_EQ(node.chainlocked_blocks.count(won), 0u);
-
     node.new_chainlock.happened(std::make_pair(won, int32_t{1501677}));
+    node.new_chainlock.happened(std::make_pair(id_of(0x7F), int32_t{1501678}));
 
-    ASSERT_EQ(node.chainlocked_blocks.count(won), 1u);
-    EXPECT_EQ(node.chainlocked_blocks.at(won), 1501677);
+    ASSERT_EQ(seen.size(), 2u);
+    EXPECT_EQ(seen[0].first, won);
+    EXPECT_EQ(seen[0].second, 1501677);
+    EXPECT_EQ(seen[1].first, id_of(0x7F));
+    EXPECT_EQ(seen[1].second, 1501678);
+    EXPECT_FALSE(HasChainlockedBlocks<dash::interfaces::Node>::value);
 }
 
 // known_txs as a plain dedupe lookup the broadcaster consults.

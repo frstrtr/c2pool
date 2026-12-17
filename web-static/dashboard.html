@@ -2266,7 +2266,7 @@
                 </div>
             </div>
             <div class="stat-card kpi">
-                <h3>Node Fee: <span id="node_fee_percent">-</span>%</h3>
+                <h3>Node fee <span id="node_fee_percent">-</span>% &middot; Author fee <span id="author_fee_percent">-</span>%</h3>
                 <div class="stat-value success"><span id="payout_totamount">-</span> <small class="symbol-small" id="node_payout_symbol">-</small><span class="kpi-aux merged-child-hint" id="node_merged_payout">+<span id="node_merged_amount">0</span> <span id="node_merged_symbol" class="merged-child-symbol-hint">DOGE</span></span></div>
                 <div class="kpi-meta">
                     <div class="stat-detail">Per block found now</div>
@@ -4443,7 +4443,12 @@
             var time_to_block = local_stats.attempts_to_block / global_stats.pool_hash_rate;
             d3.select('#time_to_block').text(isFinite(time_to_block) ? format_dt(time_to_block) : '\u221E');
             var blocks_in_24h = (24 * 3600) / time_to_block;
-            var payout_per_block = (local / global_stats.pool_hash_rate) * local_stats.block_value_miner * (1 - local_stats.donation_proportion);
+            // block_value_miner is already net of the node fee; the author fee
+            // (the donation field of the shares) is what still comes off. A node
+            // without author_fee_percent: its donation_proportion, as before.
+            var author_fee_prop = (local_stats.author_fee_percent != null)
+                ? local_stats.author_fee_percent / 100 : local_stats.donation_proportion;
+            var payout_per_block = (local / global_stats.pool_hash_rate) * local_stats.block_value_miner * (1 - author_fee_prop);
             var expected_24h_payout = payout_per_block * blocks_in_24h;
             // The element for this now exists (Local Hash Rate card). Reveal it
             // only when the number is real: with no local miners, or before the
@@ -4667,6 +4672,11 @@
                 // Node fee percentage and computed amounts
                 var nodeFee = local_stats.fee != null ? local_stats.fee : 0;
                 d3.select('#node_fee_percent').text(d3.format('.1f')(nodeFee));
+                // Author fee: the donation this node's shares carry (--give-author).
+                // A node without author_fee_percent cannot say: its
+                // donation_proportion restates the node fee.
+                d3.select('#author_fee_percent').text(local_stats.author_fee_percent != null
+                    ? d3.format('.2f')(local_stats.author_fee_percent) : '\u2014');
                 // Display computed node fee amounts per block.
                 //
                 // There is ONE shared dashboard.html for every coin, so the
