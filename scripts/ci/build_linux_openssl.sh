@@ -34,10 +34,16 @@ set -euo pipefail
 OPENSSL_VERSION="3.5.10"
 OPENSSL_SHA256="809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
 OPENSSL_URL="https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
+# OpenSSL writes "built on: <date>" into libcrypto (crypto/cversion.c), and
+# the c2pool binaries link it through OpenSSL_version(). The date is
+# SOURCE_DATE_EPOCH when set, the build time otherwise, so it is pinned here
+# to the time of the tarball's top-level directory (fixed by its sha256);
+# two builds of the same tag then link the same bytes. Re-pin with the version.
+OPENSSL_SOURCE_DATE_EPOCH=1796135111
 
 # Bump when the way the library is built changes (options, flags), so every
 # runner's prefix is rebuilt.
-BUILD_REV=1
+BUILD_REV=2
 DEPS_KEY="openssl-${OPENSSL_VERSION}-${OPENSSL_SHA256:0:12}+linux-x86_64+r${BUILD_REV}"
 
 case "${1:-}" in
@@ -72,6 +78,7 @@ tar -xzf "$tarball" -C "$WORK"
 # no-tests/no-docs: not needed to link, and they double the build time.
 (
     cd "$WORK/openssl-${OPENSSL_VERSION}"
+    export SOURCE_DATE_EPOCH="$OPENSSL_SOURCE_DATE_EPOCH"
     ./Configure linux-x86_64 \
         --prefix=/opt/c2pool/openssl \
         --openssldir=/usr/lib/ssl \
@@ -98,6 +105,10 @@ done
 got="$(awk -F'"' '/# *define OPENSSL_VERSION_STR /{print $2}' "$PREFIX/include/openssl/opensslv.h")"
 echo "  opensslv.h: OPENSSL_VERSION_STR=$got"
 [ "$got" = "$OPENSSL_VERSION" ] || { echo "  WRONG VERSION (want $OPENSSL_VERSION)"; fail=1; }
+want_built_on="built on: $(LC_ALL=C date -u -d "@$OPENSSL_SOURCE_DATE_EPOCH" '+%a %b %e %H:%M:%S %Y') UTC"
+got_built_on="$(LC_ALL=C strings -a "$PREFIX/lib/libcrypto.a" | grep '^built on: ' | sort -u)"
+echo "  libcrypto: $got_built_on"
+[ "$got_built_on" = "$want_built_on" ] || { echo "  WRONG BUILD DATE (want '$want_built_on')"; fail=1; }
 [ "$fail" -eq 0 ] || { echo "[build_linux_openssl] verification failed" >&2; exit 1; }
 printf '%s\n' "$DEPS_KEY" > "$PREFIX/.deps-key"
 echo "[build_linux_openssl] done: OpenSSL ${OPENSSL_VERSION} at $PREFIX"
