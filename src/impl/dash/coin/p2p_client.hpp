@@ -7096,8 +7096,9 @@ private:
 
     ADD_P2P_HANDLER(clsig)
     {
-        // ChainLock announcement — finalization signal. Fire the event seam;
-        // recording into chainlocked_blocks is state population (E2+).
+        // ChainLock announcement — finalization signal. Fire the event seam
+        // only; nothing per message is stored (the signature is unverified
+        // here — the maintainer adopts the best one after it verifies).
         LOG_INFO << "[" << m_chain_label << "] chainlock from "
                  << (m_active ? m_active->key : std::string("?"))
                  << ": height=" << msg->m_height
