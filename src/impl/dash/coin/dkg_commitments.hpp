@@ -402,6 +402,20 @@ inline QcWindowBound qc_window_bound(const LlmqParamsView& p, uint32_t next_heig
     return b;
 }
 
+/// Can a final commitment for the quorum whose base block sits at
+/// `base_height` still be mined at or after `tip_height`? True while the DKG
+/// mining window of that base block's cycle is open or still ahead. A relayed
+/// commitment for which this is false can never be part of a block we build,
+/// so it is not worth holding. (Rotated quorums have base blocks at
+/// cycleStart + quorumIndex; qc_window_bound derives the cycle start from
+/// any height inside the cycle, so the same test covers them.)
+inline bool qc_window_open_at(const LlmqParamsView& p, uint32_t base_height,
+                              uint32_t tip_height)
+{
+    if (p.dkg_interval == 0) return false;
+    return tip_height <= qc_window_bound(p, base_height).last_height;
+}
+
 /// dashcore GetNumCommitmentsRequired, computed daemonlessly.
 ///
 ///   hash_at_height : header-chain lookup (height -> block hash);
@@ -738,6 +752,36 @@ public:
 
     size_t size() const { return m_cache.size(); }
     void   clear() { m_cache.clear(); }
+
+    /// Drop every commitment whose DKG mining window closed more than one full
+    /// DKG interval before `tip_height`. Such a commitment can no longer be
+    /// required by any height we build on, and without this the cache keeps
+    /// every commitment it ever admitted. One interval of slack keeps an entry
+    /// for a while after its window closes. An entry whose base height is
+    /// unknown (`base_height_of` returns nullopt) is kept: the cache cannot
+    /// date it. Returns the number of entries erased.
+    size_t prune_closed(LlmqNetwork net, uint32_t tip_height,
+                        const std::function<std::optional<uint32_t>(const uint256&)>& base_height_of)
+    {
+        size_t erased = 0;
+        for (auto it = m_cache.begin(); it != m_cache.end();) {
+            const LlmqParamsView* p = nullptr;
+            for (const auto& e : enabled_llmqs(net))
+                if (e.type == it->first.llmqType) { p = &e; break; }
+            if (p == nullptr || p->dkg_interval == 0) { ++it; continue; }
+            const auto base = base_height_of(it->first.quorumHash);
+            if (!base) { ++it; continue; }   // undatable: kept
+            const uint64_t window_end = qc_window_bound(*p, *base).last_height;
+            const uint64_t slack = p->dkg_interval;   // one full DKG interval
+            if (static_cast<uint64_t>(tip_height) > window_end + slack) {
+                it = m_cache.erase(it);
+                ++erased;
+                continue;
+            }
+            ++it;
+        }
+        return erased;
+    }
 
 private:
     struct Key {

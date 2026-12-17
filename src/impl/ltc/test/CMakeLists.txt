@@ -289,6 +289,10 @@ if (BUILD_TESTING AND GTest_FOUND)
     # CAuxPow::check, a root or chain that is not known fails closed, and the
     # one-chain (DOGE) bytes are pinned to the pre-fix path. Same folding rule.
     #
+    # node_share_stats_test.cpp: the /local_stats node_shares counts (p2pool
+    # get_stale_counts) and the V36 pplns_window, its half-life checked
+    # against the payout decay table. Same folding rule.
+    #
     # stale_report_test.cpp (#2250): the node's own orphan/DOA report in the
     # stale_info byte of its minted shares (p2pool work.py get_stale_counts /
     # get_work), the ledger over a real LTC chain, the job's ref_hash
@@ -552,6 +556,13 @@ if (BUILD_TESTING AND GTest_FOUND)
     # drew (was ~0.64 of them; field 0.08% of the block for --fee 1). Same
     # folding rule.
     #
+    # best_share_refresh_test.cpp: c2pool-ltc's best-share fan-out
+    # (impl/ltc/best_share_refresh.hpp) runs the miners' work in the call and
+    # the tip-driven dashboard feeds, then a window drop, as their own handler
+    # on the main loop: one pass for the latest change, none on a busy
+    # sharechain (it runs again). REAL io_context + core::LatestEventPass,
+    # recording web server. Same folding rule.
+    #
     # local_share_block_hook_test.cpp: a locally minted share that solves a
     # block reaches the found-block and merged-block hooks with the share
     # readable. notify_local_share verifies under its own EXCLUSIVE lock and
@@ -709,6 +720,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         # header_low_work_test.cpp: which headers the LTC and DOGE chains store (work, time)
         header_low_work_test.cpp
         hogaddr_spend_guard_test.cpp
+        host_port_args_test.cpp
         ingest_bounds_test.cpp
         ingest_convergence_test.cpp
         ingest_ownership_test.cpp
@@ -725,6 +737,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         io_phase_verified_counts_test.cpp
         legacy_addrme_self_probe_test.cpp
         listen_port_guard_test.cpp
+        best_share_refresh_test.cpp
         local_share_block_hook_test.cpp
         ltc_explorer_setting_test.cpp
         ltc_fd_plan_test.cpp
@@ -761,6 +774,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         mweb_state_hash_binding_test.cpp
         mweb_tx_wire_test.cpp
         node_fee_job_target_test.cpp
+        node_share_stats_test.cpp
         own_share_reject_marks_test.cpp
         parent_fetch_rotation_test.cpp
         peer_block_pow_carry_test.cpp

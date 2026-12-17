@@ -25,7 +25,9 @@
 //       connection is closed unused;
 //   (I) a dial whose completion never reports stops holding the next tick
 //       after DIAL_IN_FLIGHT_MAX (shortened here);
-//   (J) connect() on a stopped driver dials nothing.
+//   (J) connect() on a stopped driver dials nothing;
+//   (K) the merged CoinBroadcaster reports its slots as connected and its
+//       local daemon and connect-only peers as pinned (peers_in_use()).
 // (D) and (F) count SYN-SENT sockets in /proc/net/tcp: Linux only. Every
 // stop() here runs on the driver's io_context thread (on_io), as in the
 // nodes: the broadcaster is stopped on that thread or after its loop.
@@ -33,6 +35,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -477,4 +480,61 @@ TEST(LtcCoinDialInFlight, ConnectAfterStopDialsNothing)
     EXPECT_FALSE(reached) << "a stopped driver does not dial";
     EXPECT_TRUE(node->stopped());
     node.reset();
+}
+
+// (K) The merged CoinBroadcaster's /api/coin_peers in-use sets
+// (peers_in_use()): "connected" is every slot, "pinned" the local daemon and
+// every connect-only peer, connected or not. The lanes report these; the
+// feed filter (core::coin_peer_seeds_for_remote_viewer) leaves them out for
+// a viewer that is not direct local. The two targets never answer, so the
+// slots stay dialing and nothing is sent.
+TEST(MergedCoinBroadcasterPeersInUse, SlotsAreConnectedAndTheDaemonAndConnectOnlyArePinned)
+{
+    QuietLog quiet;
+    Blackhole daemon, named;
+    const auto dir = std::filesystem::temp_directory_path()
+                   / ("c2pool-ltc-inuse-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    boost::asio::io_context ioc;
+    c2pool::merged::PeerManagerConfig pm;
+    pm.disable_discovery = true;
+    pm.connect_only = {NetService("127.0.0.1", named.port)};
+    const std::string daemon_key = "127.0.0.1:" + std::to_string(daemon.port);
+    const std::string named_key = "127.0.0.1:" + std::to_string(named.port);
+    const nlohmann::json both = nlohmann::json::array({daemon_key, named_key});
+    nlohmann::json before, running, stopped;
+    std::unique_ptr<c2pool::merged::CoinBroadcaster> bc;
+    {
+        IoRunner run(ioc);
+        bc = std::make_unique<c2pool::merged::CoinBroadcaster>(
+            ioc, "LTC", std::vector<std::byte>(8, std::byte{0}), NetService("127.0.0.1", daemon.port),
+            dir.string(), pm);
+        on_io(ioc, [&] {
+            before = bc->peers_in_use();
+            bc->start();
+            running = bc->peers_in_use();
+        });
+        on_io(ioc, [&] {
+            bc->stop();
+            stopped = bc->peers_in_use();
+        });
+        on_io(ioc, [&] { bc.reset(); });
+    }
+    std::error_code fec;
+    std::filesystem::remove_all(dir, fec);
+
+    EXPECT_EQ(before["connected"], nlohmann::json::array()) << before.dump();
+    EXPECT_EQ(before["pinned"], both) << "pinned before any dial: " << before.dump();
+
+    std::vector<std::string> connected;
+    for (const auto& k : running["connected"])
+        connected.push_back(k.get<std::string>());
+    std::sort(connected.begin(), connected.end());
+    std::vector<std::string> want{daemon_key, named_key};
+    std::sort(want.begin(), want.end());
+    EXPECT_EQ(connected, want) << running.dump();
+    EXPECT_EQ(running["pinned"], both) << running.dump();
+
+    EXPECT_EQ(stopped["connected"], nlohmann::json::array()) << "stop() clears every slot";
+    EXPECT_EQ(stopped["pinned"], both) << "pinned, connected or not";
 }

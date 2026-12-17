@@ -26,6 +26,7 @@
 
 #include <impl/dash/coin/header_chain.hpp>
 #include <impl/dash/coin/chain_rpc.hpp>
+#include <impl/dash/coin/bestblock_announce.hpp>
 #include <impl/dash/coin/block.hpp>
 
 #include <core/uint256.hpp>
@@ -555,8 +556,9 @@ TEST(DashChainRpc, ChainInfoNoTipWithholdsEveryTipDerivedField) {
 
 // Anti-drift guard. chain_rpc::sync_status() reimplements the freshness
 // predicate over HeaderChain's PUBLIC api so header_chain.hpp needs no edit.
-// If someone changes HeaderChain::is_synced()'s window (or ours) without the
-// other, this goes red instead of the two silently disagreeing.
+// If someone changes HeaderChain::is_synced()'s window or the sign of its tip
+// age (or ours) without the other, this goes red instead of the two silently
+// disagreeing.
 TEST(DashChainRpc, SyncStatusMatchesHeaderChainIsSynced) {
     const uint32_t now = static_cast<uint32_t>(std::time(nullptr));
 
@@ -567,6 +569,158 @@ TEST(DashChainRpc, SyncStatusMatchesHeaderChainIsSynced) {
     auto stale = build_mined_chain(2, /*tip_time=*/now - 200'000u);  // ~55 h old
     EXPECT_FALSE(stale.hc->is_synced());
     EXPECT_EQ(chain_rpc::sync_status(*stale.hc, now).synced, stale.hc->is_synced());
+
+    // A tip 1 min ahead of the clock: negative age, synced in both.
+    auto ahead = build_mined_chain(2, /*tip_time=*/now + 60);
+    EXPECT_TRUE(ahead.hc->is_synced());
+    EXPECT_EQ(chain_rpc::sync_status(*ahead.hc, now).synced, ahead.hc->is_synced());
+
+    // A tip 25 h old: just past the 24 h window, synced in neither.
+    auto past_window = build_mined_chain(2, /*tip_time=*/now - 90'000u);
+    EXPECT_FALSE(past_window.hc->is_synced());
+    EXPECT_EQ(chain_rpc::sync_status(*past_window.hc, now).synced,
+              past_window.hc->is_synced());
+}
+
+// A tip stamped ahead of the clock is synced. Admission takes a header up to
+// MAX_TIME_AHEAD (2 h) past the clock; such a tip has a negative age, as
+// chain_rpc::sync_status reads it. is_synced reads the system clock (the
+// store's set_clock is the admission clock), so the tips are timed from
+// std::time with a margin.
+TEST(DashHeaderChain, IsSyncedCountsATipAheadOfTheClock) {
+    const uint32_t now = static_cast<uint32_t>(std::time(nullptr));
+    for (const uint32_t ahead : {60u, 3600u}) {
+        auto mc = build_mined_chain(2, /*tip_time=*/now + ahead);
+        ASSERT_TRUE(mc.hc->tip().has_value());
+        ASSERT_EQ(mc.hc->tip()->hash, mc.hashes.back()) << "fixture: the mined tip is the tip";
+        ASSERT_EQ(mc.tip_time, now + ahead) << "fixture";
+        EXPECT_TRUE(mc.hc->is_synced()) << "tip " << ahead << " s ahead of the clock";
+    }
+}
+
+// ─── #1046: the coin-p2p arm's bestblock announcement ───────────────────────
+// bestblock_to_announce() picks the header the daemonless node sends to its
+// pool peers when the coin tip changes: the new tip's own header, and only
+// while the chain is synced.
+
+TEST(DashBestblockAnnounce, SyncedTipAnnouncesItsOwnHeader) {
+    const uint32_t now = static_cast<uint32_t>(std::time(nullptr));
+    auto mc = build_mined_chain(3, /*tip_time=*/now - 600);   // 10 min old
+    ASSERT_TRUE(mc.hc->is_synced());
+
+    auto hdr = bestblock_to_announce(*mc.hc, mc.hashes.back());
+    ASSERT_TRUE(hdr.has_value()) << "a synced tip must be announced";
+    EXPECT_EQ(x11_hash(*hdr), mc.hashes.back())
+        << "the announced header is the new tip's header";
+    EXPECT_EQ(hdr->m_previous_block, mc.hashes[2]);
+}
+
+// A tip ahead of the clock (admission allows up to 2 h) is synced, so it is
+// announced.
+TEST(DashBestblockAnnounce, TipAheadOfTheClockIsAnnounced) {
+    const uint32_t now = static_cast<uint32_t>(std::time(nullptr));
+    for (const uint32_t ahead : {60u, 3600u}) {
+        auto mc = build_mined_chain(3, /*tip_time=*/now + ahead);
+
+        auto hdr = bestblock_to_announce(*mc.hc, mc.hashes.back());
+        ASSERT_TRUE(hdr.has_value())
+            << "a tip " << ahead << " s ahead of the clock must be announced";
+        EXPECT_EQ(x11_hash(*hdr), mc.hashes.back());
+        EXPECT_EQ(hdr->m_timestamp, now + ahead);
+    }
+}
+
+TEST(DashBestblockAnnounce, TipOutsideTheSyncWindowAnnouncesNothing) {
+    const uint32_t now = static_cast<uint32_t>(std::time(nullptr));
+    auto mc = build_mined_chain(3, /*tip_time=*/now - 200'000u);   // ~55 h old
+    ASSERT_FALSE(mc.hc->is_synced());
+
+    EXPECT_FALSE(bestblock_to_announce(*mc.hc, mc.hashes.back()).has_value())
+        << "a header catch-up must not announce the tips it passes through";
+}
+
+TEST(DashBestblockAnnounce, NullOrUnknownTipAnnouncesNothing) {
+    const uint32_t now = static_cast<uint32_t>(std::time(nullptr));
+    auto mc = build_mined_chain(3, /*tip_time=*/now - 600);
+    ASSERT_TRUE(mc.hc->is_synced());
+
+    EXPECT_FALSE(bestblock_to_announce(*mc.hc, uint256::ZERO).has_value());
+    // Not the fixture's genesis stub (...aa), not a mined header.
+    uint256 unknown;
+    unknown.SetHex("00000000000000000000000000000000000000000000000000000000000000bb");
+    ASSERT_NE(unknown, mc.params.genesis_hash);
+    ASSERT_FALSE(mc.hc->get_header(unknown).has_value()) << "fixture: the chain does not hold it";
+    EXPECT_FALSE(bestblock_to_announce(*mc.hc, unknown).has_value())
+        << "a hash the chain does not hold has no header to announce";
+}
+
+// Dash Core Chainstate::IsInitialBlockDownload (validation.cpp:1981-2003) on
+// the header tip, with Dash's max tip age default (DEFAULT_MAX_TIP_AGE{6h},
+// v24.0.2 src/kernel/chainstatemanager_opts.h:18): in the initial block download while the
+// tip time is more than 6 h before the chain's clock (validation.cpp:1998
+// compares with <), then out of it for good (the m_cached_finished_ibd latch).
+// main_dash feeds this to the coin client on every header tip change
+// (net_processing.cpp:2281); test_dash_coin_p2p_pool.cpp pins that wiring.
+TEST(DashHeaderChainIbd, LeavesInitialBlockDownloadOnARecentTipAndLatches) {
+    auto mc = build_mined_chain(3, /*tip_time=*/1'800'000'000u);
+    HeaderChain& hc = *mc.hc;
+    const int64_t tip = mc.tip_time;
+    EXPECT_EQ(HeaderChain::IBD_MAX_TIP_AGE_SEC, 6 * 60 * 60);
+
+    set_test_clock(hc, tip + 6 * 60 * 60 + 1);   // older than the max tip age
+    EXPECT_TRUE(hc.is_initial_block_download());
+    EXPECT_TRUE(hc.is_initial_block_download()) << "nothing is latched while in IBD";
+
+    set_test_clock(hc, tip + 6 * 60 * 60);       // exactly the max tip age: not older
+    EXPECT_FALSE(hc.is_initial_block_download());
+
+    set_test_clock(hc, tip + 100 * 60 * 60);     // the tip is old again: latched
+    EXPECT_FALSE(hc.is_initial_block_download());
+}
+
+// No tip, or only the genesis stub (no header time): in the initial block
+// download (validation.cpp:1993-1994 for no tip).
+TEST(DashHeaderChainIbd, NoTipOrAStubTipIsInitialBlockDownload) {
+    const DashChainParams params = make_easy_test_params();
+    HeaderChain none(params, /*db_path=*/"");   // deliberately NOT init()ed
+    EXPECT_TRUE(none.is_initial_block_download());
+
+    HeaderChain stub(params, /*db_path=*/"");
+    ASSERT_TRUE(stub.init());
+    set_test_clock(stub);
+    EXPECT_TRUE(stub.is_initial_block_download());
+}
+
+// A tip that does not run through the fast-start anchor is in the initial
+// block download whatever its time: the anchor rule stands in for Core's
+// minimum chain work term (validation.cpp:1995-1997). A --dash-header-checkpoint
+// tip (set_dynamic_checkpoint) holds no parent, so it does not run through the
+// anchor. The clock is set below the max tip age, so the time term passes on a
+// synthetic tip (time 0) and only the anchor term decides; the anchor itself,
+// as the tip, is the control.
+TEST(DashHeaderChainIbd, ATipNotThroughTheAnchorIsInitialBlockDownload) {
+    auto params = make_easy_test_params();
+    DashChainParams::Checkpoint cp{};
+    cp.height = 1000;
+    cp.hash.SetHex("00000000000000000000000000000000000000000000000000000000000000cc");
+    params.fast_start_checkpoint = cp;
+    constexpr int64_t kEarlyClock = 1000;   // < IBD_MAX_TIP_AGE_SEC: time 0 is not too old
+
+    HeaderChain at_anchor(params, /*db_path=*/"");
+    set_test_clock(at_anchor, kEarlyClock);
+    ASSERT_TRUE(at_anchor.init());
+    ASSERT_EQ(at_anchor.height(), 1000u);
+    EXPECT_FALSE(at_anchor.is_initial_block_download()) << "the anchor runs through itself";
+
+    uint256 off_tip;
+    off_tip.SetHex("00000000000000000000000000000000000000000000000000000000000000dd");
+    HeaderChain off(params, /*db_path=*/"");
+    set_test_clock(off, kEarlyClock);
+    ASSERT_TRUE(off.init());
+    off.set_dynamic_checkpoint(1100, off_tip);
+    ASSERT_EQ(off.height(), 1100u);
+    EXPECT_TRUE(off.is_initial_block_download()) << "the tip does not run through the anchor";
+    EXPECT_TRUE(off.is_initial_block_download()) << "nothing is latched while in IBD";
 }
 
 // getbestblockhash and getblockchaininfo are served by one backend, so they
@@ -1473,6 +1627,71 @@ TEST(DashHeaderChainAnchor, StoredTipOffTheAnchorIsReselectedAtLoad)
         ASSERT_TRUE(hc.tip().has_value());
         EXPECT_EQ(hc.height(), K) << "the re-selected tip must be durable";
         EXPECT_EQ(hc.tip()->hash, n.hash[K]);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// ── A warm restart on a fresh stored tip (Dash Core v24.0.2). ──
+// main_dash starts its header chain as this test reopens it: the
+// HeaderChain(params, <datadir>/dash_headers) constructor, then init()
+// (load_from_db, then reselect_anchored_tip). Loading the store is not a tip
+// change, and main_dash calls is_initial_block_download() only from its
+// tip-changed callback. Asked on the loaded tip, is_initial_block_download()
+// is false at the first call when that tip is within the max tip age, and the
+// answer is latched (validation.cpp:1981-2003). A stale stored tip is in the
+// initial block download. The coin client's flag is a separate matter: like
+// Dash Core's (net_processing.cpp:2281, fed only by UpdatedBlockTip, which is
+// sent only when blocks were connected, validation.cpp:3826 and 3833-3836) it
+// stays false until the first header tip change; see test_dash_coin_p2p_pool
+// DashCoinP2PServiceFlags.warm_restart_requires_node_network_until_the_first_tip_change.
+TEST(DashHeaderChainIbd, WarmRestartOnAFreshStoredTipIsOutOfIbdAtTheFirstQuery)
+{
+    constexpr uint32_t A = 40, K = 50;
+    AnchoredNet n = make_anchored_net(K, A);
+    const int64_t tip_time = n.hdr[K].m_timestamp;
+
+    const auto dir = std::filesystem::temp_directory_path()
+        / ("c2pool-hc-ibd-warm-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const std::string db = (dir / "dash_headers").string();
+
+    // The node ran and synced its store up to a live tip.
+    {
+        HeaderChain hc(n.params, db);
+        ASSERT_TRUE(hc.init());
+        resync_from_locator(hc, n, K);
+        ASSERT_EQ(hc.height(), K);
+    }
+
+    // Restarted one block interval later.
+    {
+        HeaderChain hc(n.params, db);
+        set_test_clock(hc, tip_time + 150);
+        int tip_changes = 0;
+        hc.set_on_tip_changed([&](const uint256&, uint32_t, const uint256&, uint32_t, bool) {
+            ++tip_changes;
+        });
+        ASSERT_TRUE(hc.init());
+        ASSERT_TRUE(hc.tip().has_value());
+        EXPECT_EQ(hc.height(), K) << "the stored tip is loaded";
+        EXPECT_EQ(hc.tip()->hash, n.hash[K]);
+        EXPECT_EQ(tip_changes, 0) << "loading the store is not a header tip change";
+
+        EXPECT_FALSE(hc.is_initial_block_download())
+            << "a fresh loaded tip is out of the initial block download at the first call";
+        set_test_clock(hc, tip_time + 100 * 60 * 60);
+        EXPECT_FALSE(hc.is_initial_block_download()) << "and the answer is latched";
+        EXPECT_EQ(tip_changes, 0);
+    }
+
+    // Restarted after more than the max tip age: in the initial block download.
+    {
+        HeaderChain hc(n.params, db);
+        set_test_clock(hc, tip_time + HeaderChain::IBD_MAX_TIP_AGE_SEC + 1);
+        ASSERT_TRUE(hc.init());
+        EXPECT_EQ(hc.height(), K);
+        EXPECT_TRUE(hc.is_initial_block_download());
     }
     std::filesystem::remove_all(dir);
 }
