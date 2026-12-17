@@ -203,8 +203,10 @@ jobs:
       - name: Provision pinned OpenSSL
         if: steps.presence.outputs.exists == '1'
         run: |
-          prefix="$HOME/.c2pool-deps/linux-openssl"
-          mkdir -p "$HOME/.c2pool-deps"
+          # One prefix per DEPS_KEY: a run of another ref with another pin
+          # builds its own and never removes the one this run links.
+          prefix="$HOME/.c2pool-deps/linux-openssl/$(bash scripts/ci/build_linux_openssl.sh --key)"
+          mkdir -p "$HOME/.c2pool-deps/linux-openssl"
           exec {lockfd}>"$HOME/.c2pool-deps/linux-openssl.lock"
           flock "$lockfd"
           JOBS="${BUILD_J:-4}" bash scripts/ci/build_linux_openssl.sh "$prefix"
@@ -227,8 +229,10 @@ jobs:
       - name: Provision pinned libsecp256k1
         if: steps.presence.outputs.exists == '1'
         run: |
-          prefix="$HOME/.c2pool-deps/linux-secp256k1"
-          mkdir -p "$HOME/.c2pool-deps"
+          # One prefix per DEPS_KEY: a run of another ref with another pin
+          # builds its own and never removes the one this run links.
+          prefix="$HOME/.c2pool-deps/linux-secp256k1/$(bash scripts/ci/build_linux_secp256k1.sh --key)"
+          mkdir -p "$HOME/.c2pool-deps/linux-secp256k1"
           exec {lockfd}>"$HOME/.c2pool-deps/linux-secp256k1.lock"
           flock "$lockfd"
           JOBS="${BUILD_J:-4}" bash scripts/ci/build_linux_secp256k1.sh "$prefix"
