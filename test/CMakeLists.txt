@@ -542,12 +542,15 @@ if (BUILD_TESTING AND GTest_FOUND)
     gtest_add_tests(test_dash_node "" AUTO)
     # Guard for that rule: ctest must list the DashRoundSegments cases
     # (test_dash_round_segment_wiring.cpp). With that file added after
-    # gtest_add_tests, ctest lists none of them and this test fails.
+    # gtest_add_tests, ctest lists none of them and this test fails. It
+    # reads this directory's CTestTestfile.cmake (check_ctest_lists.cmake)
+    # rather than running ctest: a nested ctest rewrites the running
+    # ctest's Testing/Temporary/LastTest.log.
     add_test(NAME test_dash_node_lists_round_segment_tests
-             COMMAND ${CMAKE_CTEST_COMMAND} -N -R "^DashRoundSegments\\."
-             WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-    set_tests_properties(test_dash_node_lists_round_segment_tests PROPERTIES
-        PASS_REGULAR_EXPRESSION "Total Tests: [1-9]")
+             COMMAND ${CMAKE_COMMAND}
+                 -DCTEST_FILE=${CMAKE_CURRENT_BINARY_DIR}/CTestTestfile.cmake
+                 -DSUITE=DashRoundSegments
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/check_ctest_lists.cmake)
 
     # DASH S8 per-miner work-target MODULATION KAT (work.py:308-326 oracle pin):
     # pool-share cap (1.67%) + dust-threshold ease + average_attempts_to_target.
