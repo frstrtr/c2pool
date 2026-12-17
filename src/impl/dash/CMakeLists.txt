@@ -122,9 +122,12 @@ target_link_libraries(dash core pool sharechain c2pool_storage dash_x11 btclibs 
 # CSHA256, ...) internal to the object, so it can never ODR-collide with
 # c2pool's own btclibs copies of the same names at the c2pool-dash final link.
 # Links the system libsecp256k1 c2pool already depends on (ECDSA CHECKSIG). The
-# ONLY consumers are c2pool-dash (via the --embedded-fold-checkscripts lambda in
-# main_dash.cpp, default-OFF) and the test_dash_mempool KAT; the shared LTC
-# launcher never links it. SAFE-ADDITIVE, src/impl/dash only.
+# ONLY consumers are c2pool-dash (via the set_script_check lambda in
+# main_dash.cpp; on by default whenever an input-script source exists, i.e. the
+# --embedded-utxo view or the live fold (--embedded-fold-live), opt out with
+# --embedded-fold-checkscripts=false, see coin/checkscripts_policy.hpp) and the
+# test_dash_mempool KAT; the shared LTC launcher never links it. SAFE-ADDITIVE,
+# src/impl/dash only.
 set(_dash_scriptcheck_root ${CMAKE_CURRENT_SOURCE_DIR}/coin/vendor/dashscript)
 add_library(dash_scriptcheck SHARED
     ${_dash_scriptcheck_root}/c2pool_scriptcheck.cpp
