@@ -207,13 +207,16 @@ ServePassOut serve_pass(Ops& ops, ServePassState& st, ServeDueIn in) {
 //   3 kept      one run_kept() pass over the kept own shares
 //   4 stop      the listener (its join before the relay stops), the keyer, the relay
 //   5 save      the row weights saved, the listener's log printed
-//   6 backend   the native node stopped (its clean-stop snapshot)
+//   6 announce  --arm-order p2p-first only: the parked Monero blocks re-announced once (P2pBlockPublisher::
+//               reannounce_parked), before the native node stops
+//   7 backend   the native node stopped (its clean-stop snapshot)
 // Two steps are written and NOT RUN here, because the policy number each needs has no value yet: the queued submits'
 // drain after step 2 (StratumListener::drain_submits, its time bound) and the send-queue wait before the relay's links
 // stop (wait_send_queues, its cap). The result names both in `not_run`, and the teardown prints them at every stop.
 struct OrderedStop {
     bool gate_closed = false;               // the gate read at step 2
     std::optional<MinerWithdraw> hits;      // step 2's withdraw; none: no CPU miner
+    bool reannounced = false;               // step 6 ran
     std::vector<std::string> not_run;       // the written steps not run, by name
 };
 
@@ -227,6 +230,8 @@ struct OrderedStopOps {
     std::function<void()> stop_keyer;
     std::function<void()> stop_relay;
     std::function<void()> save;
+    bool p2p_first = false;                                              // --arm-order p2p-first
+    std::function<void()> reannounce;
     std::function<void()> stop_backend;
 };
 
@@ -243,6 +248,10 @@ OrderedStop ordered_stop(Ops& ops) {
     s.not_run.push_back("the relay send-queue wait (wait_send_queues): its cap has no value");
     ops.stop_relay();
     ops.save();
+    if (ops.p2p_first) {
+        ops.reannounce();
+        s.reannounced = true;
+    }
     ops.stop_backend();
     return s;
 }

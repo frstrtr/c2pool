@@ -2239,6 +2239,15 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         if (!rows.save(w)) std::printf("follower: row weights save FAILED: %s\n", w.c_str());
         for (const std::string& l : listener.drain_log()) std::printf("  [stratum] %s\n", l.c_str());
     };
+    sops.p2p_first = p2p_first;
+    sops.reannounce = [&] {
+        if (!publisher) return;
+        const std::size_t parked = publisher->parked();
+        const std::uint64_t late = publisher->late_reached();
+        publisher->reannounce_parked();
+        std::printf("publish: stop: the parked set (%zu) re-announced once: %llu reached a peer, %zu still parked\n",
+                    parked, static_cast<unsigned long long>(publisher->late_reached() - late), publisher->parked());
+    };
     sops.stop_backend = [&] { backend->stop(); };
     const pb::OrderedStop ostop = pb::ordered_stop(sops);
     for (const std::string& n : ostop.not_run) std::printf("stop: NOT RUN: %s\n", n.c_str());

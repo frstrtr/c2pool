@@ -269,15 +269,33 @@ public:
     // so no two paths can deliver the same block.
     void tick() { tick_at(now_ms()); }
 
-    void tick_at(std::uint64_t now) {
+    void tick_at(std::uint64_t now) { run_parked(now, /*every=*/false); }
+
+    // THE RE-ANNOUNCE AT A STOP (main thread, --arm-order p2p-first, before
+    // the native node stops): ONE pass over the parked set, every parked
+    // block due or not, oldest first, at most max_parked of them, each
+    // through the tick's own steps (dropped when our own best chain disowns
+    // it; one frame from the retained bytes; THE found event when a peer
+    // took it; else abandoned or parked again, as a tick leaves it). Nothing
+    // parked: nothing sent.
+    void reannounce_parked() { run_parked(now_ms(), /*every=*/true); }
+
+private:
+    // The tick's steps for the parked blocks taken: the due ones (`every`
+    // false) or every one, due or not, up to max_parked (`every` true).
+    void run_parked(std::uint64_t now, bool every) {
         std::vector<Parked> due;
         RetryPolicy pol;
         {
             std::lock_guard<std::mutex> lk(m_park_mx);
             pol = m_retry;
             for (auto it = m_parked.begin(); it != m_parked.end();) {
-                if (now >= it->next_at) { due.push_back(std::move(*it)); it = m_parked.erase(it); }
-                else ++it;
+                if (every ? due.size() < pol.max_parked : now >= it->next_at) {
+                    due.push_back(std::move(*it));
+                    it = m_parked.erase(it);
+                } else {
+                    ++it;
+                }
             }
         }
         for (Parked& p : due) {
@@ -340,6 +358,7 @@ public:
         }
     }
 
+public:
     // --- diagnostics ---------------------------------------------------------
     std::uint64_t calls()    const { return m_calls.load(); }
     // The parked re-announce. parked() is the number waiting right now; the
