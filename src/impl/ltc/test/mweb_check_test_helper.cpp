@@ -26,12 +26,12 @@
 #include "mweb_check_protocol.hpp"
 
 #include <csignal>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
+#include <fcntl.h>
 #include <unistd.h>
 
 extern char** environ;
@@ -127,10 +127,14 @@ int main(int argc, char** argv)
     if (kind == "hang") {
         // The pid goes to "<argv[0]>.pid" (beside the kind link): the
         // helper has no environment to carry a path.
+        // Owner-only file (0600).
         const std::string f = std::string(argc > 0 && argv[0] ? argv[0] : "") + ".pid";
-        if (FILE* out = std::fopen(f.c_str(), "w")) {
-            std::fprintf(out, "%d\n", static_cast<int>(getpid()));
-            std::fclose(out);
+        const int fd = ::open(f.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            const std::string line = std::to_string(static_cast<int>(getpid())) + "\n";
+            const ssize_t n = ::write(fd, line.data(), line.size());
+            (void)n;
+            ::close(fd);
         }
         sleep_forever();
     }
