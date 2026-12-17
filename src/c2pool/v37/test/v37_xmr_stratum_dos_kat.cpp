@@ -527,15 +527,16 @@ int main() {
         std::string burst;
         for (std::uint32_t i = 0; i < 8; ++i) burst += submit_req(300 + i, jid, 3000 + i) + "\n";
         (void)!::write(fa, burst.data(), burst.size());
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));   // test input: the burst read into the queue
         R.L.stop_intake();
         const auto t0 = Clock::now();
         const o2::StratumListener::SubmitDrain d1 = R.L.drain_submits(std::chrono::milliseconds(250));   // test input
         const long d1_ms =
                 static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count());
         const int hashed1 = R.ver.hashes.load();
+        const long slack = 3;   // test input: the check allows up to 3 verifications (100 ms each) past the bound
         check("SD10 the drain ends at its bound (250 ms, 100 ms per verification) and leaves the rest queued",
-              !jid.empty() && d1.left > 0 && d1.verified >= 1 && hashed1 < 8 && d1_ms < 250 + 3 * 100,
+              !jid.empty() && d1.left > 0 && d1.verified >= 1 && hashed1 < 8 && d1_ms < 250 + slack * 100,
               "verified=" + std::to_string(d1.verified) + " left=" + std::to_string(d1.left) + " in " +
                       std::to_string(d1_ms) + " ms");
         const int shares_at_close = R.sink.shares.load();
@@ -567,7 +568,7 @@ int main() {
         std::string burst;
         for (std::uint32_t i = 0; i < 6; ++i) burst += submit_req(400 + i, jid, 4000 + i) + "\n";
         (void)!::write(fa, burst.data(), burst.size());
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));   // test input: the burst read into the queue
         R.L.stop_intake();
         const o2::StratumListener::SubmitDrain d = R.L.drain_submits(std::chrono::milliseconds(10000));   // test input
         int ok = 0;
