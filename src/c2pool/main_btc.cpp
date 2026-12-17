@@ -2153,15 +2153,25 @@ int main(int argc, char* argv[])
     // ── PPLNS + ref_hash callbacks (Phase 8d) ────────────────────────────
     //
     // These wire the BTCWorkSource's coinbase builder to the live BTC
-    // sharechain via btc::ShareTracker. The pplns lambda is the real
-    // deal — calls get_v35_expected_payouts under read_tracker() guard.
-    // The ref_hash lambda is a SOPHISTICATED STUB: it calls
-    // compute_ref_hash_for_work with sane defaults for tracker-derived
-    // fields (absheight, abswork, far_share_hash). Until those are
-    // properly walked from the tracker, the resulting ref_hash will not
-    // match what live SPB peers expect — c2pool-btc-built shares get
-    // produced locally but won't be accepted by the wider sharechain.
-    // That's the next concrete TODO; the wiring + payouts are now real.
+    // sharechain via btc::ShareTracker, each under a read_tracker() guard and
+    // at the share version the ratchet entry steps to:
+    //   • V35 outputs (set_v35_outputs_fn): below V36, the outputs the
+    //     verifier rebuilds for the job's share (btc::compute_v35_payouts);
+    //     nullopt at V36.
+    //   • PPLNS map (set_pplns_fn): at V36, get_expected_payouts (decayed
+    //     PPLNS, the combined donation script); below V36,
+    //     get_v35_expected_payouts. The work source adds the finder fee only
+    //     below V36.
+    //   • share fields (set_ref_hash_fn): walks the tracker from the job's
+    //     previous share for bits/max_bits (compute_share_target), absheight,
+    //     abswork, far_share_hash, the clipped timestamp and the V36 merged
+    //     payout hash, and returns the share version and the desired version
+    //     the job mints.
+    // A busy sharechain (read_tracker() fails): the V35 outputs callback
+    // throws below V36 and the PPLNS map callback at V36 (the version last
+    // minted decides), and the job is held and built again on the next try;
+    // the share-fields callback returns V35 with block-bits fallback fields,
+    // and the work source holds a V36 job whose share fields are not V36.
 
     auto* p2p_node_raw = p2p_node.get();  // captured by reference into lambdas
 
@@ -2221,7 +2231,7 @@ int main(int argc, char* argv[])
     }
 
     work_source->set_pplns_fn(
-        [p2p_node_raw, ratchet_entry, ws = work_source.get()](
+        [p2p_node_raw, auto_ratchet, ratchet_entry, ws = work_source.get()](
                        const uint256& best_share_hash,
                        const uint256& block_target,
                        uint64_t subsidy,
@@ -2231,9 +2241,11 @@ int main(int argc, char* argv[])
             if (!p2p_node_raw) return {};
             auto guard = p2p_node_raw->read_tracker();
             if (!guard) {
-                // Tracker busy with compute thread — return empty so the
-                // coinbase falls back to single-output mode for THIS work
-                // refresh. Next refresh will likely succeed.
+                // The version last minted decides, as in the V35 outputs hook
+                // below: a V36 job waits for the sharechain (the job is held);
+                // below V36 the map is empty for this work refresh.
+                if (auto_ratchet->mint_version_peek() >= 36)
+                    throw std::runtime_error("the sharechain is busy");
                 return {};
             }
             // Pillar 1: AutoRatchet picks the live share version from chain
@@ -2243,16 +2255,18 @@ int main(int argc, char* argv[])
             auto [share_version, desired_ver] = ratchet_entry->step(guard);
             auto correct_donation = btc::PoolConfig::get_donation_script(share_version);
             ws->set_donation_script(correct_donation);
-            try {
-                if (share_version < 36)
+            if (share_version < 36) {
+                try {
                     return guard->get_v35_expected_payouts(
                         best_share_hash, block_target, subsidy, correct_donation);
-                return guard->get_expected_payouts(
-                    best_share_hash, block_target, subsidy, correct_donation);
-            } catch (const std::exception& e) {
-                LOG_WARNING << "[BTC-STRATUM] get_expected_payouts threw: " << e.what();
-                return {};
+                } catch (const std::exception& e) {
+                    LOG_WARNING << "[BTC-STRATUM] get_expected_payouts threw: " << e.what();
+                    return {};
+                }
             }
+            // V36: a throw here holds the job.
+            return guard->get_expected_payouts(
+                best_share_hash, block_target, subsidy, correct_donation);
         });
 
     // V35 author outputs: the payouts generate_share_transaction rebuilds for
@@ -3106,7 +3120,10 @@ int main(int argc, char* argv[])
         // sharechain listen (--sharechain-port aware, 9333 default) -> p2p_port.
         mi->set_worker_port(stratum_port);
         // /local_stats: jobs refused because their block would pass the
-        // weight or sigop limit (chained after any coin metrics already set).
+        // weight or sigop limit, jobs held because their outputs do not sum to
+        // the coinbase value, and V36 shares minted here that were not added
+        // because their coinbase is not the rebuild's (chained after any coin
+        // metrics already set).
         {
             auto prev_metrics = mi->coin_metrics_fn();
             std::weak_ptr<btc::stratum::BTCWorkSource> weak_ws = work_source;
@@ -3118,7 +3135,9 @@ int main(int argc, char* argv[])
                     out["jobs_refused_oversize"] = ws->jobs_refused_oversize();
                     out["jobs_refused_unmeasured"] = ws->jobs_refused_unmeasured();
                     out["submits_refused_extranonce"] = ws->submits_refused_extranonce();
+                    out["jobs_held_output_sum"] = ws->jobs_held_output_sum();
                 }
+                out["minted_v36_gentx_mismatch"] = btc::local_v36_gentx_mismatch();
                 return out;
             });
         }

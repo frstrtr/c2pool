@@ -90,6 +90,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         template_sigops_test.cpp
         coinbase_budget_test.cpp
         v35_address_test.cpp
+        v36_job_coinbase_test.cpp   # a job pays the outputs its share's rebuild gives (V35, V36); the V36 mint check
         version_follow_test.cpp
         version_check_drain_test.cpp   # a busy version-message check is parked, drained by the IO phases
         version_check_park_test.cpp

@@ -23,6 +23,7 @@
 #include <impl/btc/coin/mempool.hpp>
 #include <impl/btc/config_coin.hpp>             // btc::address_acceptance (#961 registry-sourced payout check)
 #include <impl/btc/v35_address.hpp>             // v35_share_address_for_script (the V35 login refusal)
+#include <impl/btc/v35_payouts.hpp>             // V35_MAX_DESTS (a cut V35 list)
 #include <impl/btc/coin/template_builder.hpp>  // build_template + merkle_hash_pair
 #include <impl/btc/coin/sigops.hpp>            // the job block-fit check (sigop cost)
 #include <core/coin/sigop_cost.hpp>
@@ -559,7 +560,10 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
     //   Outputs:
     //     ── (segwit witness commitment FIRST if active — TODO 8c)
     //     ── PPLNS payouts (sorted asc by amount, asc by script)
-    //        + finder fee subsidy/200 added to miner, deducted from donation
+    //        + below V36: finder fee subsidy/200 added to miner, deducted
+    //          from donation (a V36 job pays no finder fee)
+    //     ── donation output: the residual, so the outputs sum to the
+    //        coinbase value (a job whose outputs do not is held)
     //     ── OP_RETURN: 0 sats, script = 6a 28 [ref_hash 32B] [nonce 8B-slot]
     //        The 8-byte nonce slot is filled at submit time by
     //        extranonce1(4) || extranonce2(4) — see c2pool's hash_link
@@ -724,19 +728,25 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
         try {
             payouts = pplns_fn(prev_share_hash, block_target, coinbasevalue, donation_script);
         } catch (const std::exception& e) {
-            LOG_WARNING << "[BTC-STRATUM] pplns_fn threw: " << e.what()
-                        << " — falling back to single-output coinbase";
-            payouts.clear();
+            // No PPLNS map (main_btc: a V36 job while the sharechain is busy):
+            // no job, as a V35 job without its outputs.
+            core::stratum::CoinbaseResult held;
+            held.held = true;
+            held.held_reason = std::string("no PPLNS payouts: ") + e.what();
+            return held;
+        }
+        // The donation script of the map's share version (main_btc sets it
+        // before the map): the job's donation output, also on the first job
+        // after the share version changed.
+        {
+            std::lock_guard<std::mutex> lk(callback_mutex_);
+            donation_script = donation_script_;
         }
         // The PPLNS map path found the share V35 (its donation script is the
         // V35 one): the share version changed after the V35 outputs were
         // asked for. A share minted on this job would not verify: no job.
         if (v35_outputs_fn && !eff_script.empty()) {
-            std::vector<unsigned char> now_donation;
-            {
-                std::lock_guard<std::mutex> lk(callback_mutex_);
-                now_donation = donation_script_;
-            }
+            const std::vector<unsigned char>& now_donation = donation_script;
             if (std::equal(now_donation.begin(), now_donation.end(),
                            core::donation::DONATION_SCRIPT.begin(), core::donation::DONATION_SCRIPT.end())) {
                 core::stratum::CoinbaseResult held;
@@ -757,72 +767,6 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
             held.held_reason = "a payout output has an empty script";
             return held;
         }
-
-    // v35 finder fee (verify-exact): 0.5% of the coinbase value is added to the
-    // share-finder's output UNCONDITIONALLY. This mirrors the verify side
-    // (share_check.hpp generate_share_transaction: amounts[finder] += subsidy/200)
-    // and the p2pool reference (data.py generate_transaction). The donation output
-    // is recomputed as the residual (subsidy − sum(payouts)) AFTER this add — the
-    // same way verify derives it — rather than being min-capped against the
-    // donation entry. The old min-cap tied the finder fee to the donation entry
-    // being present and could diverge from verify by up to the cap. Integer floor
-    // division (subsidy//200), no float on the money path; the moved value is an
-    // exact integer satoshi count (<= 2^53, exact in double).
-    if (!payouts.empty() && coinbasevalue > 0 && !eff_script.empty()) {
-        payouts[eff_script] += static_cast<double>(coinbasevalue / 200);
-    }
-
-    // Degraded fallback: full subsidy → miner/owner (only if the resolved
-    // address is OK).
-    if (payouts.empty() && !eff_script.empty()) {
-        payouts[eff_script] = static_cast<double>(coinbasevalue);
-    }
-
-    // ── Donation output: extract it so it is NEVER amount-sorted into the payout
-    // list. The p2pool-canonical layout (which the verify side and the v35
-    // hash_link const-ending both require) places the single donation output
-    // SECOND-TO-LAST, immediately before the OP_RETURN — NOT interleaved among the
-    // PPLNS outputs. Verify (generate_share_transaction) builds payout_outputs that
-    // EXCLUDE the donation script, then writes one donation output last-but-one;
-    // compute_gentx_before_refhash likewise assumes VarStr(DONATION_SCRIPT)+
-    // int64(0)+6a28… directly precede ref_hash. Pull the donation entry out here;
-    // its value is recomputed below as the residual so total == subsidy and it is
-    // ALWAYS emitted (even at 0), mirroring verify. Serialized further down.
-    if (!donation_script.empty()) {
-        if (auto dit = payouts.find(donation_script); dit != payouts.end())
-            payouts.erase(dit);
-    }
-
-    // ── Sort outputs: by amount asc, then by script asc (matches LTC/verify) ──
-    std::vector<std::pair<std::vector<unsigned char>, uint64_t>> outputs;
-    outputs.reserve(payouts.size());
-    for (const auto& [script, amount_d] : payouts) {
-        // Round to satoshi. Anything < 1 sat is dust — drop it (matches
-        // Bitcoin Core dust-out-policy + LTC payout manager behaviour).
-        // Empty scripts already filtered above but defense-in-depth.
-        if (script.empty()) continue;
-        const uint64_t amount = static_cast<uint64_t>(amount_d);
-        if (amount > 0)
-            outputs.emplace_back(script, amount);
-    }
-    std::sort(outputs.begin(), outputs.end(), [](const auto& a, const auto& b) {
-        if (a.second != b.second) return a.second < b.second;
-        return a.first  < b.first;
-    });
-
-    // Donation = residual: subsidy − sum(emitted non-donation outputs), computed
-    // over the SAME set of outputs that get serialized (post empty/dust filter) so
-    // it byte-matches verify's donation = subsidy − sum(amounts). Clamped >= 0.
-    uint64_t donation_amount = 0;
-    {
-        uint64_t paid = 0;
-        for (const auto& [script, amount] : outputs) paid += amount;
-        donation_amount = (coinbasevalue > paid) ? (coinbasevalue - paid) : 0;
-    }
-    if (v35_out) {
-        outputs = std::move(v35_out->payouts);
-        donation_amount = v35_out->donation_amount;
-    }
 
     // ── Freeze the segwit inputs to the ref_hash BEFORE computing it ──
     // The v33+ share serializes segwit_data (txid merkle branches + wtxid
@@ -947,6 +891,117 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
         held.held = true;
         held.held_reason = "the share version changed while the job was built";
         return held;
+    }
+
+    // The share version the job mints (frozen below as
+    // frozen_ref.share_version): its outputs follow the same version.
+    const int64_t job_share_version = rh_result.share_version;
+    // A job the V35 outputs step found not V35 (a V36 job, the PPLNS map)
+    // whose share fields came back below V36 (main_btc: the sharechain was
+    // busy at the share fields) would mint a share of another version than
+    // its outputs. No job.
+    if (v35_outputs_fn && !eff_script.empty() && !v35_out && job_share_version < 36) {
+        core::stratum::CoinbaseResult held;
+        held.held = true;
+        held.held_reason = "the share fields of a V36 job are not V36 (the sharechain is busy)";
+        return held;
+    }
+
+    // Finder fee, by the share version the job mints (job_share_version):
+    // below V36 the share-finder's output gets 0.5% of the coinbase value on
+    // top of the PPLNS map, as the rebuild of that share adds it
+    // (generate_share_transaction: amounts[finder] += subsidy/200 when the V36
+    // PPLNS is not in use; p2pool data.py generate_transaction). A V36 job pays
+    // the finder no 1/200 amount, as the V36 rebuild. The donation output is the
+    // residual (subsidy − sum(payouts)) after this, as the rebuild derives it.
+    // Integer floor division (subsidy//200), no floating point in the amounts; the
+    // moved value is an exact integer satoshi count (<= 2^53, exact in double).
+    if (job_share_version < 36 && !payouts.empty() && coinbasevalue > 0 && !eff_script.empty()) {
+        payouts[eff_script] += static_cast<double>(coinbasevalue / 200);
+    }
+
+    // Degraded fallback: full subsidy → miner/owner (only if the resolved
+    // address is OK).
+    if (payouts.empty() && !eff_script.empty()) {
+        payouts[eff_script] = static_cast<double>(coinbasevalue);
+    }
+
+    // ── Donation output: extract it so it is NEVER amount-sorted into the payout
+    // list. The p2pool-canonical layout (which the verify side and the v35
+    // hash_link const-ending both require) places the single donation output
+    // SECOND-TO-LAST, immediately before the OP_RETURN — NOT interleaved among the
+    // PPLNS outputs. Verify (generate_share_transaction) builds payout_outputs that
+    // EXCLUDE the donation script, then writes one donation output last-but-one;
+    // compute_gentx_before_refhash likewise assumes VarStr(DONATION_SCRIPT)+
+    // int64(0)+6a28… directly precede ref_hash. Pull the donation entry out here;
+    // its value is recomputed below as the residual so total == subsidy and it is
+    // ALWAYS emitted (even at 0), mirroring verify. Serialized further down.
+    if (!donation_script.empty()) {
+        if (auto dit = payouts.find(donation_script); dit != payouts.end())
+            payouts.erase(dit);
+    }
+
+    // ── Sort outputs: by amount asc, then by script asc (matches LTC/verify) ──
+    std::vector<std::pair<std::vector<unsigned char>, uint64_t>> outputs;
+    outputs.reserve(payouts.size());
+    for (const auto& [script, amount_d] : payouts) {
+        // Round to satoshi. Anything < 1 sat is dust — drop it (matches
+        // Bitcoin Core dust-out-policy + LTC payout manager behaviour).
+        // Empty scripts already filtered above but defense-in-depth.
+        if (script.empty()) continue;
+        const uint64_t amount = static_cast<uint64_t>(amount_d);
+        if (amount > 0)
+            outputs.emplace_back(script, amount);
+    }
+    std::sort(outputs.begin(), outputs.end(), [](const auto& a, const auto& b) {
+        if (a.second != b.second) return a.second < b.second;
+        return a.first  < b.first;
+    });
+
+    // Donation = residual: subsidy − sum(emitted non-donation outputs), computed
+    // over the SAME set of outputs that get serialized (post empty/dust filter) so
+    // it byte-matches verify's donation = subsidy − sum(amounts). Clamped >= 0.
+    uint64_t donation_amount = 0;
+    {
+        uint64_t paid = 0;
+        for (const auto& [script, amount] : outputs) paid += amount;
+        donation_amount = (coinbasevalue > paid) ? (coinbasevalue - paid) : 0;
+    }
+    // A V35 list cut to the reference's 3999 payouts (v35_payouts.hpp,
+    // [-4000:]) pays less than the coinbase value, as the rebuild.
+    const bool v35_cut = v35_out && v35_out->payouts.size() >= btc::V35_MAX_DESTS - 1;
+    if (v35_out) {
+        outputs = std::move(v35_out->payouts);
+        donation_amount = v35_out->donation_amount;
+    }
+
+    // ── The outputs pay the coinbase value ──
+    // The serialized outputs (the payouts, the donation output; the witness
+    // commitment and the OP_RETURN carry 0) sum to the coinbase value, the sum
+    // the rebuild of the job's share pays; only a cut V35 list sums to less.
+    // A job whose outputs sum to anything else is held and counted
+    // (jobs_held_output_sum).
+    {
+        uint64_t total = 0;
+        bool wraps = false;
+        auto add = [&](uint64_t v) {
+            if (v > std::numeric_limits<uint64_t>::max() - total) wraps = true;
+            else total += v;
+        };
+        for (const auto& [script, amount] : outputs) add(amount);
+        if (!donation_script.empty()) add(donation_amount);
+        if (wraps || total > coinbasevalue || (total < coinbasevalue && !v35_cut)) {
+            const uint64_t held_n = jobs_held_output_sum_.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (log_due(output_sum_log_at_, kRefusalLogIntervalSec))
+                LOG_ERROR << "[BTC-STRATUM] no job: its outputs sum to "
+                          << (wraps ? std::string("more than 2^64") : std::to_string(total))
+                          << " sat, the coinbase value is " << coinbasevalue
+                          << " (share version " << job_share_version << "; held so far: " << held_n << ")";
+            core::stratum::CoinbaseResult held;
+            held.held = true;
+            held.held_reason = "the job's outputs do not sum to the coinbase value";
+            return held;
+        }
     }
     const uint256&  ref_hash      = rh_result.ref_hash;
     const uint64_t  ref_nonce     = rh_result.last_txout_nonce;
