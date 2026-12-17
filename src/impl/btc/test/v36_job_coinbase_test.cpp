@@ -290,14 +290,16 @@ struct Rig {
     }
 };
 
-// A V36 window: shares 0..n-1 on each other, paying `payees` in turn.
-uint256 v36_window(btc::ShareTracker& t, const std::vector<Script>& payees, uint32_t n, uint16_t donation)
+// A V36 window: shares 0..n-1 on each other, paying `payees` in turn, at
+// share bits `bits`.
+uint256 v36_window(btc::ShareTracker& t, const std::vector<Script>& payees, uint32_t n, uint16_t donation,
+                   uint32_t bits = 0x1d00ffffu)
 {
     uint256 prev = uint256::ZERO;
     for (uint32_t i = 0; i < n; ++i) {
         auto* s = new btc::MergedMiningShare(share_hash(i), prev);
-        s->m_bits = 0x1d00ffffu;
-        s->m_max_bits = 0x1d00ffffu;
+        s->m_bits = bits;
+        s->m_max_bits = bits;
         s->m_min_header.m_bits = 0x1d00ffffu;
         s->m_subsidy = 5000000000ULL;
         s->m_donation = donation;
@@ -791,6 +793,63 @@ TEST(BtcV36JobCoinbase, V36JobKeepsTheRebuilds4000LargestPayouts)
     EXPECT_EQ(sum_of(rebuild), cbv - left_out);
     EXPECT_EQ(sum_of(job), cbv - left_out);
     EXPECT_EQ(r.ws->jobs_held_output_sum(), 0u);
+}
+
+// A V36 window of more than 4000 payees whose smallest payouts are equal: at
+// share bits of 4 expected hashes the decayed weight of every share from
+// about half the window down is 1, so those payouts are one amount. The cut
+// keeps the last 4000 by (amount, script), as the V36 rebuild; the payees'
+// scripts are in another order than their shares.
+TEST(BtcV36JobCoinbase, V36JobCutsEqualPayoutsByScriptAsTheRebuild)
+{
+    QuietLog quiet;
+    btc::PoolConfig::is_testnet = false;
+    constexpr uint32_t kPayees = 4003;              // a prime: i -> i * 1237 % kPayees is a permutation
+    constexpr uint32_t kFourHashesBits = 0x203fffffu;
+    std::vector<Script> payees;
+    for (uint32_t i = 0; i < kPayees; ++i) payees.push_back(p2pkh_n((i * 1237u) % kPayees));
+    btc::ShareTracker tracker;
+    const uint256 tip = v36_window(tracker, payees, kPayees, kDonation, kFourHashesBits);
+    const Script finder = payees.back();
+
+    Rig r(36, combined_donation());
+    r.v36_author();
+    r.ws->set_pplns_fn([&tracker](const uint256& prev, const uint256& target, uint64_t subsidy,
+                                  const std::vector<unsigned char>& donation) {
+        return tracker.get_expected_payouts(prev, target, subsidy, donation);
+    });
+    const uint64_t cbv = r.coinbasevalue();
+    const auto cb = r.ws->build_connection_coinbase(tip, "0a0b0c0d", finder, {});
+    ASSERT_FALSE(cb.held) << cb.held_reason;
+
+    // The map: the payouts on both sides of the cut are one amount, and the
+    // ones left out are not the deepest shares' payees.
+    uint256 block_target;
+    block_target.SetCompact(r.block_bits());
+    const auto map = tracker.get_expected_payouts(tip, block_target, cbv, combined_donation());
+    std::vector<Out> paid;
+    for (const auto& [script, amount] : map)
+        if (script != combined_donation() && amount >= 1.0)
+            paid.emplace_back(script, static_cast<uint64_t>(amount));
+    ASSERT_EQ(paid.size(), kPayees);
+    std::sort(paid.begin(), paid.end(), [](const Out& a, const Out& b) {
+        if (a.second != b.second) return a.second < b.second;
+        return a.first < b.first;
+    });
+    constexpr uint32_t kLeftOut = kPayees - 4000;
+    ASSERT_EQ(paid[kLeftOut - 1].second, paid[kLeftOut].second) << "the cut is between two equal payouts";
+    bool deepest_left_out = true;
+    for (uint32_t i = 0; i < kLeftOut; ++i) deepest_left_out = deepest_left_out && paid[i].first == payees[i];
+    ASSERT_FALSE(deepest_left_out);
+    uint64_t left_out = 0;
+    for (uint32_t i = 0; i < kLeftOut; ++i) left_out += paid[i].second;
+
+    const auto job = paying(outputs_of(coinbase_of(cb)));
+    const auto rebuild = paying(v36_rebuild(tracker, tip, finder, cbv, r.block_bits()));
+    ASSERT_EQ(rebuild.size(), 4001u) << "4000 payouts and the donation output";
+    EXPECT_EQ(job, rebuild);
+    EXPECT_EQ(sum_of(rebuild), cbv - left_out);
+    EXPECT_EQ(sum_of(job), cbv - left_out);
 }
 
 // A V36 job whose PPLNS map is empty (the V36 map always holds the donation
