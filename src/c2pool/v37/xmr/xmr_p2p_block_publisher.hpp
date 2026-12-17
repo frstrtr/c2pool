@@ -273,7 +273,8 @@ public:
 
     // THE RE-ANNOUNCE AT A STOP (main thread, --arm-order p2p-first, before
     // the native node stops): ONE pass over the parked set, every parked
-    // block due or not, oldest first, at most max_parked of them, each
+    // block due or not, in the set's order (the order of parking; a block
+    // parked again goes to the back), at most max_parked of them, each
     // through the tick's own steps (dropped when our own best chain disowns
     // it; one frame from the retained bytes; THE found event when a peer
     // took it; else abandoned or parked again, as a tick leaves it). Nothing

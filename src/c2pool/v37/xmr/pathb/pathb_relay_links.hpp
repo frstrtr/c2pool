@@ -27,9 +27,10 @@
 namespace c2pool::xmr::pathb {
 
 // THE SEND-QUEUE WAIT AT A STOP (written for the ordered stop; no caller yet). ONE deadline for every link, `cap`
-// after the call, not one per link in turn: the links' writers drain in parallel. Each step reads every link's queued
-// bytes (queued and in flight, released once written; 0 for a link that is gone) and returns true once every link reads
-// 0, false once the deadline has passed. It polls at the step of the transport's own disconnect wait
+// after the call, not one per link in turn: the links' writers drain in parallel. Each step reads the links' queued
+// bytes in turn (queued and in flight, released once written; 0 for a link that is gone) and stops at the first link
+// that reads more than 0; the wait returns true once a step finds every link at 0, false once the deadline has passed.
+// It polls at the step of the transport's own disconnect wait
 // (CarrierPeerNode::kDisconnectFlushStepMs). `cap` is a policy time with no value here: the caller passes it. `now` and
 // `sleep` are the clock and the step's sleep (a KAT passes its own).
 template <class Links, class Now, class Sleep>
