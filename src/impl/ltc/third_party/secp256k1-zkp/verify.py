@@ -4,6 +4,7 @@
 
   verify.py                  every file under upstream/ has the sha256 and git
                              blob id MANIFEST lists, no file is missing or extra,
+                             MANIFEST's commit and tree ids equal PINNED below,
                              the git tree id rebuilt from MANIFEST equals the
                              pinned upstream tree id ("tree"), and the one rebuilt
                              from the vendored entries equals "vendored-tree"
@@ -25,6 +26,15 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 MANIFEST = os.path.join(HERE, "MANIFEST")
 VENDORED = os.path.join(HERE, "upstream")
+# The pin, held here as well as in MANIFEST's header: a change to MANIFEST alone
+# (its ids, or a file entry together with its bytes) cannot pass. A pin bump
+# edits both.
+PINNED = {
+    "commit": "ec1b6489a900d09cf5991e220dce089c77a232a2",
+    "tree": "55a3b6c49cfa3702ff22afbe6605217e475d9773",
+    "vendored-tree": "d1c6b2e8f266fd571f4dcd1270c220ec6687f5d5",
+}
+
 # Upstream files that are not vendored, with the reason. Their blob ids stay in
 # MANIFEST so the upstream tree id can still be rebuilt from it.
 EXCLUDED = {
@@ -137,6 +147,9 @@ def main():
 
     meta, entries = read_manifest()
     bad = []
+    for key, want in PINNED.items():
+        if meta.get(key) != want:
+            bad.append("MANIFEST %s %s != pinned %s" % (key, meta.get(key), want))
     rebuilt = tree_id({p: (m, b) for p, (m, b, _, _) in entries.items()})
     if rebuilt != meta.get("tree"):
         bad.append("tree id rebuilt from MANIFEST %s != pinned %s"

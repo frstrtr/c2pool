@@ -882,16 +882,36 @@ if (BUILD_TESTING)
     add_test(NAME LtcG3aPopulated COMMAND ltc_g3a_populated_test)
 endif()
 
-if (BUILD_TESTING AND GTest_FOUND)
-    # mweb_zkp_kat_test.cpp: the vendored secp256k1-zkp
-    # (src/impl/ltc/third_party/secp256k1-zkp) verifies the bulletproofs of the
-    # MWEB outputs of mainnet block 3200603 with litecoind's verify call. Its own
-    # executable, listed in build.yml: it links ltc_secp256k1_zkp and nothing
-    # that links the system libsecp256k1 (see the library's CMakeLists.txt), so
-    # it cannot be folded into share_test.
-    add_executable(ltc_mweb_zkp_kat mweb_zkp_kat_test.cpp)
+if (BUILD_TESTING AND GTest_FOUND AND NOT MSVC)
+    # ltc_mweb_zkp_kat: the vendored secp256k1-zkp
+    # (src/impl/ltc/third_party/secp256k1-zkp) and the system libsecp256k1 in
+    # one binary. Its own executable, listed in build.yml.
+    #   mweb_zkp_kat_test.cpp: the vendored library verifies the bulletproofs
+    #     of the MWEB outputs of mainnet block 3200603 with litecoind's call.
+    #   mweb_zkp_two_library_test.cpp (+ _zkp.cpp): both libraries verify and
+    #     sign a fixed ECDSA vector, and each name resolves to its own library.
+    # The vendored library's globals carry the c2pool_zkp_ prefix (checked by
+    # nm when it is built), which is what lets the two share a binary. Not
+    # built with MSVC: the library has no MSVC build in CI and its nm check
+    # cannot run there.
+    add_executable(ltc_mweb_zkp_kat
+        mweb_zkp_kat_test.cpp
+        mweb_zkp_two_library_test.cpp
+        mweb_zkp_two_library_zkp.cpp)
+    target_include_directories(ltc_mweb_zkp_kat PRIVATE ${SECP256K1_INCLUDE_DIRS})
     target_link_libraries(ltc_mweb_zkp_kat PRIVATE
-        ltc_secp256k1_zkp GTest::gtest_main GTest::gtest)
+        ltc_secp256k1_zkp ${SECP256K1_LIBRARIES} ${CMAKE_DL_LIBS}
+        GTest::gtest_main GTest::gtest)
+    # The symbol-resolution case reads the system library's file name with
+    # dladdr, which needs it to be a shared library. PIC so that the address
+    # of a shared-library function is its address in that library.
+    set(_zkp_sys_shared 0)
+    if (SECP256K1_LIBRARIES MATCHES "\\.(so|dylib)(\\.[0-9]+)*$")
+        set(_zkp_sys_shared 1)
+    endif()
+    target_compile_definitions(ltc_mweb_zkp_kat PRIVATE
+        C2POOL_ZKP_SYSTEM_SECP256K1_SHARED=${_zkp_sys_shared})
+    set_target_properties(ltc_mweb_zkp_kat PROPERTIES POSITION_INDEPENDENT_CODE ON)
     gtest_add_tests(ltc_mweb_zkp_kat "" AUTO)
 endif()
 
