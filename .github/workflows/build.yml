@@ -479,6 +479,7 @@ jobs:
               nmc_reconstruct_won_block_test \
               nmc_template_builder_test \
               nmc_underfill_guard_test \
+              release_pinned_libs_kat \
               rpc_request_test \
               share_test \
               sharechain_test \
