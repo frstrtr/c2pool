@@ -317,6 +317,56 @@ jobs:
             exit 1
           fi
 
+      # The OpenSSL and libsecp256k1 this package links are built above from
+      # pinned sources, while build.yml's tests link the build host's own
+      # copies. Build and run, against the pinned ones: the TLS listener cases
+      # and the script-verify cases libsecp256k1 signs and checks
+      # (release_pinned_libs_kat), and in the dash cell also the vendored Dash
+      # interpreter's CheckInputScripts cases (test_dash_mempool). Fails if a
+      # test links another libsecp256k1 or a shared libssl, or if the TLS cases
+      # were compiled out.
+      - name: KATs against the pinned OpenSSL and libsecp256k1
+        if: steps.presence.outputs.exists == '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          B=build_${{ matrix.coin }}
+          SECP_LIB="$C2POOL_SECP256K1_ROOT/lib"
+          check_links() {  # $1 = an ELF file built here
+            local deps
+            deps="$(ldd "$1")"
+            printf '%s\n' "$deps" | grep -E 'libsecp256k1|libssl|libcrypto' || true
+            if ! printf '%s\n' "$deps" | grep -E '^\s*libsecp256k1\.so' | grep -qF "=> $SECP_LIB/"; then
+              echo "::error::$1 does not load libsecp256k1 from the pinned prefix $SECP_LIB"; exit 1
+            fi
+            if printf '%s\n' "$deps" | grep -qE '^\s*lib(ssl|crypto)\.so'; then
+              echo "::error::$1 loads a shared libssl/libcrypto; the pinned OpenSSL is static"; exit 1
+            fi
+          }
+          # $1 = target, $2 = gtest filter, $3... = suites that must each list
+          # at least one test (gtest exits 0 on a filter that matches nothing).
+          run_kats() {
+            local bin list suite n
+            cmake --build "$B" --target "$1" -j"${BUILD_J:-4}"
+            bin="$(find "$B" -type f -name "$1" -perm -u+x | head -n 1)"
+            [ -n "$bin" ] || { echo "::error::$1 was not built"; exit 1; }
+            check_links "$bin"
+            list="$("$bin" --gtest_list_tests --gtest_filter="$2")"
+            for suite in "${@:3}"; do
+              n="$(printf '%s\n' "$list" | awk -v s="$suite." '$0==s{f=1;next} /^[^ ]/{f=0} f&&/^  /{c++} END{print c+0}')"
+              echo "$1: $suite lists $n tests"
+              [ "$n" -gt 0 ] || { echo "::error::$1 lists no $suite tests (compiled out or renamed?)"; exit 1; }
+            done
+            "$bin" --gtest_filter="$2"
+          }
+          run_kats release_pinned_libs_kat 'StratumTls*:ScriptVerifyApi*' StratumTlsSession ScriptVerifyApi
+          if [ "${{ matrix.coin }}" = dash ]; then
+            run_kats test_dash_mempool 'DashCheckInputScripts*' DashCheckInputScripts
+            lib="$(find "$B" -type f -name 'libdash_scriptcheck.so*' | head -n 1)"
+            [ -n "$lib" ] || { echo "::error::libdash_scriptcheck.so was not built"; exit 1; }
+            check_links "$lib"
+          fi
+
       # Positive assertion on the ARTEFACT, not on the flags: the freshly built
       # (unstripped) c2pool-dash must actually carry the dashbls backend.
       - name: BLS link guard (pre-strip)
