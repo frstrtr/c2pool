@@ -174,6 +174,27 @@ public:
     void set_vote_weight_fn(std::function<int(const std::string&)> fn) {
         m_vote_weight_fn = std::move(fn);
     }
+    /// The voting weight the tally gives `mn_outpoint_key` now (0 when the
+    /// seam is unset or the outpoint is not in the DMN list).
+    int vote_weight(const std::string& mn_outpoint_key) const {
+        return m_vote_weight_fn ? m_vote_weight_fn(mn_outpoint_key) : 0;
+    }
+
+    /// Whether add_verified_funding_vote would keep this vote, by the
+    /// replacement rule alone (no signature involved). Dash Core
+    /// CGovernanceObject::ProcessVote (governance/object.cpp) rejects an
+    /// obsolete vote before it checks the vote's signature.
+    bool would_keep_funding_vote(const uint256& parent_hash,
+                                 const std::string& mn_outpoint_key,
+                                 int32_t outcome, int64_t timestamp) const {
+        auto po = m_funding_votes.find(parent_hash);
+        if (po == m_funding_votes.end()) return true;
+        auto it = po->second.find(mn_outpoint_key);
+        if (it == po->second.end()) return true;
+        if (timestamp < it->second.timestamp) return false;
+        if (timestamp == it->second.timestamp && outcome < it->second.outcome) return false;
+        return true;
+    }
 
     /// RemoveInvalidVotes parity (Dash Core v24 governance.cpp:1180-1226 +
     /// votedb.cpp:81-101): when a masternode's operator (or voting) key
