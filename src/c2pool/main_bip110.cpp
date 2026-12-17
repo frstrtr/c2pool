@@ -21,6 +21,7 @@
 #endif
 #include <cassert>   // sharechain dial/accept lifetime arm assertion
 #include <impl/bip110/params.hpp>
+#include <impl/bip110/host_port_args.hpp>  // --peer/--http/--stratum/--sharechain-addnode split (#965)
 #include <impl/bip110/pow.hpp>
 #include <impl/bip110/coin/header_chain.hpp>
 #include <impl/btc/coin/header_source_step.hpp>   // header-sync driver tick rule (shared with c2pool-btc)
@@ -141,6 +142,8 @@ void print_banner(const char* argv0)
         "                       fast proof\n"
         "  --http [HOST:]PORT   serve the shared coin-generic dashboard (HTML at\n"
         "                       \"/\", JSON /node_info for health probes)\n"
+        "  --dashboard-dir PATH the dashboard's static files (default: web-static,\n"
+        "                       relative to the working directory)\n"
         "  --analytics-id ID    Google Analytics (GA4) measurement ID, G-XXXXXXXXXX;\n"
         "                       off by default. Every HTML page --http serves then shows\n"
         "                       a consent bar; only after a visitor accepts are GA4\n"
@@ -267,7 +270,8 @@ int run_embedded(bool coin_p2p_discover,
                  const std::vector<std::pair<std::string, uint16_t>>& sharechain_addnodes,
                  bool explorer_enabled = true,
                  const std::string& coin_externalip = std::string(),
-                 bool offline = false)
+                 bool offline = false,
+                 const std::string& dashboard_dir = "web-static")
 {
     core::log::Logger::init();
     if (offline)
@@ -1903,10 +1907,11 @@ int run_embedded(bool coin_p2p_discover,
         // script is set separately on the work_source above.
         if (!donation_address.empty())
             mi->set_payout_address(donation_address);
-        // Point static serving at the on-disk frontend (CWD-relative, same as
-        // btc/dgb): "/" -> web-static/dashboard.html. The deploy pairs a
-        // web-static copied from THIS commit next to the binary/CWD.
-        web_server->set_dashboard_dir("web-static");
+        // Static serving from the on-disk frontend: --dashboard-dir (default
+        // "web-static", relative to the working directory); "/" ->
+        // <dir>/dashboard.html. The deploy pairs a web-static copied from THIS
+        // commit.
+        web_server->set_dashboard_dir(dashboard_dir);
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
         // Fees for the Node fee card and local_stats.author_fee_percent.
         // With --bip110-sharechain the shares carry the donation 66 whatever
@@ -2969,6 +2974,9 @@ int main(int argc, char** argv)
     // exposing it is safe; --no-explorer disables both the gate and raw-block
     // retention). Consumed by explorer.py --coin bip110 --c2pool ...
     bool explorer_enabled = true;
+    // --dashboard-dir PATH: the dashboard's static files (default web-static,
+    // relative to the working directory).
+    std::string dashboard_dir = "web-static";
     {
         namespace cs = c2pool::settings;
         cs::ResolvedConfig rc;
@@ -2978,10 +2986,12 @@ int main(int argc, char** argv)
         node_owner_fee_pct = rc.get_double("money.node_owner_fee_pct").value_or(node_owner_fee_pct);
     }
 
-    auto parse_hostport = [](const std::string& v, std::string& h, uint16_t& p) {
-        auto c = v.rfind(':');
-        if (c == std::string::npos) { p = static_cast<uint16_t>(std::stoi(v)); }
-        else { h = v.substr(0, c); p = static_cast<uint16_t>(std::stoi(v.substr(c + 1))); }
+    // [HOST:]PORT (#965): a malformed value stops here with exit code 2.
+    const auto parse_hostport = [](const char* flag, const std::string& v, std::string& h, uint16_t& p) {
+        if (bip110::split_bind_arg(v, h, p))
+            return true;
+        std::fprintf(stderr, "%s malformed (want [HOST:]PORT): %s\n", flag, v.c_str());
+        return false;
     };
 
     for (int i = 1; i < argc; ++i) {
@@ -3005,11 +3015,11 @@ int main(int argc, char** argv)
         else if (arg == "--fork-checkpoint") { fork_checkpoint = true; }
         else if (arg == "--peer" && i + 1 < argc) {
             std::string host = "127.0.0.1"; uint16_t port = 8333;
-            parse_hostport(argv[++i], host, port);
+            if (!parse_hostport("--peer", argv[++i], host, port)) return 2;
             explicit_peers.emplace_back(host, port);
         }
         else if (arg == "--http" && i + 1 < argc) {
-            parse_hostport(argv[++i], http_host, http_port);
+            if (!parse_hostport("--http", argv[++i], http_host, http_port)) return 2;
         }
         else if (arg == "--stratum" && i + 1 < argc) {
             // --stratum [HOST:]PORT — bind a stratum TCP listener for miners.
@@ -3018,14 +3028,7 @@ int main(int argc, char** argv)
             // the port correctly (bare std::stoi stopped at the first '.',
             // yielding 0 and silently disabling the listener). A bare `--stratum
             // 9336` is still accepted.
-            std::string ep = argv[++i];
-            auto colon = ep.find(':');
-            if (colon == std::string::npos) {
-                stratum_port = static_cast<uint16_t>(std::stoi(ep));
-            } else {
-                stratum_addr = ep.substr(0, colon);
-                stratum_port = static_cast<uint16_t>(std::stoi(ep.substr(colon + 1)));
-            }
+            if (!parse_hostport("--stratum", argv[++i], stratum_addr, stratum_port)) return 2;
         }
         else if (arg == "--no-stratum") { stratum_port = 0; }
         else if (arg == "--analytics-id" && i + 1 < argc) {
@@ -3090,6 +3093,7 @@ int main(int argc, char** argv)
         else if (arg == "--serve-mempool-txs") { serve_mempool_txs = true; }
         else if (arg == "--no-serve-mempool-txs") { serve_mempool_txs = false; }
         else if (arg == "--bip110-sharechain") { sharechain_enabled = true; }
+        else if (arg == "--dashboard-dir" && i + 1 < argc) { dashboard_dir = argv[++i]; }
         else if (arg == "--explorer") { explorer_enabled = true; }
         else if (arg == "--no-explorer") { explorer_enabled = false; }
         else if (arg == "--sharechain-addnode" && i + 1 < argc) {
@@ -3097,19 +3101,22 @@ int main(int argc, char** argv)
             // (pool-P2P, :9337) peer override; overrides the OurBeacon default
             // seed list. Mirrors main_btc.cpp --sharechain-addnode.
             std::string ep = argv[++i];
-            auto colon = ep.rfind(':');
-            if (colon == std::string::npos) {
+            std::string ep_host;
+            uint16_t ep_port = 0;
+            if (!bip110::split_required_host_port(ep, ep_host, ep_port)) {
                 std::fprintf(stderr, "--sharechain-addnode requires HOST:PORT\n");
                 return 1;
             }
-            sharechain_addnodes.emplace_back(
-                ep.substr(0, colon),
-                static_cast<uint16_t>(std::stoi(ep.substr(colon + 1))));
+            sharechain_addnodes.emplace_back(ep_host, ep_port);
         }
     }
 
     // --stratum-tls / --stratum-tls-cert / --stratum-tls-key: a complete set
     // this build supports, whose certificate and key load; else refused here.
+    if (auto bad = core::stratum_tls_bind_error(core::stratum_tls_setting())) {
+        std::fprintf(stderr, "%s\n", bad->c_str());   // #965: exit code 2
+        return 2;
+    }
     if (auto why = core::check_stratum_tls_settings(core::stratum_tls_setting())) {
         std::fprintf(stderr, "c2pool-bip110: %s\n", why->c_str());
         return 1;
@@ -3125,7 +3132,7 @@ int main(int argc, char** argv)
                                                       explicit_peers.size(), sharechain_addnodes.size()});
         if (plan.discover_ignored)
             std::fprintf(stderr, "c2pool-bip110: --coin-p2p-discover is ignored with --offline\n");
-        return run_embedded(plan.discover, explicit_peers, fork_checkpoint, http_host, http_port, stratum_addr, stratum_port, donation_address, give_author_pct, node_owner_fee_pct, serve_mempool_txs, sharechain_enabled, sharechain_addnodes, explorer_enabled, coin_externalip, offline);
+        return run_embedded(plan.discover, explicit_peers, fork_checkpoint, http_host, http_port, stratum_addr, stratum_port, donation_address, give_author_pct, node_owner_fee_pct, serve_mempool_txs, sharechain_enabled, sharechain_addnodes, explorer_enabled, coin_externalip, offline, dashboard_dir);
     }
 
     print_banner(argv[0]);

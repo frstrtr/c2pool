@@ -120,6 +120,16 @@ void expect_neutral_keys(const nlohmann::json& j, const std::string& ctx)
     EXPECT_EQ(j["min_payout"].get<double>(), j["block_subsidy"].get<double>() / chain_length) << ctx;
 }
 
+// The hashrate series is bucketed on the wall clock, so two reads a second
+// apart carry different "t" values. Its points and rates must still match.
+nlohmann::json without_series_times(nlohmann::json j)
+{
+    if (j.contains("hashrate_series"))
+        for (auto& point : j["hashrate_series"])
+            point.erase("t");
+    return j;
+}
+
 }  // namespace
 
 // ── /pplns/miner/<addr> ─────────────────────────────────────────────────────
@@ -131,7 +141,8 @@ TEST(PplnsMinerStatus, KnownMinerIs200WithTheHandlerBody)
     const auto r = get(ws->bound_port(), "/pplns/miner/" + kKnown);
     EXPECT_EQ(r.status, 200) << r.body;
     const auto j = nlohmann::json::parse(r.body);
-    EXPECT_EQ(j, ws->get_mining_interface()->rest_pplns_miner(kKnown));
+    EXPECT_EQ(without_series_times(j),
+              without_series_times(ws->get_mining_interface()->rest_pplns_miner(kKnown)));
     EXPECT_FALSE(j.contains("error"));
     EXPECT_EQ(j.value("address", std::string()), kKnown);
     EXPECT_TRUE(j.value("in_window", false));

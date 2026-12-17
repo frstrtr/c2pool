@@ -6,17 +6,19 @@
 // local_stats, its test_web.py pins):
 //   network_height        the template's height (the block it builds);
 //   payment_scheme        "PPLNS", or "SOLO" on a node that pays one address;
-//   last_block_found      ts of the newest found block (here: the newest
-//                         CONFIRMED primary-chain row of the found-block
-//                         ledger; pending, orphaned, stale and merged rows
-//                         skipped);
+//   last_block_found      ts of the newest found block (here: the
+//                         /global_stats last_block row, the highest
+//                         parent-chain row /recent_blocks lists as
+//                         main_chain -- confirmed, or pending with no
+//                         evidence against it; orphaned, stale and merged
+//                         rows skipped);
 //   miner_count           distinct miner addresses among the connected
 //                         stratum workers (rigs of one address are one miner);
 //   min_payout_threshold  the smallest payout, in coins.
 //
 // Pinned:
 //   - every field, and its null when its source is absent (no template, no
-//     confirmed row, the payout floor unset);
+//     found row, the payout floor unset);
 //   - network_height from the WebServer template, else from the coin-work
 //     feed (a coin target that drives its own work pipeline);
 //   - miner_count dedupes rigs and skips an empty login;
@@ -147,8 +149,11 @@ TEST(LocalStatsPoolSiteFields, SeededValues)
     EXPECT_EQ(j["payment_scheme"], "SOLO");
     EXPECT_DOUBLE_EQ(j["min_payout_threshold"].get<double>(), 0.03);
     EXPECT_EQ(j["miner_count"], 2) << "two addresses: two rigs of one, one of the other; the empty login is none";
-    EXPECT_EQ(j["last_block_found"], 1794498365u)
-        << "the newest CONFIRMED LTC row: the pending and orphaned LTC rows and the merged DOGE row are skipped";
+    EXPECT_EQ(j["last_block_found"], 1794500000u)
+        << "the highest LTC row /recent_blocks lists as main_chain: the pending 3211900 with no evidence"
+           " against it (no template: no height bound); the orphaned LTC row and the merged DOGE row are"
+           " skipped";
+    EXPECT_EQ(j["last_block_found"], mi.rest_global_stats()["last_block_ts"]) << "one rule for both endpoints";
     mi.set_min_payout_threshold_sat(0);
     EXPECT_DOUBLE_EQ(mi.rest_local_stats()["min_payout_threshold"].get<double>(), 0.0) << "0 is a value, not unset";
 }

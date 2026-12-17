@@ -229,6 +229,14 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # is counted in /local_stats template_refresh; every session's job of a
     # generation shares one tx-hex vector (measured). Same fold-into-core_test
     # reasoning as every TU here.
+    # tip_caches_after_refresh_test.cpp: the tip caches of a work refresh
+    # (PPLNS snapshot, window drop, SSE delta + push) run after it as their own
+    # handler on the main loop, one pass for the latest event; readers see the
+    # previous complete state until then, and a window body built before the
+    # tip's PPLNS snapshot is dropped after it. A pass on a busy sharechain
+    # (the feeds' try-lock miss) asks no feed, keeps the caches and runs again
+    # (core/latest_event_pass.hpp). Same fold-into-core_test reasoning as
+    # every TU here.
     # web_server_job_held_test.cpp: a stratum job is not built on a busy
     # sharechain (no PPLNS at the job's prev share, no ref_hash):
     # build_connection_coinbase returns CoinbaseResult::held and the session
@@ -314,6 +322,9 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # listing monitors read from p2pool forks (network_height, payment_scheme,
     # last_block_found, miner_count, min_payout_threshold), additive only.
     # FOLDED into the EXISTING core_test target.
+    # local_stats_coin_objects_test.cpp: the coin-published node_shares and
+    # pplns_window objects, served verbatim and only when published. Same
+    # fold-into-core_test reasoning.
     #
     # pool_luck_test.cpp, web_server_luck_test.cpp, web_server_luck_inputs_test.cpp:
     # pool luck as effort (core/pool_luck.hpp). The first pins the model on
@@ -352,6 +363,10 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # binary's --analytics-id reaches its web server (source wiring); the
     # explorer.py generated pages carry the same bytes (python3, if present).
     # Same fold-into-core_test reasoning as every TU here.
+    # static_file_path_test.cpp: core::resolve_static_file (core/static_file_path.hpp),
+    # the one resolver for --dashboard-dir files: a regular file below the
+    # directory by path components; no "..", "//", '\', NUL; a real WebServer
+    # answers 200/404 by it; HttpSession uses only it. Same folding.
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     # stratum_tls_test.cpp: the TLS stratum listener (core/stratum_tls.hpp):
     # the --stratum-tls flags and their refusal without TLS, a real loopback
@@ -454,6 +469,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         graph_history_test.cpp
         hashrate_vardiff_test.cpp
         header_work_floor_test.cpp
+        host_port_split_test.cpp
         host_port_test.cpp
         inject_ledger_obs_test.cpp
         inject_status_test.cpp
@@ -488,12 +504,14 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         tx_finality_test.cpp
         socket_read_empty_prefix_test.cpp
         socket_payload_growth_test.cpp
+        static_file_path_test.cpp
         stratum_port_http_test.cpp
         stratum_port_http_wire_test.cpp
         stratum_refusal_log_test.cpp
         stratum_tls_test.cpp
         submit_scrypt_once_test.cpp
         template_refresh_on_tx_test.cpp
+        tip_caches_after_refresh_test.cpp
         template_txs_check_test.cpp
         tx_advertiser_test.cpp
         tx_announce_quorum_test.cpp
@@ -525,6 +543,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         web_server_local_share_hash_rates_test.cpp
         web_server_luck_inputs_test.cpp
         local_stats_pool_site_fields_test.cpp
+        local_stats_coin_objects_test.cpp
         web_server_luck_test.cpp
         web_server_merged_drop_test.cpp
         web_server_merged_payout_source_test.cpp
