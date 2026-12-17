@@ -159,7 +159,7 @@ Litecoin, also [Operating modes](#operating-modes) and
 
 ### Security
 
-- To report a vulnerability, see [CONTRIBUTING.md](CONTRIBUTING.md#reporting-a-security-issue). Please don't open a public issue.
+- To report a vulnerability, encrypt it to the release key and send it by direct message to the bot https://t.me/c2pool_dev_bot; [SECURITY.md](SECURITY.md) has the steps. Please don't open a public issue.
 - Release checksums are signed (`SHA256SUMS.asc`), key
   `99556F8DE6AD66057A1A10EC50AB1379285EFE76` ([Verify downloads](#verify-downloads)).
 - Minimum test counts per CI lane: [test-floors.json](test-floors.json), enforced by
