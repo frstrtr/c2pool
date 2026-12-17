@@ -46,6 +46,10 @@
 //     address dialed as the pin.
 //   GossipIsBankedUnderItsSource: 5000 addresses gossiped by one peer fill at
 //     most that source group's new buckets (64 buckets of 64).
+//   InUseListsEveryPooledPeerAndTheResolvedPin (EmbeddedDaemon in pool
+//     mode): the /api/coin_peers in-use sets list every pooled peer as
+//     connected, so a remote viewer gets none of them, and a host-name pin
+//     as given and as the address it resolved to.
 //   SubmitblockLaunchFailureStillRelays: the submitblock thread cannot be
 //     started; every pooled peer has the block, the failure is counted.
 //   PeerHeightIsTheMedianOfSix: 6 peers at 6 heights: the lower median.
@@ -83,6 +87,7 @@
 #include "../coin/coin_peer_pool_p2p.hpp"
 #include "../coin/embedded_daemon.hpp"
 #include "../coin/header_chain.hpp"
+#include <core/web_server.hpp>   // core::coin_peer_seeds_for_remote_viewer
 #include "synthetic_chain.hpp"
 
 namespace {
@@ -952,6 +957,78 @@ void DeepBodiesOnlyFromFullNodes()
     d.stop();
 }
 
+
+// /api/coin_peers in-use sets (EmbeddedDaemon::coin_peers_in_use, the hook
+// pool_entrypoint.hpp gives MiningInterface::set_coin_peers_in_use_fn). In
+// pool mode every pooled peer is connected, and each one reaches the peer
+// manager's tried set (notify_connected), which is the lane's feed. So every
+// row is "connected", not the first row alone: a viewer that is not direct
+// local gets none of them. A host-name --peer is pinned as given and as the
+// address it resolved to.
+void InUseListsEveryPooledPeerAndTheResolvedPin()
+{
+    using namespace std::chrono_literals;
+    {
+        boost::asio::io_context ioc;
+        DaemonConfig cfg;          // no --peer; discovery armed, as mainnet's default
+        bch::coin::EmbeddedDaemon<DaemonConfig> d(&ioc, &cfg, 0);
+        d.enable_coin_pool();
+        const auto cands = endpoints(6, 140);
+        fill_daemon_pool(d, cands);
+        CHECK(d.arm_p2p_no_rpc());
+        if (!d.coin_pool()) {
+            d.stop();
+            return;
+        }
+        for (auto& [k, p] : g_peers)
+            p->hs = true;
+        d.coin_pool()->tick();
+        CHECK(d.coin_pool()->rows().size() == cands.size());
+
+        const nlohmann::json in_use = d.coin_peers_in_use();
+        std::set<std::string> connected;
+        for (const auto& c : in_use["bch"]["connected"])
+            connected.insert(c.get<std::string>());
+        nlohmann::json feed_arr = nlohmann::json::array();
+        for (const auto& ep : cands) {
+            CHECK(connected.count(ep.to_string()) == 1);   // each pooled peer
+            feed_arr.push_back(ep.to_string());
+        }
+        CHECK(connected.size() == cands.size());
+        CHECK(in_use["bch"]["pinned"].empty());
+
+        // The feed holds the pooled peers (the tried set) and one public
+        // peer not in use: a remote viewer gets only that one.
+        const std::string spare = "1.200.0.1:8333";
+        feed_arr.push_back(spare);
+        const nlohmann::json remote =
+            core::coin_peer_seeds_for_remote_viewer(nlohmann::json{{"bch", feed_arr}}, in_use);
+        CHECK(remote == (nlohmann::json{{"bch", nlohmann::json::array({spare})}}));
+        d.stop();
+    }
+    {
+        boost::asio::io_context ioc;
+        DaemonConfig cfg;
+        cfg.m_coin.m_p2p.address = NetService("localhost", 18444);   // /etc/hosts, no DNS server
+        bch::coin::EmbeddedDaemon<DaemonConfig> d(&ioc, &cfg, 0);
+        d.enable_coin_pool(/*exclusive=*/true);
+        d.set_coin_pool_dial([](const NetService& addr, PoolPeerHooks hooks) -> std::unique_ptr<PoolPeer> {
+            return dial_fake_peer(addr, std::move(hooks));
+        });
+        CHECK(d.arm_p2p_no_rpc());
+        // Before the name resolves: the text as given only.
+        CHECK(d.coin_peers_in_use()["bch"]["pinned"]
+              == nlohmann::json::array({NetService("localhost", 18444).to_string()}));
+        ioc.run_for(2s);   // the resolution
+        const nlohmann::json pinned = d.coin_peers_in_use()["bch"]["pinned"];
+        const auto has = [&pinned](const std::string& k) {
+            return std::find(pinned.begin(), pinned.end(), nlohmann::json(k)) != pinned.end();
+        };
+        CHECK(has(NetService("localhost", 18444).to_string()));
+        CHECK(has(NetService("127.0.0.1", 18444).to_string()));   // the resolved pin
+        d.stop();
+    }
+}
 } // namespace
 
 int run_coin_peer_pool_checks()
@@ -977,6 +1054,7 @@ int run_coin_peer_pool_checks()
     ExclusiveLeavesDiscoveryUnarmed();
     PoolBackfillRunsFromTheTick();
     DeepBodiesOnlyFromFullNodes();
+    InUseListsEveryPooledPeerAndTheResolvedPin();
     if (failures == 0)
         std::cout << "coin_peer_pool_kat_test: ALL PASS\n";
     else

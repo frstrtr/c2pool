@@ -1024,7 +1024,7 @@ void HttpSession::process_request()
 
                 // Merged mining endpoints
                 else if (target == "/merged_stats")
-                    rest_result = mining_interface_->rest_merged_stats();
+                    rest_result = mining_interface_->rest_merged_stats(is_direct_local());
                 else if (target == "/current_merged_payouts")
                     rest_result = mining_interface_->rest_current_merged_payouts();
                 else if (target == "/pplns/current")
@@ -1204,9 +1204,13 @@ void HttpSession::process_request()
                 }
 
                 // ── Coin peer sharing (public, rate-limited) ──────────────
+                // The full feed only for a direct local viewer; any other
+                // viewer (remote seed fetchers too) gets the publicly routable
+                // "ip:port" entries this node does not use now
+                // (core::coin_peer_seeds_for_remote_viewer).
                 else if (target == "/api/coin_peers") {
                     auto remote_ip = socket_.remote_endpoint().address().to_string();
-                    auto result = mining_interface_->rest_coin_peers(remote_ip);
+                    auto result = mining_interface_->rest_coin_peers(remote_ip, is_direct_local());
                     if (result.contains("error")) {
                         response.result(http::status::too_many_requests);
                         response.set(http::field::retry_after, "10");
