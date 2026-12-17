@@ -2217,6 +2217,7 @@
                 <div class="kpi-meta">
                     <div class="stat-sub" title="Pool sharechain stale-share rate (orphan + dead shares). High at low share-difficulty and does NOT reduce miner reward -- true lost work is the hashrate DOA meter. Sourced from share counts.">Stale shares: <span id="pool_stale">-</span></div>
                     <div class="stat-detail">Share Difficulty: <span id="difficulty">-</span></div>
+                    <div class="stat-detail" id="pool_net_share_line" style="display: none;" title="c2pool hash rate / network hash rate. Both are estimates: the pool rate from the sharechain's work, the network rate from the coin's difficulty or chain work.">Network share: <span id="pool_net_share">-</span> of <span id="pool_net_rate">-</span></div>
                 </div>
             </div>
             <div class="stat-card kpi">
@@ -2233,6 +2234,7 @@
                 <div class="stat-value"><span id="shares_total">-</span></div>
                 <div class="kpi-meta">
                     <div class="stat-sub">Orphan: <span id="shares_orphan">-</span> | Dead: <span id="shares_dead">-</span></div>
+                    <div class="stat-sub" id="node_shares_line" style="display: none;" title="Shares this node minted since it started (see Uptime), counted as p2pool counts them; the counts above are the whole share chain's: orphan = not on the best share chain, dead = solved after the block changed (dead on arrival) and not on the chain. Stale rate = (orphan + dead) / minted.">This node since start: <span id="node_shares_total">-</span> (orphan <span id="node_shares_orphan">-</span>, dead <span id="node_shares_dead">-</span>)<span id="node_shares_stale_rate"></span></div>
                     <div class="stat-detail" title="Share efficiency = unstale / total sharechain shares. At low share-difficulty, orphan churn lowers this without reducing payout -- PPLNS rewards accepted work.">Efficiency: <span id="efficiency">-</span></div>
                     <div class="stat-detail" title="Share versions in the chain window, and the version the pool is voting for"><span id="share_versions_line"></span></div>
                 </div>
@@ -2259,6 +2261,7 @@
                          miners 0.4426. -->
                     <div class="stat-detail" title="Full coinbase value of the block being worked on, and the protocol-mandated outputs deducted from it before the miner split (masternode / superblock / platform burn). Shown only on coins that have such a lane.">Block: <span id="block_value">-</span><span id="block_value_payments_part" style="display: none;"> &minus; protocol <span id="block_value_payments">-</span><span id="block_value_burn_part" style="display: none;"> (burn <span id="block_value_burn">-</span>)</span></span><span id="block_value_superblock_part" style="display: none; opacity: 0.7;" title="This height is a DASH governance superblock: the real coinbase also pays the voted treasury budget as extra outputs. A daemonless node cannot know the voted total, so it is NOT included here — but the MINERS' share above is unaffected, since superblock payouts come from the 20% carve-out already deducted from every block."> &nbsp;(+ superblock treasury payouts, not shown)</span></div>
                     <div class="stat-detail">Expected: <span id="time_to_block">-</span> <span class="merged-child-hint"><span class="aux">|</span> <span class="aux"><span id="time_to_merged_block">-</span></span></span></div>
+                    <div class="stat-detail" id="pplns_window_line" style="display: none;" title="A found block pays the shares of the PPLNS window, walking back from the share that found it. A share's weight halves every half-life of depth, so recent shares weigh more. Times are at the target share period."></div>
                     <span id="block_value_subtitle">(after MN + treasury; before pool fee)</span>
                 </div>
             </div>
@@ -2463,7 +2466,7 @@
                 </div>
                 <div id="workers_silent_note" style="display: none; color: var(--warning); margin: 8px 0;"></div>
                 <div id="stratum_state_note" style="display: none; color: var(--text-muted); margin: 8px 0;"></div>
-                <div id="node_role_note" style="display: none; color: var(--muted); margin: 8px 0;">Relay node: no Stratum acceptor runs here, so no miners can connect to it. An empty list is expected on this node, not a fault.</div>
+                <div id="node_role_note" style="display: none; color: var(--muted); margin: 8px 0;"></div>
                 <div class="loading" id="active_miners_loading">Loading miners</div>
             </div>
         </div>
@@ -2904,6 +2907,29 @@
             return s + 's';
         }
         
+        // "≈ 36 h" / "≈ 27 min" for the PPLNS window line.
+        function format_approx_span(sec) {
+            if (!(sec > 0)) return '';
+            if (sec >= 3600) {
+                var h = sec / 3600;
+                return '\u2248 ' + (h >= 10 || h === Math.round(h) ? Math.round(h) : d3.format('.1f')(h)) + ' h';
+            }
+            return '\u2248 ' + Math.max(1, Math.round(sec / 60)) + ' min';
+        }
+
+        // /local_stats pplns_window -> "PPLNS window: 8,640 shares ≈ 36 h ·
+        // weight halves every 2,160 ≈ 9 h"; null when the coin does not
+        // publish the window.
+        function pplns_window_text(pw) {
+            if (!pw || !(pw.window_shares > 0) || !(pw.share_period > 0)) return null;
+            var t = 'PPLNS window: ' + d3.format(',')(pw.window_shares) + ' shares ' +
+                format_approx_span(pw.window_seconds);
+            if (pw.half_life_shares > 0)
+                t += ' \u00b7 weight halves every ' + d3.format(',')(pw.half_life_shares) + ' ' +
+                    format_approx_span(pw.half_life_seconds);
+            return t;
+        }
+
         function format_hashrate(h) {
             if (h >= 1e15) return d3.format('.2f')(h/1e15) + ' PH/s';
             if (h >= 1e12) return d3.format('.2f')(h/1e12) + ' TH/s';
@@ -2950,6 +2976,21 @@
             return period + ' s block time';
         }
         // END c2pDiffPeriod
+
+        // BEGIN c2pNetShare (same copy in dashboard.html and dual.html)
+        // The pool's share of the network hash rate, as percent text: two
+        // decimals from 0.1% up (2.09%), below it rounded at the second
+        // significant digit (0.0038%, not 0.00%). null, and nothing is shown,
+        // when the network rate is missing or not above 0 or the pool rate is
+        // not a number >= 0.
+        function c2pNetShareText(poolRate, networkRate) {
+            if (typeof networkRate !== 'number' || !isFinite(networkRate) || networkRate <= 0) return null;
+            if (typeof poolRate !== 'number' || !isFinite(poolRate) || poolRate < 0) return null;
+            var pct = poolRate / networkRate * 100;
+            if (pct === 0 || pct >= 0.1) return pct.toFixed(2) + '%';
+            return pct.toFixed(Math.min(20, 1 - Math.floor(Math.log10(pct)))) + '%';
+        }
+        // END c2pNetShare
 
         // A block's difficulty SHOWN as the hashrate it implies (difficulty x 2^32 /
         // block period), so miners can compare it with their own PH/s. The block
@@ -4385,6 +4426,14 @@
             var local = d3.sum(values(local_stats.miner_hash_rates));
             populateActiveMiners(local_stats, global_stats);
             d3.select('#pool_rate').text(format_hashrate(global_stats.pool_hash_rate));
+            var netShare = c2pNetShareText(global_stats.pool_hash_rate, global_stats.network_hashrate);
+            if (netShare !== null) {
+                d3.select('#pool_net_share').text(netShare);
+                d3.select('#pool_net_rate').text(format_hashrate(global_stats.network_hashrate));
+                d3.select('#pool_net_share_line').style('display', null);
+            } else {
+                d3.select('#pool_net_share_line').style('display', 'none');
+            }
             d3.select('#pool_stale').text(d3.format('.2p')(global_stats.pool_stale_prop));
             // min_difficulty is null when the coin has no measurable share-difficulty
             // floor yet (young chain / stats hook not wired). Say so rather than
@@ -4547,6 +4596,25 @@
                 d3.select('#shares_total').text(local_stats.shares.total);
                 d3.select('#shares_orphan').text(local_stats.shares.orphan);
                 d3.select('#shares_dead').text(local_stats.shares.dead);
+                // This node's own shares (p2pool get_stale_counts), on coins
+                // whose /local_stats carries node_shares.
+                var _ns = local_stats.node_shares;
+                if (_ns && typeof _ns.total === 'number') {
+                    d3.select('#node_shares_total').text(d3.format(',')(_ns.total));
+                    d3.select('#node_shares_orphan').text(d3.format(',')(_ns.orphan || 0));
+                    d3.select('#node_shares_dead').text(d3.format(',')(_ns.dead || 0));
+                    d3.select('#node_shares_stale_rate').text(typeof _ns.stale_rate === 'number'
+                        ? ' \u00b7 stale ' + d3.format('.1%')(_ns.stale_rate) : '');
+                    d3.select('#node_shares_line').style('display', null);
+                } else {
+                    d3.select('#node_shares_line').style('display', 'none');
+                }
+                // The payout window and its decay, on coins whose
+                // /local_stats carries pplns_window.
+                var _pwText = pplns_window_text(local_stats.pplns_window);
+                d3.select('#pplns_window_line')
+                    .text(_pwText || '')
+                    .style('display', _pwText ? null : 'none');
                 
                 d3.select('#efficiency').text(local_stats.efficiency != null ? d3.format('.2p')(local_stats.efficiency) : '???');
                 d3.select('#uptime').text(format_dt(local_stats.uptime));

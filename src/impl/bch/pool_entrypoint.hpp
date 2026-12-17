@@ -101,9 +101,11 @@
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>          // explorer body write, off the full_block slot
+#include <boost/asio/signal_set.hpp>    // SIGINT/SIGTERM -> graceful stop (shutdown flush)
 #include <boost/asio/steady_timer.hpp>   // H-STATS.944: periodic save_stat_log timer
 
 #include <chrono>
+#include <csignal>     // SIGINT, SIGTERM
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>   // std::getenv (BCH_DEMO_SHARE_BITS demo floor)
@@ -165,6 +167,35 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                              // store (default on; the store needs --http).
                              bool explorer_enabled = true)
 {
+    // Graceful stop on SIGINT/SIGTERM, the main_btc.cpp:1064-1124 pattern: a
+    // boost::asio::signal_set on the io_context this function runs. Its
+    // handler runs on the io_context thread as an ordinary async callback (no
+    // signal-context restrictions): it stops the stratum listener and its
+    // sessions first, then calls ioc.stop(), so ioc.run() below returns and
+    // the teardown after it runs (node.stop_for_teardown(), then the
+    // shutdown save_stat_log()). Without it, SIGTERM (systemd stop) and
+    // SIGINT kept their default action and ended the process at once.
+    // Installed first, so a signal that arrives while the daemon and node
+    // are still being set up waits in the set and stops the run as soon as
+    // ioc.run() starts. stratum_for_shutdown is set once the listener is up.
+    // The handler also clears the set, which restores the default action: a
+    // second SIGINT/SIGTERM while the shutdown runs ends the process at once,
+    // as main_ltc.cpp:446-455 does.
+    core::StratumServer* stratum_for_shutdown = nullptr;
+    boost::asio::signal_set shutdown_signals(ioc, SIGINT, SIGTERM);
+    shutdown_signals.async_wait(
+        [&ioc, &shutdown_signals, &stratum_for_shutdown]
+        (const boost::system::error_code& ec, int signo) {
+            if (ec) return;
+            LOG_INFO << "[BCH-POOL] received signal " << signo
+                     << " -- initiating graceful shutdown";
+            boost::system::error_code clear_ec;
+            shutdown_signals.clear(clear_ec);
+            if (stratum_for_shutdown)
+                stratum_for_shutdown->stop();
+            ioc.stop();
+        });
+
     // Author/dev donation u16 (p2pool committed donation field). Built-in default
     // 0.1% -> u16 66 via the SSOT conversion, shared with DASH/LTC/BTC/BIP110.
     // BOTH BCH share-identity sites (ref preimage + create_local_share) consume
@@ -935,6 +966,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         stratum_server = std::make_unique<core::StratumServer>(
             ioc, stratum_addr, stratum_port, work_source);
         if (stratum_server->start()) {
+            stratum_for_shutdown = stratum_server.get();
             // Wire the work-refresh ring to the now-constructed stratum server.
             // Clean jobs on every ring: a best-share change (best_share_hooks)
             // and a new BCH block. force_clean=true is notify_all's default,
@@ -1077,6 +1109,10 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         //   --coin-p2p-discover there is no manager: the SeedTier-ladder or
         //   explicit --peer transport's connected peer is listed instead, so the
         //   feed is not empty while the node is connected to the BCH network.
+        //   The route gives this list as it is to a direct local viewer only;
+        //   any other viewer gets its publicly routable entries that are not
+        //   in use (the hook below), so never the connected peer
+        //   (MiningInterface::rest_coin_peers).
         mi->set_coin_peers_fn([&daemon]() {
             nlohmann::json r = nlohmann::json::object();
             nlohmann::json bch_arr = nlohmann::json::array();
@@ -1091,6 +1127,11 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             r["bch"] = bch_arr;
             return r;
         });
+        //   Every connected coin peer (each pool row, or the single
+        //   transport's peer), the configured --peer target and each address
+        //   it resolved to: /api/coin_peers never lists them for a viewer
+        //   that is not direct local (MiningInterface::rest_coin_peers).
+        mi->set_coin_peers_in_use_fn([&daemon]() { return daemon.coin_peers_in_use(); });
         //   /broadcaster_status header-sync fields -- the embedded BCH
         //   header-chain tip + single-peer startingheight (display-only; the
         //   core merge computes sync_percent/synced/connected_peers from it).

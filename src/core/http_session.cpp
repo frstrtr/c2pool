@@ -19,6 +19,7 @@
 #include "analytics_tag.hpp"       // --analytics-id: the tag in every served HTML page
 #include "config_endpoint.hpp"   // #157 Slice B: check_control_token() on the submit route
 #include "filesystem.hpp"
+#include "static_file_path.hpp"     // the one static-file resolver (web + stratum port)
 #include "p2p_message_stats.hpp"
 #include "inject_ledger_obs.hpp"   // S4: /api/tx-inject/ledger
 
@@ -1024,7 +1025,7 @@ void HttpSession::process_request()
 
                 // Merged mining endpoints
                 else if (target == "/merged_stats")
-                    rest_result = mining_interface_->rest_merged_stats();
+                    rest_result = mining_interface_->rest_merged_stats(is_direct_local());
                 else if (target == "/current_merged_payouts")
                     rest_result = mining_interface_->rest_current_merged_payouts();
                 else if (target == "/pplns/current")
@@ -1204,9 +1205,13 @@ void HttpSession::process_request()
                 }
 
                 // ── Coin peer sharing (public, rate-limited) ──────────────
+                // The full feed only for a direct local viewer; any other
+                // viewer (remote seed fetchers too) gets the publicly routable
+                // "ip:port" entries this node does not use now
+                // (core::coin_peer_seeds_for_remote_viewer).
                 else if (target == "/api/coin_peers") {
                     auto remote_ip = socket_.remote_endpoint().address().to_string();
-                    auto result = mining_interface_->rest_coin_peers(remote_ip);
+                    auto result = mining_interface_->rest_coin_peers(remote_ip, is_direct_local());
                     if (result.contains("error")) {
                         response.result(http::status::too_many_requests);
                         response.set(http::field::retry_after, "10");
@@ -1513,14 +1518,12 @@ void HttpSession::process_request()
                             }
                         }
 
-                        std::error_code fec;
-                        std::filesystem::path base = std::filesystem::weakly_canonical(dashboard_dir);
-                        std::filesystem::path requested = base / file_path.substr(1);
-                        auto resolved = std::filesystem::canonical(requested, fec);
-
-                        if (!fec && resolved.string().substr(0, base.string().size()) == base.string()
-                                 && std::filesystem::is_regular_file(resolved))
+                        // A regular file below the dashboard directory, by path
+                        // components (core/static_file_path.hpp), or a 404 below.
+                        const auto static_file = core::resolve_static_file(dashboard_dir, file_path);
+                        if (static_file)
                         {
+                            const std::filesystem::path& resolved = *static_file;
                             // MIME type detection
                             std::string ext = resolved.extension().string();
                             std::string mime = "application/octet-stream";

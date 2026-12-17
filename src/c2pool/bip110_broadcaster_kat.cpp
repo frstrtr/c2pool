@@ -59,6 +59,8 @@ using Node            = bip110::coin::p2p::NodeP2P<TestConfig>;
 
 } // namespace
 
+int run_host_port_args_checks();   // bip110_host_port_args_kat.cpp (#965)
+
 int main() {
     std::printf("bip110_broadcaster_kat — M3 PR-C2 found-block fan-out\n");
 
@@ -226,6 +228,9 @@ int main() {
         expect("all 3 rows carry a non-negative conntime", conntime_ok == 3);
         expect("rows are distinct keys (deduped by slot map)", keys_seen.size() == 3);
     }
+
+    // #965: --peer / --http / --sharechain-addnode HOST:PORT splits.
+    g_fail += run_host_port_args_checks();
 
     std::printf("%s\n", g_fail == 0 ? "bip110_broadcaster_kat PASS"
                                     : "bip110_broadcaster_kat FAIL");

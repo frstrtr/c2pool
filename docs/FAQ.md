@@ -110,8 +110,8 @@ no extra configuration.
 | P2PKH  (`L...`, legacy)      | ✅ yes |
 | P2SH   (`M...` / `3...`)     | ✅ yes, as P2SH — ⚠️ supply your DOGE address if segwit-wrapped |
 | P2WPKH (`ltc1q...`, segwit)  | ✅ yes |
-| P2WSH  (`ltc1q...`, 32-byte) | ❌ not usable — use a P2PKH or P2WPKH address |
-| P2TR   (`ltc1p...`, taproot) | ❌ not usable — use a P2PKH or P2WPKH address |
+| P2WSH  (`ltc1q...`, 32-byte) | ❌ no: a share cannot carry it; give a DOGE address, else the work is redistributed |
+| P2TR   (`ltc1p...`, taproot) | ❌ no: a share cannot carry it; give a DOGE address, else the work is redistributed |
 
 A P2SH address is paid on the merged chains as the P2SH of the same hash.
 That is right for a legacy P2SH (a multisig) but not for a segwit-wrapped
