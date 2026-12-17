@@ -9980,12 +9980,29 @@
             if (endMs > lastX) pts.push(at(endMs, {}));
             return pts;
         }
-        // The luck axis: linear to 100 %, log-compressed above it.
+        // The luck axis: log2 of luck / 100 %, on both sides of 100 %
+        // (display 100 + 100 * log2(luck / 100)): ×2 and ÷2 are the same
+        // distance from 100 % (200 % at 200, 50 % at 0), and the line has no
+        // bend at 100 %. Luck below C2P_LUCK_FLOOR is drawn at the floor (a
+        // log has no 0); the tooltip shows the value itself.
+        var C2P_LUCK_FLOOR = 10;
         function c2pLuckDisplay(luck) {
-            return luck <= 100 ? luck : 100 + 100 * Math.log10(1 + (luck - 100) / 100);
+            return 100 + 100 * Math.log2(Math.max(luck, C2P_LUCK_FLOOR) / 100);
         }
         function c2pLuckFromDisplay(v) {
-            return v <= 100 ? v : 100 + 100 * (Math.pow(10, (v - 100) / 100) - 1);
+            return 100 * Math.pow(2, (v - 100) / 100);
+        }
+        // The luck axis range and ticks, centred on 100 %: ticks every step
+        // display units (step 50 = ×√2: 50, 71, 100, 141, 200 %), the step the
+        // smallest of 10, 25, 50, 100, 200 that keeps it to 4 ticks each side.
+        function c2pLuckAxisTicks(dist) {
+            var steps = [10, 25, 50, 100, 200], step = steps[steps.length - 1];
+            for (var i = 0; i < steps.length; i++) {
+                if (dist / steps[i] <= 4) { step = steps[i]; break; }
+            }
+            var k = Math.max(1, Math.ceil(dist / step)), ticks = [];
+            for (var j = -k; j <= k; j++) ticks.push(100 + j * step);
+            return ticks;
         }
 
         // The first-cell class of a row in a duplet: the later block of the
@@ -10412,17 +10429,17 @@
                 return { x: p.x, y: c2pLuckDisplay(p.y), luck: p.y, n: p.n, expected: p.expected, skipped: p.skipped,
                          open: !!p.open, marker: p.marker };
             });
-            // The axis keeps 100 % centred.
-            var luckMin = 0, luckMax = 200;
+            // The axis keeps 100 % centred (50 % to 200 % with no line).
+            var dist = 100;
             if (trend.length > 0) {
                 var ys = trend.map(function(p) { return p.y; });
-                var dist = Math.max(Math.max.apply(null, ys) - 100, 100 - Math.min.apply(null, ys), 10) * 1.1;
-                luckMin = Math.max(0, 100 - dist);
-                luckMax = 100 + dist;
+                dist = Math.max(Math.max.apply(null, ys) - 100, 100 - Math.min.apply(null, ys), 10) * 1.1;
             }
+            var luckTicks = c2pLuckAxisTicks(dist);
+            var luckMin = luckTicks[0], luckMax = luckTicks[luckTicks.length - 1];
             // A violet band over a dry spell (c2pDrySpellBands).
             var plotBands = live ? c2pDrySpellBands(open, live.lastBlkMs, minTime, live.x) : [];
-            return { pace: pace, open: open, trend: trend, luckMin: luckMin, luckMax: luckMax, plotBands: plotBands,
+            return { pace: pace, open: open, trend: trend, luckMin: luckMin, luckMax: luckMax, luckTicks: luckTicks, plotBands: plotBands,
                      periods: c2pLuckPeriods(window.c2pLuckStats, pace.rounds, nowMs / 1000, open, pace.noEffort) };
         }
         // Luck axis label, from the display scale back to luck %.
@@ -10851,8 +10868,8 @@
             setGraphHistoryNote('hashrate-graph-note', blocks, minTime);
 
             // The Luck series: the pooled luck of the last rounds, the open
-            // round included, on the display scale (linear to 100 %,
-            // log-compressed above), its axis keeping 100 % centred.
+            // round included, on the display scale (log2 around 100 %), its
+            // axis keeping 100 % centred.
             var luckTrendData = chartLuck.trend;
             var luckMin = chartLuck.luckMin, luckMax = chartLuck.luckMax;
 
@@ -10971,10 +10988,11 @@
                     gridLineColor: '#2a2a4a',
                     opposite: false
                 }, {
-                    // Secondary Y-axis for luck percentage (with log compression above 100%)
+                    // Secondary Y-axis for luck percentage (log2 scale around 100%)
                     title: { text: null },
                     min: luckMin,
                     max: luckMax,
+                    tickPositions: chartLuck.luckTicks,
                     lineColor: '#ffc107',
                     tickColor: '#ffc107',
                     labels: {
@@ -11496,10 +11514,11 @@
                     gridLineColor: '#2a2a4a',
                     opposite: false
                 }, {
-                    // Second Y-axis for luck percentage (with log compression above 100%)
+                    // Second Y-axis for luck percentage (log2 scale around 100%)
                     title: { text: null },
                     min: fsLuckMin,
                     max: fsLuckMax,
+                    tickPositions: chartLuck.luckTicks,
                     lineColor: '#ffc107',
                     tickColor: '#ffc107',
                     labels: {
