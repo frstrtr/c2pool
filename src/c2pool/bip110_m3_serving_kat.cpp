@@ -500,7 +500,7 @@ void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
                          const std::vector<unsigned char>& mined_header,
                          const std::filesystem::path& tmp)
 {
-    std::printf("(18r) a won block's round segment: posted, never on the won-block path\n");
+    std::printf("(18r) a won block's round segment: queued at once, never recorded on the won-block path\n");
     namespace st = c2pool::storage;
     auto db = std::make_shared<core::LevelDBStore>((tmp / "round_split_db").string(),
                                                    core::LevelDBOptions{});
@@ -548,17 +548,36 @@ void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
     }
     if (!queue) return;
 
-    // (d) The report returns with nothing queued or stored: the IO context
-    // has not run.
+    // (d) The report is pending when it returns, with nothing stored: the
+    // IO context has not run.
     bip110::stratum::report_block_share(rio, queue, h1, job, minted);
-    expect("[18r-d] the report alone queues nothing, stores nothing and moves no mark",
-           queue->pending() == 0 && !store.load_segment("BIP110", id1).has_value()
+    expect("[18r-d] the report alone queues the block at once, stores nothing and moves no mark",
+           queue->pending() == 1 && !store.load_segment("BIP110", id1).has_value()
              && !rec->walker().mark().set);
-    // The one task it posted puts the report on the queue's list itself.
+    // The one task it posted only arms the queue's drain timer.
     const size_t tasks_run = rio.poll_one();
-    expect("[18r-d] its one posted task queues the report: one pending, nothing stored, no drain",
+    expect("[18r-d] its one posted task arms the drain: one pending, nothing stored, no drain",
            tasks_run == 1 && queue->pending() == 1 && queue->stats().drains == 0
              && !store.load_segment("BIP110", id1).has_value() && !rec->walker().mark().set);
+
+    // (h) A block won just before SIGINT/SIGTERM: the shutdown handler's
+    // drain_now() runs before the IO context runs the report's posted task
+    // (and ioc.stop() means it never does). The block still gets its
+    // segment. A recorder of its own keeps the main one's mark untouched.
+    {
+        boost::asio::io_context sio;
+        auto srec = std::make_shared<st::RoundSplitRecorder>(db, "BIP110-SHUTDOWN",
+                                                             bip110::stratum::round_held_window());
+        const auto squeue = bip110::stratum::make_round_queue(sio, node_raw, srec);
+        if (squeue) bip110::stratum::report_block_share(sio, squeue, h1, job, minted);
+        const bool pending_at_once = squeue && squeue->pending() == 1;
+        if (squeue) squeue->drain_now();
+        const auto sseg = store.load_segment("BIP110-SHUTDOWN", id1);
+        expect("[18r-h] a block reported just before shutdown is recorded by drain_now(), its IO context never run",
+               pending_at_once && sseg && sseg->total > 0.0 && sseg->finder_script == HexStr(payout)
+                 && squeue->pending() == 0 && squeue->stats().walked == 1);
+        sio.poll();
+    }
 
     // (c) With the tracker's exclusive lock held here, the report still
     // returns at once, and the posted task records nothing.

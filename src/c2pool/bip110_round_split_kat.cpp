@@ -72,7 +72,9 @@
 //      included;
 //   k  the constants: 2 s, 10 s, 1 s, 30 tries; 20 x 50 ms in drain_now();
 //   l  of two reports of one block in a drain one is walked: the held finder
-//      start, else a held start, else the first to arrive.
+//      start, else a held start, else the first to arrive; on the paths that
+//      walk nothing (busy tries run out, a tracker read that throws, no node)
+//      the block still gets one row and the other report counts as merged.
 
 #include <c2pool/storage/found_block_store.hpp>
 #include <c2pool/storage/round_record_queue.hpp>
@@ -1166,6 +1168,58 @@ void queue_rules()
         rs_expect("[23l] a held start share goes before a finder start that is not held",
                   sc && close_to(sc->total, 2 * w1) && sc->finder_script.empty()
                     && g.q->stats().walked == 2 && g.q->stats().merged == 2 && g.q->stats().empty == 0);
+    }
+
+    {   // l: one row per block on the paths that walk nothing
+        // The busy tries run out (none to spend): the drain gives up at once.
+        QRig g(db, "QLB", qtiming(50, 600, 50, 0));
+        g.line(1, 2);
+        const std::string b = qblock(0xbc);
+        {
+            std::unique_lock<std::shared_mutex> hold(g.node.mtx);
+            g.q->report(qrep(b, qid(2), true));
+            g.q->report(qrep(b, qid(2), true));
+            g.start();
+            g.wait_for([&] {
+                const auto st = g.q->stats();
+                return g.q->pending() == 0 && st.busy_exhausted == 1 && st.empty + st.merged >= 2;
+            });
+            g.stop();
+        }
+        const auto st = g.q->stats();
+        rs_expect("[23l] tracker busy past its tries: a block reported twice gets one empty row, the other report merged",
+                  empty_row(g.seg(b)) && st.busy_exhausted == 1 && st.walked == 0 && st.empty == 1
+                    && st.merged == 1);
+    }
+    {   // l: a tracker read that throws, drain_now()
+        QRig g(db, "QLT", qtiming(60000, 600000, 60000, 3));   // no timer fires in this case
+        g.line(1, 2);
+        g.node.read_throws.store(true);
+        const std::string b = qblock(0xbd);
+        g.q->report(qrep(b, qid(2), true));
+        g.q->report(qrep(b, qid(2), true));
+        g.q->drain_now();
+        const auto st = g.q->stats();
+        rs_expect("[23l] a tracker read that throws: a block reported twice gets one empty row, the other report merged",
+                  empty_row(g.seg(b)) && g.q->pending() == 0 && st.walked == 0 && st.empty == 1
+                    && st.merged == 1);
+        g.io.poll();
+    }
+    {   // l: a queue without a node, drain_now()
+        boost::asio::io_context io;
+        auto rec = std::make_shared<qst::RoundSplitRecorder>(db, "QLN");
+        auto q = Queue::create(io, nullptr, rec, QBest{}, QScript{}, "KAT-ROUND",
+                               qtiming(60000, 600000, 60000, 3));
+        const std::string b = qblock(0xbe);
+        q->report(qrep(b, qid(2), true));
+        q->report(qrep(b, qid(2), true));
+        q->drain_now();
+        const auto st = q->stats();
+        qst::RoundSplitStore store(*db);
+        rs_expect("[23l] a queue without a node: a block reported twice gets one empty row, the other report merged",
+                  empty_row(store.load_segment("QLN", b)) && q->pending() == 0 && st.walked == 0
+                    && st.empty == 1 && st.merged == 1);
+        io.poll();
     }
 
     {   // g: the locks during the walk and the commit
