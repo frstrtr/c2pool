@@ -56,6 +56,8 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
+#include <vector>
 
 #include "c2pool/v37/xmr/pathb/pathb_job_source.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_serve_decision.hpp"
@@ -194,6 +196,55 @@ ServePassOut serve_pass(Ops& ops, ServePassState& st, ServeDueIn in) {
             ++st.gate_mismatch;
     }
     return out;
+}
+
+// THE ORDERED STOP of the serve loop (main's teardown), in this order:
+//   1 intake    the listener's intake stop: no new submit is read; the queued ones stay queued, still verified and
+//               answered by the listener
+//   2 hits      the lane gate read ONCE, from the listener (lane_suspended(): the gate the last pass applied); the CPU
+//               miner halted, its queued hits handed back and each run through withdraw_miner_job: to the hit
+//               function (main's on_hit) with the gate open, dropped with it closed
+//   3 kept      one run_kept() pass over the kept own shares
+//   4 stop      the listener (its join before the relay stops), the keyer, the relay
+//   5 save      the row weights saved, the listener's log printed
+//   6 backend   the native node stopped (its clean-stop snapshot)
+// Two steps are written and NOT RUN here, because the policy number each needs has no value yet: the queued submits'
+// drain after step 2 (StratumListener::drain_submits, its time bound) and the send-queue wait before the relay's links
+// stop (wait_send_queues, its cap). The result names both in `not_run`, and the teardown prints them at every stop.
+struct OrderedStop {
+    bool gate_closed = false;               // the gate read at step 2
+    std::optional<MinerWithdraw> hits;      // step 2's withdraw; none: no CPU miner
+    std::vector<std::string> not_run;       // the written steps not run, by name
+};
+
+// The teardown's ops as callables (main's; a KAT passes its own).
+struct OrderedStopOps {
+    std::function<void()> stop_intake;
+    std::function<bool()> gate_closed;                                   // the listener's lane gate
+    std::function<std::optional<MinerWithdraw>(bool closed)> run_hits;   // halt + hand back + withdraw_miner_job
+    std::function<void()> run_kept;
+    std::function<void()> stop_listener;
+    std::function<void()> stop_keyer;
+    std::function<void()> stop_relay;
+    std::function<void()> save;
+    std::function<void()> stop_backend;
+};
+
+template <class Ops>
+OrderedStop ordered_stop(Ops& ops) {
+    OrderedStop s;
+    ops.stop_intake();
+    s.gate_closed = ops.gate_closed();
+    s.hits = ops.run_hits(s.gate_closed);
+    s.not_run.push_back("the queued stratum submits' drain (StratumListener::drain_submits): its time bound has no value");
+    ops.run_kept();
+    ops.stop_listener();
+    ops.stop_keyer();
+    s.not_run.push_back("the relay send-queue wait (wait_send_queues): its cap has no value");
+    ops.stop_relay();
+    ops.save();
+    ops.stop_backend();
+    return s;
 }
 
 }  // namespace c2pool::xmr::pathb

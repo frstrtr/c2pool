@@ -421,12 +421,13 @@ public:
                     if (c->qbytes == 0 || c->qstop) break;
                 }
                 if (std::chrono::steady_clock::now() >= dl) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                std::this_thread::sleep_for(std::chrono::milliseconds(kDisconnectFlushStepMs));
             }
         }
         drop_conn(c, /*hard=*/true, /*slow=*/false);
     }
     static constexpr int kDisconnectFlushMs = 500;
+    static constexpr int kDisconnectFlushStepMs = 2;   // the poll step of that wait
 
     // ── ★ ADDRESS POLICY (see the header note) ──────────────────────────────
     // max_inbound: accepted connections live at once; max_per_addr: accepted

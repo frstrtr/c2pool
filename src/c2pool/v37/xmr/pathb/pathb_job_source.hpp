@@ -393,6 +393,32 @@ MinerWithdraw withdraw_miner_job(Miner& miner, bool gate_closed, HitFn&& hit) {
     return w;
 }
 
+// One CPU-miner hit to the share sink, as the serve loop and the ordered stop hand it on (main's on_hit): a Monero
+// block first to the exact gate (submit_network_block), then a share or a block to the own-share hook
+// (on_accepted_share, worker "cpu-miner", the node's payout address). `blocks` and `hits` count them.
+template <class Hit>
+void miner_hit_to_sink(::v37::xmr::stratum::IShareSink& sink, const Hit& h, const std::string& address,
+                       std::uint64_t& blocks, std::uint64_t& hits) {
+    if (h.network) {
+        ++blocks;
+        sink.submit_network_block(h.template_id, h.nonce, h.extra_nonce);
+    }
+    if (h.share || h.network) {
+        ++hits;
+        ::v37::xmr::stratum::AcceptedShare acc;
+        acc.template_id = h.template_id;
+        acc.extra_nonce = h.extra_nonce;
+        acc.nonce = h.nonce;
+        acc.pow_hash = h.pow_hash;
+        acc.achieved_target = h.achieved_target;
+        acc.height = h.height;
+        acc.is_network_block = h.network;
+        acc.worker = "cpu-miner";
+        acc.address = address;
+        sink.on_accepted_share(acc);
+    }
+}
+
 // The publish arms' candidate lookup: the job source's candidate, published only when `parent_ok` admits its parent
 // (the native index: held verified and not abandoned). A refusal is counted and logged with its reason.
 class GatedCandidateLookup {

@@ -89,7 +89,10 @@
 //                    concurrent reader), IPowVerifier, IShareSink callbacks.
 //   any thread:      notify_new_template(), set_stratum_budget(),
 //                    request_stop(), stats(), drain_log(), bound_port().
-//   main thread:     bind(), start(), stop() (joins), destructor.
+//   main thread:     bind(), start(), stop() (joins), destructor;
+//                    stop_intake() (waits for the loop's next pass);
+//                    drain_submits() (joins the loop, then runs the
+//                    listener thread's objects itself, with no other user).
 //
 // CONSUMER-TREE ONLY: defines no consensus digest; calls only the merged X5
 // front-end. Linux/POSIX sockets (the daemon is Linux-only; CI = ubuntu).
@@ -110,6 +113,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -364,10 +368,17 @@ public:
     bool start() {
         if (m_listen_fd < 0 || m_thread.joinable()) return false;
         m_stop.store(false, std::memory_order_release);
+        m_intake_stop.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(m_intake_mtx);
+            m_intake_seen = false;
+        }
         m_running.store(true, std::memory_order_release);
         m_thread = std::thread([this] {
             loop();
             m_running.store(false, std::memory_order_release);
+            { std::lock_guard<std::mutex> lk(m_intake_mtx); }   // a stop_intake() waiter sees the loop gone
+            m_intake_cv.notify_all();
         });
         return true;
     }
@@ -376,6 +387,50 @@ public:
     void request_stop() {
         m_stop.store(true, std::memory_order_release);
         wake();
+    }
+
+    // INTAKE STOP, the first step of the ordered stop (not on the listener
+    // thread). When it returns the listener reads no request and accepts no
+    // connection, so no new submit is queued after it. The submits already
+    // queued stay queued: the loop still verifies them one by one and answers
+    // each, and every reply is still written (drain_submits takes what is
+    // left). A connection whose peer is gone is closed, its queue with it, as
+    // a read of it would close it. stop() ends the rest. Returns at once when
+    // the loop does not run.
+    void stop_intake() {
+        m_intake_stop.store(true, std::memory_order_release);
+        wake();
+        std::unique_lock<std::mutex> lk(m_intake_mtx);
+        m_intake_cv.wait(lk, [this] { return m_intake_seen || !m_running.load(std::memory_order_acquire); });
+    }
+    bool intake_stopped() const { return m_intake_stop.load(std::memory_order_acquire); }
+
+    // THE SUBMIT DRAIN of the ordered stop (after stop_intake; not on the
+    // listener thread). The loop ends (as in stop(); the connections stay
+    // open), then the queued submits are verified one by one, round-robin
+    // over the connections, as the loop verifies them (service_submits), and
+    // each reply is written, until none is queued or `bound` has passed since
+    // the call (a verification started before the bound may end after it).
+    // `bound` is a policy time with no value here: the caller passes it. A
+    // closed lane gate closes nothing: verify_submit refuses a queued submit
+    // before it is hashed. The submits still queued go at stop().
+    struct SubmitDrain {
+        std::size_t verified = 0;   // taken from the queue and verified (refused unhashed with the gate closed)
+        std::size_t left = 0;       // still queued when the drain ended
+    };
+    SubmitDrain drain_submits(std::chrono::milliseconds bound) {
+        const auto until = std::chrono::steady_clock::now() + bound;
+        request_stop();
+        if (m_thread.joinable()) m_thread.join();
+        // Single-threaded from here: the loop has ended.
+        SubmitDrain d;
+        while (m_pending_total != 0 && std::chrono::steady_clock::now() < until) {
+            service_submits();
+            ++d.verified;
+            for (const auto& kv : m_clients) flush(kv.first);
+        }
+        d.left = m_pending_total;
+        return d;
     }
 
     // Stop + join, then close every socket. Safe to call repeatedly and when
@@ -768,7 +823,18 @@ private:
     void loop() {
         std::vector<pollfd> pfds;
         std::vector<std::uint64_t> ids;
+        bool intake_seen = false;
         while (!m_stop.load(std::memory_order_acquire)) {
+            // INTAKE STOP: from the pass that sees it on, nothing is read or accepted (stop_intake waits for it)
+            const bool intake = !m_intake_stop.load(std::memory_order_acquire);
+            if (!intake && !intake_seen) {
+                intake_seen = true;
+                {
+                    std::lock_guard<std::mutex> lk(m_intake_mtx);
+                    m_intake_seen = true;
+                }
+                m_intake_cv.notify_all();
+            }
             if (m_suspend_kick.exchange(false, std::memory_order_acq_rel))
                 on_suspend_edge();
             if (m_template_dirty.exchange(false, std::memory_order_acq_rel))
@@ -776,11 +842,11 @@ private:
 
             pfds.clear();
             ids.clear();
-            pfds.push_back(pollfd{m_listen_fd, POLLIN, 0});
+            pfds.push_back(pollfd{intake ? m_listen_fd : -1, POLLIN, 0});   // a negative fd: not polled
             pfds.push_back(pollfd{m_wake[0], POLLIN, 0});
             for (auto& [cid, c] : m_clients) {
                 if (c.dead || c.fd < 0) continue;
-                short ev = POLLIN;
+                short ev = intake ? POLLIN : 0;
                 if (!c.wbuf.empty()) ev |= POLLOUT;
                 pfds.push_back(pollfd{c.fd, ev, 0});
                 ids.push_back(cid);
@@ -795,13 +861,17 @@ private:
             }
             if (rc > 0) {
                 if (pfds[1].revents & POLLIN) drain_wake();
-                if (pfds[0].revents & POLLIN) do_accept();
+                if (intake && (pfds[0].revents & POLLIN)) do_accept();
                 for (std::size_t i = 2; i < pfds.size(); ++i) {
                     const short re = pfds[i].revents;
                     if (!re) continue;
                     const std::uint64_t cid = ids[i - 2];
                     if (re & POLLOUT) flush(cid);
-                    if (re & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) do_read(cid);
+                    if (intake) {
+                        if (re & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) do_read(cid);
+                    } else if (re & (POLLHUP | POLLERR | POLLNVAL)) {
+                        close_client(cid, "peer gone (intake stopped)");
+                    }
                 }
             }
             service_submits();   // NET-DOS: at most one RandomX verification per pass
@@ -1522,6 +1592,12 @@ private:
     ::c2pool::v37n::net::AddrBanTable m_bans;
     std::size_t              m_pending_total = 0;      // submits queued, all connections (listener thread)
     std::uint64_t            m_rr_cursor = 0;          // last connection served by service_submits()
+
+    // INTAKE STOP (stop_intake): set once; the loop's first pass that sees it reports it under m_intake_mtx
+    std::atomic<bool>        m_intake_stop{false};
+    std::mutex               m_intake_mtx;
+    std::condition_variable  m_intake_cv;
+    bool                     m_intake_seen = false;    // guarded by m_intake_mtx
     std::chrono::steady_clock::time_point m_refusal_logged{};
     // VARDIFF: the submit-rate budget refill in force (submits/s). Written on
     // the listener thread from the tip (update_submit_rate), read there in

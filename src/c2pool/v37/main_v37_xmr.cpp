@@ -1640,6 +1640,14 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         });
     };
 
+    // the --mine hit path (the drain of step 3 and step 5, and the ordered stop's hit run): a Monero block to the exact
+    // gate, a share or a block to the own-share hook (miner_hit_to_sink); defined before the loop for the teardown
+#if defined(V37_XMR_O2_WITH_RANDOMX)
+    const auto on_hit = [&](const mine::MinerHit& h) {
+        pb::miner_hit_to_sink(sink, h, cfg.payout_address, mine_blocks, mine_hits);
+    };
+#endif
+
     AltBytes alt_bytes;
     while (!g_stop.load()) {
         const std::uint64_t now = mono_s();
@@ -1689,31 +1697,6 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         // 2. the best tip and hold()
         const NodeView nv = node_view(now);
         const bool best_moved = !have_state || nv.best != last_best;
-
-        // the --mine hit path (the drain of step 3 and step 5): a Monero block to the exact gate, a share or a block to
-        // the own-share hook
-#if defined(V37_XMR_O2_WITH_RANDOMX)
-        const auto on_hit = [&](const mine::MinerHit& h) {
-            if (h.network) {
-                ++mine_blocks;
-                sink.submit_network_block(h.template_id, h.nonce, h.extra_nonce);
-            }
-            if (h.share || h.network) {
-                ++mine_hits;
-                strat::AcceptedShare acc;
-                acc.template_id = h.template_id;
-                acc.extra_nonce = h.extra_nonce;
-                acc.nonce = h.nonce;
-                acc.pow_hash = h.pow_hash;
-                acc.achieved_target = h.achieved_target;
-                acc.height = h.height;
-                acc.is_network_block = h.network;
-                acc.worker = "cpu-miner";
-                acc.address = cfg.payout_address;
-                sink.on_accepted_share(acc);
-            }
-        };
-#endif
 
         // 3. the serve pass (pathb_serve_pass.hpp). 3a: the template (E2) without the carried list, at a new best tip,
         //    a Monero tip, the source's prev_id, or (behind the refresh throttle) the source's epoch or no template
@@ -2227,23 +2210,38 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         std::this_thread::sleep_for(std::chrono::milliseconds(catching_up ? std::min<std::uint32_t>(poll_ms, 200) : poll_ms));
     }
 
-    // ---- teardown ----
+    // ---- teardown: the ordered stop (pathb_serve_pass.hpp, ordered_stop) ----
+    pb::OrderedStopOps sops;
+    sops.stop_intake = [&] { listener.stop_intake(); };
+    sops.gate_closed = [&] { return listener.lane_suspended(); };
+    sops.run_hits = [&](bool closed) -> std::optional<pb::MinerWithdraw> {
 #if defined(V37_XMR_O2_WITH_RANDOMX)
-    if (cpu_miner) {
-        mine::MinerHit dropped;
-        while (cpu_miner->pop_hit(dropped)) {}
+        if (!cpu_miner) return std::nullopt;
+        const pb::MinerWithdraw w = pb::withdraw_miner_job(*cpu_miner, closed, on_hit);
+        mine_gate_dropped += w.dropped;
         cpu_miner.reset();
-    }
+        std::printf("  [cpu-miner] stop: queued hits: %zu submitted (%zu Monero blocks), %zu dropped (lane gate %s)\n",
+                    w.submitted, w.network, w.dropped, closed ? "closed" : "open");
+        return w;
+#else
+        (void)closed;
+        return std::nullopt;
 #endif
-    listener.stop();
-    rxio.keyer->stop();
-    relay->stop();
-    {
+    };
+    sops.run_kept = [&] {
+        for (const pb::NodeEventResult& r : own_runner.run_kept()) count_own(r);
+    };
+    sops.stop_listener = [&] { listener.stop(); };
+    sops.stop_keyer = [&] { rxio.keyer->stop(); };
+    sops.stop_relay = [&] { relay->stop(); };
+    sops.save = [&] {
         std::string w;
         if (!rows.save(w)) std::printf("follower: row weights save FAILED: %s\n", w.c_str());
-    }
-    for (const std::string& l : listener.drain_log()) std::printf("  [stratum] %s\n", l.c_str());
-    backend->stop();
+        for (const std::string& l : listener.drain_log()) std::printf("  [stratum] %s\n", l.c_str());
+    };
+    sops.stop_backend = [&] { backend->stop(); };
+    const pb::OrderedStop ostop = pb::ordered_stop(sops);
+    for (const std::string& n : ostop.not_run) std::printf("stop: NOT RUN: %s\n", n.c_str());
     std::printf("c2pool-v37-xmr: stopped\n");
     return 0;
 }
