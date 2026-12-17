@@ -1055,7 +1055,8 @@ int main(int argc, char* argv[]) {
     //   ltc_utxo_full_dir  its LevelDB (default <data>/litecoin/utxo_full_leveldb)
     bool        ltc_utxo_full = false;
     std::string ltc_utxo_full_dir;
-    // The MWEB check helper (#2137): empty = beside this binary.
+    // The MWEB check helper (#2137): empty = beside this binary. YAML
+    // ltc_mweb_check_bin; the command line wins.
     std::string ltc_mweb_check_bin;
     // Core's -connect for the coin P2P: the LTC / DOGE peers to dial and no
     // other (no peer DB, DNS / fixed / HTTP seeds, addr gossip). HOST[:PORT].
@@ -2279,6 +2280,9 @@ int main(int argc, char* argv[]) {
             // MWEB extension source (see the declaration)
             if (!cli_explicit.count("ltc_mweb_ext") && cfg["ltc_mweb_ext"])
                 ltc_mweb_ext = cfg["ltc_mweb_ext"].as<std::string>();
+            // MWEB check helper path (see the declaration)
+            if (!cli_explicit.count("ltc_mweb_check_bin") && cfg["ltc_mweb_check_bin"])
+                ltc_mweb_check_bin = cfg["ltc_mweb_check_bin"].as<std::string>();
 
             // Coin daemon P2P broadcaster
             if (!cli_explicit.count("coind_p2p_port") && cfg["coind_p2p_port"])
