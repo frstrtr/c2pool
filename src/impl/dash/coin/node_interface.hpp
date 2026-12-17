@@ -140,17 +140,19 @@ struct Node
     // maintainer seeds forward. CoinStateMaintainer::on_mnlistdiff subscribes.
     Event<coin::vendor::CSimplifiedMNListDiff> new_mnlistdiff;
 
-    // SPV A1 (parity audit): fires when dashd announces a ChainLock has
-    // been aggregated for a block. Carries {block_hash, height}.
-    // Consumers (e.g. block-find submit handler) can consult
-    // m_chainlocked_blocks to know whether a found block is now
-    // irreversible.
+    // SPV A1 (parity audit): fires when a peer relays a ChainLock for a
+    // block. Carries {block_hash, height} exactly as received: the signature
+    // is NOT verified at this point, so a consumer must not keep per-message
+    // state from it. There is deliberately no store of received ChainLocks
+    // here: a peer can relay any number of distinct ones, so such a store
+    // would grow without bound. The only state taken from a ChainLock is the
+    // single best one the maintainer adopts AFTER its signature verifies
+    // (new_chainlock_sig below -> on_new_chainlock).
     Event<std::pair<uint256, int32_t>> new_chainlock;
-    std::map<uint256, int32_t> chainlocked_blocks; // block_hash -> height
 
     // ChainLock reception WITH the recovered 96-byte threshold signature. The
     // clsig wire message carries {height, block_hash, sig(96B)}; new_chainlock
-    // above intentionally drops the sig (it only feeds the finalization map).
+    // above intentionally drops the sig.
     // The daemonless CCbTx path needs the sig itself: bestCLSignature is a
     // committed field of the type-5 coinbase payload, so the maintainer adopts
     // the freshest observed ChainLock's height + sig via on_new_chainlock.

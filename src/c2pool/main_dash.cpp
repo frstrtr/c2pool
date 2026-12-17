@@ -7767,20 +7767,33 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             // indistinguishable from "never reached us" — opposite diagnoses
             // (our bug vs a relay hole).
             auto qc_ingest_from =
-                [qc_cache, qc_net, qc_member_source](
+                [qc_cache, qc_net, qc_member_source, hc = header_chain.get()](
                     const dash::coin::vendor::CFinalCommitment& c,
                     const char* source, bool kick_member_fetch)
                     -> dash::coin::MineableCommitmentCache::Admission {
                     using Adm = dash::coin::MineableCommitmentCache::Admission;
                     const auto adm = qc_cache->ingest_ex(qc_net, c);
                     if (adm == Adm::Accepted) {
+                        // Keep the cache to commitments a block we build can
+                        // still need: drop those whose mining window closed
+                        // more than one DKG interval ago.
+                        size_t pruned = 0;
+                        if (auto tip = hc->tip())
+                            pruned = qc_cache->prune_closed(
+                                qc_net, tip->height,
+                                [hc](const uint256& qh) -> std::optional<uint32_t> {
+                                    if (auto b = hc->get_header(qh))
+                                        return static_cast<uint32_t>(b->height);
+                                    return std::nullopt;
+                                });
                         LOG_INFO << "[QC-MINEABLE] cached commitment type="
                                  << static_cast<int>(c.llmqType)
                                  << " quorum="
                                  << c.quorumHash.GetHex().substr(0, 16)
                                  << "... signers=" << c.CountSigners()
                                  << " source=" << source
-                                 << " cache=" << qc_cache->size();
+                                 << " cache=" << qc_cache->size()
+                                 << " pruned=" << pruned;
                         // Proactively source the member set so it is READY by
                         // the DKG-window height that must serve it.
                         if (kick_member_fetch)
@@ -7837,10 +7850,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     if (!base) return false;
                     for (const auto& p : dash::coin::enabled_llmqs(qc_net)) {
                         if (p.type != c.llmqType) continue;
-                        if (p.dkg_interval == 0) return false;
-                        const auto wb =
-                            dash::coin::qc_window_bound(p, base->height);
-                        return tip->height <= wb.last_height;
+                        return dash::coin::qc_window_open_at(
+                            p, static_cast<uint32_t>(base->height),
+                            static_cast<uint32_t>(tip->height));
                     }
                     return false;
                 };
@@ -8013,16 +8025,41 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             //     phase schedule the arm null-serves by, same has_mined view).
             std::weak_ptr<dash::stratum::DASHWorkSource> qc_upgrade_ws =
                 work_source;
+            struct QcPushRefusals { uint64_t since_line{0}; int64_t last_line{0}; };
+            auto qc_push_refusals = std::make_shared<QcPushRefusals>();
             coin_feed_subs.push_back(
                 coin_state.new_qfcommit.subscribe(
-                    [qc_ingest_from, embedded_null_arm, qc_upgrade_ws,
+                    [qc_ingest_from, qc_member_fetch_worthwhile,
+                     qc_push_refusals, embedded_null_arm, qc_upgrade_ws,
                      &node_coin_state, hc = header_chain.get(), qc_net,
                      &stratum_server]
                     (const dash::coin::vendor::CFinalCommitment& c) {
-                        // PUSH transport: relayed once at DKG finalize, so a
-                        // live arrival is inside (or just ahead of) an open
-                        // window by construction — kick the member fetch
-                        // unconditionally, exactly the pre-fix behaviour.
+                        // PUSH transport: a peer may push any commitment, so
+                        // only one a block we build can still need is admitted:
+                        // its quorum base block must be in our header chain and
+                        // its DKG mining window open or still ahead. (A real
+                        // push is relayed once at DKG finalize, inside or just
+                        // ahead of an open window, so it passes.) Anything else
+                        // would only grow the cache and start a member-set
+                        // fetch for a slot no block can require.
+                        if (!qc_member_fetch_worthwhile(c)) {
+                            ++qc_push_refusals->since_line;
+                            const int64_t now = static_cast<int64_t>(std::time(nullptr));
+                            if (now - qc_push_refusals->last_line >= 60) {
+                                LOG_INFO << "[QC-MINEABLE] REFUSED pushed commitment type="
+                                         << static_cast<int>(c.llmqType)
+                                         << " quorum="
+                                         << c.quorumHash.GetHex().substr(0, 16)
+                                         << "... reason=base-unknown-or-window-closed"
+                                         << " refused_since_last_line="
+                                         << qc_push_refusals->since_line;
+                                qc_push_refusals->since_line = 0;
+                                qc_push_refusals->last_line = now;
+                            }
+                            return;
+                        }
+                        // Kick the member fetch for an admitted push, exactly
+                        // the pre-fix behaviour.
                         const auto adm =
                             qc_ingest_from(c, "qfcommit-push",
                                            /*kick_member_fetch=*/true);
@@ -9141,13 +9178,11 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 return cp->request_block_if_untracked(hash);
             });
 
-        // new_chainlock -> record into the best-chainlock tracker (finalization
-        // signal the block-find submit path can consult).
-        coin_feed_subs.push_back(
-            coin_state.new_chainlock.subscribe(
-                [&coin_state](const std::pair<uint256, int32_t>& cl) {
-                    coin_state.chainlocked_blocks[cl.first] = cl.second;
-                }));
+        // Received ChainLocks are NOT recorded per message: the signature is
+        // unverified when new_chainlock fires, and a store keyed by block
+        // hash would grow with every distinct ChainLock a peer relays. The
+        // verified best ChainLock is adopted by the maintainer
+        // (new_chainlock_sig -> on_new_chainlock, above).
 
         // Header self-propel: after each accepted headers batch, request the
         // next batch off the updated locator so the chain catches up to tip.
