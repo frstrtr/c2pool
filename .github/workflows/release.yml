@@ -144,8 +144,9 @@ jobs:
           exec {lockfd}>/tmp/c2pool-apt.lock
           flock "$lockfd"
           sudo apt-get update -qq
+          # No libssl-dev: the package links the pinned OpenSSL built below.
           sudo apt-get install -y --no-install-recommends \
-            g++ cmake make libleveldb-dev libsecp256k1-dev libssl-dev
+            g++ cmake make libleveldb-dev libsecp256k1-dev
 
       - uses: actions/setup-python@v6
         if: steps.presence.outputs.exists == '1'
@@ -184,6 +185,32 @@ jobs:
             --build=missing \
             --output-folder=build_${{ matrix.coin }}
 
+      # The TLS stratum listener links a pinned OpenSSL, built from the release
+      # tarball (version + sha256 in scripts/ci/build_linux_openssl.sh), not the
+      # runner's libssl-dev: the github-hosted fallback would give Ubuntu 24.04's
+      # OpenSSL 3.0 (out of upstream support) and the self-hosted host whatever
+      # it has installed. Built once per pin and reused: self-hosted keeps the
+      # prefix in $HOME (the coin cells share the host, so the build is
+      # serialized with flock), github-hosted restores it from the Actions cache.
+      - name: Restore pinned OpenSSL (github-hosted only)
+        if: steps.presence.outputs.exists == '1' && runner.environment == 'github-hosted'
+        uses: actions/cache@v5
+        with:
+          path: ~/.c2pool-deps/linux-openssl
+          key: linux-openssl-ubuntu24-${{ hashFiles('scripts/ci/build_linux_openssl.sh') }}
+
+      - name: Provision pinned OpenSSL
+        if: steps.presence.outputs.exists == '1'
+        run: |
+          prefix="$HOME/.c2pool-deps/linux-openssl"
+          mkdir -p "$HOME/.c2pool-deps"
+          exec {lockfd}>"$HOME/.c2pool-deps/linux-openssl.lock"
+          flock "$lockfd"
+          JOBS="${BUILD_J:-4}" bash scripts/ci/build_linux_openssl.sh "$prefix"
+          flock -u "$lockfd"
+          echo "C2POOL_OPENSSL_ROOT=$prefix" >> "$GITHUB_ENV"
+          echo "pinned OpenSSL: $(bash scripts/ci/build_linux_openssl.sh --version) at $prefix"
+
       # DASH cell only: build/reuse the pinned dashbls prefix and export
       # DASHBLS_ROOT, so the configure below links the REAL BLS12-381 verifier.
       # Without this the packaged c2pool-dash carries the fail-closed stub and
@@ -214,13 +241,19 @@ jobs:
           esac
           # -DC2POOL_STRATUM_TLS=ON: the TLS stratum listener (--stratum-tls) is
           # a HARD requirement of the Linux package -- cmake FATAL_ERRORs when
-          # OpenSSL (libssl-dev, static libs) is missing -- so this cell cannot
-          # quietly package a tls=off binary. Static OpenSSL: no new .so to bundle.
+          # OpenSSL (static libs) is missing -- so this cell cannot quietly
+          # package a tls=off binary. Static OpenSSL: no new .so to bundle.
+          # OPENSSL_ROOT_DIR + PKG_CONFIG_PATH point find_package(OpenSSL) and
+          # the static-dependency probe at the pinned OpenSSL; the configure
+          # log line "stratum TLS listener: ENABLED (OpenSSL <version>: ...)"
+          # names the version that was found.
+          PKG_CONFIG_PATH="$C2POOL_OPENSSL_ROOT/lib/pkgconfig" \
           cmake -S . -B build_${{ matrix.coin }} \
             -DCMAKE_TOOLCHAIN_FILE=build_${{ matrix.coin }}/conan_toolchain.cmake \
             -DCMAKE_BUILD_TYPE=Release \
             -DC2POOL_STRATUM_TLS=ON \
             -DC2POOL_BUILD_RPATH_ORIGIN=ON \
+            -DOPENSSL_ROOT_DIR="$C2POOL_OPENSSL_ROOT" \
             $EXTRA
 
       # Boost header-integrity + version gate: a torn/mixed Boost tree or an
@@ -236,12 +269,23 @@ jobs:
         if: steps.presence.outputs.exists == '1'
         run: cmake --build build_${{ matrix.coin }} --target c2pool-${{ matrix.coin }} -j"${BUILD_J:-4}"
 
-      - name: Smoke test (--help)
+      - name: Smoke test (--help, --version)
         if: steps.presence.outputs.exists == '1'
         run: |
           BIN=build_${{ matrix.coin }}/src/c2pool/c2pool-${{ matrix.coin }}
           file "$BIN"
           "$BIN" --help 2>&1 | head -5 || true
+          # The version line names the OpenSSL the binary links; it must be the
+          # pinned one (a fallback to a host libssl would show here). The line
+          # is the last one printed (c2pool-dash prints [init] lines first).
+          line="$("$BIN" --version | tail -n 1)"
+          echo "--version: $line"
+          want="$(bash scripts/ci/build_linux_openssl.sh --version)"
+          got="$(printf '%s\n' "$line" | sed -n 's/.* openssl=\([^ ]*\).*/\1/p')"
+          if [ "$got" != "$want" ]; then
+            echo "::error::c2pool-${{ matrix.coin }} --version says openssl=${got:-<missing>}, expected the pinned $want"
+            exit 1
+          fi
 
       # Positive assertion on the ARTEFACT, not on the flags: the freshly built
       # (unstripped) c2pool-dash must actually carry the dashbls backend.

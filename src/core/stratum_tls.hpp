@@ -378,6 +378,10 @@ bool stratum_tls_supported();
 /// The OpenSSL version this build is linked against ("" without TLS).
 std::string stratum_tls_library_version();
 
+/// The same version as a bare number for the --version line ("3.5.10"), or
+/// "none" without TLS.
+std::string stratum_tls_openssl_version();
+
 /// A --stratum-tls value: "PORT", "HOST:PORT" or "[IPv6]:PORT", PORT 1-65535,
 /// split by core::split_listen_spec (#965). host is left empty for "PORT" (the
 /// plain stratum listener's host). false for anything else: an empty HOST, a
