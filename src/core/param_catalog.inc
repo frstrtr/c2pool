@@ -477,9 +477,10 @@ C2P_PARAM("web.external_ip", WebOps, STRING, LIVE, C_DASH|C_LTC|C_BTC|C_DGB|C_BC
   C2P_ALIAS("web.external_ip", BIN_DGB, "--external-ip", VALUE)
   C2P_ALIAS("web.external_ip", BIN_BCH, "--external-ip", VALUE)
 
-C2P_PARAM("web.dashboard_dir", WebOps, PATH, RESTART, C_DASH|C_LTC, LIT, "web-static", NONE, "dashboard static asset dir")
+C2P_PARAM("web.dashboard_dir", WebOps, PATH, RESTART, C_DASH|C_LTC|C_BIP110, LIT, "web-static", NONE, "dashboard static asset dir")
   C2P_ALIAS("web.dashboard_dir", BIN_DASH, "--dashboard-dir", VALUE)
   C2P_ALIAS("web.dashboard_dir", BIN_LTC, "--dashboard-dir", VALUE)
+  C2P_ALIAS("web.dashboard_dir", BIN_BIP110, "--dashboard-dir", VALUE)
 
 C2P_PARAM("web.mempool_entry_probe", WebOps, BOOL, RESTART, C_DASH, LIT, "false", NONE, "direct-local GET /mempool_entry probe (fee-parity shadow tooling)")
   C2P_ALIAS("web.mempool_entry_probe", BIN_DASH, "--mempool-entry-probe", FLAG)
@@ -905,6 +906,9 @@ C2P_PARAM("embedded.utxo_fold_expect", Embedded, HEX, RESTART, C_DASH, LIT, "", 
 C2P_PARAM("embedded.creditpool_publish_at_serve_tip", Embedded, BOOL, MONEY_RESTART, C_DASH, LIT, "false", NONE, "PR-5 creditpool publish (MONEY)")
   C2P_ALIAS("embedded.creditpool_publish_at_serve_tip", BIN_DASH, "--embedded-mined-commitment-index", FLAG)
   C2P_ALIAS("embedded.creditpool_publish_at_serve_tip", BIN_DASH, "--embedded-publish-at-serve-tip", FLAG)
+
+C2P_PARAM("embedded.sml_publish_at_serve_tip", Embedded, BOOL, MONEY_RESTART, C_DASH, LIT, "false", NONE, "tip SML and quorum set published at the serve tip (MONEY)")
+  C2P_ALIAS("embedded.sml_publish_at_serve_tip", BIN_DASH, "--embedded-sml-publish-at-serve-tip", FLAG)
 
 C2P_PARAM("embedded.no_dashd_mn_seed", Embedded, BOOL, RESTART, C_DASH, LIT, "false", NONE, "cut E2c protx-list seed")
   C2P_ALIAS("embedded.no_dashd_mn_seed", BIN_DASH, "--embedded-no-dashd-mn-seed", FLAG)

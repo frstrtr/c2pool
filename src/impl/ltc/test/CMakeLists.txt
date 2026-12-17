@@ -289,6 +289,10 @@ if (BUILD_TESTING AND GTest_FOUND)
     # CAuxPow::check, a root or chain that is not known fails closed, and the
     # one-chain (DOGE) bytes are pinned to the pre-fix path. Same folding rule.
     #
+    # node_share_stats_test.cpp: the /local_stats node_shares counts (p2pool
+    # get_stale_counts) and the V36 pplns_window, its half-life checked
+    # against the payout decay table. Same folding rule.
+    #
     # stale_report_test.cpp (#2250): the node's own orphan/DOA report in the
     # stale_info byte of its minted shares (p2pool work.py get_stale_counts /
     # get_work), the ledger over a real LTC chain, the job's ref_hash
@@ -552,6 +556,13 @@ if (BUILD_TESTING AND GTest_FOUND)
     # drew (was ~0.64 of them; field 0.08% of the block for --fee 1). Same
     # folding rule.
     #
+    # best_share_refresh_test.cpp: c2pool-ltc's best-share fan-out
+    # (impl/ltc/best_share_refresh.hpp) runs the miners' work in the call and
+    # the tip-driven dashboard feeds, then a window drop, as their own handler
+    # on the main loop: one pass for the latest change, none on a busy
+    # sharechain (it runs again). REAL io_context + core::LatestEventPass,
+    # recording web server. Same folding rule.
+    #
     # local_share_block_hook_test.cpp: a locally minted share that solves a
     # block reaches the found-block and merged-block hooks with the share
     # readable. notify_local_share verifies under its own EXCLUSIVE lock and
@@ -709,6 +720,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         # header_low_work_test.cpp: which headers the LTC and DOGE chains store (work, time)
         header_low_work_test.cpp
         hogaddr_spend_guard_test.cpp
+        host_port_args_test.cpp
         ingest_bounds_test.cpp
         ingest_convergence_test.cpp
         ingest_ownership_test.cpp
@@ -725,6 +737,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         io_phase_verified_counts_test.cpp
         legacy_addrme_self_probe_test.cpp
         listen_port_guard_test.cpp
+        best_share_refresh_test.cpp
         local_share_block_hook_test.cpp
         ltc_explorer_setting_test.cpp
         ltc_fd_plan_test.cpp
@@ -761,6 +774,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         mweb_state_hash_binding_test.cpp
         mweb_tx_wire_test.cpp
         node_fee_job_target_test.cpp
+        node_share_stats_test.cpp
         own_share_reject_marks_test.cpp
         parent_fetch_rotation_test.cpp
         peer_block_pow_carry_test.cpp
@@ -874,16 +888,48 @@ if (BUILD_TESTING)
     add_test(NAME LtcG3aPopulated COMMAND ltc_g3a_populated_test)
 endif()
 
-if (BUILD_TESTING AND GTest_FOUND)
-    # mweb_zkp_kat_test.cpp: the vendored secp256k1-zkp
-    # (src/impl/ltc/third_party/secp256k1-zkp) verifies the bulletproofs of the
-    # MWEB outputs of mainnet block 3200603 with litecoind's verify call. Its own
-    # executable, listed in build.yml: it links ltc_secp256k1_zkp and nothing
-    # that links the system libsecp256k1 (see the library's CMakeLists.txt), so
-    # it cannot be folded into share_test.
-    add_executable(ltc_mweb_zkp_kat mweb_zkp_kat_test.cpp)
+if (BUILD_TESTING AND GTest_FOUND AND NOT MSVC)
+    # ltc_mweb_zkp_kat: the vendored secp256k1-zkp
+    # (src/impl/ltc/third_party/secp256k1-zkp) and the system libsecp256k1 in
+    # one binary. Its own executable, listed in build.yml.
+    #   mweb_zkp_kat_test.cpp: the vendored library verifies the bulletproofs
+    #     of the MWEB outputs of mainnet block 3200603 with litecoind's call.
+    #   mweb_zkp_two_library_test.cpp (+ _zkp.cpp): both libraries verify and
+    #     sign a fixed ECDSA vector, and each name resolves to its own library.
+    # The vendored library's globals carry the c2pool_zkp_ prefix (checked by
+    # nm when it is built), which is what lets the two share a binary. Not
+    # built with MSVC: the library has no MSVC build in CI and its nm check
+    # cannot run there.
+    add_executable(ltc_mweb_zkp_kat
+        mweb_zkp_kat_test.cpp
+        mweb_zkp_two_library_test.cpp
+        mweb_zkp_two_library_zkp.cpp)
+    target_include_directories(ltc_mweb_zkp_kat PRIVATE ${SECP256K1_INCLUDE_DIRS})
     target_link_libraries(ltc_mweb_zkp_kat PRIVATE
-        ltc_secp256k1_zkp GTest::gtest_main GTest::gtest)
+        ltc_secp256k1_zkp ${SECP256K1_LIBRARIES} ${CMAKE_DL_LIBS}
+        GTest::gtest_main GTest::gtest)
+    # The symbol-resolution case reads the system library's file name with
+    # dladdr, which needs it to be a shared library. PIC so that the address
+    # of a shared-library function is its address in that library.
+    set(_zkp_sys_shared 0)
+    if (SECP256K1_LIBRARIES MATCHES "\\.(so|dylib)(\\.[0-9]+)*$")
+        set(_zkp_sys_shared 1)
+    endif()
+    target_compile_definitions(ltc_mweb_zkp_kat PRIVATE
+        C2POOL_ZKP_SYSTEM_SECP256K1_SHARED=${_zkp_sys_shared})
+    set_target_properties(ltc_mweb_zkp_kat PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    # mweb_native_kat_test.cpp: the vendored libmw (../mweb_native) on
+    # mainnet MWEB blocks (ltc_mweb_native_fixtures.hpp), in the same binary
+    # as c2pool's btclibs, whose HexStr and EncodeBase64 have the names of
+    # Litecoin code inside the libmw object. Linux only, as that object.
+    if (TARGET ltc_mweb_native)
+        target_sources(ltc_mweb_zkp_kat PRIVATE mweb_native_kat_test.cpp)
+        target_link_libraries(ltc_mweb_zkp_kat PRIVATE ltc_mweb_native btclibs)
+        # The libmw object's symbol checks (G1, G2, G4), run on the built
+        # object as well as when it is made.
+        add_test(NAME LtcMwebNativeSymbols
+                 COMMAND ${CMAKE_COMMAND} ${LTC_MWEB_NATIVE_CHECK_ARGS})
+    endif()
     gtest_add_tests(ltc_mweb_zkp_kat "" AUTO)
 endif()
 

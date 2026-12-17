@@ -496,7 +496,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     # bytes, which ids a peer keying txs by instance hash can find, and the REAL
     # send_shares over a loopback socket withholding a share that lists an
     # unlock by its stable txid from such a peer. Same harness and link set.
-    add_executable(test_dash_node test_dash_node.cpp test_dash_dashboard_found_block.cpp test_dash_addrme.cpp test_dash_standing_forget.cpp test_dash_standing_current_template.cpp test_dash_block_confirm_lane.cpp test_dash_dashboard_views.cpp test_dash_dashboard_self_addresses.cpp test_dash_dashboard_pplns.cpp test_dash_shutdown_order.cpp test_dash_v36_live_variant.cpp test_dash_reload_block_flag.cpp test_dash_v36_flip.cpp test_dash_v36_e2e.cpp test_dash_v36_template_txs.cpp test_dash_v36_finder_block.cpp test_dash_share_precheck.cpp test_dash_outbound_redial.cpp test_dash_peer_misbehaviour.cpp test_dash_self_connection_ban.cpp test_dash_deferred_mint.cpp test_dash_listen_host.cpp test_dash_stable_unlock_relay.cpp test_dash_remembered_cap.cpp test_dash_close_drops_nonce.cpp test_dash_actual_handlers.cpp test_dash_actual_shares.cpp test_dash_vote_type_rules.cpp test_dash_unadopted_shares.cpp test_dash_best_advert_park.cpp)
+    add_executable(test_dash_node test_dash_node.cpp test_dash_dashboard_found_block.cpp test_dash_addrme.cpp test_dash_standing_forget.cpp test_dash_standing_current_template.cpp test_dash_block_confirm_lane.cpp test_dash_dashboard_views.cpp test_dash_dashboard_self_addresses.cpp test_dash_dashboard_pplns.cpp test_dash_shutdown_order.cpp test_dash_v36_live_variant.cpp test_dash_reload_block_flag.cpp test_dash_v36_flip.cpp test_dash_v36_e2e.cpp test_dash_v36_template_txs.cpp test_dash_v36_finder_block.cpp test_dash_share_precheck.cpp test_dash_outbound_redial.cpp test_dash_peer_misbehaviour.cpp test_dash_self_connection_ban.cpp test_dash_deferred_mint.cpp test_dash_listen_host.cpp test_dash_stable_unlock_relay.cpp test_dash_remembered_cap.cpp test_dash_close_drops_nonce.cpp test_dash_actual_handlers.cpp test_dash_actual_shares.cpp test_dash_vote_type_rules.cpp test_dash_unadopted_shares.cpp test_dash_best_advert_park.cpp test_dash_bestblock_wiring.cpp test_dash_qc_cl_bounds_wiring.cpp)
     target_link_libraries(test_dash_node PRIVATE
         GTest::gtest_main GTest::gtest
         dash_x11 core
@@ -512,7 +512,6 @@ if (BUILD_TESTING AND GTest_FOUND)
     # dash_x11 btclibs json boost secp256k1) are already on this line or come in
     # transitively; nothing outside src/impl/dash is added.
     target_link_libraries(test_dash_node PRIVATE dash sharechain)
-    gtest_add_tests(test_dash_node "" AUTO)
 
     # #1133 teardown-order guard reads the shipped node.hpp + main_dash.cpp
     # source (dgb RACE913 DGB_NODE_SRC idiom) so the fix-site assertions are
@@ -535,6 +534,23 @@ if (BUILD_TESTING AND GTest_FOUND)
     target_sources(test_dash_node PRIVATE test_dash_round_segment_wiring.cpp)
     target_compile_definitions(test_dash_node PRIVATE
         C2POOL_IMPL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../src/impl")
+
+    # Registered last: gtest_add_tests(... AUTO) reads the target's SOURCES
+    # when it is called, so the TESTs of a file added to test_dash_node after
+    # this line compile but never reach ctest. Every source of the target
+    # goes above it.
+    gtest_add_tests(test_dash_node "" AUTO)
+    # Guard for that rule: ctest must list the DashRoundSegments cases
+    # (test_dash_round_segment_wiring.cpp). With that file added after
+    # gtest_add_tests, ctest lists none of them and this test fails. It
+    # reads this directory's CTestTestfile.cmake (check_ctest_lists.cmake)
+    # rather than running ctest: a nested ctest rewrites the running
+    # ctest's Testing/Temporary/LastTest.log.
+    add_test(NAME test_dash_node_lists_round_segment_tests
+             COMMAND ${CMAKE_COMMAND}
+                 -DCTEST_FILE=${CMAKE_CURRENT_BINARY_DIR}/CTestTestfile.cmake
+                 -DSUITE=DashRoundSegments
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/check_ctest_lists.cmake)
 
     # DASH S8 per-miner work-target MODULATION KAT (work.py:308-326 oracle pin):
     # pool-share cap (1.67%) + dust-threshold ease + average_attempts_to_target.
@@ -1519,11 +1535,16 @@ if (BUILD_TESTING AND GTest_FOUND)
     # retry, solicited vs unsolicited refusals, Shadow == master, the ask book,
     # and source pins over main_dash.cpp + p2p_client.hpp. Reads the real
     # testnet mnlistdiff capture via DASH_FIXTURE_DIR.
+    # Fifth TU: test_dash_sml_serve_tip_hold.cpp — a verified tip diff above
+    # the serve tip is held and committed in the promotion step; the persist
+    # runs after the notify; every accept and ask site reads the held block;
+    # source pins over coin_state_maintainer.hpp and main_dash.cpp.
     add_executable(test_dash_coin_state_maintainer test_dash_coin_state_maintainer.cpp
                    test_dash_mn_gap_repair.cpp
                    test_dash_payee_fold_feeder.cpp    # ordered connect (payee + UTXO lanes)
                    test_dash_tip_mnlistdiff_auth.cpp  # tip mnlistdiff cbTx proof + root checks
-                   test_dash_startup_tip_event.cpp)   # one startup tip event for a restored tip
+                   test_dash_startup_tip_event.cpp    # one startup tip event for a restored tip
+                   test_dash_sml_serve_tip_hold.cpp)  # SML held until the serve-tip promotion
     target_link_libraries(test_dash_coin_state_maintainer PRIVATE
         GTest::gtest_main GTest::gtest
         dash_x11 core
@@ -1748,6 +1769,10 @@ if (BUILD_TESTING AND GTest_FOUND)
         ${Boost_LIBRARIES}
     )
     target_link_libraries(test_dash_p2p_node PRIVATE c2pool_payout c2pool_hashrate c2pool_merged_mining)  # OBJECT-lib SCC direct-naming (#22/#39)
+    # test_dash_coin_p2p_pool.cpp pins the main_dash wiring that feeds the coin
+    # client's initial-block-download flag.
+    target_compile_definitions(test_dash_p2p_node PRIVATE
+        DASH_MAIN_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/c2pool/main_dash.cpp")
     gtest_add_tests(test_dash_p2p_node "" AUTO)
 
     add_executable(test_dash_node_interface test_dash_node_interface.cpp)

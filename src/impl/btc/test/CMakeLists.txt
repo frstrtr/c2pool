@@ -39,6 +39,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         gentx_coinbase_test.cpp
         gentx_unpack_test.cpp
         header_source_step_test.cpp
+        host_port_args_test.cpp
         idle_progress_gate_test.cpp
         ingest_ownership_test.cpp   # inbound share objects and wire bytes follow the sharechain
         share_contents_end_test.cpp # load_share refuses bytes after the share (p2pool LateEnd)

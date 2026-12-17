@@ -35,9 +35,21 @@ Layout
   verify_manifest.cmake
                     build-time sha256 check (runs before the library compiles)
   CMakeLists.txt    c2pool's build of the static library ltc_secp256k1_zkp
+  c2pool_zkp_unit.c the library's one build unit: c2pool_zkp_prefix.h, then
+                    upstream/src/secp256k1.c
+  c2pool_zkp_prefix.h
+                    renames every global symbol and public type name to
+                    c2pool_zkp_*
+  include/ltc_secp256k1_zkp.h
+                    the header c2pool code includes (renames, then upstream's
+                    public headers)
+  check_prefix.cmake
+                    build-time nm check: every global symbol carries c2pool_zkp_
   PROVENANCE.txt    this file
-CMakeLists.txt, verify.py, verify_manifest.cmake and this file are c2pool's
-own (AGPL-3.0-or-later); upstream/ stays MIT, except that
+CMakeLists.txt, c2pool_zkp_unit.c, c2pool_zkp_prefix.h,
+include/ltc_secp256k1_zkp.h, check_prefix.cmake, verify.py,
+verify_manifest.cmake and this file are c2pool's own (AGPL-3.0-or-later);
+upstream/ stays MIT, except that
 upstream/src/java/org/bitcoin/NativeSecp256k1.java, NativeSecp256k1Util.java
 and Secp256k1Context.java carry Apache-2.0 headers (NativeSecp256k1Test.java
 and the JNI .c/.h files carry none). Nothing under upstream/src/java is built.
@@ -59,7 +71,8 @@ Verify
 ------
   Offline, against MANIFEST (exit 0 = every vendored file matches, no extra
   file, the tree id rebuilt from MANIFEST is 55a3b6c4... and the one rebuilt
-  from the vendored entries is d1c6b2e8...):
+  from the vendored entries is d1c6b2e8...; verify.py holds both ids and the
+  commit itself, so an edit to MANIFEST alone cannot move them):
       python3 src/impl/ltc/third_party/secp256k1-zkp/verify.py
   Against upstream (needs the archive or a clone):
       curl -L -o lc.tgz <archive URL above> && sha256sum lc.tgz
@@ -84,9 +97,12 @@ CMakeLists.txt passes the defines that produces: SECP256K1_BUILD, USE_NUM_NONE,
 USE_FIELD_INV_BUILTIN, USE_SCALAR_INV_BUILTIN, ENABLE_MODULE_{GENERATOR,RECOVERY,
 COMMITMENT,BULLETPROOF,AGGSIG,SCHNORRSIG,EXTRAKEYS}; with __int128:
 HAVE___INT128, USE_FIELD_5X52, USE_SCALAR_4X64 (else USE_FIELD_10X26,
-USE_SCALAR_8X32); USE_ASM_X86_64 when upstream's SECP_64BIT_ASM_CHECK snippet
-compiles and CMAKE_C_FLAGS has no -fsanitize (the field asm runs out of
-registers in sanitizer builds; the C field code gives the same results). HAVE_CONFIG_H is not defined, so the stale upstream
+USE_SCALAR_8X32); HAVE_BUILTIN_{EXPECT,POPCOUNT,POPCOUNTL,CTZL,CLZLL} when
+upstream's configure.ac snippets compile; USE_ASM_X86_64 when upstream's
+SECP_64BIT_ASM_CHECK snippet compiles and no -fsanitize is set (CMAKE_C_FLAGS,
+CMAKE_C_FLAGS_<CONFIG>, the directory's COMPILE_OPTIONS; the field asm runs out
+of registers in sanitizer builds and the C field code gives the same results).
+HAVE_CONFIG_H is not defined, so the stale upstream
 libsecp256k1-config.h files are never read. Not set: USE_ENDOMORPHISM
 (litecoind default off), USE_ECMULT_STATIC_PRECOMPUTATION (the ecmult_gen table
 is computed at context creation by the same code instead of by gen_context at
@@ -95,15 +111,20 @@ build time).
 Use
 ---
 ltc_secp256k1_zkp is EXCLUDE_FROM_ALL and today only the KAT ltc_mweb_zkp_kat
-(src/impl/ltc/test/mweb_zkp_kat_test.cpp) links it. It exports the secp256k1_*
-C API of this 2021-era tree; c2pool binaries also link the system libsecp256k1,
-whose secp256k1_* names overlap with different signatures. Linking both into
-one binary needs the exported names prefixed first (docs/design/ltc-mweb-native.md,
-phase 1).
+(src/impl/ltc/test) links it. The tree's C API has the same secp256k1_* names
+as the system libsecp256k1 that c2pool binaries link, some with different
+signatures. c2pool_zkp_prefix.h renames all of them to c2pool_zkp_*, so the two
+share a binary: ltc_mweb_zkp_kat links both and checks that each name resolves
+to its own library (mweb_zkp_two_library_test.cpp). c2pool code includes
+include/ltc_secp256k1_zkp.h, and a file that does so does not also include the
+system <secp256k1.h> (both use the include guard SECP256K1_H).
 
 Bumping the pin
 ---------------
 Extract the new litecoind tree, then
     python3 verify.py --write-manifest <new src/secp256k1-zkp> --commit <sha>
-copy it over upstream/ (minus the EXCLUDED files in verify.py), update this file
-and rerun ltc_mweb_zkp_kat.
+copy it over upstream/ (minus the EXCLUDED files in verify.py), set PINNED in
+verify.py to the new commit and tree ids, update this file and rerun
+ltc_mweb_zkp_kat. If the new tree defines a global name c2pool_zkp_prefix.h
+does not list, check_prefix.cmake fails the build and names it: add it to the
+header's section 1.

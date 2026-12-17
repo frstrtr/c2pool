@@ -45,6 +45,7 @@
 #include <core/settings_cli.hpp>          // M0b control-plane wiring
 #include <core/config_endpoint.hpp>       // M1 control-plane READ-ONLY endpoints
 #include <impl/ltc/catalog_defaults.hpp>  // M0b L0 compiled defaults
+#include <impl/ltc/host_port_args.hpp>  // -n / seed_nodes HOST:PORT split (#965)
 #include <impl/ltc/stratum_defaults.hpp>  // LTC StratumConfig before CLI/YAML (zombie protections)
 #include <core/log.hpp>
 #include <core/uint256.hpp>
@@ -66,6 +67,7 @@
 #include <impl/ltc/utxo_write_watch.hpp>  // watchdog limits while the io thread writes the UTXO set
 #include <impl/ltc/ref_hash_chain_position.hpp>  // ref_hash_fn chain-position fields
 #include <impl/ltc/stale_report.hpp>  // #2250: own orphan/DOA report (share stale_info)
+#include <impl/ltc/node_share_stats.hpp>  // /local_stats node_shares + pplns_window
 #include <impl/ltc/dashboard_found_block.hpp>  // one /recent_blocks row shape: finder + peers
 #include <impl/ltc/found_block_pool_check.hpp> // --import-found-blocks: coinbase pays the donation
 #include <impl/ltc/auto_ratchet.hpp>
@@ -74,6 +76,7 @@
 #include <impl/ltc/share_messages.hpp>
 #include <impl/ltc/coin/block.hpp>
 #include <impl/ltc/node.hpp>
+#include <impl/ltc/best_share_refresh.hpp>
 #include <sharechain/pool_rate_head_select.hpp> // sharechain::select_pool_rate_head + average_stale_prop (#1482)
 #include <impl/ltc/messages.hpp>
 // NOTE: must follow node.hpp/messages.hpp. coin_node.hpp pulls in
@@ -2080,9 +2083,15 @@ int main(int argc, char* argv[]) {
             cli_explicit.insert("analytics_id");
             continue;
         }
-        // Seed node: -n HOST:PORT (p2pool compat)
+        // Seed node: -n HOST:PORT or [V6]:PORT (p2pool compat)
         if (arg == "-n" && i + 1 < argc) {
-            seed_nodes.push_back(argv[++i]);
+            const std::string seed = argv[++i];
+            if (!ltc::parse_seed_node(seed)) {
+                std::cerr << "-n malformed (want HOST:PORT; write an IPv6 address as [v6]:port): "
+                          << seed << std::endl;
+                return 2;
+            }
+            seed_nodes.push_back(seed);
             continue;
         }
         if (arg == "--offline" || arg == "--no-discovery") {
@@ -2289,8 +2298,15 @@ int main(int argc, char* argv[]) {
                         list->push_back(item.as<std::string>());
             }
             if (cfg["seed_nodes"] && cfg["seed_nodes"].IsSequence()) {
-                for (const auto& item : cfg["seed_nodes"])
-                    seed_nodes.push_back(item.as<std::string>());
+                for (const auto& item : cfg["seed_nodes"]) {
+                    const std::string seed = item.as<std::string>();
+                    if (!ltc::parse_seed_node(seed)) {   // HOST:PORT or [V6]:PORT (#965)
+                        std::cerr << "seed_nodes malformed (want HOST:PORT; write an IPv6 address as"
+                                     " [v6]:port): " << seed << std::endl;
+                        return 2;
+                    }
+                    seed_nodes.push_back(seed);
+                }
             }
 
             // Redistribute mode
@@ -2547,6 +2563,11 @@ int main(int argc, char* argv[]) {
     // --stratum-tls / --stratum-tls-cert / --stratum-tls-key (command line,
     // YAML, settings file): a complete set this build supports, whose
     // certificate and key load; else refused here, before anything starts.
+    if (auto bad = core::stratum_tls_bind_error(core::stratum_tls_setting())) {
+        LOG_ERROR << *bad;
+        std::cerr << *bad << std::endl;   // #965: exit code 2
+        return 2;
+    }
     if (auto why = core::check_stratum_tls_settings(core::stratum_tls_setting())) {
         LOG_ERROR << *why;
         std::cerr << "c2pool: " << *why << std::endl;
@@ -5784,7 +5805,10 @@ int main(int argc, char* argv[]) {
                 if (settings->m_testnet || !net_plan.sharechain_default_seeds)
                     ltc_p2p_config->pool()->m_bootstrap_addrs.clear();
                 for (const auto& seed : seed_nodes) {
-                    ltc_p2p_config->pool()->m_bootstrap_addrs.emplace_back(seed);
+                    const auto hp = ltc::parse_seed_node(seed);   // checked when read (#965)
+                    if (!hp)
+                        continue;
+                    ltc_p2p_config->pool()->m_bootstrap_addrs.emplace_back(hp->first, hp->second);
                     LOG_INFO << "Added seed node: " << seed;
                 }
                 p2p_node = std::make_shared<ltc::Node>(&ioc, ltc_p2p_config.get());
@@ -5990,13 +6014,15 @@ int main(int argc, char* argv[]) {
                 // New blocks use trigger_work_refresh() (immediate, above).
                 // Also refresh tip-driven HTTP caches (sharechain_stats, …) so
                 // dashboard consumers see fresh data without forcing a 1 Hz
-                // background clone of the whole stats tree.
-                p2p_node->set_on_best_share_changed([&web_server, ratchet_tick]() {
-                    ratchet_tick();   // a sample on every best change
-                    web_server.trigger_work_refresh_debounced();
-                    if (auto* mi = web_server.get_mining_interface())
-                        mi->refresh_tip_sensitive_caches();
-                });
+                // background clone of the whole stats tree. The work in the
+                // call, the feeds as their own handler on the main loop, for
+                // the latest change only (impl/ltc/best_share_refresh.hpp).
+                p2p_node->set_on_best_share_changed(
+                    [&web_server, ratchet_tick,
+                     feeds_pass = std::make_shared<core::LatestEventPass>(ioc)]() {
+                        ratchet_tick();   // a sample on every best change
+                        ltc::best_share_refresh(web_server, *feeds_pass);
+                    });
 
                 // A sample after a prune that left the best unchanged: its depth
                 // fell with no best change to report it.
@@ -6449,6 +6475,9 @@ int main(int argc, char* argv[]) {
             web_server.get_mining_interface()->set_payment_scheme(
                 (solo_mode || custodial_mode) ? "SOLO" : "PPLNS");
             web_server.get_mining_interface()->set_min_payout_threshold_sat(ltc::PoolConfig::dust_threshold());
+            // /local_stats author_fee_percent: the --give-author donation this
+            // node's shares carry (core::job_share_donation of dev_donation).
+            web_server.get_mining_interface()->set_author_fee_percent(dev_donation);
 
             // V36-compatible node fee: probabilistic address replacement at share
             // creation time.  The node operator's address accumulates PPLNS weight
@@ -6665,8 +6694,15 @@ int main(int argc, char* argv[]) {
                 }
             );
 
+            // #2250: this node's own minted shares and their fate (p2pool
+            // work.py my_share_hashes / my_doa_share_hashes / get_stale_counts).
+            // ref_hash_fn reads it for the byte a job announces; create_share_fn
+            // records every mint; the sharechain stats fn publishes its counts
+            // (/local_stats node_shares).
+            auto stale_ledger = std::make_shared<ltc::mint::LocalStaleLedger>();
+
             web_server.get_mining_interface()->set_sharechain_stats_fn(
-                [&p2p_node, stats_skiplist]() {
+                [&p2p_node, stats_skiplist, stale_ledger]() {
                 // Cache of the last FULL result (tracker-guarded path).  On
                 // busy we return this instead of a 4-field minimal snapshot,
                 // so consumers like rest_version_signaling keep seeing the
@@ -6874,6 +6910,34 @@ int main(int argc, char* argv[]) {
                         });
                     } catch (...) { /* no floor to report; field stays absent -> null */ }
                 }
+                // /local_stats node_shares: this node's own shares, counted
+                // against the verified best share as the stale_info byte is
+                // (p2pool get_stale_counts). Display only.
+                try {
+                    result["node_shares"] = ltc::mint::node_shares_json(
+                        stale_ledger->tally(chain, verified_best_stat));
+                } catch (const std::exception& e) {
+                    LOG_DEBUG_DIAG << "[Stats] node_shares: " << e.what();
+                }
+                // /local_stats pplns_window: the V36 payout window and its
+                // decay, when the verified best share is V36 or later.
+                // Display only.
+                {
+                    int64_t best_version = 0;
+                    if (!verified_best_stat.IsNull() && chain.contains(verified_best_stat)) {
+                        try {
+                            chain.get(verified_best_stat).share.invoke([&](auto* s) {
+                                best_version = std::remove_pointer_t<decltype(s)>::version;
+                            });
+                        } catch (...) { /* version unknown: no window published */ }
+                    }
+                    auto pw = ltc::mint::pplns_window_json(best_version,
+                        ltc::PoolConfig::real_chain_length(),
+                        ltc::PoolConfig::chain_length(),
+                        ltc::PoolConfig::share_period());
+                    if (pw.is_object())
+                        result["pplns_window"] = std::move(pw);
+                }
                 result["heaviest_fork_weight"] = chain.size() > 0
                     ? static_cast<double>(best_height) / static_cast<double>(chain.size())
                     : 0.0;
@@ -7029,6 +7093,25 @@ int main(int argc, char* argv[]) {
                 }
                 r["ltc"] = ltc_arr;
                 r["doge"] = doge_arr;
+                return r;
+            });
+            // The peers each broadcaster uses now: /api/coin_peers leaves them
+            // out of the list a viewer that is not direct local gets.
+            web_server.get_mining_interface()->set_coin_peers_in_use_fn(
+                [coin_peer_sources]() {
+                nlohmann::json r = nlohmann::json::object();
+                for (const char* coin : {"ltc", "doge"})
+                    r[coin] = {{"connected", nlohmann::json::array()},
+                               {"pinned", nlohmann::json::array()}};
+                for (auto* bc : *coin_peer_sources) {
+                    if (!bc) continue;
+                    const auto sym = bc->symbol();
+                    auto& dst = r[(sym == "DOGE" || sym == "doge") ? "doge" : "ltc"];
+                    const auto used = bc->peers_in_use();
+                    for (const char* set : {"connected", "pinned"})
+                        for (const auto& e : used[set])
+                            dst[set].push_back(e);
+                }
                 return r;
             });
 
@@ -8029,12 +8112,8 @@ int main(int argc, char* argv[]) {
             // Also stores the computed share target so mining.notify and share
             // creation use the share difficulty (not block difficulty).
             auto* mi_for_share_bits = web_server.get_mining_interface();
-            // #2250: this node's own minted shares and their fate (p2pool
-            // work.py my_share_hashes / my_doa_share_hashes / get_stale_counts).
-            // ref_hash_fn reads it for the byte a job announces; create_share_fn
-            // records every mint.
-            auto stale_ledger = std::make_shared<ltc::mint::LocalStaleLedger>();
-            // It also settles once a minute when no job is built (no miner
+            // stale_ledger (made above the sharechain stats fn) also settles
+            // once a minute when no job is built (no miner
             // connected), so a share on the best chain is folded as on chain
             // long before the tracker prunes it. best_share_hash() takes its
             // own try-lock: read it before the tracker guard.

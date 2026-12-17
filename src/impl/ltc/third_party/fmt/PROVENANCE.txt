@@ -1,0 +1,32 @@
+fmt 7.1.3 headers, vendored (unmodified)
+========================================
+
+What:      the {fmt} formatting library, header-only build
+           (FMT_HEADER_ONLY). libmw formats its messages with it
+           (libmw/include/mw/util/StringUtil.h).
+Upstream:  https://github.com/fmtlib/fmt
+Release:   7.1.3 (commit 7bdf0628b1276379886c7f6dda2cef2b3b374f0b)
+Paths:     include/fmt (git tree 2c96b9a386825a47b3bf1b4cc1424f7918262fdb)
+           and LICENSE.rst (git blob f0ec3db4d2a03368a9f1357b38e79486bdf41076)
+License:   MIT with the fmt exception, LICENSE.rst (verbatim copy:
+           third_party/licenses/fmt.LICENSE)
+
+Why this release: litecoind v0.21.5.8 builds libmw against fmt 7.1.3
+(depends/packages/libfmt.mk at commit
+ec1b6489a900d09cf5991e220dce089c77a232a2), whose pinned archive is
+  https://github.com/fmtlib/fmt/archive/7.1.3.tar.gz
+  sha256 5cae7072042b3043e12d53d50ef404bbb76949dad1de368d7f993a15c8c05ecc
+The files here were taken from that archive. The git tree id above is
+the pin that stays checkable.
+
+Layout
+------
+  include/fmt/   the upstream include/fmt directory, byte for byte
+  LICENSE.rst    the upstream license file
+  MANIFEST       per file: git mode, git blob id, sha256, path
+  verify.py      checks the files against MANIFEST and rebuilds the
+                 include/fmt tree id
+
+Checking
+--------
+  python3 verify.py

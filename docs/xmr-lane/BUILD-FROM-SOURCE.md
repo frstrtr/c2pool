@@ -108,8 +108,13 @@ git tag -v "$C2POOL_REF"      # GPG-signed tag
 git verify-commit HEAD        # or a signed commit
 ```
 
-At the time of writing the repository's tags are annotated but not signed,
-so `git tag -v` reports `no signature found`. Rely on the commit id then.
+Tag `v0.2.12.20` is signed with the key whose fingerprint is
+`99556F8DE6AD66057A1A10EC50AB1379285EFE76` (key id `50AB1379285EFE76`):
+`git tag -v v0.2.12.20` reports `Good signature` and that fingerprint.
+Use the full fingerprint or the key id with gpg; `99556F8D` alone is a
+fingerprint prefix, not a key id, and gpg does not find the key by it.
+Earlier tags are not all signed the same way, and many carry no
+signature; for an earlier tag, rely on the commit id.
 
 ## 4. Dependencies with Conan
 
