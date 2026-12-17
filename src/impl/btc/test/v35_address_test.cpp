@@ -729,9 +729,12 @@ struct JobRig {
             [](const std::vector<unsigned char>&, uint32_t) { return true; });
         ws->set_donation_script(Script(core::donation::COMBINED_DONATION_SCRIPT.begin(),
                                        core::donation::COMBINED_DONATION_SCRIPT.end()));
-        ws->set_pplns_fn([this](const uint256&, const uint256&, uint64_t, const std::vector<unsigned char>&) {
+        // The map of an empty window: the donation entry alone, as
+        // get_expected_payouts gives it (a V36 job with an empty map is held).
+        ws->set_pplns_fn([this](const uint256&, const uint256&, uint64_t subsidy,
+                                const std::vector<unsigned char>& donation) {
             pplns_called = true;
-            return std::map<std::vector<unsigned char>, double>{};
+            return std::map<std::vector<unsigned char>, double>{{donation, static_cast<double>(subsidy)}};
         });
         ws->set_ref_hash_fn([](const uint256&, const std::vector<unsigned char>&,
                                const std::vector<unsigned char>&, uint64_t, uint32_t, uint32_t, bool,

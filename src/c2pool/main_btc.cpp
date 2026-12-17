@@ -3122,8 +3122,8 @@ int main(int argc, char* argv[])
         // /local_stats: jobs refused because their block would pass the
         // weight or sigop limit, jobs held because their outputs do not sum to
         // the coinbase value, and V36 shares minted here that were not added
-        // because their coinbase is not the rebuild's (chained after any coin
-        // metrics already set).
+        // because their coinbase is not the rebuild's or their rebuild threw
+        // (chained after any coin metrics already set).
         {
             auto prev_metrics = mi->coin_metrics_fn();
             std::weak_ptr<btc::stratum::BTCWorkSource> weak_ws = work_source;

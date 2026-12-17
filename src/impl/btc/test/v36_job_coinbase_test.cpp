@@ -17,9 +17,14 @@
 //     set (the first job after the share version changed).
 //   * A job whose outputs do not sum to the coinbase value is held and
 //     counted; a V35 list cut to 3999 payouts sums to less, as the rebuild.
-//   * A V36 share minted here whose coinbase is not the rebuild's is not
-//     added to the tracker (create_local_share returns no hash, so the
-//     caller does not broadcast it) and is counted.
+//   * A V36 job keeps the 4000 largest payouts, as the V36 rebuild, its
+//     donation output the residual over the whole list; a V36 job with an
+//     empty PPLNS map is held; a V36 window with no payout weight pays the
+//     donation output the coinbase value; a node-fee V36 job pays the rebuild
+//     of the owner's share.
+//   * A V36 share minted here whose coinbase is not the rebuild's, or whose
+//     rebuild throws, is not added to the tracker (create_local_share returns
+//     no hash, so the caller does not broadcast it) and is counted.
 // Lines "[V35-JOB-BYTES] <name> <sha256 of coinb1||coinb2>" let a run on
 // another tree compare the V35 jobs byte for byte.
 // Rides btc_share_test.
@@ -46,6 +51,7 @@
 
 #include <btclibs/util/strencodings.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -102,6 +108,17 @@ Script p2sh(unsigned char fill)
     Script s{0xa9, 0x14};
     s.insert(s.end(), 20, fill);
     s.push_back(0x87);
+    return s;
+}
+
+// The n-th of many distinct P2PKH scripts.
+Script p2pkh_n(uint32_t n)
+{
+    Script s{0x76, 0xa9, 0x14};
+    s.insert(s.end(), 16, 0x44);
+    for (int b = 3; b >= 0; --b) s.push_back(static_cast<unsigned char>(n >> (8 * b)));
+    s.push_back(0x88);
+    s.push_back(0xac);
     return s;
 }
 
@@ -722,6 +739,136 @@ TEST(BtcV36JobCoinbase, CutV35ListPaysLessAndIsServed)
 }
 
 // ---------------------------------------------------------------------------
+// A V36 window of more than 4000 payees: the job keeps the 4000 largest
+// payouts and the donation output the residual over all of them, as the V36
+// rebuild; the outputs sum to the coinbase value less the payouts left out.
+// ---------------------------------------------------------------------------
+TEST(BtcV36JobCoinbase, V36JobKeepsTheRebuilds4000LargestPayouts)
+{
+    QuietLog quiet;
+    btc::PoolConfig::is_testnet = false;
+    constexpr uint32_t kPayees = 4003;
+    std::vector<Script> payees;
+    for (uint32_t i = 0; i < kPayees; ++i) payees.push_back(p2pkh_n(i));
+    btc::ShareTracker tracker;
+    const uint256 tip = v36_window(tracker, payees, kPayees, kDonation);
+    const Script finder = payees.back();
+
+    Rig r(36, combined_donation());
+    r.v36_author();
+    r.ws->set_pplns_fn([&tracker](const uint256& prev, const uint256& target, uint64_t subsidy,
+                                  const std::vector<unsigned char>& donation) {
+        return tracker.get_expected_payouts(prev, target, subsidy, donation);
+    });
+    const uint64_t cbv = r.coinbasevalue();
+    const auto cb = r.ws->build_connection_coinbase(tip, "0a0b0c0d", finder, {});
+    ASSERT_FALSE(cb.held) << cb.held_reason;
+
+    const auto job = paying(outputs_of(coinbase_of(cb)));
+    const auto rebuild = paying(v36_rebuild(tracker, tip, finder, cbv, r.block_bits()));
+    ASSERT_EQ(rebuild.size(), 4001u) << "4000 payouts and the donation output";
+    ASSERT_EQ(rebuild.back().first, combined_donation());
+
+    // The payouts left out: the 3 smallest of the map, by (amount, script).
+    uint256 block_target;
+    block_target.SetCompact(r.block_bits());
+    const auto map = tracker.get_expected_payouts(tip, block_target, cbv, combined_donation());
+    std::vector<Out> paid;
+    for (const auto& [script, amount] : map)
+        if (script != combined_donation() && amount >= 1.0)
+            paid.emplace_back(script, static_cast<uint64_t>(amount));
+    ASSERT_EQ(paid.size(), kPayees);
+    std::sort(paid.begin(), paid.end(), [](const Out& a, const Out& b) {
+        if (a.second != b.second) return a.second < b.second;
+        return a.first < b.first;
+    });
+    uint64_t left_out = 0;
+    for (uint32_t i = 0; i < kPayees - 4000; ++i) left_out += paid[i].second;
+    ASSERT_GT(left_out, 0u);
+
+    EXPECT_EQ(job.size(), rebuild.size());
+    EXPECT_EQ(job, rebuild);
+    EXPECT_EQ(sum_of(rebuild), cbv - left_out);
+    EXPECT_EQ(sum_of(job), cbv - left_out);
+    EXPECT_EQ(r.ws->jobs_held_output_sum(), 0u);
+}
+
+// A V36 job whose PPLNS map is empty (the V36 map always holds the donation
+// entry): no job, never the single output of the coinbase value. Below V36
+// the single output stays (V35JobPaysTheV35RebuildsOutputs, v35_no_payout_busy).
+TEST(BtcV36JobCoinbase, V36JobWithAnEmptyPplnsMapIsHeld)
+{
+    for (bool author : {true, false}) {
+        Rig r(36, combined_donation());
+        if (author) r.v36_author();
+        r.ws->set_pplns_fn([](const uint256&, const uint256&, uint64_t, const std::vector<unsigned char>&) {
+            return std::map<std::vector<unsigned char>, double>{};
+        });
+        const auto cb = r.ws->build_connection_coinbase(share_hash(1), "0a0b0c0d", p2pkh(0x11), {});
+        EXPECT_TRUE(cb.held) << "author=" << author << " served: " << cb.coinb1;
+        EXPECT_EQ(cb.held_reason, "no PPLNS payouts: the V36 map is empty") << "author=" << author;
+        EXPECT_TRUE(cb.coinb1.empty());
+    }
+}
+
+// A V36 job with no payout weight (no previous share; a window whose shares
+// donate 65535/65535): the donation output takes the coinbase value, as the
+// V36 rebuild.
+TEST(BtcV36JobCoinbase, V36JobWithNoPayoutWeightPaysTheDonationAsTheRebuild)
+{
+    QuietLog quiet;
+    btc::PoolConfig::is_testnet = false;
+    const Script finder = p2pkh(0x11);
+    btc::ShareTracker tracker;
+    const uint256 tip = v36_window(tracker, {finder, p2wpkh(0x22), p2sh(0x33)}, 9, 65535);
+
+    for (const uint256& prev : {uint256(), tip}) {
+        Rig r(36, combined_donation());
+        r.v36_author();
+        r.ws->set_pplns_fn([&tracker](const uint256& p, const uint256& target, uint64_t subsidy,
+                                      const std::vector<unsigned char>& donation) {
+            return tracker.get_expected_payouts(p, target, subsidy, donation);
+        });
+        const uint64_t cbv = r.coinbasevalue();
+        const auto cb = r.ws->build_connection_coinbase(prev, "0a0b0c0d", finder, {});
+        ASSERT_FALSE(cb.held) << cb.held_reason;
+        const auto job = paying(outputs_of(coinbase_of(cb)));
+        const auto rebuild = paying(v36_rebuild(tracker, prev, finder, cbv, r.block_bits()));
+        const std::vector<Out> want = {{combined_donation(), cbv}};
+        EXPECT_EQ(rebuild, want) << "prev=" << prev.GetHex();
+        EXPECT_EQ(job, rebuild) << "prev=" << prev.GetHex();
+    }
+}
+
+// The node fee gives a V36 job to the owner: the job pays the V36 rebuild of
+// a share paying the owner.
+TEST(BtcV36JobCoinbase, V36NodeFeeJobPaysTheOwnersRebuild)
+{
+    QuietLog quiet;
+    btc::PoolConfig::is_testnet = false;
+    const Script miner = p2pkh(0x11);
+    const Script owner = p2wpkh(0x44);
+    btc::ShareTracker tracker;
+    const uint256 tip = v36_window(tracker, {miner, p2wpkh(0x22), p2sh(0x33)}, 9, kDonation);
+
+    Rig r(36, combined_donation());
+    r.v36_author();
+    r.ws->set_node_owner_fee(100.0, owner);
+    r.ws->set_pplns_fn([&tracker](const uint256& prev, const uint256& target, uint64_t subsidy,
+                                  const std::vector<unsigned char>& donation) {
+        return tracker.get_expected_payouts(prev, target, subsidy, donation);
+    });
+    const uint64_t cbv = r.coinbasevalue();
+    const auto cb = r.ws->build_connection_coinbase(tip, "0a0b0c0d", miner, {});
+    ASSERT_FALSE(cb.held) << cb.held_reason;
+    const auto job = paying(outputs_of(coinbase_of(cb)));
+    const auto rebuild = paying(v36_rebuild(tracker, tip, owner, cbv, r.block_bits()));
+    ASSERT_EQ(rebuild.back().first, combined_donation());
+    EXPECT_EQ(job, rebuild);
+    EXPECT_EQ(sum_of(job), cbv);
+}
+
+// ---------------------------------------------------------------------------
 // The mint: a V36 share whose coinbase is not the rebuild's is not added.
 // ---------------------------------------------------------------------------
 namespace {
@@ -861,4 +1008,61 @@ TEST(BtcV36Mint, ShareWhoseCoinbaseIsNotTheRebuildIsNotAdded)
         EXPECT_EQ(tracker.chain.size(), before + 1);
         EXPECT_EQ(btc::local_v36_gentx_mismatch(), counted + 1);
     }
+}
+
+// A V36 share whose rebuild throws (a window share whose address has no
+// script): not added, no hash returned (not broadcast), counted.
+TEST(BtcV36Mint, ShareWhoseRebuildThrowsIsNotAdded)
+{
+    QuietLog quiet;
+    btc::PoolConfig::is_testnet = false;
+    const Script finder = p2pkh(0x11);
+    const std::vector<Script> payees = {finder, p2wpkh(0x22), p2sh(0x33)};
+
+    MintInputs in;
+    in.hdr.m_version = 0x20000000;
+    in.hdr.m_previous_block.SetHex("00000000000000000001bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    in.hdr.m_timestamp = 1700002000u;
+    in.hdr.m_bits = kEasyBits;
+    in.coinbase.m_data = {0x03, 0x04, 0x05, 0x06};
+
+    // A coinbase of the shape the mint takes, from a window that rebuilds.
+    btc::ShareTracker ok;
+    const uint256 ok_tip = v36_window(ok, payees, 9, kDonation);
+    std::vector<unsigned char> coinbase;
+    btc::generate_share_transaction(model_share(in, ok_tip, finder), ok, false, /*v36_active=*/true, &coinbase);
+
+    // The same window and one share on top whose address has no script.
+    btc::ShareTracker tracker;
+    const uint256 below = v36_window(tracker, payees, 9, kDonation);
+    auto* s = new btc::PaddingBugfixShare(share_hash(600), below);
+    s->m_bits = 0x1d00ffffu;
+    s->m_max_bits = 0x1d00ffffu;
+    s->m_min_header.m_bits = 0x1d00ffffu;
+    s->m_subsidy = 5000000000ULL;
+    s->m_donation = kDonation;
+    s->m_desired_version = 36;
+    s->m_timestamp = 1700000100u;
+    s->m_absheight = 10;
+    const std::string no_script = "no-script-address";
+    s->m_address.m_data.assign(no_script.begin(), no_script.end());
+    tracker.add(s);
+    const uint256 tip = share_hash(600);
+    {
+        std::vector<unsigned char> unused;
+        EXPECT_ANY_THROW(btc::generate_share_transaction(model_share(in, tip, finder), tracker, false,
+                                                         /*v36_active=*/true, &unused));
+    }
+
+    const size_t before = tracker.chain.size();
+    const uint64_t counted = btc::local_v36_gentx_mismatch();
+    MintInputs b = in;
+    ASSERT_TRUE(meet_share_target(b.hdr, coinbase));
+    const uint256 would = mint_hash(b.hdr, coinbase);
+    uint256 h;
+    EXPECT_NO_THROW(h = mint(tracker, b, tip, finder, coinbase));
+    EXPECT_TRUE(h.IsNull()) << "a V36 share whose rebuild throws was minted: " << h.GetHex();
+    EXPECT_FALSE(tracker.chain.contains(would));
+    EXPECT_EQ(tracker.chain.size(), before);
+    EXPECT_EQ(btc::local_v36_gentx_mismatch(), counted + 1);
 }

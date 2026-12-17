@@ -30,6 +30,7 @@
 #include <array>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace btc
@@ -2635,8 +2636,8 @@ inline std::atomic<uint64_t>& local_v36_gentx_mismatch_count()
 } // namespace detail
 
 /// V36 shares minted here (create_local_share) whose coinbase is not the one
-/// generate_share_transaction rebuilds for them: not added to the tracker,
-/// not broadcast (/local_stats minted_v36_gentx_mismatch).
+/// generate_share_transaction rebuilds for them, or whose rebuild throws: not
+/// added to the tracker, not broadcast (/local_stats minted_v36_gentx_mismatch).
 inline uint64_t local_v36_gentx_mismatch()
 {
     return detail::local_v36_gentx_mismatch_count().load(std::memory_order_relaxed);
@@ -3418,17 +3419,31 @@ uint256 create_local_share(
     // Cross-check, before the share is added: the coinbase the miner hashed is
     // the one generate_share_transaction rebuilds for this V36 share from the
     // sharechain (the rebuild every node runs on it). A share whose coinbase
-    // is another is not added to the tracker and its hash is not returned, so
-    // the caller does not broadcast it; local_v36_gentx_mismatch() counts it.
+    // is another, or whose rebuild throws, is not added to the tracker and its
+    // hash is not returned, so the caller does not broadcast it;
+    // local_v36_gentx_mismatch() counts it.
     // (The V35 path, create_local_share_v35 above, has no such check.)
     {
-        const uint256 verify_hash = generate_share_transaction<MergedMiningShare>(
-            share, tracker, true, (core::version_gate::is_v36_active(MergedMiningShare::version)));
-        if (verify_hash != gentx_hash_for_header) {
+        uint256 verify_hash;
+        bool rebuilt = true;
+        std::string rebuild_error;
+        try {
+            verify_hash = generate_share_transaction<MergedMiningShare>(
+                share, tracker, true, (core::version_gate::is_v36_active(MergedMiningShare::version)));
+        } catch (const std::exception& e) {
+            rebuilt = false;
+            rebuild_error = e.what();
+        }
+        if (!rebuilt || verify_hash != gentx_hash_for_header) {
             const uint64_t n = detail::local_v36_gentx_mismatch_count().fetch_add(1, std::memory_order_relaxed) + 1;
-            LOG_ERROR << "[Pool] V36 share " << share_hash.GetHex() << " not added: its coinbase "
-                      << gentx_hash_for_header.GetHex() << " is not the rebuild's " << verify_hash.GetHex()
-                      << " (prev=" << prev_share.GetHex().substr(0, 16) << ", so far: " << n << ")";
+            if (rebuilt)
+                LOG_ERROR << "[Pool] V36 share " << share_hash.GetHex() << " not added: its coinbase "
+                          << gentx_hash_for_header.GetHex() << " is not the rebuild's " << verify_hash.GetHex()
+                          << " (prev=" << prev_share.GetHex().substr(0, 16) << ", so far: " << n << ")";
+            else
+                LOG_ERROR << "[Pool] V36 share " << share_hash.GetHex()
+                          << " not added: the rebuild of its coinbase threw: " << rebuild_error
+                          << " (prev=" << prev_share.GetHex().substr(0, 16) << ", so far: " << n << ")";
             return uint256();
         }
         LOG_INFO << "[Pool] Cross-check PASSED";

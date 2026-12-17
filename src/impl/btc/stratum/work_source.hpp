@@ -128,8 +128,10 @@ public:
     /// donation) only to a job whose share is below V36.
     /// Throws: no job (the job is held); main_btc throws for a V36 job while
     /// the sharechain is busy, and when the V36 payouts cannot be computed.
-    /// An empty map (no PPLNS source yet) gives a single-output coinbase
-    /// (full subsidy → miner).
+    /// An empty map (no PPLNS source yet) gives a job below V36 a
+    /// single-output coinbase (full subsidy → miner); a V36 job is held (the
+    /// V36 map always holds the donation entry). A V36 job keeps the 4000
+    /// largest payouts, as the V36 rebuild.
     /// The job's merged scripts (chain id -> the aux script the stratum session
     /// resolved for its login), passed to both the ref and the mint so the
     /// share's V36 merged_addresses match the OP_RETURN ref

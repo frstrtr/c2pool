@@ -64,6 +64,10 @@ bool log_due(std::atomic<int64_t>& at, int64_t interval_s)
 
 constexpr int64_t kRefusalLogIntervalSec = 60;
 
+// The payouts a V36 coinbase carries at most: the V36 rebuild keeps the 4000
+// largest (generate_share_transaction MAX_OUTPUTS, p2pool [-4000:]).
+constexpr size_t kV36MaxPayouts = 4000;
+
 // ── Byte-stream helpers used by coinbase + header construction ──────────────
 // All encodings are little-endian (Bitcoin wire format). Push helpers append
 // to a std::vector<uint8_t> for incremental building; the result becomes the
@@ -920,6 +924,17 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
         payouts[eff_script] += static_cast<double>(coinbasevalue / 200);
     }
 
+    // A V36 job pays its PPLNS map, which always holds the donation entry
+    // (get_expected_payouts): an empty map from the map callback is no map,
+    // and the job is held. The single output below stays for jobs below V36
+    // and for a work source with no map callback.
+    if (pplns_fn && !v35_out && job_share_version >= 36 && payouts.empty()) {
+        core::stratum::CoinbaseResult held;
+        held.held = true;
+        held.held_reason = "no PPLNS payouts: the V36 map is empty";
+        return held;
+    }
+
     // Degraded fallback: full subsidy → miner/owner (only if the resolved
     // address is OK).
     if (payouts.empty() && !eff_script.empty()) {
@@ -967,6 +982,18 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
         for (const auto& [script, amount] : outputs) paid += amount;
         donation_amount = (coinbasevalue > paid) ? (coinbasevalue - paid) : 0;
     }
+    // A V36 list keeps its kV36MaxPayouts largest payouts, the last ones after
+    // the sort above, as the V36 rebuild (sorted by (amount, script), [-4000:]).
+    // The donation output stays the residual over the whole list, computed
+    // above before the cut as the rebuild computes it: a cut V36 list sums to
+    // the coinbase value less the payouts it leaves out.
+    uint64_t v36_cut_amount = 0;
+    if (job_share_version >= 36 && !v35_out && outputs.size() > kV36MaxPayouts) {
+        const size_t drop = outputs.size() - kV36MaxPayouts;
+        for (size_t i = 0; i < drop; ++i)
+            v36_cut_amount += outputs[i].second;
+        outputs.erase(outputs.begin(), outputs.begin() + static_cast<std::ptrdiff_t>(drop));
+    }
     // A V35 list cut to the reference's 3999 payouts (v35_payouts.hpp,
     // [-4000:]) pays less than the coinbase value, as the rebuild.
     const bool v35_cut = v35_out && v35_out->payouts.size() >= btc::V35_MAX_DESTS - 1;
@@ -978,8 +1005,9 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
     // ── The outputs pay the coinbase value ──
     // The serialized outputs (the payouts, the donation output; the witness
     // commitment and the OP_RETURN carry 0) sum to the coinbase value, the sum
-    // the rebuild of the job's share pays; only a cut V35 list sums to less.
-    // A job whose outputs sum to anything else is held and counted
+    // the rebuild of the job's share pays; a cut V36 list sums to the coinbase
+    // value less the payouts it left out, and a cut V35 list to less. A job
+    // whose outputs sum to anything else is held and counted
     // (jobs_held_output_sum).
     {
         uint64_t total = 0;
@@ -990,7 +1018,8 @@ core::stratum::CoinbaseResult BTCWorkSource::build_connection_coinbase_once(
         };
         for (const auto& [script, amount] : outputs) add(amount);
         if (!donation_script.empty()) add(donation_amount);
-        if (wraps || total > coinbasevalue || (total < coinbasevalue && !v35_cut)) {
+        const uint64_t want = v36_cut_amount <= coinbasevalue ? coinbasevalue - v36_cut_amount : 0;
+        if (wraps || v36_cut_amount > coinbasevalue || total > want || (total < want && !v35_cut)) {
             const uint64_t held_n = jobs_held_output_sum_.fetch_add(1, std::memory_order_relaxed) + 1;
             if (log_due(output_sum_log_at_, kRefusalLogIntervalSec))
                 LOG_ERROR << "[BTC-STRATUM] no job: its outputs sum to "
