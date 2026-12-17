@@ -2203,13 +2203,23 @@ What the units take from the source:
   `--peer` or `--coin-p2p-discover` (src: start.sh:90); `c2pool-btc` needs a
   coin source such as `--coin-p2p-discover` (src: start.sh:79).
 - **Stopping.** `c2pool-ltc`, `-btc`, `-dgb`, `-dash` and `-bip110` handle
-  SIGTERM, systemd's default stop signal (src: src/c2pool/main_ltc.cpp:953,
-  src/c2pool/main_btc.cpp:1096, src/c2pool/main_dgb.cpp:471,
-  src/c2pool/main_dash.cpp:1630, src/c2pool/main_bip110.cpp:2882). `c2pool-bch`
-  installs no SIGTERM or SIGINT handler (none in `src/c2pool/main_bch.cpp` or
-  `src/impl/bch/`), so a systemd stop ends it at once, without the save of
-  its statistics log that runs after a graceful stop (src:
-  src/impl/bch/pool_entrypoint.hpp:1621-1635).
+  SIGTERM, systemd's default stop signal (src: src/c2pool/main_ltc.cpp:956,
+  src/c2pool/main_btc.cpp:1091, src/c2pool/main_dgb.cpp:472,
+  src/c2pool/main_dash.cpp:1615, src/c2pool/main_bip110.cpp:2887).
+  `c2pool-bch` in v0.2.12.20 and earlier releases (the packages these
+  units run) installs no SIGTERM or SIGINT handler, so a systemd stop ends
+  it at once, without the save of its statistics log that runs after a
+  graceful stop: what it gathered since its last periodic save, every
+  100 s, is lost (src at tag v0.2.12.20:
+  src/impl/bch/pool_entrypoint.hpp:1514-1526, 1571-1595). From the next
+  release (master since #2779, a96bdb019), `c2pool-bch --pool` stops on
+  SIGINT/SIGTERM through the shutdown flush and saves its statistics log
+  (src: src/impl/bch/pool_entrypoint.hpp:170-196, 1662-1676). Only
+  `--pool` has the handler: `standup_pool_run` installs it, and only
+  `run_pool` calls that (src: src/c2pool/main_bch.cpp:759, 862). The
+  `--ibd`, `--with-peer-verify`, `--leg-c-capture` and
+  `--leg-c-capture-p2p` modes run their own loops without it (src:
+  src/c2pool/main_bch.cpp:259, 387, 527, 605).
 - **State.** Without `--data-dir`, state goes to `$HOME/.c2pool` (src:
   src/core/filesystem.hpp:33-52). `c2pool-bip110` has no `--data-dir`
   (src: README.md:2089-2090), so its unit sets `HOME` to choose the directory.
