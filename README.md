@@ -241,13 +241,20 @@ x86_64 slice. Details: [docs/ci-macos.md](docs/ci-macos.md).
 
 Each release includes a `SHA256SUMS` file, and recent releases also include a
 detached signature `SHA256SUMS.asc` (from v0.2.7; added to v0.2.8 on 2026-10-03).
-Check the signature with the maintainer key published at
-<https://github.com/frstrtr.gpg> (key fingerprint `99556F8DE6AD66057A1A10EC50AB1379285EFE76`):
+Check the signature with the release key,
+[docs/keys/release-key-99556F8D.asc](docs/keys/release-key-99556F8D.asc)
+(fingerprint `99556F8DE6AD66057A1A10EC50AB1379285EFE76`):
 
 ```bash
-curl -s https://github.com/frstrtr.gpg | gpg --import
+curl -fsSLO https://raw.githubusercontent.com/frstrtr/c2pool/master/docs/keys/release-key-99556F8D.asc
+gpg --import release-key-99556F8D.asc
+gpg --fingerprint 99556F8DE6AD66057A1A10EC50AB1379285EFE76
 gpg --verify SHA256SUMS.asc SHA256SUMS
 ```
+
+The fingerprint gpg prints must match the one above, and `gpg --verify` must
+say `Good signature`. gpg may add that the key is not certified with a trusted
+signature; that is expected for a key you have not signed yourself.
 
 Then verify the files:
 
