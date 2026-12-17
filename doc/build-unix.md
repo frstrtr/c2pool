@@ -102,7 +102,9 @@ sudo apt-get install -y \
 ### Ubuntu 22.04: build libsecp256k1 from source
 
 Build [bitcoin-core/secp256k1](https://github.com/bitcoin-core/secp256k1)
-v0.8.0 with the flags below (the same module and library flags the macOS release build uses).
+v0.8.0 with the flags below (the same version the Linux, macOS and Windows release
+packages link, and the same module flags; the Linux release build,
+`scripts/ci/build_linux_secp256k1.sh`, also builds the shared library).
 Do not use the default commands from secp256k1's own README: they leave the
 **recovery** module off (its upstream default), and c2pool does not build
 without it.
