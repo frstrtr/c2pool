@@ -56,8 +56,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-extern char** environ;
-
 namespace {
 
 using namespace ltc::coin;
@@ -799,10 +797,9 @@ TEST_F(MwebAdvisorKat, K14_NoSigpipe)
 TEST_F(MwebAdvisorKat, K15_DiesWithItsParent)
 {
     ASSERT_EQ(::prctl(PR_SET_CHILD_SUBREAPER, 1), 0);
-    const auto pid_file = scratch() / "k15.pid";
-    std::filesystem::remove(pid_file);
-    ::setenv("MWCK_PID_FILE", pid_file.c_str(), 1);
     const std::string helper = test_helper("hang");
+    const std::filesystem::path pid_file = helper + ".pid";   // written by the helper
+    std::filesystem::remove(pid_file);
     const pid_t mid = ::fork();
     ASSERT_GE(mid, 0);
     if (mid == 0) {
@@ -815,7 +812,6 @@ TEST_F(MwebAdvisorKat, K15_DiesWithItsParent)
         a.post(c.post, tag_from("peer-a"), c.raw);
         for (;;) ::pause();
     }
-    ::unsetenv("MWCK_PID_FILE");
     // The pid file is written after `ready` and the request.
     int helper_pid = 0;
     ASSERT_TRUE(wait_for([&] {
@@ -877,7 +873,8 @@ Direct spawn_direct(const std::string& path, const std::string& argv_pid, uint64
     const std::string ver_s = std::to_string(unsigned(mc::kProtocolVersion));
     char* argv[] = {const_cast<char*>(path.c_str()), const_cast<char*>(argv_pid.c_str()),
                     const_cast<char*>(cap_s.c_str()), const_cast<char*>(ver_s.c_str()), nullptr};
-    if (::posix_spawn(&d.pid, path.c_str(), &fa, nullptr, argv, environ) != 0) d.pid = -1;
+    char* envp[] = {nullptr};   // as the advisor spawns it
+    if (::posix_spawn(&d.pid, path.c_str(), &fa, nullptr, argv, envp) != 0) d.pid = -1;
     ::posix_spawn_file_actions_destroy(&fa);
     ::close(sv[1]);
     d.sock = sv[0];
@@ -1323,6 +1320,25 @@ TEST_F(MwebAdvisorKat, K29_HelperStderr)
     const std::string captured = read_file(cap_path.string());
     EXPECT_EQ(captured.find("eeeeeeee"), std::string::npos) << captured.size() << " bytes on stderr";
     std::printf("[K29] job with 1 MiB of stderr took %lld ms\n", (long long)took.count());
+}
+
+// K30: the helper starts with an empty environment, whatever this
+// process's environment holds.
+TEST_F(MwebAdvisorKat, K30_EmptyEnvironment)
+{
+    ASSERT_EQ(::setenv("MWCK_KAT_MARK", "1", 1), 0);
+    MwebAdvisorStats s;
+    {
+        MwebAdvisor a(config(test_helper("env_empty")));
+        const Copy c = junk_copy(41);
+        a.post(c.post, tag_from("peer-a"), c.raw);
+        ASSERT_TRUE(wait_results(a, 1));
+        s = a.snapshot();
+    }
+    ::unsetenv("MWCK_KAT_MARK");
+    EXPECT_EQ(s.copies_ok, 1u) << "the helper saw environment entries";
+    EXPECT_EQ(s.copies_bad_rule, 0u);
+    EXPECT_EQ(s.helper_died, 0u) << s.last_exit;
 }
 
 // ─── Queue and posting ──────────────────────────────────────────────────────

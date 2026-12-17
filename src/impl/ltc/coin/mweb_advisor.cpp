@@ -23,7 +23,6 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-extern char** environ;
 #endif
 
 namespace ltc {
@@ -902,6 +901,9 @@ void MwebAdvisor::run_job(Job& job)
         const std::string ver_arg = std::to_string(static_cast<unsigned>(mc::kProtocolVersion));
         char* argv[] = {const_cast<char*>(m_cfg.helper_path.c_str()), const_cast<char*>(pid_arg.c_str()),
                         const_cast<char*>(cap_arg.c_str()), const_cast<char*>(ver_arg.c_str()), nullptr};
+        // The helper gets an empty environment: nothing it reads comes
+        // from the node's.
+        char* envp[] = {nullptr};
         int sv[2] = {-1, -1};
         int ep[2] = {-1, -1};
         const auto close_all = [&]() {
@@ -943,7 +945,7 @@ void MwebAdvisor::run_job(Job& job)
                     if (rc == 0) rc = ::posix_spawnattr_setsigdefault(&at, &all);
                     if (rc == 0) rc = ::posix_spawnattr_setsigmask(&at, &none);
                     pid_t pid = -1;
-                    if (rc == 0) rc = ::posix_spawn(&pid, m_cfg.helper_path.c_str(), &fa, &at, argv, environ);
+                    if (rc == 0) rc = ::posix_spawn(&pid, m_cfg.helper_path.c_str(), &fa, &at, argv, envp);
                     if (rc == 0) {
                         r.pid = static_cast<int>(pid);
                         r.reaped = false;

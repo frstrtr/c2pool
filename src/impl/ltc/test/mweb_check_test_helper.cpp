@@ -10,8 +10,8 @@
 //   verdict_bad   reply Bad, code 1 (rule)
 //   abort_mid     abort() after reading the request header
 //   kill_mid      SIGKILL itself after reading the request header
-//   hang          read the request, then sleep until killed; with
-//                 MWCK_PID_FILE set, first write its pid there
+//   hang          read the request, write its pid to "<argv[0]>.pid",
+//                 then sleep until killed
 //   garbage       read the request, write 112 bytes that are not a reply
 //   reply_hang    reply Ok, then sleep with fd 3 open
 //   exit_ready    run the first statements, exit 1 before `ready`
@@ -20,6 +20,8 @@
 //   stderr_mb     write 1 MiB to fd 2, then reply Ok
 //   bad_version   send `ready` with the protocol version + 1
 //   pid_report    reply Ok with its own pid in the reply's elapsed_us
+//   env_empty     reply Ok when started with no environment entries,
+//                 else Bad, code 1 (rule)
 #include "mweb_check_prologue.hpp"
 #include "mweb_check_protocol.hpp"
 
@@ -31,6 +33,8 @@
 #include <vector>
 
 #include <unistd.h>
+
+extern char** environ;
 
 namespace {
 
@@ -121,13 +125,20 @@ int main(int argc, char** argv)
     }
     if (!read_request(req, bytes, true)) _exit(kExitUsage);
     if (kind == "hang") {
-        if (const char* f = std::getenv("MWCK_PID_FILE")) {
-            if (FILE* out = std::fopen(f, "w")) {
-                std::fprintf(out, "%d\n", static_cast<int>(getpid()));
-                std::fclose(out);
-            }
+        // The pid goes to "<argv[0]>.pid" (beside the kind link): the
+        // helper has no environment to carry a path.
+        const std::string f = std::string(argc > 0 && argv[0] ? argv[0] : "") + ".pid";
+        if (FILE* out = std::fopen(f.c_str(), "w")) {
+            std::fprintf(out, "%d\n", static_cast<int>(getpid()));
+            std::fclose(out);
         }
         sleep_forever();
+    }
+    if (kind == "env_empty") {
+        // Ok only when the helper was started with no environment at all.
+        reply(req, environ != nullptr && environ[0] != nullptr ? kVerdictBad : kVerdictOk,
+              environ != nullptr && environ[0] != nullptr ? 1 : 0, 0);
+        _exit(0);
     }
     if (kind == "garbage") {
         std::vector<uint8_t> junk(kReplyFixedSize, 0x5a);
