@@ -363,6 +363,10 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # binary's --analytics-id reaches its web server (source wiring); the
     # explorer.py generated pages carry the same bytes (python3, if present).
     # Same fold-into-core_test reasoning as every TU here.
+    # static_file_path_test.cpp: core::resolve_static_file (core/static_file_path.hpp),
+    # the one resolver for --dashboard-dir files: a regular file below the
+    # directory by path components; no "..", "//", '\', NUL; a real WebServer
+    # answers 200/404 by it; HttpSession uses only it. Same folding.
     # One source per line, sorted: concurrent PRs then edit different lines and stop conflicting (#908).
     # stratum_tls_test.cpp: the TLS stratum listener (core/stratum_tls.hpp):
     # the --stratum-tls flags and their refusal without TLS, a real loopback
@@ -500,6 +504,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         tx_finality_test.cpp
         socket_read_empty_prefix_test.cpp
         socket_payload_growth_test.cpp
+        static_file_path_test.cpp
         stratum_port_http_test.cpp
         stratum_port_http_wire_test.cpp
         stratum_refusal_log_test.cpp
