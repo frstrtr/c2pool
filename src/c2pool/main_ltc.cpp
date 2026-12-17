@@ -67,6 +67,7 @@
 #include <impl/ltc/utxo_write_watch.hpp>  // watchdog limits while the io thread writes the UTXO set
 #include <impl/ltc/ref_hash_chain_position.hpp>  // ref_hash_fn chain-position fields
 #include <impl/ltc/stale_report.hpp>  // #2250: own orphan/DOA report (share stale_info)
+#include <impl/ltc/node_share_stats.hpp>  // /local_stats node_shares + pplns_window
 #include <impl/ltc/dashboard_found_block.hpp>  // one /recent_blocks row shape: finder + peers
 #include <impl/ltc/found_block_pool_check.hpp> // --import-found-blocks: coinbase pays the donation
 #include <impl/ltc/auto_ratchet.hpp>
@@ -6637,8 +6638,15 @@ int main(int argc, char* argv[]) {
                 }
             );
 
+            // #2250: this node's own minted shares and their fate (p2pool
+            // work.py my_share_hashes / my_doa_share_hashes / get_stale_counts).
+            // ref_hash_fn reads it for the byte a job announces; create_share_fn
+            // records every mint; the sharechain stats fn publishes its counts
+            // (/local_stats node_shares).
+            auto stale_ledger = std::make_shared<ltc::mint::LocalStaleLedger>();
+
             web_server.get_mining_interface()->set_sharechain_stats_fn(
-                [&p2p_node, stats_skiplist]() {
+                [&p2p_node, stats_skiplist, stale_ledger]() {
                 // Cache of the last FULL result (tracker-guarded path).  On
                 // busy we return this instead of a 4-field minimal snapshot,
                 // so consumers like rest_version_signaling keep seeing the
@@ -6845,6 +6853,34 @@ int main(int argc, char* argv[]) {
                                     chain::bits_to_target(s->m_max_bits));
                         });
                     } catch (...) { /* no floor to report; field stays absent -> null */ }
+                }
+                // /local_stats node_shares: this node's own shares, counted
+                // against the verified best share as the stale_info byte is
+                // (p2pool get_stale_counts). Display only.
+                try {
+                    result["node_shares"] = ltc::mint::node_shares_json(
+                        stale_ledger->tally(chain, verified_best_stat));
+                } catch (const std::exception& e) {
+                    LOG_DEBUG_DIAG << "[Stats] node_shares: " << e.what();
+                }
+                // /local_stats pplns_window: the V36 payout window and its
+                // decay, when the verified best share is V36 or later.
+                // Display only.
+                {
+                    int64_t best_version = 0;
+                    if (!verified_best_stat.IsNull() && chain.contains(verified_best_stat)) {
+                        try {
+                            chain.get(verified_best_stat).share.invoke([&](auto* s) {
+                                best_version = std::remove_pointer_t<decltype(s)>::version;
+                            });
+                        } catch (...) { /* version unknown: no window published */ }
+                    }
+                    auto pw = ltc::mint::pplns_window_json(best_version,
+                        ltc::PoolConfig::real_chain_length(),
+                        ltc::PoolConfig::chain_length(),
+                        ltc::PoolConfig::share_period());
+                    if (pw.is_object())
+                        result["pplns_window"] = std::move(pw);
                 }
                 result["heaviest_fork_weight"] = chain.size() > 0
                     ? static_cast<double>(best_height) / static_cast<double>(chain.size())
@@ -8020,12 +8056,8 @@ int main(int argc, char* argv[]) {
             // Also stores the computed share target so mining.notify and share
             // creation use the share difficulty (not block difficulty).
             auto* mi_for_share_bits = web_server.get_mining_interface();
-            // #2250: this node's own minted shares and their fate (p2pool
-            // work.py my_share_hashes / my_doa_share_hashes / get_stale_counts).
-            // ref_hash_fn reads it for the byte a job announces; create_share_fn
-            // records every mint.
-            auto stale_ledger = std::make_shared<ltc::mint::LocalStaleLedger>();
-            // It also settles once a minute when no job is built (no miner
+            // stale_ledger (made above the sharechain stats fn) also settles
+            // once a minute when no job is built (no miner
             // connected), so a share on the best chain is folded as on chain
             // long before the tracker prunes it. best_share_hash() takes its
             // own try-lock: read it before the tracker guard.

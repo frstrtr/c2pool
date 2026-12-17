@@ -322,6 +322,9 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # listing monitors read from p2pool forks (network_height, payment_scheme,
     # last_block_found, miner_count, min_payout_threshold), additive only.
     # FOLDED into the EXISTING core_test target.
+    # local_stats_coin_objects_test.cpp: the coin-published node_shares and
+    # pplns_window objects, served verbatim and only when published. Same
+    # fold-into-core_test reasoning.
     #
     # pool_luck_test.cpp, web_server_luck_test.cpp, web_server_luck_inputs_test.cpp:
     # pool luck as effort (core/pool_luck.hpp). The first pins the model on
@@ -535,6 +538,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         web_server_local_share_hash_rates_test.cpp
         web_server_luck_inputs_test.cpp
         local_stats_pool_site_fields_test.cpp
+        local_stats_coin_objects_test.cpp
         web_server_luck_test.cpp
         web_server_merged_drop_test.cpp
         web_server_merged_payout_source_test.cpp
