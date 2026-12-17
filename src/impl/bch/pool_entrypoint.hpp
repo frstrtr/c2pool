@@ -1077,6 +1077,10 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         //   --coin-p2p-discover there is no manager: the SeedTier-ladder or
         //   explicit --peer transport's connected peer is listed instead, so the
         //   feed is not empty while the node is connected to the BCH network.
+        //   The route gives this list as it is to a direct local viewer only;
+        //   any other viewer gets its publicly routable entries that are not
+        //   in use (the hook below), so never the connected peer
+        //   (MiningInterface::rest_coin_peers).
         mi->set_coin_peers_fn([&daemon]() {
             nlohmann::json r = nlohmann::json::object();
             nlohmann::json bch_arr = nlohmann::json::array();
@@ -1091,6 +1095,11 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             r["bch"] = bch_arr;
             return r;
         });
+        //   Every connected coin peer (each pool row, or the single
+        //   transport's peer), the configured --peer target and each address
+        //   it resolved to: /api/coin_peers never lists them for a viewer
+        //   that is not direct local (MiningInterface::rest_coin_peers).
+        mi->set_coin_peers_in_use_fn([&daemon]() { return daemon.coin_peers_in_use(); });
         //   /broadcaster_status header-sync fields -- the embedded BCH
         //   header-chain tip + single-peer startingheight (display-only; the
         //   core merge computes sync_percent/synced/connected_peers from it).
