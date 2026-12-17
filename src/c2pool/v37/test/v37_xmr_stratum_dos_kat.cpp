@@ -35,6 +35,14 @@
 //        accepted, the 25th dropped unverified, closed, address banned 120 s
 //        (refused at +119 s, accepted at +121 s); a connection submitting at
 //        2 x the refill (0.4/s) is closed within 60 submits
+//   SD9  the intake stop (stop_intake): no submit is read and no connection
+//        accepted after it; the submits queued before it stay queued and are
+//        still verified and answered
+//   SD10 the submit drain (drain_submits): it ends at its time bound and
+//        leaves the rest queued; with the lane gate closed it refuses every
+//        queued submit unhashed (it closes nothing)
+//   SD11 the submit drain within its bound verifies every queued submit
+// (The verification times and bounds in SD9-SD11 are test inputs.)
 // Nonzero exit on any failure.
 // ===========================================================================
 #include <arpa/inet.h>
@@ -460,6 +468,110 @@ int main() {
         check("SD8 a connection submitting at 2 x the refill (0.4/s) is closed for over-budget within 60 submits",
               !j2.empty() && closed2 && sent <= 60 && s2.submits_over_budget == 2 && s2.bans == 2,
               "sent=" + std::to_string(sent) + " over=" + std::to_string(s2.submits_over_budget));
+        R.L.stop();
+    }
+
+    // ── SD9 the intake stop ─────────────────────────────────────────────────
+    {
+        Rig R(opts());
+        check("SD9 listener up", R.up());
+        int fa = -1;
+        const std::string jid = R.login(fa, "127.0.0.60", "");
+        R.ver.sleep_ms = 100;   // test input: 100 ms per verification, so the submits wait in the queue
+        std::string burst;
+        for (std::uint32_t i = 0; i < 4; ++i) burst += submit_req(200 + i, jid, 2000 + i) + "\n";
+        (void)!::write(fa, burst.data(), burst.size());
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));   // test input: the burst read into the queue
+        R.L.stop_intake();
+        const int hashed_at_stop = R.ver.hashes.load();
+        send_line(fa, submit_req(299, jid, 2099));            // after the intake stop
+        const int fb = dial_from("127.0.0.61", R.L.bound_port());   // a new connection after the intake stop
+        if (fb >= 0) send_line(fb, login_req(""));
+        int ok = 0, late = 0;
+        for (int i = 0; i < 5; ++i) {
+            const std::string l = read_line(fa, 1500);
+            if (l.empty() || l == "<EOF>") break;
+            if (reply_to(l, 299)) ++late;
+            else if (!is_error(l)) ++ok;
+        }
+        const std::string rb = fb >= 0 ? read_line(fb, 300) : std::string();
+        check("SD9 the 4 submits queued before the intake stop stay queued: each is verified and answered after it",
+              !jid.empty() && hashed_at_stop < 4 && ok == 4,
+              "hashed at the stop=" + std::to_string(hashed_at_stop) + " answered ok=" + std::to_string(ok));
+        check("SD9 no submit is read after the intake stop (no reply, not hashed)",
+              late == 0 && R.ver.hashes.load() == 4, "hashed=" + std::to_string(R.ver.hashes.load()));
+        check("SD9 no connection is accepted after the intake stop (its login gets no reply)",
+              field_of(rb, "job_id").empty() && R.L.stats().connections == 1,
+              "connections=" + std::to_string(R.L.stats().connections));
+        if (fb >= 0) ::close(fb);
+        ::close(fa);
+        R.L.stop();
+    }
+
+    // ── SD10 the submit drain: its bound, and a closed lane gate ────────────
+    {
+        Rig R(opts());
+        check("SD10 listener up", R.up());
+        int fa = -1;
+        const std::string jid = R.login(fa, "127.0.0.62", "");
+        R.ver.sleep_ms = 100;   // test input
+        std::string burst;
+        for (std::uint32_t i = 0; i < 8; ++i) burst += submit_req(300 + i, jid, 3000 + i) + "\n";
+        (void)!::write(fa, burst.data(), burst.size());
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        R.L.stop_intake();
+        const auto t0 = Clock::now();
+        const o2::StratumListener::SubmitDrain d1 = R.L.drain_submits(std::chrono::milliseconds(250));   // test input
+        const long d1_ms =
+                static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count());
+        const int hashed1 = R.ver.hashes.load();
+        check("SD10 the drain ends at its bound (250 ms, 100 ms per verification) and leaves the rest queued",
+              !jid.empty() && d1.left > 0 && d1.verified >= 1 && hashed1 < 8 && d1_ms < 250 + 3 * 100,
+              "verified=" + std::to_string(d1.verified) + " left=" + std::to_string(d1.left) + " in " +
+                      std::to_string(d1_ms) + " ms");
+        const int shares_at_close = R.sink.shares.load();
+        R.L.set_lane_suspended(true);   // the loop has ended: the queued submits meet the closed gate in the drain
+        const o2::StratumListener::SubmitDrain d2 = R.L.drain_submits(std::chrono::milliseconds(10000));   // test input
+        int ok = 0, refused = 0;
+        for (int i = 0; i < 8; ++i) {
+            const std::string l = read_line(fa, 1500);
+            if (l.empty() || l == "<EOF>") break;
+            if (l.find("lane suspended") != std::string::npos) ++refused;
+            else if (!is_error(l)) ++ok;
+        }
+        check("SD10 with the lane gate closed the drain refuses every queued submit before it is hashed (closes nothing)",
+              d2.left == 0 && d2.verified == d1.left && R.ver.hashes.load() == hashed1 &&
+                      R.sink.shares.load() == shares_at_close && refused == static_cast<int>(d1.left) && ok == hashed1,
+              "refused=" + std::to_string(refused) + " ok=" + std::to_string(ok) + " hashed=" +
+                      std::to_string(R.ver.hashes.load()));
+        ::close(fa);
+        R.L.stop();
+    }
+
+    // ── SD11 the submit drain within its bound ──────────────────────────────
+    {
+        Rig R(opts());
+        check("SD11 listener up", R.up());
+        int fa = -1;
+        const std::string jid = R.login(fa, "127.0.0.63", "");
+        R.ver.sleep_ms = 20;   // test input
+        std::string burst;
+        for (std::uint32_t i = 0; i < 6; ++i) burst += submit_req(400 + i, jid, 4000 + i) + "\n";
+        (void)!::write(fa, burst.data(), burst.size());
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        R.L.stop_intake();
+        const o2::StratumListener::SubmitDrain d = R.L.drain_submits(std::chrono::milliseconds(10000));   // test input
+        int ok = 0;
+        for (int i = 0; i < 6; ++i) {
+            const std::string l = read_line(fa, 1500);
+            if (l.empty() || l == "<EOF>") break;
+            if (!is_error(l)) ++ok;
+        }
+        check("SD11 within its bound the drain verifies every queued submit (none left) and each is answered",
+              !jid.empty() && d.left == 0 && R.ver.hashes.load() == 6 && ok == 6,
+              "left=" + std::to_string(d.left) + " hashed=" + std::to_string(R.ver.hashes.load()) + " ok=" +
+                      std::to_string(ok));
+        ::close(fa);
         R.L.stop();
     }
 

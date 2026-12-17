@@ -43,6 +43,14 @@
 //       bound less one FC_HEADERS frame), before the peer reads: the link
 //       kept, 0 queue-full drops; the peer reads every re-offer frame, the
 //       carrier and the FC_HEADERS reply.
+//   S6  the send-queue wait of the ordered stop (wait_send_queues), on fake
+//       links and a test clock: ONE deadline for every link, not one per
+//       link in turn (links that never drain: it returns at the deadline,
+//       not at links x cap); it returns at the first step that reads every
+//       link empty (links that drain at different times: at the slowest
+//       one, within one step); nothing queued, or no link: at once, no
+//       sleep. Its cap and drain times are test inputs; the step is the
+//       transport's (kDisconnectFlushStepMs).
 // ===========================================================================
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -253,9 +261,71 @@ private:
     std::array<std::atomic<std::uint64_t>, 256> ops_{};
 };
 
+// S6: fake links whose queue reads 0 from a given test time on (none: never), and a test clock that a sleep advances.
+struct StopLinks {
+    std::vector<std::uint64_t> ids;
+    std::map<std::uint64_t, std::chrono::milliseconds> empty_at;
+    const std::chrono::milliseconds* now = nullptr;
+    std::vector<std::uint64_t> peer_ids() const { return ids; }
+    std::size_t queued_bytes(std::uint64_t p) const {
+        const auto it = empty_at.find(p);
+        return it != empty_at.end() && *now >= it->second ? 0 : 1;
+    }
+};
+struct StopClock {
+    std::chrono::milliseconds t{0};
+    std::size_t sleeps = 0;
+};
+static bool stop_wait(const StopLinks& links, StopClock& clk, std::chrono::milliseconds cap) {
+    return pb::wait_send_queues(
+            links, cap, [&clk] { return SClock::time_point(std::chrono::duration_cast<SClock::duration>(clk.t)); },
+            [&clk](std::chrono::milliseconds d) {
+                clk.t += d;
+                ++clk.sleeps;
+            });
+}
+static void s6_stop_wait(Checker& C) {
+    const std::chrono::milliseconds step(::c2pool::v37n::CarrierPeerNode::kDisconnectFlushStepMs);
+    const std::chrono::milliseconds cap(20);   // test input
+    {
+        StopClock clk;
+        StopLinks l;
+        l.ids = {1, 2, 3};   // never drain
+        l.now = &clk.t;
+        const bool ok = stop_wait(l, clk, cap);
+        C(!ok && clk.t >= cap && clk.t < cap + step,
+          "S6 three links that never drain: false at ONE deadline (" + std::to_string(clk.t.count()) + " ms, cap " +
+                  std::to_string(cap.count()) + " ms), not one cap per link in turn");
+    }
+    {
+        StopClock clk;
+        StopLinks l;
+        l.ids = {1, 2, 3};
+        l.empty_at = {{1, std::chrono::milliseconds(4)}, {2, std::chrono::milliseconds(10)},
+                      {3, std::chrono::milliseconds(16)}};   // test inputs
+        l.now = &clk.t;
+        const bool ok = stop_wait(l, clk, cap);
+        C(ok && clk.t >= std::chrono::milliseconds(16) && clk.t < std::chrono::milliseconds(16) + step,
+          "S6 links that drain at 4, 10 and 16 ms: true at the slowest (" + std::to_string(clk.t.count()) +
+                  " ms), the writers draining in parallel");
+    }
+    {
+        StopClock clk;
+        StopLinks l;
+        l.ids = {1, 2};
+        l.empty_at = {{1, std::chrono::milliseconds(0)}, {2, std::chrono::milliseconds(0)}};
+        l.now = &clk.t;
+        StopLinks none;
+        none.now = &clk.t;
+        C(stop_wait(l, clk, cap) && stop_wait(none, clk, cap) && clk.sleeps == 0,
+          "S6 nothing queued, or no link: true at once, no sleep");
+    }
+}
+
 int main() {
     Checker C;
     std::printf("== v37_xmr_relay_send_queue_kat ==\n");
+    s6_stop_wait(C);
     Rig rig;
     const std::size_t K = static_cast<std::size_t>(pb::relay_horizons(pb::kRuledLaneParams).pending_cap);   // P-09
     // each node: K shares of one job at position 0, then a carrier at position 1: K pending receipts it holds alone
