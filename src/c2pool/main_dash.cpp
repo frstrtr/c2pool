@@ -65,6 +65,7 @@
 #include <impl/dash/coin/rpc.hpp>          // dash::coin::NodeRPC — external-dashd submitblock arm (slice 3)
 #include <impl/dash/coin/work_source.hpp>   // dash::coin::select_dash_work -- embedded-gbt live-wire + dashd fallback (S8 capstone)
 #include <impl/dash/coin/rpc_conf.hpp>     // dash.conf creds resolution (rpcpassword off argv)
+#include <impl/dash/host_port_args.hpp>    // HOST:PORT / [HOST:]PORT argument split (#965)
 #include <impl/dash/coin/node_interface.hpp>
 #include <impl/dash/coin/p2p_client.hpp>   // dash::coin::p2p::CoinClient — OPT-IN coin-network dial (E1, --coin-p2p-connect)
 #include <impl/dash/coin/compact_mempool_provider.hpp> // dash::coin::CompactMempoolBinding — #968a cmpctblock short ids vs the embedded mempool
@@ -104,6 +105,7 @@
 #include <impl/dash/coin/block_json.hpp>         // dash::coin::block_to_explorer_json — /api/explorer getblock body decode
 #include <impl/dash/alert_service.hpp>            // D-MINER.7 miner-offline alert relay over the sharechain p2p (non-consensus)
 #include <impl/dash/coin/bestblock_diag.hpp>     // #1046 bestblock out=0 diagnostic classifier (RpcNotString/BadHexLen/Ok)
+#include <impl/dash/coin/bestblock_announce.hpp>  // #1046 coin-p2p arm: the tip header announced as bestblock
 #include <impl/dash/coin/coin_state_maintainer.hpp>  // dash::coin::CoinStateMaintainer — populate ordering gate (E2a)
 #include <impl/dash/coin/tip_sml_auth.hpp>  // --coin-sml-auth (SmlAuthMode) + TipHeaderLookup for the tip mnlistdiff proof
 #include <impl/dash/coin/sml_quorum_db.hpp>      // dash::coin::SMLDb / QuorumDb — SML+quorum persistence (incremental restart)
@@ -251,36 +253,10 @@ struct PeeringConfig {
                                            // (no addr-gossip dialing); no inbound listener unless --listen
 };
 
-// Parse "HOST:PORT" (PORT mandatory; IPv4/hostname single-colon form).
-bool parse_hostport(const std::string& str, NetService& out)
-{
-    const auto colon = str.rfind(':');
-    if (colon == std::string::npos || colon == 0 || colon + 1 >= str.size())
-        return false;
-    const std::string host = str.substr(0, colon);
-    const std::string pstr = str.substr(colon + 1);
-    if (pstr.find_first_not_of("0123456789") != std::string::npos) return false;
-    const long p = std::strtol(pstr.c_str(), nullptr, 10);
-    if (p <= 0 || p > 65535) return false;
-    out = NetService(host, static_cast<uint16_t>(p));
-    return true;
-}
-
-// Parse "[HOST:]PORT". Bare PORT keeps the caller-supplied default host.
-bool parse_listen(const std::string& str, std::string& host, uint16_t& port)
-{
-    const auto colon = str.rfind(':');
-    std::string pstr = (colon == std::string::npos) ? str : str.substr(colon + 1);
-    if (colon != std::string::npos) {
-        if (colon == 0) return false;
-        host = str.substr(0, colon);
-    }
-    if (pstr.empty() || pstr.find_first_not_of("0123456789") != std::string::npos) return false;
-    const long p = std::strtol(pstr.c_str(), nullptr, 10);
-    if (p <= 0 || p > 65535) return false;
-    port = static_cast<uint16_t>(p);
-    return true;
-}
+// "HOST:PORT" / "[V6]:PORT" (PORT mandatory) and "[HOST:]PORT" (bare PORT keeps
+// the caller-supplied default host): src/impl/dash/host_port_args.hpp (#965).
+using dash::parse_hostport;
+using dash::parse_listen;
 
 // ── E2d (#738): the release-pinned masternode-set trust anchor ────────────
 // Compiled INTO the binary (not loaded from disk) so a daemonless cold start
@@ -1391,6 +1367,15 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
              // refused, so default false. Only meaningful on the body-first
              // (coin-P2P daemonless) arm.
              bool embedded_creditpool_publish_at_serve_tip = false,
+             // --embedded-sml-publish-at-serve-tip: hold a verified tip
+             // mnlistdiff for a block above the serve tip and make it the
+             // applied SML and quorum set in the promotion that makes that
+             // block the serve tip, so templates on the serve tip commit the
+             // serve tip's roots instead of being refused with `dmn-stale`.
+             // Default false. Needs the switch above and strict tip diff
+             // authentication; forced off while the external-daemon arm is
+             // armed (resolve_sml_publish_at_serve_tip).
+             bool embedded_sml_publish_at_serve_tip = false,
              // --pin-splice-xcheck-arm: let the pinned txs ride a template the
              // GBT cross-check SWAPPED IN. DEFAULT OFF -- money path.
              //
@@ -5212,6 +5197,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
         // (consensus-safe). --redistribute -> broken-credential policy.
         dash::mint::MintFeePolicy fee_policy;
         fee_policy.donation_u16       = dash::mint::donation_percent_to_u16(dev_donation);
+        // /local_stats author_fee_percent: the same donation field.
+        if (web_server)
+            web_server->get_mining_interface()->set_author_fee_percent(dev_donation);
         fee_policy.node_owner_fee_pct = node_owner_fee;
         fee_policy.redistribute =
             dash::mint::MintFeePolicy::parse_redistribute(redistribute_mode);
@@ -7262,8 +7250,12 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 (const uint256& cur_hash) {
                     uint32_t h = 0;
                     if (auto e = hc->get_header(cur_hash)) h = e->height;
-                    sml_db->write_sml(node_coin_state.sml(), cur_hash, h);
-                    quorum_db->write_quorums(node_coin_state.qmgr(), cur_hash, h);
+                    // Read-only accessors: with the SML serve-tip rule the
+                    // persist runs after the notify, and the non-const ones
+                    // would move the root-memo epoch past the template the
+                    // notify just built.
+                    sml_db->write_sml(std::as_const(node_coin_state).sml(), cur_hash, h);
+                    quorum_db->write_quorums(std::as_const(node_coin_state).qmgr(), cur_hash, h);
                 });
             // E2 credit-pool persist: written per accepted mnlistdiff with the SAME
             // (blockHash, height) the SML persist uses, so the CreditPoolDb tip
@@ -7775,20 +7767,33 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             // indistinguishable from "never reached us" — opposite diagnoses
             // (our bug vs a relay hole).
             auto qc_ingest_from =
-                [qc_cache, qc_net, qc_member_source](
+                [qc_cache, qc_net, qc_member_source, hc = header_chain.get()](
                     const dash::coin::vendor::CFinalCommitment& c,
                     const char* source, bool kick_member_fetch)
                     -> dash::coin::MineableCommitmentCache::Admission {
                     using Adm = dash::coin::MineableCommitmentCache::Admission;
                     const auto adm = qc_cache->ingest_ex(qc_net, c);
                     if (adm == Adm::Accepted) {
+                        // Keep the cache to commitments a block we build can
+                        // still need: drop those whose mining window closed
+                        // more than one DKG interval ago.
+                        size_t pruned = 0;
+                        if (auto tip = hc->tip())
+                            pruned = qc_cache->prune_closed(
+                                qc_net, tip->height,
+                                [hc](const uint256& qh) -> std::optional<uint32_t> {
+                                    if (auto b = hc->get_header(qh))
+                                        return static_cast<uint32_t>(b->height);
+                                    return std::nullopt;
+                                });
                         LOG_INFO << "[QC-MINEABLE] cached commitment type="
                                  << static_cast<int>(c.llmqType)
                                  << " quorum="
                                  << c.quorumHash.GetHex().substr(0, 16)
                                  << "... signers=" << c.CountSigners()
                                  << " source=" << source
-                                 << " cache=" << qc_cache->size();
+                                 << " cache=" << qc_cache->size()
+                                 << " pruned=" << pruned;
                         // Proactively source the member set so it is READY by
                         // the DKG-window height that must serve it.
                         if (kick_member_fetch)
@@ -7845,10 +7850,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                     if (!base) return false;
                     for (const auto& p : dash::coin::enabled_llmqs(qc_net)) {
                         if (p.type != c.llmqType) continue;
-                        if (p.dkg_interval == 0) return false;
-                        const auto wb =
-                            dash::coin::qc_window_bound(p, base->height);
-                        return tip->height <= wb.last_height;
+                        return dash::coin::qc_window_open_at(
+                            p, static_cast<uint32_t>(base->height),
+                            static_cast<uint32_t>(tip->height));
                     }
                     return false;
                 };
@@ -8021,16 +8025,41 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
             //     phase schedule the arm null-serves by, same has_mined view).
             std::weak_ptr<dash::stratum::DASHWorkSource> qc_upgrade_ws =
                 work_source;
+            struct QcPushRefusals { uint64_t since_line{0}; int64_t last_line{0}; };
+            auto qc_push_refusals = std::make_shared<QcPushRefusals>();
             coin_feed_subs.push_back(
                 coin_state.new_qfcommit.subscribe(
-                    [qc_ingest_from, embedded_null_arm, qc_upgrade_ws,
+                    [qc_ingest_from, qc_member_fetch_worthwhile,
+                     qc_push_refusals, embedded_null_arm, qc_upgrade_ws,
                      &node_coin_state, hc = header_chain.get(), qc_net,
                      &stratum_server]
                     (const dash::coin::vendor::CFinalCommitment& c) {
-                        // PUSH transport: relayed once at DKG finalize, so a
-                        // live arrival is inside (or just ahead of) an open
-                        // window by construction — kick the member fetch
-                        // unconditionally, exactly the pre-fix behaviour.
+                        // PUSH transport: a peer may push any commitment, so
+                        // only one a block we build can still need is admitted:
+                        // its quorum base block must be in our header chain and
+                        // its DKG mining window open or still ahead. (A real
+                        // push is relayed once at DKG finalize, inside or just
+                        // ahead of an open window, so it passes.) Anything else
+                        // would only grow the cache and start a member-set
+                        // fetch for a slot no block can require.
+                        if (!qc_member_fetch_worthwhile(c)) {
+                            ++qc_push_refusals->since_line;
+                            const int64_t now = static_cast<int64_t>(std::time(nullptr));
+                            if (now - qc_push_refusals->last_line >= 60) {
+                                LOG_INFO << "[QC-MINEABLE] REFUSED pushed commitment type="
+                                         << static_cast<int>(c.llmqType)
+                                         << " quorum="
+                                         << c.quorumHash.GetHex().substr(0, 16)
+                                         << "... reason=base-unknown-or-window-closed"
+                                         << " refused_since_last_line="
+                                         << qc_push_refusals->since_line;
+                                qc_push_refusals->since_line = 0;
+                                qc_push_refusals->last_line = now;
+                            }
+                            return;
+                        }
+                        // Kick the member fetch for an admitted push, exactly
+                        // the pre-fix behaviour.
                         const auto adm =
                             qc_ingest_from(c, "qfcommit-push",
                                            /*kick_member_fetch=*/true);
@@ -9149,13 +9178,11 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 return cp->request_block_if_untracked(hash);
             });
 
-        // new_chainlock -> record into the best-chainlock tracker (finalization
-        // signal the block-find submit path can consult).
-        coin_feed_subs.push_back(
-            coin_state.new_chainlock.subscribe(
-                [&coin_state](const std::pair<uint256, int32_t>& cl) {
-                    coin_state.chainlocked_blocks[cl.first] = cl.second;
-                }));
+        // Received ChainLocks are NOT recorded per message: the signature is
+        // unverified when new_chainlock fires, and a store keyed by block
+        // hash would grow with every distinct ChainLock a peer relays. The
+        // verified best ChainLock is adopted by the maintainer
+        // (new_chainlock_sig -> on_new_chainlock, above).
 
         // Header self-propel: after each accepted headers batch, request the
         // next batch off the updated locator so the chain catches up to tip.
@@ -9303,6 +9330,24 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                             "bestcl-tip-cbtx-stale windows possible while "
                             "promotion is held)")
                   << "\n";
+        // The tip SML and quorum set ride the same serve-tip rule when the
+        // SML switch is on; startup forces it off without the switch above or
+        // with the external-daemon arm armed.
+        {
+            const dash::coin::SmlServeTipHoldDecision sml_hold =
+                dash::coin::resolve_sml_publish_at_serve_tip(
+                    embedded_sml_publish_at_serve_tip,
+                    embedded_creditpool_publish_at_serve_tip,
+                    static_cast<bool>(rpc));
+            maintainer->set_sml_publish_at_serve_tip(sml_hold.on);
+            std::cout << "[run] embedded tip SML/quorum publication: "
+                      << sml_hold.line
+                      << (sml_hold.on && !maintainer->sml_auth_strict_active()
+                              ? " (tip diff authentication is not strict: tip"
+                                " diffs are applied when verified)"
+                              : "")
+                      << "\n";
+        }
         maintainer->set_full_block_buffer(true);
         maintainer->set_chain_hash_at_height_fn(
             [hc = header_chain.get()](uint32_t h) -> std::optional<uint256> {
@@ -9726,7 +9771,9 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
              &pose_oracle,
              // S2 full UTXO set: a header past the set's best is a height to
              // fill (and a reorg below it a rewind) without waiting for an inv.
-             &utxo_lane]
+             &utxo_lane,
+             // #1046: the new tip is announced to the pool peers on ioc.
+             &ioc, &p2p_node]
             (const uint256&, uint32_t, const uint256& new_tip, uint32_t new_height,
              bool was_reorg) {
                 // E2d bridge driver. Safe + REACHABLE here: HeaderChain fires
@@ -9741,6 +9788,12 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 payee_feeder.on_tip_changed();
                 utxo_lane.on_header_tip(new_height);
                 if (pose_oracle) pose_oracle->on_tick();
+                // Like Dash Core PeerManagerImpl::UpdatedBlockTip
+                // (net_processing.cpp:2281, SetServiceFlagsIBDCache(
+                // !fInitialDownload)) on every tip update: the coin client's
+                // desirable service flags follow the latched header-tip IBD
+                // state (HeaderChain::is_initial_block_download).
+                if (cp) cp->set_initial_block_download_completed(!hc->is_initial_block_download());
                 // #108 QC-PREFETCH: ask for the member sets this DKG cycle
                 // will need while the tip is still ~10 blocks short of the
                 // mining window, instead of at the first qfcommit that needs
@@ -9759,6 +9812,17 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                              << " " << new_tip.GetHex().substr(0, 16)
                              << " bits=0x" << std::hex << ta->bits_for_next << std::dec
                              << " -> new_tip fired (maintainer arm)";
+                }
+                // #1046: announce the new tip header to every pool peer
+                // (canonical node.py:137-140), as the dashd arm does from its
+                // tip-notify path. Synced tips only (bestblock_announce.hpp).
+                // broadcast_bestblock reads the IO-owned peer map, so it runs
+                // on ioc. Advert only: no template, share, payout or block
+                // state is read or written.
+                if (auto hdr = dash::coin::bestblock_to_announce(*hc, new_tip)) {
+                    boost::asio::post(ioc, [hdr = *hdr, &p2p_node]() {
+                        p2p_node.broadcast_bestblock(hdr);
+                    });
                 }
                 // C-2 reorg wiring: a branch switch invalidates the incremental
                 // SML (its applied diffs were relative to the orphaned branch).
@@ -13963,6 +14027,9 @@ int main(int argc, char** argv)
     // serve-tip-based work in windows where it currently refuses with
     // `creditpool-stale` or `bestcl-tip-cbtx-stale`.
     bool embedded_creditpool_publish_at_serve_tip = false;
+    // --embedded-sml-publish-at-serve-tip: the tip SML and quorum set follow
+    // the same serve-tip rule (see run_node). Default OFF.
+    bool embedded_sml_publish_at_serve_tip = false;
     std::string pin_local_tx_hex_path;
     bool pin_splice_xcheck_arm = false;
     bool pin_splice_block_budget = false;
@@ -14350,6 +14417,8 @@ int main(int argc, char** argv)
                              "--embedded-creditpool-publish-at-serve-tip") == 0
                  || std::strcmp(argv[i], "--embedded-publish-at-serve-tip") == 0)
             embedded_creditpool_publish_at_serve_tip = true;
+        else if (std::strcmp(argv[i], "--embedded-sml-publish-at-serve-tip") == 0)
+            embedded_sml_publish_at_serve_tip = true;
         else if (std::strcmp(argv[i], "--dash-v24-activation-height") == 0 && i + 1 < argc) {
             // Validated against the network in run_node (window boundary).
             char* end = nullptr;
@@ -14787,7 +14856,13 @@ int main(int argc, char** argv)
         }
         // --stratum-tls, -cert, -key and the four TLS limits (stratum.tls_*).
         core::apply_stratum_tls_file_settings(rc, core::stratum_tls_setting());
-        if (rc.file_set("stratum.bind"))    parse_listen(rc.get_string("stratum.bind").value_or(""), stratum_host, stratum_port);
+        if (rc.file_set("stratum.bind")) {   // [HOST:]PORT, like --stratum: a malformed value stops here
+            const std::string v = rc.get_string("stratum.bind").value_or("");
+            if (!parse_listen(v, stratum_host, stratum_port)) {
+                std::cout << "[run] stratum.bind malformed (want [HOST:]PORT): " << v << "\n";
+                return 2;
+            }
+        }
         if (rc.file_set("web.external_ip")) external_ip = rc.get_string("web.external_ip").value_or(external_ip);
         if (rc.file_set("web.dashboard_dir")) dashboard_dir = rc.get_string("web.dashboard_dir").value_or(dashboard_dir);
         if (rc.file_set("web.analytics_id"))   // --analytics-id: a bad value is warned about and ignored
@@ -14845,6 +14920,10 @@ int main(int argc, char** argv)
     // --stratum-tls / --stratum-tls-cert / --stratum-tls-key (command line or
     // settings file): a complete set this build supports, whose certificate
     // and key load; else refused here, before anything starts.
+    if (auto bad = core::stratum_tls_bind_error(core::stratum_tls_setting())) {
+        std::cout << "[run] " << *bad << "\n";   // #965
+        return 2;
+    }
     if (auto why = core::check_stratum_tls_settings(core::stratum_tls_setting())) {
         std::cout << "c2pool-dash: " << *why << "\n";
         return 2;
@@ -15232,6 +15311,7 @@ int main(int argc, char** argv)
                         pin_local_tx_hex_path,
                         serve_staleness_sentinel,
                         embedded_creditpool_publish_at_serve_tip,
+                        embedded_sml_publish_at_serve_tip,
                         pin_splice_xcheck_arm,
                         pin_splice_block_budget,
                         embedded_accrue_asset_locks,   // #107 PHASE 2

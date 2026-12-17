@@ -216,6 +216,12 @@ TEST(DgbMainWiring, TheCoinPeerPoolIsWired)
              "w.manager = coin_peer_mgr.get();",
              "r[\"dgb_peers\"]  = coin_p2p ? coin_p2p->live_count() : 0;",
              "coin_p2p ? coin_p2p->rows() : std::vector<btc::coin::CoinPeerRow>{}, {});",
+             // /api/coin_peers in-use sets: the pin as resolved too (the
+             // manager's protected local nodes).
+             "mi->set_coin_peers_in_use_fn([&coin_p2p, &coin_peer_mgr, pin = coin_daemon]() {\n"
+             "            return dgb::coin::coin_peers_in_use(\n"
+             "                coin_p2p ? coin_p2p->rows() : std::vector<btc::coin::CoinPeerRow>{},\n"
+             "                coin_peer_mgr.get(), pin);",
              "else if (std::strcmp(argv[i], \"--coin-p2p-exclusive\") == 0) coin_p2p_exclusive = true;",
              "rc.get_string(\"coin_p2p.exclusive\").value_or(\"\") == \"true\") coin_p2p_exclusive = true;"})
         EXPECT_NE(s.find(line), std::string::npos) << line;

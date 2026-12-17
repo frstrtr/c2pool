@@ -19,6 +19,7 @@ interface Trend {
   c2pLuckTrendPoints(rounds: Round[] | null, minTime: number, live: Live | null, N?: number): Pt[];
   c2pLuckDisplay(luck: number): number;
   c2pLuckFromDisplay(v: number): number;
+  c2pLuckAxisTicks(dist: number): number[];
   c2pBlockPace(rows: unknown[], sym?: string): {
     rounds: Round[]; noEffort: number[]; lastMain: { ts: number } | null;
     byHash: Record<string, { height: number; tag: string; lowCoverage: boolean; offChain: boolean }>;
@@ -303,9 +304,37 @@ test('values are capped at 1000 % for the axis', () => {
   assert.equal(pts[0]!.expected, 0.0007, 'the pool behind the capped point is kept');
 });
 
-test('the luck axis: linear to 100 %, log-compressed above, and back', () => {
-  assert.deepEqual([0, 40, 100].map(v => T.c2pLuckDisplay(v)), [0, 40, 100]);
-  assert.ok(near(T.c2pLuckDisplay(200), 100 + 100 * Math.log10(2)));
-  assert.ok(near(T.c2pLuckDisplay(1000), 200));
-  for (const luck of [0, 37, 100, 116, 250, 1000]) assert.ok(near(T.c2pLuckFromDisplay(T.c2pLuckDisplay(luck)), luck), `${luck} % round-trips`);
+test('the luck axis: log2 around 100 %, and back', () => {
+  for (const [luck, v] of [[100, 100], [200, 200], [50, 0], [400, 300], [25, -100]] as const) {
+    assert.ok(near(T.c2pLuckDisplay(luck), v), `${luck} % is drawn at ${v}`);
+  }
+  // x2 and /2 are the same distance from 100 %, and the slope does not
+  // change at 100 %.
+  assert.ok(near(T.c2pLuckDisplay(200) - 100, 100 - T.c2pLuckDisplay(50)));
+  const h = 1e-6;
+  const below = (T.c2pLuckDisplay(100) - T.c2pLuckDisplay(100 - h)) / h;
+  const above = (T.c2pLuckDisplay(100 + h) - T.c2pLuckDisplay(100)) / h;
+  assert.ok(Math.abs(below / above - 1) < 1e-4, 'no bend at 100 %');
+  // Below the 10 % floor a point is drawn at the floor.
+  for (const luck of [0, 5, 9.99]) assert.ok(near(T.c2pLuckDisplay(luck), T.c2pLuckDisplay(10)), `${luck} % is drawn at 10 %`);
+  for (const luck of [10, 37, 100, 116, 250, 1000]) assert.ok(near(T.c2pLuckFromDisplay(T.c2pLuckDisplay(luck)), luck), `${luck} % round-trips`);
+});
+
+test('the luck axis ticks: centred on 100 %, at most 4 steps each side', () => {
+  const step = (t: number[]) => t[1]! - t[0]!;
+  const luck = (t: number[]) => t.map(v => Math.round(T.c2pLuckFromDisplay(v)));
+  // No line: dist 100, 50 % to 200 % in steps of 25.
+  assert.deepEqual(T.c2pLuckAxisTicks(100), [0, 25, 50, 75, 100, 125, 150, 175, 200]);
+  assert.deepEqual(luck(T.c2pLuckAxisTicks(100)), [50, 59, 71, 84, 100, 119, 141, 168, 200]);
+  assert.deepEqual(T.c2pLuckAxisTicks(11), [80, 90, 100, 110, 120]);
+  assert.deepEqual(luck(T.c2pLuckAxisTicks(60)), [59, 71, 84, 100, 119, 141, 168]);
+  // The cap (1000 %) and the floor (10 %) give dist 365: steps of 100.
+  assert.deepEqual(luck(T.c2pLuckAxisTicks(365)), [6, 13, 25, 50, 100, 200, 400, 800, 1600]);
+  for (const d of [10, 11, 22, 41, 60, 101, 110, 200, 365]) {
+    const t = T.c2pLuckAxisTicks(d);
+    assert.equal(t[0]! + t[t.length - 1]!, 200, `dist ${d}: centred on 100`);
+    assert.ok(t[0]! <= 100 - d && t[t.length - 1]! >= 100 + d, `dist ${d}: covers the range`);
+    assert.ok(t.length <= 9, `dist ${d}: at most 4 steps each side`);
+    assert.ok(t.every((v, i) => i === 0 || near(v - t[i - 1]!, step(t))), `dist ${d}: even steps`);
+  }
 });

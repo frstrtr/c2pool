@@ -598,6 +598,7 @@ add_test(NAME bip110_m3_serving_kat COMMAND bip110_m3_serving_kat)
 # single submit, and never silently drops when both arms fail.
 add_executable(bip110_broadcaster_kat
     bip110_broadcaster_kat.cpp
+    bip110_host_port_args_kat.cpp   # #965 --peer/--http/--sharechain-addnode split pins
 )
 target_compile_definitions(bip110_broadcaster_kat PRIVATE __C2POOL_COIN_BIP110__=1)
 target_link_libraries(bip110_broadcaster_kat
@@ -857,6 +858,15 @@ if(UNIX)
   add_test(NAME ltc_regtest_flag_parses
            COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/ltc_regtest_flag_parses.sh $<TARGET_FILE:c2pool-ltc>)
   set_tests_properties(ltc_regtest_flag_parses PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+# Behaviour: c2pool-bch --pool stopped by SIGTERM or SIGINT exits 0 through the
+# shutdown flush in bch::standup_pool_run (the stat log is written). Regtest,
+# loopback only; the coin peer is a closed port.
+if(UNIX)
+  add_test(NAME bch_stop_signal_flush
+           COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/bch_stop_signal_flush.sh $<TARGET_FILE:c2pool-bch>)
+  set_tests_properties(bch_stop_signal_flush PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
 endif()
 
 # ── c2pool-ltc explorer on by default; off by config or --no-explorer ──
