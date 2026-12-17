@@ -19,6 +19,7 @@
 #include "analytics_tag.hpp"       // --analytics-id: the tag in every served HTML page
 #include "config_endpoint.hpp"   // #157 Slice B: check_control_token() on the submit route
 #include "filesystem.hpp"
+#include "static_file_path.hpp"     // the one static-file resolver (web + stratum port)
 #include "p2p_message_stats.hpp"
 #include "inject_ledger_obs.hpp"   // S4: /api/tx-inject/ledger
 
@@ -1517,14 +1518,12 @@ void HttpSession::process_request()
                             }
                         }
 
-                        std::error_code fec;
-                        std::filesystem::path base = std::filesystem::weakly_canonical(dashboard_dir);
-                        std::filesystem::path requested = base / file_path.substr(1);
-                        auto resolved = std::filesystem::canonical(requested, fec);
-
-                        if (!fec && resolved.string().substr(0, base.string().size()) == base.string()
-                                 && std::filesystem::is_regular_file(resolved))
+                        // A regular file below the dashboard directory, by path
+                        // components (core/static_file_path.hpp), or a 404 below.
+                        const auto static_file = core::resolve_static_file(dashboard_dir, file_path);
+                        if (static_file)
                         {
+                            const std::filesystem::path& resolved = *static_file;
                             // MIME type detection
                             std::string ext = resolved.extension().string();
                             std::string mime = "application/octet-stream";
