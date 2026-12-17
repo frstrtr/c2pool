@@ -3722,6 +3722,14 @@ private:
     // external provider (coin-target acceptor bound to its own IWorkSource).
     std::map<std::string, WorkerInfo> effective_stratum_workers() const;
 
+    // One read of the coin-work summary (m_coin_work_fn; empty when not
+    // wired), whose network difficulty, when above 0, is stored in
+    // m_network_difficulty. /local_stats, /global_stats and /global_rate
+    // each call it once, so none reads a difficulty only another has
+    // refreshed; the first two pass the result to parent_template_height.
+    // NO LOCK MAY BE HELD: m_coin_work_fn takes its own locks.
+    CoinWorkInfo refresh_coin_work();
+
     std::map<std::string, WorkerInfo> m_stratum_workers;
     mutable std::mutex m_stratum_workers_mutex;
     std::function<std::map<std::string, WorkerInfo>()> m_stratum_workers_fn;  // external provider (coin targets)

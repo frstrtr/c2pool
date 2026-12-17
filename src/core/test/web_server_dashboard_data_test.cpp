@@ -2661,3 +2661,130 @@ TEST(ExplorerNavLink, DashboardLinksALocalOnlyExplorerForALocalVisitorOnly)
               std::string::npos) << block;
     EXPECT_NE(block.find("if (nav && explorerHref) {"), std::string::npos) << block;
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Pool-wide numbers: /global_stats needs no /local_stats poll, and the
+// /stratum_stats "pool" object says it is this node's stratum
+// ═══════════════════════════════════════════════════════════════════════════
+
+namespace {
+
+// The coin-work summary as main_dgb wires it (no WebServer template): the
+// last template served, its difficulty from the template's bits. `reads`
+// counts the reads of the summary.
+void wire_dgb_coin_work(MiningInterface& mi, std::shared_ptr<double> diff,
+                        std::shared_ptr<int> reads)
+{
+    mi.set_coin_work_fn([diff, reads]() {
+        ++*reads;
+        MiningInterface::CoinWorkInfo cw;
+        cw.valid              = true;
+        cw.height             = 22000000;
+        cw.coinbase_value_sat = 27700000000;
+        cw.network_difficulty = *diff;
+        return cw;
+    });
+}
+
+} // namespace
+
+// DGB: /global_stats network_block_difficulty and network_hashrate read 0
+// until something polled /local_stats, the only reader of the coin-work
+// summary that stored its difficulty. main_dgb wires no network-hashrate fn
+// and runs no refresh_work(): the summary of the last template served is
+// the only source (difficulty 185325.8 live, 2026-12-16).
+TEST(DashboardData, DgbGlobalStatsNetworkHashrateNeedsNoLocalStatsPoll)
+{
+    {
+        std::ifstream f(std::string(C2POOL_SRC_ROOT) + "/c2pool/main_dgb.cpp", std::ios::binary);
+        ASSERT_TRUE(f.good());
+        const std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const auto cw = src.find("mi->set_coin_work_fn(");
+        ASSERT_NE(cw, std::string::npos);
+        EXPECT_NE(src.find("info.network_difficulty = chain::target_to_difficulty(chain::bits_to_target(t->bits));", cw),
+                  std::string::npos) << "DGB's difficulty comes from its coin-work summary";
+        EXPECT_EQ(src.find("set_network_hashrate_fn("), std::string::npos)
+            << "DGB's network_hashrate is the difficulty-based one";
+    }
+
+    constexpr double kDiff = 185325.8;
+    constexpr double kTwo32 = 4294967296.0;
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::DIGIBYTE);
+    auto diff = std::make_shared<double>(kDiff);
+    auto reads = std::make_shared<int>(0);
+    wire_dgb_coin_work(mi, diff, reads);
+
+    // The first request is /global_stats: nothing polled /local_stats.
+    auto gs = mi.rest_global_stats();
+    EXPECT_DOUBLE_EQ(gs["network_block_difficulty"].get<double>(), kDiff);
+    EXPECT_GT(gs["network_hashrate"].get<double>(), 0.0)
+        << "network_hashrate read 0 until /local_stats was polled";
+    EXPECT_DOUBLE_EQ(gs["network_hashrate"].get<double>(), kDiff * kTwo32 / 75.0)
+        << "DGB: one block of the algorithm per 75 s";
+    EXPECT_EQ(*reads, 1)
+        << "/global_stats reads the coin-work summary once; its parent template height reuses it";
+    EXPECT_EQ(gs["network_height"], 22000000);
+    EXPECT_DOUBLE_EQ(mi.rest_p2pool_global_stats()["network_hashrate"].get<double>(),
+                     kDiff * kTwo32 / 75.0);
+
+    // The difficulty moves: /global_stats follows it on its own.
+    *diff = 2.0 * kDiff;
+    *reads = 0;
+    gs = mi.rest_global_stats();
+    EXPECT_DOUBLE_EQ(gs["network_block_difficulty"].get<double>(), 2.0 * kDiff);
+    EXPECT_EQ(*reads, 1);
+
+    // /local_stats still stores it, with one read of its own.
+    *diff = 3.0 * kDiff;
+    *reads = 0;
+    (void)mi.rest_local_stats();
+    EXPECT_EQ(*reads, 1) << "/local_stats reads the coin-work summary once";
+    EXPECT_DOUBLE_EQ(mi.get_network_difficulty(), 3.0 * kDiff);
+
+    // A summary without a difficulty keeps the last one.
+    *diff = 0.0;
+    gs = mi.rest_global_stats();
+    EXPECT_DOUBLE_EQ(gs["network_block_difficulty"].get<double>(), 3.0 * kDiff);
+}
+
+// /global_rate: the same difficulty-based rate, with no /local_stats poll
+// before it, and one read of the summary per request.
+TEST(DashboardData, DgbGlobalRateNeedsNoLocalStatsPoll)
+{
+    constexpr double kDiff = 185325.8;
+    constexpr double kTwo32 = 4294967296.0;
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::DIGIBYTE);
+    auto diff = std::make_shared<double>(kDiff);
+    auto reads = std::make_shared<int>(0);
+    wire_dgb_coin_work(mi, diff, reads);
+
+    // The first request is /global_rate.
+    EXPECT_DOUBLE_EQ(mi.rest_global_rate().get<double>(), kDiff * kTwo32 / 75.0)
+        << "/global_rate read 0 until /local_stats was polled";
+    EXPECT_EQ(*reads, 1) << "/global_rate reads the coin-work summary once";
+
+    *diff = 2.0 * kDiff;
+    *reads = 0;
+    EXPECT_DOUBLE_EQ(mi.rest_global_rate().get<double>(), 2.0 * kDiff * kTwo32 / 75.0);
+    EXPECT_EQ(*reads, 1);
+}
+
+// /stratum_stats "pool" is this node's stratum sessions only; trackers read
+// its hashrate/workers as the pool's. It says so in "scope"; the name stays.
+TEST(DashboardData, StratumStatsPoolObjectIsScopedToThisNode)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::LITECOIN);
+    mi.set_pool_hashrate_fn([] { return 86.6e9; });   // the sharechain's rate
+    const auto ss = mi.rest_stratum_stats(/*reveal_ips=*/false);
+    ASSERT_TRUE(ss.contains("pool")) << ss.dump();
+    ASSERT_TRUE(ss["pool"].contains("scope")) << ss["pool"].dump();
+    EXPECT_EQ(ss["pool"]["scope"].get<std::string>(), "node");
+    for (const char* key : {"connections", "workers", "hashrate", "total_accepted", "uptime"})
+        EXPECT_TRUE(ss["pool"].contains(key)) << key;
+    // No session on this node: its stratum rate is 0 while the pool hashes.
+    EXPECT_DOUBLE_EQ(ss["pool"]["hashrate"].get<double>(), 0.0);
+    EXPECT_DOUBLE_EQ(mi.rest_global_stats()["pool_hash_rate"].get<double>(), 86.6e9);
+}

@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -197,5 +198,47 @@ TEST(LocalStatsPoolSiteFields, ExistingKeysAndValuesAreUnchanged)
     for (auto it = golden.begin(); it != golden.end(); ++it) {
         ASSERT_TRUE(j.contains(it.key())) << it.key();
         EXPECT_EQ(j[it.key()], it.value()) << it.key();
+    }
+}
+
+// /global_stats network_height is /local_stats network_height: the height
+// of the block the parent chain's template builds (the WebServer template's,
+// else the coin-work summary's), null when not known. current_height stays
+// the sharechain's.
+TEST(LocalStatsPoolSiteFields, GlobalStatsServesTheSameNetworkHeight)
+{
+    {
+        MiningInterface mi(false, nullptr, Blockchain::LITECOIN);
+        const json g = mi.rest_global_stats();
+        ASSERT_TRUE(g.contains("network_height")) << g.dump();
+        EXPECT_TRUE(g["network_height"].is_null()) << "no template, no coin-work summary";
+        EXPECT_EQ(g["network_height"], mi.rest_local_stats()["network_height"]);
+    }
+    {
+        LtcNode node;
+        MiningInterface mi(false, nullptr, Blockchain::LITECOIN);
+        mi.set_coin_node(&node);
+        mi.refresh_work();
+        const json g = mi.rest_global_stats();
+        EXPECT_EQ(g["network_height"], 100) << "the WebServer template's height";
+        EXPECT_EQ(g["network_height"], mi.rest_local_stats()["network_height"]);
+    }
+    {
+        MiningInterface feed(false, nullptr, Blockchain::DASH);
+        auto valid = std::make_shared<bool>(true);
+        feed.set_coin_work_fn([valid] {
+            MiningInterface::CoinWorkInfo w;
+            w.valid = *valid;
+            w.network_difficulty = 28231.0;
+            w.height = 2200000;
+            return w;
+        });
+        feed.set_sharechain_stats_fn([] { return json{{"chain_height", 8940}}; });
+        const json g = feed.rest_global_stats();
+        EXPECT_EQ(g["network_height"], 2200000) << "a coin target's own work pipeline";
+        EXPECT_EQ(g["network_height"], feed.rest_local_stats()["network_height"]);
+        EXPECT_EQ(g["current_height"], 8940) << "the sharechain's height";
+        *valid = false;
+        EXPECT_TRUE(feed.rest_global_stats()["network_height"].is_null()) << "no valid summary";
     }
 }

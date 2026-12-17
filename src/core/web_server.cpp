@@ -3699,6 +3699,9 @@ nlohmann::json MiningInterface::rest_global_rate()
         const double hr = m_network_hashrate_fn();
         if (hr > 0) return hr;   // the coin's chain-work estimate (DASH)
     }
+    // The difficulty of a coin that only the coin-work summary carries (DGB)
+    // read 0 here until /local_stats was polled.
+    refresh_coin_work();
     double net_diff = m_network_difficulty.load(std::memory_order_relaxed);
     if (net_diff > 0) {
         // network_hashrate = net_difficulty * 2^32 / block_period, at THIS
@@ -4537,7 +4540,9 @@ nlohmann::json MiningInterface::rest_stratum_stats(bool reveal_ips)
             workers_json[worker_key]["payout_warning"] = w.payout_warning;
     }
 
-    // Pool-level stats (stratum.html reads data.pool.*)
+    // Pool-level stats (stratum.html reads data.pool.*). The object is THIS
+    // node's stratum only, as "scope" states; the name "pool" stays for
+    // the readers that use it. Pool-wide numbers: /global_stats.
     auto uptime = std::chrono::duration_cast<std::chrono::seconds>(
         now_steady - m_stratum_start_time).count();
     double total_shares = static_cast<double>(total_accepted + total_rejected + total_stale);
@@ -4548,6 +4553,7 @@ nlohmann::json MiningInterface::rest_stratum_stats(bool reveal_ips)
         ip_workers_json[ip] = static_cast<int>(wset.size());
 
     result["pool"] = {
+        {"scope", "node"},
         {"connections", static_cast<int>(workers.size())},
         {"connections_active", static_cast<int>(workers.size()) - connections_silent},
         {"connections_silent", connections_silent},
@@ -4710,7 +4716,11 @@ nlohmann::json MiningInterface::rest_global_stats()
         if (hr > 0) pool_rate = hr;
     }
     
-    // Network difficulty and hashrate
+    // Network difficulty and hashrate. A coin whose difficulty only the
+    // coin-work summary carries (DGB) read 0 here until /local_stats was
+    // polled; the summary is read here too, once: the parent template
+    // height below reuses it.
+    const CoinWorkInfo coin_work = refresh_coin_work();
     double net_diff = m_network_difficulty.load(std::memory_order_relaxed);
     double net_hashrate = 0.0;
     if (net_diff > 0) {
@@ -4791,8 +4801,15 @@ nlohmann::json MiningInterface::rest_global_stats()
     // (last_parent_block_locked; /local_stats last_block_found is the same
     // row).
     {
-        // Read before m_blocks_mutex: m_coin_work_fn takes its own locks.
-        const uint64_t parent_height = parent_template_height();
+        // Read before m_blocks_mutex (it takes m_work_mutex); the coin-work
+        // summary read above is reused, not asked again.
+        const uint64_t parent_height = parent_template_height(&coin_work);
+        // network_height: the height of the block the parent chain's
+        // template builds, the /local_stats network_height; null when
+        // not known. current_height above is the sharechain's.
+        result["network_height"] = parent_height
+            ? nlohmann::json(static_cast<int64_t>(parent_height))
+            : nlohmann::json(nullptr);
         std::lock_guard<std::mutex> lock(m_blocks_mutex);
         const LastParentBlock last = last_parent_block_locked(parent_height);
         result["last_block"] = last.height;
@@ -7982,12 +7999,9 @@ nlohmann::json MiningInterface::rest_local_stats()
     // Live coin-template summary for coin targets (c2pool-dash) that drive
     // their own work pipeline and leave WebServer's m_cached_template empty.
     // Display only; NEVER drives coinbase or consensus. Also refreshes the
-    // network-difficulty cache so /global_stats + attempts_to_block read the
-    // real value on the DASH path (where refresh_work() never runs).
-    CoinWorkInfo coin_work;
-    if (m_coin_work_fn) coin_work = m_coin_work_fn();
-    if (coin_work.valid && coin_work.network_difficulty > 0.0)
-        m_network_difficulty.store(coin_work.network_difficulty, std::memory_order_relaxed);
+    // network-difficulty cache so attempts_to_block reads the real value on
+    // the DASH path (where refresh_work() never runs).
+    const CoinWorkInfo coin_work = refresh_coin_work();
 
     // block_value in coins (not satoshis)
     double block_value = 0.0;
@@ -13040,6 +13054,15 @@ std::map<std::string, MiningInterface::WorkerInfo> MiningInterface::effective_st
     if (m_stratum_workers_fn)
         return m_stratum_workers_fn();
     return {};
+}
+
+MiningInterface::CoinWorkInfo MiningInterface::refresh_coin_work()
+{
+    CoinWorkInfo coin_work;
+    if (m_coin_work_fn) coin_work = m_coin_work_fn();
+    if (coin_work.valid && coin_work.network_difficulty > 0.0)
+        m_network_difficulty.store(coin_work.network_difficulty, std::memory_order_relaxed);
+    return coin_work;
 }
 
 MiningInterface::WorkerLiveness MiningInterface::classify_worker_liveness(
