@@ -45,7 +45,11 @@
 //   SD12 the login deadline stands down at the intake stop (test clock): a
 //        connection accepted before it with its login unread is neither
 //        banned nor counted as a login timeout; the listener's stop closes it
-// (The verification times, bounds and waits in SD9-SD12 are test inputs.)
+//   SD13 the peer-gone close at the intake stop: a connection whose peer
+//        goes (its connection reset) is closed by the listener, no ban
+//   SD14 stop_intake's wait: it does not return while the loop is held in a
+//        pass that began before it, and returns after the loop's next pass
+// (The verification times, bounds and waits in SD9-SD14 are test inputs.)
 // Nonzero exit on any failure.
 // ===========================================================================
 #include <arpa/inet.h>
@@ -57,7 +61,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
@@ -605,6 +611,87 @@ int main() {
               closed_by_stop && s2.login_timeouts == 0 && s2.bans == 0);
         if (silent >= 0) ::close(silent);
         if (miner >= 0) ::close(miner);
+    }
+
+    // ── SD13 the peer-gone close at the intake stop ─────────────────────────
+    {
+        Rig R(opts());
+        check("SD13 listener up", R.up());
+        int fa = -1;
+        const std::string jid = R.login(fa, "127.0.0.66", "");
+        R.L.stop_intake();
+        if (fa >= 0) {   // the peer goes: its connection is reset
+            linger lg{};
+            lg.l_onoff = 1;    // test input: linger on with a zero time, so the close resets the connection
+            lg.l_linger = 0;
+            (void)::setsockopt(fa, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+            ::close(fa);
+        }
+        bool closed = false;
+        for (int i = 0; i < 300 && !closed; ++i) {   // test input: up to 300 waits of 10 ms
+            closed = R.L.stats().closed == 1;
+            if (!closed) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        bool peer_gone = false;
+        for (const std::string& l : R.L.drain_log())
+            if (l.find("peer gone (intake stopped)") != std::string::npos) peer_gone = true;
+        const auto s = R.L.stats();
+        check("SD13 a connection whose peer goes after the intake stop is closed by the listener as peer gone (no ban)",
+              !jid.empty() && closed && peer_gone && s.active == 0 && s.bans == 0,
+              "closed=" + std::to_string(s.closed) + " active=" + std::to_string(s.active) + " bans=" +
+                  std::to_string(s.bans));
+        R.L.stop();
+    }
+
+    // ── SD14 stop_intake waits for the loop's pass that sees it ─────────────
+    {
+        std::mutex hm;
+        std::condition_variable hcv;
+        bool hold = false, held = false;   // guarded by hm
+        Rig R(opts());
+        R.L.set_template_hook([&](const strat::TemplateJob&) {   // while armed, holds the loop inside its pass
+            std::unique_lock<std::mutex> lk(hm);
+            if (!hold) return;
+            held = true;
+            hcv.notify_all();
+            hcv.wait(lk, [&] { return !hold; });
+        });
+        check("SD14 listener up", R.up());
+        {
+            std::lock_guard<std::mutex> lk(hm);
+            hold = true;
+        }
+        R.L.notify_new_template();   // the next pass runs the hook and is held in it
+        bool was_held = false;
+        {
+            std::unique_lock<std::mutex> lk(hm);
+            was_held = hcv.wait_for(lk, std::chrono::milliseconds(3000), [&] { return held; });   // test input: 3000 ms
+        }
+        std::atomic<bool> returned{false};
+        std::thread t([&] {
+            R.L.stop_intake();
+            returned = true;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));   // test input: the loop held 200 ms
+        const bool waited = !returned.load();
+        {
+            std::lock_guard<std::mutex> lk(hm);
+            hold = false;
+        }
+        hcv.notify_all();
+        bool done = false;
+        for (int i = 0; i < 300 && !done; ++i) {   // test input: up to 300 waits of 10 ms
+            done = returned.load();
+            if (!done) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (!done) R.L.request_stop();   // the loop's end releases a stop_intake still waiting
+        t.join();
+        check("SD14 stop_intake does not return while the loop is held in a pass that began before it, and returns "
+              "once the loop's next pass has seen it",
+              was_held && waited && done && R.L.intake_stopped(),
+              std::string("held=") + (was_held ? "1" : "0") + " waited=" + (waited ? "1" : "0") + " returned=" +
+                  (done ? "1" : "0"));
+        R.L.stop();
     }
 
     std::printf("== v37_xmr_stratum_dos_kat: %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);
