@@ -2009,6 +2009,33 @@ TEST(DashboardMergedGating, MinersTableMergedPayoutColumnIsGated) {
            "class; every miner row shows '0.0000 DOGE' on a standalone coin.";
 }
 
+// dashboard.html: #node_role_note carries no text in the static page. The
+// page script sets its text only for the node role it shows (relay, or a
+// mining node with no work), so a reader of the plain page sees no role note.
+TEST(WebStaticDashboard, NodeRoleNoteHasNoStaticText) {
+    const auto html = read_web_static("dashboard.html");
+    bool declared = false;
+    for (const auto& line : lines_of(html)) {
+        const auto at = line.find("id=\"node_role_note\"");
+        if (at == std::string::npos) continue;
+        declared = true;
+        const auto open_end = line.find('>', at);
+        ASSERT_NE(open_end, std::string::npos) << line;
+        EXPECT_EQ(line.compare(open_end + 1, 6, "</div>"), 0)
+            << "#node_role_note has static text:\n" << line;
+        EXPECT_NE(line.find("display: none"), std::string::npos) << line;
+    }
+    EXPECT_TRUE(declared) << "#node_role_note not found; re-point this KAT.";
+    // Both texts are still set by the page script, each once.
+    for (const char* text : {"Relay node: no Stratum acceptor runs here",
+                             "Relay node: no coin daemon or embedded template source"}) {
+        const auto first = html.find(text);
+        EXPECT_NE(first, std::string::npos) << text;
+        EXPECT_EQ(html.find(text, first + 1), std::string::npos) << text;
+    }
+    EXPECT_NE(html.find("var _relayNode = local_stats.node_role === 'relay';"), std::string::npos);
+}
+
 // miners.html: the "Merged Mining Blocks" section must be hidden by default
 // and revealed only when currency_info advertises a merged child. Both failure
 // directions: standalone stays hidden, merged parent still shows it.

@@ -138,6 +138,8 @@ Bitcoin wiki: <https://en.bitcoin.it/wiki/P2Pool>
 
 Original forum thread: <https://bitcointalk.org/index.php?topic=18313>
 
+c2pool announcement thread on Bitcointalk: <https://bitcointalk.org/index.php?topic=5601060.0>
+
 The Python p2pool implementations ([p2pool-dash](https://github.com/frstrtr/p2pool-dash), [p2pool-merged-v36](https://github.com/frstrtr/p2pool-merged-v36)) are no longer maintained. All updates, including security fixes and Dash Core 24 support, ship only in c2pool.
 
 ## Supported chains
@@ -343,6 +345,12 @@ Full step-by-step guides: [Linux](doc/build-unix.md) | [macOS](doc/build-macos.m
 Common operator questions (merged coins, payouts, dashboard): [docs/FAQ.md](docs/FAQ.md)
 
 ---
+
+## Dashboard
+
+![DASH pool dashboard, 2026-12-14](doc/images/dashboard-dash-20261214.png)
+
+DASH node dashboard, 2026-12-14: pool-wide 51.84 TH/s and 1-day pool luck 221% (95% interval 140–331%, 23 blocks); the chart notes that blocks came faster than the reported hashrate predicts.
 
 ## Daemonless Dash
 
@@ -907,6 +915,44 @@ Not checked:
 - Headers below the checkpoint.
 - MWEB kernels, range proofs and signatures. The vendored `secp256k1-zkp` is not linked into the node.
 - With the default LTC view, coins it does not hold: transactions spending them stay out of templates.
+
+### MWEB on the dashboard, MWEB checks, and DOGE payouts per LTC address type
+
+This section builds on [What the embedded LTC and DOGE nodes check](#what-the-embedded-ltc-and-doge-nodes-check). Every `path:line` reference is to commit `1f9e0fce`.
+
+**What "MWEB active" means.** The LTC row of the dashboard's node card shows "MWEB active" when the node's current work template names the `mweb` rule (`web-static/dashboard.html:4261-4265`, `src/c2pool/ltc/mweb_topology_state.hpp:25`). The template names that rule once the node has taken MWEB state from any block, or when the next height is at or above the chain's MWEB activation height (`src/impl/ltc/coin/template_builder.hpp:671-672`, `:732-734`). The label says that the blocks the node builds follow Litecoin's MWEB layout: a HogEx as the last transaction and an `mw::Block`. It does not say that the node verifies MWEB data, and it does not say that its blocks carry MWEB transactions. "MWEB degraded" means the node serves work without MWEB state for the tip (`web-static/dashboard.html:4262-4263`).
+
+**Are MWEB transactions selected into templates?**
+
+- Default (`--ltc-mweb-ext none`): no. The mempool refuses every transaction with an MWEB part (peg-in, peg-out, MWEB-to-MWEB, or mixed) and every peg-in output without its kernel (`src/impl/ltc/coin/mempool.hpp:845-869`), so none can be selected. The template carries c2pool's own HogEx and an empty `mw::Block` (`src/impl/ltc/coin/template_builder.hpp:692-713`). The template check refuses a block transaction that carries MWEB data (`src/core/coin/template_txs_check.hpp:14`, `src/impl/ltc/coin/template_builder.hpp:758`).
+- With `--ltc-mweb-ext litecoind`: yes, as the local litecoind selected them. The template carries litecoind's `mw::Block` (its MWEB-to-MWEB transactions, peg-in kernels and peg-outs), litecoind's HogEx, and the canonical peg-in transactions with their in-template ancestors (`src/impl/ltc/coin/template_builder.hpp:572-580`, `:675-689`). The node checks that the extension fits its own MWEB state and its UTXO view (`src/impl/ltc/coin/mweb_ext_import.hpp:21-46`, called at `src/impl/ltc/coin/template_builder.hpp:470`). It leaves the body's signatures, range proofs and sums, the new roots, the kernel fees, and the imported transactions' scripts to litecoind (`src/impl/ltc/coin/mweb_ext_import.hpp:50-54`). When a check fails, the template falls back to the empty body (`src/impl/ltc/coin/template_builder.hpp:786-802`).
+
+**What is checked and what is not.** "Mempool candidate" is a transaction on its way into a template. "Received block" is a block body from the coin's P2P network. "MWEB data" is the MWEB part of an LTC transaction or block. DOGE has no MWEB.
+
+| Check | Mempool candidate (LTC and DOGE) | Received block | MWEB data |
+|-------|----------------------------------|----------------|-----------|
+| Transaction structure | Checked: Core `CheckTransaction` (`src/impl/ltc/coin/mempool.hpp:819`); weight (`:830`); a loose HogEx is refused (`:836`) | Not checked per transaction. The coinbase must be first and the only one (`src/impl/ltc/coin/compact_blocks.hpp:536-545`) | Mempool: the MWEB part is parsed, then the transaction is refused (`src/impl/ltc/coin/mempool.hpp:845-866`). Block: a canonical transaction that carries MWEB data stops the MWEB state from being taken (`src/impl/ltc/coin/mweb_builder.hpp:232-236`) |
+| Merkle root | Not applicable | Checked, mutated trees included: LTC (`src/impl/ltc/coin/p2p_node.hpp:846`, `src/impl/ltc/coin/compact_blocks.hpp:547`), compact blocks (`:636`, `:678`), DOGE (`src/impl/doge/coin/body_gate.hpp:21`, used at `src/c2pool/main_ltc.cpp:10157`) | The HogEx must commit to the blake3 hash of the MWEB header (`src/impl/ltc/coin/mweb_builder.hpp:489-491`) |
+| Witness data | DOGE: refused (`src/impl/ltc/coin/mempool.hpp:838`) | DOGE: a body with witness data is refused (`src/impl/doge/coin/body_gate.hpp:23-25`). LTC witness commitment: no check found in source | Not applicable |
+| Finality and relative lock-times | Checked for the next block: `IsFinalTx` (`src/impl/ltc/coin/mempool.hpp:874`), BIP68 on LTC (`:895`), again at selection (`:1885`) | No check found in source | MWEB kernel lock heights: not checked; every MWEB transaction is refused first (`src/impl/ltc/coin/mempool.hpp:180-181`) |
+| Inputs exist and are unspent | Checked against the UTXO view or an in-pool parent (`src/impl/ltc/coin/mempool.hpp:2380-2407`); orphans wait (`:909`); a HogEx output 0 spend is refused (`:884`) | Full UTXO set (DOGE default, LTC with `--ltc-utxo-full`): every input must be in the set or earlier in the block, and spent once (`src/core/coin/utxo_view_cache.hpp:284`, `src/core/coin/utxo_lane.hpp:1258`). Default LTC partial view: a missing input is recorded as unknown (`src/core/coin/utxo_view_cache.hpp:273-275`) | MWEB inputs: not checked. The node has no MWEB UTXO set (`src/impl/ltc/coin/mweb_ext_import.hpp:50-54`) |
+| Amounts, maturity, fees | Checked: coinbase maturity, money range, outputs not above inputs (`src/impl/ltc/coin/mempool.hpp:2389-2418`) | Not checked: the strict connect checks only that inputs exist (`src/core/coin/utxo_view_cache.hpp:273-283`). Coinbase amount: no check found in source | Range proofs and commitment sums: not checked. The vendored `secp256k1-zkp` builds as `EXCLUDE_FROM_ALL` (`src/impl/ltc/third_party/secp256k1-zkp/CMakeLists.txt:46`) and only its test links it (`src/impl/ltc/test/CMakeLists.txt:883-885`). The node links the plain libsecp256k1 (`src/impl/ltc/CMakeLists.txt:14`). With `--ltc-mweb-ext litecoind`: peg-in, peg-out, HogAddr and HogEx fee values are checked against the body (`src/impl/ltc/coin/mweb_ext_import.hpp:31-38`) |
+| Scripts and signatures | Checked: every input against the vendored Core interpreter under the next block's flags (`src/impl/ltc/coin/mempool.hpp:3192`); selection takes only passed transactions (`:1864`) | Not checked: the body goes from the Merkle check (`src/impl/ltc/coin/p2p_node.hpp:846`) to the UTXO connect (`src/core/coin/utxo_lane.hpp:1244-1270`) with no script call | Kernel signatures: not checked (same build facts as the row above). With `--ltc-mweb-ext litecoind`, the imported peg-in transactions' scripts are not checked either (`src/impl/ltc/coin/mweb_ext_import.hpp:50-54`) |
+| Sigops and weight | Checked per transaction (`src/impl/ltc/coin/mempool.hpp:922`) and against the block budget at selection (`:1943`, `:1950`) | Block weight and block sigops: no check found in source | Not applicable |
+| Relay | A transaction joins a template only when its announcers qualify (`src/impl/ltc/coin/mempool.hpp:1849`) | Not applicable | Not applicable |
+| HogEx and MWEB header | Not applicable | Only when the node takes MWEB state from a best-chain block (`src/impl/ltc/coin/mweb_builder.hpp:515`, called for example at `src/c2pool/main_ltc.cpp:5212-5213`): the last transaction is the only HogEx (`src/impl/ltc/coin/mweb_builder.hpp:524`), the MWEB header height is the block height (`:492`), the `mw::Block` parses to its last byte and its header kernel count matches the body (`:297-308`). A block that fails is still used for the UTXO set; the node takes no MWEB state from it | Kernels, outputs and the output and kernel MMR roots of a received block: not checked. The empty body the node builds carries the previous header's roots forward (`src/impl/ltc/coin/mweb_builder.hpp:338-350`) |
+
+**DOGE payout per LTC address type** (`c2pool-ltc`, sharechain mode; `--solo` and `--custodial` are refused at startup, `src/c2pool/main_ltc.cpp:2734-2739`). The login is `LTC_ADDRESS.worker`, and DOGE is derived from it automatically. Rules in prose: [Who is paid on a merged chain](#who-is-paid-on-a-merged-chain-c2pool-ltc-sharechain-mode).
+
+| LTC login | Accepted | DOGE output | Spendable on DOGE | Code |
+|-----------|----------|-------------|-------------------|------|
+| P2PKH (`L...`) | Yes | P2PKH (`D...`) of the same hash160 | Yes, by the same key | `src/core/merged_chain_addr.hpp:307-316`, `src/core/address_utils.cpp:186-200` |
+| P2WPKH (`ltc1q...`, 20-byte program) | Yes | P2PKH (`D...`) of the 20-byte program | Yes, by the same key | `src/core/address_utils.cpp:104-111`, `src/core/merged_chain_addr.hpp:309`, `src/core/address_utils.cpp:186-200` |
+| P2SH (`M...`, or legacy `3...`) | Yes, with the worker note "P2SH address: if segwit-wrapped, give a DOGE address" | P2SH of the same hash160 | Yes for a legacy P2SH (multisig) whose redeem script is valid on DOGE | `src/core/address_utils.cpp:162-166`, `src/core/merged_chain_addr.hpp:318-325`, `src/core/stratum_server.cpp:2112-2113` |
+| P2SH-wrapped segwit (`M...`) | Yes. The code cannot tell it from plain P2SH and gives the same note | P2SH of the same hash160 | No: DOGE has no segwit, so anyone who knows the redeem script can spend the output, and the redeem script is public once the address is spent from on LTC | `src/core/merged_chain_addr.hpp:301-306`, `:318-325` |
+| P2WSH (`ltc1q...`, 32-byte program), without a DOGE address in the login | Yes, but a share cannot carry it | None for the miner. The work is redistributed by `--redistribute` (default `split`: half to the node owner, half to the donation, on LTC and DOGE) | The miner is paid nothing on either chain | `src/core/address_utils.cpp:113-117`, `src/core/merged_chain_addr.hpp:334-340`, `src/core/stratum_server.cpp:2108-2111`, `src/core/web_server.cpp:653-667`, `src/core/author_fee.hpp:39` |
+| P2TR (`ltc1p...`), without a DOGE address in the login | Yes, but a share cannot carry it | Same as P2WSH | Same as P2WSH | `src/core/segwit_login.hpp:43-46`, `src/core/address_utils.cpp:118-122`; rest as P2WSH |
+| Explicit `LTC_ADDRESS,DOGE_ADDRESS` (also `\|`, `;`, space, or `LTC_ADDRESS/98:DOGE_ADDRESS`) | Yes | The named DOGE address: `D...` as P2PKH, `9...`/`A...` as P2SH. With a P2WSH or P2TR LTC address, the LTC payout also goes to the DOGE address's key | Yes: the miner's own DOGE address | `src/core/stratum_username.hpp:107-114`, `src/core/merged_chain_addr.hpp:227-232`, `:361-386` |
 
 ### Payout model by mode
 
