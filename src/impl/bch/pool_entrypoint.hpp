@@ -385,6 +385,8 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     // work_source.cpp), so a foreign-coin --node-owner-address CANNOT misdirect a
     // substituted share — the fee is DISABLED rather than paid to a wrong-coin
     // script. Default (fee 0 / no owner) leaves the coinbase byte-identical.
+    // armed_node_owner_fee: the fee armed here (0 when not), for the dashboard.
+    double armed_node_owner_fee = 0.0;
     if (node_owner_fee > 0.0 && !node_owner_address.empty()) {
         std::vector<unsigned char> owner_script;
         auto owner_match = core::classify_address_for_coin(
@@ -393,6 +395,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             owner_script = core::address_to_script(node_owner_address);  // CashAddr decoder
         if (owner_match != core::AddressCoinMatch::Foreign && !owner_script.empty()) {
             work_source->set_node_owner_fee(node_owner_fee, std::move(owner_script));
+            armed_node_owner_fee = node_owner_fee;
             std::cout << "[BCH-POOL] node-owner fee ARMED: " << node_owner_fee
                       << "% -> " << node_owner_address << std::endl;
         } else {
@@ -1092,6 +1095,10 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         mi->set_dashboard_always_ready(true);
         web_server->set_dashboard_dir("web-static");
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
+        // Fees for /local_stats and /fee: the node-owner fee armed above, and
+        // the --give-author donation the shares carry (donation_u16).
+        mi->set_pool_fee_percent(armed_node_owner_fee);
+        mi->set_author_fee_percent(dev_donation);
 
         // D-BCH dashboard feeds (integrator 2026-08-03): wire the live BCH
         // data sources into the MiningInterface the H-STATS.944 seam already
