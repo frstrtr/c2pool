@@ -4786,19 +4786,18 @@ nlohmann::json MiningInterface::rest_global_stats()
     // last_block: was a hardcoded 0 since the field's introduction — never
     // set on any chain (both production nodes showed 0 with 100+ ledger rows).
     // Sourced from the found-block ledger (persistent, so a restart does not
-    // zero it): the newest row for THIS node's primary chain.
+    // zero it): the newest parent-chain block that /recent_blocks lists as
+    // main_chain, at or below the height the template builds
+    // (last_parent_block_locked; /local_stats last_block_found is the same
+    // row).
     {
-        uint64_t last_h = 0, last_ts = 0;
+        // Read before m_blocks_mutex: m_coin_work_fn takes its own locks.
+        const uint64_t parent_height = parent_template_height();
         std::lock_guard<std::mutex> lock(m_blocks_mutex);
-        for (const auto& b : m_found_blocks) {
-            // Same rule as /recent_blocks (the testnet "tLTC" label is this
-            // chain too; the plain symbol compare dropped every testnet row).
-            if (!is_primary_found_block(b)) continue;
-            if (b.height > last_h) { last_h = b.height; last_ts = b.ts; }
-        }
-        result["last_block"] = last_h;
+        const LastParentBlock last = last_parent_block_locked(parent_height);
+        result["last_block"] = last.height;
         result["last_block_ts"] =
-            last_ts ? nlohmann::json(last_ts) : nlohmann::json(nullptr);
+            last.ts ? nlohmann::json(last.ts) : nlohmann::json(nullptr);
     }
 
     // #921: additive V36 crossing summary (see v36_crossing_summary). Reuses the
@@ -5872,6 +5871,50 @@ bool MiningInterface::found_block_luck_main_chain(const FoundBlock& b)
     // says otherwise (not_on_chain: verify_found_block's evidence). A row
     // that is pending only because nobody can judge it stays.
     return !(b.status == BlockStatus::pending && b.not_on_chain);
+}
+
+uint64_t MiningInterface::parent_template_height(const CoinWorkInfo* coin_work)
+{
+    // NO LOCK HELD: m_work_mutex is taken here, m_coin_work_fn takes its own.
+    {
+        std::lock_guard<std::mutex> lock(m_work_mutex);
+        if (!m_cached_template.is_null() && m_cached_template.contains("height")
+            && m_cached_template["height"].is_number_integer()) {
+            const int64_t h = m_cached_template["height"].get<int64_t>();
+            if (h > 0)
+                return static_cast<uint64_t>(h);
+        }
+    }
+    // Coin targets that drive their own work pipeline leave the template
+    // empty: their coin-work summary knows the height.
+    CoinWorkInfo cw;
+    if (coin_work)
+        cw = *coin_work;
+    else if (m_coin_work_fn)
+        cw = m_coin_work_fn();
+    return cw.valid ? cw.height : 0;
+}
+
+MiningInterface::LastParentBlock
+MiningInterface::last_parent_block_locked(uint64_t parent_height) const
+{
+    // CALLER HOLDS m_blocks_mutex.
+    LastParentBlock last;
+    for (const auto& b : m_found_blocks) {
+        // The node's own chain (the testnet "tLTC" label is this chain too),
+        // and a row /recent_blocks lists as main_chain.
+        if (!is_primary_found_block(b) || !found_block_luck_main_chain(b))
+            continue;
+        // A known height, at or below the one the template builds: a block
+        // just found has the template's height until the template moves.
+        if (b.height == 0 || (parent_height != 0 && b.height > parent_height))
+            continue;
+        if (b.height > last.height) {
+            last.height = b.height;
+            last.ts = b.ts;
+        }
+    }
+    return last;
 }
 
 MiningInterface::RateAtFind MiningInterface::rate_at_find_locked(const FoundBlock& b) const
@@ -8491,38 +8534,29 @@ nlohmann::json MiningInterface::rest_local_stats()
     //                        (getblocktemplate "height"); null without one.
     //   payment_scheme       set_payment_scheme ("PPLNS" unless the node
     //                        pays one address: "SOLO").
-    //   last_block_found     ts of the newest CONFIRMED found block of this
-    //                        node's primary chain in the found-block ledger
-    //                        (pending, orphaned and stale rows skipped); null
-    //                        if none.
+    //   last_block_found     ts of /global_stats last_block: the newest
+    //                        parent-chain block that /recent_blocks lists as
+    //                        main_chain, at or below network_height
+    //                        (last_parent_block_locked); null if none.
     //   miner_count          distinct miner addresses among the connected
     //                        stratum workers (a rig suffix is not a miner).
     //   min_payout_threshold the smallest payout, in coins
     //                        (set_min_payout_threshold_sat); null when unset.
     {
-        nlohmann::json network_height = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(m_work_mutex);
-            if (!m_cached_template.is_null() && m_cached_template.contains("height")
-                && m_cached_template["height"].is_number_integer())
-                network_height = m_cached_template["height"].get<int64_t>();
-        }
-        if (network_height.is_null() && coin_work.valid && coin_work.height > 0)
-            network_height = static_cast<int64_t>(coin_work.height);
-        result["network_height"] = std::move(network_height);
+        // Read before m_blocks_mutex below (the coin-work summary read above
+        // is reused, not asked again).
+        const uint64_t parent_height = parent_template_height(&coin_work);
+        result["network_height"] = parent_height
+            ? nlohmann::json(static_cast<int64_t>(parent_height))
+            : nlohmann::json(nullptr);
         {
             std::lock_guard<std::mutex> lk(m_local_stats_meta_mutex);
             result["payment_scheme"] = m_payment_scheme;
         }
         {
-            uint64_t last_ts = 0;
             std::lock_guard<std::mutex> lock(m_blocks_mutex);
-            for (const auto& b : m_found_blocks) {
-                if (b.status != BlockStatus::confirmed || !is_primary_found_block(b))
-                    continue;
-                if (b.ts > last_ts) last_ts = b.ts;
-            }
-            result["last_block_found"] = last_ts ? nlohmann::json(last_ts) : nlohmann::json(nullptr);
+            const LastParentBlock last = last_parent_block_locked(parent_height);
+            result["last_block_found"] = last.ts ? nlohmann::json(last.ts) : nlohmann::json(nullptr);
         }
         {
             std::set<std::string> miners;
