@@ -296,5 +296,8 @@ deprecated (native result used), one release with it removed.
   change).
 - Unspent MWEB output count on mainnet (sizes the UTXO index; part of the
   pre-P3 measurement in section 4).
-- P1 prefixing approach (rename header vs `objcopy --redefine-syms`) is
-  decided in its review.
+- P1 prefixing approach: a rename header (`c2pool_zkp_prefix.h`, applied by
+  the build unit and by the one public header), not `objcopy --redefine-syms`.
+  It needs no binutils step, so it builds the same with any C compiler, and it
+  renames the public type names too. The build-time `nm` check is the guard
+  for both approaches.
