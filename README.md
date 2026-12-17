@@ -7,7 +7,21 @@ Mine Dash or Litecoin + Dogecoin with no pool operator holding your coins.
 Every block pays miners directly in the coinbase. No account, no sign-up, no
 coin daemon needed.
 
-Release notes for every version: [CHANGELOG.md](CHANGELOG.md#release-summaries).
+Current release: [v0.2.12.20](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.20) (2026-12-12).
+Downloads: [GitHub Releases](https://github.com/frstrtr/c2pool/releases). History: [CHANGELOG.md](CHANGELOG.md#release-summaries).
+
+## Running on mainnet
+
+| Coin | Node | Credentials on the server | Example |
+|---|---|---|---|
+| Litecoin + Dogecoin (merged) | `c2pool-ltc` runs embedded Litecoin and Dogecoin nodes: no litecoind, no dogecoind. Share chain: LTC, share version 3601. | No coin daemon, so no daemon RPC password. | Twin block LTC [#3223422](https://blockchair.com/litecoin/block/3223422) + DOGE [#6482529](https://blockchair.com/dogecoin/block/6482529) (2026-12-03); [Credits](#credits) |
+| Dash | `c2pool-dash --run` runs an embedded Dash node: no dashd on the serve path. | No RPC credentials, no wallet access, no daemon admin access ([Daemonless Dash](#daemonless-dash)). | Blocks [#2579253](https://blockchair.com/dash/block/2579253) and [#2579254](https://blockchair.com/dash/block/2579254) (2026-11-27), built with no Dash Core node on the serve path |
+| Dash, signed transactions | A running node can carry an already-signed transaction in its template. The node holds no keys; transactions are signed on an offline machine (`c2wallet-qt-signer`, [details](#runtime-transaction-injection-and-the-offline-signer)). | Control token on loopback only. | Block [#2577188](https://blockchair.com/dash/block/2577188) carries a zero-fee transaction with 242 inputs signed this way |
+| Bitcoin, DigiByte, Bitcoin Cash | Public nodes run with no coin daemon on the serve path (btc, dgb and bch.voidbind.com). Running; less tested than LTC and Dash. | No coin daemon. | [Supported chains](#supported-chains) |
+| BIP-110 (Knots BLAKE2b fork) | Embedded node, experimental (bip110.voidbind.com). | No coin daemon. | [Daemonless BIP-110](#daemonless-bip-110) |
+
+Monero is not on mainnet as a pool: its node runs mainnet only in
+`--follow-only` mode ([Supported chains](#supported-chains)).
 
 ## Quick start
 
@@ -129,8 +143,28 @@ Litecoin, also [Operating modes](#operating-modes) and
 |---|---|---|
 | Who holds the mined coins | Nobody. Each block pays the miners in its coinbase. | The pool, until it pays you out. |
 | Sign-up | None. Your payout address is your username. | Depends on the pool. |
-| Fee | Set by each node operator. 0% on the public nodes above. | Set by the pool operator. |
+| Fee | Set by each node operator. 0% on the Dash and Litecoin nodes in [Mine now](#mine-now-no-install). | Set by the pool operator. |
 | Who runs it | Anyone can run a node. The nodes of a share chain work as one pool. | One operator. |
+
+### p2pool (Python) and c2pool (C++)
+
+| | p2pool (Python) | c2pool (C++) |
+|---|---|---|
+| Updates | The Python implementations (p2pool-dash, p2pool-merged-v36) are no longer updated. | Releases on the v0.2.x line. |
+| Coin daemon | Older P2Pool forks need RPC credentials to a local coin daemon (for Dash, Dash Core). | Embedded nodes for LTC, DOGE, Dash, BTC, DGB, BCH and BIP-110; a coin daemon is optional. |
+| LTC share chain | Not on it since 2026-11-13 00:00:00 UTC (share version 3601). | On it from v0.2.12.1. |
+| LTC share format | V36 is the last one shared with c2pool. | V36 now; v37 is C++ only, at design and prototype stage. |
+| Default author donation | 1% in p2pool and p2pool-dash; 0% in p2pool-merged-v36 | 0.1% (`--give-author`) |
+| Web API on the stratum port | Served on the worker port. | Off by default; `--stratum-http` turns it on. |
+
+### Security
+
+- To report a vulnerability, see [CONTRIBUTING.md](CONTRIBUTING.md#reporting-a-security-issue). Please don't open a public issue.
+- Release checksums are signed (`SHA256SUMS.asc`), key
+  `99556F8DE6AD66057A1A10EC50AB1379285EFE76` ([Verify downloads](#verify-downloads)).
+- Minimum test counts per CI lane: [test-floors.json](test-floors.json), enforced by
+  [scripts/ci/test_floor_guard.sh](scripts/ci/test_floor_guard.sh). A lane that runs no tests fails.
+- Required checks before a merge to `master`: [CI / repo state](#ci--repo-state).
 
 ---
 
@@ -1627,7 +1661,7 @@ legacy YAML key set.
 | `--ack-money-settings` | -- | -- | Print the money-ack hash for the settings file, exit |
 | `--config FILE` | -- | -- | **Deprecated** legacy YAML overlay (LTC only); takes precedence over TOML this release |
 | `--address` | `solo_address` | -- | Node operator payout address (optional) |
-| `--give-author` | `donation_percentage` | 0.1 | Developer fee % (p2pool default: 0.5%) |
+| `--give-author` | `donation_percentage` | 0.1 | Developer fee % (p2pool and p2pool-dash default: 1%) |
 | `-f` / `--fee` | `node_owner_fee` | 0 | Node owner fee %: with that probability a job (decided when it is built, as p2pool does) is the owner's, on LTC and on every merged chain |
 | `--node-owner-address` | `node_owner_address` | -- | Node owner payout address |
 | `--redistribute` | `redistribute` | split | Mode: split/pplns/fee/boost/donate — where the shares of an empty, invalid or other-coin login (and of the job built before the login) go, on the parent and every merged chain (accepted, not refused; see [Who is paid on a merged chain](#who-is-paid-on-a-merged-chain-c2pool-ltc-sharechain-mode)). `split`: 50% node owner / 50% donation (each such share pays the owner with donation 32768/65535); pplns without a node-owner address |
