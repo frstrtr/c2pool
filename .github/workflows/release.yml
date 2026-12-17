@@ -216,6 +216,7 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE=build_${{ matrix.coin }}/conan_toolchain.cmake \
             -DCMAKE_BUILD_TYPE=Release \
             -DC2POOL_STRATUM_TLS=ON \
+            -DC2POOL_BUILD_RPATH_ORIGIN=ON \
             $EXTRA
 
       # Boost header-integrity + version gate: a torn/mixed Boost tree or an
@@ -259,8 +260,9 @@ jobs:
           # libsecp256k1-dev provides .so.1 — find matched nothing and the binary's
           # only dynamic non-glibc dependency went unbundled. Resolve, don't guess.
           # ldd reads the binary in the build tree: its in-tree RUNPATH entries
-          # are $ORIGIN-relative (cmake/ReproducibleBuild.cmake), so they resolve
-          # there (libdash_scriptcheck.so) and not from the copy in ${PKG}/.
+          # are $ORIGIN-relative (-DC2POOL_BUILD_RPATH_ORIGIN=ON above,
+          # cmake/ReproducibleBuild.cmake), so they resolve there
+          # (libdash_scriptcheck.so) and not from the copy in ${PKG}/.
           ldd "build_${COIN}/src/c2pool/c2pool-${COIN}" | awk '/=> \//{print $3}' | while read -r so; do
             case "$(basename "$so")" in
               libc.so*|libm.so*|libdl.so*|librt.so*|libpthread.so*|ld-linux*|libstdc++.so*|libgcc_s.so*|libresolv.so*) continue ;;
