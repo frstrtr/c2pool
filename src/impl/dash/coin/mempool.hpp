@@ -4482,6 +4482,18 @@ public:
                     break;
                 }
 
+                // G4 for an asset unlock: it spends no coin, so the vin
+                // check below never sees it. An islock on it names one
+                // outpoint derived from its withdrawal index (lock_inputs),
+                // and a block carrying an unlock whose index is locked to
+                // another txid is conflict-tx-lock in Dash Core as well.
+                if (is_asset_unlock_payload(e->tx)
+                    && islock_g4_refuses(m_verified_locks, m_relay_locks,
+                                         asset_unlock_lock_input(e->tx), e->txid)) {
+                    ok = false;
+                    break;
+                }
+
                 // G2: legacy sigops (every scriptSig + every scriptPubKey,
                 // multisig = 20), exactly dashd GetLegacySigOpCount.
                 uint32_t tx_sigops = 0;

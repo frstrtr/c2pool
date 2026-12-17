@@ -2679,3 +2679,133 @@ TEST(DashMempoolLimits, MinRelayFeeAndDustRefusalsAreKeptInTheRingAndCounted)
     EXPECT_NE(line.find("refused_min_fee=1"), std::string::npos) << line;
     EXPECT_NE(line.find("refused_dust=1"), std::string::npos) << line;
 }
+
+// ── Asset unlocks and InstantSend locks ─────────────────────────────────────
+//
+// An asset unlock spends no coin. Dash Core still checks it against known
+// islocks: GetLockInputs (instantsend/lock.cpp:46-57) gives it one outpoint,
+// {SerializeHash(pair("plwdtx", index)), 0}, and ConnectBlock refuses a block
+// carrying a tx whose lock input is locked to another txid (conflict-tx-lock,
+// validation.cpp:2833-2846). These pin the outpoint against mainnet and pin
+// that the body scan and template selection both use it.
+
+namespace {
+MutableTransaction make_unlock_with_index(uint64_t index, uint8_t payload_version,
+                                          uint32_t fee)
+{
+    dash::coin::vendor::CAssetUnlockPayload pl;
+    pl.nVersion = payload_version;
+    pl.index = index;
+    pl.fee = fee;
+    pl.requestedHeight = 2'590'100;
+    MutableTransaction tx;
+    tx.version = 3;
+    tx.type = dash::coin::vendor::CAssetUnlockPayload::SPECIALTX_TYPE;  // 9
+    tx.vout.push_back(make_output(400'000));
+    tx.extra_payload = pack_unlock_payload(pl);
+    return tx;
+}
+
+bool template_has(Mempool& mp, const uint256& txid)
+{
+    auto [sel, fees] = mp.get_sorted_txs_with_fees(1'000'000);
+    for (const auto& e : sel)
+        if (dash_txid(e.tx) == txid) return true;
+    return false;
+}
+} // namespace
+
+TEST(DashAssetUnlockLock, LockInputMatchesMainnetIslock)
+{
+    // Mainnet: asset unlock 08a9cf5e8139ca30a10de5a5971c88335d725c12af0ffdd5ecf9edfbb54f859b
+    // (withdrawal index 16850, payload version 2, mined at height 2,590,140);
+    // dashd getislocks lists inputs[0] =
+    // ac6741511f59648db6e760ac0ee37ba9e53cb8ed6f5e9d814d782bb2c9e5fe92:0.
+    const uint256 golden =
+        uint256S("ac6741511f59648db6e760ac0ee37ba9e53cb8ed6f5e9d814d782bb2c9e5fe92");
+    for (uint8_t v : {uint8_t{1}, uint8_t{2}}) {
+        const auto tx = make_unlock_with_index(16850, v, 7'000);
+        ASSERT_TRUE(dash::coin::is_asset_unlock_payload(tx));
+        const auto in = dash::coin::lock_inputs(tx);
+        ASSERT_EQ(in.size(), 1u) << "payload version " << int(v);
+        EXPECT_EQ(in[0].first, golden) << "payload version " << int(v);
+        EXPECT_EQ(in[0].second, 0u);
+    }
+    // Another index gives another outpoint.
+    const auto other = dash::coin::lock_inputs(make_unlock_with_index(16851, 2, 7'000));
+    ASSERT_EQ(other.size(), 1u);
+    EXPECT_NE(other[0].first, golden);
+
+    // A coin-spending tx: its prevouts, in order.
+    auto spend = make_spend(mint_hash(7), 3, 1'000);
+    spend.vin.push_back(make_input(mint_hash(8), 1));
+    const auto sin = dash::coin::lock_inputs(spend);
+    ASSERT_EQ(sin.size(), 2u);
+    EXPECT_EQ(sin[0], std::make_pair(mint_hash(7), uint32_t{3}));
+    EXPECT_EQ(sin[1], std::make_pair(mint_hash(8), uint32_t{1}));
+
+    // Type 9 with a payload of the wrong size is not an asset unlock (Dash
+    // Core IsAssetUnlockPayload): no synthetic outpoint.
+    MutableTransaction bad;
+    bad.version = 3;
+    bad.type = 9;
+    bad.vout.push_back(make_output(1'000));
+    bad.extra_payload = {0x02};
+    EXPECT_TRUE(dash::coin::lock_inputs(bad).empty());
+}
+
+TEST(DashAssetUnlockLock, BodyScanFindsAnUnlockLockedToAnotherTx)
+{
+    const auto u = make_unlock_with_index(16850, 2, 7'000);
+    const uint256 uid = dash_txid(u);
+    const auto in = dash::coin::lock_inputs(u);
+    ASSERT_EQ(in.size(), 1u) << "an asset unlock has one lock input";
+    const auto op = in[0];
+    const std::vector<dash::coin::Transaction> body{dash::coin::Transaction(u)};
+    const std::vector<uint256> ids{uid};
+
+    const auto c = dash::coin::body_conflicts_with_lock(body, ids, mint_hash(0x77), {op});
+    ASSERT_TRUE(c.has_value()) << "the unlock's index is locked to another txid";
+    EXPECT_EQ(c->index, 0u);
+    EXPECT_EQ(c->txid, uid);
+    EXPECT_EQ(c->outpoint, op);
+
+    EXPECT_FALSE(dash::coin::body_conflicts_with_lock(body, ids, uid, {op}).has_value())
+        << "a lock on the unlock itself is not a conflict";
+    EXPECT_FALSE(dash::coin::body_conflicts_with_lock(body, {}, uid, {op}).has_value());
+}
+
+TEST(DashAssetUnlockLock, TemplateSkipsAnUnlockWhoseIndexIsLockedToAnotherTx)
+{
+    const auto u = make_unlock_with_index(16850, 2, 7'000);
+    const uint256 uid = dash_txid(u);
+    const auto in = dash::coin::lock_inputs(u);
+    ASSERT_EQ(in.size(), 1u) << "an asset unlock has one lock input";
+    const auto op = in[0];
+
+    {   // No lock: selected.
+        Mempool mp;
+        ASSERT_TRUE(mp.add_tx(u));
+        EXPECT_TRUE(template_has(mp, uid));
+    }
+    {   // Verified lock on the index for another txid: not selected.
+        Mempool mp;
+        ASSERT_TRUE(mp.add_tx(u));
+        EXPECT_FALSE(mp.add_verified_islock(mint_hash(0x77), {op}).refused);
+        EXPECT_FALSE(template_has(mp, uid));
+        EXPECT_TRUE(mp.verified_islock_conflict_in(
+            std::vector<dash::coin::Transaction>{dash::coin::Transaction(u)}, {uid}).has_value());
+    }
+    {   // Verified lock on the unlock itself: still selected.
+        Mempool mp;
+        ASSERT_TRUE(mp.add_tx(u));
+        EXPECT_FALSE(mp.add_verified_islock(uid, {op}).refused);
+        EXPECT_TRUE(template_has(mp, uid));
+    }
+    {   // Relay-lane lock for another txid: refused like any other spender.
+        Mempool mp;
+        ASSERT_TRUE(mp.add_tx(u));
+        mp.add_islock(mint_hash(0x77), {op});
+        EXPECT_FALSE(template_has(mp, uid));
+    }
+}
