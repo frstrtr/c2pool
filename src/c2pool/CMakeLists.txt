@@ -387,8 +387,10 @@ target_link_libraries(c2pool-dash
                        # when the backend was found; fail-closed stub otherwise.
     dash_scriptcheck   # PR-C4: consensus-exact CheckInputScripts over the C1 fold
                        # view (dashcore interpreter vendored as a hidden-visibility
-                       # .so exporting only the c2pool_dash_* C API;
-                       # --embedded-fold-checkscripts, default-OFF => dormant).
+                       # .so exporting only the c2pool_dash_* C API). The check
+                       # is ON by default once an --embedded-utxo view or the fold
+                       # is live; --embedded-fold-checkscripts=false turns it off
+                       # (resolve_checkscripts_arm, impl/dash/coin/checkscripts_policy.hpp).
     core_utxo          # S2: dumptxoutset pin / import / open of the full UTXO set
     btclibs
     yaml-cpp::yaml-cpp
