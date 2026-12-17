@@ -288,6 +288,9 @@ jobs:
           # commit time, owner 0:0 by number, no group/other write bit, and gzip
           # with no name or time stamp. A plain `tar czf` records the copy time
           # of every file, the runner's user and the directory read order.
+          # pipefail: the step shell is `bash -e` without it, and a tar that
+          # fails inside the pipe must still fail the step.
+          set -o pipefail
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           tar --sort=name --format=gnu \
               --mtime="@${SOURCE_DATE_EPOCH}" \
