@@ -917,6 +917,18 @@ if (BUILD_TESTING AND GTest_FOUND AND NOT MSVC)
     target_compile_definitions(ltc_mweb_zkp_kat PRIVATE
         C2POOL_ZKP_SYSTEM_SECP256K1_SHARED=${_zkp_sys_shared})
     set_target_properties(ltc_mweb_zkp_kat PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    # mweb_native_kat_test.cpp: the vendored libmw (../mweb_native) on
+    # mainnet MWEB blocks (ltc_mweb_native_fixtures.hpp), in the same binary
+    # as c2pool's btclibs, whose HexStr and EncodeBase64 have the names of
+    # Litecoin code inside the libmw object. Linux only, as that object.
+    if (TARGET ltc_mweb_native)
+        target_sources(ltc_mweb_zkp_kat PRIVATE mweb_native_kat_test.cpp)
+        target_link_libraries(ltc_mweb_zkp_kat PRIVATE ltc_mweb_native btclibs)
+        # The libmw object's symbol checks (G1, G2, G4), run on the built
+        # object as well as when it is made.
+        add_test(NAME LtcMwebNativeSymbols
+                 COMMAND ${CMAKE_COMMAND} ${LTC_MWEB_NATIVE_CHECK_ARGS})
+    endif()
     gtest_add_tests(ltc_mweb_zkp_kat "" AUTO)
 endif()
 
