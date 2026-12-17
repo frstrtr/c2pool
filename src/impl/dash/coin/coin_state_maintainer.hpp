@@ -73,6 +73,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -539,13 +540,23 @@ public:
     /// a trigger we do not hold funded => "not triggered" is unprovable this
     /// cycle) and the parent is fetched.
     void on_govvote(const GovVoteContext& v, const std::string& mn_outpoint_key) {
-        // MED-3 verified-vote memo: a vote already settled (tallied or proven
-        // invalid) is never BLS-verified again and — being no news — never
-        // re-arms R5 quiescence. A per-object re-sync re-delivers the whole
-        // vote set; without this every re-sync re-verified thousands of votes
-        // on the io thread and reopened the sync window right before H.
+        // MED-3 verified-vote memo: a vote already settled (tallied, or not
+        // part of the trigger tally) is never BLS-verified again and — being
+        // no news — never re-arms R5 quiescence. A per-object re-sync
+        // re-delivers the whole vote set; without this every re-sync
+        // re-verified thousands of votes on the io thread and reopened the
+        // sync window right before H.
         if (!v.vote_id.IsNull() && m_votes_seen.count(v.vote_id)) {
             ++m_gov_votes_memo_hits;
+            return;
+        }
+        // A vote that failed its check is skipped again only for the same
+        // signature bytes, and only while the masternode list view stays at
+        // the height it was checked at. A copy with another signature, or the
+        // same vote once the list has moved (an operator key change), is
+        // checked again.
+        if (invalid_vote_seen(v)) {
+            ++m_gov_votes_invalid_memo_hits;
             return;
         }
         // R5: a NEW vote is counted here; quiescence re-arms only once it is
@@ -591,6 +602,14 @@ public:
     uint64_t gov_triggers_rate_funded() const { return m_gov_triggers_rate_funded; }
     /// Rate-refused triggers kept for a later orphan YES-FUNDING vote.
     size_t gov_rate_refused_held() const { return m_rate_refused.size(); }
+    /// Rate-refused triggers dropped from the held list at its bound.
+    uint64_t gov_rate_refused_dropped() const { return m_rate_refused_dropped; }
+    /// Votes skipped because the same signature bytes failed the check at
+    /// the current masternode list view height.
+    uint64_t gov_votes_invalid_memo_hits() const { return m_gov_votes_invalid_memo_hits; }
+    /// Invalid-vote memo entries dropped at GOV_INVALID_VOTE_MEMO_CAP.
+    uint64_t gov_votes_invalid_memo_evicted() const { return m_gov_votes_invalid_memo_evicted; }
+    size_t gov_votes_invalid_memo_size() const { return m_votes_invalid.size(); }
     const TriggerRateLimiter& gov_trigger_rate() const { return m_trigger_rate; }
     uint64_t gov_votes_memo_hits() const    { return m_gov_votes_memo_hits; }
     /// Times the superblock verdict for the next height changed after the
@@ -4403,7 +4422,30 @@ private:
     static constexpr int64_t GOV_ORPHAN_EXPIRATION_SECS = 600;
     /// Triggers with a valid signature that the rate check refused, kept so
     /// that a later orphan YES-FUNDING vote can admit them (oldest dropped).
+    /// Policy bound, c2pool only: a local memory limit; Dash Core keeps no
+    /// such list (it asks the vote's sender for the object again). On
+    /// overflow the oldest is dropped and counted (gov_rate_refused_dropped);
+    /// a later orphan YES-FUNDING vote for a dropped trigger stays an orphan
+    /// YES, which leaves its height Unknown (refused), never a different
+    /// superblock.
+    /// Size: each entry is one signed trigger, about 300 bytes plus its
+    /// payment list (about 115 bytes per funded proposal, a few kB at
+    /// mainnet trigger sizes), so about 1 MB when full. Why 256 is enough:
+    /// only triggers for the next two superblock heights are kept, and the
+    /// network creates one or a few triggers per height.
     static constexpr size_t GOV_MAX_RATE_REFUSED = 256;
+    /// Invalid-vote memo entries within one masternode list view height.
+    /// Policy bound, c2pool only: a local memory limit; Dash Core keeps no
+    /// invalid-vote memo. On overflow the oldest entry is dropped, so a copy
+    /// seen again is checked again: more signature checks, never another
+    /// verdict.
+    /// Size: a 32-byte key in a std::set plus the same key in the FIFO
+    /// deque, about 112 bytes per entry with node overhead, so about 1.8 MB
+    /// when full. Why 16384 is enough: the memo holds trigger funding votes
+    /// that failed at one list height; one vote from every masternode (about
+    /// 3,000 in the mainnet list) on each of five triggers for one height
+    /// still fits.
+    static constexpr size_t GOV_INVALID_VOTE_MEMO_CAP = 16384;
 
     struct HeldVote {
         GovVoteContext v;
@@ -4741,10 +4783,11 @@ private:
                     m_unverifiable_votes.push_back(HeldVote{v, key});
                 return;
             case GovSigCheck::Invalid:
-                // forged / wrong key: never counted (and no longer clouding
-                // the tally if it was held as unverifiable before)
+                // Not signed by the masternode's operator key in our view:
+                // never counted (and no longer clouding the tally if it was
+                // held as unverifiable before).
                 m_gov_store.clear_unverifiable_vote(v.parent_hash, key);
-                note_vote_seen(v.vote_id);
+                note_vote_invalid(v);
                 return;
         }
     }
@@ -4755,6 +4798,42 @@ private:
         while (m_votes_seen_order.size() > GOV_SEEN_CAP) {
             m_votes_seen.erase(m_votes_seen_order.front());
             m_votes_seen_order.pop_front();
+        }
+    }
+    /// Invalid-vote memo key: the vote id (which has no signature in it) and
+    /// the hash of the signature bytes.
+    static uint256 invalid_vote_key(const GovVoteContext& v) {
+        const uint256 sig = ::Hash(std::span<const unsigned char>(v.vch_sig.data(),
+                                                                  v.vch_sig.size()));
+        std::array<unsigned char, 64> both{};
+        std::copy_n(v.vote_id.data(), 32, both.begin());
+        std::copy_n(sig.data(), 32, both.begin() + 32);
+        return ::Hash(std::span<const unsigned char>(both.data(), both.size()));
+    }
+    /// The invalid-vote memo holds verdicts for one masternode list view: it
+    /// is emptied when the view is at another height than when it was filled.
+    void refresh_invalid_vote_memo() {
+        const uint32_t h = std::as_const(m_state).mnstates().last_applied_height();
+        if (h == m_votes_invalid_view_height) return;
+        m_votes_invalid.clear();
+        m_votes_invalid_order.clear();
+        m_votes_invalid_view_height = h;
+    }
+    bool invalid_vote_seen(const GovVoteContext& v) {
+        if (v.vote_id.IsNull()) return false;
+        refresh_invalid_vote_memo();
+        return !m_votes_invalid.empty() && m_votes_invalid.count(invalid_vote_key(v)) != 0;
+    }
+    void note_vote_invalid(const GovVoteContext& v) {
+        if (v.vote_id.IsNull()) return;
+        refresh_invalid_vote_memo();
+        const uint256 k = invalid_vote_key(v);
+        if (!m_votes_invalid.insert(k).second) return;
+        m_votes_invalid_order.push_back(k);
+        while (m_votes_invalid_order.size() > GOV_INVALID_VOTE_MEMO_CAP) {
+            m_votes_invalid.erase(m_votes_invalid_order.front());
+            m_votes_invalid_order.pop_front();
+            ++m_gov_votes_invalid_memo_evicted;
         }
     }
     void note_object_seen(const uint256& id) {
@@ -4811,7 +4890,10 @@ private:
         for (auto& p : m_rate_refused)
             if (p.object_hash == o.object_hash) { p = o; return; }
         m_rate_refused.push_back(o);
-        while (m_rate_refused.size() > GOV_MAX_RATE_REFUSED) m_rate_refused.pop_front();
+        while (m_rate_refused.size() > GOV_MAX_RATE_REFUSED) {
+            m_rate_refused.pop_front();
+            ++m_rate_refused_dropped;
+        }
     }
     void drop_rate_refused(const uint256& h) {
         for (auto it = m_rate_refused.begin(); it != m_rate_refused.end(); ++it)
@@ -4871,7 +4953,7 @@ private:
         if (bls_shaped) ++budget.verifies;
         const auto chk = check_vote(v);
         if (chk == GovSigCheck::Invalid) {               // proposal (ECDSA) votes land here
-            note_vote_seen(v.vote_id);
+            note_vote_invalid(v);
             return;
         }
         m_orphan_votes[v.parent_hash].push_back(
@@ -5110,6 +5192,8 @@ private:
         m_gov_desync_height = height;
         m_votes_seen.clear();
         m_votes_seen_order.clear();
+        m_votes_invalid.clear();
+        m_votes_invalid_order.clear();
         m_objects_seen.clear();
         m_objects_seen_order.clear();
         m_pending_objects.clear();
@@ -5734,6 +5818,11 @@ private:
     uint64_t m_c5_unverified{0};
     uint64_t m_gov_votes_memo_hits{0};
     std::set<uint256> m_votes_seen;                // MED-3 settled-vote memo
+    std::set<uint256> m_votes_invalid;             // invalid votes: id + signature hash
+    std::deque<uint256> m_votes_invalid_order;
+    uint32_t m_votes_invalid_view_height{0};       // list view height the memo belongs to
+    uint64_t m_gov_votes_invalid_memo_hits{0};
+    uint64_t m_gov_votes_invalid_memo_evicted{0};
     std::deque<uint256> m_votes_seen_order;
     std::set<uint256> m_objects_seen;              // processed objects (no R5 re-arm)
     std::deque<uint256> m_objects_seen_order;
@@ -5751,6 +5840,7 @@ private:
     uint64_t m_gov_triggers_rate_refused{0};
     uint64_t m_gov_triggers_rate_funded{0};
     std::deque<GovObjectContext> m_rate_refused;   // admit_trigger_rate, oldest first
+    uint64_t m_rate_refused_dropped{0};
     TriggerRateLimiter m_trigger_rate;       // per-masternode trigger rate (admit_trigger_rate)
     std::function<void()> m_on_state_dirty;  // SML/bestCL/reorg -> re-issue work
     std::function<void()> m_on_mn_reseed;    // payee desync -> authoritative protx re-seed

@@ -3575,3 +3575,91 @@ TEST(DashTriggerRate, OrphanStoreKeepsEachDistinctVoteOnce) {
     EXPECT_EQ(r.m.gov_orphan_votes(), 3u) << "the same orphan vote was kept twice";
     EXPECT_EQ(r.vote_checks, checks) << "the same orphan vote was checked again";
 }
+
+// A vote that failed its check hides neither a later copy with another
+// signature nor the same vote once the masternode list view has moved.
+// (a) a copy with a bad signature arrives first, then the vote signed by the
+// operator key: the vote is tallied.
+TEST(DashGovVoteMemo, BadCopyFirstDoesNotHideTheSignedVote) {
+    FundRig r(/*threshold=*/1);
+    const uint256 p = hash_of(14100);
+    ASSERT_TRUE(r.deliver(14100, rate_mn(90), kTrigTime));
+    const auto good = r.make_vote(p, VOTE_OUTCOME_YES, 100);
+    auto bad = good;
+    bad.vch_sig = {0xBA};
+    r.m.on_govvote(bad, "mn-1");
+    EXPECT_EQ(r.m.gov_store().absolute_yes_count(p), 0);
+    r.m.on_govvote(good, "mn-1");
+    EXPECT_EQ(r.m.gov_store().absolute_yes_count(p), 1)
+        << "the signed vote was skipped after a copy with its id failed the check";
+}
+
+// (b) the vote is signed by a new operator key that our list view does not
+// hold yet, so it fails; the same bytes delivered again at the same view
+// height are not checked again; once the view moves to the next height (the
+// key change folded) the same bytes are checked and tallied.
+TEST(DashGovVoteMemo, SameVoteIsCheckedAgainAfterTheListViewMoves) {
+    FundRig r(/*threshold=*/1);
+    const uint256 p = hash_of(14200);
+    ASSERT_TRUE(r.deliver(14200, rate_mn(91), kTrigTime));
+    bool key_folded = false;
+    r.m.set_vote_check([&r, &key_folded](const CoinStateMaintainer::GovVoteContext&) {
+        ++r.vote_checks;
+        return key_folded ? Sig::Valid : Sig::Invalid;
+    });
+    const auto v = r.make_vote(p, VOTE_OUTCOME_YES, 100);
+    r.m.on_govvote(v, "mn-1");
+    r.m.on_govvote(v, "mn-1");
+    EXPECT_EQ(r.vote_checks, 1) << "the same bytes were checked twice at one list view height";
+    EXPECT_EQ(r.m.gov_votes_invalid_memo_hits(), 1u);
+    const uint32_t h0 = std::as_const(r.st).mnstates().last_applied_height();
+    r.st.mnstates().load(single_mn(p2pkh_script(0x30)), h0 + 1);
+    key_folded = true;
+    r.m.on_govvote(v, "mn-1");
+    EXPECT_EQ(r.vote_checks, 2) << "the vote was not checked again after the list view moved";
+    EXPECT_EQ(r.m.gov_store().absolute_yes_count(p), 1);
+}
+
+// Within one list view height the memo keeps at most GOV_INVALID_VOTE_MEMO_CAP
+// entries (16384, a local memory bound); past it the oldest entry goes and is
+// counted, and a copy seen again is checked again.
+TEST(DashGovVoteMemo, InvalidMemoIsBoundedWithinOneHeight) {
+    FundRig r(/*threshold=*/1);
+    const uint256 p = hash_of(14300);
+    ASSERT_TRUE(r.deliver(14300, rate_mn(92), kTrigTime));
+    r.m.set_vote_check([&r](const CoinStateMaintainer::GovVoteContext& v) {
+        ++r.vote_checks;
+        return !v.vch_sig.empty() && v.vch_sig[0] == 0xBA ? Sig::Invalid : Sig::Valid;
+    });
+    const auto first = r.make_vote(p, VOTE_OUTCOME_YES, 100, VOTE_SIGNAL_FUNDING, /*operator_key=*/false);
+    r.m.on_govvote(first, "mn-1");
+    constexpr size_t kCap = 16384;
+    for (size_t i = 0; i < kCap; ++i) {
+        auto v = first;
+        v.vch_sig = {0xBA, static_cast<uint8_t>(i & 0xff), static_cast<uint8_t>(i >> 8)};
+        r.m.on_govvote(v, "mn-1");
+    }
+    EXPECT_EQ(r.m.gov_votes_invalid_memo_size(), kCap);
+    EXPECT_EQ(r.m.gov_votes_invalid_memo_evicted(), 1u);
+    const int checks = r.vote_checks;
+    r.m.on_govvote(first, "mn-1");
+    EXPECT_EQ(r.vote_checks, checks + 1) << "the evicted entry still suppressed its copy";
+    EXPECT_EQ(r.m.gov_store().absolute_yes_count(p), 0);
+}
+
+// The held list of rate-refused triggers is a local bound of 256: the
+// 257th refused trigger drops the oldest, and the drop is counted.
+TEST(DashTriggerRate, RateRefusedListDropsTheOldestAndCountsIt) {
+    const auto a = rate_mn(93);
+    FundRig r(/*threshold=*/1);
+    r.decoys(a, 14400);
+    for (uint64_t i = 0; i < 257; ++i)
+        ASSERT_FALSE(r.deliver(14500 + i, a)) << i;
+    EXPECT_EQ(r.m.gov_rate_refused_held(), 256u);
+    EXPECT_EQ(r.m.gov_rate_refused_dropped(), 1u);
+    r.vote(hash_of(14500), "mn-1", VOTE_OUTCOME_YES, 100);
+    EXPECT_FALSE(r.m.gov_store().has_trigger(hash_of(14500)))
+        << "a dropped trigger was admitted without being delivered again";
+    r.vote(hash_of(14501), "mn-2", VOTE_OUTCOME_YES, 100);
+    EXPECT_TRUE(r.m.gov_store().has_trigger(hash_of(14501))) << "a held trigger was not admitted";
+}
