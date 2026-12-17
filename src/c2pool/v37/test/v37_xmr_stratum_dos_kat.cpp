@@ -42,7 +42,10 @@
 //        leaves the rest queued; with the lane gate closed it refuses every
 //        queued submit unhashed (it closes nothing)
 //   SD11 the submit drain within its bound verifies every queued submit
-// (The verification times and bounds in SD9-SD11 are test inputs.)
+//   SD12 the login deadline stands down at the intake stop (test clock): a
+//        connection accepted before it with its login unread is neither
+//        banned nor counted as a login timeout; the listener's stop closes it
+// (The verification times, bounds and waits in SD9-SD12 are test inputs.)
 // Nonzero exit on any failure.
 // ===========================================================================
 #include <arpa/inet.h>
@@ -573,6 +576,35 @@ int main() {
                       std::to_string(ok));
         ::close(fa);
         R.L.stop();
+    }
+
+    // ── SD12 the login deadline stands down at the intake stop (test clock) ─
+    {
+        auto o = opts();
+        Rig R(o);
+        std::atomic<long long> off_ms{0};
+        const auto base = Clock::now();
+        R.L.set_now_fn([&] { return base + std::chrono::milliseconds(off_ms.load()); });
+        check("SD12 listener up (test clock)", R.up());
+        const int silent = dial_from("127.0.0.64", R.L.bound_port());   // no login is sent on it
+        int miner = -1;
+        const std::string jid = R.login(miner, "127.0.0.65", "");   // answered after the silent one is accepted
+        R.L.stop_intake();
+        off_ms = o.login_timeout_ms + 100;   // test input: 100 ms past the login deadline
+        const bool open_past_deadline = silent >= 0 && !closed_within(silent, 300);   // test input: 300 ms
+        const auto s = R.L.stats();
+        check("SD12 a connection accepted before the intake stop, its login unread, is neither banned nor closed by "
+              "the login deadline while the intake is stopped (no login timeout counted)",
+              !jid.empty() && s.connections == 2 && open_past_deadline && s.login_timeouts == 0 && s.bans == 0,
+              "connections=" + std::to_string(s.connections) + " timeouts=" + std::to_string(s.login_timeouts) +
+                  " bans=" + std::to_string(s.bans));
+        R.L.stop();
+        const bool closed_by_stop = silent >= 0 && closed_within(silent, 3000);   // test input: 3000 ms
+        const auto s2 = R.L.stats();
+        check("SD12 the listener's own stop closes it (no ban, no login timeout)",
+              closed_by_stop && s2.login_timeouts == 0 && s2.bans == 0);
+        if (silent >= 0) ::close(silent);
+        if (miner >= 0) ::close(miner);
     }
 
     std::printf("== v37_xmr_stratum_dos_kat: %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);

@@ -395,8 +395,9 @@ public:
     // queued stay queued: the loop still verifies them one by one and answers
     // each, and every reply is still written (drain_submits takes what is
     // left). A connection whose peer is gone is closed, its queue with it, as
-    // a read of it would close it. stop() ends the rest. Returns at once when
-    // the loop does not run.
+    // a read of it would close it. The login deadline stands down: a
+    // connection whose login is still unread is neither banned nor closed by
+    // it. stop() ends the rest. Returns at once when the loop does not run.
     void stop_intake() {
         m_intake_stop.store(true, std::memory_order_release);
         wake();
@@ -875,7 +876,9 @@ private:
                 }
             }
             service_submits();   // NET-DOS: at most one RandomX verification per pass
-            service_login_deadline();
+            // The login deadline stands down while the intake is stopped (no login can be read then): a connection
+            // whose login is unread is neither banned nor closed by it; stop() closes it, or the peer-gone close above.
+            if (intake) service_login_deadline();
             service_parked();
             reap();
         }
@@ -1535,7 +1538,8 @@ private:
         }
     }
 
-    // A connection that sent no login request within login_timeout_ms is banned.
+    // A connection that sent no login request within login_timeout_ms is banned. The loop does not call this
+    // while the intake is stopped.
     void service_login_deadline() {
         if (m_opts.login_timeout_ms <= 0) return;
         const auto t = now();
