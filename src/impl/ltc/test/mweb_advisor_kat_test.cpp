@@ -733,8 +733,11 @@ TEST_F(MwebAdvisorKat, K5_HelperFailures)
         MwebAdvisor a(cfg);
         const Copy c = junk_copy(2);
         a.post(c.post, tag_from("peer-a"), c.raw);
-        ASSERT_TRUE(wait_for([&] { return a.snapshot().exit_late == 1; }));
+        // exit_late is counted before the verdict counter, which is
+        // published last: wait for the verdict.
+        ASSERT_TRUE(wait_results(a, 1));
         const auto s = a.snapshot();
+        EXPECT_EQ(s.exit_late, 1u);
         EXPECT_EQ(s.copies_ok, 1u) << "the verdict is kept";
         std::lock_guard<std::mutex> lk(g->mu);
         ASSERT_EQ(g->reaped.size(), 1u);
@@ -1069,7 +1072,9 @@ TEST_F(MwebAdvisorKat, K22_VersionAndPath)
     MwebAdvisor a(config(test_helper("bad_version")));
     const Copy c = junk_copy(10);
     a.post(c.post, tag_from("peer-a"), c.raw);
-    ASSERT_TRUE(wait_for([&] { return a.snapshot().start_failed >= 1; }));
+    // The advisor counts a start failure before it writes the warning:
+    // wait for both.
+    ASSERT_TRUE(wait_for([&] { return a.snapshot().start_failed >= 1 && !warnings().empty(); }));
     const auto w = warnings();
     ASSERT_FALSE(w.empty());
     EXPECT_NE(w.front().find("protocol version"), std::string::npos) << w.front();
