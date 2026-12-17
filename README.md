@@ -2184,7 +2184,8 @@ runs an XMR node (src: scripts/xmr-node/c2pool-xmr.service:15). The units
 below start each binary with the flags `start.sh` gives it (src:
 start.sh:59-99), plus `--data-dir` and `--node-owner-address`, which
 `start.sh` passes through from its own arguments (src: start.sh:16, 146,
-218); `c2pool-dash` also gets an `--addnode` peer (see its unit). Every flag used is parsed by that binary's `main_<coin>.cpp` (cited per
+218); `c2pool-dash` also gets an `--addnode` peer (see its unit), and the
+dashboard is bound to the loopback address (see **Dashboard** below). Every flag used is parsed by that binary's `main_<coin>.cpp` (cited per
 unit).
 
 What the units take from the source:
@@ -2238,6 +2239,26 @@ What the units take from the source:
   (`--ltc-utxo-full`) was measured at 2.8 GiB resident (src:
   README.md:894-896); by the same rule, give it `6G`. A node that goes over
   its cap is killed by the kernel.
+- **Dashboard.** The units bind the dashboard to the loopback address, so
+  it stays off the internet: `--http 127.0.0.1:8080` on `c2pool-btc`,
+  `-bch`, `-dgb` and `-bip110` (`HOST:PORT` binds one interface), and
+  `--web-host 127.0.0.1` on `c2pool-dash` (src:
+  src/c2pool/main_btc.cpp:447-452, src/c2pool/main_bch.cpp:993-997,
+  src/c2pool/main_dgb.cpp:3541-3546, src/c2pool/main_bip110.cpp:3011-3012,
+  src/c2pool/main_dash.cpp:14630-14631). In these five binaries the
+  dashboard's own stratum port is 0, and stratum is a separate listener on
+  the `--stratum` address, so a loopback dashboard leaves the stratum port
+  open to miners (src: src/c2pool/main_btc.cpp:3027-3028, 3103;
+  src/impl/bch/pool_entrypoint.hpp:966-967, 1069;
+  src/c2pool/main_dgb.cpp:2288-2289, 2617;
+  src/c2pool/main_dash.cpp:5754-5755, 2495;
+  src/c2pool/main_bip110.cpp:800-801, 1885;
+  src/core/web_server.cpp:15718-15720). `c2pool-ltc` differs: its web
+  server opens stratum itself, on the `--http-host` address (src:
+  src/c2pool/main_ltc.cpp:1004, 2950, 3237;
+  src/core/web_server.cpp:16233-16237), so a loopback `--http-host` would
+  close stratum to miners too. Its unit keeps the default (0.0.0.0); keep
+  port 8080 closed in the firewall.
 - **Explorer.** `start.sh` also starts `explorer/explorer.py` for `ltc`,
   `dash` and `bip110` (src: start.sh:156-160, 271-273); these units do not.
   To keep it, set `ExecStart=/opt/c2pool-<coin>/start.sh <extra flags>`
@@ -2283,7 +2304,9 @@ WantedBy=multi-user.target
 With a YAML config, `start.sh` passes `--config FILE --dashboard-dir DIR`
 instead of `--integrated --net litecoin` (src: start.sh:65-69;
 src/c2pool/main_ltc.cpp:1704). Stratum 9327 and web 8080 are the defaults
-(src: start.sh:22, 64).
+(src: start.sh:22, 64). `--http-host` (default 0.0.0.0) binds both, so the
+unit keeps the default; keep port 8080 closed in the firewall (see
+**Dashboard** above).
 
 **`/etc/systemd/system/c2pool-btc.service`** (flags: `--coin-p2p-discover`,
 `--stratum`, `--http`, `--data-dir`, `--node-owner-address`; src:
@@ -2300,7 +2323,7 @@ User=c2pool
 WorkingDirectory=/opt/c2pool-btc
 Environment=LD_LIBRARY_PATH=/opt/c2pool-btc/lib
 ExecStart=/opt/c2pool-btc/c2pool-btc --coin-p2p-discover \
-    --stratum 9332 --http 8080 \
+    --stratum 9332 --http 127.0.0.1:8080 \
     --data-dir /var/lib/c2pool/btc \
     --node-owner-address <your-BTC-address>
 Restart=on-failure
@@ -2326,7 +2349,7 @@ User=c2pool
 WorkingDirectory=/opt/c2pool-bch
 Environment=LD_LIBRARY_PATH=/opt/c2pool-bch/lib
 ExecStart=/opt/c2pool-bch/c2pool-bch --pool --coin-p2p-discover \
-    --stratum 9348 --http 8080 \
+    --stratum 9348 --http 127.0.0.1:8080 \
     --data-dir /var/lib/c2pool/bch \
     --node-owner-address <your-BCH-address>
 Restart=on-failure
@@ -2352,7 +2375,7 @@ User=c2pool
 WorkingDirectory=/opt/c2pool-dgb
 Environment=LD_LIBRARY_PATH=/opt/c2pool-dgb/lib
 ExecStart=/opt/c2pool-dgb/c2pool-dgb --run --coin-p2p-discover \
-    --stratum 5025 --http 8080 \
+    --stratum 5025 --http 127.0.0.1:8080 \
     --data-dir /var/lib/c2pool/dgb \
     --node-owner-address <your-DGB-address>
 Restart=on-failure
@@ -2363,8 +2386,8 @@ WantedBy=multi-user.target
 ```
 
 **`/etc/systemd/system/c2pool-dash.service`** (flags: `--run`, `--addnode`, `--stratum`,
-`--dashboard-dir`, `--data-dir`, `--node-owner-address`; src:
-src/c2pool/main_dash.cpp:14104, 14123, 14671, 14662, 14094, 14581)
+`--web-host`, `--dashboard-dir`, `--data-dir`, `--node-owner-address`; src:
+src/c2pool/main_dash.cpp:14104, 14123, 14671, 14630, 14662, 14094, 14581)
 
 ```ini
 [Unit]
@@ -2378,7 +2401,7 @@ WorkingDirectory=/opt/c2pool-dash
 Environment=LD_LIBRARY_PATH=/opt/c2pool-dash/lib
 ExecStart=/opt/c2pool-dash/c2pool-dash --run \
     --addnode dash.voidbind.com:8999 --stratum 7903 \
-    --dashboard-dir /opt/c2pool-dash/web-static \
+    --web-host 127.0.0.1 --dashboard-dir /opt/c2pool-dash/web-static \
     --data-dir /var/lib/c2pool/dash \
     --node-owner-address <your-DASH-address>
 Restart=on-failure
@@ -2388,7 +2411,8 @@ MemoryMax=2G
 WantedBy=multi-user.target
 ```
 
-The dashboard is on port 8080 by default (src: start.sh:74). A daemonless
+The dashboard is on port 8080 by default (src: start.sh:74), here on
+127.0.0.1 only. A daemonless
 start of a build without BLS exits with status 2 unless `--allow-stub-bls`
 is given (src: src/c2pool/main_dash.cpp:15188-15205). `c2pool-dash` has no
 compiled share-chain seeds, so the unit names a public peer of the
@@ -2412,7 +2436,7 @@ User=c2pool
 WorkingDirectory=/opt/c2pool-bip110
 Environment=LD_LIBRARY_PATH=/opt/c2pool-bip110/lib
 Environment=HOME=/var/lib/c2pool/bip110
-ExecStart=/opt/c2pool-bip110/c2pool-bip110 --run --http 8080 \
+ExecStart=/opt/c2pool-bip110/c2pool-bip110 --run --http 127.0.0.1:8080 \
     --node-owner-address <your-BTC-address>
 Restart=on-failure
 MemoryMax=2G
