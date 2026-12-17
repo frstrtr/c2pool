@@ -48,3 +48,15 @@ if (C2POOL_REPRODUCIBLE_PATHS AND NOT MSVC
                        "Conan home(s) [${_c2pool_conan_homes}] -> 'conan-home'")
     endif()
 endif()
+
+# Build-tree RUNPATH entries relative to $ORIGIN. The link puts each in-tree
+# shared library directory into the executable's DT_RUNPATH (c2pool-dash:
+# <build dir>/src/impl/dash, for libdash_scriptcheck.so). The release Package
+# step rewrites the RUNPATH to $ORIGIN/lib in place
+# (scripts/ci/linux_pkg_normalize_runpath.cmake), but that only zero-fills the
+# old string: .dynstr keeps its old size, so the size, every section offset
+# after it and the build ID follow the length of the build directory's path.
+# Relative to $ORIGIN the entry is "$ORIGIN/../impl/dash" wherever the tree is.
+if (C2POOL_REPRODUCIBLE_PATHS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
+endif()

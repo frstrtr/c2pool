@@ -86,7 +86,14 @@ jobs:
       matrix:
         coin: ${{ fromJSON(github.event.inputs.coins || '["btc","ltc","dgb","dash","bch","bip110"]') }}
     steps:
+      # Full history with tags: the version string compiled into the binary is
+      # `git describe --tags` (cmake/GenerateVersionHeader.cmake). The default
+      # depth-1 checkout has no tags, so a branch build printed the bare hash
+      # and a rebuild of the same commit from a normal clone got other bytes.
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Resolve version
         id: ver
@@ -251,7 +258,10 @@ jobs:
           # DOA: this step hardcoded libsecp256k1.so.2 while the runner's
           # libsecp256k1-dev provides .so.1 — find matched nothing and the binary's
           # only dynamic non-glibc dependency went unbundled. Resolve, don't guess.
-          ldd "${PKG}/c2pool-${COIN}" | awk '/=> \//{print $3}' | while read -r so; do
+          # ldd reads the binary in the build tree: its in-tree RUNPATH entries
+          # are $ORIGIN-relative (cmake/ReproducibleBuild.cmake), so they resolve
+          # there (libdash_scriptcheck.so) and not from the copy in ${PKG}/.
+          ldd "build_${COIN}/src/c2pool/c2pool-${COIN}" | awk '/=> \//{print $3}' | while read -r so; do
             case "$(basename "$so")" in
               libc.so*|libm.so*|libdl.so*|librt.so*|libpthread.so*|ld-linux*|libstdc++.so*|libgcc_s.so*|libresolv.so*) continue ;;
             esac
@@ -272,7 +282,16 @@ jobs:
           # paths: c2pool-<coin> -> $ORIGIN/lib, lib/*.so that carry a RUNPATH ->
           # $ORIGIN. Fails if the binary has no $ORIGIN/lib entry at all.
           cmake -DPKG_DIR="${PKG}" -P scripts/ci/linux_pkg_normalize_runpath.cmake
-          tar czf "${PKG}.tar.gz" "${PKG}/"
+          # Deterministic tarball: entries sorted by name, every mtime set to the
+          # commit time, owner 0:0 by number, no group/other write bit, and gzip
+          # with no name or time stamp. A plain `tar czf` records the copy time
+          # of every file, the runner's user and the directory read order.
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          tar --sort=name --format=gnu \
+              --mtime="@${SOURCE_DATE_EPOCH}" \
+              --owner=0 --group=0 --numeric-owner \
+              --mode='u+rwX,go+rX,go-w' \
+              -cf - "${PKG}/" | gzip -n > "${PKG}.tar.gz"
 
       # ...and again on the STRIPPED binary that is actually inside the tarball
       # users download. The rodata leg of the guard survives strip, so this is a
