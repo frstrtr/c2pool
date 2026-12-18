@@ -179,6 +179,11 @@ inline std::string start_wait_line(const StartupResult& r) {
            " Monero blocks to go; no store, no relay and no miners' port before that)";
 }
 
+// The line of a start that waits for its Monero tip's weights: no check can run without them.
+inline std::string start_weights_line() {
+    return "start: waiting for the weights of the newest Monero block (no store, no relay and no miners' port before that)";
+}
+
 struct StartOutcome {
     bool stopped = false;  // the caller stopped while the start waited
     StartupResult result;  // the last checks
@@ -186,18 +191,20 @@ struct StartOutcome {
 
 // The checks of a start, again while its starting block is not deep enough: `check` runs them at the Monero tip of the
 // moment (none: the tip's weights are not recorded yet), `line` is called at each check that waits (first: the wait's
-// first), `pause` between two checks (false: the caller stops). Ends when the checks pass, when they refuse (the
-// starting block left the chain), or at the caller's stop.
+// first) and, with no result, at each moment without the weights, `pause` between two checks (false: the caller stops).
+// Ends when the checks pass, when they refuse (the starting block left the chain), or at the caller's stop.
 inline StartOutcome start_when_deep(const std::function<std::optional<StartupResult>()>& check,
                                     const std::function<bool()>& pause,
-                                    const std::function<void(const StartupResult&, bool first)>& line) {
+                                    const std::function<void(const StartupResult*, bool first)>& line) {
     StartOutcome out;
     for (bool first = true;;) {
         if (std::optional<StartupResult> r = check()) {
             out.result = std::move(*r);
             if (!out.result.waits()) return out;
-            line(out.result, first);
+            line(&out.result, first);
             first = false;
+        } else {
+            line(nullptr, false);
         }
         if (!pause()) {
             out.stopped = true;

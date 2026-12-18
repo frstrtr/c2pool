@@ -1649,7 +1649,7 @@ void startup() {
     const auto run = [&](const std::vector<std::optional<pb::StartupInputs>>& tips, std::size_t stop_after) {
         struct Run {
             pb::StartOutcome out;
-            std::size_t checks = 0, pauses = 0, lines = 0, firsts = 0;
+            std::size_t checks = 0, pauses = 0, lines = 0, firsts = 0, no_weights = 0;
         } r;
         r.out = pb::start_when_deep(
                 [&]() -> std::optional<pb::StartupResult> {
@@ -1658,8 +1658,8 @@ void startup() {
                     return pb::startup_checks(*in);
                 },
                 [&] { return ++r.pauses < stop_after; },
-                [&](const pb::StartupResult&, bool first) {
-                    ++r.lines;
+                [&](const pb::StartupResult* at, bool first) {
+                    ++(at != nullptr ? r.lines : r.no_weights);
                     r.firsts += first ? 1 : 0;
                 });
         return r;
@@ -1673,6 +1673,8 @@ void startup() {
     check(!passes.out.stopped && passes.out.result.ok() && passes.checks == 4 && passes.pauses == 3 && passes.lines == 2
                   && passes.firsts == 1,
           "startup: the wait ends at the depth: the checks again at each tip, none while a tip's weights are not recorded");
+    check(passes.no_weights == 1 && pb::start_weights_line().find("waiting for the weights") != std::string::npos,
+          "startup: ... a tip without its weights is told too");
     std::optional<pb::StartupInputs> gone = at_tip(kPoolH + deep - 1);
     gone->hash_at = [](std::uint64_t h) -> std::optional<pb::Hash32> { return mon_block(h + 1); };
     const auto left = run({at_tip(kPoolH + deep - 2), gone, at_tip(kPoolH + deep)}, 100);

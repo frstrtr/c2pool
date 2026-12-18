@@ -1057,7 +1057,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     std::signal(SIGINT, on_sigint);
     std::signal(SIGTERM, on_sigint);
     const auto wait_clock_s = []() { return pb::RelayClock::system().mono_ms() / 1000; };
-    std::uint64_t last_wait_line_s = 0;
+    std::uint64_t last_wait_line_s = wait_clock_s();
     const pb::StartOutcome so = pb::start_when_deep(
             checks_now,
             [&] {
@@ -1067,11 +1067,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 if (!g_stop.load()) std::this_thread::sleep_for(std::chrono::milliseconds(500));
                 return !g_stop.load();
             },
-            [&](const pb::StartupResult& r, bool first) {
+            [&](const pb::StartupResult* r, bool first) {  // none: no weights yet, a moment at a new tip as a rule
                 const std::uint64_t now = wait_clock_s();
                 if (!first && (cfg.status_every_s == 0 || now < last_wait_line_s + cfg.status_every_s)) return;
                 last_wait_line_s = now;
-                std::printf("%s\n", pb::start_wait_line(r).c_str());
+                std::printf("%s\n", (r != nullptr ? pb::start_wait_line(*r) : pb::start_weights_line()).c_str());
                 std::fflush(stdout);
             });
     if (so.stopped) {
