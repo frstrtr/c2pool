@@ -12572,7 +12572,7 @@ void launchsign() {
         (void)h.add(table0(net));  // somebody to send to
         at_start = kv;
         const bool none_yet = calls == 0 && order(l, R::Counts);
-        fs::create_hard_link(d.file(pool), d.base / "same_file");  // a second name of the file that is there now
+        std::FILE* same_file = std::fopen(d.file(pool).string().c_str(), "rb");  // the file that is there now
         const pb::NodeEventResult r = h.mine(l, 1, 4400, false);
         first = h[l].tree().best().id;
         const std::string after = file_bytes(d.file(pool));
@@ -12583,7 +12583,12 @@ void launchsign() {
         check(carriers_out(h, l) == 1 && f.sign() == S::Held && d.open(pool).sign() == S::Held
                       && after.size() == bytes.size() && differ == 1,
               "launchsign: the sign says that the node held a chain (one byte of it changed), and the frame went out");
-        check(file_bytes(d.base / "same_file") == after,
+        std::string same;
+        if (same_file != nullptr) {
+            for (int c = std::fgetc(same_file); c != EOF; c = std::fgetc(same_file)) same.push_back(static_cast<char>(c));
+            std::fclose(same_file);
+        }
+        check(!same.empty() && same == after,
               "launchsign: the value is changed in place: the file is the one that the empty start wrote");
         const pb::NodeEventResult r2 = h.mine(l, 1, 4401, false);
         check(r2.action == pb::NodeAction::Placed && calls == 1 && carriers_out(h, l) == 2,
@@ -20786,8 +20791,11 @@ void launchjob() {
               "position");
         h.q.clear();
     }
-    {  // before, an order that waits
-        const std::size_t l = launcher();
+    {  // before, an order that waits: a node with a store
+        h.kvs.push_back(std::make_unique<MemoryKv>());
+        MemoryKv& kv = *h.kvs.back();
+        const std::size_t l = h.nodes.size();
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(l), &kv));
         PassRig rig(h, l);
         deep(62);
         rig.pass(in_attempt(false));
@@ -20801,6 +20809,8 @@ void launchjob() {
                       && rig.mine_job() != 0 && h[l].tree().best().pos == 1,
               "launchjob: a share handed over before the pass that withdraws is placed, and the node goes on above the first "
               "position");
+        check(kv.data.count(pb::store_keys::caught(0)) != 0 && h[l].caught_up(),
+              "launchjob: ... its store gets the mark with that carrier, the named chain beside it");
         h.q.clear();
     }
     {  // chain, idle
