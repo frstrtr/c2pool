@@ -26,7 +26,8 @@
 //       disabled verifier never reaching the sink.
 // Suite C: NodeRxVerifier; suite D (seedstarve, alone: the argument
 // `seedstarve`): its turns (the keying install, a residency read, a pin
-// update) against back-to-back hashes.
+// update) against back-to-back hashes. The argument `base` runs suites A to C;
+// ctest runs the two sections as two entries, no argument runs all four suites.
 // HEAVY: 2 x 256 MiB light caches per verifier instance (light mode only,
 // never the 2 GiB dataset). Built only under XMR_BUILD_RANDOMX (the
 // non-sanitizer CI leg). Nonzero exit on any failure.
@@ -649,16 +650,16 @@ int main(int argc, char** argv) {
     std::printf("== v37_xmr_o2_randomx_kat (X8 vector: mainnet block %llu) ==\n",
                 static_cast<unsigned long long>(kHeight));
     const std::string only = argc > 1 ? argv[1] : "";
-    if (!only.empty() && only != "seedstarve") {
-        std::printf("unknown section %s (none: all; seedstarve: suite D alone)\n", only.c_str());
+    if (!only.empty() && only != "base" && only != "seedstarve") {
+        std::printf("unknown section %s (none: all; base: suites A to C; seedstarve: suite D alone)\n", only.c_str());
         return 2;
     }
-    if (only.empty()) {
+    if (only != "seedstarve") {
         suite_a(kat);
         suite_b(kat);
         suite_c(kat);
     }
-    suite_d(kat);
+    if (only != "base") suite_d(kat);
     std::printf("== %s (%d failures) ==\n", fails ? "FAIL" : "OK", fails);
     return fails ? 1 : 0;
 }
