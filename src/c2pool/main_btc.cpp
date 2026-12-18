@@ -140,7 +140,7 @@ static void print_usage()
         "Usage: c2pool-btc [--testnet | --testnet4 | --regtest] --bitcoind HOST:PORT\n"
         "                  [--p2pool HOST:PORT]\n"
         "\n"
-        "  --version       print \"c2pool-btc <version>\" and exit\n"
+        "  --version       print \"c2pool-btc <version> tls=on|off openssl=<version|none>\" and exit\n"
         "  --testnet       BTC testnet3 chain (genesis 000000000933ea01...)\n"
         "  --testnet4      BTC testnet4 chain (genesis 00000000da84f2ba...)\n"
         "  --regtest       BTC regtest chain (genesis 0f9188f13cb7b2c7...)\n"
@@ -353,12 +353,15 @@ int main(int argc, char* argv[])
         }
         else if (arg == "--version")
         {
-            // tls=: the TLS stratum listener is built in (on) or not.
+            // tls=: the TLS stratum listener is built in (on) or not;
+            // openssl=: the OpenSSL it links (none without TLS).
 #ifdef C2POOL_VERSION
             std::cout << "c2pool-btc " << C2POOL_VERSION
-                      << " tls=" << (core::stratum_tls_supported() ? "on" : "off") << "\n";
+                      << " tls=" << (core::stratum_tls_supported() ? "on" : "off")
+                      << " openssl=" << core::stratum_tls_openssl_version() << "\n";
 #else
-            std::cout << "c2pool-btc dev tls=" << (core::stratum_tls_supported() ? "on" : "off") << "\n";
+            std::cout << "c2pool-btc dev tls=" << (core::stratum_tls_supported() ? "on" : "off")
+                      << " openssl=" << core::stratum_tls_openssl_version() << "\n";
 #endif
             return 0;
         }

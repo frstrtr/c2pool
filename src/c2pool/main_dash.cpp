@@ -14192,9 +14192,11 @@ int main(int argc, char** argv)
             // (BLS-dark) binary is otherwise indistinguishable here, and this is
             // the surface operators and scripts read. bls= is the last token so
             // an inventory can match it with `--version | grep -oE 'bls=[a-z]+'`.
-            // tls= before it: the TLS stratum listener is built in (on) or not.
+            // tls= before it: the TLS stratum listener is built in (on) or not;
+            // openssl=: the OpenSSL it links (none without TLS).
             std::cout << "c2pool-dash " << C2POOL_VERSION
                       << " tls=" << (core::stratum_tls_supported() ? "on" : "off")
+                      << " openssl=" << core::stratum_tls_openssl_version()
                       << " bls=" << dash::coin::vendor::bls_backend_name() << "\n";
             return 0;
         }

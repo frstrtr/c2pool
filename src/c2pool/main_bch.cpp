@@ -964,9 +964,11 @@ int main(int argc, char** argv)
         if (import_found_blocks.is_value(i))
             continue;   // an --import-found-blocks value (the pass above)
         if (std::strcmp(argv[i], "--version") == 0) {
-            // tls=: the TLS stratum listener is built in (on) or not.
+            // tls=: the TLS stratum listener is built in (on) or not;
+            // openssl=: the OpenSSL it links (none without TLS).
             std::cout << "c2pool-bch " << C2POOL_VERSION
-                      << " tls=" << (core::stratum_tls_supported() ? "on" : "off") << "\n";
+                      << " tls=" << (core::stratum_tls_supported() ? "on" : "off")
+                      << " openssl=" << core::stratum_tls_openssl_version() << "\n";
             return 0;
         }
         else if (std::strcmp(argv[i], "--help") == 0)     want_help = true;

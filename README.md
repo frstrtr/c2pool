@@ -369,6 +369,16 @@ signed binaries from
 build (`build_type=Debug` + `--preset conan-debug`) is several times larger
 and slower and is meant for development only.
 
+**libsecp256k1 version.** The release packages link libsecp256k1 **v0.8.0**
+(bitcoin-core/secp256k1, commit `6e2c8bc4`, recovery module on) on Linux,
+macOS and Windows, built from source by `scripts/ci/build_linux_secp256k1.sh`,
+`scripts/ci/build_macos_deps.sh` and the Windows release job. A source build
+needs 0.2.0 or newer with the schnorrsig and extrakeys modules, so Ubuntu
+24.04's `libsecp256k1-dev` (0.2.0) above is enough. To link the same library
+as the release packages, build v0.8.0 with the steps in
+[build libsecp256k1 from source](doc/build-unix.md#ubuntu-2204-build-libsecp256k1-from-source)
+and point CMake at it.
+
 **Linux (Ubuntu 22.04)** — the 24.04 steps above apply, except libsecp256k1:
 Ubuntu 22.04's `libsecp256k1-dev` (0.1) is too old. Build libsecp256k1 v0.8.0
 from source first, with the recovery module on, and point CMake at it:
@@ -1588,7 +1598,10 @@ changes.
 - A bad set (one flag without the others, a host that is not an IP address, a
   certificate or key that does not load) is refused at start. A build without
   OpenSSL (CMake `-DC2POOL_STRATUM_TLS=OFF`; the default on macOS and Windows
-  for now) refuses the three flags; `--version` says `tls=on` or `tls=off`.
+  for now) refuses the three flags; `--version` says `tls=on` or `tls=off`,
+  then `openssl=<version>` (the OpenSSL the binary links; `openssl=none`
+  without TLS). The Linux release packages link a pinned OpenSSL
+  (`scripts/ci/build_linux_openssl.sh`).
   The startup log names the listener and the certificate: `stratum TLS:
   listening on 0.0.0.0:3334 (stratum+ssl://, TLS 1.2+; subject
   /CN=pool.example.org, valid until ...)`, with a warning when the
@@ -1709,7 +1722,7 @@ legacy YAML key set.
 
 | CLI flag | YAML key | Default | Description |
 |----------|----------|---------|-------------|
-| `--version` | -- | | Print `c2pool-ltc <version> embedded=ltc,doge,nmc` (the coins with an embedded node in this binary) and exit |
+| `--version` | -- | | Print `c2pool-ltc <version> tls=on\|off openssl=<version\|none> embedded=ltc,doge,nmc` (the TLS listener, the OpenSSL it links, and the coins with an embedded node in this binary) and exit |
 | `--integrated` | `integrated` | **true** | Full P2P pool mode |
 | `--solo` | `solo` | false | Solo pool (no sharechain) |
 | `--custodial` | `custodial` | false | Custodial pool (single-address coinbase) |

@@ -479,6 +479,7 @@ jobs:
               nmc_reconstruct_won_block_test \
               nmc_template_builder_test \
               nmc_underfill_guard_test \
+              release_pinned_libs_kat \
               rpc_request_test \
               share_test \
               sharechain_test \
@@ -2491,20 +2492,28 @@ jobs:
 
       - name: Build secp256k1
         run: |
+          # Pinned tag + commit, the same as the macOS (scripts/ci/build_macos_deps.sh)
+          # and Linux (scripts/ci/build_linux_secp256k1.sh) lanes; change all
+          # three together. Upstream's default branch moves under every build.
+          $secpRef = "v0.8.0"
+          $secpCommit = "6e2c8bc4ecdc6e71dbe7a368f360d8d453ce435d"
           # Bounded retry + shallow: survive a stalled fetch on the lossy
           # WAN uplink (GIT_HTTP_LOW_SPEED_* aborts the stall in ~20s).
           for ($i = 1; $i -le 3; $i++) {
-            git clone --depth 1 https://github.com/bitcoin-core/secp256k1 secp256k1-src
+            git clone --depth 1 --branch $secpRef https://github.com/bitcoin-core/secp256k1 secp256k1-src
             if ($LASTEXITCODE -eq 0) { break }
             if ($i -eq 3) { Write-Host "::error::secp256k1 clone failed after 3 attempts"; exit 1 }
             Write-Host "::warning::secp256k1 clone attempt $i/3 stalled; retrying"
             Remove-Item -Recurse -Force secp256k1-src -ErrorAction SilentlyContinue
             Start-Sleep -Seconds ($i * 5)
           }
+          $secpGot = (git -C secp256k1-src rev-parse HEAD).Trim()
+          if ($secpGot -ne $secpCommit) { Write-Host "::error::secp256k1 $secpRef resolved to $secpGot, expected $secpCommit"; exit 1 }
           # -DSECP256K1_ENABLE_MODULE_RECOVERY=ON: upstream defaults this module
           # OFF, and with it off the recovery header (secp256k1_recovery.h) is
-          # NOT installed and the recovery symbols are NOT compiled. Linux gets
-          # it from libsecp256k1-dev, macOS from scripts/ci/build_macos_deps.sh;
+          # NOT installed and the recovery symbols are NOT compiled. Linux packages
+          # get it from scripts/ci/build_linux_secp256k1.sh, macOS from
+          # scripts/ci/build_macos_deps.sh;
           # this source build must enable it explicitly so spork.hpp's
           # <secp256k1_recovery.h> resolves and secp256k1_ecdsa_recover* link.
           cmake -B secp256k1-src/build -S secp256k1-src -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${env:GITHUB_WORKSPACE}/secp256k1" -DSECP256K1_ENABLE_MODULE_RECOVERY=ON -DSECP256K1_BUILD_TESTS=OFF -DSECP256K1_BUILD_EXHAUSTIVE_TESTS=OFF -DSECP256K1_BUILD_BENCHMARK=OFF -DSECP256K1_BUILD_EXAMPLES=OFF
@@ -2664,16 +2673,23 @@ jobs:
 
       - name: Build secp256k1
         run: |
+          # Pinned tag + commit, the same as the macOS (scripts/ci/build_macos_deps.sh)
+          # and Linux (scripts/ci/build_linux_secp256k1.sh) lanes; change all
+          # three together. Upstream's default branch moves under every build.
+          $secpRef = "v0.8.0"
+          $secpCommit = "6e2c8bc4ecdc6e71dbe7a368f360d8d453ce435d"
           # Bounded retry + shallow: survive a stalled fetch on the lossy
           # WAN uplink (GIT_HTTP_LOW_SPEED_* aborts the stall in ~20s).
           for ($i = 1; $i -le 3; $i++) {
-            git clone --depth 1 https://github.com/bitcoin-core/secp256k1 secp256k1-src
+            git clone --depth 1 --branch $secpRef https://github.com/bitcoin-core/secp256k1 secp256k1-src
             if ($LASTEXITCODE -eq 0) { break }
             if ($i -eq 3) { Write-Host "::error::secp256k1 clone failed after 3 attempts"; exit 1 }
             Write-Host "::warning::secp256k1 clone attempt $i/3 stalled; retrying"
             Remove-Item -Recurse -Force secp256k1-src -ErrorAction SilentlyContinue
             Start-Sleep -Seconds ($i * 5)
           }
+          $secpGot = (git -C secp256k1-src rev-parse HEAD).Trim()
+          if ($secpGot -ne $secpCommit) { Write-Host "::error::secp256k1 $secpRef resolved to $secpGot, expected $secpCommit"; exit 1 }
           # The recovery module is OFF upstream; spork.hpp needs it.
           cmake -B secp256k1-src/build -S secp256k1-src -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${env:GITHUB_WORKSPACE}/secp256k1" -DSECP256K1_ENABLE_MODULE_RECOVERY=ON -DSECP256K1_BUILD_TESTS=OFF -DSECP256K1_BUILD_EXHAUSTIVE_TESTS=OFF -DSECP256K1_BUILD_BENCHMARK=OFF -DSECP256K1_BUILD_EXAMPLES=OFF
           cmake --build secp256k1-src/build --config Release
