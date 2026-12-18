@@ -8916,11 +8916,21 @@ void cform_moves() {
           "node, the older table still after the tip moved");
     w.links[c.node]->disconnect(w.id(c.node, o.node));
     w.run();
+    // V, at 23, is linked when it takes the new rules: C holds 23, so it judges V's carrier at 24
+    w.connect(c.node, v.node);
+    w.run();
+    const bool first = mine_more(h, w, v, 1, 42350);
+    check(first && h[v.node].tree().best().pos == y && h[v.node].ar().rows().size() == 1
+                  && h[c.node].deferred().holds_id(h[v.node].tree().best().id) && h[c.node].tree().best().pos == 32
+                  && c.relay->strikes_of(w.id(c.node, v.node)) == 0,
+          "cform_moves: other_epoch_deferred: C, with the older table, defers V's carrier at 24 by the full one: no strike");
+    w.links[c.node]->disconnect(w.id(c.node, v.node));
+    w.run();
     // V's chain with the rules, heavier than C's: C goes over through the joiner, though the fork at 23 lies above its
     // journal base
-    const bool grown = mine_more(h, w, v, 60 - (y - 1), 42400) && h[v.node].ar().rows().size() == 1;
+    const bool grown = mine_more(h, w, v, 60 - y, 42400) && h[v.node].ar().rows().size() == 1;
     const pb::Hash32 tip = h[v.node].tree().best().id;
-    w.connect(c.node, v.node);
+    w.reconnect(c.node, v.node);
     int secs = 0;
     for (; secs < 60 && h[c.node].tree().best().id != tip; ++secs)
         join_second(h, w, {v.relay.get(), c.relay.get()}, *c.relay);
@@ -8944,8 +8954,8 @@ void cform_moves() {
     catch_second(h, w, {o.relay.get(), d.relay.get()});
     const bool before = h[d.node].tree().best().pos == gone - 3 && h[d.node].table().attempts.empty();
     const bool last = mine_more(h, w, d, 1, 43500) && h[d.node].table().attempts.empty();
-    const bool first = mine_more(h, w, d, 1, 43500) && h[d.node].table().attempts.size() == 1 && !h[d.node].hold_state().hold;
-    check(long_chain && before && last && first && mine_more(h, w, d, 1, 43500)
+    const bool full = mine_more(h, w, d, 1, 43500) && h[d.node].table().attempts.size() == 1 && !h[d.node].hold_state().hold;
+    check(long_chain && before && last && full && mine_more(h, w, d, 1, 43500)
                   && tip_epoch(h, d.node) == std::optional<std::uint16_t>(0) && h[d.node].ar().rows().empty(),
           "cform_moves: once S shows the voted window no more (tip 154) the full table stands again, no hold, and the node "
           "goes on with epoch 0");
@@ -9053,8 +9063,26 @@ void late_node_stands() {
     for (int i = 0; i < 3; ++i) r.second({r.v.relay.get()});
     const pb::PathbNode::HoldState u = h[r.j.node].hold_state();
     check(mined && h[r.j.node].tree().best().id == h[r.v.node].tree().best().id && !u.late && u.epoch_cur == 1
-                  && h[r.j.node].ar().rows().size() == 1 && h.job(r.j.node, 1, nonce + 2),
-          "late_node_stands: a chain with the new rules takes J past 24: the wait ends without a restart, J gives jobs");
+                  && h[r.j.node].ar().rows().size() == 1 && h.job(r.j.node, 1, nonce + 2)
+                  && !h[r.j.node].comparison_paused(po),
+          "late_node_stands: a chain with the new rules takes J past 24: the wait ends without a restart, J gives jobs, the "
+          "comparison made while it waited is gone");
+    // a node that comes from below: the page that crosses 24 brings bodies it does not place. It asks on at once, so no
+    // job for 24 goes out between that page and the proof
+    LateRig q(/*short_pages=*/true);
+    (void)q.old_chain(F + 1, 44600);
+    KatRelay below = kat_relay(q.h, q.w, q.with, false, false, nullptr, LateRig::old_rules);
+    q.w.connect(q.o.node, below.node);
+    bool no_job = true;
+    secs = 0;
+    for (; secs < 120 && !q.h[below.node].hold_state().late; ++secs) {
+        q.second({below.relay.get()});
+        if (q.h[below.node].tree().best().pos == q.y - 1)
+            no_job = no_job && q.h[below.node].make_template(q.h.now).status != pb::TemplateStatus::Ok;
+    }
+    check(q.ok && q.h[below.node].hold_state().late && q.h[below.node].tree().best().pos == q.y - 1 && no_job,
+          "late_node_stands: an empty store steps from position 0 to 23 and waits there after " + std::to_string(secs)
+                  + " s; at 23 it gave no job at any time");
 }
 
 // on_time_node_activates: 96 Monero heights of the old chain beyond the carrier at 23 (the node is on time, the miners
@@ -9124,6 +9152,19 @@ void open_page_never_answered() {
           "open_page_never_answered: at the limit of the first page J gives jobs again, P's comparison still open");
     check(mine_on(h, r.w, r.j.node, 1, 46900) && h[r.j.node].tree().best().pos == r.y && h[r.j.node].ar().rows().size() == 1,
           "open_page_never_answered: J's share at 24 activates the new rules");
+    // the peer leaves before the limit: what it has shown goes with it
+    LateRig q(/*short_pages=*/true);
+    (void)q.old_chain(F + 1, 46600);
+    std::uint64_t shown = 0;
+    q.w.edit = [&](FakeWire::Msg& m) {
+        if (m.to == q.j.node && !m.f.empty() && m.f[0] == pb::kOpFcHeaders && ++shown > 1) m.f.clear();
+    };
+    q.w.reconnect(q.o.node, q.j.node);
+    for (int i = 0; i < 60 && q.status() != pb::TemplateStatus::LateCheck; ++i) q.second();
+    const bool checking = q.ok && q.status() == pb::TemplateStatus::LateCheck;
+    q.w.links[q.o.node]->disconnect(q.w.id(q.o.node, q.j.node));
+    q.w.run();
+    check(checking && q.status() == pb::TemplateStatus::Ok, "open_page_never_answered: the peer leaves: J gives jobs at once");
 }
 
 // memory_passed: J, an empty store whose table lists the vote, finds only the old chain; its joiner's attempt ends at the
@@ -9194,23 +9235,36 @@ void open_link_old_chain_grows() {
     const bool late = r.ok && h[r.j.node].hold_state().late;
     std::uint64_t asks = 0;
     std::set<pb::Hash32> stops;
+    const pb::Hash32 own = h[r.j.node].tree().best().id;
+    bool resumed = true;
     r.w.edit = [&](FakeWire::Msg& m) {
         if (m.from != r.j.node || m.to != r.o.node || m.f.empty() || m.f[0] != pb::kOpFcGetHeaders) return;
         pb::GetHeaders q;
         ++asks;
-        if (pb::decode_fc_getheaders(m.f, 0, q).ok()) stops.insert(q.stop);
+        if (!pb::decode_fc_getheaders(m.f, 0, q).ok()) return;
+        stops.insert(q.stop);
+        resumed = resumed && q.from != own;
     };
     const std::uint64_t rounds = 3;
-    bool mined = true;
+    bool mined = true, newest = true;
     for (std::uint64_t i = 0; i < rounds * timeout; ++i) {
         mined = mined && mine_on(h, r.w, r.o.node, static_cast<std::size_t>(i % 5), 47200 + static_cast<std::uint32_t>(i));
+        const auto m = h[r.j.node].moved_to().find(r.w.id(r.j.node, r.o.node));
+        newest = newest && m != h[r.j.node].moved_to().end() && m->second == h[r.o.node].tree().best().id;
         r.second();
     }
+    check(newest, "open_link_moved_peer: the stop is the carrier O sent last, not an older one J asked for as a parent");
+    check(asks >= 1 && resumed, "open_link_moved_peer: each ask goes on from the last checked header, none from 23 again");
+    const std::uint64_t po = r.w.id(r.j.node, r.o.node);
     check(late && mined && asks >= rounds - 1 && asks <= rounds + 1 && stops.size() == asks
                   && h[r.j.node].hold_state().late && h[r.j.node].tree().best().pos == r.y - 1
-                  && r.j.relay->strikes_of(r.w.id(r.j.node, r.o.node)) == 0,
+                  && r.j.relay->strikes_of(po) == 0,
           "open_link_moved_peer: O sends a carrier a second: J asks it " + std::to_string(asks) + " times in "
                   + std::to_string(rounds * timeout) + " s, each time up to O's newest carrier, and waits on");
+    r.w.links[r.o.node]->disconnect(r.w.id(r.o.node, r.j.node));
+    r.w.run();
+    check(h[r.j.node].moved_to().empty() && !h[r.j.node].comparison_paused(po) && h[r.j.node].hold_state().late,
+          "open_link_moved_peer: O leaves: J keeps nothing of the comparison and waits on");
 }
 
 // ... C, a node updated late on the old chain, is J's one peer; V's heavier chain takes C over. C's next carrier names the
@@ -9236,15 +9290,106 @@ void open_link_peer_goes_over() {
     check(late && grown && h[c.node].tree().best().id == h[r.v.node].tree().best().id && h[c.node].table().attempts.size() == 1
                   && h[r.j.node].hold_state().late && h[r.j.node].tree().best().pos == r.y - 1,
           "open_link_moved_peer: set-up: J waits at 23 on C's old chain; C went over to V's chain with the new rules");
+    // the walk down unknown parents is cut until J has asked C's headers from 23, so that the moved stop is what brings J
+    // there
+    const pb::Hash32 tip23 = h[r.j.node].tree().best().id;
+    bool anew = false;
+    r.w.edit = [&](FakeWire::Msg& m) {
+        if (m.from != r.j.node || m.to != c.node || m.f.empty()) return;
+        if (m.f[0] == pb::kOpFcGetHeaders) {
+            pb::GetHeaders q;
+            anew = anew || (pb::decode_fc_getheaders(m.f, 0, q).ok() && q.from == tip23);
+        } else if (m.f[0] == pb::kOpFcGetCarrier && !anew) {
+            m.f.clear();
+        }
+    };
     const bool mined = mine_more(h, r.w, r.v, 1, 47900);
     int secs = 0;
     for (; secs < 60 && h[r.j.node].tree().best().id != h[r.v.node].tree().best().id; ++secs)
         r.second({r.v.relay.get(), c.relay.get()});
     const pb::PathbNode::HoldState s = h[r.j.node].hold_state();
     check(mined && h[r.j.node].tree().best().id == h[r.v.node].tree().best().id && !s.late && s.epoch_cur == 1
-                  && h[r.j.node].ar().rows().size() == 1 && r.j.relay->strikes_of(r.w.id(r.j.node, c.node)) == 0,
+                  && h[r.j.node].ar().rows().size() == 1 && r.j.relay->strikes_of(r.w.id(r.j.node, c.node)) == 0
+                  && h[r.j.node].moved_to().empty(),
           "open_link_moved_peer: C's next carrier is the new stop: in " + std::to_string(secs)
                   + " s J is on C's chain past 24, over the same link");
+}
+
+// ... a peer with no comparison open: V, at 23 as J, is linked while J waits; nothing is to be compared. V takes the new
+// rules; its first two carriers do not reach J, the third names a parent J does not hold.
+void open_link_new_comparison() {
+    const std::uint64_t F = pb::kRuledLaneParams.open_bins;
+    LateRig r(false);
+    Harness& h = r.h;
+    (void)r.old_chain(F + 1, 48000);
+    r.w.reconnect(r.o.node, r.j.node);
+    for (int i = 0; i < 3; ++i) r.second();
+    const bool late = r.ok && h[r.j.node].hold_state().late;
+    r.w.connect(r.v.node, r.j.node);
+    r.w.run();
+    bool through = false;
+    std::uint64_t asks = 0;
+    r.w.edit = [&](FakeWire::Msg& m) {
+        if (m.f.empty()) return;
+        if (m.from == r.v.node && m.to == r.j.node && !through) {
+            m.f.clear();
+        } else if (m.from == r.j.node && m.to == r.v.node) {
+            if (m.f[0] == pb::kOpFcGetHeaders) ++asks;
+            if (m.f[0] == pb::kOpFcGetCarrier && asks == 0) m.f.clear();  // the walk down unknown parents is cut
+        }
+    };
+    bool mined = mine_more(h, r.w, r.v, 2, 48200);
+    const bool still = h[r.j.node].tree().best().pos == r.y - 1 && asks == 0;
+    through = true;
+    mined = mined && mine_more(h, r.w, r.v, 1, 48200);
+    int secs = 0;
+    for (; secs < 30 && h[r.j.node].tree().best().id != h[r.v.node].tree().best().id; ++secs) r.second({r.v.relay.get()});
+    check(late && mined && still && asks >= 1 && h[r.j.node].tree().best().id == h[r.v.node].tree().best().id
+                  && !h[r.j.node].hold_state().late,
+          "open_link_moved_peer: V had no comparison open: its carrier opens one, and in " + std::to_string(secs)
+                  + " s J is on V's chain past 24");
+}
+
+// ... the meter of that new comparison: N steps from position 0 to 23 on V's headers, then O's old chain makes it wait.
+// V's next carrier opens a comparison with V again; its first request goes out an abandon timeout after the last one.
+void open_link_meter() {
+    const std::uint64_t F = pb::kRuledLaneParams.open_bins, timeout = pb::kAbandonTimeoutDefault;
+    LateRig r(false);
+    Harness& h = r.h;
+    (void)r.old_chain(F + 1, 48400);
+    KatRelay n = kat_relay(h, r.w, r.with, false, false, nullptr, LateRig::old_rules);
+    std::vector<std::uint64_t> asks;  // the seconds of N's header requests to V
+    bool closed = false, cut = false;
+    r.w.edit = [&](FakeWire::Msg& m) {
+        if (m.f.empty()) return;
+        if (m.from == r.v.node && m.to == n.node && closed) {
+            m.f.clear();
+        } else if (m.from == n.node && m.to == r.v.node) {
+            if (m.f[0] == pb::kOpFcGetHeaders) {
+                asks.push_back(h.now);
+                cut = false;
+            }
+            if (m.f[0] == pb::kOpFcGetCarrier && cut) m.f.clear();  // the walk down unknown parents is cut
+        }
+    };
+    r.w.connect(r.v.node, n.node);
+    for (int i = 0; i < 60 && h[n.node].tree().best().pos != r.y - 1; ++i) r.second({r.v.relay.get(), n.relay.get()});
+    r.w.connect(r.o.node, n.node);
+    for (int i = 0; i < 60 && !h[n.node].hold_state().late; ++i) r.second({r.v.relay.get(), n.relay.get()});
+    const std::size_t before = asks.size();
+    closed = true;
+    bool mined = mine_more(h, r.w, r.v, 2, 48600);
+    closed = false;
+    cut = true;
+    mined = mined && mine_more(h, r.w, r.v, 1, 48600);
+    const bool near = r.ok && h[n.node].hold_state().late && before >= 1 && asks.size() == before
+                      && h.now + 2 < asks[before - 1] + timeout;
+    for (std::uint64_t i = 0; i < 2 * timeout && h[n.node].tree().best().id != h[r.v.node].tree().best().id; ++i)
+        r.second({r.v.relay.get(), n.relay.get()});
+    check(near && mined && asks.size() > before && asks[before] >= asks[before - 1] + timeout
+                  && h[n.node].tree().best().id == h[r.v.node].tree().best().id,
+          "open_link_moved_peer: a comparison that opens again with V asks no sooner than an abandon timeout after the last "
+          "request to it");
 }
 
 // ... the joiner path: J, an empty store, waits after an attempt at a server on the old chain. The server goes over to a
@@ -9297,6 +9442,8 @@ void open_link_joiner() {
 void open_link_moved_peer() {
     open_link_old_chain_grows();
     open_link_peer_goes_over();
+    open_link_new_comparison();
+    open_link_meter();
     open_link_joiner();
 }
 

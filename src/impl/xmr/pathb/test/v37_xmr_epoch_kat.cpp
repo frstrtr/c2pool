@@ -884,7 +884,10 @@ void passed_position() {
         check(table, "13 table_of_chain: past the activation position, while S shows the window, the older table (its attempt "
                      "left out, the compiled rules kept); before and after it the full one");
         check(side, "13 vote_side: the old chain holds position 24 with epoch 0 exactly as long");
-        bool new_side = true, named = true;
+        bool new_side = true, named = true, asked = true;
+        pb::EpochTable at_height = Tq;  // the same rules at a fixed position, the vote's activation position
+        at_height.attempts[0].kind = pb::kKindFixed;
+        at_height.attempts[0].fixed = hq;
         while (sn.pos <= hq + 2 * Q.window) {
             const std::uint64_t x = sn.pos;
             const std::uint16_t e = pb::epoch_at_held(Q, U.S, x, Tq);
@@ -892,8 +895,12 @@ void passed_position() {
                        && pb::other_side_of_vote(Q, U.S, x, 0, e, Tq) == (x >= hq) && !pb::other_side_of_vote(Q, U.S, x, 2, e, Tq);
             const std::optional<pb::VoteSide> v = pb::vote_side(Q, U.S, x - 1, U.ar, Tq);
             named = named && v.has_value() == (x > hq) && (!v || (v->h_act == hq && v->epoch == 1 && !v->older));
+            asked = asked && pb::vote_acts(Q, U.S, x, Tq) == (x == hq)
+                    && (x != hq || (pb::act(Q, U.S, x, at_height).has_value() && !pb::vote_acts(Q, U.S, x, at_height)));
             (void)sn.extend(U, pb::make_ballot(x < Q.window || x >= hq ? 1 : 0, false));
         }
+        check(asked, "13 vote_acts: the question before a job is asked at a vote's activation position alone; rules that come at "
+                     "a fixed position are taken without it");
         check(U.ar.rows().size() == 1 && old_side && new_side && named,
               "13 other_epoch_deferred: at the activation position and above, the other side's epoch is the other one of the "
               "two the vote names, on both chains; below it, and for any other number, it is none");
