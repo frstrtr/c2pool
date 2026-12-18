@@ -7,7 +7,11 @@
 #
 # The node runs on regtest with its coin peer pinned to a closed loopback port
 # and the dashboard on another free loopback port, so it needs no network and
-# no daemon. The dashboard takes its first stat sample 10 s after start, in
+# no daemon. Both ports come from below the kernel's ephemeral range
+# (net.ipv4.ip_local_port_range), the ports the kernel hands to outgoing
+# connections, so another process's connection does not hold them. A run
+# whose dashboard bind still fails with "Address already in use" starts again
+# on new ports, up to kStartTries times. The dashboard takes its first stat sample 10 s after start, in
 # memory; the periodic save to disk runs every 100 s. Each run here is stopped
 # 12 s after start, so a graph_db file holding that sample can only come from
 # the shutdown flush.
@@ -22,11 +26,25 @@ b=${1:?c2pool-bch binary}
 # job control gives them the default disposition, as a service has.
 set -m
 
-# A loopback port nothing listens on (bash /dev/tcp connect fails).
+kStartTries=5
+
+# The port range to pick from: 10000 up to the start of the ephemeral range;
+# when that leaves fewer than 1000 ports, the range above it up to 65535.
+port_lo=10000 port_hi=32767
+if read -r eph_lo eph_hi < /proc/sys/net/ipv4/ip_local_port_range 2>/dev/null; then
+    if [ "$eph_lo" -gt 11000 ]; then
+        port_hi=$((eph_lo - 1))
+    elif [ "$eph_hi" -lt 64535 ]; then
+        port_lo=$((eph_hi + 1)) port_hi=65535
+    fi
+fi
+
+# A loopback port in that range that nothing listens on (a bash /dev/tcp
+# connect fails).
 free_port() {
     local p
     for _ in $(seq 1 200); do
-        p=$(( 20000 + RANDOM % 40000 ))
+        p=$(( port_lo + (RANDOM * 32768 + RANDOM) % (port_hi - port_lo + 1) ))
         if ! (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
             echo "$p"; return 0
         fi
@@ -34,28 +52,51 @@ free_port() {
     return 1
 }
 
-fails=0
-run_one() {
-    local sig=$1 dir peer_port http_port pid rc up=0
+# Start the node on new ports and wait until its dashboard listens (up to
+# 60 s). Sets dir, http_port and pid. Returns 0 when it listens, 2 when the
+# dashboard bind failed with "Address already in use" (the caller starts
+# again), 1 on any other failure.
+start_node() {
+    local sig=$1 peer_port
     dir=$(mktemp -d "${TMPDIR:-/tmp}/bch_stop_${sig}.XXXXXX")
     peer_port=$(free_port) || { echo "no free port"; return 1; }
     http_port=$(free_port) || { echo "no free port"; return 1; }
+    while [ "$http_port" = "$peer_port" ]; do
+        http_port=$(free_port) || { echo "no free port"; return 1; }
+    done
     "$b" --pool --regtest --peer "127.0.0.1:$peer_port" \
          --http "127.0.0.1:$http_port" --data-dir "$dir" >"$dir/out.log" 2>&1 &
     pid=$!
-    # Wait for the dashboard to accept connections (up to 60 s), then for its
-    # first stat sample (10 s after start).
     for _ in $(seq 1 600); do
-        if (exec 3<>"/dev/tcp/127.0.0.1/$http_port") 2>/dev/null; then up=1; break; fi
+        if (exec 3<>"/dev/tcp/127.0.0.1/$http_port") 2>/dev/null; then return 0; fi
+        if grep -q 'Failed to start WebServer: .*Address already in use' "$dir/out.log"; then
+            echo "SIG$sig: dashboard port 127.0.0.1:$http_port in use; starting again on new ports"
+            kill -KILL "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+            rm -rf "$dir"
+            return 2
+        fi
         kill -0 "$pid" 2>/dev/null || break
         sleep 0.1
     done
-    if [ "$up" -ne 1 ]; then
-        echo "SIG$sig: c2pool-bch did not start (dashboard 127.0.0.1:$http_port never listened)"
-        kill -KILL "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
-        tail -n 40 "$dir/out.log"
+    echo "SIG$sig: c2pool-bch did not start (dashboard 127.0.0.1:$http_port never listened)"
+    kill -KILL "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    tail -n 40 "$dir/out.log"
+    return 1
+}
+
+fails=0
+run_one() {
+    local sig=$1 dir http_port pid rc try started=2
+    for try in $(seq 1 "$kStartTries"); do
+        start_node "$sig"; started=$?
+        [ "$started" -ne 2 ] && break
+    done
+    if [ "$started" -eq 2 ]; then
+        echo "SIG$sig: the dashboard port was in use on all $kStartTries starts"
         return 1
     fi
+    [ "$started" -eq 0 ] || return 1
+    # The dashboard listens; wait for its first stat sample (10 s after start).
     sleep 12
     if [ -e "$dir/testnet/bch/graph_db" ]; then
         echo "SIG$sig: graph_db exists before the stop signal; the check cannot tell"
