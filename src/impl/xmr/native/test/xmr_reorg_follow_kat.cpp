@@ -70,6 +70,8 @@
 //   M  RESUMED ROWS -- the native snapshot is newer than the rows' file: its
 //                   blocks above the file's last row have their RowWeights
 //                   after the load, the ones they had when they connected.
+//   N  NO INDEX YET -- a rows' save before there is an index to read them from
+//                   writes nothing and says so: the files stay as they were.
 //   D  BOUNDS    -- the relaxation buys no new powers. Deeper than
 //                   max_reorg_depth is refused and journaled; equal work
 //                   against our own block is KEPT (D-14) and the rival is held
@@ -1584,6 +1586,43 @@ static void test_resumed_rows() {
     fs::remove_all(dir);
 }
 
+// The whole of a file; empty when there is none.
+static std::string file_bytes(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+// N. A ROWS' SAVE BEFORE THERE IS AN INDEX. The rows are loaded before the native node is made. Until they have its index
+// nothing tells which of them are on the main chain, so a save has nothing to write; the files on the disk are good.
+static void test_rows_save_without_an_index() {
+    namespace fs = std::filesystem;
+    namespace pbn = c2pool::xmr::pathb;
+    const fs::path dir = fs::temp_directory_path() / ("xmr_reorg_follow_kat_noindex_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string table = (dir / "row_weights").string();
+    Rig g(8);
+    pbn::PathbFollowerRows rows(table);
+    rows.bind(g.idx);
+    g.idx->subscribe_rows([&rows](const ConsensusState& st, const ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); });
+    const OfferResult r9 = g.idx->offer_block(nullptr, Rig::block_for(g.main_ids.back(), 9, agc_at(*g.idx, 8), 0, 0), true);
+    std::string why;
+    const bool laid = r9.outcome == OfferOutcome::Connected && rows.save(why);
+    const std::vector<std::string> files = {rows.blobs_path(), table, rows.kept_path()};
+    std::vector<std::string> before;
+    for (const std::string& f : files) before.push_back(file_bytes(f));
+    pbn::PathbFollowerRows early(table);   // the next start, before its node
+    const bool loaded = early.load(why) && early.weights(r9.id).has_value();
+    why.clear();
+    const bool saved = early.save(why);
+    bool same = true;
+    for (std::size_t i = 0; i < files.size(); ++i) same = same && !before[i].empty() && file_bytes(files[i]) == before[i];
+    checkf(laid && loaded && !saved && why == "no index to read the rows from yet: nothing is written" && same,
+           "noindex: a save without an index writes nothing and says so, the three files are the ones they were (%s)",
+           why.c_str());
+    fs::remove_all(dir);
+}
+
 // Until `done` holds, looked at 300 times 10 ms apart at the most (the bound of the stratum KAT's waits); its last answer.
 template <class Done>
 static bool comes_true(Done done) {
@@ -1795,6 +1834,7 @@ int main() {
     test_alt_classes();
     test_alt_bytes_lower_only();
     test_rows_saver();
+    test_rows_save_without_an_index();
 
     std::printf("xmr_native_reorg_follow_kat: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;

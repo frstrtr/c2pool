@@ -385,7 +385,13 @@ public:
     // thread. The bounds are taken once, as they are when it begins; a row recorded after that is the next save's.
     // true: the three files are in their places; `why`, if it is not empty, then says that their directory could not be
     // synced (a power cut may bring an earlier save's back). false: `why` says which file is the one it was.
+    // Before bind() there is no index to say which rows are on the main chain: every row would be left out, and three
+    // empty files would take the place of good ones. Then nothing is written, and `why` says so.
     bool save(std::string& why) {
+        if (index_ == nullptr) {
+            why = "no index to read the rows from yet: nothing is written";
+            return false;
+        }
         std::lock_guard<std::mutex> one(save_mu_);  // only another save waits here; never taken under mu_
         why.clear();
         std::vector<Hash32> ids;
