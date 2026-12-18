@@ -1416,6 +1416,40 @@ TEST(CoinPeerManagerSeedPaths, DiscoveryOnRunsTheSeedPaths)
     EXPECT_EQ(r.getpeerinfo, 1);
 }
 
+// ─── Emergency re-arm guard across stop() ───────────────────────────────────
+// stop() cancels the emergency wait and releases the re-arm guard itself; the
+// cancelled wait's handler then touches no member, so it can neither release
+// the guard of a wait armed after a restart nor write into a manager that is
+// already gone (the last poll, after the manager's scope; ASan reports it).
+TEST(CoinPeerManagerEmergency, StopReleasesTheGuardAndACancelledWaitTouchesNothing)
+{
+    boost::asio::io_context ioc;
+    const auto dir = std::filesystem::temp_directory_path()
+                   / ("c2pool-emergency-guard-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    {
+        CoinPeerManager pm(ioc, "TEST", dir.string(), PeerManagerConfig{});
+        pm.start();
+        pm.arm_emergency_fallbacks();
+        EXPECT_EQ(pm.emergency_attempts(), 1);
+        pm.arm_emergency_fallbacks();               // armed: the guard holds
+        EXPECT_EQ(pm.emergency_attempts(), 1);
+        pm.stop();
+        pm.start();
+        pm.arm_emergency_fallbacks();
+        EXPECT_EQ(pm.emergency_attempts(), 2) << "stop() left the re-arm guard set";
+        ioc.restart();
+        ioc.poll();                                 // the first, cancelled wait's handler runs
+        pm.arm_emergency_fallbacks();               // the second wait is still armed
+        EXPECT_EQ(pm.emergency_attempts(), 2) << "a cancelled wait released the armed wait's guard";
+        pm.stop();
+    }
+    ioc.restart();
+    ioc.poll();                                     // cancelled waits of a manager that is gone
+    std::filesystem::remove_all(dir);
+}
+
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);

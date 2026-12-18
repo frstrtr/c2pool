@@ -354,6 +354,7 @@ public:
         m_fixed_seed_timer.cancel();
         m_http_seed_timer.cancel();
         m_emergency_timer.cancel();
+        m_emergency_active = false;  // the cancelled wait leaves it to us
         m_dns_resolver.cancel();
         if (!connect_only())  // the peer DB keeps the peers of a normal run
             save_peers();
@@ -578,8 +579,11 @@ public:
 
         m_emergency_timer.expires_after(std::chrono::seconds(delay));
         m_emergency_timer.async_wait([this](const boost::system::error_code& ec) {
+            // A cancelled wait (stop(), or the timer destroyed with the
+            // manager) touches no member: stop() releases the guard itself.
+            if (ec) return;
             m_emergency_active = false;                 // release guard once we act
-            if (ec || !m_running) return;
+            if (!m_running) return;
             try { bootstrap_from_dns_seeds(); }
             catch (const std::exception& e) {
                 LOG_WARNING << "[" << m_symbol
