@@ -522,13 +522,19 @@ public:
         return static_cast<int>(m_peers.size());
     }
 
-    /// Return per-peer info JSON array (daemon-style getpeerinfo).
+    /// Return per-peer info JSON array (daemon-style getpeerinfo), each row
+    /// with the peer manager's reputation fields (peer_reputation_json():
+    /// protected, score, source, sent, success_pct) when it knows the peer.
+    /// This broadcaster records every block/tx send into the peer manager,
+    /// so sent / success_pct are measured, not defaults.
     nlohmann::json get_peer_info() const
     {
+        // Taken before m_mutex: no lock is held across the two.
+        const auto reputation = m_peer_manager.reputation_snapshot();
         std::lock_guard<std::mutex> lock(m_mutex);
         nlohmann::json arr = nlohmann::json::array();
         for (const auto& [key, peer] : m_peers) {
-            arr.push_back({
+            nlohmann::json row = {
                 {"addr", key},
                 {"version", peer->node_p2p.peer_version()},
                 {"subver", peer->node_p2p.peer_subver()},
@@ -537,7 +543,10 @@ public:
                 {"conntime", peer->node_p2p.peer_uptime_sec()},
                 {"inbound", false},  // broadcaster only makes outbound connections
                 {"connected", peer->node_p2p.peer_version() > 0}
-            });
+            };
+            if (auto it = reputation.find(key); it != reputation.end())
+                row.update(it->second);
+            arr.push_back(std::move(row));
         }
         return arr;
     }

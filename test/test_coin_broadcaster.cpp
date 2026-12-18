@@ -1450,6 +1450,119 @@ TEST(CoinPeerManagerEmergency, StopReleasesTheGuardAndACancelledWaitTouchesNothi
     std::filesystem::remove_all(dir);
 }
 
+// ─── Broadcaster reputation rows (#2602) ─────────────────────────────────────
+// reputation_snapshot() / peer_reputation_json(): the fields LTC and DOGE
+// add to each /broadcaster_status and /merged_broadcaster_status peer row.
+
+namespace {
+const std::string kRepPeer = "45.33.32.1:9333";
+
+nlohmann::json only_reputation(const CoinPeerManager& pm)
+{
+    const auto snap = pm.reputation_snapshot();
+    EXPECT_EQ(snap.size(), 1u);
+    return snap.empty() ? nlohmann::json() : snap.begin()->second;
+}
+}  // namespace
+
+// A recorded success moves sent and success_pct; a peer with no send yet has
+// sent 0 and no success_pct (never a 0 % that was not measured).
+TEST(BroadcasterReputation, SuccessMovesSentAndSuccessPct)
+{
+    boost::asio::io_context ioc;
+    PeerManagerConfig cfg;
+    CoinPeerManager pm(ioc, "LTC", "/tmp", cfg);
+    pm.add_discovered_peer(NetService("45.33.32.1", 9333));
+    ASSERT_EQ(pm.reputation_snapshot().count(kRepPeer), 1u);
+
+    auto r = only_reputation(pm);
+    EXPECT_EQ(r["sent"], 0);
+    EXPECT_FALSE(r.contains("success_pct")) << r.dump();
+    EXPECT_EQ(r["source"], "addr_crawl");
+    EXPECT_EQ(r["protected"], false);
+    ASSERT_TRUE(r.contains("score"));
+    const int score_before = r["score"].get<int>();
+
+    pm.record_broadcast_success(kRepPeer);
+    r = only_reputation(pm);
+    EXPECT_EQ(r["sent"], 1);
+    EXPECT_DOUBLE_EQ(r["success_pct"].get<double>(), 100.0);
+    EXPECT_GT(r["score"].get<int>(), score_before);
+
+    pm.record_broadcast_success(kRepPeer);
+    pm.record_broadcast_failure(kRepPeer);
+    r = only_reputation(pm);
+    EXPECT_EQ(r["sent"], 3);
+    EXPECT_DOUBLE_EQ(r["success_pct"].get<double>(), 66.7);
+}
+
+// A recorded failure moves sent only: the success count stays, so the
+// success rate falls.
+TEST(BroadcasterReputation, FailureMovesSentOnly)
+{
+    boost::asio::io_context ioc;
+    PeerManagerConfig cfg;
+    CoinPeerManager pm(ioc, "DOGE", "/tmp", cfg);
+    pm.add_discovered_peer(NetService("45.33.32.1", 9333));
+
+    pm.record_broadcast_failure(kRepPeer);
+    auto r = only_reputation(pm);
+    EXPECT_EQ(r["sent"], 1);
+    EXPECT_DOUBLE_EQ(r["success_pct"].get<double>(), 0.0);
+
+    pm.record_broadcast_success(kRepPeer);
+    pm.record_broadcast_failure(kRepPeer);
+    r = only_reputation(pm);
+    EXPECT_EQ(r["sent"], 3);
+    EXPECT_DOUBLE_EQ(r["success_pct"].get<double>(), 33.3);
+
+    // An unknown key records nothing and adds no row.
+    pm.record_broadcast_failure("45.33.32.99:9333");
+    EXPECT_EQ(pm.reputation_snapshot().size(), 1u);
+}
+
+// The configured local daemon reports protected=true and no numeric score
+// (not the 999999 sentinel compute_score() keeps for peer selection).
+TEST(BroadcasterReputation, ProtectedPeerHasNoNumericScore)
+{
+    boost::asio::io_context ioc;
+    PeerManagerConfig cfg;
+    CoinPeerManager pm(ioc, "LTC", "/tmp", cfg);
+    ASSERT_TRUE(pm.set_local_node(NetService("192.168.1.1", 9333)));
+
+    auto r = only_reputation(pm);
+    EXPECT_EQ(r["protected"], true);
+    EXPECT_FALSE(r.contains("score")) << r.dump();
+    EXPECT_EQ(r["source"], "manual");
+    EXPECT_EQ(r.dump().find("999999"), std::string::npos) << r.dump();
+
+    pm.record_broadcast_success("192.168.1.1:9333");
+    r = only_reputation(pm);
+    EXPECT_EQ(r["sent"], 1);
+    EXPECT_FALSE(r.contains("score"));
+}
+
+// The reputation fields carry no address: exactly the five keys, and no
+// value names the peer. The web layer's coin peer masking therefore covers
+// them with no change.
+TEST(BroadcasterReputation, FieldsCarryNoAddress)
+{
+    PeerInfo p;
+    p.address = NetService("45.33.32.1", 9333);
+    p.source = PeerInfo::Source::dns_seed;
+    p.record_success();
+    p.record_failure();
+    const auto r = peer_reputation_json(p);
+
+    std::set<std::string> ks;
+    for (auto it = r.begin(); it != r.end(); ++it)
+        ks.insert(it.key());
+    EXPECT_EQ(ks, (std::set<std::string>{"protected", "score", "source", "sent", "success_pct"}));
+    EXPECT_EQ(r.dump().find("45.33.32"), std::string::npos) << r.dump();
+    EXPECT_EQ(r["source"], "dns_seed");
+    EXPECT_DOUBLE_EQ(r["success_pct"].get<double>(), 50.0);
+}
+
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
