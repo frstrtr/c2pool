@@ -89,7 +89,7 @@
 //   leaves from there on); restored() builds the store of a restart with the
 //   load's P-37 floor.
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

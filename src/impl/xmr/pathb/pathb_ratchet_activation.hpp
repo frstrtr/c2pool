@@ -62,7 +62,7 @@
 //              lock-in seen from S_best at pos(best) + 1 activates at y with
 //              pos(best) < y <= x
 //
-// Header-only. Not included by any running component.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

@@ -25,8 +25,7 @@
 //   Position 0 (the genesis node of the carrier chain): id = pool_id,
 //   H(0) = H + 1, b0 = H(0); a pure function of the identity.
 //
-// Integer and byte functions only. Header-only. Not included by any running
-// component; included by its KATs only.
+// Integer and byte functions only. Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

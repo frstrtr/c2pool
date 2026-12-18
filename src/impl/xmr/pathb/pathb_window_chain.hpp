@@ -29,7 +29,7 @@
 // A DEFER names what to fetch (a Monero block, A_t's weights, a bucket) or
 // rebuild (placements); it is never a verdict and is never cached.
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

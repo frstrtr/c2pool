@@ -47,7 +47,7 @@
 //     id = 1.. in the order of kMoneroRules; u64 value (len 8), (hf16, hf17)
 //     pair (len 16) or u8 formula version (len 1); 26 entries, 287 B.
 //
-// Header-only. Not included by any running component.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

@@ -28,7 +28,7 @@
 //     root; BAN on a mismatch. roots_ok_at reads both from the WindowAt bound
 //     to (tip, v).
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

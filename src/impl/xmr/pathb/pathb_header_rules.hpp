@@ -31,7 +31,7 @@
 //   admit_codec_then_resolve: #1a / #1b / #2 strictly before #3 / #5 / #15 seed
 //     (DEFER + fetch, or BAN the server) and before RandomX.
 //
-// Header-only. Not included by any running component.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

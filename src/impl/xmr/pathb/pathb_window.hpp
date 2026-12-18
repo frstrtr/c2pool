@@ -34,7 +34,7 @@
 //   window_root: Merkle-SUM, leaf = (sha256d(0x06 || payee || LE256(w)), w),
 //     node sums bound into the hash (0x07). [S3.2]
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

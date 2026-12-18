@@ -79,7 +79,7 @@
 // per request: the requesting peer's remaining P-42 bytes in the current
 // minute (BucketServeBudget::remaining), a lower fixed cap by flag.
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

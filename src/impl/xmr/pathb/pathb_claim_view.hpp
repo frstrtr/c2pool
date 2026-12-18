@@ -19,7 +19,7 @@
 //   A computed Mismatch on a ClaimLeaf / ClaimSpan basis: local alarm + DEFER,
 //   no strike token, no BAN, RandomX not called on its account.
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

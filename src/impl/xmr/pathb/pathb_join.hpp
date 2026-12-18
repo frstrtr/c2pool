@@ -53,7 +53,7 @@
 //   each with its own tree, store, AR, header index, window and key caches; an
 //   attempt never changes A; an ended attempt leaves nothing.
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

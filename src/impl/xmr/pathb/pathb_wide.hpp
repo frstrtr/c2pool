@@ -16,7 +16,7 @@
 //   W_max      : (W + w_b) x f_spend  <=  B x min(d_min, d_min(b)), both U320.
 //   merge-back : w_X x B  <  W x f_spend, both U320.
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

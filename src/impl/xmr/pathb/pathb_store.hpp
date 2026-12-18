@@ -127,7 +127,7 @@
 //        not place is skipped, and so is a row restored from its values whose
 //        S is not takeable.
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

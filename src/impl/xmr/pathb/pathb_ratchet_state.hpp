@@ -52,7 +52,7 @@
 //   the kept ones; a configuration with W_R > 4 or N_W > 26 is refused
 //   (ratchet_params_valid).
 //
-// Header-only. Not included by any running component.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

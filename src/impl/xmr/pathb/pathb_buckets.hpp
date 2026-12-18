@@ -30,7 +30,7 @@
 // BinMmr stores every complete subtree: append O(log n), prefix_root(n) and
 // prefix_proof(i, n) O(log n), truncate(n); from_peaks starts a prefix MMR.
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

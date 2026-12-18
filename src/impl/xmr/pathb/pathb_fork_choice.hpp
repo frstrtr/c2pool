@@ -56,7 +56,7 @@
 //   d. A header carries no carried bodies: no fold and no S on this path.
 //   decide_side_branch (pathb_headers_first.hpp) decides on the result.
 //
-// Header-only. Not included by any running component.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

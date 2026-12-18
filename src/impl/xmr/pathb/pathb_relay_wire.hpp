@@ -31,7 +31,7 @@
 // allocated; trailing bytes refuse; a frame above its buffer is OverBuffer
 // (DROP, no verdict). Encoders refuse what the decoders refuse.
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 

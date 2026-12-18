@@ -39,7 +39,7 @@
 //   No verdict reads a clock or the node's journal depth; J_0 =
 //   journal_j0(p, D_fin).
 //
-// Header-only. Not included by any running component; included by its KATs only.
+// Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 
