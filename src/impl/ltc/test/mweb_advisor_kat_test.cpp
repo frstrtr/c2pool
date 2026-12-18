@@ -2336,6 +2336,7 @@ TEST_F(MwebAdvisorKat, P2_ParentRulesFailOnTheChild)
         ASSERT_TRUE(t.take(parent, 3200602, true));
         ASSERT_TRUE(t.take(child, 3200603, true, "peer-b"));
         ASSERT_TRUE(wait_p2(t.advisor, 2));
+        ASSERT_TRUE(wait_results(t.advisor, 2));   // counted after the line is written
         const auto s = t.advisor.snapshot();
         EXPECT_EQ(at(s.p2.rule_bad, "19:bad-txns-mweb-fee-mismatch"), 1u);
         // The line names the rule.
@@ -2453,6 +2454,7 @@ TEST_F(MwebAdvisorKat, P2_HelperFaultIsNotRunNeverARule)
         ASSERT_EQ(p2::first_failed(c.node.states), 14);
         post_p2(a, c, "peer-a");
         ASSERT_TRUE(wait_p2(a, 1));
+        ASSERT_TRUE(wait_results(a, 1));   // counted after the line is written
         const auto s = a.snapshot();
         EXPECT_EQ(at(s.p2.rule_bad_partial, "14:extra-hogex-input"), 1u);
         EXPECT_EQ(at(s.p2.rule_not_run, "8:helper_fault"), 1u);
