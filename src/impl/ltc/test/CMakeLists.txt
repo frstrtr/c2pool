@@ -982,6 +982,64 @@ if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT)
                  -P ${CMAKE_SOURCE_DIR}/src/impl/ltc/mweb_check/check_no_libmw.cmake)
 endif()
 
+# ltc_mweb_state_kat: the MWEB state (../mweb_native/mweb_state.hpp) on
+# chains of generated blocks (#2137, P3). It links the objects the libmw
+# object is made of, not that object, so that the tests can use libmw; it
+# holds no c2pool library. Listed in build.yml.
+#   mweb_state_kat_test.cpp: connect, undo, reorgs, flushes that end at
+#     every step, wrong stored data, refusals. --wrap: it counts the calls
+#     that reach the disk and ends a child process at each of them.
+#   mweb_core_tests_test.cpp: libmw's own tests of its tree, leafset, coins
+#     view and blocks, unmodified, on the state's store (mweb_core_shim/).
+if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT)
+    set(_libmw_test ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/litecoin/src/libmw/test)
+    file(GLOB _libmw_test_files CONFIGURE_DEPENDS
+        ${_libmw_test}/tests/node/*.cpp ${_libmw_test}/tests/mmr/*.cpp ${_libmw_test}/tests/db/*.cpp)
+    # The first needs Core's merkle and block code as well, the second a
+    # database iterator, which nothing the state calls does.
+    list(FILTER _libmw_test_files EXCLUDE REGEX "/Test_(BlockValidator|LeafDB)\\.cpp$")
+    set(_libmw_test_cases 0)
+    foreach(_f IN LISTS _libmw_test_files)
+        file(STRINGS ${_f} _cases REGEX "^BOOST_AUTO_TEST_CASE")
+        list(LENGTH _cases _n)
+        math(EXPR _libmw_test_cases "${_libmw_test_cases} + ${_n}")
+    endforeach()
+    add_executable(ltc_mweb_state_kat
+        mweb_state_kat_test.cpp
+        mweb_power_cut_env.cpp
+        mweb_core_tests_test.cpp
+        ${_libmw_test_files}
+        ${_libmw_test}/framework/src/TxBuilder.cpp
+        ${_libmw_test}/framework/src/models/Tx.cpp
+        $<TARGET_OBJECTS:ltc_mweb_native_units>)
+    set_source_files_properties(${_libmw_test_files}
+        ${_libmw_test}/framework/src/TxBuilder.cpp ${_libmw_test}/framework/src/models/Tx.cpp
+        PROPERTIES COMPILE_OPTIONS "-w")
+    set_source_files_properties(mweb_power_cut_env.cpp PROPERTIES COMPILE_OPTIONS "-fno-rtti")
+    set_target_properties(ltc_mweb_state_kat PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+    # Litecoin's headers, never c2pool's: many have the same names.
+    set_property(TARGET ltc_mweb_state_kat PROPERTY INCLUDE_DIRECTORIES
+        ${CMAKE_CURRENT_SOURCE_DIR}/mweb_core_shim)
+    target_include_directories(ltc_mweb_state_kat SYSTEM PRIVATE
+        ${_libmw_test}/framework/include
+        $<TARGET_PROPERTY:ltc_mweb_native_units,INCLUDE_DIRECTORIES>)
+    ltc_mweb_check_drop_forced_include(ltc_mweb_state_kat)
+    target_compile_definitions(ltc_mweb_state_kat PRIVATE
+        HAVE_CONFIG_H FMT_HEADER_ONLY MWEB_CORE_TEST_CASES=${_libmw_test_cases})
+    # -fno-sanitize=bool: as for the objects (../mweb_native/CMakeLists.txt).
+    target_compile_options(ltc_mweb_state_kat PRIVATE
+        -UNDEBUG -fno-sanitize=bool -include ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/secp256k1-zkp/c2pool_zkp_prefix.h)
+    target_link_options(ltc_mweb_state_kat PRIVATE
+        -Wl,--wrap=fdatasync,--wrap=fsync,--wrap=truncate,--wrap=remove,--wrap=unlink,--wrap=rename)
+    target_link_libraries(ltc_mweb_state_kat PRIVATE
+        ltc_mweb_state_store ltc_secp256k1_zkp GTest::gtest_main GTest::gtest)
+    if(TARGET Boost::headers)
+        target_link_libraries(ltc_mweb_state_kat PRIVATE Boost::headers)
+    endif()
+    gtest_add_tests(TARGET ltc_mweb_state_kat
+                    SOURCES mweb_state_kat_test.cpp mweb_core_tests_test.cpp)
+endif()
+
 # ─────────────────────────────────────────────────────────────────────────────
 # ci-allowlist-exempt: ltc_embedded_bootstrap_gate  -- LIVE network gate; built +
 # run ONLY by .github/workflows/ltc-embedded-bootstrap-live-gate.yml (real DNS +

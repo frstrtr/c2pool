@@ -22,3 +22,11 @@
 #define HAVE_DECL_LE32TOH 1
 #define HAVE_DECL_LE64TOH 1
 #define HAVE_DECL_STRNLEN 1
+
+// configure.ac of v0.21.5.8 (clientversion.h, primitives/block.cpp).
+#define CLIENT_VERSION_MAJOR 0
+#define CLIENT_VERSION_MINOR 21
+#define CLIENT_VERSION_REVISION 5
+#define CLIENT_VERSION_BUILD 8
+#define CLIENT_VERSION_IS_RELEASE true
+#define COPYRIGHT_YEAR 2026
