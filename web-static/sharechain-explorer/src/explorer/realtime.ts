@@ -352,6 +352,9 @@ export class RealtimeOrchestrator {
     this._stopped = false;
     this.abort = new AbortController();
     await Promise.all([this.rebuildWindow(), this.refreshFoundBlocks()]);
+    // stop() may have run while the first reads were in flight: it found no
+    // timer and no subscription to end, so start neither now.
+    if (this._stopped) return;
     this.startFoundBlocksTimer();
     this.subscribe();
   }
