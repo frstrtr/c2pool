@@ -19,6 +19,8 @@
 //   main_tip     the index's tip
 //   frontier     the height of the highest main-chain row whose RowWeights
 //                record is written (the consumer frontier)
+//   missing      what a start says when it resumed a snapshot without the
+//                RowWeights of its blocks
 //   load / save  the RowWeights table files: `row_weights` (encode_row_weights_table) the
 //                main-chain rows the index holds; `row_weights_kept` (encode_kept_rows) every
 //                row within k_alt (P-07) of the index tip with the row itself (main or off
@@ -314,6 +316,39 @@ public:
         return recorded_;
     }
     const std::string& path() const noexcept { return path_; }
+
+    // What a start that resumed a snapshot has to say when blocks of it have no RowWeights: how many, from which height
+    // to which. Empty: each has them. A load gives them to each block from the snapshot's base on; those below the base
+    // come from the rows' files alone, and nothing is repaired here.
+    // Looked at: the main-chain blocks the index holds that a share may still read, above `anchor` (the node's own:
+    // nothing was recorded from there down). A parent within k_alt of the tip is served, and its window reads the block
+    // CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW below it.
+    std::string missing(std::uint64_t anchor) const {
+        if (index_ == nullptr) return {};
+        std::uint64_t reach = CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            reach += alt_keep_;
+        }
+        std::vector<std::pair<std::uint64_t, Hash32>> main;
+        index_->with_held_rows([&](const ::c2pool::xmr::native::ChainIndex::HeldRowsReader& r) {
+            const std::uint64_t tip = r.tip_height();
+            for (std::uint64_t h = std::max(anchor + 1, tip > reach ? tip - reach : std::uint64_t{0}); h <= tip; ++h)
+                if (const auto id = r.main_row_at(h)) main.emplace_back(h, *id);
+        });
+        std::uint64_t n = 0, lowest = 0, highest = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& [h, id] : main) {
+                if (table_.count(id) != 0) continue;
+                if (n++ == 0) lowest = h;
+                highest = h;
+            }
+        }
+        if (n == 0) return {};
+        return std::to_string(n) + " missing, heights " + std::to_string(lowest) + " to " + std::to_string(highest) +
+               ": neither the rows' files nor the resumed snapshot has them; a share that needs one is deferred";
+    }
 
     // A kept alternative block's blob (loaded from `row_weights_kept_blobs`) while its row is kept: the Monero context
     // a restarted node serves when its index no longer holds the block.

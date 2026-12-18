@@ -77,6 +77,10 @@
 //                   recorded, no file touched; of two that ask at once one
 //                   saves; a save that failed, or could not be synced, does
 //                   not count, and a failed one is said.
+//   P  MISSING   -- what a start says when it resumed a snapshot without the
+//                   rows below its base: how many, from which height to which,
+//                   as far down as a share may read; nothing when they are
+//                   there.
 //   D  BOUNDS    -- the relaxation buys no new powers. Deeper than
 //                   max_reorg_depth is refused and journaled; equal work
 //                   against our own block is KEPT (D-14) and the rival is held
@@ -100,6 +104,7 @@
 #include <functional>
 #include <unistd.h>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -1754,6 +1759,70 @@ static void test_rows_before_a_snapshot() {
     fs::remove_all(dir);
 }
 
+// P. WHAT A START SAYS WITHOUT THE ROWS OF ITS SNAPSHOT (missing). One chain, one snapshot, three rows' files beside it: 0
+// and 2 saved before the snapshot's base, 1 saved at its tip; 2 with a k_alt so small that a share reads no block below
+// the second of those that have no row.
+static void test_rows_missing() {
+    namespace fs = std::filesystem;
+    namespace pbn = c2pool::xmr::pathb;
+    const fs::path dir = fs::temp_directory_path() / ("xmr_reorg_follow_kat_missing_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    Rig f(8);
+    const std::uint64_t first = f.main_ids.size();   // the rig's own blocks connected before any rows were there
+    const std::uint64_t early = first + 2, tip_at = 80;   // the tip of the leg on resumed rows
+    const std::uint64_t base = tip_at - f.opts.snapshot_depth, second = early + 2;
+    const std::vector<std::uint64_t> keep = {pbn::kAltDepth, pbn::kAltDepth,
+                                             tip_at - pbn::CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW - second};
+    const auto three = [&](ChainIndex& idx) {
+        std::vector<std::unique_ptr<pbn::PathbFollowerRows>> v;
+        for (std::size_t i = 0; i < keep.size(); ++i) {
+            v.push_back(std::make_unique<pbn::PathbFollowerRows>((dir / ("row_weights" + std::to_string(i))).string()));
+            v.back()->set_alt_keep(keep[i]);
+            v.back()->bind(&idx);
+            idx.subscribe_rows([r = v.back().get()](const ConsensusState& st, const ChainRow& row, bool seeded) {
+                r->on_row(st, row, seeded);
+            });
+        }
+        return v;
+    };
+    std::string why;
+    std::vector<std::uint8_t> snap;
+    {
+        const auto live = three(*f.idx);
+        bool connected = true, saved = false;
+        for (std::uint64_t h = first + 1; h <= tip_at; ++h) {
+            const OfferResult r = f.idx->offer_block(nullptr, Rig::block_for(f.main_ids.back(), h, agc_at(*f.idx, h - 1), 0, 0), true);
+            connected = connected && r.outcome == OfferOutcome::Connected;
+            f.main_ids.push_back(r.id);
+            if (h == early) saved = live[0]->save(why) && live[2]->save(why);
+        }
+        saved = live[1]->save(why) && saved;
+        checkf(connected && saved && f.idx->save_snapshot(snap, why),
+               "missing: rows saved at %llu and at %llu, the snapshot taken there (%s)",
+               static_cast<unsigned long long>(early), static_cast<unsigned long long>(tip_at), why.c_str());
+    }
+    ModelVerifier mv;
+    LightVerifierPowSource<ModelVerifier> src{mv};
+    ChainIndex restored(f.opts, src);
+    const auto rows = three(restored);
+    bool loaded = true;
+    for (const auto& r : rows) loaded = r->load(why) && loaded;
+    loaded = restored.load_snapshot(snap, why) && loaded;
+    checkf(loaded && restored.anchor_height() == base && early + 1 < second && second < base,
+           "missing: the snapshot loads, its base at %llu (%s)", static_cast<unsigned long long>(base), why.c_str());
+    const auto line = [](std::uint64_t n, std::uint64_t lo, std::uint64_t hi) {
+        return std::to_string(n) + " missing, heights " + std::to_string(lo) + " to " + std::to_string(hi) +
+               ": neither the rows' files nor the resumed snapshot has them; a share that needs one is deferred";
+    };
+    const std::string m0 = rows[0]->missing(first), m1 = rows[1]->missing(first), m2 = rows[2]->missing(first);
+    checkf(m0 == line(base - early - 1, early + 1, base - 1),
+           "missing: rows older than the snapshot's base: how many and from which height to which (%s)", m0.c_str());
+    checkf(m1.empty(), "missing: rows as new as the snapshot: nothing to say (%s)", m1.c_str());
+    checkf(m2 == line(base - second, second, base - 1), "missing: what no share can read is not counted (%s)", m2.c_str());
+    fs::remove_all(dir);
+}
+
 // Until `done` holds, looked at 300 times 10 ms apart at the most (the bound of the stratum KAT's waits); its last answer.
 template <class Done>
 static bool comes_true(Done done) {
@@ -1967,6 +2036,7 @@ int main() {
     test_rows_saver();
     test_rows_save_without_an_index();
     test_rows_before_a_snapshot();
+    test_rows_missing();
 
     std::printf("xmr_native_reorg_follow_kat: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;

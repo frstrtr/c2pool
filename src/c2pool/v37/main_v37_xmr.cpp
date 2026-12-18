@@ -392,6 +392,14 @@ static void apply_alt_max_blocks(const XmrNodeConfig& cfg, pb::PathbFollowerRows
                     "servable\n", who, n, static_cast<unsigned long long>(pb::kAltDepth), n);
 }
 
+// A start that resumed a snapshot without the rows of its blocks says so, in one line. It repairs nothing and stops nothing.
+static void say_missing_rows(const native::rt::NativeNode& nn, const pb::PathbFollowerRows& rows, const char* who) {
+    const auto origin = nn.boot_origin();
+    if (!origin.resumed) return;
+    const std::string missing = rows.missing(origin.boot_anchor_height);
+    if (!missing.empty()) std::printf("%s: row weights: %s\n", who, missing.c_str());
+}
+
 // ---------------------------------------------------------------------------
 // The embedded native Monero node. Returns null on refusal, the reason printed.
 // ---------------------------------------------------------------------------
@@ -537,6 +545,7 @@ static int run_follow_only(XmrNodeConfig& cfg, const PathbFlags& pf) {
     if (!backend) return 2;
     native::rt::NativeNode* nn = backend->node();
     rows.bind(&nn->index());
+    say_missing_rows(*nn, rows, "follow-only");
     const pb::FollowerBranchView view(rows);
     const o2::NativeChainSource chain = o2::native_chain_source(*backend);
 
@@ -992,6 +1001,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     if (!backend) return 2;
     native::rt::NativeNode* nn = backend->node();
     rows.bind(&nn->index());
+    say_missing_rows(*nn, rows, "follower");
     const pb::FollowerBranchView view(rows);
     const o2::NativeChainSource chain = o2::native_chain_source(*backend);
 
