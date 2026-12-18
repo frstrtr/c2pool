@@ -1059,6 +1059,8 @@ struct AttemptReport {
     std::uint64_t at = 0;                  // the position of the frame the attempt ended on (0: none)
     RowId row = RowId::None;
     std::optional<Missing> missing;
+    std::uint64_t vote_at = 0;             // NotServed at the hold: the activation position of the passed vote where the
+                                           // candidate states the old epoch (0: none)
     AdmitVerdict verdict = AdmitVerdict::Defer;
     std::uint32_t strike = 0;              // tokens of computed rows on the server's own bytes
     std::uint64_t alarms = 0;              // local alarms raised (claims, node-internal)
@@ -1987,11 +1989,29 @@ private:
                 case Missing::MissingBucket:
                     if (!fetch_below(r.fetch_bin)) return false;
                     break;
-                case Missing::Hold: return fail(AttemptEnd::NotServed, "an H_hold DEFER");
+                case Missing::Hold:
+                    rep_.vote_at = vote_at(it.c);
+                    return fail(AttemptEnd::NotServed, "an H_hold DEFER");
                 default: return fail(AttemptEnd::NotServed, "a DEFER the attempt cannot resolve");
             }
         }
         return true;
+    }
+    // The activation position of a passed vote at or below `c`, a carrier that states the epoch before it: from the
+    // state at its parent, where the chain went past that position, takes the new rules with `c`, or took them. 0: none.
+    std::uint64_t vote_at(const CarrierBodyV3& c) const {
+        const JoinedState& s = *st_;
+        const CarrierNode* p = s.tree->find(c.own.side.tip);
+        if (p == nullptr) return 0;
+        const EpochTable& T = s.tree->epoch_table();
+        const std::uint32_t stated = c.own.side.rules_epoch;
+        if (stated == p->rs.epoch_cur) {
+            if (const std::optional<std::uint64_t> y = passed_h_act(in_.rp, p->rs, p->pos + 1, T)) return *y;
+            return vote_acts(in_.rp, p->rs, p->pos + 1, T) ? p->pos + 1 : 0;
+        }
+        if (stated + 1 != p->rs.epoch_cur) return 0;
+        const std::optional<VoteSide> v = vote_side(in_.rp, p->rs, p->pos, s.ar, T);
+        return v && !v->older ? v->h_act : 0;
     }
     // Side headers of a walked id from the server; one variant per id and attempt.
     bool fetch_side_headers(const Hash32& id) {

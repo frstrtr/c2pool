@@ -40,6 +40,8 @@
 //   LS14 a withdrawn template with the lane open: the session stays, its share
 //        is answered "Stale share" and reaches no sink, a Monero block on the
 //        job goes out, a login parks; the next template serves both.
+//   LS15 the late node's cause and its line; while it stands the launch order
+//        says nothing (launch_jobs).
 // Stub template source + stub verifier (no RandomX). Port 5771 (loopback;
 // falls back to an ephemeral port if taken).
 // Nonzero exit on any failure.
@@ -457,6 +459,39 @@ int main() {
               "parked=" + parked.substr(0, 60) + " again=" + again.substr(0, 60) + " first=" + first.substr(0, 60));
         ::close(c); ::close(c2);
         L14.stop();
+    }
+
+    // ── LS15: the late node's cause and its line ───────────────────────────
+    {
+        using S = c2pool::v37n::xmr::LaneSuspendState;
+        S st;
+        auto e1 = st.update(false, false, false, true);  // the node waits -> suspend
+        auto e2 = st.update(false, false, false, true);  // still waits: no edge
+        auto e3 = st.update(false, false, false);  // a pool with the new rules -> RESUME
+        check("LS15 a late node closes the lane by a cause of its own, once, and the lane resumes when the wait ends",
+              e1.suspend_edge && e1.added == S::kLate && e1.causes == S::kLate && e2.added == 0 && !e2.suspend_edge &&
+              e3.resume_edge && e3.cleared == S::kLate && st.n_late == 1 && st.n_launch_over == 0 &&
+              S::names(e1.causes) == "late",
+              "n late/launch/resume=" + std::to_string(st.n_late) + "/" + std::to_string(st.n_launch_over) + "/" +
+              std::to_string(st.n_resume));
+        const std::string line = S::late_line(1803909900);  // 2027-03-01 14:05:00 UTC
+        check("LS15 the owner's line: since when, what it waits for, and what to do",
+              line == "Waiting since 2027-03-01 14:05 UTC, miners get no jobs: new pool rules were due, and the pool this node "
+                      "found went on with the old ones. Work starts by itself when a pool with the new rules is found. If the "
+                      "pool stays with the old rules, install the next program, or the old one again.",
+              line);
+        using c2pool::v37n::xmr::LaunchJobs;
+        using c2pool::v37n::xmr::launch_jobs;
+        bool one = true;
+        for (const LaunchJobs was : {LaunchJobs::Stand, LaunchJobs::Withdrawn, LaunchJobs::Over})
+            for (unsigned m = 0; m < 32; ++m)
+                one = one && launch_jobs(was, m & 1, m & 2, m & 4, m & 8, m & 16, /*late=*/true) == LaunchJobs::Stand;
+        S both;
+        const auto o1 = both.update(false, false, true);         // the launch order is over
+        const auto o2 = both.update(false, false, false, true);  // the node finds a pool with the old rules: late alone
+        check("LS15 while a node waits as a late one the launch order says nothing: one cause, and the lane stays closed",
+              one && o1.suspend_edge && !o2.suspend_edge && !o2.resume_edge && o2.added == S::kLate &&
+              o2.cleared == S::kLaunchOver && S::names(o2.causes) == "late", "names=" + S::names(o2.causes));
     }
     std::printf("== %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);
     return fails ? 1 : 0;

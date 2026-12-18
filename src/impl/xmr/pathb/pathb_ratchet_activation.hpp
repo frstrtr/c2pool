@@ -454,6 +454,12 @@ inline std::optional<VoteSide> vote_side(const RatchetParams& p, const RatchetSt
     return VoteSide{r.h_act, r.epoch, false};
 }
 
+// The carrier at x takes new rules by a vote (an attempt of a fixed height is none).
+inline bool vote_acts(const RatchetParams& p, const RatchetState& s, std::uint64_t x, const EpochTable& T) noexcept {
+    const Deployment* d = next_attempt(s, T);
+    return d != nullptr && d->kind == kKindVote && act(p, s, x, T).has_value();
+}
+
 // ---------------------------------------------------------------------------
 // rs_step_at: the only entry point the wiring calls
 // ---------------------------------------------------------------------------

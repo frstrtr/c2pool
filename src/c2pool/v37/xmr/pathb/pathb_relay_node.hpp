@@ -4454,7 +4454,9 @@ private:
                 // P-53 (the page lapsed)
                 Catchup& c = it->second;
                 if (c.fetch_tip != Hash32{}) {
-                    if (node_->tree().find(c.fetch_tip) != nullptr) {
+                    // placed; or the rest of the page is past a vote this node takes and the page did not: the headers
+                    // again at once
+                    if (node_->tree().find(c.fetch_tip) != nullptr || node_->shows_other_side(it->first)) {
                         c.fetch_tip = Hash32{};
                     } else if (b.id != c.fetch_best) {
                         c.fetch_best = b.id;

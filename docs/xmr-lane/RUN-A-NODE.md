@@ -641,6 +641,19 @@ chain by itself. If the second load fails as well, the start prints
 `store: ... load failed (fault ...)`: the node gives miners no jobs and joins a
 peer's chain, and the store stays on disk as it is until then.
 
+A node that prints `Waiting since <time> UTC, miners get no jobs: new pool rules
+were due, and the pool this node found went on with the old ones` is late for
+the pool's change of rules, and the pool it found did not take that change. It
+keeps its chain, follows the pool's headers and gives its miners no jobs, so
+that no share is made on a chain nobody else mines. A pool with the new rules
+ends the wait by itself, without a restart. If the pool stays with the old
+rules, install the next program or the old one again. The line stands in every
+status print until the wait ends. Nothing of it is stored: a restarted node
+looks again. At that position a node may also give no jobs for a few seconds
+(`template=comparing with a pool that kept the old rules`) while it counts how
+far the other chain goes; up to 96 Monero heights, it goes on with the new
+rules.
+
 The follower keeps its Monero rows across a restart in the node's data
 directory: `row_weights`, `row_weights_kept` (the rows within 720 blocks of the tip,
 off the main chain too) and `row_weights_kept_blobs` (the blocks of the

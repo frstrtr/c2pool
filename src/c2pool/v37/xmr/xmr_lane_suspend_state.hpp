@@ -17,13 +17,17 @@
 //              rule this build implements; no template;
 //   launch     the pool's first node: its launch order stopped counting for a
 //              reason that does not pass, while a job at the first position is
-//              out (launch_jobs); no template until the pool's chain is here.
+//              out (launch_jobs); no template until the pool's chain is here;
+//   late       the pool this node found went past a passed vote with the old
+//              rules: no template until a pool with the new rules is found.
 // Every cause is counted on its own rising edge, whether or not the lane was
 // already suspended, and the active cause set is reported with the edge.
 // ===========================================================================
 #pragma once
 
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 
 namespace c2pool::v37n::xmr {
@@ -43,11 +47,16 @@ enum class LaunchJobs : std::uint8_t {
 //   again    an order that does not count now can count again (its reason passes)
 //   job_out  this process gave out a job at the first position
 //   works    the last template step built a template
+//   late     the node waits for a pool with the new rules (the late cause)
 // Over stays until the order counts. Above the first position it stays until
 // there is work to give out again; withdrawn jobs need nothing more there. A
 // node that waits for the pool's chain and never gave a job suspends nothing:
-// its miners stay connected.
-constexpr LaunchJobs launch_jobs(LaunchJobs was, bool first, bool counts, bool again, bool job_out, bool works) {
+// its miners stay connected. A late node found a pool, so there is no chain to
+// begin: that cause alone suspends the lane and says why, its template step
+// withdraws the jobs.
+constexpr LaunchJobs launch_jobs(LaunchJobs was, bool first, bool counts, bool again, bool job_out, bool works,
+                                 bool late = false) {
+    if (late) return LaunchJobs::Stand;
     if (!first) return was == LaunchJobs::Over && !works ? LaunchJobs::Over : LaunchJobs::Stand;
     if (!job_out || counts) return LaunchJobs::Stand;
     return again && was != LaunchJobs::Over ? LaunchJobs::Withdrawn : LaunchJobs::Over;
@@ -57,7 +66,7 @@ constexpr LaunchJobs launch_jobs(LaunchJobs was, bool first, bool counts, bool a
 constexpr bool launch_jobs_gone(LaunchJobs s) { return s != LaunchJobs::Stand; }
 
 struct LaneSuspendState {
-    enum Cause : unsigned { kHold = 1u, kForkFuse = 2u, kLaunchOver = 4u };
+    enum Cause : unsigned { kHold = 1u, kForkFuse = 2u, kLaunchOver = 4u, kLate = 8u };
 
     struct Edge {
         bool     suspend_edge = false;   // the lane went from served to suspended
@@ -68,15 +77,16 @@ struct LaneSuspendState {
     };
 
     unsigned      causes = 0;
-    std::uint64_t n_hold = 0, n_fork_fuse = 0, n_launch_over = 0, n_resume = 0, n_suspend = 0;
+    std::uint64_t n_hold = 0, n_fork_fuse = 0, n_launch_over = 0, n_late = 0, n_resume = 0, n_suspend = 0;
 
     bool suspended() const { return causes != 0; }
 
-    Edge update(bool hold, bool fork_fuse, bool launch_over = false) {
+    Edge update(bool hold, bool fork_fuse, bool launch_over = false, bool late = false) {
         unsigned now = 0;
         if (hold)      now |= kHold;
         if (fork_fuse) now |= kForkFuse;
         if (launch_over) now |= kLaunchOver;
+        if (late)      now |= kLate;
         Edge e;
         e.added   = now & ~causes;
         e.cleared = causes & ~now;
@@ -85,6 +95,7 @@ struct LaneSuspendState {
         if (e.added & kHold)     ++n_hold;
         if (e.added & kForkFuse) ++n_fork_fuse;
         if (e.added & kLaunchOver) ++n_launch_over;
+        if (e.added & kLate)     ++n_late;
         if (e.suspend_edge) ++n_suspend;
         if (e.resume_edge)  ++n_resume;
         causes = now;
@@ -98,7 +109,26 @@ struct LaneSuspendState {
         if (c & kHold)     add("hold");
         if (c & kForkFuse) add("fork-fuse");
         if (c & kLaunchOver) add("launch-order-over");
+        if (c & kLate)     add("late");
         return s.empty() ? "-" : s;
+    }
+
+    // The owner's line of the late cause; `since`: the time the wait began, unix seconds.
+    static std::string late_line(std::uint64_t since) {
+        using namespace std::chrono;
+        const sys_seconds t{seconds(static_cast<std::int64_t>(since))};
+        const sys_days day = floor<days>(t);
+        const year_month_day date(day);
+        const std::uint64_t minute = static_cast<std::uint64_t>(duration_cast<minutes>(t - day).count());
+        char when[64];
+        std::snprintf(when, sizeof when, "%04d-%02u-%02u %02llu:%02llu UTC", static_cast<int>(date.year()),
+                      static_cast<unsigned>(date.month()), static_cast<unsigned>(date.day()),
+                      static_cast<unsigned long long>(minute / minutes(hours(1)).count()),
+                      static_cast<unsigned long long>(minute % minutes(hours(1)).count()));
+        return "Waiting since " + std::string(when) +
+               ", miners get no jobs: new pool rules were due, and the pool this node found went on with the old ones. "
+               "Work starts by itself when a pool with the new rules is found. If the pool stays with the old rules, "
+               "install the next program, or the old one again.";
     }
 };
 
