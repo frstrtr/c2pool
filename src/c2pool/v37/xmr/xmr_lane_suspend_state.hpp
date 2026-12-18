@@ -14,7 +14,10 @@
 //   hold       hold(node) (E13): the chain activated an epoch whose rules this
 //              build does not implement; no template, ingestion continues;
 //   fork_fuse  FORK-FUSE: the Monero hf of the next block is above the amount
-//              rule this build implements; no template.
+//              rule this build implements; no template;
+//   launch     the pool's first node: its launch order stopped counting while a
+//              job at the first position is out (launch_order_over); no
+//              template until it counts again or the pool's chain is here.
 // Every cause is counted on its own rising edge, whether or not the lane was
 // already suspended, and the active cause set is reported with the edge.
 // ===========================================================================
@@ -25,8 +28,23 @@
 
 namespace c2pool::v37n::xmr {
 
+// The launch cause's whole rule, in this one function: a rule for every
+// withdrawn job can take its place.
+//   was      the cause after the last pass
+//   first    the node's best tip is the first position
+//   counts   the launch order counts now
+//   job_out  this process gave out a job at the first position
+//   works    the last template step built a template
+// At the first position the cause stands while such a job is out and the order
+// does not count. Above it, it stands until there is work to give out again. A
+// node that waits for the pool's chain and never gave a job suspends nothing:
+// its miners stay connected.
+constexpr bool launch_order_over(bool was, bool first, bool counts, bool job_out, bool works) {
+    return first ? job_out && !counts : was && !works;
+}
+
 struct LaneSuspendState {
-    enum Cause : unsigned { kHold = 1u, kForkFuse = 2u };
+    enum Cause : unsigned { kHold = 1u, kForkFuse = 2u, kLaunchOver = 4u };
 
     struct Edge {
         bool     suspend_edge = false;   // the lane went from served to suspended
@@ -37,14 +55,15 @@ struct LaneSuspendState {
     };
 
     unsigned      causes = 0;
-    std::uint64_t n_hold = 0, n_fork_fuse = 0, n_resume = 0, n_suspend = 0;
+    std::uint64_t n_hold = 0, n_fork_fuse = 0, n_launch_over = 0, n_resume = 0, n_suspend = 0;
 
     bool suspended() const { return causes != 0; }
 
-    Edge update(bool hold, bool fork_fuse) {
+    Edge update(bool hold, bool fork_fuse, bool launch_over = false) {
         unsigned now = 0;
         if (hold)      now |= kHold;
         if (fork_fuse) now |= kForkFuse;
+        if (launch_over) now |= kLaunchOver;
         Edge e;
         e.added   = now & ~causes;
         e.cleared = causes & ~now;
@@ -52,6 +71,7 @@ struct LaneSuspendState {
         e.resume_edge  = (causes != 0 && now == 0);
         if (e.added & kHold)     ++n_hold;
         if (e.added & kForkFuse) ++n_fork_fuse;
+        if (e.added & kLaunchOver) ++n_launch_over;
         if (e.suspend_edge) ++n_suspend;
         if (e.resume_edge)  ++n_resume;
         causes = now;
@@ -64,6 +84,7 @@ struct LaneSuspendState {
         auto add = [&](const char* n) { if (!s.empty()) s += "+"; s += n; };
         if (c & kHold)     add("hold");
         if (c & kForkFuse) add("fork-fuse");
+        if (c & kLaunchOver) add("launch-order-over");
         return s.empty() ? "-" : s;
     }
 };

@@ -366,6 +366,8 @@
 //                that counts, and every reason why it does not, as the node
 //                reads them at each template; two empty nodes that see each
 //                other; the waiting node takes the first carrier;
+//   launchjob    a job at the first position when the launch order stops
+//                counting: the lane suspends for it, and when it resumes;
 //   launchsign   the launch sign: after the store's batch and before the
 //                frame, with a cut at each place; a sign that says more than
 //                "not yet", and what it does to the order; a sign that cannot
@@ -20090,6 +20092,8 @@ struct PassRig {
     ::c2pool::v37n::xmr::LaneSuspendState lane;
     bool hold = false;
     bool fork_fuse = false;
+    bool nv_first = false, nv_counts = false;  // the node view's: the first position, and the launch order counts
+    bool job_out = false, launch_over = false;  // a job at the first position set; the launch order's cause
     std::optional<pb::TemplateStatus> script;  // the next template step's status in place of make_template's
     pb::Hash32 nv_best{};
     pb::ServePassState st;
@@ -20193,7 +20197,11 @@ struct PassRig {
             ++clears;
             js.clear();
         };
-        o.lane_update = [this] { (void)lane.update(hold, fork_fuse); };
+        o.lane_update = [this] {
+            launch_over = ::c2pool::v37n::xmr::launch_order_over(launch_over, nv_first, nv_counts, job_out,
+                                                                 status == pb::TemplateStatus::Ok);
+            (void)lane.update(hold, fork_fuse, launch_over);
+        };
         o.lane_suspended = [this] { return lane.suspended(); };
         o.listener_suspended = [this] { return gate.lane_suspended(); };
         o.view_best = [this] { return nv_best; };
@@ -20218,6 +20226,7 @@ struct PassRig {
         };
         o.set_template = [this](const pb::PathbTemplate& t, const pb::JobNetwork& net) {
             seed_counts.on_set(tnet);
+            if (t.x == 1) job_out = true;
             return js.set_template(t, net);
         };
         o.reissue = [this](const std::shared_ptr<const pb::CarriedSet>& s) { return js.reissue(s); };
@@ -20242,6 +20251,8 @@ struct PassRig {
     // One pass: the node view's best tip, then the pass.
     pb::ServePassOut pass(const pb::ServeDueIn& in) {
         nv_best = h[a].tree().best().id;
+        nv_first = h[a].at_first_position();
+        nv_counts = h[a].launch_reason() == pb::LaunchReason::Counts;
         pb::ServePassOps o = ops();
         const pb::ServePassOut out = pb::serve_pass(o, st, in);
         passed_at = std::chrono::steady_clock::now();
@@ -20290,6 +20301,111 @@ const char* action_name(pb::TickAction x) {
         case pb::TickAction::VoidDrop: return "void+drop";
     }
     return "?";
+}
+
+// launchjob: a job at the first position when the launch order stops counting (launch_order_over, the serve loop's pass
+// driven by the node):
+//   depth     63 blocks deep: the lane suspends for the launch order alone, the job is gone and a hit found after that
+//             is not placed; 62 deep again: the lane resumes with a template;
+//   before    a share handed over after the block came and before the pass: placed; the next pass goes on above the
+//             first position, no suspend;
+//   peer      a peer names a chain: the lane suspends on a pass that builds nothing; that peer gone: it resumes;
+//   chain     the pool's chain arrives while the lane is suspended: it stays so until a template is built there;
+//   waits     a node that waits and never gave a job suspends nothing.
+void launchjob() {
+    const KatNet net;
+    using Lane = ::c2pool::v37n::xmr::LaneSuspendState;
+    Harness h(net);
+    pb::PathbNodeConfig cfg = h.config(table0(net), true);
+    cfg.identity.form = pb::GenesisForm::Derived;
+    const auto launcher = [&] {
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(h.nodes.size())));
+        return h.nodes.size() - 1;
+    };
+    const auto deep = [&](std::uint64_t d) { h.mon_tip = kPoolH + d; };
+    const auto over = [](const PassRig& r) { return r.lane.causes == Lane::kLaunchOver && r.gate.suspended; };
+    const auto open = [](const PassRig& r) { return r.lane.causes == 0 && !r.gate.suspended; };
+    {  // depth
+        const std::size_t l = launcher();
+        PassRig rig(h, l);
+        deep(62);
+        rig.pass(in_attempt(false));
+        const std::uint32_t tid = rig.mine_job();
+        const bool out = tid != 0 && rig.job_out && open(rig);
+        deep(63);
+        rig.pass(in_attempt(true));
+        const bool closed = over(rig) && rig.lane.n_suspend == 1 && rig.lane.n_launch_over == 1 && !rig.js.has_template();
+        rig.queue.push_back(RigHit{tid, 4500});
+        rig.pass(in_none(false));
+        rig.late.push_back(RigHit{tid, 4501});
+        rig.late_pop();
+        check(out && closed && rig.dropped == 1 && rig.own_calls == 0 && rig.stale == 1 && h[l].at_first_position(),
+              "launchjob: the block that ends the launch day: the lane suspends for the launch order, the job is gone, a "
+              "share after it is not placed");
+        deep(62);
+        rig.pass(in_attempt(false));
+        check(open(rig) && rig.lane.n_resume == 1 && rig.mine_job() != 0,
+              "launchjob: 62 blocks deep again: the order counts, the lane resumes with a job");
+        // a peer names a chain: no template step on that pass
+        Harness o(net);
+        const std::size_t x = o.add(table0(net), true);
+        o.tick_monero();
+        o.mine(x, 2, 4510);
+        const std::uint64_t peer = 77;
+        (void)h[l].on_hello(peer, *pb::encode_pathb_hello(o[x].our_hello(1077, 0)), h[l].our_hello(1000, 0));
+        const std::uint64_t made = rig.made;
+        rig.pass(in_none(true));
+        const bool by_peer = over(rig) && rig.made == made && rig.js.has_template();
+        h[l].disconnect(peer);
+        rig.pass(in_none(true));
+        check(by_peer && open(rig), "launchjob: a peer names a chain: suspended at the next pass, resumed when that peer is gone");
+    }
+    {  // before
+        const std::size_t l = launcher();
+        PassRig rig(h, l);
+        deep(62);
+        rig.pass(in_attempt(false));
+        const std::uint32_t tid = rig.mine_job();
+        deep(63);
+        rig.on_hit(RigHit{tid, 4520});
+        const bool placed = rig.results.size() == 1 && rig.results.back().action == pb::NodeAction::Placed;
+        rig.pass(in_attempt(true));
+        check(tid != 0 && placed && open(rig) && rig.lane.n_suspend == 0 && rig.mine_job() != 0
+                      && h[l].tree().best().pos == 1,
+              "launchjob: a share handed over before the pass that suspends is placed, and the node goes on above the first "
+              "position");
+        h.q.clear();
+    }
+    {  // chain, waits
+        Harness g(net);
+        g.kvs.push_back(std::make_unique<MemoryKv>());  // a store: the node is not caught up after a received carrier
+        g.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, g.io(0), g.kvs.back().get()));
+        const std::size_t l = 0;
+        const std::size_t w = g.add(table0(net));
+        const std::size_t b = g.add(table0(net), true);  // the node whose chain arrives
+        PassRig rig(g, l), idle(g, w);
+        g.mon_tip = kPoolH + 62;
+        rig.pass(in_attempt(false));
+        idle.pass(in_attempt(false));
+        g.mon_tip = kPoolH + 63;
+        rig.pass(in_attempt(true));
+        idle.pass(in_attempt(false));
+        const bool suspended = over(rig);
+        check(suspended && idle.status == pb::TemplateStatus::WaitingForChain && !idle.job_out && open(idle)
+                      && idle.lane.n_suspend == 0,
+              "launchjob: a node that waits and never gave a job suspends nothing");
+        g.mine(b, 2, 4530);
+        rig.pass(in_attempt(false));
+        bool kept = over(rig) && g[l].tree().best().pos == 1 && rig.status == pb::TemplateStatus::NoPathbPeer;
+        g.hello(l, b);
+        rig.pass(in_attempt(false));
+        kept = kept && over(rig) && rig.status == pb::TemplateStatus::CatchingUp;
+        g[l].note_caught_up();
+        rig.pass(in_attempt(false));
+        check(kept && rig.status == pb::TemplateStatus::Ok && open(rig) && rig.lane.n_resume == 1 && rig.mine_job() != 0,
+              "launchjob: the pool's chain arrives: the lane stays suspended until a template is built above the first "
+              "position");
+    }
 }
 
 // listwithdraw: a change of the carried list withdraws the jobs issued under the earlier list. A template at A (its
@@ -25178,6 +25294,7 @@ int main(int argc, char** argv) {
                                 {"statusroots", statusroots, 0},
                                 {"launchwait", launchwait, 0},
                                 {"launchsign", launchsign, 0},
+                                {"launchjob", launchjob, 0},
                                 {"caughtmark", caughtmark, 0},
                                 {"catchkeep", catchkeep, 0},
                                 {"catchlight", catchlight, 0},

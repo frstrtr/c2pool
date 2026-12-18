@@ -26,7 +26,15 @@
 //        is in flight, and no share is handed off after it returns;
 //   LS10 the lane-suspend state machine counts every cause (hold, fork-fuse)
 //        on its own rising edge (FORK-FUSE during a HOLD suspension is
-//        counted) and resumes only when every cause is clear.
+//        counted) and resumes only when every cause is clear;
+//   LS11 the launch order's cause (a job at the first position out, the order
+//        no longer counts) closes a session as a HOLD does, parks a login and
+//        serves it a fresh job when the order counts again;
+//   LS12 that cause with each of the two others: counted on its own edge,
+//        named in the line, the lane resumes when every cause is clear;
+//   LS13 the rule of the cause (launch_order_over): on and off at the first
+//        position, kept above it until a template is built, never for a node
+//        that gave no job.
 // Stub template source + stub verifier (no RandomX). Port 5771 (loopback;
 // falls back to an ephemeral port if taken).
 // Nonzero exit on any failure.
@@ -224,7 +232,28 @@ int main() {
     const std::string r5 = read_line(c2, kEventLimitMs);
     check("LS6 the RESUME edge (hold cleared) serves the parked login a fresh job", h4.resume_edge &&
           r5.find("\"job\"") != std::string::npos, r5.substr(0, 60));
+
+    // the same pass with the launch order's cause
+    auto launch_pass = [&](bool over) {
+        const auto e = lane.update(false, false, over);
+        (void)c2pool::v37n::xmr::apply_lane_gate(L, lane.suspended(), [] { return true; });
+        return e;
+    };
+    const auto l1 = launch_pass(true);
+    const std::string r6 = read_line(c2, 3000);
+    const auto s2 = L.stats();
     ::close(c2);
+    const int c3 = connect_to(L.bound_port());
+    send_line(c3, kLogin);
+    const std::string r7 = read_line(c3, 800);
+    const auto l2 = launch_pass(false);
+    const std::string r8 = read_line(c3, 3000);
+    check("LS11 a launch order that stopped counting closes the session, parks a login, and resumes with a fresh job",
+          l1.suspend_edge && l1.causes == c2pool::v37n::xmr::LaneSuspendState::kLaunchOver && r6 == "<EOF>" &&
+          s2.suspend_edges == 2 && s2.suspend_disconnects == 2 && r7.empty() && l2.resume_edge &&
+          r8.find("\"job\"") != std::string::npos, "read=" + r6 + " edges=" + std::to_string(s2.suspend_edges) +
+          " disconnects=" + std::to_string(s2.suspend_disconnects) + " parked=" + r7.substr(0, 60));
+    ::close(c3);
 
     L.stop();
     check("LS7 no share / block reached the sink during the exercise", sink.shares == 0 && sink.blocks == 0);
@@ -310,6 +339,42 @@ int main() {
               st.n_resume == 2 && st.n_suspend == 2 && S::names(e6.causes) == "hold+fork-fuse",
               "n hold/fork-fuse/resume/suspend=" + std::to_string(st.n_hold) + "/" + std::to_string(st.n_fork_fuse) + "/" +
               std::to_string(st.n_resume) + "/" + std::to_string(st.n_suspend));
+    }
+
+    // ── LS12, LS13: the launch order's cause ───────────────────────────────
+    {
+        using S = c2pool::v37n::xmr::LaneSuspendState;
+        S st;
+        auto e1 = st.update(false, false, true);   // the launch order stopped counting -> suspend
+        auto e2 = st.update(true, false, true);    // HOLD joins
+        auto e3 = st.update(true, false, false);   // the order counts again, the hold still holds the lane
+        auto e4 = st.update(false, false, false);  // the hold clears -> RESUME
+        auto e5 = st.update(false, true, true);    // FORK-FUSE and the launch order together -> one suspend
+        auto e6 = st.update(false, false, true);   // FORK-FUSE clears
+        auto e7 = st.update(false, false, false);  // -> RESUME
+        check("LS12 the launch order's cause with each of the two others: its own edge, its own name, resumed when every cause is clear",
+              e1.suspend_edge && e1.causes == S::kLaunchOver && !e2.suspend_edge && e2.added == S::kHold &&
+              !e3.resume_edge && e3.cleared == S::kLaunchOver && e3.causes == S::kHold && e4.resume_edge && e5.suspend_edge &&
+              e5.added == (S::kForkFuse | S::kLaunchOver) && !e6.resume_edge && e6.causes == S::kLaunchOver && e7.resume_edge &&
+              st.n_launch_over == 2 && st.n_hold == 1 && st.n_fork_fuse == 1 && st.n_suspend == 2 && st.n_resume == 2 &&
+              S::names(e1.causes) == "launch-order-over" && S::names(e2.causes) == "hold+launch-order-over" &&
+              S::names(e5.causes) == "fork-fuse+launch-order-over",
+              "n launch/hold/fork-fuse=" + std::to_string(st.n_launch_over) + "/" + std::to_string(st.n_hold) + "/" +
+              std::to_string(st.n_fork_fuse) + " names=" + S::names(e2.causes) + "," + S::names(e5.causes));
+    }
+    {
+        using c2pool::v37n::xmr::launch_order_over;
+        bool first = true, above = true, never = true;
+        for (const bool was : {false, true})
+            for (const bool works : {false, true}) {
+                first = first && launch_order_over(was, true, false, true, works) && !launch_order_over(was, true, true, true, works);
+                never = never && !launch_order_over(false, true, false, false, works) && !launch_order_over(was, true, true, false, works)
+                        && !launch_order_over(false, false, false, false, works);
+                for (const bool counts : {false, true})
+                    above = above && launch_order_over(was, false, counts, true, works) == (was && !works);
+            }
+        check("LS13 the rule: at the first position on while the order does not count and off when it counts; above it kept until a "
+              "template is built; nothing for a node that gave no job", first && above && never);
     }
     std::printf("== %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);
     return fails ? 1 : 0;

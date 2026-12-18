@@ -1636,6 +1636,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     const std::uint64_t prune_every_s = 60;
     const std::uint64_t save_every_s = 60;
     LaneSuspendState lane_state;
+    bool launch_job_out = false, launch_over = false;  // a job at the first position given out; the launch cause
     bool have_state = false;
     pb::Hash32 last_best{};
     pb::ServePassState serve_state;  // the serve pass's state across passes (pathb_serve_pass.hpp)
@@ -1663,6 +1664,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         pb::PathbNode::HoldState hold{};
         bool poisoned = false;
         bool sign_refused = false;
+        bool first_position = false;                               // the best tip is the first position
+        pb::LaunchReason launch = pb::LaunchReason::NotGiven;      // does the launch order count now, or why not
         bool rests_on_claims = false;
         std::size_t pending = 0;
         std::size_t deferred = 0;
@@ -1693,6 +1696,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             v.hold = n.hold_state();
             v.poisoned = n.poisoned();
             v.sign_refused = n.sign_refused();
+            v.first_position = n.at_first_position();
+            v.launch = n.launch_reason();
             v.rests_on_claims = n.rests_on_claims();
             v.pending = n.pending().size();
             v.deferred = n.deferred().size();
@@ -1806,8 +1811,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
 
         // 3. the serve pass (pathb_serve_pass.hpp). 3a: the template (E2) without the carried list, at a new best tip,
         //    a Monero tip, the source's prev_id, or (behind the refresh throttle) the source's epoch or no template
-        //    held; a status other than Ok and NoTemplate clears the job source. 3a': the lane state (HOLD and
-        //    FORK-FUSE). The --mine hits drained under the gate this pass computes. 3b: one carried-list tick (one
+        //    held; a status other than Ok and NoTemplate clears the job source. 3a': the lane state (HOLD,
+        //    FORK-FUSE, a launch order that stopped counting).
+        //    The --mine hits drained under the gate this pass computes. 3b: one carried-list tick (one
         //    build) on the template made this pass, or on the held one on a NoTemplate pass or a check (the throttle
         //    passed, nothing else due): the made template set with its list, the held one re-issued when its list
         //    changed; a subject off the best tip voids the list (a made template is dropped, the next pass attempts).
@@ -1863,11 +1869,16 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         };
         ops.clear = [&] { jobs.clear(); };
         ops.lane_update = [&] {
-            const LaneSuspendState::Edge edge = lane_state.update(nv.hold.hold, fork_fuse);
+            launch_over = launch_order_over(launch_over, nv.first_position, nv.launch == pb::LaunchReason::Counts,
+                                            launch_job_out, tstatus == pb::TemplateStatus::Ok);
+            const LaneSuspendState::Edge edge = lane_state.update(nv.hold.hold, fork_fuse, launch_over);
             if (edge.suspend_edge || edge.resume_edge)
                 std::printf("lane %s: causes=%s (epoch %u, H_hold %llu)\n", edge.suspend_edge ? "SUSPEND" : "RESUME",
                             LaneSuspendState::names(edge.causes).c_str(), static_cast<unsigned>(nv.hold.epoch_cur),
                             static_cast<unsigned long long>(nv.hold.h_hold));
+            if (edge.added & LaneSuspendState::kLaunchOver)
+                std::printf("launch: the jobs at the first position are withdrawn: %s\n",
+                            pb::launch_reason_text(nv.launch).c_str());
             if (nv.hold.hold && edge.suspend_edge)
                 std::printf("HOLD: epoch %u, x=%llu, H_act %llu: rules-behind -> upgrade\n",
                             static_cast<unsigned>(nv.hold.epoch_cur), static_cast<unsigned long long>(nv.hold.x),
@@ -1908,6 +1919,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         };
         ops.set_template = [&](const pb::PathbTemplate& t, const pb::JobNetwork& net) {
             const std::uint32_t tid = jobs.set_template(t, net);
+            if (t.x == 1) launch_job_out = true;
             template_kept = false;
             ++templates;
             seed_counts.on_set(tnet);
