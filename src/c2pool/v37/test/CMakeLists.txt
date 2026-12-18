@@ -511,7 +511,7 @@ if (BUILD_TESTING)
         # so suite D can be run alone.
         add_test(NAME v37_xmr_o2_randomx_kat COMMAND v37_xmr_o2_randomx_kat base)
         add_test(NAME v37_xmr_o2_randomx_kat_seedstarve COMMAND v37_xmr_o2_randomx_kat seedstarve)
-        # Suite D's wall figures and its key bound are taken with no other test running.
+        # Suite D's figures are taken with no other test running.
         set_tests_properties(v37_xmr_o2_randomx_kat v37_xmr_o2_randomx_kat_seedstarve
             PROPERTIES RUN_SERIAL TRUE)
         # v37_xmr_rx_seed_switch_kat (RX-SEED-SWITCH): the light verifier and the
