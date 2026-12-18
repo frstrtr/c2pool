@@ -401,7 +401,7 @@ What the flags do:
 | `--randomx` | verify RandomX proof of work (the pool node needs it) |
 | `--pool-genesis-from <H>:<hash64>:"<headline>"` | the pool identity, derived (every network) |
 | `--pool-genesis <hex64>:<H>` | a raw pool genesis with its height (regtest, testnet, stagenet) |
-| `--pathb-launch` | the pool's first node: build templates with no Path B peer |
+| `--pathb-launch` | the launch order: this node may begin the pool's chain, on the launch day only (see [The pool's first node](#63-the-pools-first-node)). Every other node waits for the chain. With a raw genesis there is no launch day: on test networks with a raw identity a second chain can still begin on any day. |
 | `--journal-depth <n>` | how many positions the node can rewind by itself (default and floor 1152; raise only). After a raise the node starts at the largest depth its own store carries. If that is less than you asked for, the log says how much higher the best position must be before one restart reaches it. A larger depth keeps more of the chain, on the disk and in memory: about twice the depth you asked for plus 3,500 positions (a pool makes about one position every 10 seconds). Before you go back to an older version, stop the node, copy its store (`pathb_db`) and set the depth back to the default, also when the log said nothing about it. |
 | `--relay-listen <host:port>` | accept relay connections from other pool nodes |
 | `--relay-peer <host:port>` | dial a pool node. Repeat it for more peers. |
@@ -433,6 +433,57 @@ The value rides in each share and every node splits the share's weight by
 it, so it is never a separate output. The node owner's share
 (`--node-owner-fee-pct`, `--node-owner-address`, a MAIN address) defaults
 to 0.
+
+### 6.3 The pool's first node
+
+A pool's chain begins once, and one node begins it: the node whose owner
+starts it with `--pathb-launch`. Every other node waits for the chain, with
+peers or without them. It gives out no work, its miners may stay connected,
+and its status block says
+`template=waiting for the pool's chain: no launch order on this node`. When
+the first carrier reaches it, it goes on by itself.
+
+**Before the launch day.** The pool identity names the pool's starting block
+(`<H>`). A node that is started early waits until that block is 60 Monero
+blocks deep. Until then it opens no store, no relay and no miners' port. It
+logs `start: waiting for the starting block: ...` once per status interval,
+and `SIGINT` stops it. If the block at `<H>` is missing or is another block,
+the start is refused.
+
+**The launch day is three blocks long.** The launch order counts while the
+starting block is 60, 61 or 62 blocks deep. The node's own Monero chain must
+be synced, and no connected peer may name a chain of this pool. The node
+checks all of this again for every template. Once its first carrier is in its
+store, the flag does nothing any more; you can leave it or take it out.
+
+If the order stops counting before the first carrier is made, the node closes
+its miners' connections (`lane SUSPEND: causes=launch-order-over`) and gives
+out no work until the order counts again or the pool's chain arrives.
+
+**If the three blocks pass without a carrier,** nobody can begin this pool's
+chain any more. Every node of the pool needs a new pool identity with a new
+starting block. Who names that block is not planned yet.
+
+**The launch sign** is a small file next to the `pathb_db` directory,
+`launch_sign_<network>_<pool id>.txt`. It says whether this node ever held a
+chain of this pool. A node that held one and lost its store does not begin a
+second chain: it waits for the pool's chain from its peers, with
+`--pathb-launch` too. The same holds when the file cannot be read whole, or
+when a damaged store was moved aside to `<store>.corrupt-<time>`. One log
+line names the reason. Do not delete or copy this file.
+
+When the node cannot write the sign it sends nothing more and the program
+ends. The log line `launch sign ... NOT WRITTEN` names the file and the
+reason. The store is good: remove the reason (a full disk, for example) and
+start the node again with the same command.
+
+**A node that has a chain but no peer** builds templates only when its store
+says that it had caught up with the pool. A store written by an older version
+does not say so: after the update the node waits for a peer first.
+
+A raw genesis (`--pool-genesis`, `--pool-genesis-height`) is for test
+networks only. There the launch order has no first and no last block; its
+other conditions hold.
 
 ## 7. Point a miner at it
 

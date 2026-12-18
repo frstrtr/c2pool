@@ -18,7 +18,8 @@ the node, relay and stratum glue in `pathb/` here. How to run a node:
 | `pathb/pathb_job_source.hpp`, `pathb/pathb_stratum*.hpp`, `pathb/pathb_own_share.hpp` | the stratum template source, the stratum hooks, the node's own shares |
 | `pathb/pathb_template_select.hpp` | the template's transaction selection |
 | `pathb/pathb_follow_only.hpp`, `pathb/pathb_follow_template.hpp` | `--follow-only` |
-| `pathb/pathb_mainnet_refusal.hpp`, `pathb/pathb_startup.hpp` | the start-up checks and refusals |
+| `pathb/pathb_mainnet_refusal.hpp`, `pathb/pathb_startup.hpp` | the start-up checks and refusals, the wait for the pool's starting block |
+| `pathb/pathb_launch.hpp` | the launch order: who may begin the pool's chain, and when; the launch sign |
 | `pathb/pathb_status.hpp`, `xmr_web_dashboard.*` | the status lines and the web status |
 | `pathb/xmr_pathb_store.*`, `pathb/pathb_follower_rows.hpp` | the Path B store, the follower's rows |
 | `xmr_node_config.hpp` | the configuration surface and the flag parser |
