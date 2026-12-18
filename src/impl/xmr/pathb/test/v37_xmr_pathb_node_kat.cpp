@@ -893,6 +893,112 @@ void feediverse() {
 }
 
 // ---------------------------------------------------------------------------
+// A share of node i on its best tip whose id is lower (or higher) than `than`. Two branches of equal work are ordered by
+// the lower id and an id hashes the rules state, so a leg that builds such a pair picks the nonce and fixes which one wins.
+struct SidedShare {
+    pb::PathbJob job;
+    std::uint32_t nonce = 0;
+};
+std::optional<SidedShare> sided_share(Harness& h, std::size_t i, std::size_t payee, std::uint32_t nonce0,
+                                      const pb::Hash32& than, bool lower) {
+    for (std::uint32_t n = nonce0; n < nonce0 + 90; ++n) {
+        const std::optional<pb::PathbJob> j = h.job(i, payee, n);
+        if (!j) break;
+        pb::ReceiptBodyV3 r = j->body;
+        r.blob.nonce = n;
+        const pb::Hash32 id = pb::receipt_id(r);
+        if (lower ? id < than : than < id) return SidedShare{*j, n};
+    }
+    return std::nullopt;
+}
+// Two carriers held by two nodes at one position with equal work.
+bool tied(Harness& h, std::size_t i, const pb::Hash32& x, std::size_t k, const pb::Hash32& y) {
+    const pb::CarrierNode* a = h[i].tree().find(x);
+    const pb::CarrierNode* b = h[k].tree().find(y);
+    return a != nullptr && b != nullptr && a->pos == b->pos && a->cum_work == b->cum_work && x != y;
+}
+
+// ---------------------------------------------------------------------------
+// A switch to a branch Y whose record passes an abandoned placement's origin bin, in both orders of the tie at X's
+// position (X and Y1 have equal work). X keeps the tie: E switches at Y2, past the bin, and the three receipts X carried
+// are counted lost. Y1 wins it: E switches at Y1, the bin open, and none is counted. C held the three pending too and Y1
+// carries them, so in both orders the new branch holds them and no work is lost: the first order's count also names
+// placements the new branch holds in a bin it sealed.
+void repend_sealed(bool y1_lower) {
+    const KatNet net;
+    const std::string order = y1_lower ? "Y1 wins the tie" : "X keeps the tie";
+    Harness g(net);
+    const std::size_t c = g.add(table0(net), true), e = g.add(table0(net), true);
+    for (int i = 0; i < 3; ++i) {
+        g.tick_monero();
+        g.mine(c, 1, 40 + i);
+    }
+    std::vector<pb::PathbJob> old_jobs;
+    for (std::uint32_t k = 0; k < 3; ++k) old_jobs.push_back(*g.job(e, 5 + k, 800 + k));
+    const std::uint64_t h_r = old_jobs[0].h;
+    const std::uint64_t F = pb::kRuledLaneParams.open_bins;
+    for (int i = 0; i < 400 && g[c].tree().best().H < h_r + F - 4; ++i) {
+        g.tick_monero(2);
+        g.mine(c, 1, 50 + i);
+    }
+    // the old shares: pending at E (their bin still open), and at C
+    std::size_t pend = 0;
+    for (std::uint32_t k = 0; k < 3; ++k)
+        if (g[e].on_own_share(old_jobs[k], 800 + k, pb::Hash32{}).action == pb::NodeAction::Pending) ++pend;
+    g.pump();
+    g.cut = {{c, e}, {e, c}};
+    g.mine(e, 9, 900);  // X: one carrier carrying them
+    const pb::Hash32 x_id = g[e].tree().best().id;
+    const pb::CarrierBodyV3* xb = g[e].bodies().get(x_id);
+    const std::size_t x_carried = xb ? xb->carried.size() : 0;
+    const std::uint64_t x_pos = g[e].tree().best().pos;
+    g.tick_monero(2);
+    if (const std::optional<SidedShare> s = sided_share(g, c, 2, 950, x_id, y1_lower))  // Y1
+        (void)g[c].on_own_share(s->job, s->nonce, pb::Hash32{});
+    g.pump();
+    const pb::Hash32 y1_id = g[c].tree().best().id;
+    const bool tie = tied(g, e, x_id, c, y1_id) && (y1_id < x_id) == y1_lower;
+    for (int i = 1; i < 400 && (g[c].tree().best().pos < x_pos + 1 || g[c].tree().best().H < h_r + F); ++i) {
+        g.tick_monero(2);
+        g.mine(c, 2, 950 + i);
+    }
+    g.cut.clear();
+    std::uint64_t lost = 0, rep = 0;
+    bool sw = false;
+    std::uint64_t H_sw = 0;
+    for (std::uint64_t x = x_pos; x <= g[c].store().tip_pos(); ++x) {
+        const pb::Hash32 id = *g[c].store().best_at(x);
+        const pb::NodeEventResult r = g[e].on_carrier(c, *pb::encode_fc_carrier(0, *g[c].bodies().get(id), 16));
+        lost += r.lost;
+        rep += r.repended;
+        if (r.action == pb::NodeAction::Switched) {
+            sw = true;
+            H_sw = g[e].tree().best().H;
+        }
+    }
+    const pb::LaneView nv = g[e].store().view_at(g[e].store().best_tip());
+    const std::vector<const pb::Placement*> bin = nv.entries(h_r, nv.pos());
+    bool none_pending = true;
+    std::size_t on_y1 = 0;
+    for (std::uint32_t k = 0; k < 3; ++k) {
+        pb::ReceiptBodyV3 rb = old_jobs[k].body;
+        rb.blob.nonce = 800 + k;
+        const pb::Hash32 id = pb::receipt_id(rb);
+        none_pending = none_pending && !g[e].pending().holds(id);
+        for (const pb::Placement* p : bin) on_y1 += p->id == id && p->carrier == y1_id ? 1 : 0;
+    }
+    check(tie && pend == 3 && x_carried == 3 && sw && (H_sw >= h_r + F) == !y1_lower && lost == (y1_lower ? 0u : 3u) && rep == 1
+                  && none_pending,
+          "repend (C49): " + order + ": the 3 carried receipts' origin bin " + std::to_string(h_r)
+                  + (y1_lower ? " open" : " sealed") + " on the new branch at the switch (H " + std::to_string(H_sw) + "): lost "
+                  + std::to_string(lost) + "; X's own receipt re-pended (" + std::to_string(rep) + "); pending "
+                  + std::to_string(pend) + ", carried " + std::to_string(x_carried));
+    check(on_y1 == 3, "repend (C49): " + order + ": Y1 placed " + std::to_string(on_y1)
+                              + " of the 3 carried receipts on the new branch: no work is lost (the count of lost "
+                              + std::to_string(lost) + " names placements the new branch holds)");
+    g.pump();
+}
+
 void repend() {
     const KatNet net;
     Harness h(net);
@@ -932,60 +1038,7 @@ void repend() {
     const std::optional<pb::PathbJob> j = h.job(b, 9, 640);
     check(j && j->carried.size() >= 5, "repend: the next job carries the re-pended receipts");
     h.pump();
-    // a switch to a branch whose record passed an abandoned placement's origin bin: lost, not re-pended
-    Harness g(net);
-    const std::size_t c = g.add(table0(net), true), e = g.add(table0(net), true);
-    for (int i = 0; i < 3; ++i) {
-        g.tick_monero();
-        g.mine(c, 1, 40 + i);
-    }
-    std::vector<pb::PathbJob> old_jobs;
-    for (std::uint32_t k = 0; k < 3; ++k) old_jobs.push_back(*g.job(e, 5 + k, 800 + k));
-    const std::uint64_t h_r = old_jobs[0].h;
-    const std::uint64_t F = pb::kRuledLaneParams.open_bins;
-    for (int i = 0; i < 400 && g[c].tree().best().H < h_r + F - 4; ++i) {
-        g.tick_monero(2);
-        g.mine(c, 1, 50 + i);
-    }
-    // the old shares: pending at E (their bin still open)
-    std::size_t pend = 0;
-    for (std::uint32_t k = 0; k < 3; ++k)
-        if (g[e].on_own_share(old_jobs[k], 800 + k, pb::Hash32{}).action == pb::NodeAction::Pending) ++pend;
-    g.pump();
-    g.cut = {{c, e}, {e, c}};
-    g.mine(e, 9, 900);  // X: one carrier carrying them
-    const pb::CarrierBodyV3* xb = g[e].bodies().get(g[e].tree().best().id);
-    const std::size_t x_carried = xb ? xb->carried.size() : 0;
-    const std::uint64_t x_pos = g[e].tree().best().pos;
-    for (int i = 0; i < 400 && (g[c].tree().best().pos < x_pos + 1 || g[c].tree().best().H < h_r + F); ++i) {
-        g.tick_monero(2);
-        g.mine(c, 2, 950 + i);
-    }
-    g.cut.clear();
-    std::uint64_t lost = 0, rep = 0;
-    bool sw = false;
-    std::uint64_t H_sw = 0;
-    for (std::uint64_t x = x_pos; x <= g[c].store().tip_pos(); ++x) {
-        const pb::Hash32 id = *g[c].store().best_at(x);
-        const pb::NodeEventResult r = g[e].on_carrier(c, *pb::encode_fc_carrier(0, *g[c].bodies().get(id), 16));
-        lost += r.lost;
-        rep += r.repended;
-        if (r.action == pb::NodeAction::Switched) {
-            sw = true;
-            H_sw = g[e].tree().best().H;
-        }
-    }
-    bool none_pending = true;
-    for (std::uint32_t k = 0; k < 3; ++k) {
-        pb::ReceiptBodyV3 rb = old_jobs[k].body;
-        rb.blob.nonce = 800 + k;
-        none_pending = none_pending && !g[e].pending().holds(pb::receipt_id(rb));
-    }
-    check(pend == 3 && x_carried == 3 && sw && H_sw >= h_r + F && lost == 3 && rep == 1 && none_pending,
-          "repend (C49): the 3 carried receipts' origin bin " + std::to_string(h_r) + " sealed on the new branch (H "
-                  + std::to_string(H_sw) + "): lost " + std::to_string(lost) + "; X's own receipt re-pended ("
-                  + std::to_string(rep) + "); pending " + std::to_string(pend) + ", carried " + std::to_string(x_carried));
-    g.pump();
+    for (const bool y1_lower : {false, true}) repend_sealed(y1_lower);
 }
 
 // ---------------------------------------------------------------------------
@@ -2297,9 +2350,13 @@ void hellobound() {
 
 // ---------------------------------------------------------------------------
 // The header path at the journal base, and a switch_best refusal on a reorg.
-void base() {
+// A's tip and B's 16th carrier have equal work, and a page of B's headers is J = 16: its end is a tie. A's tip wins: the
+// first page decides nothing, the second does, and A switches at B's 17th. B's 16th wins: the first page decides, A
+// switches there, its fork at its journal base, and asks the rest from its new tip (the next ask of a catch-up).
+void base_tie(bool b_lower) {
     const KatNet net;
     const std::uint64_t J = 16;
+    const std::string order = b_lower ? "B's 16th wins the tie" : "A's tip wins the tie";
     {
         Harness h(net);
         const std::size_t a = h.add(table0(net), true, J), b = h.add(table0(net), true, J);
@@ -2311,24 +2368,57 @@ void base() {
         const std::uint64_t fpos = h[a].tree().best().pos;
         h.cut = {{a, b}, {b, a}};
         for (std::uint64_t i = 0; i < J; ++i) h.mine(a, 0, 200 + static_cast<std::uint32_t>(i));
-        for (std::uint64_t i = 0; i < J + 6; ++i) h.mine(b, 1, 300 + static_cast<std::uint32_t>(i));
+        const pb::Hash32 a_tip = h[a].tree().best().id;
+        pb::Hash32 b_at{};  // B's carrier at the position of A's tip
+        for (std::uint64_t i = 0; i < J + 6; ++i) {
+            const std::uint32_t nonce = 300 + static_cast<std::uint32_t>(i);
+            if (i + 1 != J) {
+                h.mine(b, 1, nonce);
+                continue;
+            }
+            if (const std::optional<SidedShare> s = sided_share(h, b, 1, nonce, a_tip, b_lower))
+                (void)h[b].on_own_share(s->job, s->nonce, pb::Hash32{});
+            h.pump();
+            b_at = h[b].tree().best().id;
+        }
         h.cut.clear();
         h.q.clear();
+        check(tied(h, a, a_tip, b, b_at) && (b_at < a_tip) == b_lower, "base: " + order + ": equal work at A's tip position");
         check(h[a].store().base_pos() == fpos, "base: A's journal base is the fork position");
         check(h[a].request_headers(b, fork, h[b].tree().best().id, 64, h.now), "base: A asks B's branch");
         pb::PathbNode::HeadersOutcome o;
-        for (int page = 0; page < 8 && !h.q.empty(); ++page) {
-            const Msg req = h.q.front();
-            h.q.pop_front();
-            o = h[a].on_headers(b, h[b].serve_getheaders(a, req.frame, h.now).frames.at(0), h.now);
-            if (o.kind != pb::PathbNode::HeadersOutcome::Kind::Continue) break;
-        }
-        check(o.kind == pb::PathbNode::HeadersOutcome::Kind::FetchBodies && o.fork_pos == fpos,
-              "base: heavier, forked exactly at the journal base: FetchBodies (kind " + std::to_string(static_cast<int>(o.kind)) + ")");
+        int pages = 0;
+        const auto answer = [&] {  // B answers A's open request, page after page
+            for (pages = 0; pages < 8 && !h.q.empty();) {
+                const Msg req = h.q.front();
+                h.q.pop_front();
+                o = h[a].on_headers(b, h[b].serve_getheaders(a, req.frame, h.now).frames.at(0), h.now);
+                ++pages;
+                if (o.kind != pb::PathbNode::HeadersOutcome::Kind::Continue) break;
+            }
+        };
+        answer();
+        check(o.kind == pb::PathbNode::HeadersOutcome::Kind::FetchBodies && o.fork_pos == fpos && pages == (b_lower ? 1 : 2),
+              "base: " + order + ": it wins, forked exactly at the journal base: FetchBodies (kind "
+                      + std::to_string(static_cast<int>(o.kind)) + ") at page " + std::to_string(pages));
         h.pump();
+        if (b_lower) {
+            check(h[a].tree().best().id == b_at && h[a].store().best_tip() == b_at && !h[a].poisoned(),
+                  "base: " + order + ": the switch at equal work, by the journal at its base; the rest waits for the next ask");
+            check(h[a].request_headers(b, b_at, h[b].tree().best().id, 64, h.now), "base: A asks the rest from its new tip");
+            answer();
+            check(o.kind == pb::PathbNode::HeadersOutcome::Kind::FetchBodies, "base: the rest wins: FetchBodies (kind "
+                                                                                      + std::to_string(static_cast<int>(o.kind)) + ")");
+            h.pump();
+        }
         check(h[a].tree().best().id == h[b].tree().best().id && h[a].store().best_tip() == h[b].tree().best().id && !h[a].poisoned(),
-              "base: the switch by the journal at its base");
+              "base: " + order + ": the switch by the journal at its base, A at B's tip");
     }
+}
+
+void base() {
+    for (const bool b_lower : {false, true}) base_tie(b_lower);
+    const KatNet net;
     {
         // N-13: switch_best refused on a switch by the journal: NodeInternal, poisoned
         Harness h(net);
@@ -9571,13 +9661,17 @@ void omitwalk() {
     check(om == 1, "omitwalk: c's omissions are the honest list's (r2): " + std::to_string(om));
 }
 
-// omithonest: an all-honest three-node run charges no omission. A partition {A, B} | {C}: B's receipt rb is carried on
+// omithonest: an all-honest three-node run. A partition {A, B} | {C}: B's receipt rb is carried on
 // A's branch Y (y1, y2); C mines X (x1; x2 above y2 in id order; x3). B moves to C's side: X reaches B, which switches
 // at x3 by its journal and re-pends rb and Y's own receipts (relayed to C). A, alone, mines y3 on Y; at the heal y3
 // reaches B (whose pending receipts are placed on y3's parent chain) and C. Then three rounds: a receipt between
-// carriers, each node mining in turn. Every node ends at one tip; no relay logs an omission.
-void omithonest() {
+// carriers, each node mining in turn. Every node ends at one tip with every receipt of both branches placed. y3 ties x3,
+// and both orders run. y3 wins: B and C switch to Y at the heal, and no relay logs an omission. x3 wins: they keep X, and
+// B's next carrier, honest, brings X to A; A switches, re-pends y3's own receipt, which nobody else holds pending yet,
+// and then logs it as left out by that carrier. The log is a status line; no decision reads it.
+void omithonest_tie(bool y3_lower) {
     const KatNet net;
+    const std::string order = y3_lower ? "y3 wins the tie" : "x3 wins the tie";
     Harness h(net);
     FakeWire w;
     KatRelay a = kat_relay(h, w, table0(net), true);
@@ -9641,8 +9735,21 @@ void omithonest() {
     settle();
     const pb::PathbNode::SwitchCounts sb = h[b.node].switch_counts();
     ok = ok && h[b.node].tree().best().id == h[c.node].tree().best().id && sb.switches == 1 && sb.repended == 3;
-    ok = ok && mine_on(h, w, a.node, 1, 203);  // y3, A alone
+    const pb::Hash32 x3 = h[c.node].tree().best().id;
+    const std::optional<SidedShare> ys = sided_share(h, a.node, 1, 203, x3, y3_lower);  // y3, A alone
+    ok = ok && ys && h[a.node].on_own_share(ys->job, ys->nonce, pb::Hash32{}).action == pb::NodeAction::Placed;
+    w.run();
     const pb::Hash32 y3 = h[a.node].tree().best().id;
+    ok = ok && tied(h, a.node, y3, c.node, x3) && (y3 < x3) == y3_lower;
+    std::vector<pb::Hash32> work;  // the receipts of both branches: rb, and the own ones of y1 .. y3 and x1 .. x3
+    if (jb) {
+        pb::ReceiptBodyV3 rb = jb->body;
+        rb.blob.nonce = 200;
+        work.push_back(pb::receipt_id(rb));
+    }
+    for (std::uint64_t x = 4; x <= 6; ++x)
+        for (const std::size_t n : {a.node, c.node})
+            if (const std::optional<pb::Hash32> id = h[n].store().best_at(x)) work.push_back(*id);
     w.edit = nullptr;
     w.q.push_back(FakeWire::Msg{a.node, b.node, frame_at(a.node, y3)});
     w.q.push_back(FakeWire::Msg{a.node, c.node, frame_at(a.node, y3)});
@@ -9650,12 +9757,16 @@ void omithonest() {
     settle();
     const bool y3_held = h[b.node].tree().find(y3) != nullptr && h[c.node].tree().find(y3) != nullptr;
     std::uint32_t nonce = 500;
+    bool first_has_y3 = false;  // B's first carrier after the heal carries y3's own receipt
     for (int r = 0; r < 3; ++r) {
         h.tick_monero();
         KatRelay& m = *rs[static_cast<std::size_t>(r + 1) % 3];
         KatRelay& k = *rs[static_cast<std::size_t>(r + 2) % 3];
         const std::optional<pb::PathbJob> jr = h.job(k.node, 2, nonce++);
         ok = ok && mine_on(h, w, m.node, 1, nonce++);
+        if (r == 0)
+            if (const pb::CarrierBodyV3* z = h[m.node].bodies().get(h[m.node].tree().best().id))
+                for (const pb::ReceiptBodyV3& p : z->carried) first_has_y3 = first_has_y3 || pb::receipt_id(p) == y3;
         ok = ok && jr && h[k.node].on_own_share(*jr, nonce++, pb::Hash32{}).action == pb::NodeAction::Pending;
         w.run();
         settle();
@@ -9674,9 +9785,23 @@ void omithonest() {
         none_pending = none_pending && h[r->node].pending().size() == 0;
     }
     check(ok && y3_held && one_tip && none_pending,
-          "omithonest: the partition, B's switch, the heal and three rounds ran; every node at one tip, nothing pending (B "
-          "re-pended " + std::to_string(sb.repended) + ")");
-    check(total == 0 && logged == 0, "omithonest: no relay logs an omission (totals A B C:" + totals + ")");
+          "omithonest: " + order + ": the partition, B's switch, the heal and three rounds ran; every node at one tip, nothing "
+          "pending (B re-pended " + std::to_string(sb.repended) + ")");
+    const pb::LaneView v = h[a.node].store().view_at(tip);
+    std::size_t placed = 0;
+    for (const pb::Hash32& id : work) placed += v.placed_open(id) ? 1 : 0;
+    check(work.size() == 7 && placed == 7, "omithonest: " + order + ": " + std::to_string(placed) + " of the 7 receipts of both "
+                                                   "branches are placed on the one chain");
+    if (y3_lower)
+        check(total == 0 && logged == 0, "omithonest: " + order + ": no relay logs an omission (totals A B C:" + totals + ")");
+    else
+        check(total == 1 && logged == 1 && a.relay->omitted_total() == 1 && !first_has_y3,
+              "omithonest: " + order + ": A logs one omission of honest B (totals A B C:" + totals
+                      + "): y3's own receipt, re-pended at A by the switch to B's chain and not relayed before");
+}
+
+void omithonest() {
+    for (const bool y3_lower : {true, false}) omithonest_tie(y3_lower);
 }
 
 // relayrparkgone: a parked receipt's asks across reconnects. B parks a receipt of an unknown tip sent by A (one ask on
