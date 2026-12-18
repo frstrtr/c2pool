@@ -12644,6 +12644,18 @@ void launchsign() {
         check(wrote && f.held() && f.sign() == S::Held && d.open(pool).sign() == S::Held,
               "launchsign: the file of the sign gone after the start: the write makes a whole one");
     }
+    {  // a sign that says "held" already, in a place where no write succeeds any more
+        SignDir d("stands");
+        pb::LaunchSignFile w = d.open(pool);
+        const bool wrote = w.held();
+        pb::LaunchSignFile f = d.open(pool);
+        fs::remove(d.file(pool));
+        fs::create_directories(d.file(pool));
+        const std::size_t l = load_signed(h, at_batch, cfg, f);
+        check(wrote && f.sign() == S::Held && !h[l].sign_refused() && !h[l].sign_owed() && carriers_served(h, l, first) == 1
+                      && tstatus(h, l) == pb::TemplateStatus::Ok,
+              "launchsign: a sign that says \"held\" already is not written again: the node with the order goes on");
+    }
     {  // the write refused on a node that has the order, inside the launch day: a directory stands where the sign was
         SignDir d("refused");
         pb::LaunchSignFile f = d.open(pool);

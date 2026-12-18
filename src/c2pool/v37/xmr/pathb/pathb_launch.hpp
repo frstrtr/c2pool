@@ -190,8 +190,8 @@ public:
     // stays as it is. False: not written (why()).
     bool not_yet() { return state_ == State::Held || state_ == State::Unreadable || put(false); }
     // The store holds a carrier above the first position: the sign says "held", durable when this returns true. False:
-    // not written (why()).
-    bool held() { return put(true); }
+    // not written (why()). A sign that says so already is not written again: a write that adds nothing stops no node.
+    bool held() { return state_ == State::Held || put(true); }
 
     // The log's line for a sign that is not None: which one it is, and why the order does not count.
     std::string line() const {
