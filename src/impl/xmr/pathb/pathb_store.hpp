@@ -1375,10 +1375,8 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
     {
         const KvRead cu = kv.read(store_keys::caught(in.chain));
         if (cu.status == KvRead::Status::Error) return fail(StoreFault::Scan);
-        if (cu.status == KvRead::Status::Value) {
-            if (!decode_caught(cu.value)) return fail(StoreFault::Work);
-            st.caught_up = true;
-        }
+        // a torn mark reads as no mark: the chain beside it is whole, the node waits for a peer as a store without it
+        st.caught_up = cu.status == KvRead::Status::Value && decode_caught(cu.value);
     }
     // 9. K_PSIDE (a scan LevelDB cannot read: Scan; no row is a load failure)
     if (!load_side_carriers(kv, in.chain, p, st)) return fail(StoreFault::Scan);
