@@ -456,9 +456,18 @@ be synced, and no connected peer may name a chain of this pool. The node
 checks all of this again for every template. Once its first carrier is in its
 store, the flag does nothing any more; you can leave it or take it out.
 
-If the order stops counting before the first carrier is made, the node closes
-its miners' connections (`lane SUSPEND: causes=launch-order-over`) and gives
-out no work until the order counts again or the pool's chain arrives.
+If the order stops counting before the first carrier is made, the node takes
+its jobs back, and one `launch:` log line names the reason:
+
+- It waits: the Monero view is not synced, a peer names a chain of this pool,
+  or the starting block is less than 60 blocks deep. The miners stay
+  connected. A share on an old job is answered `Stale share`; a Monero block
+  found on one still goes out. New work comes when the order counts again or
+  the pool's chain arrives.
+- It is over: the starting block is more than 62 blocks deep, or is not on
+  this node's Monero chain. The node closes its miners' connections
+  (`lane SUSPEND: causes=launch-order-over`). New work comes when the pool's
+  chain arrives.
 
 **If the three blocks pass without a carrier,** nobody can begin this pool's
 chain any more. Every node of the pool needs a new pool identity with a new

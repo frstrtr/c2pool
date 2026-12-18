@@ -15,9 +15,9 @@
 //              build does not implement; no template, ingestion continues;
 //   fork_fuse  FORK-FUSE: the Monero hf of the next block is above the amount
 //              rule this build implements; no template;
-//   launch     the pool's first node: its launch order stopped counting while a
-//              job at the first position is out (launch_order_over); no
-//              template until it counts again or the pool's chain is here.
+//   launch     the pool's first node: its launch order stopped counting for a
+//              reason that does not pass, while a job at the first position is
+//              out (launch_jobs); no template until the pool's chain is here.
 // Every cause is counted on its own rising edge, whether or not the lane was
 // already suspended, and the active cause set is reported with the edge.
 // ===========================================================================
@@ -28,19 +28,29 @@
 
 namespace c2pool::v37n::xmr {
 
-// The launch cause's whole rule, in this one function: a rule for every
-// withdrawn job can take its place.
-//   was      the cause after the last pass
+// What becomes of the jobs this process gave out at the pool's first position.
+enum class LaunchJobs : std::uint8_t {
+    Stand,      // nothing: the order counts, no such job is out, or the node is above the first position
+    Withdrawn,  // the order waits: the jobs are withdrawn (a share on one places nothing), every session stays
+    Over,       // the order cannot count again: the launch cause, the lane suspends and the sessions close
+};
+
+// The whole rule for them, in this one function: a rule for every withdrawn
+// job can take its place.
+//   was      its answer at the last pass
 //   first    the node's best tip is the first position
 //   counts   the launch order counts now
+//   again    an order that does not count now can count again (its reason passes)
 //   job_out  this process gave out a job at the first position
 //   works    the last template step built a template
-// At the first position the cause stands while such a job is out and the order
-// does not count. Above it, it stands until there is work to give out again. A
+// Over stays until the order counts. Above the first position it stays until
+// there is work to give out again; withdrawn jobs need nothing more there. A
 // node that waits for the pool's chain and never gave a job suspends nothing:
 // its miners stay connected.
-constexpr bool launch_order_over(bool was, bool first, bool counts, bool job_out, bool works) {
-    return first ? job_out && !counts : was && !works;
+constexpr LaunchJobs launch_jobs(LaunchJobs was, bool first, bool counts, bool again, bool job_out, bool works) {
+    if (!first) return was == LaunchJobs::Over && !works ? LaunchJobs::Over : LaunchJobs::Stand;
+    if (!job_out || counts) return LaunchJobs::Stand;
+    return again && was != LaunchJobs::Over ? LaunchJobs::Withdrawn : LaunchJobs::Over;
 }
 
 struct LaneSuspendState {

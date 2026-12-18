@@ -1644,7 +1644,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     const std::uint64_t prune_every_s = 60;
     const std::uint64_t save_every_s = 60;
     LaneSuspendState lane_state;
-    bool launch_job_out = false, launch_over = false;  // a job at the first position given out; the launch cause
+    bool launch_job_out = false;                  // a job at the first position given out
+    LaunchJobs launch_state = LaunchJobs::Stand;  // what becomes of such jobs (launch_jobs)
     bool have_state = false;
     pb::Hash32 last_best{};
     pb::ServePassState serve_state;  // the serve pass's state across passes (pathb_serve_pass.hpp)
@@ -1829,7 +1830,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         // 3. the serve pass (pathb_serve_pass.hpp). 3a: the template (E2) without the carried list, at a new best tip,
         //    a Monero tip, the source's prev_id, or (behind the refresh throttle) the source's epoch or no template
         //    held; a status other than Ok and NoTemplate clears the job source. 3a': the lane state (HOLD,
-        //    FORK-FUSE, a launch order that stopped counting).
+        //    FORK-FUSE, a launch order that cannot count again); a launch order that waits clears the job source.
         //    The --mine hits drained under the gate this pass computes. 3b: one carried-list tick (one
         //    build) on the template made this pass, or on the held one on a NoTemplate pass or a check (the throttle
         //    passed, nothing else due): the made template set with its list, the held one re-issued when its list
@@ -1886,15 +1887,26 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         };
         ops.clear = [&] { jobs.clear(); };
         ops.lane_update = [&] {
-            launch_over = launch_order_over(launch_over, nv.first_position, nv.launch == pb::LaunchReason::Counts,
-                                            launch_job_out, tstatus == pb::TemplateStatus::Ok);
-            const LaneSuspendState::Edge edge = lane_state.update(nv.hold.hold, fork_fuse, launch_over);
+            const LaunchJobs launch_was = launch_state;
+            launch_state = launch_jobs(launch_was, nv.first_position, nv.launch == pb::LaunchReason::Counts,
+                                       pb::launch_can_count_again(nv.launch), launch_job_out,
+                                       tstatus == pb::TemplateStatus::Ok);
+            if (launch_state == LaunchJobs::Withdrawn) {
+                // as after a DEFER: no new job, a share on an old one is stale, a Monero block on it still goes out
+                if (jobs.has_template()) jobs.clear();
+                if (launch_was != LaunchJobs::Withdrawn)
+                    std::printf("launch: the jobs at the first position are withdrawn: %s; the miners stay connected and "
+                                "get work when the order counts again or the pool's chain is here\n",
+                                pb::launch_reason_text(nv.launch).c_str());
+            }
+            const LaneSuspendState::Edge edge =
+                    lane_state.update(nv.hold.hold, fork_fuse, launch_state == LaunchJobs::Over);
             if (edge.suspend_edge || edge.resume_edge)
                 std::printf("lane %s: causes=%s (epoch %u, H_hold %llu)\n", edge.suspend_edge ? "SUSPEND" : "RESUME",
                             LaneSuspendState::names(edge.causes).c_str(), static_cast<unsigned>(nv.hold.epoch_cur),
                             static_cast<unsigned long long>(nv.hold.h_hold));
             if (edge.added & LaneSuspendState::kLaunchOver)
-                std::printf("launch: the jobs at the first position are withdrawn: %s\n",
+                std::printf("launch: the jobs at the first position are withdrawn and the miners' connections closed: %s\n",
                             pb::launch_reason_text(nv.launch).c_str());
             if (nv.hold.hold && edge.suspend_edge)
                 std::printf("HOLD: epoch %u, x=%llu, H_act %llu: rules-behind -> upgrade\n",

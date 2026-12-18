@@ -107,6 +107,27 @@ inline LaunchReason launch_order(const LaunchInputs& in) noexcept {
     return LaunchReason::Counts;
 }
 
+// Can an order that does not count for this reason count again while the node runs on at the first position? The reasons
+// that pass by themselves: the Monero view syncs, the starting block gets deeper, the peer that names a chain leaves (or
+// its chain arrives). The others do not: the launch day is over, the starting block left the node's Monero chain, and
+// what the start fixed (the flag, the sign, a store set aside) or what is true above the first position only.
+constexpr bool launch_can_count_again(LaunchReason r) noexcept {
+    switch (r) {
+        case LaunchReason::Counts:
+        case LaunchReason::NotSynced:
+        case LaunchReason::TooEarly:
+        case LaunchReason::PeerTip: return true;
+        case LaunchReason::NotGiven:
+        case LaunchReason::NotFirstPosition:
+        case LaunchReason::SignHeld:
+        case LaunchReason::SignUnreadable:
+        case LaunchReason::StoreSetAside:
+        case LaunchReason::BlockNotHeld:
+        case LaunchReason::TooLate: return false;
+    }
+    return false;
+}
+
 // Must the launch sign be written before the node goes on? Only where an order can count: the node has its owner's
 // order, and the starting block is not known to lie more than kLaunchDepthLast blocks deep. `derived` and `depth` as in
 // LaunchInputs: a raw identity has no last depth, and a depth that is not known is not past the last one.
