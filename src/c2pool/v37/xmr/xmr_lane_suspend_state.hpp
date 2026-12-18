@@ -52,6 +52,9 @@ constexpr LaunchJobs launch_jobs(LaunchJobs was, bool first, bool counts, bool a
     if (!job_out || counts) return LaunchJobs::Stand;
     return again && was != LaunchJobs::Over ? LaunchJobs::Withdrawn : LaunchJobs::Over;
 }
+// For both answers the job source gives the jobs back, at the pass that says
+// so: a share on one is stale from then on.
+constexpr bool launch_jobs_gone(LaunchJobs s) { return s != LaunchJobs::Stand; }
 
 struct LaneSuspendState {
     enum Cause : unsigned { kHold = 1u, kForkFuse = 2u, kLaunchOver = 4u };

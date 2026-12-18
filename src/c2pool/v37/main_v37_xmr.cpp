@@ -1891,14 +1891,12 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             launch_state = launch_jobs(launch_was, nv.first_position, nv.launch == pb::LaunchReason::Counts,
                                        pb::launch_can_count_again(nv.launch), launch_job_out,
                                        tstatus == pb::TemplateStatus::Ok);
-            if (launch_state == LaunchJobs::Withdrawn) {
-                // as after a DEFER: no new job, a share on an old one is stale, a Monero block on it still goes out
-                if (jobs.has_template()) jobs.clear();
-                if (launch_was != LaunchJobs::Withdrawn)
-                    std::printf("launch: the jobs at the first position are withdrawn: %s; the miners stay connected and "
-                                "get work when the order counts again or the pool's chain is here\n",
-                                pb::launch_reason_text(nv.launch).c_str());
-            }
+            // as after a DEFER: no new job, a share on an old one is stale, a Monero block on it still goes out
+            if (launch_jobs_gone(launch_state) && jobs.has_template()) jobs.clear();
+            if (launch_state == LaunchJobs::Withdrawn && launch_was != LaunchJobs::Withdrawn)
+                std::printf("launch: the jobs at the first position are withdrawn: %s; the miners stay connected and "
+                            "get work when the order counts again or the pool's chain is here\n",
+                            pb::launch_reason_text(nv.launch).c_str());
             const LaneSuspendState::Edge edge =
                     lane_state.update(nv.hold.hold, fork_fuse, launch_state == LaunchJobs::Over);
             if (edge.suspend_edge || edge.resume_edge)

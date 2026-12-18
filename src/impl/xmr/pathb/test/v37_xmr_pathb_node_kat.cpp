@@ -20444,7 +20444,7 @@ struct PassRig {
         o.lane_update = [this] {
             launch_state = ::c2pool::v37n::xmr::launch_jobs(launch_state, nv_first, nv_counts, nv_again, job_out,
                                                             status == pb::TemplateStatus::Ok);
-            if (launch_state == LaunchJobs::Withdrawn && js.has_template()) js.clear();
+            if (::c2pool::v37n::xmr::launch_jobs_gone(launch_state) && js.has_template()) js.clear();
             (void)lane.update(hold, fork_fuse, launch_state == LaunchJobs::Over);
         };
         o.lane_suspended = [this] { return lane.suspended(); };
@@ -20556,6 +20556,7 @@ const char* action_name(pb::TickAction x) {
 //             lane suspends);
 //   depth     63 blocks deep: the lane suspends for the launch order alone, the job is gone and a hit found after that
 //             is not placed; 62 deep again: the lane resumes with a template;
+//   no step   63 deep on a pass that asks for no template: the job is gone at that pass too;
 //   moved     another block at the starting height: the lane suspends;
 //   peer      a peer names a chain: the job is withdrawn on a pass that builds nothing, the lane stays open; a share on
 //             it is stale, a Monero block on it goes out; that peer gone: a new job at the next attempt;
@@ -20654,6 +20655,21 @@ void launchjob() {
         rig.on_hit(RigHit{t2, 4514, true, false});
         check(kept && rig.net_submitted == 2 && rig.net_stale == 1,
               "launchjob: the withdrawn job is kept for a Monero block until the ring's count of later templates is set");
+    }
+    {  // no step
+        const std::size_t l = launcher();
+        PassRig rig(h, l);
+        deep(62);
+        rig.pass(in_attempt(false));
+        const std::uint32_t tid = rig.mine_job();
+        const std::uint64_t made = rig.made;
+        deep(63);
+        rig.pass(in_none(true));
+        const bool gone = over(rig) && rig.made == made && !rig.js.has_template();
+        rig.on_hit(RigHit{tid, 4540});
+        check(tid != 0 && gone && rig.own_calls == 0 && rig.stale == 1 && h[l].at_first_position(),
+              "launchjob: the launch day ends on a pass that asks for no template: the job is gone at that pass, a share "
+              "after it is not placed");
     }
     {  // moved
         const std::size_t l = h.nodes.size();
