@@ -1099,7 +1099,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     li.rp = RP;
     li.T = nc.T;
     li.chain = nc.record_chain;
-    // the depth asked (--journal-depth) and the depth the node runs with, which every reader of the configuration sees
+    // the depth asked (--journal-depth) and the depth the node runs with, which every reader of the configuration sees;
+    // the prune alone keeps what the depth asked needs
     const std::uint64_t depth_asked = in.journal_depth;
     const std::uint64_t depth_floor = pb::journal_j0(P, pb::kSealDepth);
     pb::StoreForStart started = pb::load_store_for_start(
@@ -1109,6 +1110,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             },
             depth_floor, depth_asked);
     nc.journal_depth = started.depth;
+    nc.prune_for_depth = depth_asked;
     pb::LoadResult& lr = started.lr;
     if (lr.fault != pb::StoreFault::None && lr.fault != pb::StoreFault::NoHead && !pb::store_readable(*kv)) {
         // a store LevelDB cannot read: an adoption could not write into it; moved aside, an empty store in its place

@@ -395,7 +395,8 @@
 //   ebraise      the start with a larger --journal-depth over a pruned store:
 //                it runs at the largest depth the store carries, mines as the
 //                never-restarted node of that depth, and reaches the depth
-//                asked over later starts; after falls; with a damaged row;
+//                asked over later starts, over one when its prune kept what
+//                the depth asked needs; after falls; with a damaged row;
 //   ebraisewire  that node's header replies and header requests are cut at
 //                the depth it runs with.
 //   ebedges      a node restarted from its pruned store and the never-
@@ -2940,10 +2941,11 @@ struct PruneFloorsWant {
 // while no bin is sealed at or before the body floor) or a flag (positions through L); the node's own horizon of a
 // store launched here (min(s(L), L - P-04 + 1), s(L) one position below the first x with H(x) >= f - Fresh, f the
 // P-37 floor at the anchor L - J + 1: max(b0, H(anchor - J - J_0) - 2 x (F + Fresh) + 1)) and the view horizon
-// (L - J) - J_0.
+// (L - J) - J_0. `keep_for` above J: the own horizon's f and P-04 take it for J, the anchor and the view horizon do
+// not.
 PruneFloorsWant want_floors(std::uint64_t L, std::uint64_t J, std::optional<std::uint64_t> body_keep = std::nullopt,
                             std::optional<std::uint64_t> header_keep = std::nullopt,
-                            std::optional<std::uint64_t> side_keep = std::nullopt) {
+                            std::optional<std::uint64_t> side_keep = std::nullopt, std::uint64_t keep_for = 0) {
     const pb::LaneParams& p = pb::kRuledLaneParams;
     const std::uint64_t j0 = pb::journal_j0(p, pb::kSealDepth), nrt = pb::join_n_rt(p);
     std::uint64_t p51_bodies = 0, p51_headers = 0;
@@ -2957,14 +2959,15 @@ PruneFloorsWant want_floors(std::uint64_t L, std::uint64_t J, std::optional<std:
     }
     const auto through = [L](std::uint64_t n) { return L + 1 > n ? L + 1 - n : 0; };
     const std::uint64_t anchor = L + 1 - J;
-    const std::uint64_t at = anchor > J + j0 ? anchor - J - j0 : 0;
+    const std::uint64_t jk = std::max(J, keep_for);
+    const std::uint64_t at = anchor > jk + j0 ? anchor - jk - j0 : 0;
     const std::uint64_t span2 = 2 * (p.open_bins + p.fresh_max);
     const std::uint64_t ha = h_pos(std::max<std::uint64_t>(at, 1));
     const std::uint64_t f = std::max<std::uint64_t>(kLaneB0, (ha > span2 ? ha - span2 : 0) + 1);
     const std::uint64_t floor_h = f > p.fresh_max + 1 ? f - p.fresh_max - 1 : 0;
     std::uint64_t s = 1;
     while (h_pos(s) <= floor_h) ++s;
-    const std::uint64_t own = std::min(s - 1, through(std::max<std::uint64_t>(1152, J)));
+    const std::uint64_t own = std::min(s - 1, through(std::max<std::uint64_t>(1152, jk)));
     const std::uint64_t view = L - J - j0;
     PruneFloorsWant w;
     w.bodies = std::min({body_keep ? through(*body_keep) : p51_bodies, own, view});
@@ -3154,6 +3157,28 @@ void prune_default() {
     check(r.floors_set && r.floors.sides == w.sides && r.floors.bodies == w.bodies && w.sides > 0,
           "prune default: the report carries the floors it applied (floors.sides " + std::to_string(r.floors.sides) +
                   ", floors.bodies " + std::to_string(r.floors.bodies) + ")");
+    // the depth asked, as the daemon sets it: the default one changes nothing; twice it lowers the body and record floors
+    {
+        Harness hk(c.net);
+        pb::PathbNodeConfig cfg = hk.config(kat_table(c.net), true, kPruneJ);
+        cfg.prune_for_depth = kPruneJ;
+        const std::size_t b = load_node(hk, c.sn->kv, cfg);
+        const pb::PathbNode::PruneReport rb = hk[b].prune(hk.now);
+        check(rb.written && rb.root == r.root && rb.first == r.first && rb.floors.bodies == r.floors.bodies
+                      && rb.floors.records == r.floors.records && rb.floors.sides == r.floors.sides
+                      && hk.kvs.back()->data == kv.data,
+              "prune default: with the default depth asked the same floors, the same store");
+        cfg.prune_for_depth = 2 * kPruneJ;
+        const std::size_t d = load_node(hk, c.sn->kv, cfg);
+        const PruneFloorsWant wk = want_floors(kPruneL, kPruneJ, std::nullopt, std::nullopt, std::nullopt, 2 * kPruneJ);
+        const pb::PathbNode::PruneFloors fk = hk[d].prune_floors(hk.now);
+        check(fk.bodies == wk.bodies && fk.records == wk.records && fk.sides == wk.sides && wk.bodies < w.bodies
+                      && wk.sides == w.sides && hk[d].store().journal_depth() == kPruneJ
+                      && hk[d].store().base_pos() == h[a].store().base_pos(),
+              "prune default: with twice the default depth asked the floors (" + floors_text(fk) + ") = the formulas ("
+                      + std::to_string(wk.bodies) + ", " + std::to_string(wk.records) + ", " + std::to_string(wk.sides)
+                      + "); the journal as before");
+    }
     check(h[a].tree().genesis().pos == w.bodies && h[a].tree().genesis().id == at_fb && h[a].tree().find(below_fb) == nullptr
                   && h[a].bodies().get(at_fb) != nullptr && h[a].bodies().get(below_fb) == nullptr,
           "prune default: tree nodes and bodies from the body floor, none below");
@@ -3797,6 +3822,9 @@ void storestart() {
 //   damaged   a row the second load replays without its body: that load fails elsewhere, no third one;
 //   steps     after J_fit - 1 more positions (the tree root still where it was) the store carries 2 x J_fit - 1, the
 //             position and the depth the start line names; after 13 more the whole depth asked, with one load.
+//   keep      the node that runs on at J_fit to that last tip without a start between: its prune with the depth asked
+//             leaves the tree root where it was and one start reaches the whole depth asked; a prune for the depth it
+//             runs with alone moves the root and that start carries less.
 void ebraise() {
     using namespace ebn;
     PruneChain& c = prune_chain();
@@ -3918,6 +3946,29 @@ void ebraise() {
                       && !pb::journal_depth_line(s3.lr.state->store.tip_pos(), s3.lr.state->store.base_pos(), asked),
               "ebraise steps: the start at " + std::to_string(l2 + asked - fit2) + " runs at the depth asked, one load, no "
               "status line (" + text(s3) + ")");
+    }
+    // keep
+    {
+        const std::uint64_t l3 = sn.n.tree.best().pos;
+        const auto run_on = [&](MemoryKv& k, std::uint64_t keep_for) {
+            Harness hr(c.net);
+            pb::PathbNodeConfig cfg = hr.config(kat_table(c.net), true, jfit);
+            cfg.prune_for_depth = keep_for;
+            hr.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, hr.io(0), std::move(load_at(c.net, k, jfit).state).value(), &k));
+            return hr[0].prune(hr.now);
+        };
+        MemoryKv ka = sn.kv, kb = sn.kv;
+        const pb::PathbNode::PruneReport pa = run_on(ka, asked), pd = run_on(kb, 0);
+        const pb::StoreForStart sa = start_at(c.net, ka, asked, loads);
+        check(pa.floors_set && pa.root == root && same(sa, pb::StoreStart::Run, asked, {asked}),
+              "ebraise keep: the prune at " + std::to_string(l3) + " for the depth asked leaves the root at "
+                      + std::to_string(pa.root) + "; one start runs at the depth asked (" + text(sa) + ")");
+        std::uint64_t less = J;
+        while (less < asked && floor_at(l3, less + 1) > h_pos(pd.root) + P.fresh_max) ++less;
+        const pb::StoreForStart sd = start_at(c.net, kb, asked, loads);
+        check(pd.written && pd.root > root && less < asked && same(sd, pb::StoreStart::Run, less, {asked, less}),
+              "ebraise keep: the prune for the depth it runs with moves the root to " + std::to_string(pd.root)
+                      + " and the start runs at " + std::to_string(less) + " (" + text(sd) + ")");
     }
 }
 
