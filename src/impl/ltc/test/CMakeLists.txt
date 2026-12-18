@@ -390,6 +390,16 @@ if (BUILD_TESTING AND GTest_FOUND)
     # outpoint twice is refused and, placed in the pool anyway, never
     # selected; each chain's MAX_MONEY at its boundary. Same folding rule.
     #
+    # mempool_memory_bounds_test.cpp: the pool's memory bounds: the entry
+    # cap, the size cap in base + witness bytes, the unanchored class (100
+    # entries, random eviction, 20-minute expiry, descendants with it), a
+    # block's conflict with its descendants, the extra-txn ring, and the
+    # gauges against a recount. Same folding rule.
+    #
+    # mempool_feerate_index_test.cpp: one feerate-index node per priced
+    # entry through a block's conflict, the unpricing it causes and the
+    # reprice. Same folding rule.
+    #
     # mempool_final_tx_test.cpp: the embedded LTC mempool and template take
     # only txs final in the next block (litecoind IsFinalTx, #2137 S1):
     # admission refuses non_final at the tip's height + 1 / MTP, the
@@ -681,6 +691,8 @@ if (BUILD_TESTING AND GTest_FOUND)
         ltc_utxo_lane_rerun_test.cpp
         mempool_bip68_test.cpp
         mempool_check_transaction_test.cpp
+        mempool_feerate_index_test.cpp
+        mempool_memory_bounds_test.cpp
         mempool_final_tx_test.cpp
         mempool_mweb_admission_test.cpp
         mempool_relay_quorum_test.cpp

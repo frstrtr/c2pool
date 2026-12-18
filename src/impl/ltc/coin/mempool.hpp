@@ -74,6 +74,7 @@
 #include <ctime>
 #include <cstdint>
 #include <optional>
+#include <random>
 
 namespace ltc {
 namespace coin {
@@ -97,6 +98,7 @@ struct MempoolEntry {
     uint64_t generation{0};      // the pool's insertion count when it entered (a script result names it)
     bool     check_queued{false}; // a script check for it waits or runs
     std::string from_peer;        // its sender at admission (empty: none); a check queued later names it
+    bool     unanchored{false};   // in the unanchored class: admitted fee-unknown with a view, or an in-pool parent is in it
 
     double feerate() const {
         uint32_t vsize = (weight + 3) / 4;  // ceil(weight/4)
@@ -310,6 +312,11 @@ public:
 
     /// Transaction expiry window.
     static constexpr time_t DEFAULT_EXPIRY_SECS = 14 * 24 * 3600;  // 14 days
+
+    /// Maximum entries in the pool: the value the BTC pool takes
+    /// (core::coin::TxAnnounceQuorum::max_entries, tx_announce_quorum.hpp:55).
+    /// Litecoin Core and Dogecoin Core bound their pools by bytes only.
+    static constexpr size_t DEFAULT_MAX_TXS = 200'000;
 
     /// The block sigop rules of the chain these limits are: DOGE (no
     /// segwit, 20,000 sigops) for DOGE_LIMITS, else Litecoin's.
@@ -571,6 +578,7 @@ public:
             verify_backlog,          // a bound of the script check queue is reached (MAX_SCRIPT_JOBS, MAX_SCRIPT_JOB_BYTES; its sender's MAX_SCRIPT_JOBS_PER_PEER, MAX_SCRIPT_JOB_BYTES_PER_PEER)
             mandatory_script_verify_flag_failed,      // its scripts fail under the mandatory flags (P2SH): its sender is dropped
             non_mandatory_script_verify_flag_failed,  // its scripts pass under P2SH alone, fail under the block's flags
+            mempool_full,            // mempool full: making room for it took an in-pool parent of it (its count, size or class cap)
             count
         };
         Code     code{malformed};
@@ -668,6 +676,7 @@ public:
             case Reject::verify_backlog:         return "verify_backlog";
             case Reject::mandatory_script_verify_flag_failed:     return "mandatory_script_verify_flag_failed";
             case Reject::non_mandatory_script_verify_flag_failed: return "non_mandatory_script_verify_flag_failed";
+            case Reject::mempool_full:           return "mempool_full";
             case Reject::count:                  break;
         }
         return "unknown";
@@ -710,6 +719,11 @@ public:
         std::atomic<uint64_t> left_script_txs{0}, left_script_bytes{0}, left_script_fee{0};
         std::atomic<bool>     left_scanned{false}, left_capped{false};
         std::atomic<uint64_t> left_coin_lookups{0};
+        // Entries the memory bounds removed, descendants included.
+        std::atomic<uint64_t> unanchored_expired{0};  // the class's 20-min expiry
+        std::atomic<uint64_t> unanchored_evicted{0};  // the class's entry cap
+        std::atomic<uint64_t> count_cap_evicted{0};   // the pool's entry cap (set_max_txs)
+        std::atomic<uint64_t> total_cap_evicted{0};   // the pool's size cap (base + witness bytes)
     };
 
     /// Orphan set bounds (Dogecoin Core 1.14 net_processing.cpp / net_processing.h).
@@ -718,6 +732,26 @@ public:
     static constexpr uint32_t MAX_ORPHAN_WEIGHT = 400'000;    // MAX_STANDARD_TX_WEIGHT
     /// Kernel ids remembered for mweb_txs_seen_distinct.
     static constexpr size_t   MWEB_SEEN_DISTINCT_KEPT = 4096;
+
+    /// The unanchored class: an entry admitted fee-unknown with a view (an
+    /// input neither the view nor the pool holds; its sender picks what that
+    /// input is worth), or one with an in-pool parent in the class. It takes
+    /// Core's orphan bounds (Litecoin Core v0.21.5.8 net_processing.h:27
+    /// DEFAULT_MAX_ORPHAN_TRANSACTIONS, net_processing.cpp:39
+    /// ORPHAN_TX_EXPIRE_TIME); each entry is at most MAX_ORPHAN_WEIGHT
+    /// already, the bound admission refuses above (tx_size). Past the entry
+    /// cap a class entry picked at random leaves (net_processing.cpp:1101,
+    /// "Evict a random orphan"), never an entry outside the class; an entry
+    /// leaves with its in-pool descendants. An entry the node unprices
+    /// itself later (a block's conflict, revalidation, a rebuilt set) does
+    /// not join: that is the node's own event, not its sender's choice.
+    static constexpr size_t   UNANCHORED_MAX_ENTRIES = 100;
+    static constexpr time_t   UNANCHORED_EXPIRE_SECS = 20 * 60;
+    /// Class entries the expiry or a cap removed, kept for compact-block
+    /// reconstruction only (Litecoin Core v0.21.5.8 net_processing.h:29
+    /// DEFAULT_BLOCK_RECONSTRUCTION_EXTRA_TXN): all_txs_map_wtxid() serves
+    /// them after the pool's. At most EXTRA_TXN_KEPT x MAX_ORPHAN_WEIGHT.
+    static constexpr size_t   EXTRA_TXN_KEPT = 100;
 
     /// Admit `tx` (nullopt) or say why not, checking in this order: Core
     /// CheckTransaction (core::coin::check_transaction: empty vin or vout
@@ -903,8 +937,9 @@ private:
             return refuse(Reject::verify_backlog);
         const uint64_t priced_before = m_priced_seq.load(std::memory_order_relaxed);
         uint64_t generation = 0;
-        if (!add_tx_impl(tx, utxo, &generation, queue_job, from_peer))
-            return refuse(Reject::duplicate);
+        bool full = false;
+        if (!add_tx_impl(tx, utxo, &generation, queue_job, from_peer, &full))
+            return refuse(full ? Reject::mempool_full : Reject::duplicate);
         if (queue_job && !enqueue_script_job(ScriptJob{r.txid, wtxid, generation, tx, std::move(*spent), job_flags,
                                                        from_peer, job_bytes}))
             unmark_check_queued(r.txid, generation);   // collected again at the next block (collect_checks_locked)
@@ -960,6 +995,7 @@ private:
                 }
             }
         }
+        settle_class_locked(std::deque<uint256>(priced.begin(), priced.end()));
         auto jobs = collect_checks_locked(utxo, &priced);
         lock.unlock();
         enqueue_collected(jobs);
@@ -1003,7 +1039,7 @@ public:
         std::vector<ResolvedOrphan> ready;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            expire_orphans_locked(std::time(nullptr));
+            expire_orphans_locked(now_locked());
             ready = take_resolved_orphans_locked(all_orphans_locked(), utxo);
         }
         int admitted = 0;
@@ -1032,7 +1068,7 @@ public:
     ///  "orphans_promoted", "orphans_dropped", "admitted_unpriced",
     ///  "still_unknown", "template_left_out": {"parent_unselected",
     ///  "coin_absent", "relay_waiting", "scripts_pending"}: {"txs", "bytes",
-    ///  "fee_sat"} of the last selection}
+    ///  "fee_sat"} of the last selection, "memory": memory_stats_json()}
     nlohmann::json reject_stats_json() const {
         nlohmann::json rejected = nlohmann::json::object();
         for (int c = 0; c < Reject::count; ++c)
@@ -1069,6 +1105,7 @@ public:
             {"orphans_dropped", m_stats.orphans_dropped.load(std::memory_order_relaxed)},
             {"admitted_unpriced", m_stats.admitted_unpriced.load(std::memory_order_relaxed)},
             {"still_unknown", unpriced_count()},
+            {"memory", memory_stats_json()},
             {"scripts_verified", m_stats.scripts_verified.load(std::memory_order_relaxed)},
             {"script_verify_us_total", m_stats.script_verify_us_total.load(std::memory_order_relaxed)},
             {"script_verify_us_max", m_stats.script_verify_us_max.load(std::memory_order_relaxed)},
@@ -1136,7 +1173,7 @@ public:
 
 private:
     bool add_tx_impl(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo, uint64_t* generation,
-                     bool check_queued, const std::string& from_peer) {
+                     bool check_queued, const std::string& from_peer, bool* full = nullptr) {
         uint256 txid = compute_txid(tx);
         const bool dup_inputs = core::coin::has_duplicate_inputs(tx);   // once, outside the lock
 
@@ -1146,34 +1183,65 @@ private:
         if (m_pool.count(txid))
             return false;
 
+        const time_t now = now_locked();
+        expire_unanchored_locked(now);
+
         MempoolEntry entry;
         entry.tx    = tx;
         entry.txid  = txid;
         entry.wtxid = compute_wtxid(tx);
         compute_tx_weight(tx, entry.base_size, entry.witness_size, entry.weight);
-        entry.time_added  = std::time(nullptr);
+        entry.time_added  = now;
         entry.dup_inputs  = dup_inputs;
-        entry.generation  = ++m_generation;
         entry.check_queued = check_queued;
         entry.from_peer   = from_peer;
-        if (generation)
-            *generation = entry.generation;
 
         // Compute fee from UTXO + mempool parent lookups
         compute_fee_locked(entry, utxo);
+        // The class is keyed on ancestry: a fee priced from an in-pool
+        // parent's outputs is only as good as that parent's.
+        entry.unanchored = (utxo && !entry.fee_known) || has_unanchored_parent_locked(entry.tx);
 
-        // Enforce size cap: evict oldest entries until we have room
-        int evicted = 0;
-        while (m_total_bytes + entry.base_size > m_max_bytes && !m_time_index.empty()) {
-            auto oldest = m_time_index.begin();
-            evict_one_locked(oldest->second);
-            ++evicted;
+        // Make room: the entry cap, the size cap (base + witness bytes),
+        // then the class cap for a class entry. A victim leaves with its
+        // in-pool descendants (cap_victim_locked).
+        std::vector<uint256> pool_parents;
+        for (const auto& vin : entry.tx.vin)
+            if (m_pool.count(vin.prevout.hash))
+                pool_parents.push_back(vin.prevout.hash);
+        const size_t entry_bytes = size_t{entry.base_size} + entry.witness_size;
+        size_t evicted = 0;
+        while (!m_pool.empty() && m_pool.size() >= m_max_txs) {
+            const size_t n = evict_for_room_locked();
+            m_stats.count_cap_evicted.fetch_add(n, std::memory_order_relaxed);
+            evicted += n;
+        }
+        while (!m_pool.empty() && m_total_bytes + entry_bytes > m_max_bytes) {
+            const size_t n = evict_for_room_locked();
+            m_stats.total_cap_evicted.fetch_add(n, std::memory_order_relaxed);
+            evicted += n;
+        }
+        while (entry.unanchored && m_unanchored.size() >= UNANCHORED_MAX_ENTRIES) {
+            const size_t n = remove_with_descendants_locked(random_unanchored_locked(), /*keep_extra=*/true);
+            m_stats.unanchored_evicted.fetch_add(n, std::memory_order_relaxed);
+            evicted += n;
+        }
+        for (const auto& p : pool_parents) {
+            if (!m_pool.count(p)) {
+                // Inserted first, it would have left with that parent.
+                if (full)
+                    *full = true;
+                return false;
+            }
         }
 
+        entry.generation = ++m_generation;
+        if (generation)
+            *generation = entry.generation;
         m_pool[txid] = std::move(entry);
         auto& stored = m_pool[txid];
         m_time_index.emplace(stored.time_added, txid);
-        m_total_bytes += stored.base_size;
+        account_add_locked(stored);
         m_pool_wtxids.insert(stored.wtxid);
         m_relay_quorum.set_pooled(stored.wtxid, true);
 
@@ -1190,8 +1258,10 @@ private:
 
         // Periodic mempool stats (every 100 txs)
         if (m_pool.size() % 100 == 0 || m_pool.size() <= 5) {
-            LOG_INFO << "[EMB] Mempool: size=" << m_pool.size()
-                     << " bytes=" << m_total_bytes << "/" << m_max_bytes
+            LOG_INFO << "[EMB] Mempool: size=" << m_pool.size() << "/" << m_max_txs
+                     << " total=" << m_total_bytes << "/" << m_max_bytes
+                     << " base=" << m_base_bytes
+                     << " unanchored=" << m_unanchored.size()
                      << " txid=" << txid.GetHex().substr(0, 16)
                      << " w=" << stored.weight
                      << " fee=" << (stored.fee_known ? std::to_string(stored.fee) : "?")
@@ -1251,9 +1321,10 @@ public:
                         LOG_INFO << "[EMB-LTC] Mempool: removing conflict tx "
                                  << conflict_txid.GetHex().substr(0, 16)
                                  << " (spends same input as confirmed tx)";
-                        ++conflicts;
                     }
-                    remove_tx_locked(conflict_txid);
+                    // With its in-pool descendants (Core removeRecursive):
+                    // they spend an output the block spent.
+                    conflicts += static_cast<int>(remove_with_descendants_locked(conflict_txid));
                 }
             }
         }
@@ -1282,8 +1353,10 @@ public:
                         // We only mark as orphan if fee computation would fail.
                         if (entry.fee_known) {
                             // Fee was known → inputs were valid before this block.
-                            // Re-check by attempting fee recompute next cycle.
-                            entry.fee_known = false;
+                            // Re-check by attempting fee recompute next cycle;
+                            // unprice_locked takes it out of the feerate index
+                            // too (a direct write left the index node behind).
+                            unprice_locked(txid);
                         }
                     }
                 }
@@ -1297,13 +1370,41 @@ public:
         }
     }
 
-    /// Evict entries older than expiry_sec.
+    /// Evict entries older than expiry_sec, and class entries older than
+    /// UNANCHORED_EXPIRE_SECS; each with its in-pool descendants. The
+    /// 5-minute timer runs it (admission and every block run the class's).
     void evict_expired() {
-        time_t cutoff = std::time(nullptr) - m_expiry_sec;
         std::lock_guard<std::mutex> lock(m_mutex);
-        while (!m_time_index.empty() && m_time_index.begin()->first < cutoff) {
-            evict_one_locked(m_time_index.begin()->second);
-        }
+        const time_t now = now_locked();
+        expire_unanchored_locked(now);
+        const time_t cutoff = now - m_expiry_sec;
+        while (!m_time_index.empty() && m_time_index.begin()->first < cutoff)
+            remove_with_descendants_locked(m_time_index.begin()->second, /*keep_extra=*/true);
+        log_memory_locked();
+    }
+
+    /// Drop the class entries aged UNANCHORED_EXPIRE_SECS or more.
+    void expire_unanchored() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        expire_unanchored_locked(now_locked());
+    }
+
+    /// The pool's clock (seconds; std::time when unset). For tests.
+    void set_clock(std::function<time_t()> clock) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_clock = std::move(clock);
+    }
+
+    /// What picks a class entry to evict (uniform: value % size). For tests.
+    void set_rng(std::function<uint64_t()> rng) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_rng = std::move(rng);
+    }
+
+    /// The entry cap (DEFAULT_MAX_TXS). Applies from the next admission.
+    void set_max_txs(size_t n) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_max_txs = n;
     }
 
     /// Clear the entire mempool.
@@ -1314,6 +1415,12 @@ public:
         m_feerate_index.clear();
         m_spent_outputs.clear();
         m_total_bytes = 0;
+        m_base_bytes = 0;
+        m_unanchored.clear();
+        m_unanchored_bytes = 0;
+        m_peer_held.clear();
+        m_extra_txn.clear();
+        m_extra_txn_bytes = 0;
         m_orphans.clear();
         m_orphans_by_parent.clear();
         m_relay_quorum.clear();
@@ -1332,17 +1439,54 @@ public:
         return m_pool.size();
     }
 
-    /// Base (no-witness) bytes of every entry: the unit of the pool's size
-    /// cap. Not comparable with priced_bytes() (wire bytes).
+    /// Base (no-witness) bytes of every entry (base_bytes()). Not
+    /// comparable with priced_bytes() (wire bytes).
     size_t byte_size() const {
+        return base_bytes();
+    }
+
+    /// Base (no-witness) bytes of every entry.
+    size_t base_bytes() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_base_bytes;
+    }
+
+    /// Base + witness bytes of every entry: the unit of the pool's size cap.
+    size_t total_bytes() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_total_bytes;
     }
 
+    size_t max_txs() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_max_txs;
+    }
+
+    /// Entries in the unanchored class, and their base + witness bytes.
+    size_t unanchored_entries() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_unanchored.size();
+    }
+    size_t unanchored_bytes() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_unanchored_bytes;
+    }
+    bool is_unanchored(const uint256& txid) const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_pool.find(txid);
+        return it != m_pool.end() && it->second.unanchored;
+    }
+
+    /// Transactions in the extra-txn ring (EXTRA_TXN_KEPT).
+    size_t extra_txn_size() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_extra_txn.size();
+    }
+
     /// Wire bytes (base + witness) of the priced (fee_known) transactions:
     /// what a selection can take, in the unit TemplateBuilder counts a
-    /// selected tx. An unpriced (quarantined) tx enters no template. Not the
-    /// unit of byte_size(), which sums base sizes only (the pool's cap).
+    /// selected tx. An unpriced (quarantined) tx enters no template. The
+    /// pool's cap counts the same unit over every entry (total_bytes()).
     uint64_t priced_bytes() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         uint64_t sum = 0;
@@ -1362,6 +1506,51 @@ public:
                 sum += entry.fee;
         }
         return sum;
+    }
+
+    /// Nodes in the feerate index: one per priced entry (priced_count()).
+    size_t feerate_index_size() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_feerate_index.size();
+    }
+
+    /// Entries whose fee is known.
+    size_t priced_count() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        size_t n = 0;
+        for (const auto& [txid, entry] : m_pool)
+            n += entry.fee_known ? 1 : 0;
+        return n;
+    }
+
+    /// The memory bounds: {"entries", "max_txs", "total_bytes" (base +
+    /// witness, the size cap's unit), "base_bytes", "max_bytes",
+    /// "unanchored": {"entries", "bytes", "max_entries", "expire_secs"},
+    /// "unanchored_expired", "unanchored_evicted", "count_cap_evicted",
+    /// "total_cap_evicted" (entries removed, descendants included),
+    /// "extra_txn": {"entries", "bytes"}, "peers_top3": [{"txs", "bytes",
+    /// "unanchored"}] (the senders holding the most bytes; their addresses
+    /// are in the log line only)}.
+    nlohmann::json memory_stats_json() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        nlohmann::json top = nlohmann::json::array();
+        for (const auto& [peer, held] : peers_top_locked(3))
+            top.push_back({{"txs", held.txs}, {"bytes", held.bytes}, {"unanchored", held.unanchored}});
+        return {
+            {"entries", m_pool.size()},
+            {"max_txs", m_max_txs},
+            {"total_bytes", m_total_bytes},
+            {"base_bytes", m_base_bytes},
+            {"max_bytes", m_max_bytes},
+            {"unanchored", {{"entries", m_unanchored.size()}, {"bytes", m_unanchored_bytes},
+                            {"max_entries", UNANCHORED_MAX_ENTRIES}, {"expire_secs", UNANCHORED_EXPIRE_SECS}}},
+            {"unanchored_expired", m_stats.unanchored_expired.load(std::memory_order_relaxed)},
+            {"unanchored_evicted", m_stats.unanchored_evicted.load(std::memory_order_relaxed)},
+            {"count_cap_evicted", m_stats.count_cap_evicted.load(std::memory_order_relaxed)},
+            {"total_cap_evicted", m_stats.total_cap_evicted.load(std::memory_order_relaxed)},
+            {"extra_txn", {{"entries", m_extra_txn.size()}, {"bytes", m_extra_txn_bytes}}},
+            {"peers_top3", std::move(top)},
+        };
     }
 
     /// Header hash of the last block remove_for_block() ran for (null = none).
@@ -1885,6 +2074,7 @@ public:
         const int promoted = retry_orphans(utxo);
         const bool full_view = utxo->anchor_height() == 0;
         std::unique_lock<std::mutex> lock(m_mutex);
+        expire_unanchored_locked(now_locked());
         int resolved = 0;
         int still_unknown = 0;
         int parked = 0;
@@ -1926,6 +2116,8 @@ public:
                 ++dropped;
             }
         }
+        // Priced class entries with no in-pool parent in the class leave it.
+        settle_class_locked(std::deque<uint256>(m_unanchored.begin(), m_unanchored.end()));
         // Every block runs this (and every copy of a body did): log when
         // something moved or the counts changed, not the same line again.
         const bool moved = resolved > 0 || promoted > 0 || parked > 0 || dropped > 0;
@@ -2040,12 +2232,16 @@ public:
         return out;
     }
 
-    /// Return all transactions keyed by wtxid (BIP 152 v2 compact block reconstruction).
+    /// Return all transactions keyed by wtxid (BIP 152 v2 compact block
+    /// reconstruction; its one reader): the pool's, then the extra-txn
+    /// ring's (class entries dropped lately, EXTRA_TXN_KEPT).
     std::map<uint256, MutableTransaction> all_txs_map_wtxid() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         std::map<uint256, MutableTransaction> out;
         for (const auto& [txid, entry] : m_pool)
             out[compute_wtxid(entry.tx)] = entry.tx;
+        for (const auto& x : m_extra_txn)
+            out.emplace(x.wtxid, x.tx);
         return out;
     }
 
@@ -2249,7 +2445,7 @@ private:
             m_relay_quorum.forget(compute_wtxid(tx));
             return;  // Core AddOrphanTx: ignoring large orphan
         }
-        const time_t now = std::time(nullptr);
+        const time_t now = now_locked();
         expire_orphans_locked(now);
         while (m_orphans.size() >= MAX_ORPHANS) {
             // Core evicts a random orphan; the oldest goes here.
@@ -2512,7 +2708,7 @@ private:
         m_relay_quorum.forget(it->second.wtxid);   // every removal path (confirm, conflict, evict, expire) ends here
         m_pool_wtxids.erase(it->second.wtxid);
 
-        m_total_bytes -= it->second.base_size;
+        account_erase_locked(it->second);
 
         // Clean up spent outputs index
         for (const auto& vin : it->second.tx.vin) {
@@ -2562,13 +2758,187 @@ private:
         it->second.fee = 0;
     }
 
-    void evict_one_locked(const uint256& txid) {
-        remove_tx_locked(txid);
+    // What each sender's entries hold (empty key: none), for the gauges.
+    struct PeerHeld {
+        uint64_t txs{0};
+        uint64_t bytes{0};
+        uint64_t unanchored{0};
+    };
+
+    time_t now_locked() const {
+        return m_clock ? m_clock() : std::time(nullptr);
+    }
+
+    /// Counted in, by sender: an entry's bytes, and its class membership.
+    void account_add_locked(const MempoolEntry& e) {
+        const size_t bytes = size_t{e.base_size} + e.witness_size;
+        m_total_bytes += bytes;
+        m_base_bytes += e.base_size;
+        auto& held = m_peer_held[e.from_peer];
+        ++held.txs;
+        held.bytes += bytes;
+        if (e.unanchored) {
+            m_unanchored.insert(e.txid);
+            m_unanchored_bytes += bytes;
+            ++held.unanchored;
+        }
+    }
+
+    void account_erase_locked(const MempoolEntry& e) {
+        const size_t bytes = size_t{e.base_size} + e.witness_size;
+        m_total_bytes -= bytes;
+        m_base_bytes -= e.base_size;
+        auto held = m_peer_held.find(e.from_peer);
+        if (held != m_peer_held.end()) {
+            --held->second.txs;
+            held->second.bytes -= bytes;
+            if (e.unanchored)
+                --held->second.unanchored;
+            if (held->second.txs == 0)
+                m_peer_held.erase(held);
+        }
+        if (e.unanchored) {
+            m_unanchored.erase(e.txid);
+            m_unanchored_bytes -= bytes;
+        }
+    }
+
+    /// Out of the class (priced, no in-pool parent in it).
+    void class_leave_locked(MempoolEntry& e) {
+        if (!e.unanchored)
+            return;
+        const size_t bytes = size_t{e.base_size} + e.witness_size;
+        e.unanchored = false;
+        m_unanchored.erase(e.txid);
+        m_unanchored_bytes -= bytes;
+        auto held = m_peer_held.find(e.from_peer);
+        if (held != m_peer_held.end())
+            --held->second.unanchored;
+    }
+
+    bool has_unanchored_parent_locked(const MutableTransaction& tx) const {
+        for (const auto& vin : tx.vin) {
+            auto p = m_pool.find(vin.prevout.hash);
+            if (p != m_pool.end() && p->second.unanchored)
+                return true;
+        }
+        return false;
+    }
+
+    /// The class entries in `work` that are priced and have no in-pool
+    /// parent in the class leave it; then their children are looked at.
+    /// Each entry leaves once, so the walk is bounded by the class.
+    size_t settle_class_locked(std::deque<uint256> work) {
+        size_t left = 0;
+        while (!work.empty()) {
+            const uint256 t = work.front();
+            work.pop_front();
+            auto it = m_pool.find(t);
+            if (it == m_pool.end() || !it->second.unanchored || !it->second.fee_known
+                || has_unanchored_parent_locked(it->second.tx))
+                continue;
+            class_leave_locked(it->second);
+            ++left;
+            const auto n_out = static_cast<uint32_t>(it->second.tx.vout.size());
+            for (uint32_t n = 0; n < n_out; ++n) {
+                auto so = m_spent_outputs.find(std::make_pair(t, n));
+                if (so != m_spent_outputs.end())
+                    work.push_back(so->second);
+            }
+        }
+        return left;
+    }
+
+    /// A class entry picked by the RNG (the class is not empty).
+    uint256 random_unanchored_locked() {
+        const uint64_t r = m_rng ? m_rng() : m_default_rng();
+        auto it = m_unanchored.begin();
+        std::advance(it, static_cast<std::ptrdiff_t>(r % m_unanchored.size()));
+        return *it;
+    }
+
+    /// The pool caps' victim (the pool is not empty): a class entry picked
+    /// by the RNG while there is one; else the priced entry with the lowest
+    /// feerate, the one priced last among equals (the index sorts highest
+    /// first and keeps equal keys in insertion order); else the oldest
+    /// entry (left: entries the node unpriced itself).
+    uint256 cap_victim_locked() {
+        if (!m_unanchored.empty())
+            return random_unanchored_locked();
+        if (!m_feerate_index.empty())
+            return std::prev(m_feerate_index.end())->second;
+        return m_time_index.begin()->second;
+    }
+
+    /// Remove the caps' victim with its in-pool descendants; the oldest
+    /// entry if that removed nothing. Returns how many left.
+    size_t evict_for_room_locked() {
+        size_t n = remove_with_descendants_locked(cap_victim_locked(), /*keep_extra=*/true);
+        if (n == 0 && !m_time_index.empty())
+            n = remove_with_descendants_locked(m_time_index.begin()->second, /*keep_extra=*/true);
+        return n;
+    }
+
+    /// Class entries aged UNANCHORED_EXPIRE_SECS or more at that time
+    /// leave with their in-pool descendants.
+    void expire_unanchored_locked(time_t now) {
+        std::vector<uint256> due;
+        for (const auto& t : m_unanchored) {
+            auto it = m_pool.find(t);
+            if (it != m_pool.end() && now - it->second.time_added >= UNANCHORED_EXPIRE_SECS)
+                due.push_back(t);
+        }
+        for (const auto& t : due) {
+            if (!m_pool.count(t))
+                continue;   // a descendant of one dropped before it
+            const size_t n = remove_with_descendants_locked(t, /*keep_extra=*/true);
+            m_stats.unanchored_expired.fetch_add(n, std::memory_order_relaxed);
+        }
+    }
+
+    /// Into the extra-txn ring (EXTRA_TXN_KEPT, oldest out first).
+    void keep_extra_locked(const MempoolEntry& e) {
+        const size_t bytes = size_t{e.base_size} + e.witness_size;
+        m_extra_txn.push_back(ExtraTxn{e.wtxid, e.tx, bytes});
+        m_extra_txn_bytes += bytes;
+        while (m_extra_txn.size() > EXTRA_TXN_KEPT) {
+            m_extra_txn_bytes -= m_extra_txn.front().bytes;
+            m_extra_txn.pop_front();
+        }
+    }
+
+    /// The senders holding the most bytes in the pool, most first.
+    std::vector<std::pair<std::string, PeerHeld>> peers_top_locked(size_t n) const {
+        std::vector<std::pair<std::string, PeerHeld>> v(m_peer_held.begin(), m_peer_held.end());
+        const size_t k = std::min(n, v.size());
+        std::partial_sort(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(k), v.end(),
+                          [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
+        v.resize(k);
+        return v;
+    }
+
+    /// The memory bounds' line (the 5-minute timer), senders by address.
+    void log_memory_locked() const {
+        if (m_pool.empty())
+            return;
+        std::string top;
+        for (const auto& [peer, held] : peers_top_locked(3))
+            top += " " + (peer.empty() ? std::string("local") : peer) + "(" + std::to_string(held.txs)
+                 + "," + std::to_string(held.bytes) + "," + std::to_string(held.unanchored) + ")";
+        LOG_INFO << "[EMB-" << (is_dogecoin(m_limits) ? "DOGE" : "LTC") << "] Mempool memory:"
+                 << " entries=" << m_pool.size() << "/" << m_max_txs
+                 << " total=" << m_total_bytes << "/" << m_max_bytes
+                 << " base=" << m_base_bytes
+                 << " unanchored=" << m_unanchored.size() << "/" << m_unanchored_bytes
+                 << " unanchored_expired=" << m_stats.unanchored_expired.load(std::memory_order_relaxed)
+                 << " unanchored_evicted=" << m_stats.unanchored_evicted.load(std::memory_order_relaxed)
+                 << " extra_txn=" << m_extra_txn.size()
+                 << " top(txs,bytes,unanchored):" << top;
     }
 
     void note_block_cleaned_locked(const uint256& block_hash) {
         m_last_block_hash = block_hash;
-        m_last_cleaned_time = std::time(nullptr);
+        m_last_cleaned_time = now_locked();
         if (std::find(m_cleaned_blocks.begin(), m_cleaned_blocks.end(), block_hash)
                 == m_cleaned_blocks.end()) {
             m_cleaned_blocks.push_back(block_hash);
@@ -2884,7 +3254,10 @@ private:
     }
 
     /// Remove `txid` and every in-pool tx spending its outputs, in turn.
-    void remove_with_descendants_locked(const uint256& txid) {
+    /// keep_extra: the class entries among them go to the extra-txn ring.
+    /// Returns how many left the pool.
+    size_t remove_with_descendants_locked(const uint256& txid, bool keep_extra = false) {
+        size_t removed = 0;
         std::deque<uint256> work{txid};
         while (!work.empty()) {
             const uint256 t = work.front();
@@ -2898,8 +3271,12 @@ private:
                 if (so != m_spent_outputs.end())
                     work.push_back(so->second);
             }
+            if (keep_extra && it->second.unanchored)
+                keep_extra_locked(it->second);
             remove_tx_locked(t);
+            ++removed;
         }
+        return removed;
     }
 
     // ─── State ───────────────────────────────────────────────────────────
@@ -2926,8 +3303,29 @@ private:
     int    m_last_logged_unknown{-1};
     size_t m_last_logged_orphans{0};
 
-    size_t m_total_bytes{0};    // sum of base_size across all entries
+    size_t m_total_bytes{0};    // sum of base_size + witness_size across all entries (the size cap's unit)
+    size_t m_base_bytes{0};     // sum of base_size across all entries
     size_t m_max_bytes;
+    size_t m_max_txs{DEFAULT_MAX_TXS};
+
+    // The unanchored class (MempoolEntry::unanchored) and its bytes.
+    std::set<uint256> m_unanchored;
+    size_t m_unanchored_bytes{0};
+
+    std::map<std::string, PeerHeld> m_peer_held;
+
+    // The extra-txn ring (EXTRA_TXN_KEPT): class entries dropped lately.
+    struct ExtraTxn {
+        uint256 wtxid;
+        MutableTransaction tx;
+        size_t bytes{0};
+    };
+    std::deque<ExtraTxn> m_extra_txn;
+    size_t m_extra_txn_bytes{0};
+
+    std::function<time_t()> m_clock;       // set_clock (std::time when unset)
+    std::function<uint64_t()> m_rng;       // set_rng (m_default_rng when unset)
+    std::mt19937_64 m_default_rng{std::random_device{}()};
     time_t m_expiry_sec;
     core::coin::ChainLimits m_limits;   // MoneyRange + maturity constants
     core::coin::sigops::SigopRules m_sigop_rules;  // the block sigop limit and what counts towards it
