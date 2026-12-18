@@ -40,6 +40,7 @@
 //       parked count, a test input). A stop's first call (last = false) ends
 //       no block: one out of attempts or window, or not on our own best chain
 //       at that moment, stays parked; the last call delivers it or ends it.
+//       The frame of each of the two calls counts as an attempt.
 //
 // No sockets, no daemon, no RandomX, no threads. Links xmr_node + xmr_coin.
 //
@@ -474,6 +475,18 @@ static void suite_r(const BlockFixture& f) {
                 check(r.frames() == 1 && r.pub.delivered() == 0 && r.pub.parked() == 0 &&
                           r.pub.orphaned_unreached() == 1,
                       "R6o ... else the last call drops it without a frame");
+        }
+        {
+            Rig r(f);
+            o2::P2pBlockPublisher::RetryPolicy pol{};
+            pol.max_attempts = 2;                 // test input: the two calls of one stop are the attempts allowed
+            r.pub.set_retry_policy(pol);
+            r.pub.submit_network_block(1, f.nonce, 0);
+            r.pub.reannounce_parked(/*last=*/false);
+            const bool kept = r.frames() == 2 && r.pub.parked() == 1 && r.pub.abandoned() == 0;
+            r.pub.reannounce_parked(/*last=*/true);
+            check(kept && r.frames() == 3 && r.pub.parked() == 0 && r.pub.abandoned() == 1,
+                  "R6p the first call's frame counts as an attempt: with two allowed the last call ends the block");
         }
         std::vector<BlockFixture> v(3);           // test input: three captured blocks with no transactions
         bool loaded = true;

@@ -54,7 +54,8 @@
 // re-announce that reaches a peer hands THE found event to the caller, exactly
 // once; a block our own best chain no longer carries (the height was lost) is
 // dropped at once, and one that runs out of attempts or window is ABANDONED,
-// both at ERROR and counted. FOUND means "a peer received it"
+// both at ERROR and counted. That is the tick's rule; at a stop see
+// reannounce_parked. FOUND means "a peer received it"
 // (landed=peer) or, with --native-solo, "our own chain index accepted it"
 // (landed=own-index). Nothing is booked and no event is queued: the found
 // event goes to the found hook and the counters.
