@@ -29,9 +29,19 @@
 (*    every node rewinds S from its journal of the last JR snapshots.       *)
 (*  - Lockstep: every node that builds verifies each new position when it   *)
 (*    is appended; a holding node stays at H_hold - 1 and defers.           *)
+(*  - A node whose release carries no own attempt for epoch_cur + 1 sets    *)
+(*    no hold from kept windows.  At an activation it either strikes the    *)
+(*    activation carrier, or it builds that position on the rules it runs   *)
+(*    and the nodes that activate strike its carrier: a "split" between     *)
+(*    releases by design, not a fork ("strike").                            *)
 (*  - The joiner adopts S_{p0-1} from a live peer at any p0 >= 1 when that  *)
-(*    state is takeable (no kept level above 1, y2 = 0) and then behaves    *)
-(*    as a follower (its first fold check is against the adopted S).        *)
+(*    state is takeable (no kept or remembered level above 1, y2 = 0) and   *)
+(*    then behaves as a follower (its first fold check is against the       *)
+(*    adopted S).                                                           *)
+(*  - S keeps the levels of the WR newest windows and remembers those of    *)
+(*    the NW windows before them; the lock window is the earliest level-1   *)
+(*    window of the own range over both, and a node whose lock window's     *)
+(*    activation position lies below y holds there.                         *)
 (*  - R2 is released only once R1's attempt has failed and the failed       *)
 (*    boundary is below the reorg horizon; before that the R2 node replays  *)
 (*    the chain dormant.  Layout "P" (premature) drops that discipline.     *)
@@ -124,34 +134,43 @@ ASSUME Layout = "MT" => SpacedAcross(UsedRels)
 
 ---------------------------------------------------------------------------
 (* The committed ratchet state S and rs_step.                              *)
-SInit == [ec |-> 0, rc |-> "G", all |-> 0, y1 |-> 0, y2 |-> 0, J |-> [i \in 1..WR |-> 0]]
+SInit == [ec |-> 0, rc |-> "G", all |-> 0, y1 |-> 0, y2 |-> 0, J |-> [i \in 1..WR + NW |-> 0]]
 
-\* step (1) of rs_step at an activation (ST:267-277; the y1 carry ST:273-274): y1 = y2, which is 0 under the
-\* next-only tally, y2 = 0, every level lowered by one
+\* step (1) of rs_step at an activation (rs_step in pathb_ratchet_state.hpp): y1 = y2, which is 0 under the
+\* next-only tally, y2 = 0, every kept and remembered level lowered by one
 Step1(s, act, rd) ==
   IF ~act THEN s
   ELSE [s EXCEPT !.ec = s.ec + 1,
                  !.rc = IF Ctl = "NoRulesCur" THEN s.rc ELSE rd,
                  !.y1 = s.y2, !.y2 = 0,
-                 !.J  = [i \in 1..WR |-> Max(s.J[i] - 1, 0)]]
-\* the tally of rs_step (ST:250-252): only a ballot naming ec + 1 is a yes; a ballot naming any other epoch is a
-\* no, counted in all only; y2 is never added to
+                 !.J  = [i \in 1..WR + NW |-> Max(s.J[i] - 1, 0)]]
+\* the tally of rs_step (pathb_ratchet_state.hpp): only a ballot naming ec + 1 is a yes; a ballot naming any other
+\* epoch is a no, counted in all only; y2 is never added to
 AddP(s, w, b) == [s EXCEPT !.all = s.all + w,
                            !.y1  = s.y1 + (IF b = s.ec + 1 THEN w ELSE 0)]
 Step2(s, P) == LET s1 == AddP(s, P[1].w, P[1].b) IN IF Len(P) = 2 THEN AddP(s1, P[2].w, P[2].b) ELSE s1
-\* window_level (ST:233-236): 1 when all > 0 and 4 y1 >= 3 all, else 0; no window stepped by rs_step reaches 2
+\* window_level (pathb_ratchet_state.hpp): 1 when all > 0 and 4 y1 >= 3 all, else 0; no window stepped by rs_step
+\* reaches 2
 Lvl(s) == IF s.all > 0 /\ 4 * s.y1 >= 3 * s.all THEN 1 ELSE 0
+\* at a window end the kept levels shift and the newest takes the window's level; the remembered levels shift too
+\* and the newest of them takes the kept level that leaves
 Step3(s, y) == IF (y + 1) % L = 0
-               THEN [s EXCEPT !.J = [i \in 1..WR |-> IF i < WR THEN s.J[i + 1] ELSE Lvl(s)],
+               THEN [s EXCEPT !.J = [i \in 1..WR + NW |->
+                                       IF i < WR THEN s.J[i + 1]
+                                       ELSE IF i = WR THEN Lvl(s)
+                                       ELSE IF i < WR + NW THEN s.J[i + 1]
+                                       ELSE s.J[1]],
                               !.all = 0, !.y1 = 0, !.y2 = 0]
                ELSE s
-\* the state a node takes (ratchet_state_takeable): no kept level above 1 and y2 = 0. The code asks more of it, all true
+\* the state a node takes (ratchet_state_takeable): no kept or remembered level above 1 and y2 = 0. The code asks more of it, all true
 \* of every state reached here by Step1 to Step3: y1 <= all, all within what the window's positions can hold, zero at a
 \* window's last position, the epoch within a ballot's bits
-Takeable(s) == (\A i \in 1..WR : s.J[i] <= 1) /\ s.y2 = 0
+Takeable(s) == (\A i \in 1..WR + NW : s.J[i] <= 1) /\ s.y2 = 0
 
 \* in S_{y-1}, J[i] is the level of grid window KK(y, i)
 KK(y, i) == y \div L - WR + (i - 1)
+\* J[1..WR] are the kept windows (KK); J[WR + 1..WR + NW] remember the NW windows before them, oldest first
+KJ(y, i) == IF i <= WR THEN KK(y, i) ELSE y \div L - WR - NW + (i - WR - 1)
 HactW(k) == (k + 1) * L - 1 + GRACE
 InR(d, k) == d.s <= k * L /\ (k + 1) * L <= d.to
 
@@ -161,6 +180,8 @@ VARIABLES
   S,     \* S[n]: the node's committed state after position h[n] - 1
   h,     \* h[n]: the next position node n judges or builds (y)
   div,   \* "no" | "strike" (struck an honest chain carrier: fork) | "sah" (struck at y >= H_hold)
+         \* | "split" (struck a carrier of its own fold at an activation while it or the carrier's builder has no
+         \*   own attempt for epoch_cur + 1: the split between releases by design, not a fork)
   jnl,   \* jnl[n]: the last JR snapshots [s, d, x] taken before each verified position
   D,     \* Sem "r5" (and control R5Joiner): stored per-attempt states [st, hl]
   advW,  \* adversary work placed in the current grid window
@@ -199,9 +220,10 @@ PredOK(s, T) == IF Ctl = "PredNumber" THEN TRUE ELSE Base(s, T)
 XC(y) == IF Ctl = "TipConv" THEN y - 1 ELSE y
 OpenR6(s, y, T) == /\ PredOK(s, T) /\ HasD(T, s.ec + 1)
                    /\ DOf(T, s.ec + 1).s <= XC(y) /\ XC(y) < DOf(T, s.ec + 1).to
+\* the windows at level >= 1 inside the own range, kept or remembered; the lock window is the earliest of them
 LockWin(s, y, T, n) ==
   IF ~HasD(T, s.ec + 1) THEN {}
-  ELSE {KK(y, i) : i \in {i \in 1..WR : s.J[i] >= 1 /\ InR(DOf(T, s.ec + 1), KK(y, i))}}
+  ELSE {KJ(y, i) : i \in {i \in 1..WR + NW : s.J[i] >= 1 /\ InR(DOf(T, s.ec + 1), KJ(y, i))}}
        \cup (IF Ctl = "PartialWindow" /\ aux[n] >= 0 /\ InR(DOf(T, s.ec + 1), aux[n]) THEN {aux[n]} ELSE {})
 LockedR6(s, y, T, n) ==
   /\ PredOK(s, T) /\ HasD(T, s.ec + 1)
@@ -262,13 +284,30 @@ Adopted(n, e) == LET cand == {d \in lrn[n] : d.ep = e} IN
                  {d \in TN(n) : d.ep = e} \cup (IF Ctl = "HelloNeither" /\ Cardinality(cand) > 1 THEN {} ELSE cand)
 HelloOK(n, i, need) == \/ Ctl \notin {"HelloDesc", "HelloNeither"} \/ need # 1
                        \/ \E d \in Adopted(n, S[n].ec + 1) : InR(d, KK(h[n], i))
+\* the release of n carries an own attempt for epoch e: a descriptor of e in its compiled table (a peer's
+\* descriptor never counts)
+OwnAttempt(n, e) == HasD(TN(n), e)
+\* the own-attempt rule leaves the hold of n as it was: its base fails or E_impl is below epoch_cur (it holds at
+\* once), or its release carries an own attempt for epoch_cur + 1; otherwise kept levels set no hold for n
+Covered(n) == ~BaseN(n) \/ EImplN(n) < S[n].ec \/ OwnAttempt(n, S[n].ec + 1)
+\* the activation position a node's chain passed without activating: the lock window of its own attempt for
+\* epoch_cur + 1, kept or remembered, when that window's activation position lies below y; INF otherwise
+MissedH(s, y, T, n) ==
+  IF LockWin(s, y, T, n) = {} THEN INF
+  ELSE IF HactW(MinS(LockWin(s, y, T, n))) < y THEN HactW(MinS(LockWin(s, y, T, n))) ELSE INF
+\* the alternate rules (Sem "r5", control R5Joiner) keep their own hold, without this term
+MissedN(n) == IF UsesR5(n) THEN INF ELSE MissedH(S[n], h[n], TN(n), n)
 
 HHoldN(n) ==
   LET s == S[n]  y == h[n]  e == EImplN(n)  need == e - s.ec + 1 IN
   IF ~BaseN(n) \/ e < s.ec THEN y
+  ELSE IF ~OwnAttempt(n, s.ec + 1) THEN INF           \* no own attempt for epoch_cur + 1: kept levels set no
+                                                      \* hold (h_hold in pathb_ratchet_activation.hpp)
   ELSE IF need \notin {1, 2} THEN INF                 \* alternate form: larger values not tracked
-  ELSE LET ks == {i \in 1..WR : s.J[i] >= need /\ HelloOK(n, i, need)} IN
-       IF ks = {} THEN INF ELSE MinS({HactW(KK(y, i)) : i \in ks})
+  ELSE LET ks == {i \in 1..WR : s.J[i] >= need /\ HelloOK(n, i, need)}
+           kh == IF ks = {} THEN INF ELSE MinS({HactW(KK(y, i)) : i \in ks})
+       IN  IF MissedN(n) < kh THEN MissedN(n) ELSE kh   \* the own vote passed at a position this chain went past
+                                                        \* without activating: the node holds there, open or not
 
 Builds(n) == IF Ctl = "PastHact" THEN h[n] <= HHoldN(n) ELSE h[n] < HHoldN(n)
 Held(n)   == ~Builds(n) \/ (Ctl = "FrameHold" /\ aux[n] = 1)
@@ -331,7 +370,8 @@ Init ==
   /\ jr = "none" /\ jp0 = -1
   /\ acts = {}
   /\ aux = [n \in AN |-> -1]
-  /\ lrn = [n \in AN |-> IF Ctl = "HelloNeither" THEN Tab("R1") \ Tab(RelOf(n)) ELSE {}]  \* honest descriptor already learned
+  /\ lrn = [n \in AN |-> IF Ctl = "HelloNeither" THEN (UNION {Tab(RelOf(m)) : m \in FolNodes}) \ Tab(RelOf(n))
+                         ELSE {}]  \* honest descriptors of the follower releases already learned
   /\ gc = << >>
   /\ gab = [at |-> -1, s |-> SInit]
 
@@ -373,7 +413,10 @@ Res(n, car, P, lag) ==
                   \/ IF lag THEN Len(jnl[n]) >= 1 /\ jnl[n][Len(jnl[n])].s = car.xfold
                      ELSE car.xfold = S[n]
            s2  == Step3(Step2(s1, P), pos)
-       IN IF ~(okE /\ okR /\ okF /\ okC) THEN [same EXCEPT !.dv = "strike"]
+           \* a split: the carrier has this node's fold, its rules_epoch differs only because one side activates
+           \* here, and this node or the carrier's builder is not covered (no own attempt for epoch_cur + 1)
+       IN IF ~(okE /\ okR /\ okF /\ okC)
+          THEN [same EXCEPT !.dv = IF okF /\ okC /\ ~okE /\ ~(car.bc /\ Covered(n)) THEN "split" ELSE "strike"]
           ELSE [s |-> s2, h |-> pos + 1, dv |-> "no",
                 j |-> Push(jnl[n], [s |-> S[n], d |-> D[n], x |-> aux[n]]),
                 d |-> IF UsesR5(n) THEN TransR5(D[n], S[n], s2, pos) ELSE D[n],
@@ -389,7 +432,8 @@ Extend ==
               s1v == Step1(sv, av, ActRd(v))
               lag == ex.k # "none" /\ ex.lag = 1
               car == [re |-> s1v.ec, rr |-> RT(TN(v), s1v.ec), fold |-> sv,
-                      xfold |-> IF lag THEN jnl[v][Len(jnl[v])].s ELSE sv]
+                      xfold |-> IF lag THEN jnl[v][Len(jnl[v])].s ELSE sv,
+                      bc |-> Covered(v)]              \* the builder is covered by the own-attempt rule
               P   == IF ex.k = "none" THEN << [w |-> 1, b |-> cb.b] >>
                      ELSE << [w |-> 1, b |-> cb.b], [w |-> ex.w, b |-> ex.b] >>
               R   == [n \in AN |-> Res(n, car, P, lag)]
@@ -411,14 +455,15 @@ Extend ==
              /\ UNCHANGED <<rel2, jr, jp0, lrn, gab>>
 
 (* A joiner adopts S_{p0-1} from a live peer at p0 = pos, only when that    *)
-(* state is takeable (BW resolve_s); otherwise no adoption happens on that  *)
-(* step: the join attempt ends as for a state that does not fold.           *)
+(* state is takeable (resolve_s in pathb_bucket_wire.hpp); otherwise no     *)
+(* adoption happens on that step: the join attempt ends as for a state that *)
+(* does not fold.                                                           *)
 Join ==
   /\ Joiners # {} /\ jr = "none" /\ pos >= 1 /\ pos < MaxPos
   /\ \E r \in Joiners, p \in LiveSet \ {JN} :
        /\ (Later(r) => rel2)
        /\ LET sAd == IF Ctl = "JoinerIgnoresS"
-                     THEN [S[p] EXCEPT !.all = 0, !.y1 = 0, !.y2 = 0, !.J = [i \in 1..WR |-> 0]]
+                     THEN [S[p] EXCEPT !.all = 0, !.y1 = 0, !.y2 = 0, !.J = [i \in 1..WR + NW |-> 0]]
                      ELSE S[p]
           IN /\ Takeable(sAd)
              /\ jr' = r /\ jp0' = pos
@@ -493,10 +538,10 @@ Spec == Init /\ [][Next]_vars
 ---------------------------------------------------------------------------
 (* Invariants.                                                             *)
 AllMax == (1 + CMAX) * L + (IF Ctl = "PendingTally" THEN L ELSE 0)
-SRec == [ec : 0..EPOCH_MAX, rc : Digests, all : 0..AllMax, y1 : 0..AllMax, y2 : 0..AllMax, J : [1..WR -> 0..2]]
+SRec == [ec : 0..EPOCH_MAX, rc : Digests, all : 0..AllMax, y1 : 0..AllMax, y2 : 0..AllMax, J : [1..WR + NW -> 0..2]]
 \* BoundedState: S keeps one fixed shape and bounded fields whatever ballots appear
 TypeOK == /\ pos \in 0..MaxPos
-          /\ \A n \in AN : S[n] \in SRec /\ h[n] \in 0..MaxPos /\ div[n] \in {"no", "strike", "sah"}
+          /\ \A n \in AN : S[n] \in SRec /\ h[n] \in 0..MaxPos /\ div[n] \in {"no", "strike", "split", "sah"}
           /\ advW \in 0..AdvMax
 BoundedState == \A n \in AN : S[n] \in SRec
 
@@ -505,40 +550,71 @@ SameActivation == \A n, m \in ActiveSet : h[n] = h[m] => S[n] = S[m]
 
 PrefixEImpl == \A n \in ActiveSet : EImplN(n) <= S[n].ec + 1
 
-\* no honest node strikes a carrier of the honest chain (a fork), dormant R2 aside
+\* no honest node strikes a carrier of the honest chain (a fork), dormant R2 aside; a "split" (this node or the
+\* carrier's builder has no own attempt for the activated epoch) is the split between releases by design
 NoFork == \A n \in AN : div[n] = "strike" => (Later(RelN(n)) /\ ~rel2)
 NoStrikeOfHonestAfterHold == \A n \in AN : div[n] # "sah"
 FollowerNeverDiverges == NoFork /\ NoStrikeOfHonestAfterHold
 
+\* a hold sits at a confirmed lock-in: a kept window at the level the node needs whose activation position is
+\* reached, or the node's lock window, kept or remembered, at level 1 inside its own range, whose activation position
+\* the chain went past without activating; the hold is at that position
 HoldOnlyOnConfirmedLockIn ==
   \A n \in ActiveSet : Held(n) =>
      \/ ~BaseN(n) \/ EImplN(n) < S[n].ec
      \/ \E i \in 1..WR : S[n].J[i] >= EImplN(n) - S[n].ec + 1 /\ HactW(KK(h[n], i)) <= h[n]
+     \/ /\ MissedN(n) < INF
+        /\ HHoldN(n) = MissedN(n)
+        /\ \E i \in 1..WR + NW : /\ S[n].J[i] >= 1
+                                 /\ InR(DOf(TN(n), S[n].ec + 1), KJ(h[n], i))
+                                 /\ HactW(KJ(h[n], i)) = MissedN(n)
 
-\* a HOLD sits at the activation of an attempt the node does not run (configs with AdvMax < 3/4 of a window)
+\* a joiner that came after a node split at its own pending activation, and that took the chain of the nodes that
+\* went on, holds at the activation position of a kept or remembered window at level 1 inside that node's attempt
+\* range: the vote of the other nodes passed there, and the activation lies on the side of the split the model does
+\* not follow. This also accepts a hold where no node activated: once the split's window has left the joiner's
+\* state, the earliest remembered level-1 window of the range sets the hold, and the hold places nothing
+LateJoinHold(n) ==
+  /\ n = JN
+  /\ \E m \in AN \ {n} :
+       /\ div[m] = "split" /\ h[m] < jp0
+       /\ \E p \in PendAct(m) : p.ep = S[n].ec + 1 /\ h[m] = p.at
+       /\ \E i \in 1..WR + NW : /\ S[n].J[i] >= 1
+                                /\ HactW(KJ(h[n], i)) = HHoldN(n)
+                                /\ \E d \in TN(m) : d.ep = S[n].ec + 1 /\ InR(d, KJ(h[n], i))
+\* a HOLD sits at the activation of an attempt the node does not run (configs with AdvMax < 3/4 of a window);
+\* that activation may be on the side of a split the model does not follow: a node that split at its own pending
+\* activation marks that position, or, for a joiner that came after that split, a later window of that node's vote
 NoSpuriousHold ==
   \A n \in ActiveSet : Held(n) =>
      \/ ~BaseN(n) \/ EImplN(n) < S[n].ec
      \/ \E a \in acts : a.at = HHoldN(n)
      \/ \E m \in ActiveSet \ {n} : \E p \in PendAct(m) : p.at = HHoldN(n)
+     \/ \E m \in AN \ {n} : div[m] = "split" /\ \E p \in PendAct(m) : p.at = HHoldN(n) /\ h[m] = p.at
+     \/ LateJoinHold(n)
 
-\* an upgraded node's activation is the HOLD trigger of every node that does not run that attempt
+\* an upgraded node's activation is the HOLD trigger of every node that does not run that attempt and is covered
+\* by the own-attempt rule (a node without an own attempt for epoch_cur + 1 sets no hold: it splits)
 ActiveEqualsHoldTrigger ==
   \A m \in ActiveSet : \A p \in PendAct(m) : \A n \in ActiveSet \ {m} :
-     (h[n] <= p.at /\ p \notin PendAct(n)) =>
+     (h[n] <= p.at /\ p \notin PendAct(n) /\ Covered(n)) =>
         /\ HHoldN(n) <= p.at
         /\ (EImplN(n) = p.ep - 1 /\ S[n].ec = p.ep - 1) => HHoldN(n) = p.at
 
 FolJ == FolOf(jr)
+\* the joiner has not struck a carrier; the one split admitted is the split between releases by design: the joiner
+\* runs the attempt it activates and the carrier's builder does not (a split keeps the joiner's S, h and stored
+\* states, so Covered(JN) is read on the state of that verdict)
+JoinerDivOK == div[JN] = "no" \/ (div[JN] = "split" /\ Covered(JN))
 JoinerAgreesWithFollower ==
   (jr # "none" /\ FolJ \in AN /\ Active(FolJ)) =>
-     /\ div[JN] = "no"
+     /\ JoinerDivOK
      /\ h[JN] = h[FolJ] => (S[JN] = S[FolJ] /\ Dec(JN) = Dec(FolJ))
      /\ (Held(FolJ) /\ jp0 <= h[FolJ]) => h[JN] = h[FolJ]
      /\ Held(JN) => h[FolJ] <= h[JN]
 JoinerAgreesBehaviour ==
   (jr # "none" /\ FolJ \in AN /\ Active(FolJ)) =>
-     /\ div[JN] = "no"
+     /\ JoinerDivOK
      /\ h[JN] = h[FolJ] => DecB(JN) = DecB(FolJ)
      /\ (Held(FolJ) /\ jp0 <= h[FolJ]) => h[JN] = h[FolJ]
      /\ Held(JN) => h[FolJ] <= h[JN]
@@ -547,7 +623,7 @@ Proj5(dn) == [d \in DOMAIN dn |-> IF dn[d].st = "LOCK" THEN <<"LOCK", dn[d].hl>>
 \* the same with only what other nodes can observe: no fork, the HOLD position and the ballot written
 JoinerAgreesHB ==
   (jr # "none" /\ FolJ \in AN /\ Active(FolJ)) =>
-     /\ div[JN] = "no"
+     /\ JoinerDivOK
      /\ h[JN] = h[FolJ] => (HHoldN(JN) = HHoldN(FolJ) /\ Ballot(JN) = Ballot(FolJ))
      /\ (Held(FolJ) /\ jp0 <= h[FolJ]) => h[JN] = h[FolJ]
      /\ Held(JN) => h[FolJ] <= h[JN]
@@ -555,7 +631,7 @@ JoinerAgreesHB ==
 \* fork and HOLD position only (the r5 and r6 ballot writers differ while LOCKED_IN, by design)
 JoinerAgreesH ==
   (jr # "none" /\ FolJ \in AN /\ Active(FolJ)) =>
-     /\ div[JN] = "no"
+     /\ JoinerDivOK
      /\ h[JN] = h[FolJ] => HHoldN(JN) = HHoldN(FolJ)
      /\ (Held(FolJ) /\ jp0 <= h[FolJ]) => h[JN] = h[FolJ]
      /\ Held(JN) => h[FolJ] <= h[JN]
@@ -565,18 +641,21 @@ JoinerAgreesH ==
 \* H_act of a same-digest re-proposal)
 JoinerAgreesR5 ==
   (jr # "none" /\ FolJ \in AN /\ Active(FolJ)) =>
-     /\ div[JN] = "no"
+     /\ JoinerDivOK
      /\ h[JN] = h[FolJ] => (HHoldN(JN) = HHoldN(FolJ) /\ Ballot(JN) = Ballot(FolJ))
      /\ Held(FolJ) => Held(JN)
      /\ Held(JN) => h[FolJ] <= h[JN]
 
 \* NoStrikeOfHonestAfterHold read against the Sem r6 H_hold (where the node should stop): a node that struck
-\* an honest carrier at y did so below the H_hold the Sem r6 rule gives on (S_{y-1}, y, T)
+\* an honest carrier at y did so below the H_hold the Sem r6 rule gives on (S_{y-1}, y, T), the activation
+\* position of its lock window that the chain went past without activating included
 NoStrikeAtOrAfterR6Hold ==
   \A n \in AN : div[n] = "strike" =>
      LET s == S[n]  y == h[n]  T == TN(n)  e == EImplR6(s, y, T, n)
          ks == {i \in 1..WR : s.J[i] >= e - s.ec + 1}
-         hh == IF ~Base(s, T) THEN y ELSE IF ks = {} THEN INF ELSE MinS({HactW(KK(y, i)) : i \in ks})
+         kh == IF ks = {} THEN INF ELSE MinS({HactW(KK(y, i)) : i \in ks})
+         mh == MissedH(s, y, T, n)
+         hh == IF ~Base(s, T) THEN y ELSE IF mh < kh THEN mh ELSE kh
      IN y < hh
 
 RECURSIVE FoldC(_, _)
@@ -614,18 +693,14 @@ ReProposalOpen ==
                         /\ h[n] >= (IF UsesR5(n) THEN 9 ELSE 8) /\ h[n] < (IF UsesR5(n) THEN 17 ELSE 16)) =>
      \E d \in TN(n) : d.ep = 1 /\ LabelSt(n, d) \in {"STA", "LOCK"}
 
-Sc1 == ~( \E a \in acts : a.ep = 1 /\ a.rd = "r1" /\ a.at = 3 + GRACE
-          /\ Held("n0") /\ HHoldN("n0") = 3 + GRACE /\ h["n0"] = 3 + GRACE /\ pos > 3 + GRACE /\ NoFork )
 \* contested: R1 built carriers in both STARTED windows, R1 FAILED, then R1 built the whole would-be window [8,12)
 Sc2 == ~( Ghost /\ pos = 12 /\ (\A x \in 9..12 : gc[x].by = "R1")
           /\ (\E x \in 1..4 : gc[x].by = "R1") /\ (\E x \in 5..8 : gc[x].by = "R1")
           /\ LabelSt("n1", Dsc(1, 0, "r1")) = "FAIL"
           /\ \A n \in ActiveSet : ~Held(n) /\ NoFork )
 Sc3 == ~( rel2 /\ \E a \in acts : a.ep = 1 /\ a.rd = "r2"
-          /\ Held("n0") /\ Held("n1") /\ HHoldN("n0") = a.at /\ HHoldN("n1") = a.at
+          /\ div["n0"] = "split" /\ h["n0"] = a.at /\ Held("n1") /\ HHoldN("n1") = a.at
           /\ jr = "R1" /\ jp0 > a.at /\ Held(JN) /\ NoFork )
-Sc4a == ~( jr = "R0" /\ \E a \in acts : a.ep = 1 /\ a.rd = "r1" /\ jp0 - 1 >= a.at - GRACE /\ jp0 <= a.at
-           /\ Held(JN) /\ HHoldN(JN) = a.at /\ Held("n0") /\ HHoldN("n0") = a.at /\ NoFork )
 Sc4b == ~( jr = "R1" /\ \E a \in acts : a.ep = 1 /\ a.rd = "r1" /\ jp0 - 1 >= a.at - GRACE /\ jp0 <= a.at
            /\ pos > a.at /\ h[JN] = pos /\ S[JN] = S["n1"] /\ S[JN].ec = 1 /\ NoFork )
 \* supermajority for an unpublished epoch: window 0 (outside every range) at level 2, i.e. at least 3/4 of its
@@ -652,7 +727,78 @@ Sc9 == ~( rel2 /\ \E a \in acts : a.ep = 1 /\ a.rd = "r1"
 Sc10 == ~( rel2 /\ \E a \in acts : a.ep = 1 /\ a.rd = "r2" /\ a.at < 20
            /\ jr = "R1b" /\ h[JN] >= 20 /\ Held(JN) /\ LabelSt(JN, Dsc(2, 20, "q2")) = "WAIT"
            /\ Ballot(JN) = 1 /\ NoFork )
-\* a second activation: R3 activates epoch 2 on top of the re-proposed epoch 1; every other release holds
+\* a second activation: R3 activates epoch 2 on top of the re-proposed epoch 1; the releases held since the
+\* activation of 1 stay held; the releases without an attempt of the activating epoch strike its carrier (splits)
 WEp2 == ~( \E a \in acts : a.ep = 2 /\ a.rd = "q3"
+           /\ div["n0"] = "split" /\ div["n2"] = "split" /\ h["n2"] = a.at
            /\ \A n \in ActiveSet \ {"n4"} : Held(n) /\ NoFork )
+\* a release without an attempt for the activating epoch does not hold: it strikes the activation carrier (a
+\* split) and stays on the rules it runs (epoch 0), while the chain that activated goes on
+WNoAttempt == ~( \E a \in acts : a.ep = 1 /\ a.rd = "r1" /\ ~OwnAttempt("n0", 1)
+                 /\ div["n0"] = "split" /\ h["n0"] = a.at /\ S["n0"].ec = 0 /\ pos > a.at /\ NoFork )
+\* the other branch at that activation: the release without the attempt builds the H_act position on the rules it
+\* runs and goes on, on its own chain; the release whose attempt locked in strikes that carrier (a split) and stops
+WNoAttemptOwn == ~( acts = {} /\ \E p \in PendAct("n1") : p.ep = 1 /\ p.rd = "r1"
+                    /\ div["n1"] = "split" /\ h["n1"] = p.at /\ S["n1"].ec = 0
+                    /\ div["n0"] = "no" /\ h["n0"] > p.at /\ S["n0"].ec = 0 /\ NoFork )
+\* a joiner on a release without the attempt that starts within GRACE before H_act sets no hold either: with the
+\* follower of that release it strikes the activation carrier (splits) and stays on epoch 0
+WNoAttemptJoin == ~( jr = "R0" /\ \E a \in acts : a.ep = 1 /\ a.rd = "r1" /\ jp0 - 1 >= a.at - GRACE /\ jp0 <= a.at
+                     /\ div[JN] = "split" /\ h[JN] = a.at /\ S[JN].ec = 0
+                     /\ div["n0"] = "split" /\ h["n0"] = a.at /\ NoFork )
+\* a release whose own attempt of the activating epoch is not open yet holds at H_act: R3's attempt of 2 starts
+\* after R1b's activation of 2, so R3 stops at that H_act on the kept level-1 window with no strike; R2 (no attempt
+\* of 2) strikes the activation carrier (a split) and stays on epoch 1
+WNotOpenHolds == ~( \E a \in acts : a.ep = 2 /\ a.rd = "q2"
+                    /\ LabelSt("n4", DOf(TN("n4"), 2)) = "DEF" /\ Held("n4") /\ HHoldN("n4") = a.at
+                    /\ h["n4"] = a.at /\ div["n4"] = "no"
+                    /\ div["n2"] = "split" /\ h["n2"] = a.at /\ S["n2"].ec = 1 /\ NoFork )
+\* the other side at a re-proposal's activation: a release without the attempt builds the H_act position; the
+\* releases whose attempt locked in strike it (splits) and stop; a release whose own attempt ended without success
+\* holds at that H_act while the release without the attempt goes on, and NoSpuriousHold accepts that hold
+WSplitHold == ~( rel2 /\ acts = {} /\ \E p \in PendAct("n2") : p.ep = 1 /\ div["n2"] = "split" /\ h["n2"] = p.at
+                 /\ Held("n1") /\ HHoldN("n1") = p.at /\ div["n0"] = "no" /\ h["n0"] > p.at
+                 /\ NoSpuriousHold /\ NoFork )
+\* a joiner that came after the split at a re-proposal's activation takes the chain of the release without the
+\* attempt; the own attempt of its release ended without success, so it holds at the activation position of the
+\* later window of the re-proposal's vote, and NoSpuriousHold accepts that hold only through LateJoinHold
+WLateJoinHold ==
+  ~( JN \in ActiveSet /\ Held(JN) /\ BaseN(JN) /\ EImplN(JN) >= S[JN].ec
+     /\ ~(\E a \in acts : a.at = HHoldN(JN))
+     /\ ~(\E m \in ActiveSet \ {JN} : \E p \in PendAct(m) : p.at = HHoldN(JN))
+     /\ ~(\E m \in AN \ {JN} : div[m] = "split" /\ \E p \in PendAct(m) : p.at = HHoldN(JN) /\ h[m] = p.at)
+     /\ LateJoinHold(JN) /\ NoSpuriousHold )
+\* the late activation: a node split at its own pending activation; a joiner that came after that split, on the
+\* chain the nodes without the attempt kept building, decides to activate the same epoch at a later position
+WLateActivation ==
+  ~( \E m \in AN \ {JN} :
+       /\ div[m] = "split" /\ h[m] < jp0
+       /\ \E q \in PendAct(m), p \in PendAct(JN) :
+            /\ h[m] = q.at /\ p.ep = q.ep /\ p.at > q.at )
+\* the holds of a joined node.  A node split at its own pending activation at q; the nodes without the attempt
+\* went on and nothing activated on their chain.  A joiner that runs the same attempt took that chain after the
+\* split and is held at x, the activation position of a level-1 window of the attempt that has left the kept
+\* windows and is remembered; the hold invariants accept the hold
+JoinHeldAt(q, x) ==
+  /\ acts = {} /\ JN \in ActiveSet /\ Held(JN) /\ HHoldN(JN) = x /\ MissedN(JN) = x
+  /\ \A i \in 1..WR : HactW(KK(h[JN], i)) # x
+  /\ \E m \in AN \ {JN} :
+       /\ div[m] = "split" /\ h[m] = q /\ q < jp0
+       /\ \E p \in PendAct(m) : p.ep = S[JN].ec + 1 /\ p.at = q
+       /\ DOf(TN(m), S[JN].ec + 1) = DOf(TN(JN), S[JN].ec + 1)
+  /\ HoldOnlyOnConfirmedLockIn /\ NoSpuriousHold /\ NoFork
+\* the first attempt of epoch 1 (windows 0 and 1): the split and the hold at window 0's activation position; both
+\* at window 1's; the split at window 0's and, once window 0 is remembered no more, the hold at window 1's, where no
+\* node activated or split
+WJoinHeldW0   == ~JoinHeldAt(HactW(0), HactW(0))
+WJoinHeldW1   == ~JoinHeldAt(HactW(1), HactW(1))
+WJoinHeldW0W1 == ~JoinHeldAt(HactW(0), HactW(1))
+\* the re-proposal (windows 2 and 3): the split and the hold at window 2's; the split at window 2's and, once window
+\* 2 is remembered no more, the hold at window 3's
+WJoinHeldW2   == ~JoinHeldAt(HactW(2), HactW(2))
+WJoinHeldW2W3 == ~JoinHeldAt(HactW(2), HactW(3))
+\* a joiner whose own attempt ended without success, on the same chain: no window of its own attempt passed, and it
+\* holds at the activation position of the re-proposal's later window, which its state still keeps
+WJoinHeldOther == ~( acts = {} /\ JN \in ActiveSet /\ Held(JN) /\ HHoldN(JN) = HactW(3) /\ MissedN(JN) = INF
+                     /\ LateJoinHold(JN) /\ HoldOnlyOnConfirmedLockIn /\ NoSpuriousHold /\ NoFork )
 =============================================================================

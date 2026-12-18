@@ -15,16 +15,22 @@
 #   control without a reachable activation (no error): C04
 #   no error since the next-only tally (no window reaches level 2):
 #                                                P_supermajority_A W_sc5
+#   no error since a late node remembers the passed vote (no late activation): W_lateact
 #   finding probes (the encoded text is not the rule, so it stays violated):
 #                                                P_strict_A_n22 P_strict_long_T
 #                                                P_tipconv_T_adv2 P_overlap28_MS
 #                                                R5_B_n24
 #   witnesses (the scenario is reachable, so the witness invariant is violated):
-#                                                W_rp_A W_rp_MT W_rp_S W_ep2_M W_sc1
-#                                                W_sc3 W_sc4a W_sc4b W_sc6 W_sc7
-#                                                W_sc8 W_sc9 W_sc10
+#                                                W_rp_A W_rp_MT W_rp_S W_ep2_M W_noattempt
+#                                                W_noattempt_own W_noattempt_j W_notopen
+#                                                W_splithold W_latejoinhold W_sc3 W_sc4b
+#                                                W_sc6 W_sc7 W_sc8 W_sc9 W_sc10
+#   witnesses of a joined node's holds:          W_jheld_w0_B W_jheld_w1_B W_jheld_w0w1_B
+#                                                W_jheld_w0_MT W_jheld_w1_MT W_jheld_w0w1_MT
+#                                                W_jheld_w0w1_A W_jheld_w2_A W_jheld_other_A
 # Extended (TLC_LONG=1; about 95 minutes in all on 4 workers, GREEN with floors):
-#                                                G_T_adv2_n18 G_M_n38 G_MT_n40; witness W_sc2
+#                                                G_T_adv2_n18 G_M_n38 G_MT_n40; witnesses
+#                                                W_sc2 W_jheld_w2w3_M
 # Env: TLC_WORKERS (default 4), TLC_HEAP (default 4g), TLC_LONG (default 0).
 # Exit status 0 only if every run matches its expectation.
 set -eu
@@ -106,24 +112,41 @@ run R5_B_n24;             expect R5_B_n24             'Invariant ActiveEqualsHol
 
 run W_rp_A;               expect W_rp_A               'Invariant RPWitness is violated'
 run W_rp_MT;              expect W_rp_MT              'Invariant RPWitness is violated'
-run W_sc1;                expect W_sc1                'Invariant Sc1 is violated'
+run W_noattempt;          expect W_noattempt          'Invariant WNoAttempt is violated'
+run W_noattempt_own;      expect W_noattempt_own      'Invariant WNoAttemptOwn is violated'
 run W_sc5;                expect W_sc5                "$OK"
 run W_sc10;               expect W_sc10               'Invariant Sc10 is violated'
 run W_rp_S;               expect W_rp_S               'Invariant RPWitness is violated'
 run W_ep2_M;              expect W_ep2_M              'Invariant WEp2 is violated'
 run W_sc3;                expect W_sc3                'Invariant Sc3 is violated'
-run W_sc4a;               expect W_sc4a               'Invariant Sc4a is violated'
+run W_noattempt_j;        expect W_noattempt_j        'Invariant WNoAttemptJoin is violated'
 run W_sc4b;               expect W_sc4b               'Invariant Sc4b is violated'
 run W_sc6;                expect W_sc6                'Invariant Sc6 is violated'
 run W_sc7;                expect W_sc7                'Invariant Sc7 is violated'
 run W_sc8;                expect W_sc8                'Invariant Sc8 is violated'
 run W_sc9;                expect W_sc9                'Invariant Sc9 is violated'
+run W_notopen;            expect W_notopen            'Invariant WNotOpenHolds is violated'
+run W_splithold;          expect W_splithold          'Invariant WSplitHold is violated'
+run W_latejoinhold;       expect W_latejoinhold       'Invariant WLateJoinHold is violated'
+run W_lateact;            expect W_lateact            "$OK"
+
+run W_jheld_w0_B;         expect W_jheld_w0_B         'Invariant WJoinHeldW0 is violated'
+run W_jheld_w1_B;         expect W_jheld_w1_B         'Invariant WJoinHeldW1 is violated'
+run W_jheld_w0w1_B;       expect W_jheld_w0w1_B       'Invariant WJoinHeldW0W1 is violated'
+run W_jheld_w0_MT;        expect W_jheld_w0_MT        'Invariant WJoinHeldW0 is violated'
+run W_jheld_w1_MT;        expect W_jheld_w1_MT        'Invariant WJoinHeldW1 is violated'
+run W_jheld_w0w1_MT;      expect W_jheld_w0w1_MT      'Invariant WJoinHeldW0W1 is violated'
+run W_jheld_w0w1_A;       expect W_jheld_w0w1_A       'Invariant WJoinHeldW0W1 is violated'
+run W_jheld_w2_A;         expect W_jheld_w2_A         'Invariant WJoinHeldW2 is violated'
+run W_jheld_other_A;      expect W_jheld_other_A      'Invariant WJoinHeldOther is violated'
 
 if [ "${TLC_LONG:-0}" = 1 ]; then
     run G_T_adv2_n18; green G_T_adv2_n18 47389 21
     run G_M_n38;      green G_M_n38      1613127 44
     run G_MT_n40;     green G_MT_n40     1485356 46
     run W_sc2;        expect W_sc2       'Invariant Sc2 is violated'
+    run W_jheld_w2w3_M
+    expect W_jheld_w2w3_M 'Invariant WJoinHeldW2W3 is violated'
 fi
 
 echo "sha256(tla2tools.jar) $(sha256sum "$JAR" | cut -d' ' -f1)"
