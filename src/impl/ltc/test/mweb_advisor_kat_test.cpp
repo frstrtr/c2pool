@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include <impl/ltc/coin/block.hpp>
+#include <impl/ltc/coin/header_chain.hpp>
 #include <impl/ltc/coin/mweb_advisor.hpp>
 #include <impl/ltc/coin/mweb_advisor_json.hpp>
 #include <impl/ltc/coin/mweb_builder.hpp>
@@ -25,6 +26,7 @@
 #include "ltc_mweb_native_fixtures.hpp"
 #include "ltc_mweb_tx_fixtures.hpp"
 #include "mweb_block_layout.hpp"
+#include "mweb_kernel_block.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2159,4 +2161,730 @@ TEST_F(MwebAdvisorKat, K6_AddressSpaceCap)
     ASSERT_TRUE(wait_results(a, 2));
     EXPECT_EQ(a.snapshot().copies_ok, 1u);
     EXPECT_TRUE(a.available());
+}
+
+// ─── P2 (#2137): one verdict per copy ───────────────────────────────────────
+// The node pass, the helper's libmw steps and the parent rules through the
+// advisor: real parent/child pairs fail no P2 rule; the parent rules read
+// the parent's table entry (missing, pending, bad); #22 names apply=not_run;
+// a helper fault or a value libmw never returns is not_run or proto_bad,
+// never a rule; the recheck carries the P2 data; a refused block is counted
+// with no job; an oversize trailer is never sent.
+
+namespace {
+
+const uint32_t kMainPin = make_ltc_chain_params_mainnet().mweb_activation_height;
+
+uint64_t sum(const std::map<std::string, uint64_t>& m)
+{
+    uint64_t n = 0;
+    for (const auto& [k, v] : m) n += v;
+    return n;
+}
+
+uint64_t p2_verdicts(const MwebAdvisorStats& s)
+{
+    return s.p2.no_p2_rule_failed + sum(s.p2.rule_bad) + sum(s.p2.rule_bad_partial) + sum(s.p2.pre_p2)
+         + s.p2.parse_bad + s.p2.proto_bad;
+}
+
+bool wait_p2(const MwebAdvisor& a, uint64_t n, milliseconds limit = milliseconds(30'000))
+{
+    return wait_for([&] { return p2_verdicts(a.snapshot()) >= n; }, limit);
+}
+
+uint64_t at(const std::map<std::string, uint64_t>& m, const std::string& k)
+{
+    const auto it = m.find(k);
+    return it == m.end() ? 0 : it->second;
+}
+
+// 3200601 as litecoind relays it: the peg-in tx before the HogEx.
+BlockType block_3200601_with_pegin()
+{
+    BlockType b = block_of(fixture(3200601));
+    b.m_txs.insert(b.m_txs.begin() + 1, tx_from_hex(xf::kPeginTx3200601Hex));
+    return b;
+}
+
+BlockType block_3200572_full()
+{
+    const Bytes raw = ParseHex(tf::kBlock3200572Hex);
+    PackStream ps(raw);
+    BlockType b;
+    ps >> b;
+    return b;
+}
+
+// A coinbase output with a peg-in script: #6.
+BlockType with_coinbase_pegin(BlockType b)
+{
+    TxOut out;
+    out.value = 1;
+    out.scriptPubKey.m_data.assign(34, 0x00);
+    out.scriptPubKey.m_data[0] = 0x59;
+    out.scriptPubKey.m_data[1] = 0x20;
+    b.m_txs.front().vout.push_back(out);
+    return b;
+}
+
+// 3200603 with an MWEB block of one kernel: the peg-out feature without a
+// peg-out (#11), which the header and the HogAddr commit to.
+BlockType block_3200603_empty_pegout_feature()
+{
+    namespace kb = ltc_mweb_kernel_block;
+    kb::Kernel k;
+    k.features = 0x05;
+    BlockType b = block_of(fixture(3200603));
+    b.m_mweb_raw = kb::block_bytes(3200603, {k});
+    const kb::Hash32 h = kb::hash_of(kb::header_bytes(3200603, {k}));
+    std::memcpy(b.m_txs.back().vout.at(0).scriptPubKey.m_data.data() + 2, h.data(), h.size());
+    return b;
+}
+
+// A post with the node pass's data, as update() makes it.
+struct P2Copy {
+    Copy c;
+    p2::NodeData node;
+    p2::NetParams net;
+};
+
+P2Copy p2_copy(const BlockType& b, uint32_t h, const p2::NetParams& net)
+{
+    P2Copy out;
+    out.net = net;
+    out.node = MWEBBuilder::p2_node_pass(b, h, net, b.m_mweb_raw);
+    out.c.post.block_hash = to_mweb_hash(block_hash(b));
+    out.c.post.height = h;
+    const auto& script = b.m_txs.back().vout.at(0).scriptPubKey.m_data;
+    std::memcpy(out.c.post.expected_header_hash.data(), script.data() + 2, 32);
+    out.c.raw = b.m_mweb_raw;
+    return out;
+}
+
+void post_p2(MwebAdvisor& a, const P2Copy& pc, const char* peer)
+{
+    MwebPost p = pc.c.post;
+    p.p2 = &pc.node;
+    p.net = pc.net;
+    a.post(p, tag_from(peer), pc.c.raw);
+}
+
+struct TrackedP2 : Tracked {
+    TrackedP2(const std::string& helper, const p2::NetParams& net)
+        : Tracked(helper)
+    {
+        tracker.set_p2_network(net);
+    }
+};
+
+} // namespace
+
+TEST_F(MwebAdvisorKat, P2_RealParentChildPairsFailNoRule)
+{
+    struct Pair {
+        BlockType parent;
+        uint32_t parent_h;
+        BlockType child;
+        uint32_t child_h;
+    };
+    const std::vector<Pair> pairs{
+        {block_of(fixture(3200571)), 3200571, block_3200572_full(), 3200572},
+        {block_of(fixture(3200600)), 3200600, block_3200601_with_pegin(), 3200601},
+        {block_of(fixture(3200602)), 3200602, block_of(fixture(3200603)), 3200603},
+        {block_of(fixture(3200603)), 3200603, block_of(fixture(3200604)), 3200604},
+    };
+    for (const Pair& p : pairs) {
+        SCOPED_TRACE(p.child_h);
+        TrackedP2 t(real_helper(), p2::net_mainnet(kMainPin));
+        ASSERT_TRUE(t.take(p.parent, p.parent_h, true));
+        ASSERT_TRUE(t.take(p.child, p.child_h, true, "peer-b"));
+        ASSERT_TRUE(wait_p2(t.advisor, 2));
+        ASSERT_TRUE(wait_results(t.advisor, 2));   // V1's counters are bumped after P2's
+        const auto s = t.advisor.snapshot();
+        EXPECT_EQ(s.p2.no_p2_rule_failed, 2u) << (s.p2.rule_bad.empty() ? "" : s.p2.rule_bad.begin()->first)
+                                              << (s.p2.rule_bad_partial.empty() ? "" : s.p2.rule_bad_partial.begin()->first);
+        // Only the parent misses its parent; the child ran all 22 rules.
+        for (const char* k : {"16:parent_missing", "17:parent_missing", "19:parent_missing",
+                              "20:parent_missing", "21:parent_missing"})
+            EXPECT_EQ(at(s.p2.rule_not_run, k), 1u) << k;
+        EXPECT_EQ(sum(s.p2.rule_not_run), 5u);
+        EXPECT_EQ(s.copies_ok, 2u);
+        EXPECT_EQ(s.copies_sums_ok, 1u);
+    }
+}
+
+TEST_F(MwebAdvisorKat, P2_ParentRulesFailOnTheChild)
+{
+    const BlockType parent = block_of(fixture(3200602));
+    {
+        SCOPED_TRACE("#16: HogEx input 0 is not the parent HogEx output 0");
+        TrackedP2 t(real_helper(), p2::net_mainnet(kMainPin));
+        BlockType child = block_of(fixture(3200603));
+        child.m_txs.back().vin.at(0).prevout.index = 1;
+        ASSERT_TRUE(t.take(parent, 3200602, true));
+        ASSERT_TRUE(t.take(child, 3200603, true, "peer-b"));
+        ASSERT_TRUE(wait_p2(t.advisor, 2));
+        const auto s = t.advisor.snapshot();
+        EXPECT_EQ(at(s.p2.rule_bad, "16:invalid-hogex-input"), 1u);
+    }
+    {
+        SCOPED_TRACE("#19: the HogEx fee is not the MWEB fee");
+        TrackedP2 t(real_helper(), p2::net_mainnet(kMainPin));
+        BlockType child = block_of(fixture(3200603));
+        child.m_txs.back().vout.at(0).value += 1;
+        ASSERT_TRUE(t.take(parent, 3200602, true));
+        ASSERT_TRUE(t.take(child, 3200603, true, "peer-b"));
+        ASSERT_TRUE(wait_p2(t.advisor, 2));
+        ASSERT_TRUE(wait_results(t.advisor, 2));   // counted after the line is written
+        const auto s = t.advisor.snapshot();
+        EXPECT_EQ(at(s.p2.rule_bad, "19:bad-txns-mweb-fee-mismatch"), 1u);
+        // The line names the rule.
+        bool named = false;
+        for (const auto& w : warnings())
+            named = named || w.find("rule=#19 bad-txns-mweb-fee-mismatch cls=C") != std::string::npos;
+        EXPECT_TRUE(named);
+    }
+}
+
+TEST_F(MwebAdvisorKat, P2_ParentPendingOrBad)
+{
+    const p2::NetParams net = p2::net_mainnet(kMainPin);
+    {
+        SCOPED_TRACE("the child first: its parent is queued, not final");
+        hold_pop();
+        MwebAdvisor a(config(real_helper()));
+        ASSERT_TRUE(at_pop(1));
+        const P2Copy child = p2_copy(block_of(fixture(3200603)), 3200603, net);
+        const P2Copy parent = p2_copy(block_of(fixture(3200602)), 3200602, net);
+        post_p2(a, child, "peer-a");
+        post_p2(a, parent, "peer-a");
+        release_pop();
+        ASSERT_TRUE(wait_p2(a, 2));
+        const auto s = a.snapshot();
+        EXPECT_EQ(s.p2.no_p2_rule_failed, 2u);
+        EXPECT_EQ(at(s.p2.rule_not_run, "16:parent_pending"), 1u);
+        EXPECT_EQ(at(s.p2.rule_not_run, "21:parent_pending"), 1u);
+        EXPECT_EQ(at(s.p2.rule_not_run, "16:parent_missing"), 1u);   // the parent's own
+    }
+    {
+        SCOPED_TRACE("the parent failed a P2 rule");
+        state = std::make_unique<HookState>();
+        g = state.get();
+        MwebAdvisor a(config(real_helper()));
+        BlockType bad_parent = block_of(fixture(3200602));
+        bad_parent.m_txs.back().vin.push_back(bad_parent.m_txs.back().vin.at(0));   // #14
+        const P2Copy parent = p2_copy(bad_parent, 3200602, net);
+        ASSERT_EQ(p2::first_failed(parent.node.states), 14);
+        post_p2(a, parent, "peer-a");
+        ASSERT_TRUE(wait_p2(a, 1));
+        const P2Copy child = p2_copy(block_of(fixture(3200603)), 3200603, net);
+        post_p2(a, child, "peer-a");
+        ASSERT_TRUE(wait_p2(a, 2));
+        const auto s = a.snapshot();
+        EXPECT_EQ(at(s.p2.rule_bad, "14:extra-hogex-input"), 1u);
+        EXPECT_EQ(s.p2.no_p2_rule_failed, 1u);
+        EXPECT_EQ(at(s.p2.rule_not_run, "16:parent_bad"), 1u);
+        EXPECT_EQ(at(s.p2.rule_not_run, "19:parent_bad"), 1u);
+    }
+}
+
+// A class M failure is a fault of one copy: the child is still checked
+// against the parent's data, which the block hash commits to.
+TEST_F(MwebAdvisorKat, P2_ParentWithAFaultyCopyStillServesItsChild)
+{
+    const p2::NetParams net = p2::net_mainnet(kMainPin);
+    MwebAdvisor a(config(real_helper()));
+    BlockType faulty = block_of(fixture(3200603));
+    faulty.m_mweb_raw.at(layout(faulty.m_mweb_raw).outputs.at(0).proof + 7) ^= 0x01;   // #15
+    post_p2(a, p2_copy(faulty, 3200603, net), "peer-a");
+    ASSERT_TRUE(wait_p2(a, 1));
+    post_p2(a, p2_copy(block_of(fixture(3200604)), 3200604, net), "peer-a");
+    ASSERT_TRUE(wait_p2(a, 2));
+    const auto s = a.snapshot();
+    EXPECT_EQ(at(s.p2.rule_bad, "15:bad-blk-mweb") + at(s.p2.rule_bad_partial, "15:bad-blk-mweb"), 1u);
+    EXPECT_EQ(s.p2.no_p2_rule_failed, 1u);
+    for (const char* k : {"16:parent_bad", "17:parent_bad", "19:parent_bad", "21:parent_bad",
+                          "16:parent_missing", "19:parent_missing"})
+        EXPECT_EQ(at(s.p2.rule_not_run, k), 0u) << k;
+}
+
+TEST_F(MwebAdvisorKat, P2_FrozenOutputIsRule22WithApplyNotRun)
+{
+    // The frozen id set to an output 3200603 spends (mweb_block_layout.hpp:
+    // an input's output id follows its features byte).
+    const Bytes raw = ParseHex(tf::kBlock3200603MwebRawHex);
+    const auto in0 = layout(raw).inputs.at(0).start + 1;
+    p2::NetParams net = p2::net_mainnet(kMainPin);
+    std::memcpy(net.frozen_id.data(), raw.data() + in0, 32);
+    TrackedP2 t(real_helper(), net);
+    ASSERT_TRUE(t.take(block_of(fixture(3200602)), 3200602, true));
+    ASSERT_TRUE(t.take(block_of(fixture(3200603)), 3200603, true, "peer-b"));
+    ASSERT_TRUE(wait_p2(t.advisor, 2));
+    ASSERT_TRUE(wait_results(t.advisor, 2));   // V1's counters are bumped after P2's
+    const auto s = t.advisor.snapshot();
+    EXPECT_EQ(at(s.p2.rule_bad, "22:frozen-mweb-output-spent"), 1u);
+    bool named = false;
+    for (const auto& w : warnings())
+        named = named || w.find("rule=#22 frozen-mweb-output-spent cls=C apply=not_run") != std::string::npos;
+    EXPECT_TRUE(named);
+    // The V1 copy counters do not see #22 (it is not one of V1's steps).
+    EXPECT_EQ(s.copies_ok, 2u);
+}
+
+TEST_F(MwebAdvisorKat, P2_HelperFaultIsNotRunNeverARule)
+{
+    const p2::NetParams net = p2::net_mainnet(kMainPin);
+    {
+        SCOPED_TRACE("fault at step 5");
+        MwebAdvisor a(config(test_helper("p2_fault5")));
+        post_p2(a, p2_copy(block_of(fixture(3200603)), 3200603, net), "peer-a");
+        ASSERT_TRUE(wait_p2(a, 1));
+        const auto s = a.snapshot();
+        EXPECT_EQ(s.p2.no_p2_rule_failed, 1u);
+        for (const char* k : {"15:helper_fault", "18:helper_fault", "22:helper_fault"})
+            EXPECT_EQ(at(s.p2.rule_not_run, k), 1u) << k;
+        EXPECT_EQ(at(s.p2.rule_not_run, "11:helper_fault"), 0u) << "step 4 was done";
+    }
+    {
+        SCOPED_TRACE("fault at step 2, a node failure after it: partial");
+        MwebAdvisor a(config(test_helper("p2_fault2")));
+        // 3200601 without its peg-in tx: HogEx input 1 has no peg-in (#14).
+        const P2Copy c = p2_copy(block_of(fixture(3200601)), 3200601, net);
+        ASSERT_EQ(p2::first_failed(c.node.states), 14);
+        post_p2(a, c, "peer-a");
+        ASSERT_TRUE(wait_p2(a, 1));
+        ASSERT_TRUE(wait_results(a, 1));   // counted after the line is written
+        const auto s = a.snapshot();
+        EXPECT_EQ(at(s.p2.rule_bad_partial, "14:extra-hogex-input"), 1u);
+        EXPECT_EQ(at(s.p2.rule_not_run, "8:helper_fault"), 1u);
+        bool named = false;
+        for (const auto& w : warnings())
+            named = named || w.find("rule=#14 extra-hogex-input cls=C partial=#8 helper_fault") != std::string::npos;
+        EXPECT_TRUE(named);
+    }
+    {
+        SCOPED_TRACE("no reply");
+        MwebAdvisor a(config(test_helper("garbage")));
+        post_p2(a, p2_copy(block_of(fixture(3200603)), 3200603, net), "peer-a");
+        ASSERT_TRUE(wait_p2(a, 1));
+        const auto s = a.snapshot();
+        EXPECT_EQ(s.p2.no_p2_rule_failed, 1u);
+        EXPECT_EQ(at(s.p2.rule_not_run, "8:reply_bad"), 1u);
+        EXPECT_EQ(at(s.p2.rule_not_run, "22:reply_bad"), 1u);
+    }
+}
+
+TEST_F(MwebAdvisorKat, P2_ValuesLibmwNeverReturnsAreProtoBad)
+{
+    const p2::NetParams net = p2::net_mainnet(kMainPin);
+    for (const char* kind : {"p2_fee_range", "p2_frozen_flag"}) {
+        SCOPED_TRACE(kind);
+        MwebAdvisor a(config(test_helper(kind)));
+        post_p2(a, p2_copy(block_of(fixture(3200603)), 3200603, net), "peer-a");
+        ASSERT_TRUE(wait_p2(a, 1));
+        const auto s = a.snapshot();
+        EXPECT_EQ(s.p2.proto_bad, 1u);
+        EXPECT_TRUE(s.p2.rule_bad.empty());
+    }
+}
+
+// A reply with such a value does not replace a node failure at #1-#7.
+TEST_F(MwebAdvisorKat, P2_ProtoBadKeepsAnEarlierNodeFailure)
+{
+    const p2::NetParams net = p2::net_mainnet(kMainPin);
+    for (const char* kind : {"p2_fee_range", "p2_frozen_flag"}) {
+        SCOPED_TRACE(kind);
+        MwebAdvisor a(config(test_helper(kind)));
+        post_p2(a, p2_copy(with_coinbase_pegin(block_of(fixture(3200603))), 3200603, net), "peer-a");
+        ASSERT_TRUE(wait_p2(a, 1));
+        const auto s = a.snapshot();
+        EXPECT_EQ(at(s.p2.rule_bad, "6:bad-tx-unexpected-pegin"), 1u);
+        EXPECT_EQ(s.p2.proto_bad, 0u);
+    }
+}
+
+// A block that fails a node rule before #8 and is still taken as the state
+// is posted with its own peg lists: the V1 counters see an Ok copy.
+TEST_F(MwebAdvisorKat, P2_EarlyNodeFailureKeepsThePegLists)
+{
+    const auto check = [&](const char* what, const BlockType& b, uint32_t h, const p2::NetParams& net,
+                           const std::function<bool(const MwebAdvisorStats&)>& p2_seen) {
+        SCOPED_TRACE(what);
+        TrackedP2 t(real_helper(), net);
+        ASSERT_TRUE(t.take(b, h, true));
+        ASSERT_TRUE(wait_p2(t.advisor, 1));
+        ASSERT_TRUE(wait_results(t.advisor, 1));   // V1's counters are bumped after P2's
+        const auto s = t.advisor.snapshot();
+        EXPECT_TRUE(p2_seen(s));
+        EXPECT_EQ(s.copies_ok, 1u);
+        EXPECT_EQ(s.copies_bad_rule, 0u);
+    };
+    BlockType negative = block_of(fixture(3200603));   // one peg-out
+    negative.m_txs.back().vout.at(0).value = -1;
+    check("a tx value, one peg-out", negative, 3200603, p2::net_mainnet(kMainPin),
+          [](const MwebAdvisorStats& s) { return at(s.p2.pre_p2, "bad-txns-vout-negative") == 1; });
+    check("#2, one peg-in", block_3200601_with_pegin(), 3200601, p2::net_mainnet(3200602),
+          [](const MwebAdvisorStats& s) { return at(s.p2.rule_bad, "2:unexpected-mweb-data") == 1; });
+    check("#6, one peg-in", with_coinbase_pegin(block_3200601_with_pegin()), 3200601,
+          p2::net_mainnet(kMainPin), [](const MwebAdvisorStats& s) {
+              return at(s.p2.rule_bad, "6:bad-tx-unexpected-pegin") == 1;
+          });
+}
+
+TEST_F(MwebAdvisorKat, P2_PegListsReachTheHelper)
+{
+    // No pin: #13 and #14 do not run, so the helper's #15 decides; the
+    // peg-in tx left out of 3200601 makes its peg-in list empty.
+    const p2::NetParams net = p2::net_regtest();
+    MwebAdvisor a(config(real_helper()));
+    post_p2(a, p2_copy(block_3200601_with_pegin(), 3200601, net), "peer-a");
+    ASSERT_TRUE(wait_p2(a, 1));
+    post_p2(a, p2_copy(block_of(fixture(3200601), 1), 3200601, net), "peer-a");
+    ASSERT_TRUE(wait_p2(a, 2));
+    // With the pin the node's #14 comes first: the helper's #15 on the
+    // same copy is a later rule.
+    post_p2(a, p2_copy(block_of(fixture(3200601), 2), 3200601, p2::net_mainnet(kMainPin)), "peer-a");
+    ASSERT_TRUE(wait_p2(a, 3));
+    ASSERT_TRUE(wait_results(a, 3));   // V1's counters are bumped after P2's
+    const auto s = a.snapshot();
+    EXPECT_EQ(s.p2.no_p2_rule_failed, 1u);
+    EXPECT_EQ(at(s.p2.rule_bad_partial, "15:bad-blk-mweb"), 1u) << "partial: #2 no_pin first";
+    EXPECT_EQ(at(s.p2.rule_bad, "14:extra-hogex-input"), 1u);
+    EXPECT_EQ(sum(s.p2.rule_bad), 1u);
+    EXPECT_EQ(at(s.p2.rule_not_run, "2:no_pin"), 2u);
+    EXPECT_EQ(at(s.p2.rule_not_run, "13:no_pin"), 2u);
+    // V1's copy counters in P2 mode include the peg checks.
+    EXPECT_EQ(s.copies_ok, 1u);
+    EXPECT_EQ(s.copies_bad_rule, 2u);
+}
+
+TEST_F(MwebAdvisorKat, P2_RecheckCarriesTheP2Data)
+{
+    const p2::NetParams net = p2::net_mainnet(kMainPin);
+    MwebAdvisor a(config(real_helper()));
+    const BlockType b = block_of(fixture(3200603));
+    BlockType cut = b;
+    cut.m_mweb_raw.resize(cut.m_mweb_raw.size() - 1);
+    const P2Copy bad = p2_copy(cut, 3200603, net);
+    ASSERT_TRUE(bad.node.parse_bad);
+    post_p2(a, bad, "peer-a");
+    ASSERT_TRUE(wait_p2(a, 1));
+    EXPECT_EQ(a.snapshot().p2.parse_bad, 1u);
+    // The tracker builds the recheck's data from the full block.
+    MWEBTracker tracker;
+    tracker.set_p2_network(net);
+    const auto post = tracker.p2_post_for(b, 3200603, b.m_mweb_raw);
+    EXPECT_EQ(post.net.pin, kMainPin);
+    a.maybe_recheck(bad.c.post.block_hash, "peer-b", b.m_mweb_raw, &post.node, post.net);
+    ASSERT_TRUE(wait_p2(a, 2));
+    const auto s = a.snapshot();
+    EXPECT_EQ(s.rechecks, 1u);
+    EXPECT_EQ(s.p2.no_p2_rule_failed, 1u);
+    EXPECT_EQ(at(s.p2.rule_not_run, "16:parent_missing"), 1u);
+}
+
+// The helper reads the height for #11 and #12 from the recheck's trailer.
+TEST_F(MwebAdvisorKat, P2_RecheckChecksTheFeatureRules)
+{
+    const p2::NetParams net = p2::net_mainnet(kMainPin);
+    MwebAdvisor a(config(real_helper()));
+    const BlockType b = block_3200603_empty_pegout_feature();
+    const P2Copy first = p2_copy(b, 3200603, net);
+    ASSERT_EQ(p2::first_failed(first.node.states), 0);
+    post_p2(a, first, "peer-a");
+    ASSERT_TRUE(wait_p2(a, 1));
+    ASSERT_TRUE(wait_results(a, 1));
+    EXPECT_EQ(at(a.snapshot().p2.rule_bad, "11:bad-mweb-empty-pegout"), 1u);
+    MWEBTracker tracker;
+    tracker.set_p2_network(net);
+    const auto post = tracker.p2_post_for(b, 3200603, b.m_mweb_raw);
+    a.maybe_recheck(first.c.post.block_hash, "peer-b", b.m_mweb_raw, &post.node, post.net);
+    ASSERT_TRUE(wait_p2(a, 2));
+    const auto s = a.snapshot();
+    EXPECT_EQ(s.rechecks, 1u);
+    EXPECT_EQ(at(s.p2.rule_bad, "11:bad-mweb-empty-pegout"), 2u);
+    EXPECT_EQ(s.p2.no_p2_rule_failed, 0u);
+}
+
+// The node pass did not run (no memory): the block is handled as without
+// P2, and no P2 verdict is counted.
+TEST_F(MwebAdvisorKat, P2_NodePassThatDidNotRun)
+{
+    static_assert(noexcept(MWEBBuilder::p2_node_pass_or_none(
+        std::declval<const BlockType&>(), 0u, std::declval<const p2::NetParams&>(),
+        std::declval<const Bytes&>())));
+    const p2::NodeData none;
+    EXPECT_EQ(MWEBBuilder::p2_refusal_text(none, "no MWEB raw data"), "no MWEB raw data");
+    MwebAdvisor a(config(real_helper()));
+    a.note_refused(none, tag_from("peer-a"));
+    P2Copy c = p2_copy(block_of(fixture(3200601)), 3200601, p2::net_mainnet(kMainPin));
+    c.node = none;
+    post_p2(a, c, "peer-a");
+    ASSERT_TRUE(wait_results(a, 1));
+    const auto s = a.snapshot();
+    EXPECT_EQ(s.copies_ok, 1u);   // V1's check, without peg lists
+    EXPECT_EQ(p2_verdicts(s), 0u);
+    EXPECT_TRUE(s.p2.rule_not_run.empty());
+}
+
+// A block below the state's height is ignored, not refused: no text and
+// no P2 count.
+TEST_F(MwebAdvisorKat, P2_LowerHeightIsNotARefusal)
+{
+    TrackedP2 t(real_helper(), p2::net_mainnet(kMainPin));
+    ASSERT_TRUE(t.take(block_of(fixture(3200604)), 3200604, false));
+    const uint256 held = t.tracker.state_hash();
+    EXPECT_FALSE(t.take(block_of(fixture(3200603)), 3200603, true));
+    EXPECT_EQ(t.tracker.last_refusal(), "");
+    EXPECT_EQ(t.tracker.state_hash(), held);
+    const auto s = t.advisor.snapshot();
+    EXPECT_EQ(p2_verdicts(s), 0u);
+    EXPECT_EQ(s.per_source[size_t(MwebSource::Normal)].posted, 0u);
+}
+
+TEST_F(MwebAdvisorKat, P2_RefusedBlockCountedWithoutAJob)
+{
+    TrackedP2 t(real_helper(), p2::net_mainnet(kMainPin));
+    BlockType b = block_of(fixture(3200603));
+    b.m_txs.back().vout.at(0).scriptPubKey.m_data.pop_back();   // #7
+    EXPECT_FALSE(t.take(b, 3200603, true));
+    EXPECT_EQ(t.tracker.last_refusal(), "rule=#7 bad-hogex cls=C");
+    EXPECT_FALSE(t.take(b, 3200603, false));   // untagged: not counted
+    const auto s = t.advisor.snapshot();
+    EXPECT_EQ(at(s.p2.rule_bad, "7:bad-hogex"), 1u);
+    EXPECT_EQ(s.per_source[size_t(MwebSource::Normal)].posted, 0u);
+    EXPECT_EQ(s.jobs_run, 0u);
+    // A refusal that names no rule is not counted (pre-activation).
+    TrackedP2 u(real_helper(), p2::net_mainnet(3200604));
+    BlockType pre = block_of(fixture(3200603));
+    pre.m_mweb_raw.clear();
+    pre.m_txs.pop_back();
+    EXPECT_FALSE(u.take(pre, 3200603, true));
+    EXPECT_EQ(u.tracker.last_refusal(), "no MWEB raw data (rule=none no P2 rule failed)");
+    EXPECT_EQ(p2_verdicts(u.advisor.snapshot()), 0u);
+}
+
+TEST_F(MwebAdvisorKat, P2_OversizeTrailerIsNotSent)
+{
+    const p2::NetParams net = p2::net_mainnet(kMainPin);
+    MwebAdvisor a(config(real_helper()));
+    P2Copy c = p2_copy(block_of(fixture(3200603)), 3200603, net);
+    // 100,000 peg-outs of 49 bytes each: a 4,900,010-byte trailer, over
+    // its 4,000,012-byte bound.
+    c.node.pegouts.assign(100'000, p2::PegOut{1, std::vector<uint8_t>(40, 0x51)});
+    post_p2(a, c, "peer-a");
+    const auto s = a.snapshot();
+    EXPECT_EQ(s.oversize, 1u);
+    EXPECT_EQ(s.per_source[size_t(MwebSource::Normal)].posted, 0u);
+    EXPECT_EQ(s.p2.no_p2_rule_failed, 1u);
+    for (const char* k : {"11:oversize", "15:oversize", "22:oversize", "16:oversize"})
+        EXPECT_EQ(at(s.p2.rule_not_run, k), 1u) << k;
+    // The same block under the bound posts.
+    post_p2(a, p2_copy(block_of(fixture(3200603)), 3200603, net), "peer-a");
+    ASSERT_TRUE(wait_p2(a, 2));
+    EXPECT_EQ(a.snapshot().per_source[size_t(MwebSource::Normal)].posted, 1u);
+}
+
+TEST_F(MwebAdvisorKat, P2_V1OnlyPostsKeepV1AndCountNoP2)
+{
+    MwebAdvisor a(config(real_helper()));
+    const Copy c = copy_of(fixture(3200601));   // V1 has no peg lists
+    a.post(c.post, tag_from("peer-a"), c.raw);
+    ASSERT_TRUE(wait_results(a, 1));
+    std::this_thread::sleep_for(milliseconds(200));
+    const auto s = a.snapshot();
+    EXPECT_EQ(s.copies_ok, 1u);
+    EXPECT_EQ(p2_verdicts(s), 0u);
+    EXPECT_TRUE(s.p2.rule_not_run.empty());
+}
+
+TEST_F(MwebAdvisorKat, P2_StatsJson)
+{
+    MwebAdvisor a(config(real_helper()));
+    post_p2(a, p2_copy(block_of(fixture(3200603)), 3200603, p2::net_mainnet(kMainPin)), "peer-a");
+    ASSERT_TRUE(wait_p2(a, 1));
+    const nlohmann::json j = mweb_advisor_stats_json(a.snapshot());
+    const auto& p = j["p2"];
+    ASSERT_TRUE(p.is_object());
+    EXPECT_EQ(p["no_p2_rule_failed"], 1u);
+    EXPECT_TRUE(p["parse_bad"].is_number_unsigned());
+    EXPECT_TRUE(p["proto_bad"].is_number_unsigned());
+    for (const char* k : {"rule_bad", "rule_bad_partial", "rule_not_run", "pre_p2"})
+        EXPECT_TRUE(p[k].is_object()) << k;
+    EXPECT_EQ(p["rule_not_run"]["16:parent_missing"], 1u);
+}
+
+// The P2 network at startup and the recheck's data (main_ltc.cpp).
+TEST(MwebAdvisorSourcePin, P2_MainLtcNetworkAndRecheck)
+{
+    const std::string src = read_file(LTC_MAIN_LTC_CPP);
+    ASSERT_FALSE(src.empty());
+    const std::string set_call = "mweb_tracker->set_p2_network(";
+    const size_t set = src.find(set_call);
+    ASSERT_NE(set, std::string::npos);
+    EXPECT_EQ(src.find("set_p2_network(", set + set_call.size()), std::string::npos) << "one call";
+    const std::string call = src.substr(set, 400);
+    EXPECT_NE(call.find("coin_regtest ? ltc::coin::p2::net_regtest()"), std::string::npos) << call;
+    EXPECT_NE(call.find("ltc::coin::p2::net_testnet4(ltc_params.mweb_activation_height)"), std::string::npos);
+    EXPECT_NE(call.find("ltc::coin::p2::net_mainnet(ltc_params.mweb_activation_height)"), std::string::npos);
+    // Set right after the tracker is made, before any update().
+    const size_t made = src.find("mweb_tracker    = std::make_unique<ltc::coin::MWEBTracker>();");
+    ASSERT_NE(made, std::string::npos);
+    EXPECT_LT(made, set);
+    EXPECT_LT(set, src.find("tracker->update("));
+    // The recheck passes the node pass's data.
+    const size_t r = src.find("maybe_recheck(");
+    ASSERT_NE(r, std::string::npos);
+    const size_t pf = src.rfind("tracker->p2_post_for(", r);
+    ASSERT_NE(pf, std::string::npos);
+    EXPECT_LT(r - pf, 400u);
+    EXPECT_NE(src.substr(r, 400).find("&p2post.node, p2post.net"), std::string::npos);
+}
+
+// ─── P2: advisory only (P2 note §10, D-2) ───────────────────────────────────
+
+// Behaviour: every P2 verdict kind leaves update()'s result, its refusal
+// text and the tracker state as they are with no advisor; `taken` is the
+// result each block has without P2.
+TEST_F(MwebAdvisorKat, P2_UpdateIsUnchangedByEveryVerdictKind)
+{
+    const p2::NetParams main = p2::net_mainnet(kMainPin);
+    struct Leg {
+        const char* name;
+        std::string helper;
+        p2::NetParams net;
+        BlockType block;
+        uint32_t height;
+        std::function<bool(const MwebAdvisorStats&)> seen;
+        bool taken = true;
+    };
+    std::vector<Leg> legs;
+    legs.push_back({"no P2 rule failed", real_helper(), main, block_of(fixture(3200603)), 3200603,
+                    [](const MwebAdvisorStats& s) { return s.p2.no_p2_rule_failed == 2; }});
+    BlockType fee = block_of(fixture(3200603));
+    fee.m_txs.back().vout.at(0).value += 1;
+    legs.push_back({"rule_bad #19", real_helper(), main, fee, 3200603, [](const MwebAdvisorStats& s) {
+                        return at(s.p2.rule_bad, "19:bad-txns-mweb-fee-mismatch") == 1;
+                    }});
+    legs.push_back({"rule_bad_partial #15", real_helper(), p2::net_regtest(), block_of(fixture(3200601)),
+                    3200601, [](const MwebAdvisorStats& s) {
+                        return at(s.p2.rule_bad_partial, "15:bad-blk-mweb") == 1;
+                    }});
+    BlockType negative = block_of(fixture(3200603));
+    negative.m_txs.back().vout.at(0).value = -1;
+    legs.push_back({"pre_p2", real_helper(), main, negative, 3200603, [](const MwebAdvisorStats& s) {
+                        return at(s.p2.pre_p2, "bad-txns-vout-negative") == 1;
+                    }});
+    BlockType cut = block_of(fixture(3200603));
+    cut.m_mweb_raw.pop_back();
+    legs.push_back({"parse_bad (refused)", real_helper(), main, cut, 3200603,
+                    [](const MwebAdvisorStats& s) { return s.p2.parse_bad == 1; }, false});
+    BlockType hogaddr = block_of(fixture(3200603));
+    hogaddr.m_txs.back().vout.at(0).scriptPubKey.m_data.pop_back();
+    legs.push_back({"rule_bad #7 (refused)", real_helper(), main, hogaddr, 3200603,
+                    [](const MwebAdvisorStats& s) { return at(s.p2.rule_bad, "7:bad-hogex") == 1; },
+                    false});
+    legs.push_back({"rule_bad #2", real_helper(), p2::net_mainnet(3200604), block_of(fixture(3200603)),
+                    3200603, [](const MwebAdvisorStats& s) {
+                        return at(s.p2.rule_bad, "2:unexpected-mweb-data") == 2;
+                    }});
+    legs.push_back({"rule_bad #6", real_helper(), main, with_coinbase_pegin(block_of(fixture(3200603))),
+                    3200603, [](const MwebAdvisorStats& s) {
+                        return at(s.p2.rule_bad, "6:bad-tx-unexpected-pegin") == 1;
+                    }});
+    BlockType mismatch = block_3200601_with_pegin();
+    mismatch.m_txs.back().vin.at(1).prevout.index ^= 1;
+    legs.push_back({"rule_bad #13", real_helper(), main, mismatch, 3200601, [](const MwebAdvisorStats& s) {
+                        return at(s.p2.rule_bad, "13:pegin-mismatch") == 1;
+                    }});
+    legs.push_back({"rule_bad #14", real_helper(), main, block_of(fixture(3200601)), 3200601,
+                    [](const MwebAdvisorStats& s) {
+                        return at(s.p2.rule_bad, "14:extra-hogex-input") == 1;
+                    }});
+    legs.push_back({"proto_bad", test_helper("p2_fee_range"), main, block_of(fixture(3200603)), 3200603,
+                    [](const MwebAdvisorStats& s) { return s.p2.proto_bad == 2; }});
+    legs.push_back({"helper fault", test_helper("p2_fault5"), main, block_of(fixture(3200603)), 3200603,
+                    [](const MwebAdvisorStats& s) { return at(s.p2.rule_not_run, "15:helper_fault") == 2; }});
+    for (const Leg& leg : legs) {
+        SCOPED_TRACE(leg.name);
+        MwebAdvisor a(config(leg.helper));
+        MWEBTracker plain, with;
+        plain.set_p2_network(leg.net);
+        with.set_p2_network(leg.net);
+        with.set_advisor(&a);
+        const MwebAdviceTag t{MwebSource::Normal, "peer-a"};
+        const BlockType parent = block_of(fixture(leg.height - 1));
+        ASSERT_TRUE(plain.update(parent, leg.height - 1, parent.m_mweb_raw));
+        ASSERT_TRUE(with.update(parent, leg.height - 1, parent.m_mweb_raw, &t));
+        const bool r1 = plain.update(leg.block, leg.height, leg.block.m_mweb_raw);
+        const bool r2 = with.update(leg.block, leg.height, leg.block.m_mweb_raw, &t);
+        EXPECT_EQ(r1, leg.taken);
+        EXPECT_EQ(r2, leg.taken);
+        EXPECT_EQ(with.state_hash(), block_hash(leg.taken ? leg.block : parent));
+        EXPECT_EQ(plain.last_refusal(), with.last_refusal());
+        EXPECT_EQ(plain.state_hash(), with.state_hash());
+        ASSERT_TRUE(wait_for([&] { return leg.seen(a.snapshot()); }));
+        // The verdict changes nothing afterwards either.
+        EXPECT_EQ(plain.state_hash(), with.state_hash());
+        const auto s1 = plain.get_state(), s2 = with.get_state();
+        ASSERT_TRUE(s1 && s2);
+        EXPECT_EQ(s1->prev_hogex_txid, s2->prev_hogex_txid);
+        EXPECT_EQ(s1->prev_header.kernel_offset, s2->prev_header.kernel_offset);
+    }
+}
+
+// Include allow-list: the advisor and P2 files include std and system
+// headers, each other, the logger and the JSON library; nothing that
+// reaches peers, bans, scores, templates or relay.
+TEST(MwebAdvisorSourcePin, P2_IncludeAllowList)
+{
+    const std::string dir = LTC_IMPL_LTC_DIR;
+    const std::set<std::string> allowed{
+        "\"mweb_advisor.hpp\"", "\"mweb_p2.hpp\"", "\"../mweb_check/mweb_check_protocol.hpp\"",
+        "<core/log.hpp>", "<nlohmann/json.hpp>"};
+    for (const char* f : {"/coin/mweb_p2.hpp", "/coin/mweb_advisor.hpp", "/coin/mweb_advisor.cpp",
+                          "/coin/mweb_advisor_json.hpp", "/mweb_check/mweb_check_protocol.hpp"}) {
+        SCOPED_TRACE(f);
+        std::istringstream in(read_file(dir + f));
+        ASSERT_FALSE(in.str().empty());
+        size_t n = 0;
+        for (std::string line; std::getline(in, line);) {
+            const size_t at_inc = line.find("#include");
+            if (at_inc == std::string::npos || line.find_first_not_of(" \t") != at_inc) continue;
+            std::string what = line.substr(at_inc + 8);
+            what.erase(0, what.find_first_not_of(" \t"));
+            ASSERT_FALSE(what.empty()) << line;
+            const size_t end = what.find(what[0] == '<' ? '>' : '"', 1);
+            ASSERT_NE(end, std::string::npos) << line;
+            what = what.substr(0, end + 1);
+            ++n;
+            if (allowed.count(what) != 0) continue;
+            const bool system = what.front() == '<'
+                && (what.find('/') == std::string::npos || what.rfind("<sys/", 0) == 0);
+            EXPECT_TRUE(system) << what;
+        }
+        EXPECT_GT(n, 0u);
+    }
+}
+
+// Readers: main_ltc.cpp reads the advisor at its two snapshot sites (the
+// startup line and /local_stats) and calls it at the recheck; it reads no
+// P2 stat by name.
+TEST(MwebAdvisorSourcePin, P2_MainLtcReadsNoP2Stat)
+{
+    const std::string src = read_file(LTC_MAIN_LTC_CPP);
+    ASSERT_FALSE(src.empty());
+    const auto count = [&](const std::string& what) {
+        size_t c = 0;
+        for (size_t p = src.find(what); p != std::string::npos; p = src.find(what, p + 1)) ++c;
+        return c;
+    };
+    EXPECT_EQ(count("advisor->snapshot()"), 2u);
+    EXPECT_EQ(count("mweb_advisor->snapshot()"), 1u);
+    EXPECT_EQ(count("mweb_advisor_stats_json("), 1u);
+    EXPECT_EQ(count("tracker->advisor()"), 1u);
+    for (const char* k : {".p2.", "no_p2_rule_failed", "rule_bad", "rule_not_run", "pre_p2", "parse_bad",
+                          "proto_bad", "last_refusal", "p2::Verdict", "node_only_verdict"})
+        EXPECT_EQ(src.find(k), std::string::npos) << k;
 }

@@ -132,6 +132,8 @@ void MwebAdvisor::post(const MwebPost& p, const MwebAdviceTag& tag,
         // later copy of the same block within the limit still posts.
         if (mweb_raw.size() > mc::kMaxBlockBytes) {
             m_c.oversize.fetch_add(1);
+            if (p.p2 != nullptr && p.p2->ran)
+                record_p2(p2::node_only_verdict(*p.p2, p2::Cause::Oversize), "", false);
             return;
         }
         {
@@ -151,6 +153,12 @@ void MwebAdvisor::post(const MwebPost& p, const MwebAdviceTag& tag,
         if (p.has_prev_offset) job.prev_offset = p.prev_kernel_offset;
         job.peer.assign(tag.peer.data(), tag.peer.size());
         job.bytes.assign(mweb_raw.begin(), mweb_raw.end());
+        if (!fill_p2(job, p.p2, p.net)) {
+            // The trailer is over its bound: not sent, as an oversize copy.
+            m_c.oversize.fetch_add(1);
+            record_p2(p2::node_only_verdict(job.node, p2::Cause::Oversize), "", false);
+            return;
+        }
         throw_point(kInPost);
         {
             std::lock_guard<std::mutex> lk(m_mu);
@@ -175,7 +183,8 @@ void MwebAdvisor::post(const MwebPost& p, const MwebAdviceTag& tag,
 }
 
 void MwebAdvisor::maybe_recheck(const MwebHash& block_hash, std::string_view peer,
-                                const std::vector<unsigned char>& mweb_raw) noexcept
+                                const std::vector<unsigned char>& mweb_raw,
+                                const p2::NodeData* p2, const p2::NetParams& net) noexcept
 {
     try {
         if (!m_available.load() || m_stopping.load() || m_disabled.load()) return;
@@ -193,9 +202,11 @@ void MwebAdvisor::maybe_recheck(const MwebHash& block_hash, std::string_view pee
             }
             return e.first_not_ok;
         };
+        uint32_t height = 0;
         {
             std::lock_guard<std::mutex> lk(m_mu);
             if (!qualifies(true)) return;
+            height = m_table.find(block_hash)->second.height;
         }
         if (mweb_raw.size() > mc::kMaxBlockBytes) {
             m_c.oversize.fetch_add(1);
@@ -204,14 +215,19 @@ void MwebAdvisor::maybe_recheck(const MwebHash& block_hash, std::string_view pee
         Job job;
         job.source = MwebSource::Recheck;
         job.hash = block_hash;
+        job.height = height;   // fill_p2 sends it: the helper's #11 and #12 read it
         job.peer.assign(peer.data(), peer.size());
         job.bytes.assign(mweb_raw.begin(), mweb_raw.end());
+        if (!fill_p2(job, p2, net)) {
+            m_c.oversize.fetch_add(1);
+            return;
+        }
         {
             std::lock_guard<std::mutex> lk(m_mu);
             if (m_stopping.load() || m_disabled.load() || !qualifies(false)) return;
             Entry& e = m_table.find(block_hash)->second;
+            if (e.height != height) return;   // not the entry read above
             // The recheck keeps the first job's kind and offset.
-            job.height = e.height;
             job.kind = e.kind;
             job.expected = e.expected;
             job.prev_offset = e.prev_offset;
@@ -245,7 +261,7 @@ void MwebAdvisor::stop() noexcept
 
 void MwebAdvisor::push_locked(Job&& job, bool front)
 {
-    m_queued_bytes += job.bytes.size();
+    m_queued_bytes += job_bytes(job);
     if (front)
         m_queue.push_front(std::move(job));
     else
@@ -264,7 +280,7 @@ void MwebAdvisor::enforce_limits_locked()
 void MwebAdvisor::drop_front_locked()
 {
     Job& j = m_queue.front();
-    m_queued_bytes -= j.bytes.size();
+    m_queued_bytes -= job_bytes(j);
     m_c.dropped[static_cast<size_t>(j.source)].fetch_add(1);
     release_entry_locked(j.hash, j.source);
     m_queue.pop_front();
@@ -278,6 +294,11 @@ void MwebAdvisor::insert_entry_locked(const Job& job)
     e.kind = job.kind;
     e.expected = job.expected;
     e.prev_offset = job.prev_offset;
+    if (job.p2 && job.node.has_hogex && !job.node.pre_p2_bad && !job.node.parse_bad) {
+        e.has_hogex = true;
+        e.hogex_txid = job.node.hogex_txid;
+        e.mweb_amount = job.node.hogex_vout0;
+    }
     m_table.emplace(job.hash, std::move(e));
     m_table_order.push_back(job.hash);
     // The oldest entry goes when a 257th is inserted; a later copy of an
@@ -307,13 +328,76 @@ void MwebAdvisor::release_entry_locked(const MwebHash& hash, MwebSource source)
     if (it != m_table.end()) it->second.recheck_posted = false;
 }
 
+bool MwebAdvisor::fill_p2(Job& job, const p2::NodeData* node, const p2::NetParams& net)
+{
+    if (node == nullptr || !node->ran) return true;
+    job.p2 = true;
+    job.node = *node;
+    job.net = net;
+    mc::Trailer t;
+    t.height = job.height;
+    t.pegins.reserve(node->pegins.size());
+    for (const p2::PegIn& p : node->pegins) t.pegins.push_back({p.amount, p.kernel_id});
+    t.pegouts.reserve(node->pegouts.size());
+    for (const p2::PegOut& p : node->pegouts) t.pegouts.push_back({p.amount, p.script});
+    // The bound is checked on the exact size before the bytes are built.
+    if (mc::trailer_size(t) > mc::kMaxTrailerBytes) return false;
+    job.trailer = mc::encode_trailer(t);
+    return true;
+}
+
+void MwebAdvisor::note_refused(const p2::NodeData& node, const MwebAdviceTag& tag) noexcept
+{
+    try {
+        (void)tag;
+        if (!node.ran) return;
+        const p2::Verdict v = p2::node_only_verdict(node, p2::Cause::NotPosted);
+        if (v.kind != p2::Kind::NoRuleFailed) record_p2(v, "", false);
+    } catch (...) {
+        m_c.post_failed.fetch_add(1);
+    }
+}
+
+void MwebAdvisor::record_p2(const p2::Verdict& v, const std::string& where, bool log)
+{
+    std::string key;
+    {
+        std::lock_guard<std::mutex> lk(m_stats_mu);
+        for (const auto& [n, c] : v.not_run) ++m_p2.rule_not_run[std::to_string(n) + ":" + p2::cause_name(c)];
+        switch (v.kind) {
+        case p2::Kind::NoRuleFailed: ++m_p2.no_p2_rule_failed; break;
+        case p2::Kind::RuleBad:
+            key = p2::rule_key(v.rule, v.reason);
+            ++m_p2.rule_bad[key];
+            break;
+        case p2::Kind::RuleBadPartial:
+            key = p2::rule_key(v.rule, v.reason);
+            ++m_p2.rule_bad_partial[key];
+            break;
+        case p2::Kind::PreP2:
+            key = v.detail.substr(0, v.detail.find(' '));
+            ++m_p2.pre_p2[key];
+            break;
+        case p2::Kind::ParseBad: ++m_p2.parse_bad; break;
+        case p2::Kind::ProtoBad: ++m_p2.proto_bad; break;
+        }
+    }
+    if (!log) return;
+    const std::string line = "P2 verdict on " + where + ": " + p2::verdict_text(v);
+    if (v.kind == p2::Kind::NoRuleFailed) {
+        LOG_DEBUG_COIND << "[MWEB-P2] " << line;
+        return;
+    }
+    warn("p2:" + (key.empty() ? std::to_string(static_cast<int>(v.kind)) : key), line, "[MWEB-P2] ");
+}
+
 std::optional<MwebAdvisor::Job> MwebAdvisor::pop()
 {
     std::lock_guard<std::mutex> lk(m_mu);
     if (m_queue.empty()) return std::nullopt;
     Job j = std::move(m_queue.front());
     m_queue.pop_front();
-    m_queued_bytes -= j.bytes.size();
+    m_queued_bytes -= job_bytes(j);
     return j;
 }
 
@@ -367,6 +451,7 @@ MwebAdvisorStats MwebAdvisor::snapshot() const
         s.ready_as_cap = m_ready_as_cap;
         s.ready_cap_off = m_ready_cap_off;
         s.last_not_ok_copy = m_last_not_ok;
+        s.p2 = m_p2;
     }
     {
         std::lock_guard<std::mutex> lk(m_mu);
@@ -383,7 +468,7 @@ void MwebAdvisor::throw_point(int point)
     if (m_cfg.hooks.throw_point != nullptr) m_cfg.hooks.throw_point(point);
 }
 
-void MwebAdvisor::warn(const std::string& kind, const std::string& line)
+void MwebAdvisor::warn(const std::string& kind, const std::string& line, const char* tag)
 {
     const auto now = m_cfg.hooks.now != nullptr ? m_cfg.hooks.now() : Clock::now();
     WarnState& w = m_warn[kind];
@@ -397,7 +482,7 @@ void MwebAdvisor::warn(const std::string& kind, const std::string& line)
     w.emitted = true;
     w.last = now;
     w.suppressed = 0;
-    LOG_WARNING << "[MWEB-V1] " << out;
+    LOG_WARNING << tag << out;
     if (m_cfg.hooks.on_warning != nullptr) m_cfg.hooks.on_warning(out);
 }
 
@@ -1032,12 +1117,22 @@ void MwebAdvisor::run_job(Job& job)
         h.expected_header_hash = job.expected;
         if (job.kind == mc::Kind::BlockSums) h.prev_kernel_offset = job.prev_offset;
         h.length = static_cast<uint32_t>(job.bytes.size());
+        if (job.p2) {
+            h.p2 = true;
+            h.trailer_length = static_cast<uint32_t>(job.trailer.size());
+            h.pegout_feature_height = job.net.pegout_feature_height;
+            h.extradata_feature_height = job.net.extradata_feature_height;
+            h.has_frozen = job.net.has_frozen;
+            h.frozen_id = job.net.frozen_id;
+        }
         const auto hb = mc::encode_request_header(h);
         w = send_all(hb.data(), hb.size(), deadline);
         if (w == Io::Done) {
             throw_point(kMidSend);
             w = send_all(job.bytes.data(), job.bytes.size(), deadline);
         }
+        if (w == Io::Done && !job.trailer.empty())
+            w = send_all(job.trailer.data(), job.trailer.size(), deadline);
         uint8_t fixed[mc::kReplyFixedSize];
         size_t message_len = 0;
         if (w == Io::Done) w = read_exact(fixed, sizeof fixed, deadline);
@@ -1209,18 +1304,32 @@ void MwebAdvisor::run_job(Job& job)
         break;
     }
 
+    // P2: one verdict from the node pass, this reply and the parent.
+    p2::Verdict p2v;
+    if (job.p2) {
+        const p2::Cause no_reply = end == End::Timeout ? p2::Cause::Timeout
+                                 : end == End::Died    ? p2::Cause::HelperDied
+                                                       : p2::Cause::ReplyBad;
+        p2v = combine(job, end == End::Replied, no_reply, reply);
+    }
+
     {
         std::lock_guard<std::mutex> lk(m_mu);
         auto it = m_table.find(job.hash);
         if (it != m_table.end() && job.source != MwebSource::Recheck) {
             it->second.first_done = true;
             it->second.first_not_ok = not_ok;
+            if (job.p2) {
+                it->second.p2_final = true;
+                it->second.p2_bad = p2::block_bad(p2v);
+            }
         }
     }
 
     const std::string where = "a copy of block " + hash_display(job.hash, 16) + " h="
                             + std::to_string(job.height) + " from " + job.peer + " ("
                             + mweb_source_name(job.source) + ")";
+    if (job.p2) record_p2(p2v, where, true);
     if (!not_ok) {
         LOG_DEBUG_COIND << "[MWEB-V1] libmw verdict on " << where << ": Ok, sums "
                         << (reply.sums == mc::Sums::Ok ? "ok" : "skipped") << ", " << total_ms
@@ -1253,6 +1362,115 @@ void MwebAdvisor::run_job(Job& job)
     }
     if (late) line += " (exit_late)";
     warn(verdict, line);
+}
+
+// ─── P2: one verdict per copy (§7 of the P2 note) ──────────────────────────
+
+p2::Verdict MwebAdvisor::combine(const Job& job, bool replied, p2::Cause no_reply_cause,
+                                 const mc::Reply& reply)
+{
+    const p2::NodeData& d = job.node;
+    if (d.pre_p2_bad || d.parse_bad) return p2::node_only_verdict(d, p2::Cause::None);
+    p2::States s = d.states;
+    if (d.pre_activation || d.no_pin_no_mweb) return p2::walk(s);
+    // A node failure at #1-#7 is decided before any helper rule.
+    const int node_first = p2::first_failed(s);
+    const bool node_final = node_first >= 1 && node_first <= 7;
+
+    p2::Amounts am;
+    p2::Cause helper_cause = no_reply_cause;
+    // The helper's state of rule `n` at helper step `step`: Unset when the
+    // helper stopped at an earlier failing rule (the walk stops there).
+    const auto helper_state = [&](int n, int step) -> p2::RuleState {
+        p2::RuleState h;
+        if (!replied) {
+            h.st = p2::St::NotRun;
+            h.cause = no_reply_cause;
+        } else if (reply.rule != 0 && reply.rule < n) {
+            h.st = p2::St::Unset;
+        } else if ((reply.steps_done & mc::step_bit(step)) != 0) {
+            if (reply.rule == n) {
+                h.st = p2::St::Fail;
+                h.reason = p2::rule_info(n).reason;
+            } else {
+                h.st = p2::St::Pass;
+            }
+        } else {
+            h.st = p2::St::NotRun;
+            h.cause = p2::Cause::HelperFault;
+        }
+        return h;
+    };
+    // #8 and #10 have a node half and a helper half: either failing fails
+    // the rule; a helper half that did not run leaves it not run.
+    const auto merge = [&](int n, const p2::RuleState& h) {
+        p2::RuleState& r = s[n];
+        if (r.st == p2::St::Fail) return;
+        if (h.st == p2::St::Fail || h.st == p2::St::NotRun || r.st == p2::St::Unset) r = h;
+    };
+
+    if (replied) {
+        const bool parsed = (reply.steps_done & mc::step_bit(1)) != 0;
+        if (!parsed && reply.fault_step == 0) {
+            // c2pool parsed the bytes and libmw did not: litecoind would
+            // not deserialize the block.
+            p2::Verdict v;
+            v.kind = p2::Kind::ParseBad;
+            v.detail = "libmw parse: " + mc::cut_message(reply.message);
+            return v;
+        }
+        // Values libmw never returns (TxBody.cpp:52-89; Kernel.h:141-162):
+        // the reply is not trusted.
+        const bool amounts_done = (reply.steps_done & mc::step_bit(7)) != 0;
+        const bool fee_bad = amounts_done && reply.fee_present && !p2::money_range(reply.fee);
+        const bool supply_bad = amounts_done && reply.supply_present
+            && (reply.supply_change < -p2::kMaxMoney || reply.supply_change > p2::kMaxMoney);
+        const bool frozen_bad = reply.frozen_hit != (reply.rule == 22)
+            || (reply.frozen_hit && !job.net.has_frozen);
+        if (fee_bad || supply_bad || frozen_bad) {
+            if (node_final) return p2::walk(s);
+            p2::Verdict v;
+            v.kind = p2::Kind::ProtoBad;
+            v.detail = fee_bad ? "fee out of range" : supply_bad ? "supply change out of range"
+                                                                 : "frozen flag without rule #22";
+            return v;
+        }
+        helper_cause = p2::Cause::HelperFault;
+        am.ran = amounts_done;
+        am.fee_present = reply.fee_present;
+        am.fee = reply.fee;
+        am.supply_present = reply.supply_present;
+        am.supply_change = reply.supply_change;
+    }
+    merge(8, helper_state(8, 2));
+    merge(10, helper_state(10, 3));
+    s[11] = helper_state(11, 4);
+    s[12] = helper_state(12, 4);
+    s[15] = helper_state(15, 5);
+    s[22] = helper_state(22, 8);
+
+    // The parent rules (§3): the parent's entry, when it is final and its
+    // own verdict does not fail every copy of it (block_bad).
+    p2::ParentData parent;
+    const p2::ParentData* pp = nullptr;
+    p2::Cause pc = p2::Cause::ParentMissing;
+    {
+        std::lock_guard<std::mutex> lk(m_mu);
+        auto it = m_table.find(d.prev_block);
+        if (it == m_table.end() || !it->second.has_hogex) {
+            pc = p2::Cause::ParentMissing;
+        } else if (!it->second.p2_final) {
+            pc = p2::Cause::ParentPending;
+        } else if (it->second.p2_bad) {
+            pc = p2::Cause::ParentBad;
+        } else {
+            parent.hogex_txid = it->second.hogex_txid;
+            parent.mweb_amount = it->second.mweb_amount;
+            pp = &parent;
+        }
+    }
+    p2::parent_rules(d, pp, pc, am, replied ? p2::Cause::HelperFault : helper_cause, s);
+    return p2::walk(s);
 }
 
 #else  // !LTC_MWEB_ADVISOR_SPAWN

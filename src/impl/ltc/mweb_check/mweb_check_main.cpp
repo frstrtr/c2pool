@@ -10,8 +10,10 @@
 
 #include "../mweb_native/mweb_native.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include <unistd.h>
@@ -20,13 +22,6 @@ namespace {
 
 using namespace ltc::mweb_check;
 namespace native = ltc::mweb::native;
-
-bool all_zero(const Hash32& h)
-{
-    for (const uint8_t b : h)
-        if (b != 0) return false;
-    return true;
-}
 
 uint8_t verdict_byte(native::Verdict v)
 {
@@ -38,7 +33,8 @@ uint8_t verdict_byte(native::Verdict v)
     return kVerdictFault;
 }
 
-Reply run_job(const RequestHeader& req, const std::vector<uint8_t>& bytes)
+// V1's job (a post without P2 data): check_block, the binding, the sums.
+Reply run_job_v1(const RequestHeader& req, const std::vector<uint8_t>& bytes)
 {
     Reply rep;
     rep.job_id = req.job_id;
@@ -53,7 +49,10 @@ Reply run_job(const RequestHeader& req, const std::vector<uint8_t>& bytes)
     rep.header_hash = info.header_hash;
     rep.kernel_offset = info.kernel_offset;
 
-    if (info.height == -1 && all_zero(info.header_hash)) {
+    const bool parsed = !(info.height == -1
+                          && std::all_of(info.header_hash.begin(), info.header_hash.end(),
+                                         [](uint8_t b) { return b == 0; }));
+    if (!parsed) {
         rep.binding = Binding::NotParsed;
         rep.sums = Sums::NotRun;
         return rep;
@@ -85,6 +84,73 @@ Reply run_job(const RequestHeader& req, const std::vector<uint8_t>& bytes)
     return rep;
 }
 
+// P2's job: the helper steps 1-8 (check_block_p2).
+Reply run_job(const RequestHeader& req, const std::vector<uint8_t>& bytes, const Trailer& trailer)
+{
+    Reply rep;
+    rep.job_id = req.job_id;
+
+    native::P2Request p2;
+    p2.height = trailer.height;
+    p2.expected_header_hash = req.expected_header_hash;
+    p2.sums = req.kind == Kind::BlockSums;
+    p2.prev_kernel_offset = req.prev_kernel_offset;
+    p2.pegout_feature_height = req.pegout_feature_height;
+    p2.extradata_feature_height = req.extradata_feature_height;
+    p2.has_frozen = req.has_frozen;
+    p2.frozen_id = req.frozen_id;
+    p2.pegins.reserve(trailer.pegins.size());
+    for (const TrailerPegIn& e : trailer.pegins) p2.pegins.push_back({e.amount, e.kernel_id});
+    p2.pegouts.reserve(trailer.pegouts.size());
+    for (const TrailerPegOut& e : trailer.pegouts) p2.pegouts.push_back({e.amount, e.script});
+
+    native::P2Result r;
+    native::check_block_p2(bytes.data(), bytes.size(), p2, &r);
+
+    // V1's fields: the verdict of steps 1 and 3-5, the binding, the sums.
+    rep.verdict = verdict_byte(r.block.verdict);
+    rep.code = static_cast<uint8_t>(r.block.code);
+    rep.message = cut_message(r.block.message);
+    rep.height = r.info.height;
+    rep.header_hash = r.info.header_hash;
+    rep.kernel_offset = r.info.kernel_offset;
+    const bool parsed = (r.steps_done & step_bit(native::kStepParse)) != 0;
+    if (!parsed)
+        rep.binding = Binding::NotParsed;
+    else if (r.rule == 8)
+        rep.binding = Binding::Mismatch;
+    else
+        rep.binding = Binding::Match;
+    // The sums run only after steps 1-5 passed; a block job skips them.
+    if (r.sums_ran) {
+        rep.sums = r.sums.verdict == native::Verdict::Ok    ? Sums::Ok
+                 : r.sums.verdict == native::Verdict::Bad   ? Sums::Bad
+                                                            : Sums::Fault;
+        rep.sums_code = static_cast<uint8_t>(r.sums.code);
+        if (r.sums.verdict != native::Verdict::Ok) rep.message = cut_message(r.sums.message);
+    } else if ((r.steps_done & step_bit(native::kStepValidate)) != 0 && r.rule != 15
+               && req.kind == Kind::Block) {
+        rep.sums = Sums::Skipped;
+    } else {
+        rep.sums = Sums::NotRun;
+    }
+
+    // P2's fields.
+    rep.rule = static_cast<uint8_t>(r.rule);
+    rep.steps_done = r.steps_done;
+    rep.fault_step = static_cast<uint8_t>(r.fault_step);
+    rep.fee_present = r.fee_present;
+    rep.fee = r.fee;
+    rep.supply_present = r.supply_present;
+    rep.supply_change = r.supply_change;
+    rep.frozen_hit = r.frozen_hit;
+    // A fault after step 5 keeps steps 1-5's verdict; its text goes in
+    // the message.
+    if (r.fault_step > native::kStepValidate && r.fault_step != native::kStepSums)
+        rep.message = cut_message("step " + std::to_string(r.fault_step) + ": " + r.fault_message);
+    return rep;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -97,11 +163,19 @@ int main(int argc, char** argv)
     if (!decode_request_header(header, req)) _exit(kExitUsage);
     // Refused before the buffer is allocated.
     if (req.length > kMaxBlockBytes) _exit(kExitOversize);
+    if (req.trailer_length > kMaxTrailerBytes) _exit(kExitOversize);
     std::vector<uint8_t> bytes(req.length);
     if (req.length > 0 && !read_all(kJobFd, bytes.data(), bytes.size())) _exit(kExitUsage);
+    std::vector<uint8_t> trailer_bytes(req.trailer_length);
+    if (req.trailer_length > 0 && !read_all(kJobFd, trailer_bytes.data(), trailer_bytes.size()))
+        _exit(kExitUsage);
+    Trailer trailer;
+    if (req.p2 ? !decode_trailer(trailer_bytes.data(), trailer_bytes.size(), trailer)
+               : req.trailer_length != 0)
+        _exit(kExitUsage);
 
     const auto start = std::chrono::steady_clock::now();
-    Reply rep = run_job(req, bytes);
+    Reply rep = req.p2 ? run_job(req, bytes, trailer) : run_job_v1(req, bytes);
     rep.elapsed_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - start).count());
     rep.vm_peak_kb = proc_status_kb("VmPeak");
