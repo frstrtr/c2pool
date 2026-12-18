@@ -1527,11 +1527,13 @@ public:
 
     // ---- the launch order ----
     // Does the owner's launch order count at this moment (launch_order), or why not. Everything it reads is read here,
-    // at every call; nothing is kept between two calls.
+    // at every call; nothing is kept between two calls. Without the order, and above the first position, the other inputs
+    // decide nothing and are not asked.
     LaunchReason launch_reason() const {
         LaunchInputs in;
         in.given = cfg_.launch;
         in.first_position = at_first_position();
+        if (!in.given || !in.first_position) return launch_order(in);
         in.sign = io_.launch_sign ? io_.launch_sign() : LaunchSign::None;
         in.synced = !io_.monero_synced || io_.monero_synced();
         in.derived = cfg_.identity.form == GenesisForm::Derived;

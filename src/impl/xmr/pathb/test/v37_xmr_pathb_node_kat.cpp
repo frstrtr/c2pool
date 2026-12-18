@@ -12274,7 +12274,8 @@ Branches branches(Harness& h, FakeWire& w, const KatNet& net, int shared, int ow
 //   raw       a raw identity: at any depth;
 //   loaded    a store loaded at the first position waits without the order;
 //   meet      two chains begun at the first position meet: the lighter one's receipts are pending again, one of them with
-//             its tip on the branch that was left, and the next carrier takes both (past J_0: boundary).
+//             its tip on the branch that was left, and the next carrier takes both (past J_0: boundary);
+//   asked     the Monero view and the sign are asked at the first position with the order, and at no other time.
 void launchwait() {
     const KatNet net;
     using R = pb::LaunchReason;
@@ -12416,6 +12417,34 @@ void launchwait() {
                       && !h[a].pending().holds(left[0]) && !h[a].pending().holds(left[1]),
               "launchwait: ... the next carrier takes both, the second with its tip on the branch that was left");
         h.q.clear();
+    }
+    {  // asked
+        Harness h(net);
+        const auto asked = std::make_shared<std::size_t>(0);
+        const auto node = [&](bool launch) {
+            const std::size_t i = h.nodes.size();
+            pb::PathbNodeIo io = h.io(i);
+            io.monero_synced = [asked] {
+                ++*asked;
+                return true;
+            };
+            io.launch_sign = [asked] {
+                ++*asked;
+                return pb::LaunchSign::None;
+            };
+            h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(table0(net), launch), std::move(io)));
+            return i;
+        };
+        const std::size_t l = node(true), w = node(false);
+        h.tick_monero();
+        const bool first = h[l].launch_reason() == R::Counts && *asked == 2 && h[w].launch_reason() == R::NotGiven
+                           && *asked == 2;
+        h.mine(l, 1, 4370, false);
+        h.q.clear();
+        *asked = 0;
+        check(first && h[l].tree().best().pos == 1 && h[l].launch_reason() == R::NotFirstPosition && builds(h, l)
+                      && *asked == 0,
+              "launchwait: the order's inputs are asked at the first position only, and only with the order");
     }
 }
 
