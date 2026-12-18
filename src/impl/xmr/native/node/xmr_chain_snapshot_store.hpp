@@ -62,6 +62,7 @@
 
 #include "impl/xmr/native/anchor/xmr_anchor_sha256.hpp"
 #include "impl/xmr/native/contracts/types.hpp"
+#include "impl/xmr/native/node/xmr_synced_file.hpp"
 
 namespace c2pool::xmr::native::rt {
 
@@ -105,6 +106,13 @@ inline std::uint64_t get_u64(const std::uint8_t* p) {
     std::uint64_t v = 0;
     for (int i = 0; i < 8; ++i) v |= static_cast<std::uint64_t>(p[i]) << (8 * i);
     return v;
+}
+
+// A directory that is there already is not an error; one that cannot be made shows at the open.
+inline void make_parent_dir(const std::string& path) {
+    const std::filesystem::path p(path);
+    std::error_code ec;
+    if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
 }
 
 } // namespace snapshot_detail
@@ -200,9 +208,10 @@ inline bool decode_snapshot_envelope(const std::vector<std::uint8_t>& in,
 
 // ---------------------------------------------------------------------------
 // Disk. Reading is bounded before the bytes are taken; writing goes through a
-// sibling temporary and a rename so that a crash mid-write leaves either the
-// previous snapshot or none, never a half one. (A half one would be caught by
-// the digest anyway -- and would still have cost the operator the good file.)
+// synced sibling temporary and a rename so that a crash or a power cut mid-write
+// leaves the previous file or the new one, never a half one. (A half one would
+// be caught by the digest anyway -- and would still have cost the operator the
+// good file.)
 // ---------------------------------------------------------------------------
 inline bool read_snapshot_file(const std::string& path,
                                std::vector<std::uint8_t>& out,
@@ -224,31 +233,35 @@ inline bool read_snapshot_file(const std::string& path,
     return true;
 }
 
+// false: `why` names the step that failed, and `path` is the file it was -- but
+// for the last step, the sync of the directory: the new file is in its place
+// then, and only a power cut may still bring the old one back.
+template <class Sys>
+bool write_snapshot_file(const std::string& path,
+                         const std::vector<std::uint8_t>& bytes,
+                         std::string& why, Sys& sys) {
+    snapshot_detail::make_parent_dir(path);
+    const std::string tmp = path + ".tmp";
+    const SyncedFileResult r = write_synced_file(path, bytes.data(), bytes.size(), sys);
+    switch (r.failed) {
+        case SyncedFileStep::None:    return true;
+        case SyncedFileStep::Open:    why = "cannot open " + tmp + " for writing"; break;
+        case SyncedFileStep::Write:   why = "short write on " + tmp; break;
+        case SyncedFileStep::Sync:    why = "cannot sync " + tmp + synced_file_errno_text(r.err); break;
+        case SyncedFileStep::Close:   why = "cannot close " + tmp + synced_file_errno_text(r.err); break;
+        case SyncedFileStep::Rename:  why = "cannot rename " + tmp + " onto " + path; break;
+        case SyncedFileStep::DirSync:
+            why = "cannot sync the directory of " + path + synced_file_errno_text(r.err);
+            break;
+    }
+    return false;
+}
+
 inline bool write_snapshot_file(const std::string& path,
                                 const std::vector<std::uint8_t>& bytes,
                                 std::string& why) {
-    std::error_code ec;
-    const std::filesystem::path p(path);
-    if (p.has_parent_path()) {
-        std::filesystem::create_directories(p.parent_path(), ec);
-        ec.clear();   // a pre-existing directory is not an error, and the open below is the test
-    }
-    const std::string tmp = path + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) { why = "cannot open " + tmp + " for writing"; return false; }
-        f.write(reinterpret_cast<const char*>(bytes.data()),
-                static_cast<std::streamsize>(bytes.size()));
-        f.flush();
-        if (!f) { why = "short write on " + tmp; return false; }
-    }
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        std::filesystem::remove(tmp, ec);
-        why = "cannot rename " + tmp + " onto " + path;
-        return false;
-    }
-    return true;
+    SyncedFileSys sys;
+    return write_snapshot_file(path, bytes, why, sys);
 }
 
 } // namespace c2pool::xmr::native::rt

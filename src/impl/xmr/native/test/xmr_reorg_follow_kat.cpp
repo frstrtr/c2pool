@@ -1180,6 +1180,41 @@ static void test_alt_rows_restart() {
         again.bind(g.idx);
         checkf(again.load(why) && !again.weights(p).has_value(), "altrestart: a row more than k_alt below the tip is dropped");
     }
+    {
+        // the three files are the ones they were after a save that cannot write one of them (a directory stands under its
+        // temporary's name), the save says which, and a save that can write them leaves no temporary
+        const auto bytes_of = [](const std::string& f) {
+            std::ifstream in(f, std::ios::binary);
+            return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        };
+        Rig g(12);
+        c2pool::xmr::pathb::PathbFollowerRows rows(table);
+        rows.bind(g.idx);
+        g.idx->subscribe_rows([&rows](const ConsensusState& st, const ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); });
+        std::string why;
+        checkf(rows.load(why), "rowsfiles: the tables load (%s)", why.c_str());
+        const std::vector<std::string> files = {rows.blobs_path(), table, rows.kept_path()};
+        std::vector<std::string> before;
+        for (const std::string& f : files) before.push_back(bytes_of(f));
+        checkf(!before[0].empty() && !before[1].empty() && !before[2].empty(), "rowsfiles: the three files are there");
+        // one main row more: what a save would write now is not what the files hold
+        const OfferResult r13 = g.idx->offer_block(nullptr, Rig::block_for(g.main_ids[11], 13, agc_at(*g.idx, 12), 0, 0), true);
+        checkf(r13.outcome == OfferOutcome::Connected, "rowsfiles: the main block at 13 connected");
+        for (const std::string& f : files) {
+            fs::create_directory(f + ".tmp");
+            why.clear();
+            const bool saved = rows.save(why);
+            checkf(!saved && why == "cannot write " + f + ".tmp" && bytes_of(f) == before[&f - files.data()],
+                   "rowsfiles: a file that cannot be written stays as it was and the save says which (%s)", why.c_str());
+            fs::remove(f + ".tmp");
+        }
+        why.clear();
+        bool left = false;
+        const bool saved = rows.save(why);
+        for (const std::string& f : files) left = left || fs::exists(f + ".tmp");
+        checkf(saved && !left && bytes_of(table) != before[1],
+               "rowsfiles: the next save writes the three files, no temporary is left (%s)", why.c_str());
+    }
     fs::remove_all(dir);
 }
 

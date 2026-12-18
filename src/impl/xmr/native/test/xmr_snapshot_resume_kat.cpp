@@ -81,6 +81,12 @@
 //                    overlay of another image) is not resumed: the boot
 //                    re-walks from its root, and two later starts never resume
 //                    with ring resolution off.
+//   G  ONE FILE    -- the synced write (node/xmr_synced_file.hpp) over a model
+//                    of the disk: its calls in order, short writes continued,
+//                    each call failing in turn (the old file stays, the step is
+//                    named, no temporary is left), and a cut before every call:
+//                    after a kill and after every state a power cut may leave,
+//                    the file is the old one or the new one, whole.
 //
 // No sockets are dialled (the node is configured with no peers and no seeds),
 // no daemon is contacted, and no RandomX is linked: the PoW gate is driven by a
@@ -90,11 +96,16 @@
 // 8 (the #1539 lesson).
 // ---------------------------------------------------------------------------
 
+#include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -111,6 +122,7 @@
 #include "impl/xmr/native/node/xmr_chain_boot.hpp"
 #include "impl/xmr/native/node/xmr_chain_snapshot_store.hpp"
 #include "impl/xmr/native/node/xmr_native_node.hpp"
+#include "impl/xmr/native/node/xmr_synced_file.hpp"
 #include "impl/xmr/native/p2p/chain_seeds.hpp"
 #include "xmr_p2p_kat_util.hpp"
 
@@ -1195,6 +1207,230 @@ void test_node_resumes_the_output_set() {
     std::remove((path + ".outset").c_str());
 }
 
+// ===========================================================================
+// G. ONE FILE, WHOLE AT EVERY CUT (node/xmr_synced_file.hpp)
+// ===========================================================================
+namespace {
+
+struct CutHere {};   // thrown in place of a call: the writer ends there
+
+// The system calls of a synced write, made on real files and followed in a small model of the disk. A leg can end the
+// writer before any call and then look at what a kill leaves (the files as they are) and at what a power cut may
+// leave: each name given or taken since the last sync of the directory may or may not be on the disk, in any
+// combination, and bytes that were never synced are gone.
+struct ModelSys {
+    struct File {
+        std::vector<std::uint8_t> bytes;
+        bool                      synced = false;
+    };
+    using FileP = std::shared_ptr<File>;
+    using Names = std::map<std::string, FileP>;
+    struct Op {
+        std::string gone;   // the name that leaves the directory ("": none)
+        std::string name;   // the name that stands for `file` from here on (no file: none)
+        FileP       file;
+    };
+    static constexpr std::size_t kNever = static_cast<std::size_t>(-1);
+
+    std::vector<std::string> calls;                // every call made, by name
+    std::size_t              cut_at    = kNever;   // the index of the first call that is not made
+    std::size_t              write_max = 0;        // the most bytes one write takes (0: all it is given)
+    std::string              fail;                 // the call that fails, by name
+    Names                    now, disk;            // the names as the system has them, and as of the last directory sync
+    std::vector<Op>          since;                // what happened to them since that sync
+    std::map<int, FileP>     open;
+    rt::SyncedFileSys        real;
+
+    // A file that was on the disk before the writer began.
+    void had(const std::string& path, const std::vector<std::uint8_t>& bytes) {
+        kat::check(write_file(path, bytes), "model: the KAT writes the file that was there");
+        auto f    = std::make_shared<File>();
+        f->bytes  = bytes;
+        f->synced = true;
+        now[path]  = f;
+        disk[path] = f;
+    }
+
+    bool step(const char* name) {   // true: this call fails
+        if (calls.size() == cut_at) {
+            for (const auto& o : open) (void)real.close(o.first);
+            open.clear();
+            throw CutHere{};
+        }
+        calls.push_back(name);
+        return fail == name;
+    }
+
+    int open_trunc(const std::string& path, int& err) {
+        if (step("open")) { err = EIO; return -1; }
+        const int fd = real.open_trunc(path, err);
+        if (fd < 0) return fd;
+        FileP& f = now[path];
+        if (!f) {
+            f = std::make_shared<File>();
+            since.push_back(Op{"", path, f});
+        }
+        f->bytes.clear();
+        f->synced = false;
+        open[fd]  = f;
+        return fd;
+    }
+    std::ptrdiff_t write_some(int fd, const unsigned char* p, std::size_t n, int& err) {
+        if (step("write")) { err = EIO; return -1; }
+        const std::ptrdiff_t w = real.write_some(fd, p, write_max == 0 ? n : std::min(n, write_max), err);
+        if (w > 0) {
+            File& f = *open[fd];
+            f.bytes.insert(f.bytes.end(), p, p + w);
+            f.synced = false;
+        }
+        return w;
+    }
+    int sync(int fd) {   // the model's own: no disk is waited for here
+        if (step("sync")) return EIO;
+        open[fd]->synced = true;
+        return 0;
+    }
+    int close(int fd) {
+        const bool bad = step("close");
+        const int  e   = real.close(fd);
+        open.erase(fd);
+        return bad ? EIO : e;
+    }
+    int rename_over(const std::string& from, const std::string& to) {
+        if (step("rename")) return EIO;
+        const int e = real.rename_over(from, to);
+        if (e != 0) return e;
+        const FileP f = now[from];
+        now.erase(from);
+        now[to] = f;
+        since.push_back(Op{from, to, f});
+        return 0;
+    }
+    int sync_dir(const std::string&) {
+        if (step("dir")) return EIO;
+        disk = now;
+        since.clear();
+        return 0;
+    }
+    void remove(const std::string& path) {   // only after a failed call
+        real.remove(path);
+        now.erase(path);
+        since.push_back(Op{path, "", nullptr});
+    }
+
+    // Lays out every state a power cut may leave at this point, the names that begin with `from` under `to`, and asks
+    // `good` about each; false at the first state that is not.
+    template <class Good>
+    bool every_power_cut(const std::string& from, const std::string& to, Good good) const {
+        bool all = true;
+        for (std::size_t mask = 0; all && mask < (std::size_t{1} << since.size()); ++mask) {
+            Names left = disk;
+            for (std::size_t i = 0; i < since.size(); ++i) {
+                if (((mask >> i) & 1u) == 0) continue;
+                if (!since[i].gone.empty()) left.erase(since[i].gone);
+                if (since[i].file) left[since[i].name] = since[i].file;
+            }
+            std::vector<std::string> laid;
+            for (const auto& nf : left) {
+                laid.push_back(to + nf.first.substr(from.size()));
+                all = write_file(laid.back(), nf.second->synced ? nf.second->bytes : std::vector<std::uint8_t>{}) && all;
+            }
+            all = good() && all;
+            for (const std::string& f : laid) std::remove(f.c_str());
+        }
+        return all;
+    }
+};
+
+std::string joined(const std::vector<std::string>& v) {
+    std::string out;
+    for (const std::string& s : v) out += (out.empty() ? "" : " ") + s;
+    return out;
+}
+
+} // namespace
+
+void test_one_file_is_whole() {
+    namespace fs = std::filesystem;
+    const std::string path = "snapres_kat_file.snap", tmp = path + ".tmp", cut = "snapres_kat_filecut.snap";
+    // the old bytes and the new ones, both built from what this file has: the genesis blob, and its envelope
+    const std::vector<std::uint8_t> was = genesis_blob();
+    const std::vector<std::uint8_t> is  = rt::encode_snapshot_envelope(regtest_genesis_key(), was);
+    const std::size_t               one = sizeof(Hash);   // a short write: the bytes of one digest at a time
+
+    {   // the order, with every write short
+        ModelSys sys;
+        sys.had(path, was);
+        sys.write_max = one;
+        std::string why;
+        const bool  ok = rt::write_snapshot_file(path, is, why, sys);
+        std::vector<std::string> want{"open"};
+        for (std::size_t n = 0; n < is.size(); n += one) want.push_back("write");
+        for (const char* c : {"sync", "close", "rename", "dir"}) want.push_back(c);
+        kat::checkf(ok && read_file(path) == is && !fs::exists(tmp),
+                    "file: short writes are continued to the last byte (%s)", why.c_str());
+        kat::checkf(sys.calls == want, "file: written, synced, closed, renamed, the directory synced, in this order (%s)",
+                    joined(sys.calls).c_str());
+    }
+    {   // each call failing in turn
+        struct Case { const char* call; const char* says; bool in_place; };
+        for (const Case& c : {Case{"open", "cannot open ", false}, Case{"write", "short write on ", false},
+                              Case{"sync", "cannot sync snapres", false}, Case{"close", "cannot close ", false},
+                              Case{"rename", "cannot rename ", false}, Case{"dir", "cannot sync the directory of ", true}}) {
+            ModelSys sys;
+            sys.had(path, was);
+            sys.fail = c.call;
+            std::string why;
+            const bool  ok = rt::write_snapshot_file(path, is, why, sys);
+            kat::checkf(!ok && why.find(c.says) == 0, "file: a failed '%s' is an error that names it (%s)", c.call, why.c_str());
+            kat::checkf(read_file(path) == (c.in_place ? is : was) && !fs::exists(tmp),
+                        "file: after a failed '%s' the file is the %s one and no temporary is left", c.call,
+                        c.in_place ? "new" : "old");
+        }
+    }
+    {   // a cut before every call
+        std::size_t points = 0;
+        bool        kill = true, power = true, ended = false;
+        for (std::size_t k = 0; !ended && kill && power; ++k, ++points) {
+            ModelSys sys;
+            sys.had(path, was);
+            sys.cut_at = k;
+            std::string why;
+            try {
+                ended = rt::write_snapshot_file(path, is, why, sys);
+            } catch (const CutHere&) {
+            }
+            const auto whole = [&](const std::string& p) {
+                const std::vector<std::uint8_t> got = read_file(p);
+                return ended ? got == is : (got == was || got == is);
+            };
+            kill  = whole(path);
+            power = sys.every_power_cut(path, cut, [&] { return whole(cut); });
+            std::remove(tmp.c_str());
+        }
+        kat::checkf(ended && kill, "file: a kill before any call leaves the old file or the new one, whole (point %llu)",
+                    (unsigned long long)points);
+        kat::checkf(ended && power, "file: so does a power cut, whatever it keeps of the names not yet synced (point %llu)",
+                    (unsigned long long)points);
+    }
+    {   // the system's own calls: the mode a stream gives, and a refused open
+        const std::string streamed = "snapres_kat_streamed.snap";
+        std::remove(path.c_str());
+        std::string why;
+        kat::checkf(write_file(streamed, was) && rt::write_snapshot_file(path, was, why) && read_file(path) == was,
+                    "file: written through the system's own calls (%s)", why.c_str());
+        kat::check(fs::status(path).permissions() == fs::status(streamed).permissions(),
+                   "file: the mode is the one a stream gives a new file");
+        std::error_code ec;
+        fs::create_directory(tmp, ec);   // nothing can be opened for writing under this name
+        kat::checkf(!rt::write_snapshot_file(path, is, why) && why.find("cannot open ") == 0 && read_file(path) == was,
+                    "file: a temporary that cannot be opened is refused, the old file stays (%s)", why.c_str());
+        fs::remove(tmp, ec);
+        std::remove(streamed.c_str());
+    }
+    std::remove(path.c_str());
+}
+
 int main() {
     test_fixture();
     test_genesis_resume();
@@ -1205,5 +1441,6 @@ int main() {
     test_node_falls_back_when_the_snapshot_is_unusable();
     test_refused_gate4_writes_nothing();
     test_node_resumes_the_output_set();
+    test_one_file_is_whole();
     return kat::report("xmr_native_snapshot_resume_kat");
 }

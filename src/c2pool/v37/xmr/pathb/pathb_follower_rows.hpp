@@ -26,7 +26,8 @@
 //                drops the rows off the main chain below k_alt; `row_weights_kept_blobs`
 //                (encode_kept_blobs) the block of each kept row off the main chain the
 //                index holds (or held before a restart), served as a Monero context
-//                (kept_blob) after a restart
+//                (kept_blob) after a restart; each file is written whole, synced and
+//                renamed over the old one (xmr_synced_file.hpp)
 //
 // Threading: on_row runs under the chain index mutex (the native node's verify
 // thread); every other call takes the table mutex without the index mutex held
@@ -55,6 +56,7 @@
 
 #include "impl/xmr/native/chain/xmr_chain_index.hpp"
 #include "impl/xmr/native/consensus/xmr_block_id.hpp"
+#include "impl/xmr/native/node/xmr_synced_file.hpp"
 #include "impl/xmr/pathb/pathb_branch_follower.hpp"
 #include "impl/xmr/pathb/pathb_caps.hpp"  // kAltDepth (P-07), blob_cap_ctx, zone
 #include "impl/xmr/pathb/pathb_emission.hpp"  // kHf16
@@ -466,7 +468,11 @@ public:
             for (auto it = kept_blobs_.begin(); it != kept_blobs_.end();)  // what is no longer kept leaves memory too
                 it = blobs.count(it->first) ? std::next(it) : kept_blobs_.erase(it);
         }
-        return write_file(blobs_path(), bbytes, why) && write_file(path_, bytes, why) && write_file(kept_path(), kbytes, why);
+        // A file whose directory could not be synced is in its place: the next one is still written, and it is said.
+        bool synced = true;
+        const bool placed = write_file(blobs_path(), bbytes, why, synced) && write_file(path_, bytes, why, synced) &&
+                            write_file(kept_path(), kbytes, why, synced);
+        return placed && synced;
     }
     // k_alt (P-07): how far below the index tip a row off the main chain is kept.
     void set_alt_keep(std::uint64_t k) noexcept { alt_keep_ = k; }
@@ -522,25 +528,31 @@ private:
         kept_blobs_loaded_ = kept;
     }
 
-    static bool write_file(const std::string& path, const std::vector<std::uint8_t>& bytes, std::string& why) {
-        const std::string tmp = path + ".tmp";
-        {
-            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-            if (!f) {
-                why = "cannot write " + tmp;
-                return false;
-            }
-            f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-            if (!f) {
-                why = "cannot write " + tmp;
-                return false;
-            }
+    // false: the file at `path` is the one it was. `synced` is cleared when the new one is in its place but the sync
+    // of its directory failed (a power cut may still bring the old one back). `why` says either.
+    static bool write_file(const std::string& path, const std::vector<std::uint8_t>& bytes, std::string& why, bool& synced) {
+        namespace rt = ::c2pool::xmr::native::rt;
+        const rt::SyncedFileResult r = rt::write_synced_file(path, bytes.data(), bytes.size());
+        switch (r.failed) {
+            case rt::SyncedFileStep::None:
+                return true;
+            case rt::SyncedFileStep::Open:
+            case rt::SyncedFileStep::Write:
+                why = "cannot write " + path + ".tmp";
+                break;
+            case rt::SyncedFileStep::Sync:
+            case rt::SyncedFileStep::Close:
+                why = "cannot sync " + path + ".tmp" + rt::synced_file_errno_text(r.err);
+                break;
+            case rt::SyncedFileStep::Rename:
+                why = "cannot rename " + path + ".tmp";
+                break;
+            case rt::SyncedFileStep::DirSync:
+                why = "cannot sync the directory of " + path + rt::synced_file_errno_text(r.err);
+                synced = false;
+                break;
         }
-        if (std::rename(tmp.c_str(), path.c_str()) != 0) {
-            why = "cannot rename " + tmp;
-            return false;
-        }
-        return true;
+        return r.in_place();
     }
 
     static BranchBlock branch_block(const ::c2pool::xmr::native::ChainIndex::HeldRow& r) {
