@@ -90,6 +90,7 @@ int run_coin_dial_in_flight_checks();   // coin_dial_in_flight_test.cpp
 int run_remembered_txs_cap_checks();   // remembered_txs_cap_test.cpp
 int run_one_link_per_peer_checks();    // one_link_per_peer_test.cpp
 int run_coin_peer_pool_checks();        // coin_peer_pool_kat_test.cpp
+int run_relay_admission_checks();       // relay_admission_kat_test.cpp
 int run_coin_pool_driver_checks();      // coin_pool_driver_kat_test.cpp
 int run_found_block_ledger_checks();   // found_block_ledger_kat_test.cpp
 int run_explorer_api_checks();         // explorer_api_kat_test.cpp
@@ -253,6 +254,9 @@ int main() {
     failures += run_raw_share_bytes_checks();
     // Inbound shares: freed unless the sharechain adopted them.
     failures += run_ingest_ownership_checks();
+    // Relayed transactions: admission rules, fee floor, refusal cache, relay
+    // quorum, admission queue.
+    failures += run_relay_admission_checks();
 
     if (failures == 0) {
         std::cout << "embedded_block_broadcast_test: ALL PASS\n";

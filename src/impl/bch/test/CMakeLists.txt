@@ -429,6 +429,13 @@ if(BUILD_TESTING)
     # won block to every peer and the parallel submitblock leg (fake pooled
     # peers; main() calls run_coin_peer_pool_checks()).
     target_sources(bch_embedded_block_broadcast_test PRIVATE coin_peer_pool_kat_test.cpp)
+    # Relayed transactions (relay_admission_kat_test.cpp): BCHN's admission
+    # rules, the fee floor, the refusal cache, the relay quorum, the admission
+    # queue, and the txid announcement trait (reads the BTC and DGB pool coin
+    # headers); main() calls run_relay_admission_checks().
+    target_sources(bch_embedded_block_broadcast_test PRIVATE relay_admission_kat_test.cpp)
+    target_compile_definitions(bch_embedded_block_broadcast_test PRIVATE
+        BCH_RELAY_SRC_DIR="${CMAKE_SOURCE_DIR}/src")
     # The coin P2P driver as a pooled peer, over 127.0.0.1 (handshake signal,
     # fetch filter, notfound, relay result; main() calls
     # run_coin_pool_driver_checks()).
