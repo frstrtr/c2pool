@@ -12938,7 +12938,7 @@ void caughtmark() {
         check(!h[r4].caught_up() && tstatus(h, r4) == pb::TemplateStatus::NoPathbPeer,
               "caughtmark: the launch order does nothing above the first position: no template with no peer either");
         MemoryKv torn = kv;
-        torn.data[mark].pop_back();
+        if (std::string& v = torn.data[mark]; !v.empty()) v.pop_back();
         const pb::LoadResult tl = pb::pathb_load(torn, net.pool_id, net.rules_g, in);
         bool waits = tl.fault == pb::StoreFault::None && tl.state.has_value() && !tl.state->caught_up;
         if (waits) {
@@ -13005,10 +13005,10 @@ void caughtmark() {
         }
         h.q.clear();
         MemoryKv old_store = *h.kvs.back();
-        if (torn)
-            old_store.data[mark].pop_back();
-        else
+        if (!torn)
             old_store.data.erase(mark);
+        else if (std::string& v = old_store.data[mark]; !v.empty())
+            v.pop_back();
         if (pb::pathb_load(old_store, net.pool_id, net.rules_g, in).fault != pb::StoreFault::None) return {};
         const pb::Hash32 tip = h[a].tree().best().id;
         FakeWire w;
