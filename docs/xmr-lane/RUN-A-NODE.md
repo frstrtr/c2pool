@@ -454,7 +454,9 @@ the start is refused.
 starting block is 60, 61 or 62 blocks deep. The node's own Monero chain must
 be synced, and no connected peer may name a chain of this pool. The node
 checks all of this again for every template. Once its first carrier is in its
-store, the flag does nothing any more; you can leave it or take it out.
+store, the flag gives no work any more; you can leave it or take it out. One
+difference stays until the launch day is over: a node with the flag stops when
+it cannot write the launch sign (below), a node without it goes on.
 
 If the order stops counting before the first carrier is made, the node takes
 its jobs back, and one `launch:` log line names the reason:
@@ -467,7 +469,8 @@ its jobs back, and one `launch:` log line names the reason:
 - It is over: the starting block is more than 62 blocks deep, or is not on
   this node's Monero chain. The node closes its miners' connections
   (`lane SUSPEND: causes=launch-order-over`). New work comes when the pool's
-  chain arrives.
+  chain arrives, or when a change of the Monero chain makes the order count
+  again: the starting block is 62 deep once more, or back on the chain.
 
 **If the three blocks pass without a carrier,** nobody can begin this pool's
 chain any more. Every node of the pool needs a new pool identity with a new
@@ -493,7 +496,8 @@ beginning a second chain if you later start it with `--pathb-launch`.
 
 **A node that has a chain but no peer** builds templates only when its store
 says that it had caught up with the pool. A store written by an older version
-does not say so: after the update the node waits for a peer first.
+does not say so: after the update the node waits for a peer first. A damaged
+entry counts as none.
 
 If no other node of the pool is left, start a second one yourself: the same
 pool identity, its own empty directory, no `--pathb-launch`, and

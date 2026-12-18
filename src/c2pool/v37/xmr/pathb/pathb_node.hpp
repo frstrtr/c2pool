@@ -163,7 +163,7 @@ struct PathbNodeConfig {
     std::uint16_t give_author_bp = kDonationBp;
     std::uint16_t owner_fee_bp = 0;         // node-owner fee B (p)
     std::optional<XmrKeyRef> owner;         // present iff owner_fee_bp > 0
-    bool launch = false;                    // --pathb-launch: the owner's launch order (launch_order alone reads it)
+    bool launch = false;                    // --pathb-launch: the owner's order (for launch_order, launch_sign_needed)
     bool penalty_fill = false;              // --pathb-penalty-fill
     bool vote_no = false;                   // --vote no
     std::uint32_t record_chain = 0;         // the store's record chain id
@@ -280,8 +280,8 @@ struct JoinStep {
     bool batch_written = false;  // the adoption batch committed into an empty store
     std::uint64_t reasked = 0;   // E-72: claimed leaves asked again at a carrier of the heavier chain
     bool reask_joiner = false;   // E-72: a re-asked leaf differed: the joiner path
-    bool caught_up = false;      // a completed attempt that rule (4) did not take ended the store's K_NCU
-    bool adopt_caught_up = false;  // the adoption ended the store's K_NCU (its drain done)
+    bool caught_up = false;      // a completed attempt that rule (4) did not take: caught up (the store got K_CAUGHT)
+    bool adopt_caught_up = false;  // the adoption, its drain done: caught up (the store got K_CAUGHT)
 };
 
 // The join worker's half of a step (PathbNode::attempt_join): the E-72

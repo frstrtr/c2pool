@@ -3455,7 +3455,7 @@ private:
     }
     // Under the node lock and cumtx_: a store not caught up whose catch-ups all ended (those of peers whose connection
     // is open: each HELLO tip held, or a reply that ended its catch-up by the node's own decision; a hand-over to the
-    // joiner whose pair lives is no end, E-166 (v)) is caught up (its record leaves the store) once the node holds no
+    // joiner whose pair lives is no end, E-166 (v)) is caught up (the store gets its mark) once the node holds no
     // frame it received and has not judged, and no parked frame whose parent it holds (E-193); until then the end is
     // due and is tried again after each judged frame and at each tick. Evaluated also at a departure and at an
     // attempt's end.
