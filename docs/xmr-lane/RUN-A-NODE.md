@@ -495,6 +495,13 @@ beginning a second chain if you later start it with `--pathb-launch`.
 says that it had caught up with the pool. A store written by an older version
 does not say so: after the update the node waits for a peer first.
 
+If no other node of the pool is left, start a second one yourself: the same
+pool identity, its own empty directory, no `--pathb-launch`, and
+`--relay-peer <host:port>` with the address of the first node. The second node
+holds no chain, so the first one has nothing to catch up with. It logs
+`relay: caught up`, writes that into its store and gives out work; the second
+node takes the chain from it. After that the first node needs no peer.
+
 A raw genesis (`--pool-genesis`, `--pool-genesis-height`) is for test
 networks only. There the launch order has no first and no last block; its
 other conditions hold.

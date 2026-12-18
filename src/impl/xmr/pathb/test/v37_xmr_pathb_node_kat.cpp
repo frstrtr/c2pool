@@ -367,16 +367,20 @@
 //                reads them at each template; two empty nodes that see each
 //                other; the waiting node takes the first carrier;
 //   launchjob    a job at the first position when the launch order stops
-//                counting: the lane suspends for it, and when it resumes;
+//                counting: withdrawn with every session kept for a reason that
+//                passes, the lane suspended for one that does not, and when
+//                work goes out again;
 //   launchsign   the launch sign: after the store's batch and before the
 //                frame, with a cut at each place; a sign that says more than
 //                "not yet", and what it does to the order; a sign that cannot
-//                be written stops the node and not its store;
+//                be written stops the node (not its store) while an order can
+//                count there, and is tried again by every other node;
 //   caughtmark   the store's mark that it caught up: written with the node's
 //                own first carrier, at a catch-up's end and for a node that
 //                waited at the first position at the first carrier it
 //                received, a restart after each; a store without it and with
-//                no peer builds no template; a torn one is a load failure;
+//                no peer builds no template until an empty node of the pool
+//                connects; a torn one is a load failure;
 //   catchlocator the catch-up's locator steps after a partition;
 //   catchkeep    a store not caught up whose one HELLO peer holds an unheld
 //                lighter tip: the catch-up ends at its reply (its chain kept)
@@ -12792,7 +12796,10 @@ void launchsign() {
 //   torn     a torn mark: a load failure;
 //   cleared  an empty start over leftover rows: both deleted in its batch;
 //   waiting  a node at the first position beside a launch node at the first position: not caught up, no line; the first
-//            carrier it receives ends it: one line at position 1, the mark; restarted with no peer it builds templates.
+//            carrier it receives ends it: one line at position 1, the mark; restarted with no peer it builds templates;
+//   holder   the one node left that holds the pool's chain, its store without the mark: one more node of the pool with an
+//            empty store and no order connects, the holder's catch-up ends, the mark is written and it builds templates;
+//            the second node takes the chain, and both go on.
 void caughtmark() {
     const KatNet net;
     const std::string mark = pb::store_keys::caught(0);
@@ -12881,6 +12888,49 @@ void caughtmark() {
         const std::size_t r = load_node(h, kvj, h.config(table0(net)));
         check(h[r].caught_up() && tstatus(h, r) == pb::TemplateStatus::Ok,
               "caughtmark: that node restarted with no peer builds templates");
+    }
+    {  // holder
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true, 1152, true);
+        for (std::uint32_t k = 0; k < 2; ++k) {
+            h.tick_monero();
+            (void)h.mine(a, 1, 4130 + k, false);
+        }
+        h.q.clear();
+        MemoryKv old_store = *h.kvs.back();
+        old_store.data.erase(mark);
+        const pb::Hash32 tip = h[a].tree().best().id;
+        FakeWire w;
+        KatRelay s = kat_relay_loaded(h, w, old_store, h.config(table0(net)));
+        MemoryKv& kvs = *h.kvs.back();
+        KatRelay e = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, nullptr, true);
+        const bool alone = h[s.node].tree().best().id == tip && h[s.node].tree().best().pos == 2 && !h[s.node].caught_up()
+                           && tstatus(h, s.node) == pb::TemplateStatus::NoPathbPeer
+                           && tstatus(h, e.node) == pb::TemplateStatus::WaitingForChain;
+        std::map<std::size_t, std::vector<std::string>> lines;
+        g_relay_lines = &lines;
+        w.connect(1, 0);
+        w.run();
+        for (int k = 0; k < 3; ++k) {
+            h.now += 1;
+            s.relay->tick();
+            e.relay->tick();
+            w.run();
+        }
+        g_relay_lines = nullptr;
+        const std::vector<std::string> cl = caught_of(lines, s.node);
+        const std::optional<CaughtLine> c = cl.size() == 1 ? parse_caught(cl[0]) : std::nullopt;
+        check(alone && h[s.node].caught_up() && kvs.data.count(mark) != 0 && c && c->form == kCaughtDone && c->pos == 2
+                      && tstatus(h, s.node) == pb::TemplateStatus::Ok,
+              "caughtmark: the one holder of the chain, no mark in its store: an empty node of the pool connects, the "
+              "holder's catch-up ends, the mark is written and it builds templates");
+        check(h[e.node].tree().best().id == tip && h[e.node].caught_up() && tstatus(h, e.node) == pb::TemplateStatus::Ok,
+              "caughtmark: ... the empty node takes the chain from it and builds templates too");
+        h.tick_monero();
+        const bool m1 = mine_on(h, w, s.node, 1, 4140);
+        const bool m2 = mine_on(h, w, e.node, 2, 4141);
+        check(m1 && m2 && h[s.node].tree().best().pos == 4 && h[s.node].tree().best().id == h[e.node].tree().best().id,
+              "caughtmark: ... and a carrier of each goes onto the same chain");
     }
 }
 
