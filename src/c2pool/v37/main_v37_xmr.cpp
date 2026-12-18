@@ -860,7 +860,8 @@ static pb::BallotChoice ballot_now(pb::PathbNode& n, const std::optional<std::ui
 static const char* template_status_name(pb::TemplateStatus s) {
     switch (s) {
         case pb::TemplateStatus::Ok: return "ok";
-        case pb::TemplateStatus::NoPathbPeer: return "no Path B peer (--pathb-launch for the pool's first node)";
+        case pb::TemplateStatus::NoPathbPeer: return "no Path B peer (this node's chain may be behind: it waits for one)";
+        case pb::TemplateStatus::WaitingForChain: return "waiting for the pool's chain";
         case pb::TemplateStatus::CatchingUp: return "catching up (the first catch-up round, or verified headers being fetched)";
         case pb::TemplateStatus::Poisoned: return "store poisoned";
         case pb::TemplateStatus::RestsOnClaims: return "rests on claims (joiner path)";
@@ -1200,6 +1201,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         return b->id;
     };
     io.tx_source = [&cur_cands]() { return cur_cands; };
+    io.monero_synced = [nn]() { return nn->index().sync_state().synced; };
 
     // ---- the Path B relay node (one node lock for every PathbNode call) ----
     pb::PathbRelayOptions ro;
@@ -1824,6 +1826,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 tstatus_why = pb::template_network_reason(tnet);
             } else if (t.status == pb::TemplateStatus::NoTemplate) {
                 template_kept = jobs.has_template();   // the previous template stays (E2 step 8)
+            } else if (t.status == pb::TemplateStatus::WaitingForChain) {
+                tstatus_why = pb::launch_reason_text(t.launch);
             }
             return t;
         };
@@ -2032,7 +2036,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         static_cast<unsigned long long>(nv.leaf_count), nv.pending, nv.deferred,
                         static_cast<unsigned long long>(nv.sw.last_repended), static_cast<unsigned long long>(nv.sw.last_lost),
                         static_cast<unsigned long long>(nv.sw.switches), template_status_name(tstatus),
-                        tstatus_why.empty() ? "" : " ", tstatus_why.c_str(), static_cast<unsigned long long>(templates));
+                        tstatus_why.empty() ? "" : tstatus == pb::TemplateStatus::WaitingForChain ? ": " : " ", tstatus_why.c_str(),
+                        static_cast<unsigned long long>(templates));
             std::printf("%s\n", pb::status_time_line(status_t_ms).c_str());
             std::printf("%s\n", pb::status_roots_line(cur ? &cur->tip : nullptr).c_str());
             if (const std::optional<std::string> jl = pb::journal_depth_line(nv.pos, nv.base, depth_asked))

@@ -2696,12 +2696,13 @@ void joinedfresh() {
                 (unsigned long long)offers, (unsigned long long)relay.stats().join_attempts.load(),
                 h[r].caught_up() ? 1 : 0, static_cast<int>(s0), static_cast<int>(s1));
     std::printf("  joinedfresh: the last attempt: %s\n", last.c_str());
-    check(ahead && started && fresh && s0 == pb::TemplateStatus::NoPathbPeer && hellos,
+    check(ahead && started && fresh && s0 == pb::TemplateStatus::WaitingForChain && hellos,
           "joinedfresh: setup (two joined servers at L + 120; a fresh store at position 0, no mark in it)" +
                   (why.empty() ? "" : "; " + why));
     check(offers >= 1 && h[r].tree().best().id == tip && h[r].caught_up() && kv.data.count(mark) != 0
                   && h[r].joined() != nullptr && relay.stats().bans.load() == 0 && relay.stats().strikes.load() == 0
                   && s1 != pb::TemplateStatus::NoPathbPeer && s1 != pb::TemplateStatus::CatchingUp
+                  && s1 != pb::TemplateStatus::WaitingForChain
                   && s1 != pb::TemplateStatus::RestsOnClaims,
           "joinedfresh: the fresh store whose only servers are joined nodes joins at their tip and is caught up "
           "(offers " + std::to_string(offers) + ")");
@@ -3198,7 +3199,10 @@ struct NjViiReads {
     void read(Harness& h, std::size_t n) {
         pb::PathbNode& x = h[n];
         const pb::TemplateStatus s = x.make_template(h.now).status;
-        if (s != pb::TemplateStatus::CatchingUp && s != pb::TemplateStatus::NoPathbPeer) {
+        // at the first position no template is built whatever the gate says: the gate's own state
+        const bool attempts = x.at_first_position() ? x.has_pathb_peer() && !x.gate_held()
+                                                    : s != pb::TemplateStatus::CatchingUp && s != pb::TemplateStatus::NoPathbPeer;
+        if (attempts) {
             ++open;
             return;
         }
@@ -3398,8 +3402,7 @@ ViiAlarm vii_alarm(bool two) {
             f.links.run();
         }
     o.ncu = !n.caught_up();
-    const pb::TemplateStatus s = n.make_template(f.h.now).status;
-    o.open_after = s != pb::TemplateStatus::CatchingUp && s != pb::TemplateStatus::NoPathbPeer;
+    o.open_after = n.has_pathb_peer() && !n.gate_held();
     o.setup = o.edited && o.alarm;
     return o;
 }

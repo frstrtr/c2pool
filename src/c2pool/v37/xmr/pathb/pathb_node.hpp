@@ -123,6 +123,7 @@
 
 #include "c2pool/v37/xmr/pathb/pathb_ask_meter.hpp"  // page_want
 #include "c2pool/v37/xmr/pathb/pathb_join_link.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_launch.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_template_select.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_timers.hpp"
 
@@ -162,7 +163,7 @@ struct PathbNodeConfig {
     std::uint16_t give_author_bp = kDonationBp;
     std::uint16_t owner_fee_bp = 0;         // node-owner fee B (p)
     std::optional<XmrKeyRef> owner;         // present iff owner_fee_bp > 0
-    bool launch = false;                    // --pathb-launch
+    bool launch = false;                    // --pathb-launch: the owner's launch order (launch_order alone reads it)
     bool penalty_fill = false;              // --pathb-penalty-fill
     bool vote_no = false;                   // --vote no
     std::uint32_t record_chain = 0;         // the store's record chain id
@@ -188,6 +189,10 @@ struct PathbNodeIo {
     std::function<bool(const Hash32& id, std::uint64_t timeout_s)> fetch_context;
     // the asks `peer` may take now: the relay's asked record of this node's own asks (unset: no bound)
     std::function<std::size_t(std::uint64_t peer)> ask_room;
+    // the launch order's inputs (read at every template at the first position): the Monero view synced (unset: synced);
+    // what the node's own directory says of a chain it held before (unset: nothing)
+    std::function<bool()> monero_synced;
+    std::function<LaunchSign()> launch_sign;
 };
 
 // RandomX through a hash function `hash(bytes, seed, pow, why)`: true with the hash in `pow`, or false with `why`
@@ -299,7 +304,7 @@ struct PathbArrival {
 
 enum class TemplateStatus : std::uint8_t {
     Ok,
-    NoPathbPeer,  // an empty store with no Path B peer and no --pathb-launch; a store not caught up with no Path B peer
+    NoPathbPeer,  // a store not caught up above the first position, with no Path B peer
     CatchingUp,   // a store not caught up: its first catch-up round in flight, or verified heavier headers being fetched
     Poisoned,     // the store failed a write: no template until the joiner path at the next start
     RestsOnClaims,  // no adopted state (a load failure), or the adopted state still replayed to its L
@@ -307,6 +312,7 @@ enum class TemplateStatus : std::uint8_t {
     ForkFuse,     // hf >= 17 (O-01)
     Defer,        // a Monero input, a weight input or a bucket is missing (fetch)
     NoTemplate,   // no selection fits (keep the previous template; a status alarm)
+    WaitingForChain,  // the first position and no launch order that counts: the pool's chain is another node's to begin
 };
 
 // One carried list (E3) at `tip` for a carrier of Monero height h_c: the first R_MAX eligible pending receipts in the
@@ -339,6 +345,7 @@ struct PathbTemplate {
     std::vector<TemplateTx> txs;
     TipWindow window;
     Hash32 fetch{};                // Defer: what to fetch
+    LaunchReason launch = LaunchReason::Counts;  // WaitingForChain: why the launch order does not count
     std::shared_ptr<const CarriedSet> carried;  // the list its jobs carry (the serve pass's tick at tip); none: no job
 };
 
@@ -496,8 +503,7 @@ private:
           timers_(cfg.abandon_timeout_s),
           window_(cfg.bucket_policy),
           budget_(cfg.bucket_policy),
-          kv_(kv),
-          started_empty_(true) {
+          kv_(kv) {
         point_own();
         head_ = head_of(cfg);
         if (kv_ != nullptr && write_genesis) {
@@ -529,8 +535,7 @@ public:
           timers_(cfg.abandon_timeout_s),
           window_(cfg.bucket_policy),
           budget_(cfg.bucket_policy),
-          kv_(kv),
-          started_empty_(false) {
+          kv_(kv) {
         point_own();
         head_ = loaded.head;
         *refs_ = std::move(loaded.refs);
@@ -1068,9 +1073,9 @@ public:
         return ends;
     }
     // Not caught up, templates built: the gate open (gate_holds) with a HELLO tail's tip not held here (the caller logs
-    // it).
+    // it). Not at the first position: there a tip not held builds no template.
     bool unverified_claims() const {
-        if (!gate_applies() || gate_holds()) return false;
+        if (at_first_position() || !gate_applies() || gate_holds()) return false;
         for (const auto& [peer, t] : peers_)
             if (!holds_tip(t.best_tip)) return true;
         return false;
@@ -1505,15 +1510,36 @@ public:
         return s;
     }
 
+    // ---- the launch order ----
+    // Does the owner's launch order count at this moment (launch_order), or why not. Everything it reads is read here,
+    // at every call; nothing is kept between two calls.
+    LaunchReason launch_reason() const {
+        LaunchInputs in;
+        in.given = cfg_.launch;
+        in.first_position = at_first_position();
+        in.sign = io_.launch_sign ? io_.launch_sign() : LaunchSign::None;
+        in.synced = !io_.monero_synced || io_.monero_synced();
+        in.derived = cfg_.identity.form == GenesisForm::Derived;
+        if (in.derived) in.depth = starting_depth();
+        in.peer_tip = hello_unheld();
+        return launch_order(in);
+    }
+
     // ---- the template (E2) ----
     PathbTemplate make_template(std::uint64_t now_ts) {
         PathbTemplate t;
         if (poisoned_) return status(t, TemplateStatus::Poisoned);
         if (rests_on_claims()) return status(t, TemplateStatus::RestsOnClaims);
-        if (!cfg_.launch && peers_.empty() && ((started_empty_ && tree_->best().pos == 0) || not_caught_up_))
-            return status(t, TemplateStatus::NoPathbPeer);
-        // not caught up (K_NCU): the template gate (gate_holds)
-        if (gate_holds()) return status(t, TemplateStatus::CatchingUp);
+        if (at_first_position()) {
+            // the pool's chain begins once: a template here only while the launch order counts
+            t.launch = launch_reason();
+            if (t.launch != LaunchReason::Counts) return status(t, TemplateStatus::WaitingForChain);
+        } else {
+            // above the first position the launch order does nothing
+            if (not_caught_up_ && peers_.empty()) return status(t, TemplateStatus::NoPathbPeer);
+            // not caught up (K_NCU): the template gate (gate_holds)
+            if (gate_holds()) return status(t, TemplateStatus::CatchingUp);
+        }
         const CarrierNode& tip = tree_->best();
         t.tip = tip.id;
         t.x = tip.pos + 1;
@@ -4022,8 +4048,17 @@ private:
         ncu_due_ = NcuDue::None;
         reset_delivery();
     }
-    // The template gate's state: not caught up (K_NCU), not launched here.
-    bool gate_applies() const noexcept { return not_caught_up_ && !cfg_.launch; }
+    // The template gate's state: not caught up (K_NCU).
+    bool gate_applies() const noexcept { return not_caught_up_; }
+    // The depth of the pool's starting block on the node's Monero chain now; none: no tip, or that chain holds another
+    // block at its height, or none.
+    std::optional<std::uint64_t> starting_depth() const {
+        const std::optional<std::uint64_t> tip = io_.monero_tip ? io_.monero_tip() : std::nullopt;
+        if (!tip || !io_.monero_block_at) return std::nullopt;
+        const std::optional<Hash32> at = io_.monero_block_at(cfg_.identity.height);
+        if (!at || *at != cfg_.genesis_prev) return std::nullopt;
+        return starting_block_depth(*tip, cfg_.identity.height);
+    }
     // The first round ends at its reply or at its request's P-53.
     void end_first_round() {
         if (!first_round_open_) return;
@@ -4191,7 +4226,6 @@ private:
         if (hp_win_ && !win_open()) hp_win_.reset();
     }
 
-    bool started_empty_ = false;
     bool not_caught_up_ = false;          // K_NCU: in memory; in the store the absence of K_CAUGHT
     bool first_round_ = false;            // the first catch-up round after the start not run yet
     bool first_round_open_ = false;       // ... and in flight (opened by a HELLO tail whose tip is not held)

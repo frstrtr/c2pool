@@ -8,8 +8,8 @@
 // PathbNode (c2pool/v37/xmr/pathb/pathb_node.hpp): three in-process nodes, a
 // RandomX stub and a scripted Monero chain.
 //   genesis      position 0 = (pool_id, H + 1) on every node; an empty store
-//                with no Path B peer builds no template until --pathb-launch;
-//                with a peer it builds;
+//                builds no template, with a Path B peer or without one; with
+//                --pathb-launch it builds;
 //   relay        carriers mined on one node reach the others through
 //                FC_CARRIER; every node builds the same coinbase bytes for every
 //                tip; Sum(vout) == B(P_r) + F (C48, no penalty);
@@ -362,6 +362,10 @@
 //                flight; a node caught up keeps its templates;
 //   catchrestart no mark that it caught up across a restart, the mark at the
 //                catch-up's end; a launch node at the first position has none;
+//   launchwait   who builds a template at the first position: a launch order
+//                that counts, and every reason why it does not, as the node
+//                reads them at each template; two empty nodes that see each
+//                other; the waiting node takes the first carrier;
 //   caughtmark   the store's mark that it caught up: written with the node's
 //                own first carrier, at a catch-up's end and for a node that
 //                waited at the first position at the first carrier it
@@ -595,14 +599,17 @@ void genesis() {
         same = same && h[i].tree().genesis().id == net.pool_id && h[i].tree().genesis().H == kPoolH + 1
                && h[i].store().b0() == kPoolH + 1;
     check(same, "genesis: position 0 = (pool_id, H + 1) on every node; b0 = H(0)");
-    check(h[a].make_template(h.now).status == pb::TemplateStatus::NoPathbPeer,
+    const pb::PathbTemplate alone = h[a].make_template(h.now);
+    check(alone.status == pb::TemplateStatus::WaitingForChain && alone.launch == pb::LaunchReason::NotGiven,
           "an empty store with no Path B peer builds no template");
     check(h[c].make_template(h.now).status == pb::TemplateStatus::Ok, "with --pathb-launch it builds");
     const pb::PathbHello hc = h[c].our_hello(11, 0);
     const std::vector<std::uint8_t> hf = *pb::encode_pathb_hello(hc);
     const pb::HelloCheck hk = h[a].on_hello(c, hf, h[a].our_hello(12, 0));
     check(hk.verdict == pb::HelloVerdict::Accept && h[a].has_pathb_peer(), "a HELLO from a Path B peer accepted");
-    check(h[a].make_template(h.now).status == pb::TemplateStatus::Ok, "with a Path B peer it builds");
+    const pb::PathbTemplate beside = h[a].make_template(h.now);
+    check(beside.status == pb::TemplateStatus::WaitingForChain && beside.launch == pb::LaunchReason::NotGiven,
+          "with a Path B peer at the first position too it builds none: it waits for the pool's chain");
     (void)b;
 }
 
@@ -10174,7 +10181,8 @@ void ctxgate() {
 
 // ---------------------------------------------------------------------------
 // catchjoin: a store not caught up (no mark in it) whose catch-up DEFERs on a P_r no node serves, before any PoW:
-// not caught up (no reply that DEFERs ends the catch-up), templates continue with the unverified claim noted; once
+// not caught up (no reply that DEFERs ends the catch-up), no template at the first position (the gate open by the
+// claim, no unverified claim noted); once
 // the step stays deferred kCtxTtlMs the peer's tip is offered to the joiner; the attempt ends NotServed on that P_r and
 // the pair waits on it (no attempt per tick); a new Path B peer releases it once; the P_r resolving releases it and
 // the node reaches the tip, caught up, its mark written.
@@ -10276,11 +10284,11 @@ void catchjoin() {
     w.run();
     const pb::TemplateStatus t1 = h[j.node].make_template(h.now).status;
     check(rec0 && kvj.data.count(mark) == 0 && !h[j.node].caught_up() && h[j.node].tree().best().pos == 0
-                  && rj.stats().headers_ctx_deferred.load() >= 1 && t1 != pb::TemplateStatus::CatchingUp
-                  && t1 != pb::TemplateStatus::NoPathbPeer && h[j.node].unverified_claims()
+                  && rj.stats().headers_ctx_deferred.load() >= 1 && t1 == pb::TemplateStatus::WaitingForChain
+                  && !h[j.node].gate_held() && !h[j.node].unverified_claims()
                   && h[j.node].joiner().queue().size() == 0,
           "catchjoin: the catch-up DEFERs on a P_r no node serves, before any PoW: not caught up, no mark, no "
-          "template gate (the unverified claim noted), no join yet");
+          "template at the first position (the gate open, no unverified claim noted), no join yet");
     std::uint64_t offers_before = 0;
     for (int k = 0; k < 125; ++k) {  // 625 s
         h.now += 5;
@@ -10369,25 +10377,29 @@ void catchgate() {
         w.edit = drop(pb::kOpFcHeaders);
         w.connect(0, 1);
         w.run();
-        const pb::TemplateStatus s1 = tstatus(h, j.node);
+        // J stays at the first position: no template there; the gate's own state
+        const auto waits = [&] { return tstatus(h, j.node) == pb::TemplateStatus::WaitingForChain; };
+        bool none = waits();
+        const bool s1 = h[j.node].gate_held();
         const std::uint64_t p53 = h[j.node].config().abandon_timeout_s;
         for (std::uint64_t k = 0; k <= p53 + 1; ++k) {
             h.now += 1;
             j.relay->tick();
             w.run();
         }
-        const pb::TemplateStatus s2 = tstatus(h, j.node);
+        none = none && waits();
+        const bool s2 = h[j.node].gate_held();
         w.links[1]->disconnect(w.id(1, 0));
         w.run();
         w.reconnect(0, 1);
         w.run();
-        const pb::TemplateStatus s3 = tstatus(h, j.node);
+        none = none && waits();
+        const bool s3 = h[j.node].gate_held();
         w.edit = nullptr;
-        check(ok && s1 == pb::TemplateStatus::CatchingUp && s2 != pb::TemplateStatus::CatchingUp
-                      && s3 != pb::TemplateStatus::CatchingUp && !h[j.node].caught_up(),
-              "catchgate: the first round in flight holds templates (CatchingUp); no reply within P-53 ends it; a later "
-              "connection does not open it again (" + std::to_string(static_cast<int>(s1)) + "/" +
-                      std::to_string(static_cast<int>(s2)) + "/" + std::to_string(static_cast<int>(s3)) + ")");
+        check(ok && s1 && !s2 && !s3 && none && !h[j.node].caught_up(),
+              "catchgate: the first round in flight holds the gate; no reply within P-53 ends it; a later connection does "
+              "not open it again; no template at the first position all the while (" + std::to_string(s1 ? 1 : 0) + "/" +
+                      std::to_string(s2 ? 1 : 0) + "/" + std::to_string(s3 ? 1 : 0) + ")");
     }
     {  // verified
         Harness h(net);
@@ -10399,7 +10411,7 @@ void catchgate() {
         w.edit = drop(pb::kOpFcCarrier);
         w.connect(0, 1);
         w.run();
-        const pb::TemplateStatus s1 = tstatus(h, j.node);
+        const bool s1 = h[j.node].gate_held();
         const bool round_over = !h[j.node].first_round_open();
         const std::uint64_t p53 = h[j.node].config().abandon_timeout_s;
         bool held = true;
@@ -10407,13 +10419,13 @@ void catchgate() {
             h.now += 1;
             j.relay->tick();
             w.run();
-            if (k + 2 < p53) held = held && tstatus(h, j.node) == pb::TemplateStatus::CatchingUp;
+            if (k + 2 < p53) held = held && h[j.node].gate_held();
         }
-        const pb::TemplateStatus s2 = tstatus(h, j.node);
+        const bool s2 = h[j.node].gate_held();
         w.edit = nullptr;
-        check(ok && round_over && s1 == pb::TemplateStatus::CatchingUp && held && s2 != pb::TemplateStatus::CatchingUp,
-              "catchgate: verified heavier headers whose bodies are in flight hold templates; no progress within P-53 "
-              "lapses it and the same tip does not hold them again (" + std::to_string(static_cast<int>(s2)) + ")");
+        check(ok && round_over && s1 && held && !s2 && tstatus(h, j.node) == pb::TemplateStatus::WaitingForChain,
+              "catchgate: verified heavier headers whose bodies are in flight hold the gate; no progress within P-53 "
+              "lapses it and the same tip does not hold it again (" + std::to_string(s2 ? 1 : 0) + ")");
     }
     {  // caught
         Harness h(net);
@@ -12234,6 +12246,133 @@ Branches branches(Harness& h, FakeWire& w, const KatNet& net, int shared, int ow
     return o;
 }
 
+// launchwait: who builds a template at the first position (launch_order's inputs as the node reads them, at every
+// template).
+//   pair      two empty nodes that see each other, no order: neither builds, neither is caught up; the same with one
+//             order: that node alone builds, the other one takes its first carrier and builds from then on;
+//   alone     the launch node with no peer: its first carrier, then its second;
+//   named     a peer names a tip not held: the order does not count; the peer gone: it counts again;
+//   synced    the Monero view not synced, then synced again;
+//   sign      the node's directory says it held a chain: the order does not count, whatever else holds;
+//   day       a derived identity: 59 blocks deep no, 60, 61 and 62 yes, 63 no, 62 again yes (nothing kept); another
+//             block at the starting height: no;
+//   raw       a raw identity: at any depth;
+//   loaded    a store loaded at the first position waits without the order.
+void launchwait() {
+    const KatNet net;
+    using R = pb::LaunchReason;
+    const auto builds = [](Harness& h, std::size_t i) { return tstatus(h, i) == pb::TemplateStatus::Ok; };
+    const auto waits = [](Harness& h, std::size_t i, R why) {
+        const pb::PathbTemplate t = h[i].make_template(h.now);
+        return t.status == pb::TemplateStatus::WaitingForChain && t.launch == why;
+    };
+    for (const bool order : {false, true}) {  // pair
+        Harness h(net);
+        FakeWire w;
+        KatRelay a = kat_relay(h, w, table0(net), order, false, nullptr, nullptr, nullptr, true);
+        KatRelay b = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, nullptr, true);
+        w.connect(0, 1);
+        w.run();
+        for (int k = 0; k < 3; ++k) {
+            h.now += 1;
+            a.relay->tick();
+            b.relay->tick();
+            w.run();
+        }
+        const bool see = h[a.node].has_pathb_peer() && h[b.node].has_pathb_peer();
+        if (!order) {
+            check(see && waits(h, a.node, R::NotGiven) && waits(h, b.node, R::NotGiven) && !h[a.node].caught_up()
+                          && !h[b.node].caught_up(),
+                  "launchwait: two empty nodes that see each other, no launch order: no template at either");
+            continue;
+        }
+        check(see && builds(h, a.node) && waits(h, b.node, R::NotGiven),
+              "launchwait: two empty nodes that see each other, one launch order: that node alone builds");
+        h.tick_monero();
+        const bool first = mine_on(h, w, a.node, 1, 4300);
+        check(first && h[b.node].tree().best().id == h[a.node].tree().best().id && h[b.node].caught_up() && builds(h, b.node),
+              "launchwait: the waiting node takes the first carrier and builds from then on");
+        const bool second = mine_on(h, w, b.node, 2, 4301);
+        check(second && h[a.node].tree().best().pos == 2 && h[a.node].tree().best().id == h[b.node].tree().best().id,
+              "launchwait: ... and its carrier extends the pool's chain");
+    }
+    {  // alone, synced, sign, named
+        Harness h(net);
+        const std::size_t l = h.add(table0(net), true, 1152, true);
+        check(builds(h, l), "launchwait: the launch node with no peer builds at the first position");
+        h.mon_synced = false;
+        const bool unsynced = waits(h, l, R::NotSynced);
+        h.mon_synced = true;
+        check(unsynced && builds(h, l), "launchwait: not while the Monero view is not synced; again once it is");
+        h.launch_signs[l] = pb::LaunchSign::Held;
+        const bool held = waits(h, l, R::SignHeld);
+        h.launch_signs.clear();
+        check(held && builds(h, l), "launchwait: not when its directory says that it held a chain of the pool");
+        Harness o(net);  // another chain of the pool, named by a peer
+        const std::size_t a = o.add(table0(net), true);
+        o.tick_monero();
+        o.mine(a, 2, 4310);
+        const std::uint64_t peer = 77;
+        const pb::HelloCheck hc = h[l].on_hello(peer, *pb::encode_pathb_hello(o[a].our_hello(1077, 0)), h[l].our_hello(1000, 0));
+        const bool named = waits(h, l, R::PeerTip);
+        h[l].disconnect(peer);
+        check(hc.verdict == pb::HelloVerdict::Accept && named && builds(h, l),
+              "launchwait: not while a connected peer names a tip it does not hold; again when that peer is gone");
+        h.tick_monero();
+        const pb::NodeEventResult r1 = h.mine(l, 1, 4320);
+        const pb::NodeEventResult r2 = h.mine(l, 1, 4321);
+        check(r1.action == pb::NodeAction::Placed && r2.action == pb::NodeAction::Placed && h[l].tree().best().pos == 2,
+              "launchwait: the launch node with no peer: its first carrier, then its second");
+        h.mon_synced = false;
+        h.launch_signs[l] = pb::LaunchSign::Held;
+        check(builds(h, l), "launchwait: above the first position the launch order and its inputs do nothing");
+    }
+    {  // day
+        Harness h(net);
+        pb::PathbNodeConfig cfg = h.config(table0(net), true);
+        cfg.identity.form = pb::GenesisForm::Derived;
+        const std::size_t l = h.nodes.size();
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(l)));
+        const auto deep = [&](std::uint64_t d) { h.mon_tip = kPoolH + d; };
+        std::string seen;
+        bool ok = true;
+        const auto at = [&](std::uint64_t d, R want) {
+            deep(d);
+            const pb::PathbTemplate t = h[l].make_template(h.now);
+            ok = ok && t.launch == want
+                 && t.status == (want == R::Counts ? pb::TemplateStatus::Ok : pb::TemplateStatus::WaitingForChain);
+            seen += " " + std::to_string(d) + ":" + std::to_string(static_cast<int>(t.status)) + "/" +
+                    std::to_string(static_cast<int>(t.launch));
+        };
+        at(59, R::TooEarly);
+        at(60, R::Counts);
+        at(61, R::Counts);
+        at(62, R::Counts);
+        at(63, R::TooLate);
+        at(62, R::Counts);
+        check(ok, "launchwait: the launch day of a derived identity: 60 to 62 blocks deep, read at every template:" + seen);
+        pb::PathbNodeIo other = h.io(l + 1);
+        other.monero_block_at = [](std::uint64_t x) -> std::optional<pb::Hash32> { return mon_block(x + 1); };
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, std::move(other)));
+        deep(60);
+        check(waits(h, l + 1, R::BlockNotHeld), "launchwait: another block at the starting height: the order does not count");
+    }
+    {  // raw, loaded
+        Harness h(net);
+        const std::size_t l = h.add(table0(net), true, 1152, true);
+        const std::size_t r = load_node(h, *h.kvs.back(), h.config(table0(net)));
+        bool raw = true;
+        for (const std::uint64_t d : std::vector<std::uint64_t>{1, 59, 63, kMonTop - kPoolH}) {
+            h.mon_tip = kPoolH + d;
+            raw = raw && builds(h, l);
+        }
+        check(raw, "launchwait: a raw identity: the order counts at any depth of the starting height");
+        check(waits(h, r, R::NotGiven), "launchwait: a store loaded at the first position, no order: it waits");
+        h.hello(r, l);
+        check(waits(h, r, R::NotGiven), "launchwait: ... beside a peer at the first position too");
+    }
+}
+
 // caughtmark: the store's mark that it caught up (K_CAUGHT), with a restart after each place that writes it.
 //   own      a launch node: no mark at the first position, after a restart there neither; its own first carrier writes
 //            it in that carrier's batch; restarted without the flag and with no peer it builds templates; the batch
@@ -12273,10 +12412,13 @@ void caughtmark() {
         const std::size_t r2 = load_node(h, before, h.config(table0(net)));
         before.data[pb::store_keys::ncu(0)] = "a row of an earlier version";
         const std::size_t r3 = load_node(h, before, h.config(table0(net)));
+        const std::size_t r4 = load_node(h, before, h.config(table0(net), true));
         check(!h[r2].caught_up() && tstatus(h, r2) == pb::TemplateStatus::NoPathbPeer && !h[r3].caught_up()
                       && tstatus(h, r3) == pb::TemplateStatus::NoPathbPeer,
               "caughtmark: a store without the mark: not caught up, no template with no peer; an earlier version's row is "
               "not read");
+        check(!h[r4].caught_up() && tstatus(h, r4) == pb::TemplateStatus::NoPathbPeer,
+              "caughtmark: the launch order does nothing above the first position: no template with no peer either");
         MemoryKv torn = kv;
         torn.data[mark].pop_back();
         check(pb::pathb_load(torn, net.pool_id, net.rules_g, in).fault == pb::StoreFault::Work,
@@ -12451,8 +12593,10 @@ void catchlight() {
 
 // ---------------------------------------------------------------------------
 // The template gate during a catch-up (E-194) and the caught-up line (E-193).
-// The gate is open at node i: a template is attempted (no CatchingUp, no NoPathbPeer).
+// The gate is open at node i: a template is attempted (no CatchingUp, no NoPathbPeer). At the first position no template
+// is built whatever the gate says: the gate's own state there.
 bool gate_open(Harness& h, std::size_t i) {
+    if (h[i].at_first_position()) return h[i].has_pathb_peer() && !h[i].gate_held();
     const pb::TemplateStatus s = tstatus(h, i);
     return s != pb::TemplateStatus::CatchingUp && s != pb::TemplateStatus::NoPathbPeer;
 }
@@ -19650,6 +19794,7 @@ const char* status_word(pb::TemplateStatus s) {
         case pb::TemplateStatus::ForkFuse: return "fork-fuse";
         case pb::TemplateStatus::Defer: return "defer";
         case pb::TemplateStatus::NoTemplate: return "no-template";
+        case pb::TemplateStatus::WaitingForChain: return "waiting-for-chain";
     }
     return "?";
 }
@@ -23218,6 +23363,7 @@ void hp_firstround() {
     const bool sent = rj.stats().tip_header_requests.load() == tips0 + 1 && rj.header_waiting(w.id(j.node, b.node)) == 0;
     const bool open2 = h[j.node].first_round_open();
     const pb::TemplateStatus s2 = h[j.node].make_template(h.now).status;
+    const bool gate2 = h[j.node].gate_held();
     w.edit = nullptr;
     rj.receive(w.id(j.node, a.node), held);
     w.run();
@@ -23231,7 +23377,8 @@ void hp_firstround() {
                 open1 ? 1 : 0, open2 ? 1 : 0, static_cast<int>(s2), open3 ? 1 : 0,
                 (unsigned long long)h[j.node].tree().best().pos, (unsigned long long)h[a.node].tree().best().pos);
     check(ok && !held.empty() && open1 && sent, "hp_firstround: the first round open with C in flight; T to B answered");
-    check(open2 && s2 == pb::TemplateStatus::CatchingUp, "hp_firstround: T's reply leaves the first round open (templates held)");
+    check(open2 && gate2 && s2 == pb::TemplateStatus::WaitingForChain,
+          "hp_firstround: T's reply leaves the first round open (the gate held, no template at the first position)");
     check(!open3 && h[j.node].tree().best().id == h[a.node].tree().best().id, "hp_firstround: C's reply ends it; J at A's tip");
 }
 
@@ -24746,6 +24893,7 @@ int main(int argc, char** argv) {
                                 {"revnotcarrier", revnotcarrier, 0},
                                 {"statustime", statustime, 0},
                                 {"statusroots", statusroots, 0},
+                                {"launchwait", launchwait, 0},
                                 {"caughtmark", caughtmark, 0},
                                 {"catchkeep", catchkeep, 0},
                                 {"catchlight", catchlight, 0},
