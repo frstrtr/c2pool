@@ -938,6 +938,41 @@ if (BUILD_TESTING AND GTest_FOUND AND NOT MSVC)
     gtest_add_tests(ltc_mweb_zkp_kat "" AUTO)
 endif()
 
+# The advisory libmw check of MWEB block copies (#2137): the advisor
+# (../coin/mweb_advisor.hpp) and its helper process (../mweb_check), end to
+# end. Built where the helper is (Linux, glibc 2.34+); listed in build.yml
+# with c2pool-ltc-mweb-check.
+#   ltc_mweb_check_test_helper: a stand-in helper for each way a helper can
+#     fail; it links the production first statements and no libmw.
+#   ltc_mweb_advisor_kat: mweb_advisor_kat_test.cpp, the real helper on
+#     mainnet MWEB blocks and the test helper's kinds.
+#   LtcMwebNoLibmwInNode: c2pool-ltc defines no libmw facade symbol and no
+#     zkp symbol, and needs no such library.
+if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT)
+    add_executable(ltc_mweb_check_test_helper mweb_check_test_helper.cpp)
+    target_link_libraries(ltc_mweb_check_test_helper PRIVATE ltc_mweb_check_prologue)
+    ltc_mweb_check_drop_forced_include(ltc_mweb_check_test_helper)
+
+    add_executable(ltc_mweb_advisor_kat mweb_advisor_kat_test.cpp)
+    target_link_libraries(ltc_mweb_advisor_kat PRIVATE
+        GTest::gtest_main GTest::gtest
+        core ltc
+        c2pool_payout c2pool_merged_mining c2pool_hashrate c2pool_storage ltc_coin pool)
+    add_dependencies(ltc_mweb_advisor_kat c2pool-ltc-mweb-check ltc_mweb_check_test_helper)
+    target_compile_definitions(ltc_mweb_advisor_kat PRIVATE
+        LTC_MWEB_CHECK_BIN="$<TARGET_FILE:c2pool-ltc-mweb-check>"
+        LTC_MWEB_CHECK_TEST_HELPER="$<TARGET_FILE:ltc_mweb_check_test_helper>"
+        LTC_MAIN_LTC_CPP="${CMAKE_SOURCE_DIR}/src/c2pool/main_ltc.cpp")
+    gtest_add_tests(ltc_mweb_advisor_kat "" AUTO)
+
+    add_test(NAME LtcMwebNoLibmwInNode
+             COMMAND ${CMAKE_COMMAND}
+                 -DNM=${CMAKE_NM} -DREADELF=${CMAKE_READELF}
+                 -DBIN=$<TARGET_FILE:c2pool-ltc>
+                 -DFACADE=${CMAKE_SOURCE_DIR}/src/impl/ltc/mweb_native/facade.symbols
+                 -P ${CMAKE_SOURCE_DIR}/src/impl/ltc/mweb_check/check_no_libmw.cmake)
+endif()
+
 # ─────────────────────────────────────────────────────────────────────────────
 # ci-allowlist-exempt: ltc_embedded_bootstrap_gate  -- LIVE network gate; built +
 # run ONLY by .github/workflows/ltc-embedded-bootstrap-live-gate.yml (real DNS +

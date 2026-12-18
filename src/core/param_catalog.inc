@@ -709,6 +709,9 @@ C2P_PARAM("embedded.template_tx_check", Embedded, ENUM_STR, RESTART, C_LTC, LIT,
 C2P_PARAM("embedded.ltc_mweb_ext", Embedded, ENUM_STR, RESTART, C_LTC, LIT, "none", ENUM_MEMBER, "LTC MWEB extension source: none (empty body, daemonless) or litecoind (the local litecoind's, checked against c2pool's MWEB state; needs the LTC RPC settings)")
   C2P_ALIAS("embedded.ltc_mweb_ext", BIN_LTC, "--ltc-mweb-ext", VALUE)
 
+C2P_PARAM("embedded.ltc_mweb_check_bin", Embedded, PATH, RESTART, C_LTC, LIT, "", NONE, "the MWEB check helper: advisory libmw verdict on copies of MWEB blocks (default c2pool-ltc-mweb-check beside this binary; missing = the check is off)")
+  C2P_ALIAS("embedded.ltc_mweb_check_bin", BIN_LTC, "--ltc-mweb-check-bin", VALUE)
+
 C2P_PARAM("embedded.anchor", Embedded, STRING, RESTART, C_BCH, LIT, "", NONE, "BCH anchor H:HASH")
   C2P_ALIAS("embedded.anchor", BIN_BCH, "--anchor", VALUE)
 
