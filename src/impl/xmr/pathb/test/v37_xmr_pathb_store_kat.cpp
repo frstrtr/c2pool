@@ -49,6 +49,12 @@
 //  (11) K_PSIDE: a torn row (truncated, or under another id's key) moved
 //       aside with its bytes, never a load failure; a corrupted table file of
 //       K_PSIDE rows: a load failure, the store moved aside (8b);
+//  (13) a store whose chain went past the activation position of a vote the
+//       node's table lists, without activating (built by a release without the
+//       attempt): Passed at the tip, nothing written; it loads under the table
+//       it was built with, with its tip below that position, and once S shows
+//       that window no more; inside q0 .. tip the replayed S differs: Phase2
+//       there;
 //  (12) the restart's P-37 floor f (max(b0, H(max(L - J - J_0, first_pos)) -
 //       2 x (F + Fresh) + 1)): the store loads the placements of the bins >= f
 //       from s2 (the first position above the root with H >= f - Fresh) and
@@ -113,18 +119,27 @@ struct Reloaded {
     pb::LoadResult r;
 };
 
-Reloaded reload(const KatNet& net, MemoryKv& kv, std::uint64_t J) {
+// The store loaded under rp and T.
+Reloaded reload_under(const KatNet& net, MemoryKv& kv, std::uint64_t J, const pb::RatchetParams& rp, const pb::EpochTable& T) {
     Reloaded out;
-    KatNode probe(net, J);
-    out.r = pb::pathb_load(kv, net.pool_id, net.rules_g, inputs(probe, J));
+    pb::LoadInputs in;
+    in.rp = rp;
+    in.T = T;
+    in.journal_depth = J;
+    out.r = pb::pathb_load(kv, net.pool_id, net.rules_g, in);
     if (out.r.fault != pb::StoreFault::None || !out.r.state) return out;
-    out.n.emplace(net, J);
+    out.n.emplace(net, J, rp, T);
     out.n->tree = std::move(out.r.state->tree);
     out.n->store = std::move(out.r.state->store);
     out.n->ar = std::move(out.r.state->ar);
     out.n->bodies = std::move(out.r.state->bodies);
     out.n->spy();
     return out;
+}
+
+// The store loaded under the ruled parameters and the net's table (no attempt).
+Reloaded reload(const KatNet& net, MemoryKv& kv, std::uint64_t J) {
+    return reload_under(net, kv, J, pb::kRuledRatchetParams, kat_table(net));
 }
 
 const char* fault_name(pb::StoreFault f) {
@@ -144,6 +159,7 @@ const char* fault_name(pb::StoreFault f) {
         case pb::StoreFault::Poisoned: return "Poisoned";
         case pb::StoreFault::Work: return "Work";
         case pb::StoreFault::State: return "State";
+        case pb::StoreFault::Passed: return "Passed";
     }
     return "?";
 }
@@ -506,18 +522,21 @@ void faults() {
         check(reload(net, kv3, 64).r.fault == pb::StoreFault::Records, "(5) a broken parent link: Records");
     }
     // a stored S at q0 - 1 that is not takeable, a constructed S (no node takes one at join adoption or store load): a
-    // level above 1 alone, or y2 != 0 alone; the state is refused and the load fails at that position (the joiner path)
+    // kept level above 1 alone, a remembered level above 1 alone, or y2 != 0 alone; the state is refused and the load
+    // fails at that position (the joiner path)
     {
         MemoryKv kv0 = sn.kv;
         const Reloaded clean = reload(net, kv0, 64);
         const std::uint64_t x = clean.r.state ? clean.r.state->q0 - 1 : 0;
-        for (const bool level : {true, false}) {
+        for (const char* what : {"a level above 1", "a remembered level above 1", "y2 != 0"}) {
             MemoryKv kv = sn.kv;
             pb::CarrierRecord c = *pb::decode_pcarrier(kv.data[pb::store_keys::pcarrier(0, x)]);
             pb::RatchetState s = pb::decode_ratchet_state(*c.state);
             const bool before = s.y2.is_zero() && !s.all.is_zero();
-            if (level)
+            if (std::string(what) == "a level above 1")
                 s.levels.back() = pb::kLevelNextButOne;
+            else if (std::string(what) == "a remembered level above 1")
+                s.remembered.back() = pb::kLevelNextButOne;
             else
                 s.y2 = s.all;
             c.state = pb::encode_ratchet_state(s);
@@ -525,7 +544,7 @@ void faults() {
             const Reloaded r = reload(net, kv, 64);
             check(clean.r.fault == pb::StoreFault::None && x > 0 && before && r.r.fault == pb::StoreFault::State && r.r.at == x
                           && !r.n,
-                  std::string("a stored S at q0 - 1 with ") + (level ? "a level above 1" : "y2 != 0")
+                  std::string("a stored S at q0 - 1 with ") + what
                           + ": the state is refused, the load fails at that position: " + why(r.r));
         }
     }
@@ -1022,22 +1041,115 @@ void pruned() {
                           && r.n->tree.genesis().pos == root && r.n->ar.rows().size() == 1 && r.n->ar.joiner_p0() == 2301,
                   "(10) the pruned joined store: the live window and roots, S at the tip, AR = the joiner seed below the root");
         }
-        // its root's S not takeable, a constructed S (no node takes one at join adoption or store load) with a level
-        // above 1: the state is refused and the load fails at the root (phase 1 starts above root + 1: no fold reads it)
-        {
+        // its root's S not takeable, a constructed S (no node takes one at join adoption or store load) with a kept or a
+        // remembered level above 1: the state is refused and the load fails at the root (phase 1 starts above root + 1:
+        // no fold reads it)
+        for (const bool remembered : {false, true}) {
             MemoryKv k2 = kv;
             const pb::StoreHead hk = *pb::decode_phead(*k2.get(pb::store_keys::phead(0)));
             pb::CarrierRecord c = *pb::decode_pcarrier(k2.data[pb::store_keys::pcarrier(0, hk.root_pos)]);
             pb::RatchetState s = pb::decode_ratchet_state(*c.state);
-            s.levels.back() = pb::kLevelNextButOne;
+            if (remembered)
+                s.remembered.front() = pb::kLevelNextButOne;
+            else
+                s.levels.back() = pb::kLevelNextButOne;
             c.state = pb::encode_ratchet_state(s);
             k2.data[pb::store_keys::pcarrier(0, hk.root_pos)] = pb::encode_pcarrier(c);
             const Reloaded rr = reload(net, k2, 64);
             check(r.r.state && r.r.state->phase1_from > hk.root_pos + 1 && hk.root_pos == root
                           && rr.r.fault == pb::StoreFault::State && rr.r.at == hk.root_pos && !rr.n,
-                  "a pruned joined store whose root S has a level above 1: the state is refused, the load fails at the "
-                  "root: " + why(rr.r));
+                  std::string("a pruned joined store whose root S has a ") + (remembered ? "remembered " : "")
+                          + "level above 1: the state is refused, the load fails at the root: " + why(rr.r));
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// (13) a passed vote: L 5, GRACE 20, TIMEOUT 130 (W_R 4, N_W 26). A node of a release without the attempt writes its
+// store; its carriers' ballots name epoch 1 in window 0, so the attempt's activation position is 24, and S shows
+// window 0 at every x below 31 x 5 = 155. J 64: q0 = tip - 63.
+// ---------------------------------------------------------------------------
+// One more carrier on n's best tip, its ballot naming `epoch`.
+pb::CarrierBodyV3 vote_carrier(KatNode& n, std::uint16_t epoch) {
+    const pb::CarrierNode& best = n.tree.best();
+    const std::uint64_t x = best.pos + 1;
+    pb::CarrierBodyV3 c = scaffold_carrier(n, best.id, h_pos(x), 0xB1, x, 1, {});
+    c.own.side.ballot = pb::make_ballot(epoch, false);
+    return c;
+}
+
+void passed_vote() {
+    const KatNet net;
+    const pb::RatchetParams rp{5, 20, 130};
+    const pb::Hash32 r1 = seq32(0xA1);
+    const pb::EpochTable none = kat_table(net);
+    pb::EpochTable with = none;
+    with.compiled.push_back(pb::CompiledEpoch{1, r1, std::nullopt});
+    with.attempts.push_back(pb::Deployment{1, r1, pb::kKindVote, 0, 130, 0});
+    const std::uint64_t h_act = pb::window_h_act(rp, 0);
+    KatStoreNode sn(net, 64);
+    sn.n.RP = rp;
+    sn.n.tree = pb::CarrierTree(pb::kRuledLaneParams, net.pool_id, kLaneB0, none, {}, rp, net.rules_g);
+    std::map<std::uint64_t, MemoryKv> at_tip;  // the store with its tip at each position below
+    for (std::uint64_t x = 1; x <= 160; ++x) {
+        if (sn.place(vote_carrier(sn.n, x < rp.window ? 1 : 0)).outcome != pb::WriteOutcome::Extended) {
+            check(false, "(13) carrier not placed at " + std::to_string(x));
+            return;
+        }
+        for (const std::uint64_t t : {20, 80, 100, 153, 154, 160})
+            if (t == x) at_tip.emplace(x, sn.kv);
+    }
+    check(h_act == 24 && sn.n.ar.rows().empty() && sn.n.tree.best().rs.epoch_cur == 0 && !sn.poisoned,
+          "(13) the store's chain went past position 24 without activating");
+    // past it, the position restored and not placed again (q0 37): the new fault, nothing written; a lane record beyond
+    // leaf_count, which a load that passes deletes, stays
+    {
+        MemoryKv kv = at_tip.at(100);
+        const pb::BmmrHead bh = *pb::decode_bmmr(kv.data[pb::lane_keys::bmmr(0)]);
+        const std::string stale = pb::lane_keys::blhash(0, bh.leaf_count + 3);
+        kv.data[stale] = pb::encode_blhash(seq32(0x5A));
+        const pb::LaneKv before = kv.data;
+        const std::uint64_t commits = kv.commits;
+        const Reloaded r = reload_under(net, kv, 64, rp, with);
+        check(r.r.fault == pb::StoreFault::Passed && r.r.at == 100 && !r.n && kv.data == before && kv.commits == commits,
+              "(13) load_passed_fault: the tip past the activation position of the table's vote, which no replayed position "
+              "reaches: Passed at the tip, the store unchanged: " + why(r.r));
+        const Reloaded o = reload_under(net, kv, 64, rp, none);
+        // at 101 the newest completed window is 19: window 0 is 20 back
+        check(o.r.fault == pb::StoreFault::None && o.r.state && o.r.state->q0 == 37 && o.n && kv.data.count(stale) == 0
+                      && o.n->tree.best().pos == 100 && o.n->tree.best().rs.remembered[30 - 20] == pb::kLevelNext,
+              "(13) load_same_table: the same store loads under the table it was built with: " + why(o.r));
+    }
+    // the tip below the position: it loads, and the node activates there
+    {
+        MemoryKv kv = at_tip.at(20);
+        Reloaded r = reload_under(net, kv, 64, rp, with);
+        bool placed = r.r.fault == pb::StoreFault::None && r.n.has_value();
+        while (placed && r.n->tree.best().pos < h_act)
+            placed = place_direct(*r.n, vote_carrier(*r.n, 0)).outcome == pb::WriteOutcome::Extended;
+        check(placed && r.n->ar.rows().size() == 1 && r.n->ar.rows()[0] == pb::ActivationRow{1, h_act, r1}
+                      && r.n->tree.best().rs.epoch_cur == 1 && r.n->tree.best().rs.rules_cur == r1,
+              "(13) load_before_position: the tip below the activation position: the store loads under the new table and "
+              "the node activates at that position: " + why(r.r));
+    }
+    // the position inside q0 .. tip (q0 17): the replayed S differs there
+    {
+        MemoryKv kv = at_tip.at(80);
+        const Reloaded r = reload_under(net, kv, 64, rp, with);
+        check(r.r.fault == pb::StoreFault::Phase2 && r.r.at == h_act && r.r.check == 8 && !r.n,
+              "(13) load_inside_replace: the activation position replayed: the state compare fails there: " + why(r.r));
+    }
+    // the last tip whose S shows window 0 at tip + 1 is 153; from 154 on the store loads under the new table
+    {
+        MemoryKv k153 = at_tip.at(153), k154 = at_tip.at(154), k160 = at_tip.at(160);
+        const Reloaded r153 = reload_under(net, k153, 64, rp, with), r154 = reload_under(net, k154, 64, rp, with),
+                       r160 = reload_under(net, k160, 64, rp, with);
+        check(r153.r.fault == pb::StoreFault::Passed && r153.r.at == 153,
+              "(13) load_after_forgotten: the window the oldest remembered one: Passed: " + why(r153.r));
+        check(r154.n && r160.n && r160.n->tree.best().rs == sn.n.tree.best().rs && r160.n->ar.rows().empty()
+                      && pb::h_hold(rp, r160.n->tree.best().rs, 161, with) == pb::kNoHold,
+              "(13) load_after_forgotten: no level-1 window of the range in S: the store loads under the new table, no "
+              "hold: " + why(r154.r) + ", " + why(r160.r));
     }
 }
 
@@ -2121,6 +2233,7 @@ int main(int argc, char** argv) {
     run("archive", archive);
     run("archivecorrupt", archive_corrupt);
     run("pruned", pruned);
+    run("passedvote", passed_vote);
     run("sidetorn", side_torn);
     run("sidecorrupt", side_corrupt);
     run("ebclosure", eb::closure_below_root);

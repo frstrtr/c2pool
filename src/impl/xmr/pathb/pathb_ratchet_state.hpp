@@ -7,13 +7,14 @@
 // src/impl/xmr/pathb/pathb_ratchet_state.hpp
 // Path B ratchet state S and the receipts_root fold (K30).
 //
-//   S (134 B, little-endian):
+//   S (160 B, little-endian):
 //     off   0  u16   epoch_cur
 //     off   2  32    rules_cur
 //     off  34  U256  all
 //     off  66  U256  y1
 //     off  98  U256  y2
 //     off 130  u8[4] level of the last W_R completed grid windows, oldest first
+//     off 134  u8[26] level of the N_W grid windows before them, oldest first
 //   S_x is the state after position x; the carrier at x commits S_{x-1}.
 //   Genesis: epoch_cur 0, rules_cur = the genesis rules digest, the rest 0.
 //
@@ -22,19 +23,21 @@
 //   rs_step(S_{x-1}, x, receipts placed at x, act, act_digest):
 //     (1) act (the activation of the open deployment at its H_act,
 //         pathb_ratchet_activation.hpp act()): epoch_cur += 1,
-//         rules_cur = act_digest, y1 = y2, y2 = 0, every level l -> max(l - 1, 0);
+//         rules_cur = act_digest, y1 = y2, y2 = 0, every level l, kept and
+//         remembered -> max(l - 1, 0);
 //         without act S is unchanged by step (1)
 //     (2) per receipt placed at x (carrier and carried; work 0 when dead):
 //           all += work;  epoch_no(ballot) == epoch_cur + 1: y1 += work;
 //           a ballot naming any other epoch is a no (placed, counted in
 //           all only); y2 counts nothing and stays 0
-//     (3) x = (k + 1) L - 1: append the window level (1 if all > 0 and
-//         4 y1 >= 3 all; else 0; no window stepped by rs_step reaches
-//         level 2), drop the oldest; all = y1 = y2 = 0
+//     (3) x = (k + 1) L - 1: the oldest kept level becomes the newest
+//         remembered one and the oldest remembered one drops; append the
+//         window level (1 if all > 0 and 4 y1 >= 3 all; else 0; no window
+//         stepped by rs_step reaches level 2); all = y1 = y2 = 0
 //   With every ballot 0 only `all` moves and every level is 0.
-//   No node holds a level above 1 or a nonzero y2: rs_step makes neither, and
-//   a state taken at join adoption or store load with one is refused
-//   (ratchet_state_takeable).
+//   No node holds a level above 1 (kept or remembered) or a nonzero y2:
+//   rs_step makes neither, and a state taken at join adoption or store load
+//   with one is refused (ratchet_state_takeable).
 //
 //   rs_root(S)    = sha256d("c2pool-v37-rs1" || S)
 //   receipts_root = sha256d("c2pool-v37-carry" || carried_root || rs_root(S at pos(tip)))
@@ -45,8 +48,9 @@
 //
 //   K30: L = 34,881 positions, GRACE = 120,960 positions, TIMEOUT = 941,760
 //   positions; vote windows N_W = floor(TIMEOUT / L) = 26; kept windows
-//   W_R = floor((GRACE - 1) / L) + 1 = 4; a configuration with W_R > 4 is
-//   refused (ratchet_params_valid).
+//   W_R = floor((GRACE - 1) / L) + 1 = 4; S remembers the N_W windows before
+//   the kept ones; a configuration with W_R > 4 or N_W > 26 is refused
+//   (ratchet_params_valid).
 //
 // Header-only. Not included by any running component.
 // ---------------------------------------------------------------------------
@@ -94,7 +98,8 @@ inline constexpr RatchetParams kRuledRatchetParams{
     /*timeout=*/kTimeoutPositions,
 };
 
-// Lock-in levels S holds.
+// Lock-in levels S keeps: the windows whose activation position can still lie
+// ahead. S also remembers the level of the kVoteWindows windows before them.
 inline constexpr std::size_t kRatchetKeptWindows = 4;
 
 // W_R = floor((GRACE - 1) / L) + 1.
@@ -102,13 +107,14 @@ inline constexpr std::uint64_t ratchet_kept_windows(const RatchetParams& p) noex
     return (p.grace - 1) / p.window + 1;
 }
 
-inline constexpr bool ratchet_params_valid(const RatchetParams& p) noexcept {
-    return p.window > 0 && p.grace > 0 && ratchet_kept_windows(p) <= kRatchetKeptWindows;
-}
-
 // N_W = floor(TIMEOUT / L).
 inline constexpr std::uint64_t ratchet_vote_windows(const RatchetParams& p) noexcept {
     return p.window > 0 ? p.timeout / p.window : 0;
+}
+
+inline constexpr bool ratchet_params_valid(const RatchetParams& p) noexcept {
+    return p.window > 0 && p.grace > 0 && ratchet_kept_windows(p) <= kRatchetKeptWindows
+           && ratchet_vote_windows(p) <= kVoteWindows;
 }
 
 static_assert(ratchet_params_valid(kRuledRatchetParams));
@@ -153,11 +159,12 @@ struct RatchetState {
     RsWork all{};
     RsWork y1{};
     RsWork y2{};
-    std::array<std::uint8_t, kRatchetKeptWindows> levels{};  // oldest first
+    std::array<std::uint8_t, kRatchetKeptWindows> levels{};  // the kept windows, oldest first
+    std::array<std::uint8_t, kVoteWindows> remembered{};     // the windows before the kept ones, oldest first
 
     friend bool operator==(const RatchetState& a, const RatchetState& b) {
         return a.epoch_cur == b.epoch_cur && a.rules_cur == b.rules_cur && a.all == b.all && a.y1 == b.y1
-               && a.y2 == b.y2 && a.levels == b.levels;
+               && a.y2 == b.y2 && a.levels == b.levels && a.remembered == b.remembered;
     }
 };
 
@@ -171,7 +178,8 @@ inline constexpr std::size_t kAllOff = kRulesCurOff + kHashBytes;
 inline constexpr std::size_t kY1Off = kAllOff + kWorkBytes;
 inline constexpr std::size_t kY2Off = kY1Off + kWorkBytes;
 inline constexpr std::size_t kLevelsOff = kY2Off + kWorkBytes;
-inline constexpr std::size_t kSize = kLevelsOff + kRatchetKeptWindows;
+inline constexpr std::size_t kRememberedOff = kLevelsOff + kRatchetKeptWindows;
+inline constexpr std::size_t kSize = kRememberedOff + kVoteWindows;
 }  // namespace rs_layout
 
 using RatchetStateBytes = std::array<std::uint8_t, rs_layout::kSize>;
@@ -193,10 +201,11 @@ inline RatchetStateBytes encode_ratchet_state(const RatchetState& s) noexcept {
             for (std::size_t i = 0; i < rs_layout::kLimbBytes; ++i)
                 out[o++] = static_cast<std::uint8_t>(limb >> (CHAR_BIT * i));
     for (std::uint8_t l : s.levels) out[o++] = l;
+    for (std::uint8_t l : s.remembered) out[o++] = l;
     return out;
 }
 
-// The inverse of encode_ratchet_state: every 134-byte string decodes, and
+// The inverse of encode_ratchet_state: every 160-byte string decodes, and
 // encode_ratchet_state(decode_ratchet_state(b)) == b.
 inline RatchetState decode_ratchet_state(const RatchetStateBytes& b) noexcept {
     RatchetState s;
@@ -210,14 +219,18 @@ inline RatchetState decode_ratchet_state(const RatchetStateBytes& b) noexcept {
             for (std::size_t i = 0; i < rs_layout::kLimbBytes; ++i) limb |= std::uint64_t{b[o++]} << (CHAR_BIT * i);
         }
     for (std::uint8_t& l : s.levels) l = b[o++];
+    for (std::uint8_t& l : s.remembered) l = b[o++];
     return s;
 }
 
 // A state a node takes from a peer or from its own store (join adoption,
-// store load): no level above kLevelNext and y2 zero, as every state rs_step
-// steps from genesis. A state that fails it is refused, never stepped.
+// store load): no level, kept or remembered, above kLevelNext and y2 zero, as
+// every state rs_step steps from genesis. A state that fails it is refused,
+// never stepped.
 inline bool ratchet_state_takeable(const RatchetState& s) noexcept {
     for (std::uint8_t l : s.levels)
+        if (l > kLevelNext) return false;
+    for (std::uint8_t l : s.remembered)
         if (l > kLevelNext) return false;
     return s.y2.is_zero();
 }
@@ -257,6 +270,8 @@ inline RatchetState rs_step(const RatchetParams& p, const RatchetState& prev, st
     }
     if (ratchet_window_end(p, x)) {
         const std::uint8_t level = window_level(s);
+        for (std::size_t i = 0; i + 1 < s.remembered.size(); ++i) s.remembered[i] = s.remembered[i + 1];
+        s.remembered.back() = s.levels.front();
         for (std::size_t i = 0; i + 1 < s.levels.size(); ++i) s.levels[i] = s.levels[i + 1];
         s.levels.back() = level;
         s.all = s.y1 = s.y2 = RsWork{};
@@ -277,6 +292,7 @@ inline RatchetState rs_step(const RatchetParams& p, const RatchetState& prev, st
     s.y1 = s.y2;
     s.y2 = RsWork{};
     for (std::uint8_t& l : s.levels) l = l > kLevelNone ? static_cast<std::uint8_t>(l - 1) : kLevelNone;
+    for (std::uint8_t& l : s.remembered) l = l > kLevelNone ? static_cast<std::uint8_t>(l - 1) : kLevelNone;
     return rs_step(p, s, x, placed);
 }
 

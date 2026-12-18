@@ -7,7 +7,7 @@
 // v37_xmr_pathb_bucket_wire_kat (pathb_bucket_wire.hpp; ruling 31 P-7; E-8,
 // E-9; C25, C27, C43):
 //   codec   FC_GETBUCKETS 54 B and FC_BUCKETS round trips; the not-served
-//           frame (187 B); every byte refusal; S (134 B) decode; P-14 / P-39 /
+//           frame (213 B); every byte refusal; S (160 B) decode; P-14 / P-39 /
 //           P-41 / P-42 defaults.
 //   honest  the dense FR-B1 chain served from the bin store at `at` = c4
 //           (H = b0 + 99) and verified against c4's header: leaf_count(tip(at))
@@ -129,6 +129,8 @@ pb::RatchetState s_at() {
     pb::RatchetState s = pb::genesis_ratchet_state(pb::kGenesisRulesDigestMainnet);
     s.all = pb::RsWork(36360);
     s.levels = {0, 1, 0, 2};
+    s.remembered.front() = pb::kLevelNext;
+    s.remembered.back() = pb::kLevelNext;
     return s;
 }
 const pb::RatchetStateBytes kS = pb::encode_ratchet_state(s_at());
@@ -318,16 +320,16 @@ void codec_vectors() {
     check(f[0] == 0x55 && f[1] == 1 && r.leaf_count == 3 && r.peaks.size() == 2 && r.refs.size() == 1 &&
                   r.entries.size() == 3 && r.s_parent == kS,
           "FC_BUCKETS fields: leaf_count 3, 2 peaks, 1 reference, 3 entries, S");
-    // offsets: n_peaks at 46; peaks 47..110; S 111..244; n_refs 245; first reference 249
-    check(f[46] == 2 && f[245] == 1 && f[249] == pb::kPayeeKindXmrStd && f[250] == 64,
-          "FC_BUCKETS offsets: n_peaks 46, n_refs 245, reference kind / len 249 / 250");
-    const std::size_t expect = 187 + 2 * 32 + 66 + 3 * 107 + 2 * 160 + (1 + 1 + 0) * 32;
-    check(f.size() == expect, "FC_BUCKETS size = 187 + peaks + references + entries (" + std::to_string(f.size()) + ")");
+    // offsets: n_peaks at 46; peaks 47..110; S 111..270; n_refs 271; first reference 275
+    check(f[46] == 2 && f[271] == 1 && f[275] == pb::kPayeeKindXmrStd && f[276] == 64,
+          "FC_BUCKETS offsets: n_peaks 46, n_refs 271, reference kind / len 275 / 276");
+    const std::size_t expect = 213 + 2 * 32 + 66 + 3 * 107 + 2 * 160 + (1 + 1 + 0) * 32;
+    check(f.size() == expect, "FC_BUCKETS size = 213 + peaks + references + entries (" + std::to_string(f.size()) + ")");
     const std::vector<std::uint8_t> ns = pb::encode_buckets_not_served(kChain, req.at);
     const pb::BucketsReply nsr = dec(ns);
-    check(ns.size() == 187 && nsr.leaf_count == 0 && nsr.peaks.empty() && nsr.entries.empty() && nsr.refs.empty() &&
+    check(ns.size() == 213 && nsr.leaf_count == 0 && nsr.peaks.empty() && nsr.entries.empty() && nsr.refs.empty() &&
                   nsr.s_parent == pb::RatchetStateBytes{},
-          "not served: 187 B, leaf_count 0, no peaks, S zero, no references, n 0");
+          "not served: 213 B, leaf_count 0, no peaks, S zero (160 B), no references, n 0");
 
     pb::BucketsFrameView v;
     const auto derr = [&](std::vector<std::uint8_t> b, std::uint32_t chain = kChain) {
@@ -345,17 +347,17 @@ void codec_vectors() {
     check(derr(b) == pb::BucketsWireError::Truncated, "FC_BUCKETS one byte short refused");
     b = f, b.push_back(0);
     check(derr(b) == pb::BucketsWireError::Trailing, "FC_BUCKETS a trailing byte refused");
-    b = f, b[249] = 0x11;
+    b = f, b[275] = 0x11;
     check(derr(b) == pb::BucketsWireError::RefKind, "FC_BUCKETS reference kind other than XMR_STD refused");
-    b = f, b[250] = 63;
+    b = f, b[276] = 63;
     check(derr(b) == pb::BucketsWireError::RefLength, "FC_BUCKETS reference len 63 refused");
-    // the not-served frame cut after n_refs = 2^32 - 1 (n_refs at 181)
-    b.assign(ns.begin(), ns.begin() + 185);
-    b[181] = b[182] = b[183] = b[184] = 0xff;
+    // the not-served frame cut after n_refs = 2^32 - 1 (n_refs at 207)
+    b.assign(ns.begin(), ns.begin() + 211);
+    b[207] = b[208] = b[209] = b[210] = 0xff;
     check(derr(b) == pb::BucketsWireError::Truncated && v.refs.empty(),
           "FC_BUCKETS n_refs 2^32 - 1 with no bytes after it: refused as truncated, nothing allocated");
     // the first entry's n_rows (after the reference table and u16 n)
-    const std::size_t e0 = 249 + 66 + 2;
+    const std::size_t e0 = 275 + 66 + 2;
     b = f, b[e0 + 96 + 8] = 0xff, b[e0 + 96 + 9] = 0xff;
     check(derr(b) == pb::BucketsWireError::Truncated, "FC_BUCKETS entry n_rows 65535 refused as truncated");
 
@@ -366,11 +368,11 @@ void codec_vectors() {
               "the K16 author reference is an XmrKeyRef with the identity of record (mainnet author 0bf5439f...)");
     }
 
-    // the 134-byte ratchet state
-    std::array<std::uint8_t, 134> sb{};
+    // the 160-byte ratchet state
+    std::array<std::uint8_t, 160> sb{};
     for (std::size_t i = 0; i < sb.size(); ++i) sb[i] = static_cast<std::uint8_t>(i * 7 + 3);
     check(pb::encode_ratchet_state(pb::decode_ratchet_state(sb)) == sb && pb::decode_ratchet_state(kS) == s_at(),
-          "S (134 B): decode inverts encode");
+          "S (160 B): decode inverts encode");
 
     // policy defaults
     check(pb::transport_ceiling(16, pb::zone(16)) == std::optional<std::uint64_t>(600093) &&
@@ -428,14 +430,35 @@ void honest_vectors() {
         check(to.verdict == pb::BucketsFrameVerdict::Accepted && to.strike == 0 && !tr.pending
                       && tr.adopted == std::optional<pb::RatchetState>(tw) && tr.struck.empty(),
               "the reply over a state with no level above 1 and y2 zero: S folds with at's receipts_root and is adopted");
+        check(tr.adopted && tr.adopted->remembered == s_at().remembered && tr.adopted->remembered.front() == pb::kLevelNext
+                      && tr.adopted->remembered.back() == pb::kLevelNext,
+              "remembered_fold: the adopted S holds the server's remembered levels");
     }
-    // a folding S with one level above 1 alone, or with y2 != 0 alone: the state is refused; the server is not struck
-    // and stays a peer (its bins are kept)
-    for (const bool level : {true, false}) {
+    // the same reply over an S whose newest remembered level alone differs: it does not fold, struck once
+    {
+        pb::RatchetState other = s_at();
+        other.levels.back() = pb::kLevelNext;
+        pb::BucketsAnchor ta = anchor_of(a.s, at, true);
+        ta.receipts_root = pb::carrier_receipts_root_over(kCarried, other);
+        other.remembered.back() = pb::kLevelNone;
+        const std::vector<std::uint8_t> tf = pb::serve_buckets(a.s, req, pb::encode_ratchet_state(other), kFrame, kNoServeCap).at(0);
+        pb::BucketsAssembly ts(req, kB0, F, kFrame);
+        const pb::FrameOutcome to = ts.add_frame(kServerA, tf, anchor_of(a.s, at));
+        const pb::SResolution tr = ts.resolve_s(ta);
+        check(to.verdict == pb::BucketsFrameVerdict::Accepted && to.strike == 0 && !tr.pending && !tr.adopted
+                      && tr.struck == std::vector<std::uint64_t>{kServerA},
+              "remembered_fold: S with one remembered level changed does not fold with at's receipts_root: struck once, "
+              "not adopted");
+    }
+    // a folding S with one kept level above 1 alone, with one remembered level above 1 alone, or with y2 != 0 alone:
+    // the state is refused; the server is not struck and stays a peer (its bins are kept)
+    for (const char* what : {"a level above 1", "a remembered level above 1", "y2 != 0"}) {
         pb::RatchetState t = s_at();
         t.levels.back() = pb::kLevelNext;
-        if (level)
+        if (std::string(what) == "a level above 1")
             t.levels.front() = pb::kLevelNextButOne;
+        else if (std::string(what) == "a remembered level above 1")
+            t.remembered.front() = pb::kLevelNextButOne;
         else
             t.y2 = t.all;
         pb::BucketsAnchor ta = anchor_of(a.s, at, true);
@@ -446,7 +469,7 @@ void honest_vectors() {
         const pb::SResolution tr = ts.resolve_s(ta);
         check(to.verdict == pb::BucketsFrameVerdict::Accepted && to.strike == 0 && !tr.pending && !tr.adopted
                       && tr.struck.empty() && !ts.s_pending() && ts.complete() && ts.bins().size() == 3,
-              std::string("a folding S with ") + (level ? "a level above 1" : "y2 != 0")
+              std::string("a folding S with ") + what
                       + ": the state is refused; the server is not struck and stays a peer");
     }
 
@@ -780,7 +803,7 @@ void receiver_vectors() {
     // every frame within the buffer; the reply complete for every buffer from the smallest that holds one row
     {
         bool all = true;
-        const std::uint64_t smallest = 187 + 32 + 107 + 32 + 160 + 2 * 66;
+        const std::uint64_t smallest = 213 + 32 + 107 + 32 + 160 + 2 * 66;
         for (std::uint64_t lim : {smallest, smallest + 1, std::uint64_t{700}, std::uint64_t{1000},
                                   std::uint64_t{1500}, std::uint64_t{2500}, kFrame}) {
             const std::vector<std::vector<std::uint8_t>> ps = pb::serve_buckets(c.s, rq, kS, lim, kNoServeCap);
@@ -792,7 +815,7 @@ void receiver_vectors() {
             all = all && as.complete();
         }
         const std::vector<std::vector<std::uint8_t>> tiny = pb::serve_buckets(c.s, rq, kS, smallest - 1, kNoServeCap);
-        check(all && tiny.size() == 1 && tiny[0].size() == 187, "every frame within the buffer at 7 buffers; below "
+        check(all && tiny.size() == 1 && tiny[0].size() == 213, "every frame within the buffer at 7 buffers; below "
                                                                  "the smallest the server answers n = 0");
     }
 }

@@ -107,6 +107,10 @@
 //                at P-53; J reaches the tip in 60 s;
 //   catchfull    a full deferred store: at least the first missing body per
 //                page; J reaches the tip in 60 s;
+//   latestart    an empty-store node whose one peer serves a chain past the
+//                activation position of the node's own passed vote: it steps
+//                from position 0, refuses the peer's carrier there, and its
+//                catch-up toward that peer stays open; one strike an arrival;
 //   hp_stale     one FC_GETHEADERS in flight per peer until a frame of its
 //                reply arrives: an arrived reply is not retired at P-53; a
 //                retired request takes no new one, its reply DROPs; the relay;
@@ -3317,9 +3321,11 @@ void prune_young() {
     const pb::PathbNode::PruneReport rf = h.nodes.back()->prune(h.now);
     check(!rf.floors_set && !rf.written, "prune young: after a load failure no floors are computed (floors_set 0)");
     // a store whose S at q0 - 1 is not takeable, a constructed S (no node takes one at join adoption or store load)
-    // with a level above 1: the load fails there; the node started as after any load failure takes the joiner path
-    // (position 0 in memory, resting on claims, no template, the failed store kept; a restart fails the same way)
-    {
+    // with a kept or a remembered level above 1: the load fails there; the node started as after any load failure takes
+    // the joiner path (position 0 in memory, resting on claims, no template, the failed store kept; a restart fails the
+    // same way), and its HELLO is the one of a node at position 0 (the pool id and the genesis trailer)
+    const pb::PathbHello fresh = h[h.add(kat_table(c.net))].our_hello(1, 0);
+    for (const bool remembered : {false, true}) {
         pb::LoadInputs in;
         in.T = kat_table(c.net);
         in.journal_depth = kPruneJ;
@@ -3330,7 +3336,10 @@ void prune_young() {
         MemoryKv& kv = *h.kvs.back();
         pb::CarrierRecord rec = *pb::decode_pcarrier(kv.data[pb::store_keys::pcarrier(0, x)]);
         pb::RatchetState s = pb::decode_ratchet_state(*rec.state);
-        s.levels.back() = pb::kLevelNextButOne;
+        if (remembered)
+            s.remembered.back() = pb::kLevelNextButOne;
+        else
+            s.levels.back() = pb::kLevelNextButOne;
         rec.state = pb::encode_ratchet_state(s);
         kv.data[pb::store_keys::pcarrier(0, x)] = pb::encode_pcarrier(rec);
         const pb::LoadResult lr = pb::pathb_load(kv, c.net.pool_id, c.net.rules_g, in);
@@ -3339,11 +3348,17 @@ void prune_young() {
                                                           pb::PathbNode::LoadFailed{}));
         const pb::LaneKv failed = kv.data;
         const bool rests = h[j].rests_on_claims() && h[j].make_template(h.now).status == pb::TemplateStatus::RestsOnClaims;
+        const pb::PathbHello hello = h[j].our_hello(1, 0);
         const pb::LoadResult again = pb::pathb_load(kv, c.net.pool_id, c.net.rules_g, in);
         check(clean.fault == pb::StoreFault::None && x > 0 && lr.fault == pb::StoreFault::State && lr.at == x && !lr.state
                       && rests && kv.data == failed && again.fault == lr.fault && again.at == x,
-              "a store whose S at q0 - 1 has a level above 1: the load fails there and the node takes the joiner path "
-              "(resting on claims, no template, the failed store kept; the restart fails the same way)");
+              std::string("a store whose S at q0 - 1 has a ") + (remembered ? "remembered " : "")
+                      + "level above 1: the load fails there and the node takes the joiner path (resting on claims, no "
+                        "template, the failed store kept; the restart fails the same way)");
+        check(hello == fresh && hello.tail.best_tip == c.net.pool_id
+                      && hello.trailer == pb::hello_trailer(pb::kRuledRatchetParams, h[j].tree().genesis().rs, 1, kat_table(c.net)),
+              std::string("hello_after_load_failure: ") + (remembered ? "a remembered" : "a kept")
+                      + " level above 1: the node sends the pool id as its best tip and the genesis trailer");
     }
 }
 
@@ -3949,14 +3964,14 @@ void storestart() {
     };
     // the faults: None and NoHead run as they are; of the others only Phase1 at the tree root reads the named depth
     unsigned run = 0, failed = 0;
-    for (unsigned i = 0; i <= static_cast<unsigned>(StoreFault::Work); ++i) {
+    for (unsigned i = 0; i <= static_cast<unsigned>(StoreFault::Passed); ++i) {
         const StoreFault f = static_cast<StoreFault>(i);
         if (f == StoreFault::Phase1) continue;
         const pb::StoreStartChoice c = choose(f, pb::kPhase1Root, most, asked);
         run += is(c, StoreStart::Run, asked) && (f == StoreFault::None || f == StoreFault::NoHead) ? 1 : 0;
         failed += is(c, StoreStart::Failed, asked) && f != StoreFault::None && f != StoreFault::NoHead ? 1 : 0;
     }
-    check(run == 2 && failed == static_cast<unsigned>(StoreFault::Work) - 2,
+    check(run == 2 && failed == static_cast<unsigned>(StoreFault::Passed) - 2,
           "storestart: None and NoHead run; every other fault but Phase1 is a failed load, whatever depth stands beside it");
     bool others = true;
     for (unsigned n = 0; n <= 5; ++n)
@@ -8553,6 +8568,158 @@ void catchfull() {
     check(ok && held == 4, "catchfull: E at 6, A at 20; J's deferred store full (4 of 4) before the catch-up");
     check(h[j.node].tree().best().id == tip && secs <= 60,
           "catchfull: J reaches the tip within 60 s with a full deferred store (" + std::to_string(secs) + " s)");
+}
+
+// ---------------------------------------------------------------------------
+// latestart: a node of a release whose table lists a vote, started on an empty store, whose one peer serves from
+// position 0 a chain that went past the vote's activation position without activating there. L 5, GRACE 20, TIMEOUT 130:
+// the votes of window 0 set the activation position 24. V (its table lists the vote) builds positions 1 .. 4; A (its
+// table does not) follows them and builds 5 .. 30; J (as V, empty) has a link to A only. J steps from position 0 in its
+// own state: A's carrier at 24 is below the epoch of J's S there. `builds`: J places a carrier of its own within each
+// abandon timeout (V's carriers on the same state, taken as J's own); else its best tip stands still.
+struct LateStart {
+    bool setup = false;
+    bool refused = false;                   // J's tip at 23 of A's chain with A's S there, A's 24 not held, one strike
+    bool activates = false;                 // that S activates at 24; J's activation record is empty
+    std::uint64_t own = 0;                  // the carriers J placed as its own
+    std::vector<pb::ActivationRow> ar;      // J's activation record at the end
+    std::uint16_t epoch = 0;                // epoch_cur at J's tip at the end
+    bool held = false;                      // A's carrier at 24 held by J at the end
+    std::uint64_t asks = 0, arrivals = 0;   // J's asks of A's carrier at 24; its frames that reached J
+    std::uint64_t asks0 = 0;                // the asks of it up to the first strike
+    std::uint64_t strikes = 0, lines = 0;   // J's strikes of A; J's STRIKE lines that name that carrier
+    std::uint64_t rounds = 0, reasks = 0;   // since the first strike: the catch-up's header asks, the parent re-asks
+    std::uint64_t span = 0;                 // the seconds from the first strike to the end
+    std::uint64_t rounds_after = 0;         // the catch-up's header asks after A left
+};
+LateStart late_start(bool builds) {
+    const KatNet net;
+    LateStart out;
+    const pb::RatchetParams rp{5, 20, 130};
+    pb::PathbLaneRules r1 = pb::epoch0_lane_rules(pb::LaneNet::Regtest);
+    r1.coverage = static_cast<std::uint8_t>(r1.coverage + 1);  // epoch 1's list
+    const pb::Hash32 d1 = pb::rules_digest(r1);
+    pb::EpochTable with = table0(net);
+    with.compiled.push_back(pb::CompiledEpoch{1, d1, r1});
+    with.attempts.push_back(pb::Deployment{1, d1, pb::kKindVote, 0, 130, 0});
+    const auto rules = [&rp](pb::PathbNodeConfig& c) { c.rp = rp; };
+    std::map<std::size_t, std::vector<std::string>> lines;
+    g_relay_lines = &lines;
+    Harness h(net);
+    FakeWire w;
+    KatRelay v = kat_relay(h, w, with, true, false, nullptr, rules);
+    KatRelay a = kat_relay(h, w, table0(net), true, false, nullptr, rules);
+    KatRelay j = kat_relay(h, w, with, false, false, nullptr, rules);
+    w.connect(v.node, a.node);
+    w.run();
+    const std::uint64_t y = pb::window_h_act(rp, 0), top = 30;
+    bool ok = y == 24;
+    for (std::uint64_t x = 1; x <= top && ok; ++x) {
+        if (x % 6 == 0) h.tick_monero();
+        ok = mine_on(h, w, x < rp.window ? v.node : a.node, static_cast<std::size_t>(x % 5), 40000 + static_cast<std::uint32_t>(x));
+    }
+    const std::optional<pb::Hash32> at = h[a.node].store().best_at(y), below = h[a.node].store().best_at(y - 1);
+    out.setup = ok && at && below && h[a.node].tree().best().pos == top && h[a.node].ar().rows().empty()
+                && h[v.node].tree().best().id == *below;
+    w.links[v.node]->disconnect(w.id(v.node, a.node));
+    w.run();
+    if (!out.setup) {
+        g_relay_lines = nullptr;
+        return out;
+    }
+    w.edit = [&](FakeWire::Msg& m) {
+        if (m.f.size() <= pb::kFrameHeaderBytes) return;
+        if (m.from == j.node && m.to == a.node && m.f[0] == pb::kOpFcGetCarrier) {
+            pb::GetCarrier q;
+            if (pb::decode_fc_getcarrier(m.f, 0, pb::kRuledLaneParams, q).ok())
+                out.asks += static_cast<std::uint64_t>(std::count(q.ids.begin(), q.ids.end(), *at));
+        }
+        if (m.from == a.node && m.to == j.node && m.f[0] == pb::kOpFcCarrier) {
+            pb::CarrierBodyV3 c;
+            if (pb::decode_carrier_body_v3(m.f.data() + pb::kFrameHeaderBytes, m.f.size() - pb::kFrameHeaderBytes,
+                                           pb::CarrierLimits{1u << 20, pb::kRuledLaneParams.r_max}, c) == pb::WireError::None
+                && pb::receipt_id(c.own) == *at)
+                ++out.arrivals;
+        }
+    };
+    const std::uint64_t pa = w.id(j.node, a.node), timeout = pb::kAbandonTimeoutDefault;
+    w.connect(j.node, a.node);
+    for (int s = 0; s < 60 && j.relay->strikes_of(pa) == 0; ++s) catch_second(h, w, {a.relay.get(), j.relay.get()});
+    {
+        const pb::CarrierNode& b = h[j.node].tree().best();
+        out.refused = j.relay->strikes_of(pa) == pb::strike_tokens(pb::AdmitVerdict::Strike) && b.id == *below
+                      && b.rs == h[a.node].tree().find(*below)->rs && h[j.node].tree().find(*at) == nullptr;
+        out.activates = pb::act(rp, b.rs, y, with) == std::optional<pb::Hash32>(d1) && h[j.node].ar().rows().empty();
+    }
+    out.asks0 = out.asks;
+    const std::uint64_t t0 = h.now, rounds0 = j.relay->stats().catchup_requests.load(), reasks0 = h[j.node].parent_reasks();
+    std::uint64_t moved = t0;  // J's best tip moved last
+    while (h.now < t0 + 3 * (timeout + 2)) {  // past three abandon timeouts
+        if (builds && h.now >= moved + timeout - 2) {
+            const std::uint32_t nonce = 41000 + static_cast<std::uint32_t>(out.own);
+            const std::optional<pb::PathbJob> jb = h.job(v.node, 1, nonce);
+            if (!jb || h[v.node].on_own_share(*jb, nonce, pb::Hash32{}).action != pb::NodeAction::Placed) break;
+            const pb::CarrierBodyV3* c = h[v.node].bodies().get(h[v.node].tree().best().id);
+            if (c == nullptr
+                || h[j.node].on_carrier(pb::PathbNode::kOwnPeer, *pb::encode_fc_carrier(0, *c, 16)).action != pb::NodeAction::Placed)
+                break;
+            ++out.own;
+            moved = h.now;
+        }
+        catch_second(h, w, {a.relay.get(), j.relay.get()});
+    }
+    out.span = h.now - t0;
+    out.rounds = j.relay->stats().catchup_requests.load() - rounds0;
+    out.reasks = h[j.node].parent_reasks() - reasks0;
+    out.strikes = j.relay->strikes_of(pa);
+    for (const std::string& l : lines[j.node])
+        if (l.find(" STRIKE: ") != std::string::npos && l.find(hex(at->data(), 6)) != std::string::npos) ++out.lines;
+    out.ar = h[j.node].ar().rows();
+    out.epoch = h[j.node].tree().best().rs.epoch_cur;
+    out.held = h[j.node].tree().find(*at) != nullptr;
+    // A leaves: its catch-up ends
+    w.links[j.node]->disconnect(pa);
+    const std::uint64_t rounds1 = j.relay->stats().catchup_requests.load();
+    for (std::uint64_t s = 0; s < timeout + 2; ++s) catch_second(h, w, {a.relay.get(), j.relay.get()});
+    out.rounds_after = j.relay->stats().catchup_requests.load() - rounds1;
+    w.edit = nullptr;
+    g_relay_lines = nullptr;
+    std::printf("  latestart (%s): own carriers %llu; in %llu s after the first strike: catch-up asks %llu, parent re-asks %llu; "
+                "asks of A's carrier at 24 %llu, arrivals %llu, strikes %llu, lines %llu\n",
+                builds ? "J builds" : "J stands still", (unsigned long long)out.own, (unsigned long long)out.span,
+                (unsigned long long)out.rounds, (unsigned long long)out.reasks, (unsigned long long)out.asks,
+                (unsigned long long)out.arrivals, (unsigned long long)out.strikes, (unsigned long long)out.lines);
+    return out;
+}
+void latestart() {
+    const std::uint64_t timeout = pb::kAbandonTimeoutDefault;
+    // J's best tip stands still after the strike
+    const LateStart s = late_start(false);
+    check(s.setup, "latestart: A at 30 without an activation; V, following A, stopped at 23");
+    check(s.refused && s.activates && !s.held,
+          "latestart: catchup_from_zero_alone: J steps from position 0 to 23 in A's state, its S activates the vote at 24 "
+          "and A's carrier there is refused with one strike");
+    check(s.rounds >= 2 && s.rounds <= s.span / timeout + 1 && s.reasks <= s.span / timeout + 1,
+          "latestart: catchup_after_strike: the catch-up toward A stays open: it asks A again, at most once per abandon "
+          "timeout, as the parent re-ask does (catch-up asks " + std::to_string(s.rounds) + ", parent re-asks "
+                  + std::to_string(s.reasks) + " in " + std::to_string(s.span) + " s)");
+    check(s.arrivals >= 3 && s.arrivals <= s.asks && s.asks - s.asks0 <= s.rounds + s.reasks
+                  && s.strikes == s.arrivals * pb::strike_tokens(pb::AdmitVerdict::Strike) && s.lines == s.arrivals,
+          "latestart: catchup_after_strike: A's carrier at 24 is asked at most once per such ask; each arrival is judged "
+          "anew: one strike, one line (arrivals " + std::to_string(s.arrivals) + ", strikes " + std::to_string(s.strikes)
+                  + ", lines " + std::to_string(s.lines) + ")");
+    check(s.rounds_after == 0, "latestart: catchup_after_strike: A leaves: no more catch-up asks");
+    // J builds within each timeout
+    const LateStart b = late_start(true);
+    check(b.setup && b.refused && b.activates && b.own >= 3 && !b.held && b.epoch == 1 && b.ar.size() == 1
+                  && b.ar[0].epoch == 1 && b.ar[0].h_act == 24,
+          "latestart: catchup_from_zero_alone: J's own carrier at 24 is placed on its activated state (one row at 24; own "
+          "carriers " + std::to_string(b.own) + ")");
+    check(b.rounds == 0 && b.asks - b.asks0 == b.reasks && b.reasks <= b.span / timeout + 1
+                  && b.strikes == b.arrivals * pb::strike_tokens(pb::AdmitVerdict::Strike),
+          "latestart: catchup_after_strike: while J builds within each abandon timeout no catch-up round runs; A's carrier "
+          "at 24 is asked only by the parent re-ask for the frames that wait on it, at most once per timeout (parent "
+          "re-asks " + std::to_string(b.reasks) + " in " + std::to_string(b.span) + " s)");
 }
 
 // relaybindswitch: a carrier the walk of a receipt binds and places is counted as a received frame. A, L and X: L, cut
@@ -25574,6 +25741,7 @@ int main(int argc, char** argv) {
                                 {"catchgone", catchgone, 3},
                                 {"catchlost", catchlost, 1},
                                 {"catchfull", catchfull, 0},
+                                {"latestart", latestart, 1},
                                 {"hp_stale", hp_stale, 0},
                                 {"hp_tipkeep", hp_tipkeep, 2},
                                 {"hp_tip_in_page", hp_tip_in_page, 0},

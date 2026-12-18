@@ -11,7 +11,7 @@
 //
 //   FC_GETBUCKETS  FH(0x54) | at[32] | u64 bin_lo | u64 bin_hi           bin_lo <= bin_hi
 //   FC_BUCKETS     FH(0x55) | at[32] | u64 leaf_count | u8 n_peaks | n_peaks x peak[32]
-//                  | S_parent(at)[134] | u32 n_refs | n_refs x key_ref[66]
+//                  | S_parent(at)[160] | u32 n_refs | n_refs x key_ref[66]
 //                  | u16 n | n x entry
 //     entry        LeafPayload v1[96] | u32 rows_total | u32 row_first | u16 n_rows
 //                  | n_rows x row[160] | u8 path_len | path_len x sibling[32]
@@ -33,7 +33,7 @@
 //                   rows_total); the entries of one server continue in (bin,
 //                   row_first) order from (bin_lo, 0) without a gap, inside
 //                   [bin_lo, bin_hi]; a server may stop after any entry.
-//   S_parent(at)  the 134-byte ratchet state at at's parent, checked against
+//   S_parent(at)  the 160-byte ratchet state at at's parent, checked against
 //                   the receipts_root in at's header once at's carried ids are
 //                   held; one that folds is adopted only when it is takeable
 //                   (ratchet_state_takeable), else refused, the server not struck.
@@ -116,7 +116,7 @@ inline constexpr std::uint8_t kOpFcBuckets = 0x55;
 inline constexpr std::uint8_t kFcFrameVersion = 1;     // FH frame version (ruling 38)
 
 inline constexpr std::size_t kRatchetStateBytes = rs_layout::kSize;
-static_assert(kRatchetStateBytes == 134);
+static_assert(kRatchetStateBytes == 160);
 
 inline constexpr std::size_t kGetBucketsFrameBytes = kFrameHeaderBytes + kHashBytes + kU64Bytes + kU64Bytes;
 static_assert(kGetBucketsFrameBytes == 54);
@@ -129,7 +129,7 @@ inline constexpr std::size_t kBucketsEntryCountBytes = kU16Bytes;
 inline constexpr std::size_t kEntryFixedBytes = kLeafPayloadBytes + kU32Bytes + kU32Bytes + kU16Bytes + kU8Bytes;
 static_assert(kEntryFixedBytes == 107);
 inline constexpr std::size_t kNotServedFrameBytes = kBucketsHeadBytes + kBucketsMidBytes + kBucketsEntryCountBytes;
-static_assert(kNotServedFrameBytes == 187);
+static_assert(kNotServedFrameBytes == 213);
 
 inline constexpr std::size_t kMaxEntriesPerFrame = UINT16_MAX;
 inline constexpr std::size_t kMaxRowsPerEntry = UINT16_MAX;

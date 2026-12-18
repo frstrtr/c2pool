@@ -667,8 +667,10 @@ accepts it (`landed=own-index`).
 ```
 
 **The regtest K30 set.** `--pathb-regtest-k30 <L,GRACE,TIMEOUT>` sets the
-regtest rig's K30 values; the pool identity's G follows from it. Any other
-network refuses it: `REFUSED: --pathb-regtest-k30 is regtest only`.
+regtest rig's K30 values; the pool identity's G follows from it. A set whose
+kept windows (floor((GRACE - 1) / L) + 1) exceed 4 or whose vote windows
+(floor(TIMEOUT / L)) exceed 26 is refused at start. Any other network refuses
+it: `REFUSED: --pathb-regtest-k30 is regtest only`.
 
 ## 11. Mainnet
 

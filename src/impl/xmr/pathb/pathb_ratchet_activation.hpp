@@ -29,17 +29,23 @@
 //   base     : r_T(epoch_cur) == rules_cur
 //   kept     : in S_{x-1}, slot i (0..3) is the level of grid window
 //              floor(x / L) - 4 + i; the newest W_R slots are kept
+//   remembered: the N_W windows before the kept ones, floor(x / L) - W_R - N_W
+//              .. floor(x / L) - W_R - 1; remembered slot j (0..25) is the level of
+//              grid window floor(x / L) - 30 + j
 //   open     : base, D = D(epoch_cur + 1) kind 1, start <= x < timeout
-//   locked   : base, D kind 1, the earliest kept window k with level >= 1
-//              inside [start, timeout) has x <= (k + 1) L - 1 + GRACE;
+//   locked   : base, D kind 1, the earliest window k, kept or remembered, with
+//              level >= 1 inside [start, timeout) has x <= (k + 1) L - 1 + GRACE;
 //              D kind 2: compiled(e) == D.rules_digest and start <= x <= fixed
 //   h_act    : (k + 1) L - 1 + GRACE (kind 2: fixed)
 //   act      : locked and x == h_act -> D.rules_digest
+//   passed   : base, D kind 1, h_act < x: the chain went past the activation
+//              position of D without activating
 //   E_impl   : below if ~base; epoch_cur + 1 if open or locked; else epoch_cur
 //   H_hold   : below -> x; no own attempt for epoch_cur + 1 -> infinity
-//              (kept levels set no hold); else h_act of the earliest kept
+//              (no level sets a hold); else h_act of the earliest kept
 //              window with level >= E_impl - epoch_cur + 1, infinity if
-//              none; a kind-2 D the build does not run, x <= fixed ->
+//              none; passed -> min(that, the h_act passed), open or not;
+//              a kind-2 D the build does not run, x <= fixed ->
 //              min(that, fixed)
 //   hold     : x >= H_hold
 //   frame    : x < H_hold: JUDGE iff r == epoch_at, else STRIKE;
@@ -192,7 +198,7 @@ inline bool base(const RatchetState& s, const EpochTable& T) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// Kept windows and the lock-in window
+// Kept windows, remembered windows and the lock-in window
 // ---------------------------------------------------------------------------
 struct KeptWindow {
     std::uint64_t k = 0;
@@ -215,6 +221,28 @@ inline KeptWindows kept_windows(const RatchetParams& p, const RatchetState& s, s
     return out;
 }
 
+struct RememberedWindows {
+    std::array<KeptWindow, kVoteWindows> w{};
+    std::size_t n = 0;  // oldest first
+};
+
+// The N_W windows before the kept ones. S holds the level of the window `back` windows before x: in its levels for
+// back <= kRatchetKeptWindows, in its remembered levels past that (with W_R below kRatchetKeptWindows the older
+// slots of its levels belong here). Precondition: ratchet_params_valid(p).
+inline RememberedWindows remembered_windows(const RatchetParams& p, const RatchetState& s, std::uint64_t x) noexcept {
+    RememberedWindows out;
+    const std::size_t wr = static_cast<std::size_t>(ratchet_kept_windows(p));
+    const std::uint64_t cur = x / p.window;
+    for (std::size_t back = wr + static_cast<std::size_t>(ratchet_vote_windows(p)); back > wr; --back) {
+        if (back > cur) continue;  // before the first grid window
+        const std::uint8_t level = back <= kRatchetKeptWindows
+                                           ? s.levels[kRatchetKeptWindows - back]
+                                           : s.remembered[kRatchetKeptWindows + s.remembered.size() - back];
+        out.w[out.n++] = KeptWindow{cur - back, level};
+    }
+    return out;
+}
+
 inline constexpr std::uint64_t window_h_act(const RatchetParams& p, std::uint64_t k) noexcept {
     return (k + 1) * p.window - 1 + p.grace;
 }
@@ -223,9 +251,12 @@ inline constexpr bool window_in_range(const RatchetParams& p, const Deployment& 
     return d.start <= k * p.window && (k + 1) * p.window <= d.timeout;
 }
 
-// The earliest kept window with level >= 1 inside D's range (kind 1).
+// The earliest window, kept or remembered, with level >= 1 inside D's range (kind 1).
 inline std::optional<std::uint64_t> lock_window(const RatchetParams& p, const RatchetState& s, std::uint64_t x,
                                                 const Deployment& d) noexcept {
+    const RememberedWindows rw = remembered_windows(p, s, x);
+    for (std::size_t i = 0; i < rw.n; ++i)
+        if (rw.w[i].level >= kLevelNext && window_in_range(p, d, rw.w[i].k)) return rw.w[i].k;
     const KeptWindows kw = kept_windows(p, s, x);
     for (std::size_t i = 0; i < kw.n; ++i)
         if (kw.w[i].level >= kLevelNext && window_in_range(p, d, kw.w[i].k)) return kw.w[i].k;
@@ -262,6 +293,18 @@ inline bool locked(const RatchetParams& p, const RatchetState& s, std::uint64_t 
     if (d->kind != kKindVote) return false;
     const std::optional<std::uint64_t> y = h_act(p, s, x, T);
     return y.has_value() && x <= *y;
+}
+
+// The activation position the chain went past without activating: under base, for an own vote attempt for
+// epoch_cur + 1, the h_act of its lock window when it lies below x. A chain that activated there has epoch_cur
+// moved on, so its next attempt is another one.
+inline std::optional<std::uint64_t> passed_h_act(const RatchetParams& p, const RatchetState& s, std::uint64_t x,
+                                                 const EpochTable& T) noexcept {
+    const Deployment* d = next_attempt(s, T);
+    if (d == nullptr || d->kind != kKindVote || !base(s, T)) return std::nullopt;
+    const std::optional<std::uint64_t> y = h_act(p, s, x, T);
+    if (!y.has_value() || *y >= x) return std::nullopt;
+    return y;
 }
 
 inline bool implements(const RatchetParams& p, const RatchetState& s, std::uint64_t x, const EpochTable& T) noexcept {
@@ -415,16 +458,18 @@ inline std::uint64_t h_hold(const RatchetParams& p, const RatchetState& s, std::
     const EImpl ei = e_impl(p, s, x, T);
     if (ei.below) return x;
     const Deployment* d = next_attempt(s, T);
-    // No own attempt for epoch_cur + 1: kept levels set no hold.
+    // No own attempt for epoch_cur + 1: no level sets a hold.
     if (d == nullptr) return kNoHold;
     const std::uint32_t need = std::uint32_t{ei.value} - std::uint32_t{s.epoch_cur} + 1;
     // need is 2 while the own attempt is open or locked at x. Under the next-only tally no window stepped by
     // rs_step reaches level 2, so then no kept window matches on a chain stepped from genesis; a taken state
-    // with a level above 1 is refused at join adoption and store load before it reaches here.
+    // with a level above 1 is refused at join adoption and store load before it reaches here. A lock window, kept
+    // or remembered, whose activation position lies below x sets the hold there whatever need is (passed_h_act).
     std::uint64_t h = kNoHold;
     const KeptWindows kw = kept_windows(p, s, x);
     for (std::size_t i = 0; i < kw.n; ++i)
         if (kw.w[i].level >= need) h = std::min(h, window_h_act(p, kw.w[i].k));
+    if (const std::optional<std::uint64_t> y = passed_h_act(p, s, x, T)) h = std::min(h, *y);
     if (d != nullptr && d->kind == kKindFixed && !implements2(T, *d) && x <= d->fixed) h = std::min(h, d->fixed);
     return h;
 }
@@ -585,7 +630,8 @@ inline std::optional<std::uint64_t> spacing_threshold(const RatchetParams& p, co
 
 inline StartupCheck deployment_table_valid(const RatchetParams& p, LaneNet net, const EpochTable& T) {
     auto refuse = [](std::string why) { return StartupCheck{false, std::move(why)}; };
-    if (!ratchet_params_valid(p)) return refuse("K30: W_R above the kept windows");
+    if (!ratchet_params_valid(p))
+        return refuse("K30: W_R above the kept windows or N_W above the vote windows");
     const std::uint64_t nw = ratchet_vote_windows(p);
     if (nw < 1) return refuse("K30: TIMEOUT below one vote window");
     const std::uint64_t span = nw * p.window;

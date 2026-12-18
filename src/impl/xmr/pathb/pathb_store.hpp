@@ -16,10 +16,10 @@
 //                  | b32 genesis_id | u64 H(0) | b32 G | u64 best_pos | b32 best_id
 //                  | u64 journal_base | u64 first_pos | u64 root_pos
 //                  | u64 base_pos | u64 base_leaf_count | u8 n | n x peak
-//                  | S_base[134]
+//                  | S_base[160]
 //   15 K_PCARRIER  v37s:pcar:<chain>:<pos %020u>
 //                  b32 id | b32 parent | u64 pos | u64 h | u64 d
-//                  | u128 cum_work | u64 H | u8 has_state | S_x[134]
+//                  | u128 cum_work | u64 H | u8 has_state | S_x[160]
 //                  | u8 kind (0 none, 1 carrier body, 2 header) | u32 len
 //                  | bytes | u16 n | n x (u64 bin | u64 p_own | u8 live)
 //   16 K_AR        v37s:ar:<chain>:<h_act %020u>    u16 e | u64 h_act | b32 digest
@@ -50,14 +50,14 @@
 //                  floors.sides (the lowest of P-51's body floor, the view
 //                  horizon base_pos - J_0, --pathb-side-keep and an open join
 //                  hold), plus those placed since the last prune step; each
-//                  row at most 256 + 17 x 17 + FRAME_CAP = 16,074 bytes at hf
+//                  row at most 282 + 17 x 17 + FRAME_CAP = 16,100 bytes at hf
 //                  16 (the fixed fields, 1 + R_MAX = 17 placements of 17
 //                  bytes, the body at most FRAME_CAP = 15,529). With k side
 //                  carriers per position over n = L + 1 - floors.sides
-//                  positions: at most k x n x 16,074 bytes. At the defaults
+//                  positions: at most k x n x 16,100 bytes. At the defaults
 //                  P-51's body floor binds: n >= 4,489 on a mature chain
-//                  (k x 72.2 MB), up to about 5,640 on a young chain
-//                  (k x 90.7 MB).)
+//                  (k x 72.3 MB), up to about 5,640 on a young chain
+//                  (k x 90.8 MB).)
 //   22 K_CAUGHT    v37s:caught:<chain>              (no field)
 //                  (the store caught up; absent: it has not, a store of an
 //                  earlier version included. Written in the batch of the
@@ -110,6 +110,10 @@
 //        stored S, d, cum_work, H, live flags, mmr_root and AR row compared
 //        (a joined store: the bins at or below H(x0 - 1) + Fresh sealed from
 //        the served buckets its lane records hold, as in the join);
+//    5a. the tip's S shows no activation position of the own attempt's passed
+//        vote below tip + 1 (passed_h_act, the kept and the remembered levels,
+//        under the node's own table; else a Passed fault at the tip): that
+//        chain went past it without activating. Nothing is written before it;
 //     6. the lane records at or beyond leaf_count deleted (one batch);
 //     7. K_BWORK: each key names its own height (the bound work below the
 //        floor; absent: none); K_BLO at least 1 and at most tip + 1, present
@@ -815,7 +819,9 @@ enum class StoreFault : std::uint8_t {
     Poisoned,   // the store's poison mark: a write failed before the last stop
     Work,       // a K_BWORK / K_BCLAIM record torn, not under its key or (K_BCLAIM) out of range; a K_BLO torn, out of
                 // range, or absent (joined); a K_CAUGHT torn
-    State,      // a restored position's S is not takeable (a level above kLevelNext, or y2 != 0): refused
+    State,      // a restored position's S is not takeable (a kept or remembered level above kLevelNext, or y2 != 0):
+                // refused
+    Passed,     // the chain went past the activation position of the own attempt's passed vote without activating
 };
 
 struct LoadInputs {
@@ -850,7 +856,7 @@ inline constexpr std::uint8_t kPhase1Root = 1;
 
 struct LoadResult {
     StoreFault fault = StoreFault::None;
-    std::uint64_t at = 0;    // the position a Records / Phase1 / Phase2 / State fault names
+    std::uint64_t at = 0;    // the position a Records / Phase1 / Phase2 / State / Passed fault names
     // the check of that position that failed; of Phase1: 1 (kPhase1Root) the tree root can hold a placement of a bin
     // >= f, 2 a row below s2 holds one, 3 the body, its id or its parent link, 4 the receipts_root fold, 5 the number
     // of stored placements
@@ -1324,6 +1330,9 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
     if (store->head().root != ll.head.root || store->best_tip() != H.best_id) return fail(StoreFault::Phase2, tip);
     // the floor at the replayed tip: at most the P-37 limit (equal: the same anchor)
     if (store->entry_floor() > store->entry_floor_limit()) return fail(StoreFault::Phase2, tip);
+    // 5a. a chain that went past an activation position of the own table's passed vote without activating: not
+    // resumed, the node joins
+    if (passed_h_act(in.rp, tree->best().rs, tip + 1, in.T)) return fail(StoreFault::Passed, tip);
     // the lane records at or beyond leaf_count (3.4 step 2): deleted
     if (!ll.cleanup.ops.empty() && !commit_lane_batch(kv, ll.cleanup)) return fail(StoreFault::Lane);
 

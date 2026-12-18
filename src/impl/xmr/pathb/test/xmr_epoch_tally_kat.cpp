@@ -12,10 +12,13 @@
 //      receipts count at placement; a dead receipt adds 0
 //   2  GRACE from h_L; STARTED windows 0..25, FAILED at S + 906,906, never
 //      again; tail 70 % / 76 %: no yes after timeout, no HOLD
-//   3  rs_step step 1; act = false byte-identical; a second activation
+//   3  rs_step step 1 (the kept and the remembered levels lowered by one);
+//      act = false byte-identical; a second activation
 //   4  rewind across h_L
 //   5  junk ballots; supermajority for an unpublished epoch
-//   6  start-up checks; re-proposal spacing (F3)
+//   6  start-up checks (W_R above 4 or N_W above 26 refused); re-proposal
+//      spacing (F3); regtest W_R 2: the lock window and a passed activation
+//      position
 //   7  predecessor digest; predecessor not in force
 //   8  failure + re-proposal (R5-B1); failed release with a later epoch
 //      (R6-M1); joiner of a failed release (R6-M2); same-digest re-proposal
@@ -143,6 +146,7 @@ void step1_vectors() {
     s.y1 = pb::RsWork(80);
     s.y2 = pb::RsWork(30);
     s.levels = {0, 1, 2, 1};
+    for (std::size_t j = 0; j < s.remembered.size(); ++j) s.remembered[j] = static_cast<std::uint8_t>(j % 3);
     const pb::RatchetPlacement pl[2] = {{5, 1}, {7, 3}};
     const pb::RatchetState a = pb::rs_step(P, s, 10, pl, true, kR1);
     // act on a constructed S with y2 and a level-2 slot (no node takes one at join adoption or store load):
@@ -152,7 +156,12 @@ void step1_vectors() {
     check(a.y1 == pb::RsWork(30) && a.y2.is_zero() && a.all == pb::RsWork(112),
           "3 step 1 before the placement loop: y1 <- y2, y2 <- 0, then the loop with the raised epoch_cur");
     check((a.levels == std::array<std::uint8_t, 4>{0, 0, 1, 0}), "3 step 1: J[i] <- max(J[i] - 1, 0)");
-    // act = false is the S1 rs_step byte for byte
+    bool lowered = true;
+    for (std::size_t j = 0; j < a.remembered.size(); ++j)
+        lowered = lowered && a.remembered[j] == (s.remembered[j] > 0 ? s.remembered[j] - 1 : 0);
+    check(lowered, "3 remembered_lowering: step 1 lowers every remembered level by one, never below 0, as the kept ones");
+    // act = false is the S1 rs_step byte for byte; 1 vector in 4 lies at a window end, where the remembered levels
+    // move one slot
     Rng rng(41);
     bool same = true;
     for (int i = 0; i < 2000; ++i) {
@@ -160,16 +169,28 @@ void step1_vectors() {
         r.all = pb::RsWork(rng.next() >> 8);
         r.y1 = pb::RsWork(rng.next() >> 10);
         r.levels = {std::uint8_t(rng.next() % 3), std::uint8_t(rng.next() % 3), std::uint8_t(rng.next() % 3), std::uint8_t(rng.next() % 3)};
-        const std::uint64_t x = rng.next() % (40 * L);
+        for (std::uint8_t& l : r.remembered) l = static_cast<std::uint8_t>(rng.next() % 3);
+        std::uint64_t x = rng.next() % (40 * L);
+        if (i % 4 == 0) x = x / L * L + L - 1;  // 1 in 4 is a window end
         const pb::RatchetPlacement q{rng.next() % 1000, std::uint16_t(rng.next())};
+        const pb::RatchetState four = pb::rs_step(P, r, x, std::span<const pb::RatchetPlacement>(&q, 1));
         same = same && pb::encode_ratchet_state(pb::rs_step(P, r, x, std::span<const pb::RatchetPlacement>(&q, 1), false, kR2))
-                               == pb::encode_ratchet_state(pb::rs_step(P, r, x, std::span<const pb::RatchetPlacement>(&q, 1)));
+                               == pb::encode_ratchet_state(four);
+        // the remembered levels: unchanged inside a window; at its end shifted by one, the oldest kept level newest
+        std::array<std::uint8_t, 26> want = r.remembered;
+        if (i % 4 == 0 || x % L == L - 1) {
+            for (std::size_t j = 0; j + 1 < want.size(); ++j) want[j] = r.remembered[j + 1];
+            want.back() = r.levels.front();
+        }
+        same = same && four.remembered == want;
     }
-    check(same, "3 act = false reproduces the S1 rs_step byte for byte (2,000 vectors)");
+    check(same, "3 act = false reproduces the S1 rs_step byte for byte (2,000 vectors), random remembered levels included");
     // a second activation re-bases again
     const pb::RatchetState b = pb::rs_step(P, a, 11, {}, true, kQ2);
     check(b.epoch_cur == 2 && b.rules_cur == kQ2 && b.y1.is_zero() && b.y2.is_zero() && (b.levels == std::array<std::uint8_t, 4>{0, 0, 0, 0}),
           "3 a second activation re-bases again");
+    check((b.remembered == std::array<std::uint8_t, 26>{}),
+          "3 remembered_lowering: a second activation lowers them again: 0, never below");
 }
 
 void rewind_across_hl() {
@@ -212,13 +233,13 @@ void junk_and_supermajority() {
                 }
             const bool yes = x / L == 0 && x % L < kYesLock;
             sim.extend(U, yes ? std::nullopt : std::optional<std::uint16_t>(pb::make_ballot(U.S.epoch_cur, false)), carrier_work, extra);
-            size_ok = size_ok && pb::encode_ratchet_state(N.S).size() == 134;
+            size_ok = size_ok && pb::encode_ratchet_state(N.S).size() == 160;
         }
         return std::make_tuple(N.first_hold.value_or(0), placed, size_ok, N.strikes + U.strikes);
     };
     const auto [h0, p0, ok0, st0] = run_case(false);
     const auto [h1, p1, ok1, st1] = run_case(true);
-    check(p1 == kJunk && ok1 && ok0 && pb::rs_layout::kSize == 134, "5 10^5 junk receipts (every u16 ballot value): S stays 134 B");
+    check(p1 == kJunk && ok1 && ok0 && pb::rs_layout::kSize == 160, "5 10^5 junk receipts (every u16 ballot value): S stays 160 B");
     check(h0 == 0 && h1 == h0 && st0 == 1 && st1 == 0,
           "5 the node with no own attempt holds nowhere (0) and strikes the activation carrier once; with the junk, counted "
           "as no, window 0 stays below 3/4: no activation, no strike");
@@ -264,15 +285,37 @@ void startup_checks() {
     check(ok(release({vote(P, 1, kR1, 0), vote(P, 2, kQ2, 30 * L)})), "6 start(e + 1) at the first multiple of L >= timeout(e) + GRACE accepted");
     check(!ok(release({}), LaneNet::Regtest, pb::RatchetParams{5, 21, 50}) && ok(release({}), LaneNet::Regtest, pb::RatchetParams{5, 20, 50}),
           "6 regtest W_R = floor((GRACE - 1) / L) + 1 > 4 refused");
+    // N_W: TIMEOUT 130 = 26 x 5 accepted, 135 = 27 x 5 refused; the regtest rig sets (2, 4, 8) and (4, 8, 40) start
+    {
+        const pb::StartupCheck c27 = pb::deployment_table_valid(pb::RatchetParams{5, 20, 135}, LaneNet::Regtest, release({}));
+        check(!c27.ok && c27.why.find("N_W above the vote windows") != std::string::npos
+                  && ok(release({}), LaneNet::Regtest, pb::RatchetParams{5, 20, 130})
+                  && ok(release({}), LaneNet::Regtest, pb::RatchetParams{2, 4, 8})
+                  && ok(release({}), LaneNet::Regtest, pb::RatchetParams{4, 8, 40}),
+              "6 params_vote_windows: regtest N_W = floor(TIMEOUT / L) > 26 refused at start, the message naming the bound; "
+              "26 and the rig sets accepted: " + c27.why);
+    }
     check(!ok(release({vote(P, 2, kQ2, 0)})), "6 epoch numbers start at 1");
-    // regtest W_R = 2 (L 5, GRACE 6): only the newest W_R slots of S are kept windows
+    // regtest W_R = 2 (L 5, GRACE 6): only the newest W_R slots of S are kept windows; the older level slots belong to
+    // the N_W = 10 windows before them
     {
         const pb::RatchetParams rp{5, 6, 50};
-        pb::RatchetState s = pb::genesis_ratchet_state(kG);
-        s.levels = {1, 0, 0, 1};  // at x = 40 the slots are windows 4..7; windows 6 and 7 are kept
         const pb::EpochTable T = release({vote(rp, 1, kR1, 0)});
-        check(pb::ratchet_kept_windows(rp) == 2 && pb::locked(rp, s, 40, T) && pb::h_act(rp, s, 40, T) == std::optional<std::uint64_t>(45),
-              "6 regtest W_R 2: the lock-in window is the earliest of the kept (newest W_R) windows");
+        pb::RatchetState s = pb::genesis_ratchet_state(kG), only7 = s;
+        s.levels = {1, 0, 0, 1};  // at x = 40 the slots are windows 4..7; windows 6 and 7 are kept, 4 and 5 before them
+        only7.levels = {0, 0, 0, 1};
+        // window 4: 5 x 5 - 1 + 6 = 30; window 7: 8 x 5 - 1 + 6 = 45
+        check(pb::ratchet_kept_windows(rp) == 2 && !pb::locked(rp, s, 40, T) && pb::h_act(rp, s, 40, T) == std::optional<std::uint64_t>(30)
+                  && pb::h_hold(rp, s, 40, T) == 30 && pb::locked(rp, only7, 40, T)
+                  && pb::h_act(rp, only7, 40, T) == std::optional<std::uint64_t>(45) && pb::h_hold(rp, only7, 40, T) == pb::kNoHold,
+              "6 regtest W_R 2: the lock-in window is the earliest level-1 window of the kept (newest W_R) windows and the N_W "
+              "windows before them; its activation position below x sets the hold");
+        // 12 windows back (2 kept + 10 before them) is the oldest read, one more is not
+        pb::RatchetState far = pb::genesis_ratchet_state(kG), farther = far;
+        far.remembered[30 - 12] = 1;      // at x = 65 window 1
+        farther.remembered[30 - 13] = 1;  // window 0
+        check(pb::h_act(rp, far, 65, T) == std::optional<std::uint64_t>(15) && !pb::h_act(rp, farther, 65, T),
+              "6 regtest W_R 2: the N_W windows before the kept ones are read, an older remembered one is not");
         check(pb::h_hold(rp, s, 40, release({})) == pb::kNoHold, "6 regtest W_R 2: with no own attempt the kept windows set no H_hold");
     }
     pb::Deployment big = vote(P, 1, kR1, 0);

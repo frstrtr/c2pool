@@ -20,16 +20,20 @@
 //       refused, owner_ref missing with p > 0 refused, ref len != 64 refused,
 //       a key that does not decompress refused (decoder and encoder);
 //   (6) identity binding of the refs to side_data;
-//   (7) ratchet state S: 134 B, offsets 0/2/34/66/98/130, little-endian;
-//       golden S, rs_root and receipts_root (gen_pathb_golden.py, hashlib
-//       sha256d): S after three carriers of d 18,180 with ballots 0 ->
-//       rs_root 33c0bf81..., receipts_root (carried_root 0) 9c6c4c42...;
+//   (7) ratchet state S: 160 B, offsets 0/2/34/66/98/130/134 (the remembered
+//       levels at 134, oldest first), little-endian; golden S, rs_root and
+//       receipts_root (gen_pathb_golden.py, hashlib sha256d): S after three
+//       carriers of d 18,180 with ballots 0 -> kS1RsRootHex,
+//       kS1ReceiptsRootHex (carried_root 0);
 //       rs_step: with ballots 0 only `all` moves; at x = (k + 1) L - 1 the
 //       window level is appended and the sums reset; level 1 at
 //       4 y1 = 3 all (y1: ballots naming epoch_cur + 1 only; y2 stays 0; no
 //       level 2), 0 below and when all = 0;
+//       a level leaves the kept levels after 4 further window ends and S after
+//       30 (4 kept, 26 remembered);
 //       the own flag does not count; W_R = 4 at L 34,881 / GRACE 120,960,
-//       W_R 5 refused; the carrier fold check: Match on the verifier's S,
+//       W_R 5 refused; N_W 26 accepted, 27 refused;
+//       the carrier fold check: Match on the verifier's S,
 //       Strike on a flipped bit, another position's S, or carried_root != 0;
 //   (8) the C23 pool identity: pool_genesis = sha256d("V37GEN" || hash(H) ||
 //       u8 len || headline), pool_id = sha256d("V37PID" || u8 network || u32
@@ -472,9 +476,10 @@ int main() {
     // (7) ratchet state and the receipts_root fold
     {
         check(pb::rs_layout::kEpochCurOff == 0 && pb::rs_layout::kRulesCurOff == 2 && pb::rs_layout::kAllOff == 34
-                      && pb::rs_layout::kY1Off == 66 && pb::rs_layout::kY2Off == 98 && pb::rs_layout::kLevelsOff == 130,
-              "S offsets 0 / 2 / 34 / 66 / 98 / 130");
-        check(pb::rs_layout::kSize == 134, "S is 134 B");
+                      && pb::rs_layout::kY1Off == 66 && pb::rs_layout::kY2Off == 98 && pb::rs_layout::kLevelsOff == 130
+                      && pb::rs_layout::kRememberedOff == 134,
+              "S offsets 0 / 2 / 34 / 66 / 98 / 130 / 134 (the remembered levels at 134)");
+        check(pb::rs_layout::kSize == 160, "S is 160 B");
 
         const pb::RatchetParams rp = pb::kRuledRatchetParams;
         check(rp.window == 34881 && rp.grace == 120960, "K30 L 34,881, GRACE 120,960");
@@ -482,16 +487,24 @@ int main() {
         check(!pb::ratchet_params_valid(pb::RatchetParams{5, 21}) && pb::ratchet_params_valid(pb::RatchetParams{5, 20}),
               "W_R 5 refused, W_R 4 accepted (L 5, GRACE 21 / 20)");
         check(!pb::ratchet_params_valid(pb::RatchetParams{0, 20}), "L 0 refused");
+        // the vote windows: S remembers 26; TIMEOUT 130 = 26 x 5, 135 = 27 x 5
+        check(pb::ratchet_vote_windows(pb::RatchetParams{5, 20, 130}) == 26
+                      && pb::ratchet_params_valid(pb::RatchetParams{5, 20, 130})
+                      && pb::ratchet_vote_windows(pb::RatchetParams{5, 20, 135}) == 27
+                      && !pb::ratchet_params_valid(pb::RatchetParams{5, 20, 135}),
+              "params_vote_windows: N_W 26 accepted, N_W 27 refused (L 5, TIMEOUT 130 / 135)");
 
         // golden S after three carriers of d 18,180, ballots 0
         const pb::RatchetState g0 = pb::genesis_ratchet_state(seq32(0x11));
         check(g0.epoch_cur == 0 && g0.rules_cur == seq32(0x11) && g0.all.is_zero() && g0.y1.is_zero()
-                      && g0.y2.is_zero() && g0.levels == std::array<std::uint8_t, 4>{},
-              "genesis S: epoch 0, rules_cur = genesis digest, sums and levels 0");
+                      && g0.y2.is_zero() && g0.levels == std::array<std::uint8_t, 4>{}
+                      && g0.remembered == std::array<std::uint8_t, 26>{},
+              "genesis S: epoch 0, rules_cur = genesis digest, sums, levels and remembered levels 0");
         pb::RatchetState s = g0;
         for (std::uint64_t x = 1; x <= 3; ++x) s = step(rp, s, x, {pb::RatchetPlacement{18180, 0}});
         check(s.all == pb::RsWork(3 * 18180) && s.y1.is_zero() && s.y2.is_zero() && s.epoch_cur == 0
-                      && s.rules_cur == seq32(0x11) && s.levels == std::array<std::uint8_t, 4>{},
+                      && s.rules_cur == seq32(0x11) && s.levels == std::array<std::uint8_t, 4>{}
+                      && s.remembered == std::array<std::uint8_t, 26>{},
               "ballots 0: only `all` moves (54,540)");
         const pb::RatchetStateBytes sb = pb::encode_ratchet_state(s);
         check(hex(sb.data(), sb.size()) == kS1StateHex, "golden S bytes");
@@ -512,11 +525,23 @@ int main() {
         full.y1 = limbs(5, 6, 7, 8);
         full.y2 = limbs(9, 10, 11, 12);
         full.levels = {0, 1, 2, 1};
+        for (std::size_t j = 0; j < full.remembered.size(); ++j) full.remembered[j] = static_cast<std::uint8_t>(j % 3);
         const pb::RatchetStateBytes fb = pb::encode_ratchet_state(full);
-        check(hex(fb.data(), fb.size()) == kFullStateHex, "S bytes: u16 and U256 limbs little-endian, levels oldest first: "
+        check(hex(fb.data(), fb.size()) == kFullStateHex, "S bytes: u16 and U256 limbs little-endian, levels oldest first, "
+              "then the remembered levels oldest first: "
               "the layout of every field, on a constructed S (no node takes one at join adoption or store load)");
         const pb::Hash32 frs = pb::rs_root(full);
         check(hex(frs.data(), frs.size()) == kFullRsRootHex, "golden rs_root of a state with every field set");
+        // the remembered levels in the bytes: 26 of one byte each at 134, after the kept ones at 130
+        bool rem_bytes = fb.size() == 160 && full.remembered.size() == 26;
+        for (std::size_t j = 0; rem_bytes && j < full.remembered.size(); ++j) rem_bytes = fb[134 + j] == full.remembered[j];
+        for (std::size_t i = 0; rem_bytes && i < full.levels.size(); ++i) rem_bytes = fb[130 + i] == full.levels[i];
+        pb::RatchetState other_rem = full;
+        other_rem.remembered.front() = 1;
+        check(rem_bytes && pb::decode_ratchet_state(fb) == full && !(other_rem == full)
+                      && pb::rs_root(other_rem) != pb::rs_root(full),
+              "remembered_layout: 26 remembered levels, one byte each, oldest first at 134; decode gives S back; a state "
+              "with one other remembered level is another state with another rs_root");
 
         // the carrier fold check
         check(pb::check_carrier_fold(rr, pb::kNoCarriedRoot, s) == pb::FoldVerdict::Match, "fold over the verifier's S: match");
@@ -562,27 +587,39 @@ int main() {
             w = step(small, w, x, {pb::RatchetPlacement{100, x <= 16 ? std::uint16_t{0} : pb::make_ballot(1, false)}});
         check(w.levels == std::array<std::uint8_t, 4>{0, 0, 0, 0}, "4 y1 < 3 all (1,200 < 1,500): level 0");
         for (std::uint64_t x = 20; x <= 24; ++x) w = step(small, w, x, {pb::RatchetPlacement{100, 0}});
-        check(w.levels == std::array<std::uint8_t, 4>{0, 0, 0, 0} && w.epoch_cur == 0 && w.rules_cur == seq32(0x11),
-              "ballots 0: level 0; the oldest level drops; epoch_cur and rules_cur unchanged");
+        check(w.levels == std::array<std::uint8_t, 4>{0, 0, 0, 0} && w.remembered == std::array<std::uint8_t, 26>{}
+                      && w.epoch_cur == 0 && w.rules_cur == seq32(0x11),
+              "ballots 0: level 0; the oldest kept level moves to the newest remembered slot; epoch_cur and rules_cur "
+              "unchanged");
         pb::RatchetState dead = pb::genesis_ratchet_state(seq32(0x11));
         for (std::uint64_t x = 0; x <= 4; ++x) dead = step(small, dead, x, {pb::RatchetPlacement{0, pb::make_ballot(1, false)}});
         check(dead.levels.back() == pb::kLevelNone, "work 0 (dead receipts) only: all = 0, level 0");
         // R2b SD-ROT: one window of ballots naming epoch_cur + 1 reaches level 1; then windows of ballots 0: the
-        // level-1 entry moves one slot per window end and drops after the fourth
+        // level-1 entry moves one slot per window end, leaves the kept levels after the fourth and S after the
+        // thirtieth (4 kept + 26 remembered slots)
         pb::RatchetState rot = pb::genesis_ratchet_state(seq32(0x11));
         for (std::uint64_t x = 0; x <= 4; ++x) rot = step(small, rot, x, {pb::RatchetPlacement{100, pb::make_ballot(1, false)}});
-        const bool rot0 = rot.levels == std::array<std::uint8_t, 4>{0, 0, 0, 1} && rot.y2.is_zero();
+        const std::array<std::uint8_t, 26> none{};
+        const bool rot0 = rot.levels == std::array<std::uint8_t, 4>{0, 0, 0, 1} && rot.remembered == none && rot.y2.is_zero();
         for (std::uint64_t x = 5; x <= 9; ++x) rot = step(small, rot, x, {pb::RatchetPlacement{100, 0}});
-        const bool rot1 = rot.levels == std::array<std::uint8_t, 4>{0, 0, 1, 0};
+        const bool rot1 = rot.levels == std::array<std::uint8_t, 4>{0, 0, 1, 0} && rot.remembered == none;
         for (std::uint64_t x = 10; x <= 14; ++x) rot = step(small, rot, x, {pb::RatchetPlacement{100, 0}});
-        const bool rot2 = rot.levels == std::array<std::uint8_t, 4>{0, 1, 0, 0};
+        const bool rot2 = rot.levels == std::array<std::uint8_t, 4>{0, 1, 0, 0} && rot.remembered == none;
         for (std::uint64_t x = 15; x <= 19; ++x) rot = step(small, rot, x, {pb::RatchetPlacement{100, 0}});
-        const bool rot3 = rot.levels == std::array<std::uint8_t, 4>{1, 0, 0, 0};
+        const bool rot3 = rot.levels == std::array<std::uint8_t, 4>{1, 0, 0, 0} && rot.remembered == none;
         for (std::uint64_t x = 20; x <= 24; ++x) rot = step(small, rot, x, {pb::RatchetPlacement{100, 0}});
-        const bool rot4 = rot.levels == std::array<std::uint8_t, 4>{0, 0, 0, 0};
-        check(rot0 && rot1 && rot2 && rot3 && rot4,
+        std::array<std::uint8_t, 26> newest{}, oldest{};
+        newest.back() = 1;
+        oldest.front() = 1;
+        const bool rot4 = rot.levels == std::array<std::uint8_t, 4>{0, 0, 0, 0} && rot.remembered == newest;
+        // the 29th window of ballots 0 ends at 29 x 5 + 4 = 149, the 30th at 154
+        for (std::uint64_t x = 25; x <= 149; ++x) rot = step(small, rot, x, {pb::RatchetPlacement{100, 0}});
+        const bool rot29 = rot.levels == std::array<std::uint8_t, 4>{0, 0, 0, 0} && rot.remembered == oldest;
+        for (std::uint64_t x = 150; x <= 154; ++x) rot = step(small, rot, x, {pb::RatchetPlacement{100, 0}});
+        const bool rot30 = rot.levels == std::array<std::uint8_t, 4>{0, 0, 0, 0} && rot.remembered == none;
+        check(rot0 && rot1 && rot2 && rot3 && rot4 && rot29 && rot30,
               "R2b SD-ROT: a window of ballots naming epoch_cur + 1 appends level 1 (4 y1 >= 3 all); its entry moves one slot "
-              "per window end and drops after the fourth");
+              "per window end, leaves the kept levels after the fourth and S after the thirtieth");
     }
 
     // (8) the C23 pool identity

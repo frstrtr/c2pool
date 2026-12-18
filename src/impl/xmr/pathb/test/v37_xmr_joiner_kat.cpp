@@ -14,13 +14,17 @@
 // candidates), candidates (the bound-work rule, P-52, two states, own switch),
 // scope (the fork with A's chain through a held side branch, no body before
 // it, A's kept profile, the lost count), d1 (retarget claims), fastpool,
-// ratchet (rs_step_at in the joined tree), jc1-jc5 (ruling 53: the claimed
+// ratchet (rs_step_at in the joined tree), latejoin (a chain that went past the
+// activation position of the joiner's own vote without activating: the end of
+// the attempt on either side of that position, the hold, the server of the
+// release after it), jc1-jc5 (ruling 53: the claimed
 // prefix from x_pre, d below the root a claim, the claimed view at a prefix
 // fork, side bins from served buckets, no below-root best; V1-V16, V2b),
 // deadspan and forgedlive (ruling 62: a dead receipt in the span; a substituted
 // tip that changes a receipt's liveness).
 // Shards and their gather: pathb_kat_shard.hpp.
 // ---------------------------------------------------------------------------
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -615,24 +619,29 @@ void buckets() {
               "at-header claims: J reaches A's digest from the honest server");
     }
     // fetch A whose only S folds with c_x0's receipts_root but is not takeable: a server whose chain stands on a
-    // constructed S at position 0 (no node takes one at join adoption or store load) with a level above 1, kept to
-    // x0 - 1 (no window end before it). The state is refused: the attempt ends not served, with no strike and no
-    // exclusion; the server stays a peer
-    {
+    // constructed S at position 0 (no node takes one at join adoption or store load) with a kept or a remembered level
+    // above 1, held to x0 - 1 (no window end before it). The state is refused: the attempt ends not served, with no
+    // strike and no exclusion; the server stays a peer
+    for (const bool remembered : {false, true}) {
         const std::uint64_t L = 4600;
         KatNode b(net, kJ0);
         pb::RatchetState s0 = pb::genesis_ratchet_state(net.rules_g);
-        s0.levels.back() = pb::kLevelNextButOne;
+        if (remembered)
+            s0.remembered.back() = pb::kLevelNextButOne;
+        else
+            s0.levels.back() = pb::kLevelNextButOne;
         b.tree = pb::CarrierTree::joined(b.P, net.pool_id, 0, kLaneB0, s0, b.T, {}, b.RP);
         grow(b, L);
         KatServer sb(b, 66);
         OneJoin o = join_at(net, sb, L);
         const bool kept = o.r && !o.r->span.young && o.r->span.x0 > 1
-                          && b.node(at_pos(b, o.r->span.x0 - 1)).rs.levels.back() == pb::kLevelNextButOne;
+                          && b.node(at_pos(b, o.r->span.x0 - 1)).rs.levels == s0.levels
+                          && b.node(at_pos(b, o.r->span.x0 - 1)).rs.remembered == s0.remembered;
         check(kept && o.r->end == pb::AttemptEnd::NotServed && o.r->what == "fetch A: no peaks or S" && o.r->strike == 0
                       && !pb::attempt_excludes(o.r->end) && !o.j->queue().excluded(sb.id) && !o.j->adopted(),
-              "fetch A: an S that folds but has a level above 1 is refused; the attempt ends not served, the server is not "
-              "struck and stays a peer" + (o.r ? ": " + rep_desc(*o.r) : ""));
+              std::string("fetch A: an S that folds but has a ") + (remembered ? "remembered " : "") +
+                      "level above 1 is refused; the attempt ends not served, the server is not struck and stays a peer" +
+                      (o.r ? ": " + rep_desc(*o.r) : ""));
     }
     // the re-ask scope (3.4): the claimed leaves whose at header (id and digest) is not a bound carrier of the
     // heavier chain, and those a claim-leaf mismatch entered; each at a carrier of that chain whose leaf_count
@@ -2318,6 +2327,131 @@ void ratchet() {
 }
 
 // ---------------------------------------------------------------------------
+// latejoin: the joiner's table lists a vote for epoch 1; the old chain's nodes run no attempt, its receipts voted for
+// epoch 1 in some windows, so it went past the activation position without activating. L 1,000, GRACE 500, TIMEOUT
+// 26,000: one kept window and the 26 before it; H_act(k) = 1,000 (k + 1) + 499. On this shape (12 positions per Monero
+// height) span_bounds gives x0 = L - 3,335 and x1 = 12 (floor((x0 - 1) / 12) + 98).
+// ---------------------------------------------------------------------------
+void latejoin() {
+    JoinNet net(900);
+    const pb::RatchetParams rp{1000, 500, 26000};
+    const pb::Hash32 r1 = seq32(0xA1);
+    const pb::EpochTable none = kat_table(net);
+    pb::EpochTable T = none;
+    T.compiled.push_back(pb::CompiledEpoch{1, r1, std::nullopt});
+    T.attempts.push_back(pb::Deployment{1, r1, pb::kKindVote, 0, 26000, 0});
+    const std::uint64_t h0 = pb::window_h_act(rp, 0), h1 = pb::window_h_act(rp, 1);  // 1,499 and 2,499
+    const auto voted = [&rp](std::vector<std::uint64_t> windows) {
+        ChainShape sh;
+        sh.tweak = [rp, windows](pb::ReceiptBodyV3& r, std::uint64_t x) {
+            const bool yes = std::find(windows.begin(), windows.end(), x / rp.window) != windows.end();
+            r.side.ballot = pb::make_ballot(yes ? 1 : 0, false);
+        };
+        return sh;
+    };
+    KatNode o(net, kJ0, rp), c(net, kJ0, rp), a(net, kJ0, rp, T);
+    grow(o, 8500, voted({0, 4}));
+    grow(c, 4600, voted({1}));
+    ChainShape up;  // the release's chain: activated at 1,499
+    up.tweak = [h0](pb::ReceiptBodyV3& r, std::uint64_t x) {
+        r.side.ballot = pb::make_ballot(1, false);
+        if (x >= h0) r.side.rules_epoch = 1;
+    };
+    grow(a, 4900, up);
+    {
+        // at 8,501 the newest completed window is 7: window 4 in the oldest kept slot, window 0 eight back
+        const pb::RatchetState& s = o.node(at_pos(o, 8500)).rs;
+        check(o.ar.rows().empty() && s.epoch_cur == 0 && s.levels == std::array<std::uint8_t, 4>{1, 0, 0, 0} &&
+                      s.remembered[30 - 8] == pb::kLevelNext && a.ar.rows().size() == 1 && a.ar.rows()[0].h_act == h0,
+              "latejoin: the old chain went past its windows 0 and 4 without activating and remembers both; the release's "
+              "chain activated at " + std::to_string(h0));
+    }
+    KatServer so(o, 251), sc(c, 252), sa(a, 253);
+    const auto join_with = [&net, &rp](const pb::EpochTable& table, KatServer& s, std::uint64_t top) {
+        OneJoin x;
+        x.je = std::make_unique<JoinerEnv>(net);
+        x.je->in.rp = rp;
+        x.je->in.T = table;
+        x.j = std::make_unique<pb::Joiner>(x.je->in, kP53);
+        s.top = top;
+        x.j->offer(s.best_id(), s);
+        x.r = x.j->run_next();
+        return x;
+    };
+    const auto tail = [](const OneJoin& x) { return x.r ? ": " + rep_desc(*x.r) : std::string(": no attempt"); };
+    // the activation position inside the claim span: x0 1,265, x1 2,436
+    {
+        const OneJoin x = join_with(T, so, 4600);
+        check(x.r && x.r->span.x0 < h0 && h0 <= x.r->span.x1 + 1 && x.r->end == pb::AttemptEnd::Alarm && x.r->at == h0 &&
+                      x.r->row == pb::RowId::R3 && x.r->strike == 0 && x.j->queue().excluded(so.id) && !x.j->adopted(),
+              "late_join_across_claim: the joiner activates in its own step at " + std::to_string(h0) +
+                      ", the old carrier there fails its epoch row on a claim: a local alarm, no token, the server excluded, "
+                      "nothing adopted" + tail(x));
+    }
+    // the activation position above the claim span (window 1: 2,499 > x1 + 1)
+    {
+        const OneJoin x = join_with(T, sc, 4600);
+        check(x.r && x.r->span.x1 + 1 < h1 && x.r->end == pb::AttemptEnd::Unplaceable && x.r->at == h1 &&
+                      x.r->row == pb::RowId::R3 && x.r->strike == pb::strike_tokens(pb::AdmitVerdict::Strike) &&
+                      x.j->queue().excluded(sc.id) && !x.j->adopted(),
+              "late_join_across_computed: the old carrier at " + std::to_string(h1) +
+                      " refused on a computed row: the attempt ends unplaceable, the server charged once and excluded, nothing "
+                      "adopted" + tail(x));
+    }
+    // the activation position at the first replayed position: L = 1,499 + 3,335
+    {
+        const OneJoin x = join_with(T, so, 4834);
+        check(x.r && x.r->span.x0 == h0 && x.r->end == pb::AttemptEnd::Alarm && x.r->at == h0 + 1 &&
+                      x.r->row == pb::RowId::R3 && x.r->strike == 0 && x.j->queue().excluded(so.id) && !x.j->adopted(),
+              "late_join_at_first_position: the carrier at x0 is judged on its claimed epoch; the end comes at the next "
+              "position, a local alarm, no token" + tail(x));
+    }
+    // the adopted S past the activation position, window 0 no longer kept: x0 1,565
+    {
+        OneJoin x = join_with(T, so, 4900);
+        check(x.r && x.r->span.x0 == 1565 && x.r->end == pb::AttemptEnd::NotServed && x.r->at == x.r->span.x0 &&
+                      x.r->row == pb::RowId::R3 && x.r->missing == std::optional<pb::Missing>(pb::Missing::Hold) &&
+                      x.r->strike == 0 && !x.j->queue().excluded(so.id) && x.j->queue().size() == 1 && !x.j->adopted(),
+              "late_join_old_server: a hold at the first replayed position: not served, no token, the server not excluded, "
+              "nothing adopted" + tail(x));
+        sa.top = 4900;
+        x.j->offer(sa.best_id(), sa);
+        for (int i = 0; i < 4 && !x.j->adopted(); ++i) (void)x.j->run_next();
+        const pb::JoinedState* js = x.j->adopted();
+        const pb::Hash32 t = at_pos(a, 4900);
+        check(js != nullptr && js->tree->find(t) != nullptr && js->tree->find(t)->rs == a.node(t).rs &&
+                      js->ar.rows().size() == 1 && js->ar.rows()[0].epoch == 1 && js->ar.rows()[0].rules_digest == r1 &&
+                      digest_of(*js, t) == digest_of(a, t),
+              "late_join_old_server: the same joiner from a server of the release's chain completes: epoch 1 in its "
+              "activation record, S and the lane digest the server's");
+    }
+    // windows 0 and 4 at level 1, x0 5,165 between their activation positions 1,499 and 5,499: window 0 in the newest
+    // remembered slot, window 4 the kept one
+    {
+        const OneJoin x = join_with(T, so, 8500);
+        const pb::RatchetState root = x.r ? o.node(at_pos(o, x.r->span.x0 - 1)).rs : pb::RatchetState{};
+        check(x.r && x.r->span.x0 == 5165 && root.remembered.back() == pb::kLevelNext && root.levels.back() == pb::kLevelNext &&
+                      x.r->span.x0 <= pb::window_h_act(rp, 4) && x.r->end == pb::AttemptEnd::NotServed &&
+                      x.r->at == x.r->span.x0 && x.r->missing == std::optional<pb::Missing>(pb::Missing::Hold) &&
+                      x.r->strike == 0 && !x.j->adopted(),
+              "late_join_no_late_activation: the hold at the first window's activation position ends the attempt at x0; "
+              "nothing activates at the second window's" + tail(x));
+    }
+    // a joiner without the attempt: no hold; the adopted S holds the server's remembered levels
+    {
+        const OneJoin x = join_with(none, so, 8500);
+        const pb::JoinedState* js = x.j->adopted();
+        const pb::Hash32 t = at_pos(o, 8500);
+        const pb::CarrierNode* root = js ? js->tree->find(at_pos(o, js->x0 - 1)) : nullptr;
+        check(js != nullptr && x.r->end == pb::AttemptEnd::Completed && root != nullptr &&
+                      root->rs == o.node(at_pos(o, js->x0 - 1)).rs && root->rs.remembered.back() == pb::kLevelNext &&
+                      js->tree->find(t)->rs == o.node(t).rs && digest_of(*js, t) == digest_of(o, t),
+              "remembered_fold: a joiner without the attempt adopts the old chain: its S, remembered levels included, is the "
+              "server's at x0 - 1 and at L" + tail(x));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // header: the header phase of an attempt (RULED 47 (a), RULED 48 (a);
 // E-81, E-87). A no-PoW server names a huge top position and serves full, prompt
 // pages; the checks on arrival end the attempt at the first bad header and (for
@@ -3788,7 +3922,7 @@ int main(int argc, char** argv) {
                         {
                                 {"span", span, 173},
                                 {"young", young, 194},
-                                {"buckets", buckets, 39},
+                                {"buckets", buckets, 60},
                                 {"afterl", afterl, 23},
                                 {"claims", claims, 307},
                                 {"attempts", attempts, 82},
@@ -3798,6 +3932,7 @@ int main(int argc, char** argv) {
                                 {"d1", d1, 41},
                                 {"fastpool", fastpool, 22},
                                 {"ratchet", ratchet, 24},
+                                {"latejoin", latejoin, 115},  // an estimate from ratchet: 18,000 positions grown, 2 joins replayed
                                 {"jc1", jc1, 156},  // ruling 53: V1, V5, V16
                                 {"jc2", jc2, 281},  // ruling 53: V2, V2b, V3, V15
                                 {"jc3", jc3, 183},  // ruling 53: V4, V6, V14

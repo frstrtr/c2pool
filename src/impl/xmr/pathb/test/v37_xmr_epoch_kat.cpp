@@ -26,10 +26,18 @@
 //   10 kind 2 on regtest
 //   11 ratchet-state commitment (i)-(iii); converged after an upgrade
 //   12 own-attempt hold: no hold on kept levels without an own attempt for
-//      epoch_cur + 1; with one as before (need 2 open or locked, N1-x
-//      need 1); a later attempt in the table; ~base and kind 2 unchanged;
+//      epoch_cur + 1; with one as before (need 2 open or locked, its lock
+//      window's activation position at or above x; N1-x need 1);
+//      a later attempt in the table; ~base and kind 2 unchanged;
 //      the need-2 branch matches no window stepped by rs_step
+//   13 the remembered windows: the lock window among the kept and the
+//      remembered ones; the hold at an activation position the chain went past
+//      without activating, open or after the timeout, until the window has left
+//      S; a late node activates at no later window; a node that steps from
+//      genesis activates and holds as with the kept windows alone; the HELLO
+//      trailer of such a state
 // ---------------------------------------------------------------------------
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <optional>
@@ -603,12 +611,13 @@ void own_attempt_hold() {
     // a next attempt open or locked at x: as before (need 2)
     {
         check(pb::locked(P, w0, 4 * L, T1) && pb::h_hold(P, w0, 4 * L, T1) == pb::kNoHold,
-              "12 H3-3: own attempt locked at x (need 2): its level-1 lock window sets no H_hold");
+              "12 H3-3: own attempt locked at x (need 2), its lock window's activation position at or above x: its level-1 "
+              "lock window sets no H_hold");
         pb::RatchetState l2 = g;
         l2.levels = {2, 0, 0, 0};
         check(pb::locked(P, l2, 4 * L, T1) && pb::h_hold(P, l2, 4 * L, T1) == h0,
-              "12 H3-3: own attempt locked at x (need 2): a level-2 slot of a constructed S (no node takes one at join "
-              "adoption or store load) sets H_hold at its H_act, as before");
+              "12 H3-3: own attempt locked at x (need 2), its lock window's activation position at or above x: a level-2 slot "
+              "of a constructed S (no node takes one at join adoption or store load) sets H_hold at its H_act, as before");
         const pb::EpochTable late = release({vote(P, 1, kR1, 2 * L)});
         pb::RatchetState o1 = g;
         o1.levels = {0, 1, 0, 0};
@@ -616,8 +625,8 @@ void own_attempt_hold() {
         o2.levels = {0, 2, 0, 0};
         check(pb::open(P, o1, 4 * L, late) && !pb::locked(P, o1, 4 * L, late) && pb::h_hold(P, o1, 4 * L, late) == pb::kNoHold
                   && pb::h_hold(P, o2, 4 * L, late) == pb::window_h_act(P, 1),
-              "12 H3-3: own attempt open at x (need 2): a level-1 window outside its range sets no H_hold, a level-2 slot "
-              "of a constructed S (no node takes one at join adoption or store load) does, as before");
+              "12 H3-3: own attempt open at x (need 2), no lock window in its range: a level-1 window outside its range sets "
+              "no H_hold, a level-2 slot of a constructed S (no node takes one at join adoption or store load) does, as before");
     }
     // N1-x: an own attempt neither open nor locked at x holds on kept levels as before (need 1)
     {
@@ -652,7 +661,8 @@ void own_attempt_hold() {
         s.levels = {1, 0, 0, 0};  // at x = H_act(25) the slots are windows 25 .. 28
         check(pb::locked(P, s, hl, T1) && pb::h_hold(P, s, hl, T1) == pb::kNoHold && pb::act(P, s, hl, T1) == std::optional<Hash32>(kR1)
                   && pb::h_hold(P, s, hl, two) == hl,
-              "12 H3-6: a level-1 window ending at the timeout: a table with only that attempt activates, a table that also lists a later attempt holds there");
+              "12 H3-6: a level-1 window ending at the timeout, at x = H_act: not passed, a table with only that attempt "
+              "activates, a table that also lists a later attempt holds there");
     }
     // ~base: a hold at once, with or without an own attempt
     {
@@ -690,6 +700,241 @@ void own_attempt_hold() {
     }
 }
 
+// S at x with level 1 at the grid windows ks: levels[i] is window floor(x / L) - 4 + i, remembered[j] is window
+// floor(x / L) - 30 + j.
+pb::RatchetState with_windows(const pb::RatchetParams& p, std::uint64_t x, const std::vector<std::uint64_t>& ks) {
+    pb::RatchetState s = pb::genesis_ratchet_state(kG);
+    for (std::uint64_t k : ks) {
+        const std::uint64_t back = x / p.window - k;  // 1: the newest completed window
+        if (back <= s.levels.size())
+            s.levels[s.levels.size() - back] = pb::kLevelNext;
+        else
+            s.remembered[s.levels.size() + s.remembered.size() - back] = pb::kLevelNext;
+    }
+    return s;
+}
+
+// The activation position of the earliest level-1 window of the own range among the kept windows alone, and the hold
+// that reads the kept windows alone (base holds): the reference for a node that steps the chain from genesis.
+std::optional<std::uint64_t> kept_only_h_act(const pb::RatchetParams& p, const pb::RatchetState& s, std::uint64_t x,
+                                             const pb::EpochTable& T) {
+    const pb::Deployment* d = pb::next_attempt(s, T);
+    if (d == nullptr || d->kind != pb::kKindVote) return std::nullopt;
+    const pb::KeptWindows kw = pb::kept_windows(p, s, x);
+    for (std::size_t i = 0; i < kw.n; ++i)
+        if (kw.w[i].level >= pb::kLevelNext && pb::window_in_range(p, *d, kw.w[i].k)) return pb::window_h_act(p, kw.w[i].k);
+    return std::nullopt;
+}
+std::uint64_t kept_only_hold(const pb::RatchetParams& p, const pb::RatchetState& s, std::uint64_t x, const pb::EpochTable& T) {
+    if (pb::next_attempt(s, T) == nullptr) return pb::kNoHold;
+    const std::optional<std::uint64_t> y = kept_only_h_act(p, s, x, T);
+    const std::uint8_t need = pb::open(p, s, x, T) || (y && x <= *y) ? pb::kLevelNextButOne : pb::kLevelNext;
+    std::uint64_t h = pb::kNoHold;
+    const pb::KeptWindows kw = pb::kept_windows(p, s, x);
+    for (std::size_t i = 0; i < kw.n; ++i)
+        if (kw.w[i].level >= need) h = std::min(h, pb::window_h_act(p, kw.w[i].k));
+    return h;
+}
+
+// 13: the remembered windows, the passed activation position.
+void passed_position() {
+    const pb::EpochTable none = release({});
+    const pb::EpochTable T1 = release({vote(P, 1, kR1, 0)});
+    const std::uint64_t h0 = pb::window_h_act(P, 0);
+    // the lock window among the remembered and the kept windows
+    {
+        // at x = H_act(6) = 10 L + 16,316 the kept windows are 6 .. 9, window 5 is the newest remembered one
+        const std::uint64_t x = pb::window_h_act(P, 6);
+        const pb::RatchetState both = with_windows(P, x, {5, 6}), later = with_windows(P, x, {6});
+        check(both.remembered.back() == pb::kLevelNext && both.levels.front() == pb::kLevelNext
+                  && !pb::locked(P, both, x, T1) && !pb::act(P, both, x, T1)
+                  && pb::h_act(P, both, x, T1) == std::optional<std::uint64_t>(pb::window_h_act(P, 5)),
+              "13 lock_remembered: the earliest level-1 window of the range is remembered, a later one is kept with its "
+              "activation position at x: the lock window is the remembered one, not locked, no activation at x");
+        check(pb::locked(P, later, x, T1) && pb::act(P, later, x, T1) == std::optional<Hash32>(kR1)
+                  && pb::h_act(P, later, x, T1) == std::optional<std::uint64_t>(x),
+              "13 lock_remembered: without the remembered level-1 window the kept one activates at x");
+        // a range from 8 L: at 14 L the kept windows are 10 .. 13, windows 7 and 8 are remembered
+        const pb::EpochTable from8 = release({vote(P, 1, kR1, 8 * L)});
+        const std::uint64_t y = 14 * L;
+        const pb::RatchetState w7 = with_windows(P, y, {7}), w8 = with_windows(P, y, {7, 8});
+        check(pb::open(P, w7, y, from8) && !pb::h_act(P, w7, y, from8) && pb::h_hold(P, w7, y, from8) == pb::kNoHold
+                  && pb::h_act(P, w8, y, from8) == std::optional<std::uint64_t>(pb::window_h_act(P, 8)),
+              "13 lock_outside_range: a remembered level-1 window before the own range is no lock window and sets no hold; "
+              "the first window of the range is");
+    }
+    // the hold at a passed activation position
+    {
+        const pb::RatchetState k = with_windows(P, h0 + 1, {0}), r = with_windows(P, 5 * L, {0});
+        check(pb::open(P, k, h0 + 1, T1) && k.levels.front() == pb::kLevelNext && pb::h_hold(P, k, h0 + 1, T1) == h0
+                  && pb::hold(P, k, h0, T1) && pb::open(P, r, 5 * L, T1) && r.remembered.back() == pb::kLevelNext
+                  && pb::h_hold(P, r, 5 * L, T1) == h0 && pb::hold(P, r, 5 * L - 1, T1),
+              "13 hold_open_passed: the own attempt open at x, its lock window's activation position below x: H_hold is "
+              "that position, the window kept (one position after it) or remembered (at 5 L)");
+        check(pb::h_hold(P, with_windows(P, h0, {0}), h0, T1) == pb::kNoHold && !pb::hold(P, with_windows(P, h0, {0}), h0 - 1, T1),
+              "13 hold_open_passed: at x = H_act the position is not passed: no hold, the node activates there");
+        const pb::RatchetState t = with_windows(P, 27 * L, {20});
+        check(!pb::open(P, t, 27 * L, T1) && !pb::locked(P, t, 27 * L, T1) && t.levels == std::array<std::uint8_t, 4>{}
+                  && pb::h_hold(P, t, 27 * L, T1) == pb::window_h_act(P, 20) && pb::hold(P, t, 27 * L - 1, T1),
+              "13 hold_after_timeout_remembered: after the timeout with the lock window remembered and no kept level-1 "
+              "window: H_hold is its activation position");
+        // window 25, the range's last, is the oldest remembered one up to x = 56 L - 1 and leaves S there
+        const std::uint64_t e = 56 * L;
+        const pb::RatchetState s1 = with_windows(P, e - 1, {25});
+        const pb::RatchetState s2 = pb::rs_step(P, s1, e - 1, {});
+        check(s1.remembered.front() == pb::kLevelNext && pb::h_hold(P, s1, e - 1, T1) == pb::window_h_act(P, 25)
+                  && pb::h_hold(P, s2, e, T1) == pb::kNoHold && !pb::hold(P, s2, e - 1, T1)
+                  && pb::frame_epoch_verdict(e, 0, pb::h_hold(P, s2, e, T1), pb::epoch_at_held(P, s2, e, T1)) == pb::FrameVerdict::Judge,
+              "13 hold_ends: at x = (k + 31) L, k the range's last level-1 window, no hold: the node builds and judges a "
+              "carrier of the epoch before the attempt");
+        // a deferred frame, never a strike, at and above the hold
+        const std::uint16_t ea = pb::epoch_at_held(P, r, 5 * L, T1);
+        check(ea == 0 && pb::frame_epoch_verdict(5 * L, 0, h0, ea) == pb::FrameVerdict::Defer
+                  && pb::frame_epoch_verdict(5 * L, 1, h0, ea) == pb::FrameVerdict::Defer,
+              "13 hold_unchanged_elsewhere: a frame above a passed-position hold is deferred, of either epoch, never struck");
+    }
+    // no own attempt, no level-1 window in the range, a window before the range: as with the kept windows alone
+    {
+        std::vector<std::uint64_t> all30;
+        for (std::uint64_t k = 10; k < 40; ++k) all30.push_back(k);
+        const pb::RatchetState full = with_windows(P, 40 * L, all30), zero = with_windows(P, 27 * L, {});
+        const pb::EpochTable far = release({vote(P, 1, kR1, 12 * L)});
+        const std::uint64_t x = 8 * L + 10;  // the kept windows are 4 .. 7
+        const pb::RatchetState a = with_windows(P, x, {0, 1, 5}), b = with_windows(P, x, {5});
+        check(full.levels.front() == pb::kLevelNext && full.remembered.front() == pb::kLevelNext
+                  && pb::h_hold(P, full, 40 * L, none) == pb::kNoHold && pb::h_hold(P, zero, 27 * L, T1) == pb::kNoHold
+                  && pb::h_hold(P, zero, 4 * L, T1) == pb::kNoHold,
+              "13 hold_unchanged_elsewhere: no own attempt: 30 level-1 windows set no hold; a range without a level-1 "
+              "window: no hold, open or after the timeout");
+        check(pb::h_hold(P, a, x, far) == pb::window_h_act(P, 5) && pb::h_hold(P, b, x, far) == pb::window_h_act(P, 5),
+              "13 hold_unchanged_elsewhere: before the attempt's start the kept level-1 window sets the hold (need 1), "
+              "remembered windows before the range set none");
+    }
+    // chains at L 5, GRACE 20, TIMEOUT 130 (W_R 4, N_W 26)
+    const pb::RatchetParams Q{5, 20, 130};
+    const pb::EpochTable Tq = release({vote(Q, 1, kR1, 0)});
+    const std::uint64_t hq = pb::window_h_act(Q, 0);  // 24
+    // a chain of a release without the attempt goes past the activation position of window 0; a node of the release
+    // with the attempt comes at every later position and takes the chain's S there
+    {
+        Sim sim(Q);
+        Node O("O", none), F("F", Tq);
+        const std::uint64_t gone = 31 * Q.window;  // the first x whose S holds no level of window 0
+        bool held = true, deferred = true, builds = true;
+        while (sim.pos < gone + 4 * Q.window) {
+            const std::uint64_t x = sim.pos;
+            Node N("N", Tq);
+            N.S = O.S;
+            N.h = x;
+            const std::uint64_t hh = N.hold_at(Q);
+            sim.nodes = {&O, &F, &N};
+            const Verdicts v = sim.extend(O, pb::make_ballot(x < Q.window ? 1 : 0, false));
+            if (x > hq && x < gone) {
+                held = held && hh == hq;
+                deferred = deferred && v.v[2] == pb::FrameVerdict::Defer && N.strikes == 0 && N.ar.rows().empty();
+            }
+            if (x >= gone) builds = builds && hh == pb::kNoHold && v.v[2] == pb::FrameVerdict::Judge && N.S == O.S;
+        }
+        check(O.strikes == 0 && O.first_hold == std::nullopt && O.h == gone + 4 * Q.window,
+              "13 late node, the old chain: the nodes without the attempt run on past the activation position");
+        check(F.h == hq && F.strikes == 1 && F.first_hold == std::nullopt && F.S.epoch_cur == 0,
+              "13 late node: a node of the release that stepped the chain from genesis strikes the carrier at the activation position");
+        check(held && deferred,
+              "13 late node: at every position past the activation position, while S shows window 0, a node that takes the "
+              "chain's S holds at that position: the next carrier is deferred, never struck, nothing activates");
+        check(builds, "13 hold_ends: from x = 31 L on S shows window 0 no more: the node judges the chain's carriers, no strike");
+    }
+    // two level-1 windows: a node that comes after the first one's activation position and before the second one's
+    {
+        Sim sim(Q);
+        Node O("O", none);
+        sim.nodes = {&O};
+        const std::uint64_t h6 = pb::window_h_act(Q, 6);  // 54
+        bool one = true, kept_activates = false;
+        while (sim.pos <= h6 + 1) {
+            const std::uint64_t x = sim.pos;
+            if (x >= 7 * Q.window) {  // both windows complete
+                one = one && pb::h_act(Q, O.S, x, Tq) == std::optional<std::uint64_t>(hq) && !pb::act(Q, O.S, x, Tq)
+                      && pb::h_hold(Q, O.S, x, Tq) == hq;
+                pb::RatchetState forgot = O.S;
+                forgot.remembered = {};
+                if (x == h6) kept_activates = pb::act(Q, forgot, x, Tq) == std::optional<Hash32>(kR1);
+            }
+            sim.extend(O, pb::make_ballot(x / Q.window == 0 || x / Q.window == 6 ? 1 : 0, false));
+        }
+        check(one && kept_activates,
+              "13 late_join_no_late_activation: windows 0 and 6 at level 1, a node that comes between their activation "
+              "positions: the hold is at window 0's, nothing activates at window 6's (an S without the remembered "
+              "levels would activate there)");
+    }
+    // a node that steps from genesis: the same activations, levels and holds as with the kept windows alone
+    {
+        // 150 = the first multiple of L at or after timeout + GRACE of the attempt at 0
+        const pb::EpochTable two = release({vote(Q, 1, kR1, 0), vote(Q, 2, kQ2, 150)});
+        Rng rng(43);
+        bool same = pb::deployment_table_valid(Q, pb::LaneNet::Regtest, two).ok;
+        std::uint64_t acts = 0, holds = 0;
+        for (std::uint64_t c = 0; c < 240 && same; ++c) {
+            pb::RatchetState s = pb::genesis_ratchet_state(kG), o = s;
+            bool yes = false;
+            for (std::uint64_t x = 0; x < 300; ++x) {
+                const std::uint64_t hh = pb::h_hold(Q, s, x, two);
+                const std::optional<Hash32> a = pb::act(Q, s, x, two);
+                const std::optional<std::uint64_t> y = kept_only_h_act(Q, o, x, two);
+                const bool ao = y && x == *y;
+                same = same && s == o && pb::base(o, two) && hh == kept_only_hold(Q, o, x, two) && a.has_value() == ao;
+                if (!same) break;
+                if (hh <= x) {
+                    ++holds;
+                    break;
+                }
+                // a window of yes ballots (every one, 1 in 4 or 1 in 16 by the chain), 4 of its 5 positions at least;
+                // one chain in 8 also names the next epoch outside its attempt's range
+                if (x % Q.window == 0) yes = rng.below(c % 3 == 0 ? 1 : c % 3 == 1 ? 4 : 16) == 0;
+                const bool name = yes && (pb::open(Q, s, x, two) || c % 8 == 0) && (x % Q.window != 2 || rng.below(2) == 0);
+                const pb::RatchetPlacement pl{1, pb::make_ballot(static_cast<std::uint16_t>(s.epoch_cur + (name ? 1 : 0)), false)};
+                const std::span<const pb::RatchetPlacement> placed(&pl, 1);
+                const Hash32 digest = ao ? pb::next_attempt(o, two)->rules_digest : Hash32{};
+                const pb::StepAt st = pb::rs_step_at(Q, s, x, placed, two);
+                same = same && st.row.has_value() == ao && (!st.row || (st.row->h_act == x && st.row->rules_digest == digest));
+                if (st.row) ++acts;
+                s = st.s;
+                o = pb::rs_step(Q, o, x, placed, ao, digest);
+            }
+        }
+        check(same && acts > 0 && holds > 0,
+              "13 follower_same: 240 chains stepped from genesis: at every position the activation, its AR row, the state "
+              "and the hold are those of the kept windows alone");
+    }
+    // the HELLO trailer of an S past the timeout with the earliest level-1 window remembered, a later one kept
+    {
+        // at x = 29 L the kept windows are 25 .. 28 and window 24 is the newest remembered one; the activation position
+        // of 24 is below x, the one of 25 above it
+        const std::uint64_t x = 29 * L;
+        const pb::RatchetState with = with_windows(P, x, {24, 25}), without = with_windows(P, x, {25});
+        const pb::HelloTrailer tw = pb::hello_trailer(P, with, x, T1), to = pb::hello_trailer(P, without, x, T1);
+        const Hash32 dd = pb::descriptor_digest(vote(P, 1, kR1, 0));
+        check(pb::window_h_act(P, 24) < x && x <= pb::window_h_act(P, 25) && tw.epoch_cur == 0 && tw.deploy_top == 0
+                  && tw.deploy_digest == Hash32{} && tw.next_digest == Hash32{},
+              "13 hello_passed_window: the lock window passed: deploy_top = epoch_cur, deploy_digest and next_digest zero");
+        check(to.epoch_cur == 0 && to.deploy_top == 1 && to.deploy_digest == dd && to.next_digest == dd,
+              "13 hello_passed_window: without the remembered level: deploy_top = epoch_cur + 1, the attempt's digests");
+        pb::PathbHello ours;
+        ours.node_nonce = 1;
+        ours.tail.rules = pb::rules_block(pb::epoch0_lane_rules(pb::LaneNet::Mainnet));
+        ours.trailer = pb::hello_trailer(P, with, x, none);
+        bool accepted = true;
+        for (const pb::HelloTrailer& t : {tw, to}) {
+            pb::PathbHello theirs = ours;
+            theirs.node_nonce = 2;
+            theirs.trailer = t;
+            const pb::HelloCheck hc = pb::pathb_hello_check(ours, theirs, std::nullopt, 0, pb::kRuledLaneParams.open_bins);
+            accepted = accepted && hc.verdict == pb::HelloVerdict::Accept && hc.strike == 0 && !hc.trailer_alarm && !hc.other_epoch;
+        }
+        check(accepted, "13 hello_passed_window: a peer's HELLO check accepts either trailer, strike 0, no trailer alarm");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -707,5 +952,6 @@ int main() {
     kind2();
     commitment_and_paid();
     own_attempt_hold();
+    passed_position();
     return finish("v37_xmr_epoch_kat");
 }
