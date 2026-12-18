@@ -854,7 +854,7 @@ static void name_other_stores(const XmrNodeConfig& cfg, const std::filesystem::p
 static pb::BallotChoice ballot_now(pb::PathbNode& n, const std::optional<std::uint32_t>& vote) {
     const pb::CarrierNode& b = n.tree().best();
     const pb::PathbNodeConfig& c = n.config();
-    return pb::ballot_to_write(c.rp, b.rs, b.pos + 1, c.T, vote, c.vote_no);
+    return pb::ballot_to_write(c.rp, b.rs, b.pos + 1, n.table(), vote, c.vote_no);
 }
 
 static const char* template_status_name(pb::TemplateStatus s) {
@@ -1150,7 +1150,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     pb::StoreForStart started = pb::load_store_for_start(
             [&](std::uint64_t depth) {
                 li.journal_depth = depth;
-                return pb::pathb_load(*kv, sr.identity.pool_id, G, li);
+                return pb::pathb_load_own_chain(*kv, sr.identity.pool_id, G, li);
             },
             depth_floor, depth_asked);
     pb::configure_depths(nc, started, depth_asked);
@@ -1289,6 +1289,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                                         .c_str());
         std::printf("store: side carriers (K_PSIDE): %zu placed, %zu skipped, %zu torn rows moved aside\n",
                     side_loaded, side_skipped, side_aside);
+        if (lr.past_vote)
+            std::printf("store: the pool's rules changed at position %llu and this store's chain kept the old ones "
+                        "(epoch %u): the node goes on with its chain, the miners keep their work\n",
+                        static_cast<unsigned long long>(lr.past_vote->h_act),
+                        static_cast<unsigned>(lr.past_vote->epoch));
     } else {
         node = std::make_unique<pb::PathbNode>(nc, io, kv.get(), pb::PathbNode::LoadFailed{});
         // the joiner path

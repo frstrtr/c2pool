@@ -307,6 +307,38 @@ inline std::optional<std::uint64_t> passed_h_act(const RatchetParams& p, const R
     return y;
 }
 
+// The table of a chain that went past a vote without taking its rules: `T` less the attempts for an epoch above
+// `epoch`, the chain's own. The compiled rules stay.
+inline EpochTable older_table(const EpochTable& T, std::uint16_t epoch) {
+    EpochTable o = T;
+    std::erase_if(o.attempts, [&](const Deployment& d) { return d.epoch_no > epoch; });
+    return o;
+}
+
+// The table a node reads its own chain with: from the state at its tip (x = tip + 1) and the node's full table `T`,
+// the older one while that chain is past the activation position of a passed vote, else `T`.
+inline EpochTable table_of_chain(const RatchetParams& p, const RatchetState& s, std::uint64_t x, const EpochTable& T) {
+    return passed_h_act(p, s, x, T).has_value() ? older_table(T, s.epoch_cur) : T;
+}
+
+// `stated` at position x is the epoch of the other side of a vote of the full table `T`, the chain having `epoch` at x
+// and the state `s` at x - 1: the epoch before, on a chain whose epoch a vote brought; or the epoch after, on a chain
+// at or past the activation position of a passed vote it did not take. Any other number is none.
+inline bool other_side_of_vote(const RatchetParams& p, const RatchetState& s, std::uint64_t x, std::uint32_t stated,
+                               std::uint16_t epoch, const EpochTable& T) noexcept {
+    if (stated + 1 == epoch) {
+        const Deployment* d = own_attempt(T, epoch);
+        return d != nullptr && d->kind == kKindVote;
+    }
+    if (stated == std::uint32_t{epoch} + 1 && epoch == s.epoch_cur) {
+        const Deployment* d = next_attempt(s, T);
+        if (d == nullptr || d->kind != kKindVote || !base(s, T)) return false;
+        const std::optional<std::uint64_t> y = h_act(p, s, x, T);
+        return y.has_value() && *y <= x;
+    }
+    return false;
+}
+
 inline bool implements(const RatchetParams& p, const RatchetState& s, std::uint64_t x, const EpochTable& T) noexcept {
     return open(p, s, x, T) || locked(p, s, x, T);
 }
@@ -402,6 +434,25 @@ private:
     std::vector<ActivationRow> rows_;
     bool joiner_ = false;
 };
+
+// A chain's side of a vote of the full table: the activation position it holds and the epoch it states there. older: it
+// went past that position without taking the new rules (read from its state); else its activation record names it.
+struct VoteSide {
+    std::uint64_t h_act = 0;
+    std::uint16_t epoch = 0;
+    bool older = false;
+};
+
+// From the state and the record at the chain's tip; nullopt: the chain holds no such position.
+inline std::optional<VoteSide> vote_side(const RatchetParams& p, const RatchetState& s, std::uint64_t tip,
+                                         const ActivationRecord& ar, const EpochTable& T) {
+    if (const std::optional<std::uint64_t> y = passed_h_act(p, s, tip + 1, T)) return VoteSide{*y, s.epoch_cur, true};
+    const Deployment* d = own_attempt(T, s.epoch_cur);
+    if (d == nullptr || d->kind != kKindVote || ar.rows().empty()) return std::nullopt;
+    const ActivationRow& r = ar.rows().back();
+    if (r.epoch != s.epoch_cur || r.h_act > tip) return std::nullopt;
+    return VoteSide{r.h_act, r.epoch, false};
+}
 
 // ---------------------------------------------------------------------------
 // rs_step_at: the only entry point the wiring calls

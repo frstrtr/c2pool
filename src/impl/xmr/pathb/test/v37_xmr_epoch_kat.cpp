@@ -465,6 +465,23 @@ void kind2() {
           "10 the configured file merges into T on regtest");
     pb::EpochTable main_t = release({});
     check(!pb::merge_configured_deployments(pb::LaneNet::Mainnet, main_t, file).ok, "10 the configured file is refused on mainnet");
+    // a vote in the file is refused on every network and not taken; the file of a fixed position above still merges
+    {
+        bool refused = true, untouched = true;
+        const std::vector<pb::Deployment> votes{vote(R, 1, kR1, 0)};
+        for (const pb::LaneNet net : pb::kLaneNets) {
+            pb::EpochTable t = release({});
+            const pb::StartupCheck c = pb::merge_configured_deployments(net, t, votes);
+            refused = refused && !c.ok;
+            untouched = untouched && t.attempts.empty();
+        }
+        pb::EpochTable t = release({});
+        const pb::StartupCheck c = pb::merge_configured_deployments(pb::LaneNet::Regtest, t, votes);
+        check(refused && untouched && c.why.find("kind 2 only") != std::string::npos,
+              "10 file_refuses_vote: a vote in the configured file is refused, the table takes nothing of it: " + c.why);
+        check(up.attempts.size() == 1 && up.attempts[0] == k2,
+              "10 file_refuses_vote: a file of a fixed position is taken as before");
+    }
     check(!pb::deployment_table_valid(R, pb::LaneNet::Mainnet, up).ok && pb::deployment_table_valid(R, pb::LaneNet::Regtest, up).ok,
           "10 a table with a kind-2 descriptor: refused at start-up on mainnet, accepted on regtest");
     check(pb::implements2(up, k2) && !pb::implements2(lacks, k2), "10 implements2: compiled digest == descriptor digest");
@@ -843,6 +860,47 @@ void passed_position() {
               "13 late node: at every position past the activation position, while S shows window 0, a node that takes the "
               "chain's S holds at that position: the next carrier is deferred, never struck, nothing activates");
         check(builds, "13 hold_ends: from x = 31 L on S shows window 0 no more: the node judges the chain's carriers, no strike");
+    }
+    // the two sides of that vote: the table a chain is read with, its side, and which other epoch is the other side's
+    {
+        Sim so(Q), sn(Q);
+        Node O("O", none), U("U", Tq);
+        so.nodes = {&O};
+        sn.nodes = {&U};
+        const std::uint64_t gone = 31 * Q.window;
+        bool table = true, side = true, old_side = true;
+        while (so.pos <= gone + Q.window) {
+            const std::uint64_t x = so.pos;  // O.S is the state at x - 1
+            const bool passed = x > hq && x < gone;
+            const pb::EpochTable t = pb::table_of_chain(Q, O.S, x, Tq);
+            table = table && t.attempts.size() == (passed ? 0u : 1u) && t.compiled.size() == Tq.compiled.size();
+            const std::optional<pb::VoteSide> v = pb::vote_side(Q, O.S, x - 1, O.ar, Tq);
+            side = side && v.has_value() == passed && (!passed || (v->h_act == hq && v->epoch == 0 && v->older));
+            // from the activation position on, while S shows the window: the epoch after, and no other number
+            old_side = old_side && pb::other_side_of_vote(Q, O.S, x, 1, 0, Tq) == (x >= hq && x < gone)
+                       && !pb::other_side_of_vote(Q, O.S, x, 0, 0, Tq) && !pb::other_side_of_vote(Q, O.S, x, 2, 0, Tq);
+            (void)so.extend(O, pb::make_ballot(x < Q.window ? 1 : 0, false));
+        }
+        check(table, "13 table_of_chain: past the activation position, while S shows the window, the older table (its attempt "
+                     "left out, the compiled rules kept); before and after it the full one");
+        check(side, "13 vote_side: the old chain holds position 24 with epoch 0 exactly as long");
+        bool new_side = true, named = true;
+        while (sn.pos <= hq + 2 * Q.window) {
+            const std::uint64_t x = sn.pos;
+            const std::uint16_t e = pb::epoch_at_held(Q, U.S, x, Tq);
+            new_side = new_side && e == (x >= hq ? 1 : 0)
+                       && pb::other_side_of_vote(Q, U.S, x, 0, e, Tq) == (x >= hq) && !pb::other_side_of_vote(Q, U.S, x, 2, e, Tq);
+            const std::optional<pb::VoteSide> v = pb::vote_side(Q, U.S, x - 1, U.ar, Tq);
+            named = named && v.has_value() == (x > hq) && (!v || (v->h_act == hq && v->epoch == 1 && !v->older));
+            (void)sn.extend(U, pb::make_ballot(x < Q.window || x >= hq ? 1 : 0, false));
+        }
+        check(U.ar.rows().size() == 1 && old_side && new_side && named,
+              "13 other_epoch_deferred: at the activation position and above, the other side's epoch is the other one of the "
+              "two the vote names, on both chains; below it, and for any other number, it is none");
+        pb::EpochTable fixed = Tq;
+        fixed.attempts[0].kind = pb::kKindFixed;
+        check(!pb::other_side_of_vote(Q, U.S, sn.pos, 0, 1, fixed) && !pb::vote_side(Q, U.S, sn.pos - 1, U.ar, fixed),
+              "13 other_epoch_deferred: an epoch that a fixed position brought has no other side");
     }
     // two level-1 windows: a node that comes after the first one's activation position and before the second one's
     {

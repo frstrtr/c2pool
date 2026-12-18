@@ -109,8 +109,11 @@
 //                page; J reaches the tip in 60 s;
 //   latestart    an empty-store node whose one peer serves a chain past the
 //                activation position of the node's own passed vote: it steps
-//                from position 0, refuses the peer's carrier there, and its
-//                catch-up toward that peer stays open; one strike an arrival;
+//                from position 0, the peer's carrier there waits, never struck,
+//                and its catch-up toward that peer stays open;
+//   cform_moves  a node updated late whose store went past that position: it
+//                goes on with the old chain under the older table; a heavier
+//                chain with the rules takes it over, the full table again;
 //   hp_stale     one FC_GETHEADERS in flight per peer until a frame of its
 //                reply arrives: an arrived reply is not retired at P-53; a
 //                retired request takes no new one, its reply DROPs; the relay;
@@ -8665,21 +8668,22 @@ void catchfull() {
 // position 0 a chain that went past the vote's activation position without activating there. L 5, GRACE 20, TIMEOUT 130:
 // the votes of window 0 set the activation position 24. V (its table lists the vote) builds positions 1 .. 4; A (its
 // table does not) follows them and builds 5 .. 30; J (as V, empty) has a link to A only. J steps from position 0 in its
-// own state: A's carrier at 24 is below the epoch of J's S there. `builds`: J places a carrier of its own within each
-// abandon timeout (V's carriers on the same state, taken as J's own); else its best tip stands still.
+// own state: A's carrier at 24 states the epoch of the vote's other side and waits at J, never struck. A is 6 positions
+// past J, far below the heights that would keep J at 23. `builds`: J places a carrier of its own within each abandon
+// timeout (V's carriers on the same state, taken as J's own); else its best tip stands still.
 struct LateStart {
     bool setup = false;
-    bool refused = false;                   // J's tip at 23 of A's chain with A's S there, A's 24 not held, one strike
+    bool waits = false;                     // J's tip at 23 of A's chain with A's S there, A's 24 parked, no strike
     bool activates = false;                 // that S activates at 24; J's activation record is empty
     std::uint64_t own = 0;                  // the carriers J placed as its own
     std::vector<pb::ActivationRow> ar;      // J's activation record at the end
     std::uint16_t epoch = 0;                // epoch_cur at J's tip at the end
     bool held = false;                      // A's carrier at 24 held by J at the end
     std::uint64_t asks = 0, arrivals = 0;   // J's asks of A's carrier at 24; its frames that reached J
-    std::uint64_t asks0 = 0;                // the asks of it up to the first strike
+    std::uint64_t asks0 = 0;                // the asks of it up to its first parking
     std::uint64_t strikes = 0, lines = 0;   // J's strikes of A; J's STRIKE lines that name that carrier
-    std::uint64_t rounds = 0, reasks = 0;   // since the first strike: the catch-up's header asks, the parent re-asks
-    std::uint64_t span = 0;                 // the seconds from the first strike to the end
+    std::uint64_t rounds = 0, reasks = 0;   // since its first parking: the catch-up's header asks, the parent re-asks
+    std::uint64_t span = 0;                 // the seconds from its first parking to the end
     std::uint64_t rounds_after = 0;         // the catch-up's header asks after A left
 };
 LateStart late_start(bool builds) {
@@ -8734,11 +8738,11 @@ LateStart late_start(bool builds) {
     };
     const std::uint64_t pa = w.id(j.node, a.node), timeout = pb::kAbandonTimeoutDefault;
     w.connect(j.node, a.node);
-    for (int s = 0; s < 60 && j.relay->strikes_of(pa) == 0; ++s) catch_second(h, w, {a.relay.get(), j.relay.get()});
+    for (int s = 0; s < 60 && !h[j.node].deferred().holds_id(*at); ++s) catch_second(h, w, {a.relay.get(), j.relay.get()});
     {
         const pb::CarrierNode& b = h[j.node].tree().best();
-        out.refused = j.relay->strikes_of(pa) == pb::strike_tokens(pb::AdmitVerdict::Strike) && b.id == *below
-                      && b.rs == h[a.node].tree().find(*below)->rs && h[j.node].tree().find(*at) == nullptr;
+        out.waits = j.relay->strikes_of(pa) == 0 && h[j.node].deferred().holds_id(*at) && b.id == *below
+                    && b.rs == h[a.node].tree().find(*below)->rs && h[j.node].tree().find(*at) == nullptr;
         out.activates = pb::act(rp, b.rs, y, with) == std::optional<pb::Hash32>(d1) && h[j.node].ar().rows().empty();
     }
     out.asks0 = out.asks;
@@ -8774,7 +8778,7 @@ LateStart late_start(bool builds) {
     out.rounds_after = j.relay->stats().catchup_requests.load() - rounds1;
     w.edit = nullptr;
     g_relay_lines = nullptr;
-    std::printf("  latestart (%s): own carriers %llu; in %llu s after the first strike: catch-up asks %llu, parent re-asks %llu; "
+    std::printf("  latestart (%s): own carriers %llu; in %llu s after the first parking: catch-up asks %llu, parent re-asks %llu; "
                 "asks of A's carrier at 24 %llu, arrivals %llu, strikes %llu, lines %llu\n",
                 builds ? "J builds" : "J stands still", (unsigned long long)out.own, (unsigned long long)out.span,
                 (unsigned long long)out.rounds, (unsigned long long)out.reasks, (unsigned long long)out.asks,
@@ -8783,33 +8787,152 @@ LateStart late_start(bool builds) {
 }
 void latestart() {
     const std::uint64_t timeout = pb::kAbandonTimeoutDefault;
-    // J's best tip stands still after the strike
+    // J's best tip stands still after A's carrier at 24 was parked
     const LateStart s = late_start(false);
     check(s.setup, "latestart: A at 30 without an activation; V, following A, stopped at 23");
-    check(s.refused && s.activates && !s.held,
+    check(s.waits && s.activates && !s.held,
           "latestart: catchup_from_zero_alone: J steps from position 0 to 23 in A's state, its S activates the vote at 24 "
-          "and A's carrier there is refused with one strike");
+          "and A's carrier there waits, no strike");
     check(s.rounds >= 2 && s.rounds <= s.span / timeout + 1 && s.reasks <= s.span / timeout + 1,
-          "latestart: catchup_after_strike: the catch-up toward A stays open: it asks A again, at most once per abandon "
+          "latestart: catchup_after_hold: the catch-up toward A stays open: it asks A again, at most once per abandon "
           "timeout, as the parent re-ask does (catch-up asks " + std::to_string(s.rounds) + ", parent re-asks "
                   + std::to_string(s.reasks) + " in " + std::to_string(s.span) + " s)");
-    check(s.arrivals >= 3 && s.arrivals <= s.asks && s.asks - s.asks0 <= s.rounds + s.reasks
-                  && s.strikes == s.arrivals * pb::strike_tokens(pb::AdmitVerdict::Strike) && s.lines == s.arrivals,
-          "latestart: catchup_after_strike: A's carrier at 24 is asked at most once per such ask; each arrival is judged "
-          "anew: one strike, one line (arrivals " + std::to_string(s.arrivals) + ", strikes " + std::to_string(s.strikes)
-                  + ", lines " + std::to_string(s.lines) + ")");
-    check(s.rounds_after == 0, "latestart: catchup_after_strike: A leaves: no more catch-up asks");
+    check(s.arrivals >= 1 && s.arrivals <= s.asks && s.asks - s.asks0 <= s.rounds + s.reasks && s.strikes == 0 && s.lines == 0,
+          "latestart: catchup_after_hold: A's carrier at 24 is asked at most once per such ask and is never struck (arrivals "
+                  + std::to_string(s.arrivals) + ", strikes " + std::to_string(s.strikes) + ", lines "
+                  + std::to_string(s.lines) + ")");
+    check(s.rounds_after == 0, "latestart: catchup_after_hold: A leaves: no more catch-up asks");
     // J builds within each timeout
     const LateStart b = late_start(true);
-    check(b.setup && b.refused && b.activates && b.own >= 3 && !b.held && b.epoch == 1 && b.ar.size() == 1
+    check(b.setup && b.waits && b.activates && b.own >= 3 && !b.held && b.epoch == 1 && b.ar.size() == 1
                   && b.ar[0].epoch == 1 && b.ar[0].h_act == 24,
           "latestart: catchup_from_zero_alone: J's own carrier at 24 is placed on its activated state (one row at 24; own "
           "carriers " + std::to_string(b.own) + ")");
-    check(b.rounds == 0 && b.asks - b.asks0 == b.reasks && b.reasks <= b.span / timeout + 1
-                  && b.strikes == b.arrivals * pb::strike_tokens(pb::AdmitVerdict::Strike),
-          "latestart: catchup_after_strike: while J builds within each abandon timeout no catch-up round runs; A's carrier "
-          "at 24 is asked only by the parent re-ask for the frames that wait on it, at most once per timeout (parent "
-          "re-asks " + std::to_string(b.reasks) + " in " + std::to_string(b.span) + " s)");
+    check(b.rounds == 0 && b.asks - b.asks0 <= b.reasks && b.reasks <= b.span / timeout + 1 && b.strikes == 0 && b.lines == 0,
+          "latestart: catchup_after_hold: while J builds within each abandon timeout no catch-up round runs; A's carrier at 24 "
+          "is asked again by a parent re-ask at most, once per timeout (parent re-asks " + std::to_string(b.reasks) + " in "
+                  + std::to_string(b.span) + " s), no strike");
+}
+
+// The table of a release that lists one vote (epoch 1) and its nodes' parameters: L 5, GRACE 20, TIMEOUT 130, the votes
+// of window 0 set the activation position 24.
+constexpr pb::RatchetParams kVoteRp{5, 20, 130};
+pb::EpochTable vote_table(const KatNet& net) {
+    pb::PathbLaneRules r1 = pb::epoch0_lane_rules(pb::LaneNet::Regtest);
+    r1.coverage = static_cast<std::uint8_t>(r1.coverage + 1);  // epoch 1's list
+    const pb::Hash32 d1 = pb::rules_digest(r1);
+    pb::EpochTable t = table0(net);
+    t.compiled.push_back(pb::CompiledEpoch{1, d1, r1});
+    t.attempts.push_back(pb::Deployment{1, d1, pb::kKindVote, 0, kVoteRp.timeout, 0});
+    return t;
+}
+// Node n mines `count` carriers on its best tip, the follower's tip moving on at every sixth position.
+bool mine_more(Harness& h, FakeWire& w, const KatRelay& n, std::uint64_t count, std::uint32_t nonce) {
+    for (std::uint64_t i = 0; i < count; ++i) {
+        const std::uint64_t x = h[n.node].tree().best().pos + 1;
+        if (x % 6 == 0) h.tick_monero();
+        if (!mine_on(h, w, n.node, static_cast<std::size_t>(x % 5), nonce + static_cast<std::uint32_t>(x))) return false;
+    }
+    return true;
+}
+// The epoch stated by the carrier at node i's best tip.
+std::optional<std::uint16_t> tip_epoch(Harness& h, std::size_t i) {
+    const pb::CarrierBodyV3* c = h[i].bodies().get(h[i].tree().best().id);
+    return c != nullptr ? std::optional<std::uint16_t>(c->own.side.rules_epoch) : std::nullopt;
+}
+// One second of the relays, then the queued join attempts of `j` (the join worker in manual mode).
+void join_second(Harness& h, FakeWire& w, std::initializer_list<pb::PathbRelayNode*> rs, pb::PathbRelayNode& j) {
+    catch_second(h, w, rs);
+    for (int m = 0; m < 4; ++m)
+        if (!j.join_step()) break;
+    w.run();
+}
+void one_tail(pb::PathbRelayOptions& o) { o.join_min_peers = 1; }  // a join is attempted with one peer
+
+// (defined below)
+KatRelay kat_relay_loaded(Harness& h, FakeWire& w, const MemoryKv& from, const pb::PathbNodeConfig& cfg,
+                          const std::function<void(pb::PathbRelayOptions&)>& tweak,
+                          const std::function<void(pb::PathbNodeIo&)>& io_tweak, std::optional<std::uint64_t> load_depth);
+
+// cform_moves: a node updated late whose own store went past the activation position 24 on the old chain. V (its table
+// lists the vote) builds 1 .. 4, O (its table does not) the old chain from 5 on; C has V's table and starts from O's
+// store at 30. The table follows C's tip: the older one while its chain is past 24 without the rules, the full one after
+// V's heavier chain took C over, and the full one again once S shows the voted window no more (tip 154).
+void cform_moves() {
+    const KatNet net;
+    const pb::EpochTable with = vote_table(net);
+    const auto rules = [](pb::PathbNodeConfig& c) { c.rp = kVoteRp; };
+    std::map<std::size_t, std::vector<std::string>> lines;
+    g_relay_lines = &lines;
+    Harness h(net);
+    FakeWire w;
+    KatRelay v = kat_relay(h, w, with, true, false, nullptr, rules);
+    KatRelay o = kat_relay(h, w, table0(net), true, false, nullptr, rules, nullptr, /*persist=*/true);
+    w.connect(v.node, o.node);
+    w.run();
+    const std::uint64_t y = pb::window_h_act(kVoteRp, 0);
+    bool ok = y == 24 && mine_more(h, w, v, kVoteRp.window - 1, 42000) && mine_more(h, w, o, 30 - (kVoteRp.window - 1), 42100);
+    ok = ok && h[o.node].tree().best().pos == 30 && h[o.node].ar().rows().empty() && h[v.node].tree().best().pos == y - 1;
+    w.links[v.node]->disconnect(w.id(v.node, o.node));
+    w.run();
+    check(ok, "cform_moves: set-up: the old chain at 30 without the rules, V at 23");
+    if (!ok) {
+        g_relay_lines = nullptr;
+        return;
+    }
+    pb::PathbNodeConfig cfg = h.config(with, false);
+    cfg.rp = kVoteRp;
+    KatRelay c = kat_relay_loaded(h, w, *h.kvs[0], cfg, one_tail, nullptr, std::nullopt);
+    w.connect(c.node, o.node);
+    w.run();
+    catch_second(h, w, {o.relay.get(), c.relay.get()});
+    const auto trailer = [&] { return h[c.node].our_hello(1, 0).trailer; };
+    check(h[c.node].table().attempts.empty() && h[c.node].tree().best().pos == 30 && !h[c.node].hold_state().hold
+                  && trailer().next_digest == pb::Hash32{} && trailer().deploy_top == 0,
+          "cform_moves: C starts from a store past 24 on the old chain: the older table, no hold, its HELLO names no vote");
+    bool works = true;
+    for (std::uint32_t i = 0; i < 2 && works; ++i)
+        works = mine_more(h, w, c, 1, 42300) && tip_epoch(h, c.node) == std::optional<std::uint16_t>(0)
+                && h[o.node].tree().best().id == h[c.node].tree().best().id;
+    check(works && h[c.node].tree().best().pos == 32 && h[c.node].table().attempts.empty(),
+          "cform_moves: C's miners keep their work: two shares of its own placed with epoch 0 and taken by the old chain's "
+          "node, the older table still after the tip moved");
+    w.links[c.node]->disconnect(w.id(c.node, o.node));
+    w.run();
+    // V's chain with the rules, heavier than C's: C goes over through the joiner, though the fork at 23 lies above its
+    // journal base
+    const bool grown = mine_more(h, w, v, 60 - (y - 1), 42400) && h[v.node].ar().rows().size() == 1;
+    const pb::Hash32 tip = h[v.node].tree().best().id;
+    w.connect(c.node, v.node);
+    int secs = 0;
+    for (; secs < 60 && h[c.node].tree().best().id != tip; ++secs)
+        join_second(h, w, {v.relay.get(), c.relay.get()}, *c.relay);
+    bool named = false;
+    for (const std::string& l : lines[c.node]) named = named || l.find("on the other side of a passed vote") != std::string::npos;
+    const std::vector<pb::ActivationRow>& ar = h[c.node].ar().rows();
+    check(grown && h[c.node].tree().best().id == tip && named && h[c.node].table().attempts.size() == 1 && ar.size() == 1
+                  && ar[0].epoch == 1 && ar[0].h_act == y && !h[c.node].hold_state().hold
+                  && c.relay->strikes_of(w.id(c.node, v.node)) == 0 && v.relay->strikes_of(w.id(v.node, c.node)) == 0,
+          "cform_moves: a heavier chain with the rules takes C over in " + std::to_string(secs)
+                  + " s: one fork on two sides is deep, the joiner adopts it, the full table stands again, no strike");
+    check(mine_more(h, w, c, 1, 42500) && tip_epoch(h, c.node) == std::optional<std::uint16_t>(1)
+                  && h[v.node].tree().best().id == h[c.node].tree().best().id,
+          "cform_moves: C's next share states epoch 1 and is taken by V");
+    // the voted window leaves S: the full table, no hold, the chain goes on
+    const std::uint64_t gone = 31 * kVoteRp.window;  // the first x whose S shows window 0 no more
+    const bool long_chain = mine_more(h, w, o, gone - 3 - h[o.node].tree().best().pos, 43000);
+    KatRelay d = kat_relay_loaded(h, w, *h.kvs[0], cfg, nullptr, nullptr, std::nullopt);
+    w.connect(d.node, o.node);
+    w.run();
+    catch_second(h, w, {o.relay.get(), d.relay.get()});
+    const bool before = h[d.node].tree().best().pos == gone - 3 && h[d.node].table().attempts.empty();
+    const bool last = mine_more(h, w, d, 1, 43500) && h[d.node].table().attempts.empty();
+    const bool first = mine_more(h, w, d, 1, 43500) && h[d.node].table().attempts.size() == 1 && !h[d.node].hold_state().hold;
+    check(long_chain && before && last && first && mine_more(h, w, d, 1, 43500)
+                  && tip_epoch(h, d.node) == std::optional<std::uint16_t>(0) && h[d.node].ar().rows().empty(),
+          "cform_moves: once S shows the voted window no more (tip 154) the full table stands again, no hold, and the node "
+          "goes on with epoch 0");
+    g_relay_lines = nullptr;
 }
 
 // relaybindswitch: a carrier the walk of a receipt binds and places is counted as a received frame. A, L and X: L, cut
@@ -12344,9 +12467,10 @@ KatRelay kat_relay_loaded(Harness& h, FakeWire& w, const MemoryKv& from, const p
     h.kvs.push_back(std::make_unique<MemoryKv>(from));
     MemoryKv& kv = *h.kvs.back();
     pb::LoadInputs in;
+    in.rp = cfg.rp;
     in.T = cfg.T;
     in.journal_depth = load_depth.value_or(cfg.journal_depth);
-    pb::LoadResult lr = pb::pathb_load(kv, h.net.pool_id, h.net.rules_g, in);
+    pb::LoadResult lr = pb::pathb_load_own_chain(kv, h.net.pool_id, h.net.rules_g, in);
     if (!lr.state) throw std::runtime_error("kat_relay_loaded: the store does not load");
     pb::PathbNodeIo io = k.relay->bind_io(h.io(k.node));
     if (io_tweak) io_tweak(io);
@@ -25867,6 +25991,7 @@ int main(int argc, char** argv) {
                                 {"catchlost", catchlost, 1},
                                 {"catchfull", catchfull, 0},
                                 {"latestart", latestart, 1},
+                                {"cform_moves", cform_moves, 3},
                                 {"hp_stale", hp_stale, 0},
                                 {"hp_tipkeep", hp_tipkeep, 2},
                                 {"hp_tip_in_page", hp_tip_in_page, 0},

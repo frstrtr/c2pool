@@ -206,7 +206,7 @@ struct AdmitEnv {
     XmrKeyRef author;                   // the network's author reference (K16)
     const LaneParams& p;
     const RatchetParams& rp;
-    const EpochTable& T;                // the compiled table
+    const EpochTable& T;                // the table the node's chain is read with
     const ActivationRecord& ar;
     Hash32 pool_id{};
     std::uint64_t j0 = 0;               // journal_j0(p, D_fin)
@@ -217,6 +217,7 @@ struct AdmitEnv {
     std::function<bool(const HashingBlob&, std::uint64_t d, const Hash32& seed)> randomx;
     AlarmSink& alarm;
     const ClaimView* claims = nullptr;  // the claim extension point: nullptr = the full node
+    const EpochTable* full = nullptr;   // the node's full table, where T may be the older one (nullptr: T)
 };
 
 // ---------------------------------------------------------------------------
@@ -1139,7 +1140,14 @@ inline std::optional<AdmitResult> epoch_row(const AdmitEnv& env, const Body& b, 
     const std::uint64_t hold_at = h_hold(env.rp, tip.rs, x, env.T);
     switch (frame_verdict(x, b.r->side.rules_epoch, hold_at, ea)) {
         case FrameVerdict::Judge: return std::nullopt;
-        case FrameVerdict::Strike: return fail_row(env, AdmitVerdict::Strike, row, basis, b.id, idx);
+        case FrameVerdict::Strike:
+            // the epoch of the other side of a passed vote, at its activation position or above: not judged here, no
+            // strike; any other number is struck
+            if (ea.kind == EpochAtKind::Epoch
+                && other_side_of_vote(env.rp, tip.rs, x, b.r->side.rules_epoch, ea.epoch,
+                                      env.full != nullptr ? *env.full : env.T))
+                return defer(Missing::Hold, row, idx);
+            return fail_row(env, AdmitVerdict::Strike, row, basis, b.id, idx);
         case FrameVerdict::Defer:
             return defer(ea.kind == EpochAtKind::Defer ? Missing::EpochGrace : Missing::Hold, row, idx);
     }

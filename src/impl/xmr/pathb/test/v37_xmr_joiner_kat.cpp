@@ -1608,6 +1608,7 @@ struct FullChain final : pb::AdoptedChain {
     KatNode* n;
     mutable pb::Hash32 profile_tip{};
     mutable std::shared_ptr<const pb::BoundWork> profile;
+    const pb::EpochTable* release = nullptr;  // the node's full table (none: the one its chain was built with)
     explicit FullChain(KatNode& k) : n(&k) {}
     bool holds(const pb::Hash32& id) const override { return n->tree.find(id) != nullptr; }
     bool on_chain(const pb::Hash32& id) const override {
@@ -1635,6 +1636,10 @@ struct FullChain final : pb::AdoptedChain {
     }
     pb::Hash32 tip() const override { return n->store.best_tip(); }
     std::uint64_t open_placements() const override { return pb::open_bin_placements(n->store); }
+    std::optional<pb::VoteSide> vote() const override {
+        const pb::CarrierNode& b = n->tree.best();
+        return pb::vote_side(n->RP, b.rs, b.pos, n->ar, release != nullptr ? *release : n->T);
+    }
 };
 
 pb::Hash32 hid(std::uint8_t b) { pb::Hash32 h{}; h.fill(b); return h; }
@@ -2379,32 +2384,33 @@ void latejoin() {
         return x;
     };
     const auto tail = [](const OneJoin& x) { return x.r ? ": " + rep_desc(*x.r) : std::string(": no attempt"); };
+    // the attempt ended on the hold: not served, no token, the server not excluded, its pair queued again
+    const auto waits = [](const OneJoin& x, const KatServer& s) {
+        return x.r && x.r->end == pb::AttemptEnd::NotServed && x.r->row == pb::RowId::R3 &&
+               x.r->missing == std::optional<pb::Missing>(pb::Missing::Hold) && x.r->strike == 0 &&
+               !x.j->queue().excluded(s.id) && x.j->queue().size() == 1 && !x.j->adopted();
+    };
     // the activation position inside the claim span: x0 1,265, x1 2,436
     {
         const OneJoin x = join_with(T, so, 4600);
-        check(x.r && x.r->span.x0 < h0 && h0 <= x.r->span.x1 + 1 && x.r->end == pb::AttemptEnd::Alarm && x.r->at == h0 &&
-                      x.r->row == pb::RowId::R3 && x.r->strike == 0 && x.j->queue().excluded(so.id) && !x.j->adopted(),
+        check(waits(x, so) && x.r->span.x0 < h0 && h0 <= x.r->span.x1 + 1 && x.r->at == h0 && x.r->alarms == 0,
               "late_join_across_claim: the joiner activates in its own step at " + std::to_string(h0) +
-                      ", the old carrier there fails its epoch row on a claim: a local alarm, no token, the server excluded, "
-                      "nothing adopted" + tail(x));
+                      ", the old carrier there states the other side's epoch: not served, no alarm, no token, the server kept "
+                      "for the next try, nothing adopted" + tail(x));
     }
     // the activation position above the claim span (window 1: 2,499 > x1 + 1)
     {
         const OneJoin x = join_with(T, sc, 4600);
-        check(x.r && x.r->span.x1 + 1 < h1 && x.r->end == pb::AttemptEnd::Unplaceable && x.r->at == h1 &&
-                      x.r->row == pb::RowId::R3 && x.r->strike == pb::strike_tokens(pb::AdmitVerdict::Strike) &&
-                      x.j->queue().excluded(sc.id) && !x.j->adopted(),
+        check(waits(x, sc) && x.r->span.x1 + 1 < h1 && x.r->at == h1,
               "late_join_across_computed: the old carrier at " + std::to_string(h1) +
-                      " refused on a computed row: the attempt ends unplaceable, the server charged once and excluded, nothing "
-                      "adopted" + tail(x));
+                      " on a computed row: not served, no token, the server kept for the next try, nothing adopted" + tail(x));
     }
     // the activation position at the first replayed position: L = 1,499 + 3,335
     {
         const OneJoin x = join_with(T, so, 4834);
-        check(x.r && x.r->span.x0 == h0 && x.r->end == pb::AttemptEnd::Alarm && x.r->at == h0 + 1 &&
-                      x.r->row == pb::RowId::R3 && x.r->strike == 0 && x.j->queue().excluded(so.id) && !x.j->adopted(),
+        check(waits(x, so) && x.r->span.x0 == h0 && x.r->at == h0 + 1 && x.r->alarms == 0,
               "late_join_at_first_position: the carrier at x0 is judged on its claimed epoch; the end comes at the next "
-              "position, a local alarm, no token" + tail(x));
+              "position: not served, no alarm, no token, the server kept for the next try" + tail(x));
     }
     // the adopted S past the activation position, window 0 its one kept window: x0 1,565
     {
@@ -2448,6 +2454,81 @@ void latejoin() {
                       js->tree->find(t)->rs == o.node(t).rs && digest_of(*js, t) == digest_of(o, t),
               "remembered_fold: a joiner without the attempt adopts the old chain: its S, remembered levels included, is the "
               "server's at x0 - 1 and at L" + tail(x));
+    }
+    // a node that went on with the old chain, back after a time off: its own store past the activation position 1,499 on a
+    // branch that left the old chain at 2,000 (its window 2 voted), below its journal base
+    {
+        KatNode mine(net, kJ0, rp);
+        grow(mine, 3400, voted({0, 2}));
+        FullChain own(mine);
+        own.release = &T;
+        const std::optional<pb::VoteSide> v = own.vote();
+        check(v && v->older && v->h_act == h0 && v->epoch == 0 && mine.store.base_pos() > 2000 &&
+                      at_pos(mine, 1999) == at_pos(o, 1999) && at_pos(mine, 2000) != at_pos(o, 2000),
+              "cform_back: set-up: the node's own state says that its chain went past 1,499 with epoch 0");
+        const auto back = [&](std::vector<KatServer*> servers) {
+            OneJoin x;
+            x.je = std::make_unique<JoinerEnv>(net);
+            x.je->in.rp = rp;
+            x.je->in.T = T;
+            x.j = std::make_unique<pb::Joiner>(x.je->in, kP53);
+            x.j->set_own_chain(&own);
+            for (KatServer* s : servers) x.j->offer(s->best_id(), *s);
+            return x;
+        };
+        so.top = 4600;
+        OneJoin one = back({&so});
+        one.r = one.j->run_next();
+        const pb::JoinedState* js = one.j->adopted();
+        const pb::Hash32 to = at_pos(o, 4600);
+        check(js != nullptr && one.r->end == pb::AttemptEnd::Completed && one.r->span.x0 < h0 && js->tip() == to &&
+                      js->tree->find(to)->rs == o.node(to).rs && digest_of(*js, to) == digest_of(o, to) &&
+                      js->tree->epoch_table().attempts.empty() && js->tree->best().rs.epoch_cur == 0,
+              "cform_back: only the old chain is there: the first attempt reads it with the older table and adopts it" +
+                      tail(one));
+        so.top = 4600;
+        sa.top = 4900;
+        OneJoin two = back({&so, &sa});
+        const pb::Hash32 ta = at_pos(a, 4900);
+        for (int i = 0; i < 4 && !(two.j->adopted() && two.j->adopted()->tip() == ta); ++i) two.r = two.j->run_next();
+        const pb::JoinedState* ja = two.j->adopted();
+        check(ja != nullptr && ja->tip() == ta && ja->tree->find(ta)->rs == a.node(ta).rs &&
+                      digest_of(*ja, ta) == digest_of(a, ta) && ja->tree->epoch_table().attempts.size() == T.attempts.size() &&
+                      ja->tree->best().rs.epoch_cur == 1 && !two.j->queue().excluded(so.id) && !two.j->queue().excluded(sa.id),
+              "cform_back: a heavier chain of the release is there as well: it states epoch 1, is read with the full table, "
+              "and wins" + tail(two));
+    }
+    // an activated node and a heavier old chain (8,500 to its 4,900, forking at 1,000, below its journal base)
+    {
+        const auto activated = [&](const pb::EpochTable& table) {
+            OneJoin x;
+            x.je = std::make_unique<JoinerEnv>(net);
+            x.je->in.rp = rp;
+            x.je->in.T = table;
+            x.j = std::make_unique<pb::Joiner>(x.je->in, kP53);
+            return x;
+        };
+        FullChain own(a), next(a);
+        own.release = &T;
+        next.release = &none;
+        so.top = 8500;
+        OneJoin x = activated(T);
+        x.j->set_own_chain(&own);
+        x.j->offer(so.best_id(), so);
+        x.r = x.j->run_next();
+        const std::optional<pb::VoteSide> v = own.vote();
+        check(v && !v->older && v->h_act == h0 && v->epoch == 1 && waits(x, so),
+              "outage_of_one_side: an activated node reads the heavier old chain with the full table: it ends at the hold, "
+              "nothing is adopted, the server is kept" + tail(x));
+        // the same node under a program without the attempt: the old chain is read plainly
+        OneJoin y = activated(none);
+        y.j->set_own_chain(&next);
+        y.j->offer(so.best_id(), so);
+        y.r = y.j->run_next();
+        const pb::Hash32 t = at_pos(o, 8500);
+        check(y.j->adopted() != nullptr && y.j->adopted()->tip() == t && digest_of(*y.j->adopted(), t) == digest_of(o, t),
+              "next_program_reads_old_chain: an activated node under a program without the attempt: the heavier old chain is "
+              "adopted" + tail(y));
     }
 }
 

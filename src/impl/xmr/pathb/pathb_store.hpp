@@ -114,6 +114,10 @@
 //        vote below tip + 1 (passed_h_act, the kept and the remembered levels,
 //        under the node's own table; else a Passed fault at the tip): that
 //        chain went past it without activating. Nothing is written before it;
+//        the result names that position and the epoch the chain kept, also
+//        where step 5 ends on it (the replay activates, the stored state did
+//        not). A node's start (pathb_load_own_chain) then loads once more with
+//        the older table and goes on with its chain;
 //     6. the lane records at or beyond leaf_count deleted (one batch);
 //     7. K_BWORK: each key names its own height (the bound work below the
 //        floor; absent: none); K_BLO at least 1 and at most tip + 1, present
@@ -865,6 +869,13 @@ struct LoadResult {
     // smaller depth passes it too); none: no depth does. The store is as it was: that check comes before every write
     // of the load
     std::optional<std::uint64_t> depth_max;
+    // The chain went past the activation position of the own table's passed vote without its rules: that position and
+    // the epoch the chain kept.
+    struct PastVote {
+        std::uint64_t h_act = 0;
+        std::uint16_t epoch = 0;
+    };
+    std::optional<PastVote> past_vote;
     std::optional<LoadedState> state;
 };
 
@@ -1315,8 +1326,17 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
         tree->mark_bodies(c.id);
         const CarrierNode* n = tree->find(c.id);
         if (n == nullptr || n->d != c.d || n->H != c.H || !(n->cum_work == c.cum_work) || !c.state
-            || encode_ratchet_state(n->rs) != *c.state || tree->best().id != c.id)
+            || encode_ratchet_state(n->rs) != *c.state || tree->best().id != c.id) {
+            // the replay took the rules of a passed vote here, the stored chain kept its epoch
+            if (n != nullptr && n->activation && c.state) {
+                const std::uint16_t kept = decode_ratchet_state(*c.state).epoch_cur;
+                const Deployment* d = own_attempt(in.T, n->activation->epoch);
+                if (d != nullptr && d->kind == kKindVote && std::uint32_t{kept} + 1 == n->activation->epoch
+                    && n->activation->h_act == x)
+                    out.past_vote = LoadResult::PastVote{x, kept};
+            }
             return fail(StoreFault::Phase2, x, 8);
+        }
         const LaneView pv = store->view_at(c.parent);
         if (!pv.ok() || pv.mmr_root_at(pv.pos()) != b->own.side.mmr_root) return fail(StoreFault::Phase2, x, 9);
         if (n->activation) {
@@ -1331,8 +1351,11 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
     // the floor at the replayed tip: at most the P-37 limit (equal: the same anchor)
     if (store->entry_floor() > store->entry_floor_limit()) return fail(StoreFault::Phase2, tip);
     // 5a. a chain that went past an activation position of the own table's passed vote without activating: not
-    // resumed, the node joins
-    if (passed_h_act(in.rp, tree->best().rs, tip + 1, in.T)) return fail(StoreFault::Passed, tip);
+    // resumed under this table
+    if (const std::optional<std::uint64_t> y = passed_h_act(in.rp, tree->best().rs, tip + 1, in.T)) {
+        out.past_vote = LoadResult::PastVote{*y, tree->best().rs.epoch_cur};
+        return fail(StoreFault::Passed, tip);
+    }
     // the lane records at or beyond leaf_count (3.4 step 2): deleted
     if (!ll.cleanup.ops.empty() && !commit_lane_batch(kv, ll.cleanup)) return fail(StoreFault::Lane);
 
@@ -1402,6 +1425,20 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
     out.state.emplace(std::move(st));
     out.fault = StoreFault::None;
     return out;
+}
+
+// The load at a node's start. A store whose chain went past the activation position of the own table's passed vote
+// without its rules is loaded once more, with the older table: the node goes on with its chain, and the result still
+// names the position and the epoch. Any other fault stands, and so does a fault of the second load.
+inline LoadResult pathb_load_own_chain(PathbKv& kv, const Hash32& dir_pool_id, const Hash32& dir_rules_g,
+                                       const LoadInputs& in) {
+    LoadResult first = pathb_load(kv, dir_pool_id, dir_rules_g, in);
+    if (!first.past_vote) return first;
+    LoadInputs older = in;
+    older.T = older_table(in.T, first.past_vote->epoch);
+    LoadResult second = pathb_load(kv, dir_pool_id, dir_rules_g, older);
+    second.past_vote = first.past_vote;
+    return second;
 }
 
 }  // namespace c2pool::xmr::pathb

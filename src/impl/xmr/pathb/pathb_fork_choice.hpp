@@ -330,6 +330,9 @@ public:
     const LaneParams& params() const noexcept { return p_; }
     const RatchetParams& ratchet_params() const noexcept { return rp_; }
     const EpochTable& epoch_table() const noexcept { return table_; }
+    // The table moves with the node's own chain (past a vote without its rules, and back). Read by every later step;
+    // the states of the placed carriers stay.
+    void set_epoch_table(const EpochTable& table) { table_ = table; }
     std::size_t size() const noexcept { return index_.size(); }
     std::size_t waiting() const noexcept { return waiting_keys_.size(); }
     bool is_waiting(const Hash32& id) const { return waiting_on_any(id); }  // a frame of id waits on its parent

@@ -2361,6 +2361,71 @@ void coinbase_internal() {
     });
 }
 
+// ---------------------------------------------------------------------------
+// other_epoch: the carriers of the other side of a passed vote (L 5, GRACE 20, TIMEOUT 130: the votes of window 0 set
+// the activation position 24). A chain activated there; a chain of nodes without the attempt, read with the older table.
+// ---------------------------------------------------------------------------
+void other_epoch() {
+    const KatNet net;
+    const pb::RatchetParams rp{5, 20, 130};
+    const pb::Hash32 r1 = seq32(0xA1);
+    const pb::EpochTable none = kat_table(net);
+    pb::EpochTable full = none;
+    full.compiled.push_back(pb::CompiledEpoch{1, r1, std::nullopt});
+    full.attempts.push_back(pb::Deployment{1, r1, pb::kKindVote, 0, 130, 0});
+    const std::uint64_t H = pb::window_h_act(rp, 0);
+    // carriers through the pipeline on n's best tip, each stating the epoch of n's own state
+    const auto grow_to = [&](KatNode& n, std::uint64_t top) {
+        while (n.tree.best().pos < top) {
+            const pb::CarrierNode b = n.tree.best();
+            const std::uint64_t x = b.pos + 1;
+            const std::uint16_t e = pb::epoch_at_held(rp, b.rs, x, n.T);
+            const pb::CarrierBodyV3 c =
+                    carrier_on(n, b.id, h_pos(x), {}, 1, 9700 + static_cast<std::uint32_t>(x), [&](pb::ReceiptBodyV3& r) {
+                        r.side.rules_epoch = e;
+                        r.side.ballot = pb::make_ballot(x < rp.window ? 1 : e, false);
+                    });
+            const pb::AdmitResult r = admit(n, c);
+            if (r.verdict != AdmitVerdict::AdmitCarrier
+                || pb::place_admitted(n.tree, n.store, n.ar, n.bodies, r, &n.alarm).outcome != pb::WriteOutcome::Extended)
+                return false;
+        }
+        return true;
+    };
+    KatNode a(net, kJ0, rp, full), o(net, kJ0, rp, none);
+    const bool grown = grow_to(a, H + 4) && grow_to(o, H + 4);
+    check(grown && a.ar.rows().size() == 1 && a.ar.rows()[0].h_act == H && o.ar.rows().empty()
+                  && *a.store.best_at(H - 1) == *o.store.best_at(H - 1) && *a.store.best_at(H) != *o.store.best_at(H),
+          "other_epoch: set-up: one chain up to 23, then one side activated at 24 and one that did not");
+    if (!grown) return;
+    // a carrier at position x on n's chain that states epoch e, judged with n's table and the node's full one
+    const auto judge = [&](KatNode& n, std::uint64_t x, std::uint16_t e, const pb::EpochTable* f) {
+        const pb::CarrierBodyV3 c = carrier_on(n, *n.store.best_at(x - 1), h_pos(x), {}, 2, 9800 + static_cast<std::uint32_t>(e),
+                                               [&](pb::ReceiptBodyV3& r) { r.side.rules_epoch = e; });
+        pb::AdmitEnv env = n.env();
+        env.full = f;
+        return pb::admit_carrier(env, frame_of(c), pb::CarrierRole::Frame);
+    };
+    const auto waits = [](const pb::AdmitResult& r) {
+        return deferred(r, Missing::Hold) && r.row == RowId::R3 && r.strike == 0 && !r.alarm;
+    };
+    const std::uint64_t rx_a = a.rx_calls, rx_o = o.rx_calls;
+    check(waits(judge(a, H, 0, nullptr)) && waits(judge(a, H + 3, 0, nullptr)),
+          "other_epoch_deferred: at an activated chain a carrier at 24 or above that states the old epoch is deferred, no strike");
+    check(waits(judge(o, H, 1, &full)) && waits(judge(o, H + 3, 1, &full)),
+          "other_epoch_deferred: at the old chain, read with the older table, a carrier at 24 or above that states the new "
+          "epoch is deferred, no strike");
+    bool struck = true;
+    for (const std::uint16_t e : {std::uint16_t{2}, std::uint16_t{3}})
+        struck = struck && is(judge(a, H + 3, e, nullptr), AdmitVerdict::Strike, RowId::R3)
+                 && is(judge(o, H + 3, e, &full), AdmitVerdict::Strike, RowId::R3);
+    struck = struck && is(judge(a, H - 1, 1, nullptr), AdmitVerdict::Strike, RowId::R3)
+             && is(judge(o, H - 1, 1, &full), AdmitVerdict::Strike, RowId::R3);
+    check(struck, "other_epoch_deferred: any other number at 24 or above, and the new epoch below 24: struck as before");
+    check(is(judge(o, H, 1, nullptr), AdmitVerdict::Strike, RowId::R3) && a.rx_calls == rx_a && o.rx_calls == rx_o,
+          "other_epoch_deferred: a node whose release lists no vote strikes as before; no hash is computed for any of them");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2381,5 +2446,6 @@ int main(int argc, char** argv) {
     run("median_short", median_short);
     run("deep_walk", deep_walk);
     run("coinbase_internal", coinbase_internal);
+    run("other_epoch", other_epoch);
     return finish("v37_xmr_pathb_admit_kat");
 }

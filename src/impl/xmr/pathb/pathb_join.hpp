@@ -291,7 +291,7 @@ private:
 struct JoinInputs {
     LaneParams p = kRuledLaneParams;
     RatchetParams rp = kRuledRatchetParams;
-    EpochTable T;
+    EpochTable T;                            // the node's full table
     Hash32 pool_id{};
     std::uint64_t b0 = 0;                    // H(0) = b0
     Hash32 genesis_prev{};                   // P_0: the pool identity's Monero block
@@ -358,6 +358,8 @@ public:
     virtual std::optional<WorkSeed> seed_at(const Hash32&) const { return std::nullopt; }
     // A's best tip (cum_work, id); nullopt: not given.
     virtual std::optional<ChainTip> best() const { return std::nullopt; }
+    // A's side of a vote, from A's own state and record under the node's full table; nullopt: none.
+    virtual std::optional<VoteSide> vote() const { return std::nullopt; }
 };
 
 class JoinedState;
@@ -499,7 +501,7 @@ public:
                         in_->author,
                         in_->p,
                         in_->rp,
-                        in_->T,
+                        tree->epoch_table(),
                         ar,
                         in_->pool_id,
                         admit_j0(in_->p),
@@ -509,7 +511,8 @@ public:
                         in_->seed_of,
                         in_->randomx,
                         alarm,
-                        &claims_};
+                        &claims_,
+                        &in_->T};
     }
 
     // The references a body brings (its payee and owner keys).
@@ -558,6 +561,11 @@ public:
 
     // The open-bin placements of the best chain (the lost count of a switch by the joiner path).
     std::uint64_t open_placements() const override { return store ? open_bin_placements(*store) : 0; }
+    std::optional<VoteSide> vote() const override {
+        if (!tree) return std::nullopt;
+        const CarrierNode& b = tree->best();
+        return vote_side(in_->rp, b.rs, b.pos, ar, in_->T);
+    }
 
 private:
     struct Counted {
@@ -1337,7 +1345,8 @@ private:
     // below the held headers (the retarget-prefix start x0(L') - N_rt). "L held
     // by A" (any node) is tested first. The newest candidate header on A's best
     // chain is the fork: at or below A's x1, or below A's base -> deep, in
-    // scope; above both -> out of scope. If no candidate header lies on A's
+    // scope; above both -> out of scope, but for a candidate on the other side
+    // of a vote A holds (other_side). If no candidate header lies on A's
     // chain down to the floor, the fork is below it and the candidate is in
     // scope (rule (4) decides).
     bool scope_on_page() { return a_ == nullptr || scope_scan(); }
@@ -1351,7 +1360,7 @@ private:
             scope_done_ = true;
             const std::uint64_t f = a_->pos_of(id).value_or(x);
             const std::optional<std::uint64_t> ax1 = a_->joined_x1();
-            const bool deep = (ax1 && f <= *ax1) || f < a_->store_base();
+            const bool deep = (ax1 && f <= *ax1) || f < a_->store_base() || other_side(f);
             if (!deep) return fail(AttemptEnd::OutOfScope, "the fork lies above A's x1 and at or above its base");
             // a root-evidence pair at a full node (no x1), the fork held (at or above A's root) below its base: W
             if (root_evidence_ && !ax1) return w_condition(id, f);
@@ -1359,6 +1368,26 @@ private:
         }
         scope_lo_ = lo;
         return true;
+    }
+    // The candidate forks at f below the activation position of a vote that A holds and states another epoch there:
+    // A's tree holds one side of a vote, so the fork is deep. The headers above f are held.
+    bool other_side(std::uint64_t f) const {
+        const std::optional<VoteSide> v = a_->vote();
+        if (!v || f >= v->h_act || v->h_act > rep_.L) return false;
+        const CarrierHeader* h = header_at(v->h_act);
+        return h != nullptr && h->own.side.rules_epoch != v->epoch;
+    }
+    // The table the candidate's chain is read with: the node's full one. The older one only where A, the node's own
+    // chain, went past the activation position of a passed vote without its rules, and the candidate's newest header
+    // lies there or above and states no newer epoch than A (the epoch never falls along a chain: a candidate that took
+    // the rules states the new one there). Nothing of the server's is read for A's side; a node without a chain of its
+    // own reads the full table.
+    EpochTable candidate_table() const {
+        const std::optional<VoteSide> v = a_ != nullptr ? a_->vote() : std::nullopt;
+        if (!v || !v->older || rep_.L < v->h_act) return in_.T;
+        const CarrierHeader* top = header_at(rep_.L);
+        if (top == nullptr || top->own.side.rules_epoch > v->epoch) return in_.T;
+        return older_table(in_.T, v->epoch);
     }
     // W: E-78's condition over the branch the attempt holds from f up to L, from A's own records at f; each header
     // with the header path's rows at d (#6 h against the record, #8 t_origin == d, #7 the header fields against P_r's
@@ -1554,8 +1583,9 @@ private:
         s.x0 = sb.x0;
         s.x1 = sb.x1;
         s.L = rep_.L;
+        const EpochTable table = candidate_table();
         if (sb.young) {
-            s.tree.emplace(in_.p, in_.pool_id, in_.b0, in_.T, std::span<const RetargetEntry>{}, in_.rp, in_.rules_g);
+            s.tree.emplace(in_.p, in_.pool_id, in_.b0, table, std::span<const RetargetEntry>{}, in_.rp, in_.rules_g);
             s.store.emplace(in_.p, in_.journal_depth, in_.pool_id, in_.b0, 0);
             s.root_prev = in_.genesis_prev;
             return true;  // AR: the genesis AR (no rows, no joiner flag)
@@ -1627,7 +1657,7 @@ private:
             }
         }
         // the tree, the store, AR
-        s.tree.emplace(CarrierTree::joined(in_.p, root_id, x0 - 1, root_h, root_s, in_.T, pre, in_.rp, pre_nodes));
+        s.tree.emplace(CarrierTree::joined(in_.p, root_id, x0 - 1, root_h, root_s, table, pre, in_.rp, pre_nodes));
         BinStore::JoinedStart js;
         js.b0 = in_.b0;
         js.first_pos = x0 == 1 ? 0 : pre_lo;

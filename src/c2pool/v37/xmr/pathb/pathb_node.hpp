@@ -928,10 +928,10 @@ public:
         const LaneView v = store_->view_at(b.id);
         // the rules list of the node's epoch_cur (the compiled table's; epoch 0: the network's list)
         PathbLaneRules rules = epoch0_lane_rules(cfg_.identity.network);
-        for (const CompiledEpoch& c : cfg_.T.compiled)
+        for (const CompiledEpoch& c : table().compiled)
             if (c.epoch_no == b.rs.epoch_cur && c.rules) rules = *c.rules;
         h.tail = make_hello_tail(rules, b.cum_work, b.id, b.h, v.ok() ? v.leaf_count() : 0);
-        h.trailer = hello_trailer(cfg_.rp, b.rs, b.pos + 1, cfg_.T);
+        h.trailer = hello_trailer(cfg_.rp, b.rs, b.pos + 1, table());
         return h;
     }
 
@@ -1520,8 +1520,8 @@ public:
         HoldState s;
         s.x = b.pos + 1;
         s.epoch_cur = b.rs.epoch_cur;
-        s.h_hold = h_hold(cfg_.rp, b.rs, s.x, cfg_.T);
-        s.hold = hold(cfg_.rp, b.rs, b.pos, cfg_.T);
+        s.h_hold = h_hold(cfg_.rp, b.rs, s.x, table());
+        s.hold = hold(cfg_.rp, b.rs, b.pos, table());
         return s;
     }
 
@@ -1542,6 +1542,11 @@ public:
         return launch_order(in);
     }
 
+    // The table the node's own chain is read with: the full one (the config's), or, while that chain is past the
+    // activation position of a passed vote without its rules, the older one. One place, the tree's; follow_table
+    // writes it.
+    const EpochTable& table() const noexcept { return tree_->epoch_table(); }
+
     // ---- the template (E2) ----
     PathbTemplate make_template(std::uint64_t now_ts) {
         PathbTemplate t;
@@ -1561,7 +1566,7 @@ public:
         const CarrierNode& tip = tree_->best();
         t.tip = tip.id;
         t.x = tip.pos + 1;
-        if (hold(cfg_.rp, tip.rs, tip.pos, cfg_.T)) return status(t, TemplateStatus::Hold);
+        if (hold(cfg_.rp, tip.rs, tip.pos, table())) return status(t, TemplateStatus::Hold);
         const std::optional<std::uint64_t> m = io_.monero_tip ? io_.monero_tip() : std::nullopt;
         if (!m) return status(t, TemplateStatus::Defer);
         const CatchupDecision cd = catchup_template(tip.h, *m, cfg_.p);
@@ -1635,10 +1640,10 @@ public:
         r.extra_nonce = s.extra_nonce;
         r.payee = s.payee;
         r.side.pool_id = cfg_.identity.pool_id;
-        const EpochAt ea = epoch_at(cfg_.rp, cfg_.T, std::optional<RatchetState>(tip->rs), *ar_, tip->pos, tip->rs,
+        const EpochAt ea = epoch_at(cfg_.rp, table(), std::optional<RatchetState>(tip->rs), *ar_, tip->pos, tip->rs,
                                     tip->pos, t.x);
         r.side.rules_epoch = ea.epoch;
-        job.ballot = ballot_to_write(cfg_.rp, tip->rs, t.x, cfg_.T, s.stated_vote, cfg_.vote_no);
+        job.ballot = ballot_to_write(cfg_.rp, tip->rs, t.x, table(), s.stated_vote, cfg_.vote_no);
         r.side.ballot = job.ballot.ballot;
         r.side.payee = key_ref_identity(s.payee);
         r.side.t_origin = t.d;
@@ -2050,6 +2055,7 @@ public:
         std::size_t indexed = 0;
         std::uint64_t fork_pos = 0;
         bool offered = false;  // K::JoinerPath: the offer left a live pair (queued, or its attempt open)
+        bool other_side = false;  // K::JoinerPath: the branch is on the other side of a vote the own chain holds
         std::vector<Hash32> ids;
         // Defer on a P_r the node does not hold: that Monero block, and the request (from its fork to stop) to ask
         // again once it resolves
@@ -2309,6 +2315,7 @@ public:
                 }
             }
             if (!held && fo.keep_above) fo.above.push_back(id);
+            fo.epochs.add(pos, rep.headers[i].own.side.rules_epoch);
             out.ids.push_back(id);
         }
         fo.n += side.size();
@@ -2327,6 +2334,11 @@ public:
         const bool wins = side_work_wins(b.cum_work, b.id, fo.work, fo.last);
         const std::uint64_t f_pos = fold_fork_pos(fo);
         out.fork_pos = f_pos;
+        out.other_side = other_side(fo, f_pos);
+        if (out.other_side) {  // deep: the ids above F are not kept
+            fo.keep_above = false;
+            fo.above.clear();
+        }
         if (wins && gate_applies()) {
             // headers this node verified win against its best tip: a page or side-header delivery holds the template
             // gate toward their tip (E-194 (v)); a frame that brought no new header is no delivery
@@ -2336,8 +2348,8 @@ public:
         }
         if (wins) {
             // one depth measure: the journal base at the fork point (never fork_depth against J); a joined node at or
-            // below its x1
-            if (deep_switch(f_pos)) {
+            // below its x1; a branch on the other side of a vote the own chain holds, whatever its fork
+            if (out.other_side || deep_switch(f_pos)) {
                 out.kind = HeadersOutcome::Kind::JoinerPath;
                 const Hash32 cand = req.stop != Hash32{} ? req.stop : fo.last;  // the branch's tip with this server
                 out.offered = offer(cand, peer, U128{}) && pair_lives(cand, peer);  // a live pair after the offer
@@ -2565,6 +2577,31 @@ private:
             return std::tie(a.peer, a.kind, a.at) < std::tie(b.peer, b.kind, b.at);
         }
     };
+    // The epochs the checked headers of a comparison state, positions first .. last (0: none yet): the first one's, and
+    // the lowest position that states another one (0: none) with that one.
+    struct EpochRun {
+        std::uint64_t first = 0;
+        std::uint64_t last = 0;
+        std::uint16_t epoch = 0;
+        std::uint64_t turn = 0;
+        std::uint16_t turn_epoch = 0;
+
+        void add(std::uint64_t pos, std::uint16_t e) noexcept {
+            if (first == 0) {
+                first = pos;
+                epoch = e;
+            } else if (turn == 0 && e != epoch) {
+                turn = pos;
+                turn_epoch = e;
+            }
+            last = pos;
+        }
+        // the epoch stated at x; nullopt: no checked header there
+        std::optional<std::uint16_t> at(std::uint64_t x) const noexcept {
+            if (first == 0 || x < first || x > last) return std::nullopt;
+            return turn != 0 && x >= turn ? turn_epoch : epoch;
+        }
+    };
     // A header comparison (headers first; E-197: max bounds one request, not the comparison): the verified state
     // carried from page to page, and across the catch-up's requests to one peer. Its seed is its first request's held
     // `from` (ruling 60's input).
@@ -2586,6 +2623,7 @@ private:
         bool keep_above = true;                   // the ids above F are kept (F not deep when fixed)
         std::uint64_t above_from = 0;             // the position below above[0]
         std::vector<Hash32> above;                // the checked ids above F
+        EpochRun epochs;                          // the epochs the checked headers state
         bool ended = false;                       // the caller's catch-up ended: no next page
     };
     struct HeaderRequest {
@@ -2724,7 +2762,7 @@ private:
                         cfg_.author,
                         cfg_.p,
                         cfg_.rp,
-                        cfg_.T,
+                        table(),
                         *ar_,
                         cfg_.identity.pool_id,
                         admit_j0(cfg_.p),
@@ -2734,7 +2772,8 @@ private:
                         io_.seed_of,
                         [this](const HashingBlob& b, std::uint64_t d, const Hash32& s) { return verify_memo(b, d, s); },
                         alarm_,
-                        claims_};
+                        claims_,
+                        &cfg_.T};
     }
 
     // P_t of the tree's lowest node: P_0 at position 0; a pruned tree's root, its own body's.
@@ -3036,6 +3075,7 @@ private:
             sync();
             return profile_;
         }
+        std::optional<VoteSide> vote() const override { return n_->own_vote(); }
         void reset() {
             counted_.clear();
             counted_at_.clear();
@@ -3134,6 +3174,7 @@ private:
     };
 
     void init_join() {
+        follow_table();
         join_in_.p = cfg_.p;
         join_in_.rp = cfg_.rp;
         join_in_.T = cfg_.T;
@@ -3255,6 +3296,26 @@ private:
         return fork < store_->base_pos();
     }
 
+    // The table follows the own chain: at a start, at an adoption and at every change of the best tip, both ways.
+    void follow_table() {
+        const CarrierNode& b = tree_->best();
+        tree_->set_epoch_table(table_of_chain(cfg_.rp, b.rs, b.pos + 1, cfg_.T));
+    }
+    // The own chain's side of a vote of the full table (its state and its activation record); nullopt: none.
+    std::optional<VoteSide> own_vote() const {
+        const CarrierNode& b = tree_->best();
+        return vote_side(cfg_.rp, b.rs, b.pos, *ar_, cfg_.T);
+    }
+    // A comparison forking at `fork` is on the other side of a vote the own chain holds the activation position of: it
+    // forks below that position and states another epoch there. One tree holds one side of a vote, so such a fork is
+    // deep. The journal base does not rise: a fork between two branches of one side stays with the journal.
+    bool other_side(const HeaderFold& f, std::uint64_t fork) const {
+        const std::optional<VoteSide> v = own_vote();
+        if (!v || fork >= v->h_act) return false;
+        const std::optional<std::uint16_t> e = f.epochs.at(v->h_act);
+        return e && *e != v->epoch;
+    }
+
     // A (candidate, server) pair for the joiner (P-52; the server's link).
     // True: the pair was offered (the server's link held).
     bool offer(const Hash32& candidate, std::uint64_t peer, const U128& claimed, bool root_evidence = false) {
@@ -3295,6 +3356,7 @@ private:
         refs_ = &js->refs;
         claims_ = &js->claims();
         own_chain_.reset();
+        follow_table();
         // the node's own state before the adoption is gone (a replaced own chain, or the empty start)
         own_tree_.reset();
         own_store_.reset();
@@ -3811,6 +3873,7 @@ private:
     // sealed; the per-tip caches stay valid (a tip's window is its own).
     void after_best_change() {
         refresh_own_chain();
+        follow_table();
         const std::uint64_t base = store_->base_pos();
         const std::uint64_t floor_pos = base > admit_j0(cfg_.p) ? base - admit_j0(cfg_.p) : 0;
         if (const std::optional<Hash32> f = store_->best_at(std::max(floor_pos, store_->first_record_pos())))

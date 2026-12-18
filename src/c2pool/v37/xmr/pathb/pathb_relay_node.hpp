@@ -3712,8 +3712,9 @@ private:
             if (o.kind == K::JoinerPath && o.offered) {  // the line where the offer left a live pair
                 const std::uint64_t base = node_->store().base_pos();
                 const std::optional<std::uint64_t> x1 = node_->switch_x1();
-                const std::string test = o.fork_pos < base || !x1 ? " below the journal base " + std::to_string(base)
-                                                                  : " at or below x1 " + std::to_string(*x1);
+                const std::string test = o.other_side             ? " on the other side of a passed vote"
+                                         : o.fork_pos < base || !x1 ? " below the journal base " + std::to_string(base)
+                                                                    : " at or below x1 " + std::to_string(*x1);
                 jp_line = "relay: headers from peer " + std::to_string(p) + " win; fork at " + std::to_string(o.fork_pos) +
                           test + ": offered to the joiner";
             }

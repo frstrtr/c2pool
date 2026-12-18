@@ -1159,6 +1159,93 @@ void passed_vote() {
               "(13) load_after_forgotten: no level-1 window of the range in S: the store loads under the new table, no "
               "hold: " + why(r154.r) + ", " + why(r160.r));
     }
+    // a node's start: where the load ends on the passed vote, at the tip (100, 153) or at the replayed position (80), it
+    // names the position and the epoch the chain kept, and the store loads once more with the older table
+    const auto start = [&](const std::map<std::uint64_t, MemoryKv>& stores, std::uint64_t tip, const pb::EpochTable& T) {
+        MemoryKv kv = stores.at(tip);
+        pb::LoadInputs in;
+        in.rp = rp;
+        in.T = T;
+        in.journal_depth = 64;
+        return pb::pathb_load_own_chain(kv, net.pool_id, net.rules_g, in);
+    };
+    {
+        bool twice = true;
+        std::string ends;
+        for (const std::uint64_t t : {80, 100, 153}) {
+            const pb::LoadResult r = start(at_tip, t, with);
+            ends += " " + why(r);
+            twice = twice && r.fault == pb::StoreFault::None && r.state && r.past_vote && r.past_vote->h_act == h_act
+                    && r.past_vote->epoch == 0 && r.state->tree.best().pos == t && r.state->ar.rows().empty()
+                    && r.state->tree.epoch_table().attempts.empty()
+                    && r.state->tree.epoch_table().compiled.size() == with.compiled.size()
+                    && !pb::hold(rp, r.state->tree.best().rs, t, r.state->tree.epoch_table())
+                    && pb::hold(rp, r.state->tree.best().rs, t, with);
+        }
+        check(twice, "(13) cform_second_load: a chain past the position without the rules loads with the older table: the node "
+                     "goes on with it, no hold, nothing activated; the result names position 24 and epoch 0:" + ends);
+        bool once = true;
+        ends.clear();
+        for (const std::uint64_t t : {20, 154, 160}) {
+            const pb::LoadResult r = start(at_tip, t, with);
+            ends += " " + why(r);
+            once = once && r.fault == pb::StoreFault::None && r.state && !r.past_vote && r.state->tree.best().pos == t
+                   && r.state->tree.epoch_table().attempts.size() == with.attempts.size();
+        }
+        check(once, "(13) cform_second_load: a tip below the position, and one whose S shows the window no more: one load, the "
+                    "full table:" + ends);
+    }
+    // the next program's table: without the attempt, or with a later one for the same epoch (the last one counts; the old
+    // window lies before its start, the first window after the tip 100)
+    {
+        pb::EpochTable later = with;
+        const std::uint64_t from = (100 / rp.window + 1) * rp.window;
+        later.attempts.push_back(pb::Deployment{1, r1, pb::kKindVote, from, from + rp.timeout, 0});
+        bool plain = true;
+        std::string ends;
+        for (const std::uint64_t t : {80, 100})
+            for (const pb::EpochTable* T : {&none, static_cast<const pb::EpochTable*>(&later)}) {
+                const pb::LoadResult r = start(at_tip, t, *T);
+                ends += " " + why(r);
+                plain = plain && r.fault == pb::StoreFault::None && r.state && !r.past_vote
+                        && r.state->tree.best().pos == t && r.state->ar.rows().empty()
+                        && r.state->tree.epoch_table().attempts.size() == T->attempts.size()
+                        && pb::h_hold(rp, r.state->tree.best().rs, t + 1, *T) == pb::kNoHold;
+            }
+        check(plain, "(13) next_program_reads_old_chain: the store of the old chain loads at once under both tables, no hold:"
+                             + ends);
+        // an activated node's store (its carriers from 24 on state epoch 1) under the same two tables
+        KatStoreNode up(net, 64);
+        up.n.RP = rp;
+        up.n.tree = pb::CarrierTree(pb::kRuledLaneParams, net.pool_id, kLaneB0, with, {}, rp, net.rules_g);
+        std::map<std::uint64_t, MemoryKv> up_tip;
+        for (std::uint64_t x = 1; x <= 100; ++x) {
+            pb::CarrierBodyV3 c = vote_carrier(up.n, x < rp.window || x >= h_act ? 1 : 0);
+            if (x >= h_act) c.own.side.rules_epoch = 1;
+            if (up.place(c).outcome != pb::WriteOutcome::Extended) {
+                check(false, "(13) activated carrier not placed at " + std::to_string(x));
+                return;
+            }
+            if (x == 80 || x == 100) up_tip.emplace(x, up.kv);
+        }
+        const pb::LoadResult same = start(up_tip, 80, with);
+        check(up.n.ar.rows().size() == 1 && up.n.ar.rows()[0] == pb::ActivationRow{1, h_act, r1} && same.state && !same.past_vote,
+              "(13) next_program_reads_old_chain: set-up: an activated store loads under its own table: " + why(same));
+        bool joins = true, holds = true;
+        for (const pb::EpochTable* T : {&none, static_cast<const pb::EpochTable*>(&later)}) {
+            const pb::LoadResult in_tail = start(up_tip, 80, *T), below = start(up_tip, 100, *T);
+            joins = joins && in_tail.fault == pb::StoreFault::Phase2 && in_tail.at == h_act && in_tail.check == 8
+                    && !in_tail.past_vote && !in_tail.state;
+            // without the attempt the rules of the state are not the table's: it holds; with a later attempt for the same
+            // rules it works on
+            holds = holds && below.fault == pb::StoreFault::None && below.state && !below.past_vote
+                    && pb::hold(rp, below.state->tree.best().rs, 100, *T) == T->attempts.empty();
+        }
+        check(joins, "(13) next_program_reads_old_chain: an activated store, the position in the replayed tail: the load fails "
+                     "there under both tables and is not tried again: the node joins");
+        check(holds, "(13) next_program_reads_old_chain: an activated store, the position below the tail: it loads; without the "
+                     "attempt the node holds at once, with a later attempt for the same rules it works on");
+    }
 }
 
 
