@@ -400,6 +400,11 @@ if (BUILD_TESTING AND GTest_FOUND)
     # entry through a block's conflict, the unpricing it causes and the
     # reprice. Same folding rule.
     #
+    # mempool_unlocked_lookups_test.cpp: the pool's block-path passes look
+    # their coins up with no pool lock held (copy, look up, decide), equal
+    # the locked rule with nothing moving, act only on the entry they
+    # copied, and re-run or skip when the view moved. Same folding rule.
+    #
     # mempool_final_tx_test.cpp: the embedded LTC mempool and template take
     # only txs final in the next block (litecoind IsFinalTx, #2137 S1):
     # admission refuses non_final at the tip's height + 1 / MTP, the
@@ -692,6 +697,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         mempool_bip68_test.cpp
         mempool_check_transaction_test.cpp
         mempool_feerate_index_test.cpp
+        mempool_unlocked_lookups_test.cpp
         mempool_memory_bounds_test.cpp
         mempool_final_tx_test.cpp
         mempool_mweb_admission_test.cpp
