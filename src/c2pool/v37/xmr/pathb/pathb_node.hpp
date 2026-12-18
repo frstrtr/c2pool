@@ -194,8 +194,8 @@ struct PathbNodeIo {
     std::function<bool()> monero_synced;
     std::function<LaunchSign()> launch_sign;
     // writes into the node's own directory that it holds a chain of this pool (the launch sign), durable when it returns
-    // true: called once per session, when the store holds a carrier above the first position, before a frame of that
-    // chain leaves the node; false: refused (sign_refused). Unset: no sign is kept
+    // true: called when the store holds a carrier above the first position, before a frame of that chain leaves the
+    // node, until it returned true once in the session; false: refused (sign_refused, sign_owed). Unset: no sign is kept
     std::function<bool()> sign_chain;
 };
 
@@ -605,10 +605,13 @@ public:
         return h > f1 ? h - f1 : 0;
     }
     bool poisoned() const noexcept { return poisoned_; }
-    // The store holds a carrier above the first position and the launch sign could not say so (PathbNodeIo::sign_chain).
+    // The store holds a carrier above the first position and the launch sign could not say so (PathbNodeIo::sign_chain)
+    // while a launch order can count on this node (launch_sign_needed).
     // The store is good and is not marked; the node judges, builds, serves and floods nothing more, and its caller ends
     // the program: the next start loads the same store and writes the sign first.
     bool sign_refused() const noexcept { return sign_refused_; }
+    // The same on a node where no launch order can count: it goes on, and the write is tried again (sign_chain).
+    bool sign_owed() const noexcept { return sign_owed_; }
     std::uint64_t verify_calls() const noexcept { return verify_calls_; }
     // The switches by the journal: their count, the re-pend and lost counts of the last one, and the totals; of the
     // re-pended receipts, those later carried on the best chain, those whose bin sealed while they were pending and
@@ -2856,13 +2859,21 @@ private:
     bool stopped() const noexcept { return poisoned_ || sign_refused_; }
 
     // The store holds a carrier above the first position: the launch sign says so before a frame of that chain leaves
-    // the node. Once per session. Refused: the node stops (stopped); the store's batch is good, so no poison mark.
+    // the node. Written once per session. Refused while a launch order can count here (launch_sign_needed): the node
+    // stops (stopped); the store's batch is good, so no poison mark. Refused on any other node: it goes on, and the next
+    // carrier that extends the best chain, or the next adoption, tries again: there the store's batch was just written
+    // to the same disk. A node that went on once does not stop for the sign later: its frames are out.
     void sign_chain() {
         if (signed_ || sign_refused_ || at_first_position() || store_kv() == nullptr || !io_.sign_chain) return;
-        if (io_.sign_chain())
+        if (io_.sign_chain()) {
             signed_ = true;
-        else
+            sign_owed_ = false;
+        } else if (sign_owed_ ||
+                   !launch_sign_needed(cfg_.launch, cfg_.identity.form == GenesisForm::Derived, starting_depth())) {
+            sign_owed_ = true;
+        } else {
             sign_refused_ = true;
+        }
     }
 
     // A store write failed (3.3): the latch (nothing is judged after it), the
@@ -4272,7 +4283,8 @@ private:
     std::uint64_t gate_busy_ms_ = 0;      // ... and the node lock's busy total then (ms)
     bool poisoned_ = false;
     bool signed_ = false;        // the launch sign written in this session (sign_chain)
-    bool sign_refused_ = false;  // ... or refused
+    bool sign_refused_ = false;  // ... or refused, and the node stopped
+    bool sign_owed_ = false;     // ... or refused, and the node goes on: tried again
     StoreFaults faults_;
     std::uint64_t generation_ = 0;
     std::uint64_t verify_calls_ = 0;

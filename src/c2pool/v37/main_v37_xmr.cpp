@@ -1176,11 +1176,19 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                             static_cast<std::uint8_t>(lnet), hex_of(sr.identity.pool_id), store_dir);
     const bool empty_start = lr.fault == pb::StoreFault::NoHead ||
                              (lr.fault == pb::StoreFault::None && lr.state && lr.state->tree.best().pos == 0);
+    bool sign_owed = false;  // the log said that the sign is not written and the node goes on (launch_sign_owed_line)
     if (empty_start && !sign.not_yet()) {
-        std::printf("REFUSED: the launch sign %s was not written: %s; nothing was placed\n", sign.path().c_str(),
-                    sign.why().c_str());
-        backend->stop();
-        return 2;
+        // a sign that is not there and one that says "not yet" are the same to every later start: a node on which no
+        // order can count starts without it; a node with the order would end at its first carrier, so it does not start
+        if (pb::launch_sign_needed(pf.launch, sr.identity.form == pb::GenesisForm::Derived,
+                                   pb::starting_block_depth(tip->height, sr.identity.height))) {
+            std::printf("REFUSED: the launch sign %s was not written: %s; nothing was placed\n", sign.path().c_str(),
+                        sign.why().c_str());
+            backend->stop();
+            return 2;
+        }
+        std::printf("%s\n", pb::launch_sign_owed_line(sign, pf.launch).c_str());
+        sign_owed = true;
     }
     if (empty_start && pf.launch && sign.sign() != pb::LaunchSign::None) std::printf("launch: %s\n", sign.line().c_str());
 
@@ -1664,6 +1672,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         pb::PathbNode::HoldState hold{};
         bool poisoned = false;
         bool sign_refused = false;
+        std::string sign_line;                                     // the launch sign's line of this pass; empty: none
         bool first_position = false;                               // the best tip is the first position
         pb::LaunchReason launch = pb::LaunchReason::NotGiven;      // does the launch order count now, or why not
         bool rests_on_claims = false;
@@ -1696,6 +1705,10 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             v.hold = n.hold_state();
             v.poisoned = n.poisoned();
             v.sign_refused = n.sign_refused();
+            if (!sign_owed && n.sign_owed())  // read under the node lock, as the sign is written
+                v.sign_line = pb::launch_sign_owed_line(sign, pf.launch);
+            else if (sign_owed && sign.sign() == pb::LaunchSign::Held)
+                v.sign_line = pb::launch_sign_written_line(sign);
             v.first_position = n.at_first_position();
             v.launch = n.launch_reason();
             v.rests_on_claims = n.rests_on_claims();
@@ -1781,6 +1794,10 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             std::printf("%s\n", pb::launch_sign_refused_line(sign).c_str());
             sign_refused = true;
             break;
+        }
+        if (!nv.sign_line.empty()) {  // not written and the node goes on, or written after that: one line each
+            std::printf("%s\n", nv.sign_line.c_str());
+            sign_owed = !sign_owed;
         }
         const bool best_moved = !have_state || nv.best != last_best;
 

@@ -23,6 +23,9 @@
 //   first position, whoever made it, its value is changed in place, after the
 //   store's batch and before a frame of that chain leaves the node. A node that
 //   lost its store later finds the sign and does not begin a second chain.
+//   The sign matters only while a launch order can count (launch_sign_needed):
+//   there a sign that cannot be written ends the program; everywhere else the
+//   node goes on without it and tries the write again.
 //
 // Header-only.
 // ---------------------------------------------------------------------------
@@ -102,6 +105,13 @@ inline LaunchReason launch_order(const LaunchInputs& in) noexcept {
     }
     if (in.peer_tip) return LaunchReason::PeerTip;
     return LaunchReason::Counts;
+}
+
+// Must the launch sign be written before the node goes on? Only where an order can count: the node has its owner's
+// order, and the starting block is not known to lie more than kLaunchDepthLast blocks deep. `derived` and `depth` as in
+// LaunchInputs: a raw identity has no last depth, and a depth that is not known is not past the last one.
+constexpr bool launch_sign_needed(bool given, bool derived, const std::optional<std::uint64_t>& depth) noexcept {
+    return given && !(derived && depth.has_value() && *depth > kLaunchDepthLast);
 }
 
 // The reason in words, for the log and the status.
@@ -225,14 +235,13 @@ private:
             }
     }
 
-    // A sign that can be read is changed in place, and any other is replaced by a whole one; then the file and its
-    // directory entry are flushed.
+    // A sign that can be read is changed in place; any other, and one whose change in place was refused, is replaced by
+    // a whole one; then the file and its directory entry are flushed.
     bool put(bool held) {
         const std::string data = record(held);
         errno = 0;
-        const bool ok = (state_ == State::NotYet || state_ == State::Held ? in_place(data)
-                                                                          : core::durable_file::replace(path_, data)) &&
-                        sync_directory(dir_);
+        const bool changed = (state_ == State::NotYet || state_ == State::Held) && in_place(data);
+        const bool ok = (changed || core::durable_file::replace(path_, data)) && sync_directory(dir_);
         if (!ok) {
             why_ = errno != 0 ? std::generic_category().message(errno) : "the write did not end";
             return false;
@@ -283,6 +292,20 @@ inline std::string launch_sign_refused_line(const LaunchSignFile& f) {
     return "launch sign " + f.path() + " NOT WRITTEN: " + f.why() +
            ". The program ends: nothing more is sent and no work is given out. The store is good and is not marked as "
            "failed; the next start goes on from it and writes the sign first";
+}
+
+// The log's line for a sign that was not written on a node where no order can count (launch_sign_needed): once, not at
+// every try. `given`: the node has the owner's order, and the starting block is past the launch day.
+inline std::string launch_sign_owed_line(const LaunchSignFile& f, bool given) {
+    return "launch sign " + f.path() + " not written: " + f.why() + ". The node goes on: " +
+           (given ? "the starting block is more than " + std::to_string(kLaunchDepthLast) + " blocks deep"
+                  : std::string("it has no launch order")) +
+           ", so no order can count on it. It tries again at every carrier that extends its chain and says so once the "
+           "sign is written";
+}
+// ... and the line for its write after that.
+inline std::string launch_sign_written_line(const LaunchSignFile& f) {
+    return "launch sign " + f.path() + " written: this node holds a chain of this pool";
 }
 
 }  // namespace c2pool::xmr::pathb

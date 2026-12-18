@@ -12590,7 +12590,26 @@ void launchsign() {
         check(a_ok && fa.not_yet() && order(la, R::StoreSetAside) && fa.line().find(".corrupt-1000") != std::string::npos,
               "launchsign: a store set aside beside the empty one: the order does not count");
     }
-    {  // the write refused: a directory stands where the sign was
+    {  // when the sign must be written before the node goes on
+        const std::uint64_t last = pb::kLaunchDepthLast;
+        check(pb::launch_sign_needed(true, true, last) && pb::launch_sign_needed(true, true, pb::kLaunchDepthFirst)
+                      && pb::launch_sign_needed(true, true, std::nullopt) && pb::launch_sign_needed(true, false, std::nullopt)
+                      && pb::launch_sign_needed(true, false, last + 1),
+              "launchsign: needed: the order is there, and the starting block is not known to be past the launch day; with "
+              "a raw identity at any depth");
+        check(!pb::launch_sign_needed(true, true, last + 1) && !pb::launch_sign_needed(false, true, last)
+                      && !pb::launch_sign_needed(false, false, std::nullopt),
+              "launchsign: not needed: past the launch day of a derived identity, and without the order anywhere");
+    }
+    {  // the file of the sign gone while the node runs
+        SignDir d("gone");
+        pb::LaunchSignFile f = d.open(pool);
+        const bool wrote = f.not_yet();
+        fs::remove(d.file(pool));
+        check(wrote && f.held() && f.sign() == S::Held && d.open(pool).sign() == S::Held,
+              "launchsign: the file of the sign gone after the start: the write makes a whole one");
+    }
+    {  // the write refused on a node that has the order, inside the launch day: a directory stands where the sign was
         SignDir d("refused");
         pb::LaunchSignFile f = d.open(pool);
         const bool wrote = f.not_yet();
@@ -12607,8 +12626,9 @@ void launchsign() {
         check(wrote && r.action == pb::NodeAction::Placed && h[l].sign_refused() && carriers_out(h, l) == 0
                       && tstatus(h, l) == pb::TemplateStatus::SignRefused && carriers_served(h, l, tip) == 0
                       && pages_served(h, l, tip) == 0,
-              "launchsign: the sign's write refused: the carrier's frame is not sent, nothing is served, no template is "
-              "built");
+              "launchsign: the sign's write refused, the order given, inside the launch day: the carrier's frame is not "
+              "sent, nothing is served, no template is built");
+        check(!h[l].sign_owed(), "launchsign: ... the node stopped: no later try in this session");
         check(!h[l].poisoned() && kv.data.count(pb::store_keys::poison(0)) == 0 && kv.data.count(tip_key) != 0,
               "launchsign: ... the store holds the carrier and is not marked as failed");
         if (h[l].poisoned() || h[l].tree().best().pos != 1) return;  // no store to load again
@@ -12634,6 +12654,95 @@ void launchsign() {
                       && carriers_served(h, l3, tip) == 1 && pages_served(h, l3, tip) == 2
                       && tstatus(h, l3) == pb::TemplateStatus::Ok,
               "launchsign: the next start with the place free: the sign first, then the same chain goes on");
+    }
+    {  // the write refused where no order can count: the node goes on and tries again
+        pb::PathbNodeConfig none = cfg;  // a derived identity, no order
+        none.launch = false;
+        const auto blocked = [&](const SignDir& d) { fs::create_directories(d.file(pool)); };  // it stands in the sign's place
+        const auto goes_on = [&](Harness& g, std::size_t i) {
+            return g[i].sign_owed() && !g[i].sign_refused() && carriers_served(g, i, first) == 1
+                   && pages_served(g, i, first) == 2;
+        };
+        {  // without the order, inside the launch day
+            Harness g(net);
+            g.mon_tip = kPoolH + pb::kLaunchDepthLast;
+            SignDir d("owed");
+            pb::LaunchSignFile f = d.open(pool);
+            blocked(d);
+            const bool no_start_sign = !f.not_yet() && f.sign() == S::None && !f.why().empty();
+            const std::string line = pb::launch_sign_owed_line(f, false);
+            std::printf("  launchsign: %s\n", line.c_str());
+            check(no_start_sign && line.find(d.file(pool).string()) != std::string::npos
+                          && line.find(f.why()) != std::string::npos && line.find("no launch order") != std::string::npos,
+                  "launchsign: an empty start whose sign is refused: no sign, and the line names the file and the reason");
+            std::size_t calls = 0;
+            const std::size_t w = load_signed(g, at_batch, none, f, [&] { ++calls; });
+            (void)g.add(table0(net));  // somebody to send to
+            check(calls == 1 && goes_on(g, w) && tstatus(g, w) == pb::TemplateStatus::Ok,
+                  "launchsign: the sign's write refused at the load, no order on the node: it serves and builds as before");
+            const pb::NodeEventResult r1 = g.mine(w, 1, 4440, false);
+            check(r1.action == pb::NodeAction::Placed && calls == 2 && goes_on(g, w) && carriers_out(g, w) == 1,
+                  "launchsign: ... its own carrier goes out, and the sign is tried again at it");
+            fs::remove(d.file(pool));
+            const pb::NodeEventResult r2 = g.mine(w, 1, 4441, false);
+            check(r2.action == pb::NodeAction::Placed && calls == 3 && !g[w].sign_owed() && !g[w].sign_refused()
+                          && f.sign() == S::Held && d.open(pool).sign() == S::Held && carriers_out(g, w) == 2,
+                  "launchsign: ... the place free again: the next carrier writes the sign");
+            const pb::NodeEventResult r3 = g.mine(w, 1, 4442, false);
+            check(r3.action == pb::NodeAction::Placed && calls == 3 && carriers_out(g, w) == 3,
+                  "launchsign: ... and no later carrier does");
+        }
+        {  // with the order, past the launch day
+            Harness g(net);
+            g.mon_tip = kPoolH + pb::kLaunchDepthLast + 1;
+            SignDir d("past");
+            pb::LaunchSignFile f = d.open(pool);
+            blocked(d);
+            const std::size_t w = load_signed(g, at_batch, cfg, f);
+            (void)g.add(table0(net));
+            const std::string line = pb::launch_sign_owed_line(f, true);
+            std::printf("  launchsign: %s\n", line.c_str());
+            check(goes_on(g, w) && tstatus(g, w) == pb::TemplateStatus::Ok
+                          && line.find("more than 62 blocks deep") != std::string::npos,
+                  "launchsign: the sign's write refused past the launch day: the node with the order goes on too");
+            g.mon_tip = kPoolH + pb::kLaunchDepthLast;  // the Monero chain one block shorter
+            const pb::NodeEventResult r = g.mine(w, 1, 4450, false);
+            check(r.action == pb::NodeAction::Placed && goes_on(g, w) && carriers_out(g, w) == 1,
+                  "launchsign: ... and does not stop when the starting block is less deep again: its chain is out");
+        }
+        {  // a raw identity: no last depth
+            Harness g(net);
+            SignDir d("raw");
+            blocked(d);
+            pb::LaunchSignFile f = d.open(pool), f2 = d.open(pool);
+            g.mon_tip = kPoolH + pb::kLaunchDepthLast + 1;
+            const std::size_t o = load_signed(g, at_batch, g.config(table0(net), true), f);
+            const std::size_t w = load_signed(g, at_batch, g.config(table0(net)), f2);
+            check(g[o].sign_refused() && !g[o].sign_owed() && carriers_served(g, o, first) == 0 && goes_on(g, w),
+                  "launchsign: a raw identity, the sign's write refused: the node with the order stops at any depth, the "
+                  "node without it goes on");
+        }
+        {  // a waiting node that takes the chain
+            Harness g(net);
+            SignDir d("waits");
+            pb::LaunchSignFile f = d.open(pool);
+            blocked(d);
+            const std::size_t l = g.add(table0(net), true);
+            g.kvs.push_back(std::make_unique<MemoryKv>());
+            const std::size_t w = g.nodes.size();
+            g.nodes.push_back(std::make_unique<pb::PathbNode>(g.config(table0(net)), sign_io(g, w, f), g.kvs.back().get()));
+            g.hello(w, l);
+            g.mine(l, 1, 4460);
+            const pb::Hash32 tip = g[l].tree().best().id;
+            check(g[w].tree().best().pos == 1 && g[w].tree().best().id == tip && g[w].sign_owed() && !g[w].sign_refused()
+                          && carriers_served(g, w, tip) == 1,
+                  "launchsign: a waiting node takes the pool's first carrier and serves it with the sign's write refused");
+        }
+        SignDir d("written");
+        pb::LaunchSignFile f = d.open(pool);
+        const std::string line = pb::launch_sign_written_line(f);
+        check(f.held() && line.find(d.file(pool).string()) != std::string::npos && line.find("not written") == std::string::npos,
+              "launchsign: the line of a sign written later names the file");
     }
     {  // a waiting node that takes the chain
         Harness g(net);
