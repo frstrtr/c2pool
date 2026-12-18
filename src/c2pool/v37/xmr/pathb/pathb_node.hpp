@@ -812,6 +812,12 @@ public:
         if (joined_ != nullptr) return joined_->young ? std::nullopt : std::optional<std::uint64_t>(joined_->x1);
         return own_chain_.joined_x1();
     }
+    // The lowest fork position this node's own switch rewinds to by its journal (deep_switch): the journal base; at a
+    // joined node the position above its x1 where that one is higher.
+    std::uint64_t rewind_base() const {
+        const std::optional<std::uint64_t> x1 = switch_x1();
+        return std::max(store_->base_pos(), x1 ? *x1 + 1 : 0);
+    }
     // The pair of the attempt taken from the queue and not yet applied; nullopt: none.
     const std::optional<AttemptQueue::Pair>& open_attempt() const noexcept { return joiner_->running(); }
     // The id of the join attempt taken last (0: none yet); the open attempt's while open_attempt() is set.

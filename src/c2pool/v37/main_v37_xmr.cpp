@@ -1216,8 +1216,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         std::printf("store: %s loaded: best position %llu\n", store_dir.string().c_str(),
                     static_cast<unsigned long long>(node->tree().best().pos));
         if (nc.journal_depth < depth_asked)
-            std::printf("%s\n", pb::store_carries_line(store_dir.string(), nc.journal_depth, depth_asked,
-                                                       node->tree().best().pos)
+            std::printf("%s\n", pb::store_carries_line(store_dir.string(), nc.journal_depth, depth_asked, depth_floor)
                                         .c_str());
         std::printf("store: side carriers (K_PSIDE): %zu placed, %zu skipped, %zu torn rows moved aside\n",
                     side_loaded, side_skipped, side_aside);
@@ -1593,7 +1592,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     struct NodeView {
         pb::Hash32 best{};
         std::uint64_t pos = 0;
-        std::uint64_t base = 0;  // the journal base
+        std::uint64_t base = 0;  // the lowest fork its own switch rewinds to
         std::string cum_work;
         pb::PathbNode::HoldState hold{};
         bool poisoned = false;
@@ -1622,7 +1621,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             const pb::CarrierNode& b = n.tree().best();
             v.best = b.id;
             v.pos = b.pos;
-            v.base = n.store().base_pos();
+            v.base = n.rewind_base();
             v.cum_work = u128_dec(b.cum_work.lo, b.cum_work.hi);
             v.hold = n.hold_state();
             v.poisoned = n.poisoned();

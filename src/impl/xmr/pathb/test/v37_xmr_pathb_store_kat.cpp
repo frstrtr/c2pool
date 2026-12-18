@@ -69,7 +69,7 @@
 //       forking below the root: no pending bin, the twin's roots (at a
 //       joined store with an adopt bound: pending); each Phase1 place names
 //       its own check, only the tree root's a depth; that depth against every
-//       depth tried; a pending
+//       depth tried; none where the root leaves no depth; a pending
 //       bin of a store without an adopt bound: DEFER MissingEntries, no
 //       fetch; an unpruned joined store: loads, live-equal; root_pos() after
 //       a fall: max(store base, L - J); floors across restarts; J = 2 x J_0;
@@ -1695,6 +1695,39 @@ void depth_max_tried() {
 }
 
 // ---------------------------------------------------------------------------
+// nodepth (L 4,000): the depth the tree root's fault names is counted down from L - J_0 to x_min, the first position with
+// H(x) >= H(root) + Fresh + 2 x (F + Fresh). At the last root with x_min at or below L - J_0 the fault names a depth; at
+// the next one (x_min above L - J_0) and at the first root with no x_min at all it names none, asked with L and with 1.
+void depth_none() {
+    Chain& c = chain();
+    KatNode& twin = *c.t4000;
+    const std::uint64_t L = 4000, span2 = 2 * (P.open_bins + P.fresh_max);
+    const std::string tag = "eb nodepth (L 4,000): ";
+    const auto last = [&](std::uint64_t top) {  // the last root whose x_min is at or below `top`
+        std::uint64_t r = 1;
+        while (H_at(twin, r + 1) + P.fresh_max + span2 <= H_at(twin, top)) ++r;
+        return r;
+    };
+    const auto asked = [&](std::uint64_t root, std::uint64_t j) {
+        MemoryKv kv = pruned_4000(root);
+        return pb::pathb_load(kv, c.net.pool_id, c.net.rules_g, inputs(twin, j));
+    };
+    const auto refused = [](const pb::LoadResult& r, std::uint64_t root) {
+        return r.fault == pb::StoreFault::Phase1 && r.at == root && r.check == pb::kPhase1Root;
+    };
+    const std::uint64_t some = last(L - j0()), end = last(L);
+    const pb::LoadResult named = asked(some, L);
+    check(some < end && refused(named, some) && named.depth_max.has_value(),
+          tag + "root " + std::to_string(some) + ": the fault names the depth " + std::to_string(named.depth_max.value_or(0))
+                  + ": " + why(named));
+    for (const std::uint64_t root : {some + 1, end + 1}) {
+        const pb::LoadResult most = asked(root, L), least = asked(root, 1);
+        check(refused(most, root) && refused(least, root) && !most.depth_max && !least.depth_max,
+              tag + "root " + std::to_string(root) + ": refused with L and with 1, no depth named: " + why(least));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // sidebranch (J 64, L 4,000): after the restart a side branch forking at fpos in [root - J_0, root), H rising 2 per carrier,
 // sealing the bins up to H(fpos) + Fresh on the branch: no bin pending (the store holds no adopt bound), the branch's
 // mmr_root and window at its tip equal the twin's. The same branch at a joined-shape store (root 2,300, store base
@@ -2028,6 +2061,7 @@ int main(int argc, char** argv) {
     run("ebrootedge", eb::root_edge);
     run("ebphase1places", eb::phase1_places);
     run("ebdepthmax", eb::depth_max_tried);
+    run("ebnodepth", eb::depth_none);
     run("ebsidebranch", eb::side_below_root);
     run("ebpending", eb::pending_no_adopt);
     run("ebjoined", eb::joined_restart);

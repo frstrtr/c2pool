@@ -1325,7 +1325,7 @@ RaisedStart raised_start(Harness& h, const KatNet& net, const MemoryKv& from, st
     pb::PathbNodeConfig cfg = h.config(kat_table(net), true, asked);
     pb::configure_depths(cfg, st, asked);
     h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(o.r), std::move(*st.lr.state), &kv));
-    o.line = pb::journal_depth_line(h[o.r].store().tip_pos(), h[o.r].store().base_pos(), asked).value_or("");
+    o.line = pb::journal_depth_line(h[o.r].store().tip_pos(), h[o.r].rewind_base(), asked).value_or("");
     return o;
 }
 
@@ -1503,8 +1503,8 @@ void bwkeep() {
 // H(t) = H(L) - 97 < H(R), h(r) = h(t) + 2 open at L (window(t) reads bins placed at positions the adoption batch
 // wrote): the restarted node places it as the session's node (no BAN at row 26), the same lane digest.
 // The start at the depth it ran with, at 4,000 and at L: one load each; the session's digest and window, the whole
-// chain's node's next coinbase; the journal base goes no lower than the join's root x0 - 1, and the status line says
-// so while the depth asked reaches below it.
+// chain's node's next coinbase; the journal base goes down to the join's root x0 - 1, the node's own switch only to
+// x1 + 1, and the status line counts from there while the depth asked reaches below it.
 void ebjoined() {
     const auto t0 = std::chrono::steady_clock::now();
     JoinNet net(900);
@@ -1534,7 +1534,7 @@ void ebjoined() {
         h.nodes.push_back(server_from(h, a, kJ, whole));
         for (const std::uint64_t asked : {kJ, std::uint64_t{4000}, L}) {
             const RaisedStart s = raised_start(h, net, kv, asked);
-            const std::uint64_t has = std::min(asked, L - (js.x0 - 1));
+            const std::uint64_t has = std::min(asked, L - (js.x1 + 1));
             const std::string want = has < asked ? "  journal depth " + std::to_string(has) + " of " + std::to_string(asked) : "";
             check(s.what == pb::StoreStart::Run && s.depth == asked && s.loads == std::vector<std::uint64_t>{asked}
                           && s.line == want,
