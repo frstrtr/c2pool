@@ -729,9 +729,12 @@ struct JobRig {
             [](const std::vector<unsigned char>&, uint32_t) { return true; });
         ws->set_donation_script(Script(core::donation::COMBINED_DONATION_SCRIPT.begin(),
                                        core::donation::COMBINED_DONATION_SCRIPT.end()));
-        ws->set_pplns_fn([this](const uint256&, const uint256&, uint64_t, const std::vector<unsigned char>&) {
+        // The map of an empty window: the donation entry alone, as
+        // get_expected_payouts gives it (a V36 job with an empty map is held).
+        ws->set_pplns_fn([this](const uint256&, const uint256&, uint64_t subsidy,
+                                const std::vector<unsigned char>& donation) {
             pplns_called = true;
-            return std::map<std::vector<unsigned char>, double>{};
+            return std::map<std::vector<unsigned char>, double>{{donation, static_cast<double>(subsidy)}};
         });
         ws->set_ref_hash_fn([](const uint256&, const std::vector<unsigned char>&,
                                const std::vector<unsigned char>&, uint64_t, uint32_t, uint32_t, bool,
@@ -814,14 +817,17 @@ TEST(BtcV35Job, MapPathThatFindsTheShareV35HoldsTheJob)
         return std::nullopt;
     });
     auto* ws = r.ws.get();
-    r.ws->set_pplns_fn([ws](const uint256&, const uint256&, uint64_t, const std::vector<unsigned char>&) {
+    // A map with an entry (the V35 donation), so no other hold of an empty
+    // map applies: the job is held for the share version alone.
+    r.ws->set_pplns_fn([ws](const uint256&, const uint256&, uint64_t subsidy, const std::vector<unsigned char>&) {
         ws->set_donation_script(donation_v35());
-        return std::map<std::vector<unsigned char>, double>{};
+        return std::map<std::vector<unsigned char>, double>{{donation_v35(), static_cast<double>(subsidy)}};
     });
     uint256 prev;
     prev.SetHex("00000000000000000000000000000000000000000000000000000000000abcde");
     const auto cb = r.ws->build_connection_coinbase(prev, "0a0b0c0d", ParseHex(vec("p2wpkh").script), {});
     EXPECT_TRUE(cb.held);
+    EXPECT_EQ(cb.held_reason, "the share version changed while the job was built");
 }
 
 TEST(BtcV35Job, AV36AuthorTakesThePplnsMap)
