@@ -67,6 +67,9 @@
 //                   not wait, no two saves meet, what comes while one runs is in
 //                   the next, a failed one is said and tried again, the stop's
 //                   holds every row.
+//   M  RESUMED ROWS -- the native snapshot is newer than the rows' file: its
+//                   blocks above the file's last row have their RowWeights
+//                   after the load, the ones they had when they connected.
 //   D  BOUNDS    -- the relaxation buys no new powers. Deeper than
 //                   max_reorg_depth is refused and journaled; equal work
 //                   against our own block is KEPT (D-14) and the rival is held
@@ -1527,6 +1530,60 @@ static void test_kept_cap() {
     fs::remove_all(dir);
 }
 
+// M. A NATIVE SNAPSHOT NEWER THAN THE ROWS' FILE. Blocks connect after the rows were saved and before the snapshot is
+// taken (a stop saves the rows first; a kill may come between the two periodic saves). The load reports the snapshot's
+// base and connects each block above it again, so the row sink gets all of them, the live ones' way.
+static void test_resumed_rows() {
+    namespace fs = std::filesystem;
+    namespace pbn = c2pool::xmr::pathb;
+    const fs::path dir = fs::temp_directory_path() / ("xmr_reorg_follow_kat_resumed_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string table = (dir / "row_weights").string();
+    std::vector<std::uint8_t> snap;
+    ChainIndexOptions sopts;
+    std::vector<Hash> ids;                              // the main blocks above the rig's own, in order
+    std::vector<std::optional<pbn::RowWeights>> live;   // what each had when it connected
+    const std::uint64_t saved_at = 70, tip_at = 80;     // the heights of the leg on a restart: the base is 64 below 80
+    {
+        Rig f(8);
+        sopts = f.opts;
+        pbn::PathbFollowerRows rows(table);
+        rows.bind(f.idx);
+        f.idx->subscribe_rows([&rows](const ConsensusState& st, const ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); });
+        std::string why;
+        Hash prev = f.main_ids.back();
+        bool connected = true, saved = false;
+        for (std::uint64_t h = f.main_ids.size() + 1; h <= tip_at; ++h) {
+            const OfferResult r = f.idx->offer_block(nullptr, Rig::block_for(prev, h, agc_at(*f.idx, h - 1), 0, 0), true);
+            connected = connected && r.outcome == OfferOutcome::Connected;
+            prev = r.id;
+            ids.push_back(r.id);
+            live.push_back(rows.weights(r.id));
+            if (h == saved_at) saved = rows.save(why);
+        }
+        checkf(connected && saved && live.back().has_value() && f.idx->save_snapshot(snap, why),
+               "resumedrows: the rows saved at %llu, the native snapshot at %llu (%s)",
+               static_cast<unsigned long long>(saved_at), static_cast<unsigned long long>(tip_at), why.c_str());
+    }
+    ModelVerifier mv;
+    LightVerifierPowSource<ModelVerifier> src{mv};
+    ChainIndex restored(sopts, src);
+    pbn::PathbFollowerRows rows(table);
+    rows.bind(&restored);
+    std::string why;
+    const bool file = rows.load(why) && !rows.weights(ids.back()).has_value();   // the file ends below the tip
+    restored.subscribe_rows([&rows](const ConsensusState& st, const ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); });
+    const bool loaded = restored.load_snapshot(snap, why);
+    std::size_t same = 0;
+    for (std::size_t i = 0; i < ids.size(); ++i)
+        if (live[i].has_value() && rows.weights(ids[i]) == live[i]) ++same;
+    checkf(file && loaded && rows.main_tip() == ids.back() && same == ids.size(),
+           "resumedrows: every block of the snapshot has its RowWeights, the ones it had when it connected (%zu of %zu; %s)",
+           same, ids.size(), why.c_str());
+    fs::remove_all(dir);
+}
+
 // Until `done` holds, looked at 300 times 10 ms apart at the most (the bound of the stratum KAT's waits); its last answer.
 template <class Done>
 static bool comes_true(Done done) {
@@ -1724,6 +1781,7 @@ static void test_rows_saver() {
 int main() {
     test_young_window();
     test_follow_after_race_loss();
+    test_resumed_rows();
     test_walk_to_fork();
     test_bounds();
     test_branch_and_apply_agree();
