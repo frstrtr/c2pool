@@ -5,6 +5,7 @@
 #include "clean_drop_tails.hpp"  // btc::drop_tails -- clean_tracker Step 3
 #include "think_gate.hpp"             // btc::think -- the think-slot protocol
 #include "coin/template_other_txs.hpp"  // deserialize_template_other_txs (GBT data[] -> MutableTransaction)
+#include "network_plan.hpp"            // btc::named_outbound_candidates (--offline)
 
 #include <core/reloaded_block_flag.hpp>   // core::restore_block_flag (a reloaded share keeps its block flag)
 #include <core/common.hpp>
@@ -2179,7 +2180,10 @@ void NodeImpl::start_outbound_connections()
         }
 
         size_t needed = m_target_outbound_peers - outbound;
-        auto good_peers = get_good_peers(needed + 4);  // ask for a few extra in case some are already connected
+        // --offline: only the named peers; else the address store's best, a
+        // few extra in case some are already connected.
+        auto good_peers = m_outbound_named_only ? btc::named_outbound_candidates(m_outbound_named)
+                                                : get_good_peers(needed + 4);
 
         for (auto& ap : good_peers)
         {

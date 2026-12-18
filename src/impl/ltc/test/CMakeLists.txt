@@ -812,6 +812,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         # listen address, once, 20 times, two at once; nothing is left and the
         # node links to another node after (a case for AddressSanitizer).
         loopback_self_dial_test.cpp
+        network_plan_test.cpp
         serve_marked_shares_test.cpp
         send_shares_lock_test.cpp
         bootstrap_hosts_test.cpp

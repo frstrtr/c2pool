@@ -1497,6 +1497,9 @@ if (BUILD_TESTING AND GTest_FOUND)
         # guards over work_source.cpp, main_dash.cpp and dashboard.html.
         # Here, not in test_dash_node, because it links dash_stratum.
         test_dash_template_source_arm.cpp
+        # test_dash_network_plan.cpp: --offline (impl/dash/network_plan.hpp),
+        # the run arm under it, and main_dash's wiring (DASH_MAIN_SRC).
+        test_dash_network_plan.cpp
         ${CMAKE_SOURCE_DIR}/src/impl/dash/coin/zmq_tip_notify.cpp)
     target_link_libraries(test_dash_stratum_work_source PRIVATE
         GTest::gtest_main GTest::gtest

@@ -354,6 +354,7 @@ public:
         m_fixed_seed_timer.cancel();
         m_http_seed_timer.cancel();
         m_emergency_timer.cancel();
+        m_emergency_active = false;  // the cancelled wait leaves it to us
         m_dns_resolver.cancel();
         if (!connect_only())  // the peer DB keeps the peers of a normal run
             save_peers();
@@ -578,8 +579,11 @@ public:
 
         m_emergency_timer.expires_after(std::chrono::seconds(delay));
         m_emergency_timer.async_wait([this](const boost::system::error_code& ec) {
+            // A cancelled wait (stop(), or the timer destroyed with the
+            // manager) touches no member: stop() releases the guard itself.
+            if (ec) return;
             m_emergency_active = false;                 // release guard once we act
-            if (ec || !m_running) return;
+            if (!m_running) return;
             try { bootstrap_from_dns_seeds(); }
             catch (const std::exception& e) {
                 LOG_WARNING << "[" << m_symbol
@@ -606,6 +610,16 @@ public:
 
     /// Test accessor: consecutive emergency re-arm attempts since last recovery.
     int emergency_attempts() const { return m_emergency_attempts; }
+
+    /// Discovery off (disable_discovery, e.g. --offline, or connect-only):
+    /// no DNS, fixed or HTTP seed and no getpeerinfo bootstrap, whatever
+    /// seeds were set. Each seed path checks this itself.
+    bool seed_paths_closed() const { return m_config.disable_discovery || connect_only(); }
+
+    /// Test accessor: seed paths that ran past seed_paths_closed() (a DNS
+    /// round started, the fixed or HTTP fallback armed or fetched, a
+    /// getpeerinfo bootstrap called).
+    int seed_paths_run() const { return m_seed_paths_run; }
 
     /// Test seam: force the running flag without a full start()/network path.
     void test_set_running(bool r) { m_running = r; }
@@ -874,7 +888,8 @@ private:
 
     void bootstrap_from_getpeerinfo()
     {
-        if (!m_getpeerinfo_fn) return;
+        if (!m_getpeerinfo_fn || seed_paths_closed()) return;
+        ++m_seed_paths_run;
         try {
             auto peers = m_getpeerinfo_fn();
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -1121,7 +1136,8 @@ private:
     /// event loop. At start-up, before the loop runs, it waits for the round.
     void bootstrap_from_dns_seeds()
     {
-        if (m_dns_seeds.empty()) return;
+        if (m_dns_seeds.empty() || seed_paths_closed()) return;
+        ++m_seed_paths_run;
 
         LOG_INFO << "[" << m_symbol << "] Resolving " << m_dns_seeds.size() << " DNS seeds...";
         if (!m_dns_resolver.resolve(m_dns_seeds,
@@ -1152,7 +1168,8 @@ private:
 
     void load_fixed_seeds()
     {
-        if (m_fixed_seeds.empty()) return;
+        if (m_fixed_seeds.empty() || seed_paths_closed()) return;
+        ++m_seed_paths_run;
 
         std::lock_guard<std::mutex> lock(m_mutex);
         // Only load fixed seeds if we still have very few peers
@@ -1181,7 +1198,8 @@ private:
 
     void schedule_fixed_seed_fallback()
     {
-        if (m_fixed_seeds.empty()) return;
+        if (m_fixed_seeds.empty() || seed_paths_closed()) return;
+        ++m_seed_paths_run;
 
         // Load fixed seeds after 60s if we still have few peers
         m_fixed_seed_timer.expires_after(std::chrono::seconds(60));
@@ -1201,7 +1219,8 @@ private:
     /// Fires 90s after start (after DNS + fixed seeds have been tried).
     void schedule_http_peer_fallback()
     {
-        if (m_http_peer_seeds.empty()) return;
+        if (m_http_peer_seeds.empty() || seed_paths_closed()) return;
+        ++m_seed_paths_run;
 
         m_http_seed_timer.expires_after(std::chrono::seconds(90));
         m_http_seed_timer.async_wait([this](const boost::system::error_code& ec) {
@@ -1214,7 +1233,8 @@ private:
     /// the emergency re-arm cycle. force=false skips when tried peers >= min.
     void do_http_peer_fetch(bool force)
     {
-        if (m_http_peer_seeds.empty()) return;
+        if (m_http_peer_seeds.empty() || seed_paths_closed()) return;
+        ++m_seed_paths_run;
 
         if (!force) {
             // Only fetch if we still have very few tried peers
@@ -1351,6 +1371,7 @@ private:
     boost::asio::steady_timer m_emergency_timer;
     bool m_emergency_active{false};
     int  m_emergency_attempts{0};
+    int  m_seed_paths_run{0};        // seed_paths_run() (test accessor)
 
     mutable std::mutex m_mutex;
     /// Bucketed new/tried address DB (dashd CAddrMan port). mutable:
