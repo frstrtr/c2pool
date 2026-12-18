@@ -1221,6 +1221,7 @@ void j2() {
     check(rl.fault == pb::StoreFault::None && rl.state && !rl.state->prefix_headers.empty(),
           "j2: the joined store reloads with its claimed prefix headers (" + std::to_string(rl.state ? rl.state->prefix_headers.size() : 0) + ")");
     if (!rl.state) return;
+    check(rl.state->caught_up, "j2: an adoption with nothing in hand writes the store's mark: caught up after the restart");
     const std::size_t r = h.nodes.size();
     h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(kat_table(net), false, kJ), h.io(r), std::move(*rl.state), nullptr));
     Joining k2 = joining_node(h, net, kJ);

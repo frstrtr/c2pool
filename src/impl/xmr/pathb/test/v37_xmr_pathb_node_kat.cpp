@@ -12512,6 +12512,7 @@ void launchsign() {
               "launchsign: written once: the second carrier writes no sign");
         h.q.clear();
     }
+    if (at_batch.data.count(tip_key) == 0) return;  // no carrier in the store: the checks above say so
     {  // a cut before the batch: the empty store and "not yet", inside the three blocks
         SignDir d("cut0");
         const bool wrote = d.open(pool).not_yet();
@@ -12596,6 +12597,7 @@ void launchsign() {
               "launchsign: the sign's write refused: the carrier's frame is not sent or served, no template is built");
         check(!h[l].poisoned() && kv.data.count(pb::store_keys::poison(0)) == 0 && kv.data.count(tip_key) != 0,
               "launchsign: ... the store holds the carrier and is not marked as failed");
+        if (h[l].poisoned() || h[l].tree().best().pos != 1) return;  // no store to load again
         const std::string line = pb::launch_sign_refused_line(f);
         std::printf("  launchsign: %s\n", line.c_str());
         check(line.find(d.file(pool).string()) != std::string::npos && !f.why().empty()
@@ -12677,6 +12679,7 @@ void caughtmark() {
         Harness h(net);
         const std::size_t a = h.add(table0(net), true, 1152, true);
         MemoryKv& kv = *h.kvs.back();
+        h[a].note_caught_up();  // the end of a catch-up says nothing at the first position
         const bool none = kv.data.count(mark) == 0 && !h[a].caught_up();
         const std::size_t r0 = load_node(h, kv, h.config(table0(net), true));
         check(none && h.kvs.back()->data.count(mark) == 0 && !h[r0].caught_up(),
