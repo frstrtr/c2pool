@@ -2976,8 +2976,23 @@ PruneFloorsWant want_floors(std::uint64_t L, std::uint64_t J, std::optional<std:
     return w;
 }
 
+// The tips above L to which a leg grows a copy of the prune chain, from the formulas alone: ebraise's last start, the
+// one that runs at the depth asked, and the first tip at which the store of ebrestart's span root loads. Each leg takes
+// its tip from here and the net holds the Monero rows of the higher one; the legs that mine above L end below it (the
+// raise's tip lies more than J above L).
+namespace ebn {
+struct Raise {
+    std::uint64_t root, jfit, asked, tip;
+};
+struct SpanRoot {
+    std::uint64_t root, tip;
+};
+Raise raise_at(std::uint64_t L, std::uint64_t J);
+SpanRoot span_root_at(std::uint64_t L, std::uint64_t J);
+}  // namespace ebn
+
 struct PruneChain {
-    JoinNet net{900};
+    JoinNet net{rows_for(std::max(ebn::raise_at(kPruneL, kPruneJ).tip, ebn::span_root_at(kPruneL, kPruneJ).tip))};
     std::optional<KatStoreNode> sn;
     MemoryKv young_kv;
     std::uint64_t fb = 0, fs = 0;
@@ -3452,6 +3467,27 @@ std::uint64_t floor_at(std::uint64_t L, std::uint64_t J) {
     return std::max<std::uint64_t>(kLaneB0, (ha > span2 ? ha - span2 : 0) + 1);
 }
 
+// The store at L under the root a session of depth J prunes to: J_fit, the largest depth whose floor at L lies above
+// H(root) + Fresh; asked, past 2 x J_fit by the 12 positions of one Monero height; the tip whose start runs at it.
+Raise raise_at(std::uint64_t L, std::uint64_t J) {
+    Raise r{want_floors(L, J).bodies, J, 0, 0};
+    while (r.jfit < L && floor_at(L, r.jfit + 1) > h_pos(r.root) + P.fresh_max) ++r.jfit;
+    r.asked = 2 * r.jfit + 12;
+    r.tip = L + (r.asked - r.jfit);
+    return r;
+}
+
+// A root at min(P-51, s_span, view), s_span the first x with H(x) > H(L - J) - F - Fresh, and the first tip from L on
+// whose floor lies above H(root) + Fresh.
+SpanRoot span_root_at(std::uint64_t L, std::uint64_t J) {
+    std::uint64_t s_span = 1;
+    const std::uint64_t floor_span = h_pos(L - J) - (P.open_bins + P.fresh_max);
+    while (h_pos(s_span) <= floor_span) ++s_span;
+    SpanRoot s{std::min(want_floors(L, J).sides, s_span), L};
+    while (floor_at(s.tip, J) <= h_pos(s.root) + P.fresh_max) ++s.tip;
+    return s;
+}
+
 std::uint64_t s2_at(std::uint64_t f, std::uint64_t root) {
     std::uint64_t x = root + 1;
     while (h_pos(x) + P.fresh_max < f) ++x;
@@ -3656,10 +3692,8 @@ void ebrestart() {
     }
     // a store pruned at min(P-51, s_span, view)
     {
-        std::uint64_t s_span = 1;
-        const std::uint64_t floor_span = h_pos(L - J) - (P.open_bins + P.fresh_max);
-        while (h_pos(s_span) <= floor_span) ++s_span;
-        const std::uint64_t span_root = std::min(c.fs, s_span);
+        const SpanRoot sr = span_root_at(L, J);
+        const std::uint64_t span_root = sr.root, l_ok = sr.tip;
         KatStoreNode sn2 = *c.sn;
         const std::uint64_t nrt = pb::join_n_rt(P);
         const std::optional<pb::LaneBatch> pb6 =
@@ -3667,8 +3701,6 @@ void ebrestart() {
         check(pb6 && pb::commit_lane_batch(sn2.kv, *pb6), "ebrestart span root: the prune batch at the span root commits");
         MemoryKv k0 = sn2.kv;
         const pb::LoadResult r0 = load_at(c.net, k0, J);
-        std::uint64_t l_ok = L;
-        while (floor_at(l_ok, J) <= h_pos(span_root) + P.fresh_max) ++l_ok;
         store_chain(sn2, l_ok - 1 - L, 0x91, 1, 36);
         MemoryKv k1 = sn2.kv;
         const pb::LoadResult r1 = load_at(c.net, k1, J);
@@ -3854,15 +3886,17 @@ void ebraise() {
     PruneChain& c = prune_chain();
     const std::uint64_t J = kPruneJ, L = kPruneL;
     const PruneFloorsWant w = want_floors(L, J);
-    const std::uint64_t root = w.bodies;
+    const Raise goal = raise_at(L, J);
+    const std::uint64_t root = goal.root, jfit = goal.jfit, asked = goal.asked;
     KatStoreNode sn = *c.sn;
     const std::optional<pb::LaneBatch> cut =
             pb::prune_batch(0, sn.head, sn.n.tree, sn.n.store, sn.n.bodies, w.records, root);
     check(cut && pb::commit_lane_batch(sn.kv, *cut), "ebraise: the store pruned at " + std::to_string(root));
     const MemoryKv kvl = sn.kv;
-    std::uint64_t jfit = J;
-    while (jfit < L && floor_at(L, jfit + 1) > h_pos(root) + P.fresh_max) ++jfit;
-    const std::uint64_t asked = 2 * jfit + 12;
+    // n positions more; false where the chain cannot grow: store_chain says at which one, and the leg ends there
+    const auto grown = [](KatStoreNode& x, std::uint64_t n, std::uint64_t seed) {
+        return store_chain(x, n, 0x91, 1, seed).size() == n;
+    };
     std::vector<std::uint64_t> loads;
     using Loads = std::vector<std::uint64_t>;
     const auto same = [&](const pb::StoreForStart& s, pb::StoreStart what, std::uint64_t depth, const Loads& want) {
@@ -3924,14 +3958,14 @@ void ebraise() {
     }
     // falls
     {
-        store_chain(sn, 1, 0x91, 1, 38);
+        if (!grown(sn, 1, 38)) return;
         MemoryKv k1 = sn.kv;
         const pb::StoreForStart up = start_at(c.net, k1, asked, loads);
         check(same(up, pb::StoreStart::Run, jfit + 1, {asked, jfit + 1}),
               "ebraise falls: at L + 1 it runs at one more position (" + text(up) + ")");
         // a session of J_0 at L + 1: its own prune there, then the fall to L
         KatStoreNode s1 = *c.sn;
-        store_chain(s1, 1, 0x91, 1, 38);
+        if (!grown(s1, 1, 38)) return;
         const PruneFloorsWant w1 = want_floors(L + 1, J);
         const std::optional<pb::LaneBatch> cut1 =
                 pb::prune_batch(0, s1.head, s1.n.tree, s1.n.store, s1.n.bodies, w1.records, w1.bodies);
@@ -3957,7 +3991,7 @@ void ebraise() {
     // steps
     {
         const std::uint64_t l2 = L + jfit - 1, fit2 = 2 * jfit - 1;
-        store_chain(sn, l2 - L - 1, 0x91, 1, 39);
+        if (!grown(sn, l2 - L - 1, 39)) return;
         MemoryKv k2 = sn.kv;
         Harness hr(c.net);
         hr.nodes.push_back(std::make_unique<pb::PathbNode>(hr.config(kat_table(c.net), true, jfit), hr.io(0),
@@ -3968,7 +4002,7 @@ void ebraise() {
         const pb::StoreForStart s2 = start_at(c.net, k2, asked, loads);
         check(same(s2, pb::StoreStart::Run, fit2, {asked, fit2}),
               "ebraise steps: the start at " + std::to_string(l2) + " runs at " + std::to_string(fit2) + " (" + text(s2) + ")");
-        store_chain(sn, asked - fit2, 0x91, 1, 40);
+        if (!grown(sn, goal.tip - l2, 40)) return;
         MemoryKv k3 = sn.kv;
         const pb::StoreForStart s3 = start_at(c.net, k3, asked, loads);
         check(same(s3, pb::StoreStart::Run, asked, {asked}) && s3.lr.state
