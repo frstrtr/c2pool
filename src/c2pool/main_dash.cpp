@@ -9113,6 +9113,21 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                    spk.data(), (unsigned)spk.size(),
                                    tx_bytes.data(), (unsigned)tx_bytes.size(),
                                    nIn, flags) == 1;
+                    },
+                    [](const std::vector<uint8_t>& tx_bytes,
+                       const std::vector<std::vector<uint8_t>>& spks, uint32_t flags) -> bool {
+                        std::vector<const unsigned char*> ptrs;
+                        std::vector<unsigned int> lens;
+                        ptrs.reserve(spks.size());
+                        lens.reserve(spks.size());
+                        for (const auto& s : spks) {
+                            ptrs.push_back(s.data());
+                            lens.push_back((unsigned)s.size());
+                        }
+                        return c2pool_dash_verify_tx(
+                                   tx_bytes.data(), (unsigned)tx_bytes.size(),
+                                   ptrs.data(), lens.data(), (unsigned)spks.size(),
+                                   flags) == 1;
                     });
                 std::cout << "[run] embedded-fold-checkscripts ARMED (" << cs.reason
                           << "): consensus-exact CheckInputScripts (dashcore VerifyScript) over "
