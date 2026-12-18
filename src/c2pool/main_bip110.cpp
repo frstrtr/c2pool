@@ -271,8 +271,8 @@ int run_embedded(bool coin_p2p_discover,
                  const std::vector<std::pair<std::string, uint16_t>>& sharechain_addnodes,
                  bool explorer_enabled = true,
                  const std::string& coin_externalip = std::string(),
-                 bool offline = false,
                  const std::string& dashboard_dir = "web-static",
+                 bool offline = false,
                  // network_plan.hpp: false under --offline (no :9337 listener).
                  bool sharechain_listener = true,
                  // network_plan.hpp: true under --offline (dial only --sharechain-addnode).
@@ -3150,8 +3150,8 @@ int main(int argc, char** argv)
                                                       explicit_peers.size(), sharechain_addnodes.size()});
         if (plan.discover_ignored)
             std::fprintf(stderr, "c2pool-bip110: --coin-p2p-discover is ignored with --offline\n");
-        return run_embedded(plan.discover, explicit_peers, fork_checkpoint, http_host, http_port, stratum_addr, stratum_port, donation_address, give_author_pct, node_owner_fee_pct, serve_mempool_txs, sharechain_enabled, sharechain_addnodes, explorer_enabled, coin_externalip, offline,
-                            dashboard_dir, plan.sharechain_listener, plan.sharechain_named_only);
+        return run_embedded(plan.discover, explicit_peers, fork_checkpoint, http_host, http_port, stratum_addr, stratum_port, donation_address, give_author_pct, node_owner_fee_pct, serve_mempool_txs, sharechain_enabled, sharechain_addnodes, explorer_enabled, coin_externalip, dashboard_dir, offline,
+                            plan.sharechain_listener, plan.sharechain_named_only);
     }
 
     print_banner(argv[0]);
