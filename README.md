@@ -268,6 +268,63 @@ Get-FileHash c2pool-*-setup.exe -Algorithm SHA256
 # Compare with the hash in SHA256SUMS
 ```
 
+#### Check an installed or unpacked binary
+
+Releases that include `SHA256SUMS-CONTENTS` list the SHA256 of every file
+inside every package (the binary, its libraries, `start.sh` or `start.bat`,
+`web-static/`, `config/`, `explorer/`), one line per file:
+
+```
+<sha256>  <package>/<path>
+```
+
+`<package>` is the package file name as in `SHA256SUMS`. `<path>` is the path
+inside the `.tar.gz` or `.zip` (top-level directory included), or from the
+root of the `.dmg` volume. The Windows installer (`setup.exe`) is listed in
+`SHA256SUMS` only: the release build packs it from the same files as the
+portable `.zip` of the same coin, so look a file it installed up under that
+`.zip`'s lines (the VC++ runtime it bundles is not in the `.zip`).
+The file carries its own detached signature, `SHA256SUMS-CONTENTS.asc`.
+Check it first, with the key imported above:
+
+```bash
+gpg --verify SHA256SUMS-CONTENTS.asc SHA256SUMS-CONTENTS
+```
+
+Then hash the installed file and look the hash up. A match prints the line
+with the package and path the file came from; no output means the file is
+not in the release.
+
+```bash
+# Linux (example path; set f to your binary)
+f=./c2pool-dash-0.2.12.20-linux-x86_64/c2pool-dash
+grep "^$(sha256sum "$f" | cut -d' ' -f1)  " SHA256SUMS-CONTENTS
+
+# macOS (example path; set f to your binary)
+f=/Volumes/c2pool-dash-0.2.12.20/c2pool-dash
+grep "^$(shasum -a 256 "$f" | cut -d' ' -f1)  " SHA256SUMS-CONTENTS
+```
+
+```powershell
+# Windows (PowerShell; setup.exe installs to C:\Program Files\c2pool-<coin>)
+$h = (Get-FileHash "C:\Program Files\c2pool-dash\c2pool-dash.exe" -Algorithm SHA256).Hash.ToLower()
+Select-String -Path SHA256SUMS-CONTENTS -Pattern "^$h  "
+```
+
+To check every file of an unpacked `.tar.gz` or `.zip` at once, run this in
+the directory you unpacked it in (on macOS use `shasum -a 256 -c`):
+
+```bash
+p=c2pool-dash-0.2.12.20-linux-x86_64.tar.gz
+grep -F "  $p/" SHA256SUMS-CONTENTS | sed "s|  $p/|  |" | sha256sum -c
+```
+
+On Windows, `gpg` comes with [Gpg4win](https://www.gpg4win.org). In
+PowerShell, fetch and import the release key with
+`curl.exe -fsSLO https://raw.githubusercontent.com/frstrtr/c2pool/master/docs/keys/release-key-99556F8D.asc`
+and `gpg --import release-key-99556F8D.asc`, then run the same
+`gpg --fingerprint` and `gpg --verify` commands.
+
 ### Reproducible builds
 
 All release binaries are built from the tagged git commit. To verify a binary matches the source:
