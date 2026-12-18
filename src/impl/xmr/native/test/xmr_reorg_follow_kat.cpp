@@ -72,6 +72,11 @@
 //                   after the load, the ones they had when they connected.
 //   N  NO INDEX YET -- a rows' save before there is an index to read them from
 //                   writes nothing and says so: the files stay as they were.
+//   O  BEFORE A SNAPSHOT -- the save a native snapshot waits for: with the
+//                   node's index, before the rows are bound to it; nothing new
+//                   recorded, no file touched; of two that ask at once one
+//                   saves; a save that failed, or could not be synced, does
+//                   not count, and a failed one is said.
 //   D  BOUNDS    -- the relaxation buys no new powers. Deeper than
 //                   max_reorg_depth is refused and journaled; equal work
 //                   against our own block is KEPT (D-14) and the rival is held
@@ -92,6 +97,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <unistd.h>
 #include <map>
 #include <mutex>
@@ -1623,6 +1629,131 @@ static void test_rows_save_without_an_index() {
     fs::remove_all(dir);
 }
 
+// O. THE ROWS' SAVE A NATIVE SNAPSHOT WAITS FOR (rows_before_snapshot). The node calls it between a snapshot's capture
+// and its files, with its own index: here, at first, the rows are not bound to it, as in a start that is long or refused.
+static void test_rows_before_a_snapshot() {
+    namespace fs = std::filesystem;
+    namespace pbn = c2pool::xmr::pathb;
+    const fs::path dir = fs::temp_directory_path() / ("xmr_reorg_follow_kat_presnap_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string table = (dir / "row_weights").string();
+    Rig g(8);
+    pbn::PathbFollowerRows rows(table);
+    g.idx->subscribe_rows([&rows](const ConsensusState& st, const ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); });
+    const std::vector<std::string> files = {rows.blobs_path(), table, rows.kept_path()};
+    const auto connect = [&]() -> Hash {   // one main block more: its row is recorded
+        const std::uint64_t h = g.main_ids.size() + 1;
+        const OfferResult r = g.idx->offer_block(nullptr, Rig::block_for(g.main_ids.back(), h, agc_at(*g.idx, h - 1), 0, 0), true);
+        checkf(r.outcome == OfferOutcome::Connected && rows.weights(r.id).has_value(),
+               "presnap: the main block at %llu connected, its row recorded", static_cast<unsigned long long>(h));
+        g.main_ids.push_back(r.id);
+        return r.id;
+    };
+    const auto on_disk = [&](const Hash& id) {
+        pbn::PathbFollowerRows r(table);
+        std::string w;
+        return r.load(w) && r.weights(id).has_value();
+    };
+    // no save writes this: where it still stands, no save was made
+    const std::string as_left = "as it was left";
+    const auto mark = [&] {
+        for (const std::string& f : files) std::ofstream(f, std::ios::binary | std::ios::trunc) << as_left;
+    };
+    const auto marked = [&] {
+        bool all = true;
+        for (const std::string& f : files) all = all && file_bytes(f) == as_left;
+        return all;
+    };
+    std::vector<std::string> said;
+    const std::function<void(const ChainIndex&)> before =
+            pbn::rows_before_snapshot(rows, [&said](const std::string& w) { said.push_back(w); });
+
+    const Hash b9 = connect();
+    before(*g.idx);
+    checkf(said.empty() && on_disk(b9), "presnap: rows that are not bound yet are saved with the node's own index (%s)",
+           said.empty() ? "" : said[0].c_str());
+    mark();
+    before(*g.idx);
+    checkf(said.empty() && marked(), "presnap: nothing was recorded since the last save: no file is touched");
+    {   // the serving loop's save is not bound by that rule, and it counts for it
+        rows.bind(g.idx);
+        std::string why;
+        const bool loop = rows.save(why) && on_disk(b9);
+        mark();
+        before(*g.idx);
+        checkf(loop && said.empty() && marked(), "presnap: the serving loop's save is made each time, and after it there is nothing "
+               "to save for a snapshot (%s)", why.c_str());
+    }
+    {
+        const Hash b10 = connect();
+        const std::string shut = rows.blobs_path() + ".tmp";   // a directory there: the file cannot be written
+        fs::create_directory(shut);
+        before(*g.idx);
+        const bool left = marked();
+        fs::remove(shut);
+        checkf(left && said.size() == 1 && said[0] == "save before a snapshot FAILED: cannot write " + shut,
+               "presnap: a save that fails is said (%s)", said.empty() ? "nothing was said" : said[0].c_str());
+        before(*g.idx);
+        checkf(said.size() == 1 && on_disk(b10), "presnap: and does not count: the next snapshot's save is made");
+    }
+    {   // the files are in their places, their directory could not be synced: a power cut may bring the old ones back. A
+        // user who reads every directory syncs this one: that save counts.
+        const Hash b11 = connect();
+        std::error_code ec, shut;
+        std::string why;
+        fs::permissions(dir, fs::perms::owner_write | fs::perms::owner_exec, ec);
+        const fs::directory_iterator look(dir, shut);
+        const bool placed = rows.save_for_snapshot(*g.idx, why);
+        fs::permissions(dir, fs::perms::owner_all, ec);
+        mark();
+        before(*g.idx);
+        checkf(placed && (shut ? !why.empty() && on_disk(b11) : why.empty() && marked()),
+               "presnap: a save that could not be synced does not count either (%s; %s)", why.c_str(),
+               shut ? "shut" : "this user reads every directory");
+    }
+    const std::size_t rounds = g.main_ids.size();
+    {   // two that ask at once. Each takes the table away when its call returns: a second save would leave a second table.
+        std::atomic<int> failed{0}, taken{0};
+        for (std::size_t i = 0; i < rounds; ++i) {
+            connect();
+            const auto ask = [&](const char* mine) {
+                std::string w;
+                if (!rows.save_for_snapshot(*g.idx, w)) ++failed;
+                std::error_code ec;
+                fs::rename(table, dir / mine, ec);
+                if (!ec) ++taken;
+            };
+            std::thread a(ask, "first"), b(ask, "second");
+            a.join();
+            b.join();
+        }
+        checkf(failed == 0 && taken == static_cast<int>(rounds),
+               "presnap: two that ask at once get one save, whole for both (%d tables in %zu rounds, %d failed)", taken.load(),
+               rounds, failed.load());
+    }
+    {   // a block that connects while a save runs is not in it: the next save must not take it for saved
+        int missing = 0;
+        for (std::size_t i = 0; i < rounds; ++i) {
+            connect();
+            std::atomic<bool> begun{false};
+            std::thread t([&] {
+                std::string w;
+                begun.store(true);
+                (void)rows.save_for_snapshot(*g.idx, w);
+            });
+            while (!begun.load()) std::this_thread::yield();
+            const Hash late = connect();
+            t.join();
+            before(*g.idx);
+            if (!on_disk(late)) ++missing;
+        }
+        checkf(missing == 0 && said.size() == 1, "presnap: a row recorded while a save runs is the next save's (%d of %zu missing)",
+               missing, rounds);
+    }
+    fs::remove_all(dir);
+}
+
 // Until `done` holds, looked at 300 times 10 ms apart at the most (the bound of the stratum KAT's waits); its last answer.
 template <class Done>
 static bool comes_true(Done done) {
@@ -1835,6 +1966,7 @@ int main() {
     test_alt_bytes_lower_only();
     test_rows_saver();
     test_rows_save_without_an_index();
+    test_rows_before_a_snapshot();
 
     std::printf("xmr_native_reorg_follow_kat: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -98,6 +98,11 @@
 //                    for at once run one after the other on the snapshot's
 //                    loop, the clean stop's too; an image alone never takes the
 //                    place of a pair.
+//   I  BEFORE IT   -- NativeNodeConfig::before_snapshot: called once for a save,
+//                    with the node's index, off the caller's thread and off the
+//                    one that connects blocks, when the capture is made and none
+//                    of the files is written; what it throws is said and the
+//                    snapshot is written; an image alone does not ask for it.
 //
 // No sockets are dialled (the node is configured with no peers and no seeds),
 // no daemon is contacted, and no RandomX is linked: the PoW gate is driven by a
@@ -119,6 +124,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -2008,6 +2014,96 @@ void test_node_pair_on_the_disk() {
     }
 }
 
+void test_node_calls_before_it_writes_a_snapshot() {
+    const std::string path = "snapres_kat_before.snap";
+    const std::string overlay = rt::snapshot_overlay_path(path);
+    GenesisChain              src, older(kChainHeight - 1);
+    std::vector<std::uint8_t> image, older_image;
+    std::string               why;
+    if (!src.idx.save_snapshot(image, why) || !older.idx.save_snapshot(older_image, why)) {
+        kat::checkf(false, "beforesnap: the fixtures could not be snapshotted (%s)", why.c_str());
+        return;
+    }
+    {   // (1) between the capture and the files. At the call the index moves and the output set does not: a capture made
+        // later would hold no pair. Nothing stands on the disk then, so a file written earlier would be seen.
+        forget(path);
+        const bool laid = write_pair(path, older, older_image);
+        int             calls = 0;
+        bool            its_index = false, none_yet = false, moved = false;
+        std::thread::id on, connects;
+        rt::NativeNode* self = nullptr;
+        rt::NativeNodeConfig c = node_cfg(path);
+        // the start loads the snapshot on the loop that connects blocks: the first row it reports tells that thread
+        c.row_sink = [&connects](const native::ConsensusState&, const native::ChainRow&, bool) {
+            if (connects == std::thread::id{}) connects = std::this_thread::get_id();
+        };
+        c.before_snapshot = [&](const native::ChainIndex& ix) {
+            ++calls;
+            on = std::this_thread::get_id();
+            its_index = &ix == &self->index();
+            none_yet = true;
+            for (const char* s : {"", ".tmp", ".outset", ".outset.tmp", ".outset.next", ".outset.next.tmp"})
+                none_yet = none_yet && !std::filesystem::exists(path + s);
+            std::string w;
+            moved = self->index().load_snapshot(image, w);
+        };
+        rt::NativeNode node(c);
+        self = &node;
+        std::string start_why;
+        const bool  started = node.start(start_why);
+        forget(path);
+        node.stop();
+        const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+        kat::checkf(laid && started && calls == 1 && its_index && none_yet && moved,
+                    "beforesnap: a save calls once, with the node's index, before any file of it is there (%d calls; %s)",
+                    calls, start_why.c_str());
+        kat::check(on != std::thread::id{} && on != std::this_thread::get_id() && connects != std::thread::id{} && on != connects,
+                   "beforesnap: neither the stop's thread nor the one that connects blocks makes the call");
+        rt::NativeNode again(node_cfg(path));
+        const bool     resumed = again.start(start_why) && log_has(again.take_log(), "[snapshot] RESUMED");
+        const auto     tip = again.index().tip();
+        kat::checkf(st.ok == 1 && st.failed == 0 && std::filesystem::exists(overlay) && resumed && tip
+                            && tip->height == kChainHeight - 1,
+                    "beforesnap: and writes the pair it captured before the call (ok %llu, failed %llu; %s)",
+                    (unsigned long long)st.ok, (unsigned long long)st.failed, st.last_failure.c_str());
+        again.stop();
+    }
+    {   // (2) what the call throws is said; the snapshot is written all the same
+        forget(path);
+        const bool laid = write_pair(path, src, image);
+        rt::NativeNodeConfig c = node_cfg(path);
+        c.before_snapshot = [](const native::ChainIndex&) { throw std::runtime_error("no room for it"); };
+        rt::NativeNode node(c);
+        std::string    start_why;
+        const bool     started = node.start(start_why);
+        forget(path);
+        node.stop();
+        const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+        kat::checkf(laid && started && st.ok == 1 && st.failed == 0 && std::filesystem::exists(path)
+                            && std::filesystem::exists(overlay),
+                    "beforesnap: a call that throws does not cost the snapshot (ok %llu, failed %llu; %s)",
+                    (unsigned long long)st.ok, (unsigned long long)st.failed, st.last_failure.c_str());
+        kat::check(log_has(node.take_log(), "what goes to the disk before it FAILED: no room for it"),
+                   "beforesnap: and the log says what it threw");
+    }
+    {   // (3) an index whose output set is not at its tip has an image alone to save: that one resumes nothing
+        forget(path);
+        int calls = 0;
+        rt::NativeNodeConfig c = node_cfg(path);
+        c.before_snapshot = [&calls](const native::ChainIndex&) { ++calls; };
+        rt::NativeNode node(c);
+        std::string    start_why;
+        const bool     started = node.start(start_why);
+        const bool     loaded  = node.index().load_snapshot(image, why);
+        node.stop();
+        const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+        kat::checkf(started && loaded && st.ok == 1 && !std::filesystem::exists(overlay) && calls == 0,
+                    "beforesnap: an image without its overlay asks for nothing (%d calls, ok %llu)", calls,
+                    (unsigned long long)st.ok);
+    }
+    forget(path);
+}
+
 int main() {
     test_fixture();
     test_genesis_resume();
@@ -2021,5 +2117,6 @@ int main() {
     test_one_file_is_whole();
     test_the_pair_at_every_cut();
     test_node_pair_on_the_disk();
+    test_node_calls_before_it_writes_a_snapshot();
     return kat::report("xmr_native_snapshot_resume_kat");
 }

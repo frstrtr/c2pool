@@ -395,9 +395,9 @@ static void apply_alt_max_blocks(const XmrNodeConfig& cfg, pb::PathbFollowerRows
 // ---------------------------------------------------------------------------
 // The embedded native Monero node. Returns null on refusal, the reason printed.
 // ---------------------------------------------------------------------------
-static std::unique_ptr<o2::NativeTemplateBackend> start_native_backend(const XmrNodeConfig& cfg,
-                                                                        native::ChainIndex::RowSink row_sink,
-                                                                        bool serve_monerod) {
+static std::unique_ptr<o2::NativeTemplateBackend> start_native_backend(
+        const XmrNodeConfig& cfg, native::ChainIndex::RowSink row_sink,
+        std::function<void(const native::ChainIndex&)> before_snapshot, bool serve_monerod) {
     if (cfg.native_connect.empty() && !cfg.native_solo && !cfg.native_use_seeds) {
         std::printf("REFUSED: the native Monero node needs an address source -- at least one "
                     "--native-connect <ip:port> levin peer, or --native-seeds to bootstrap "
@@ -409,6 +409,7 @@ static std::unique_ptr<o2::NativeTemplateBackend> start_native_backend(const Xmr
     ncfg.parity_ledger_path = (data_root(cfg) / net_dir(cfg.network) / "xmr_parity_ledger.json").string();
     ncfg.c2pool_commit      = C2POOL_VERSION;
     ncfg.row_sink           = std::move(row_sink);
+    ncfg.before_snapshot    = std::move(before_snapshot);
     if (serve_monerod) ncfg.serve = native::TemplateArm::Monerod;
 
     if (cfg.native_solo)
@@ -531,6 +532,7 @@ static int run_follow_only(XmrNodeConfig& cfg, const PathbFlags& pf) {
     auto backend = start_native_backend(
             cfg,
             [&rows](const native::ConsensusState& st, const native::ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); },
+            pb::rows_before_snapshot(rows, [](const std::string& w) { std::printf("follow-only: row weights %s\n", w.c_str()); }),
             false);
     if (!backend) return 2;
     native::rt::NativeNode* nn = backend->node();
@@ -985,6 +987,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     auto backend = start_native_backend(
             cfg,
             [&rows](const native::ConsensusState& st, const native::ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); },
+            pb::rows_before_snapshot(rows, [](const std::string& w) { std::printf("follower: row weights %s\n", w.c_str()); }),
             !p2p_first && cfg.template_source == TemplateSourceMode::Monerod);
     if (!backend) return 2;
     native::rt::NativeNode* nn = backend->node();

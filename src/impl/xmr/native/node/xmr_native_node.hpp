@@ -346,6 +346,12 @@ struct NativeNodeConfig {
     // A row sink on the chain index (ChainIndex::subscribe_rows), registered
     // before the boot so the seeded and restored rows reach it too. Empty: none.
     ChainIndex::RowSink      row_sink;
+    // Called before a snapshot is written: what its blocks need on the disk
+    // beside it (the follower rows) goes there first. It runs on the snapshot's
+    // own loop, after the capture, with the node's index; what it throws is said
+    // and the snapshot is written all the same. Not called for an image without
+    // its overlay: that one resumes nothing. Empty: none.
+    std::function<void(const ChainIndex&)> before_snapshot;
     std::size_t              verify_queue   = 4096;
     std::size_t              txpool_queue   = 2048;
 
@@ -2188,13 +2194,22 @@ private:
         ofile.insert(ofile.end(), ovl.begin(), ovl.end());
         const std::vector<std::uint8_t> file =
             encode_snapshot_envelope(snapshot_key_(), image);
+        // The capture has given its loop back: no block waits for this, nor for the files below.
+        std::string before;
+        if (cfg_.before_snapshot) {
+            try {
+                cfg_.before_snapshot(index_);
+            } catch (const std::exception& e) {
+                before = std::string("; what goes to the disk before it FAILED: ") + e.what();
+            }
+        }
         SyncedFileSys sys;
         std::string unsynced;
         const SnapshotPairSave saved = write_snapshot_pair(cfg_.snapshot_path, snapshot_key_(), ofile, file, why, unsynced,
                                                            sys);
         note_unsynced_(unsynced);
         if (saved == SnapshotPairSave::Failed) {
-            snap_log_(false, std::string("[snapshot] WRITE FAILED (") + occasion + "): " + why);
+            snap_log_(false, std::string("[snapshot] WRITE FAILED (") + occasion + "): " + why + before);
             return true;
         }
         snap_log_(true, std::string("[snapshot] wrote ") + std::to_string(file.size()) + " bytes to "
@@ -2202,7 +2217,8 @@ private:
             + " bytes output-set overlay (" + std::to_string(outputs_.overlay_block_count())
             + (outputs_.has_anchor_snapshot() ? " post-anchor blocks" : " blocks since the boot")
             + ", tip " + std::to_string(set_h) + ") (" + occasion + ")"
-            + (saved == SnapshotPairSave::LastStepOpen ? "; its last step is the next save's: " + why : std::string()));
+            + (saved == SnapshotPairSave::LastStepOpen ? "; its last step is the next save's: " + why : std::string())
+            + before);
         return true;
     }
 

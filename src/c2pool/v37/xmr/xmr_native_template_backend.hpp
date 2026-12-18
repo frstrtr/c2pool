@@ -176,6 +176,10 @@ struct NativeTemplateConfig {
     // NativeNodeConfig::row_sink (the follower rows of a Path B node). Not a
     // function of the configuration value: main sets it.
     native::ChainIndex::RowSink row_sink;
+
+    // NativeNodeConfig::before_snapshot (the follower rows' save). As row_sink:
+    // main sets it.
+    std::function<void(const native::ChainIndex&)> before_snapshot;
 };
 
 // ---------------------------------------------------------------------------
@@ -349,6 +353,7 @@ public:
         nc.operator_inject_ttl_blocks = cfg_.operator_inject_ttl_blocks;
         nc.txpool_warm_timeout_ms     = cfg_.txpool_warm_timeout_ms;
         nc.row_sink                   = cfg_.row_sink;
+        nc.before_snapshot            = cfg_.before_snapshot;
 
         node_ = std::make_unique<nrt::NativeNode>(std::move(nc));
         if (!node_->start(why)) {
