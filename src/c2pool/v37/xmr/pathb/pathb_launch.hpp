@@ -256,17 +256,20 @@ private:
             }
     }
 
-    // A sign that can be read is changed in place; any other, and one whose change in place was refused, is replaced by
-    // a whole one; then the file and its directory entry are flushed.
+    // A sign that can be read is changed in place and flushed: its name stands in its folder already. Any other, and one
+    // whose change in place was refused, is replaced by a whole one, and the folder is flushed too; while that flush is
+    // owed (whole_), each try makes a whole one again.
     bool put(bool held) {
         const std::string data = record(held);
         errno = 0;
-        const bool changed = (state_ == State::NotYet || state_ == State::Held) && in_place(data);
-        const bool ok = (changed || core::durable_file::replace(path_, data)) && sync_directory(dir_);
+        const bool changed = !whole_ && (state_ == State::NotYet || state_ == State::Held) && in_place(data);
+        whole_ = !changed;
+        const bool ok = changed || (core::durable_file::replace(path_, data) && sync_directory(dir_));
         if (!ok) {
             why_ = errno != 0 ? std::generic_category().message(errno) : "the write did not end";
             return false;
         }
+        whole_ = false;
         state_ = held ? State::Held : State::NotYet;
         why_.clear();
         return true;
@@ -304,6 +307,7 @@ private:
     std::uint8_t network_ = 0;
     std::string pool_;
     State state_ = State::Absent;
+    bool whole_ = false;  // a whole file was tried and its folder is not flushed
     std::string why_;
     std::string set_aside_;  // the first one found; empty: none
 };

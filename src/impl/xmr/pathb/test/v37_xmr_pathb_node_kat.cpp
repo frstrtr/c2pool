@@ -12656,6 +12656,25 @@ void launchsign() {
                       && tstatus(h, l) == pb::TemplateStatus::Ok,
               "launchsign: a sign that says \"held\" already is not written again: the node with the order goes on");
     }
+    {  // a folder that cannot be opened, so it cannot be flushed
+        SignDir d("folder");
+        pb::LaunchSignFile f = d.open(pool);
+        const bool wrote = f.not_yet();
+        pb::LaunchSignFile f2 = d.open(pool);
+        std::error_code ec;
+        fs::permissions(d.base, fs::perms::owner_write | fs::perms::owner_exec, ec);
+        const fs::directory_iterator listed(d.base, ec);
+        const bool closed = static_cast<bool>(ec);
+        if (!closed) std::printf("  launchsign: this user opens every folder: a refused flush is not shown\n");
+        const bool changed = f.held();
+        fs::remove(d.file(pool), ec);
+        const bool whole = f2.held(), again = f2.held();
+        fs::permissions(d.base, fs::perms::owner_all, ec);
+        check(wrote && changed && f.sign() == S::Held,
+              "launchsign: a sign changed in place needs no flush of its folder");
+        check(!closed || (!whole && !again && f2.sign() == S::None),
+              "launchsign: ... a new file does: not written while the folder is not flushed, at the next try too");
+    }
     {  // the write refused on a node that has the order, inside the launch day: a directory stands where the sign was
         SignDir d("refused");
         pb::LaunchSignFile f = d.open(pool);
