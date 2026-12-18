@@ -8,6 +8,7 @@ Every block pays miners directly in the coinbase. No account, no sign-up, no
 coin daemon needed.
 
 Current release: [v0.2.12.20](https://github.com/frstrtr/c2pool/releases/tag/v0.2.12.20) (2026-12-12).
+Checked against c2pool v0.2.12.20 (2026-12-12).
 Downloads: [GitHub Releases](https://github.com/frstrtr/c2pool/releases). History: [CHANGELOG.md](CHANGELOG.md#release-summaries).
 
 ## Running on mainnet
@@ -947,7 +948,7 @@ Each embedded node follows headers from a checkpoint (LTC 3,088,000, DOGE 6,160,
 - Inputs: each spent coin is in the UTXO view or is an output of an in-pool parent, with coinbase maturity, money range and outputs not above inputs (Core `CheckTxInputs`). A transaction with an input the view does not hold has no known fee and is never selected.
 - Scripts: every input passes the vendored Bitcoin Core v27.2 interpreter under the next block's consensus flags, on one worker thread per pool. A failure under P2SH alone disconnects the sender and its address is not dialed for 24 h; a failure under the block's other flags refuses the transaction. A pool without script flags gives templates no transactions.
 - Relay: the local daemon, or peers in at least 2 network groups, announced the transaction. A `tx` message is taken only as the answer to a `getdata`.
-- Bounds: up to 50,000 refused wtxids are kept until the tip changes; at most 5,000 script checks wait; the pool holds up to 300 MiB (witness bytes counted) and 200,000 transactions, each for up to 14 days.
+- Bounds: up to 50,000 refused wtxids are kept until the tip changes; at most 5,000 script checks wait; the pool holds up to 300 MiB, each transaction for up to 14 days. On master since 2026-12-13 (not in v0.2.12.20): witness bytes count toward the 300 MiB, and the pool holds at most 200,000 transactions.
 
 UTXO view: by default DOGE builds its set from genesis and connects every block strictly (each input an unspent coin). LTC by default keeps a partial view built forward from where it started; `--ltc-utxo-full` builds the LTC set from genesis the same way.
 
@@ -1976,8 +1977,8 @@ Only the daemonless trust anchor applies to a daemonless node — see
 | `--embedded-asn-diversity[=false]` | off | Require the racing set to span ≥2 ASNs. |
 | `--embedded-peer-latency-score[=false]` | off | Latency tie-breaker inside the eligible peer set. |
 | `--embedded-proactive-rotate` | off | Low-rate proactive coin-peer rotation (default is stall-only). |
-| `--embedded-compact-blocks[=false]` | on | BIP 152 compact-block receive: a new tip body is asked for as `getdata(MSG_CMPCT_BLOCK)` and rebuilt from the mempool. `=false` fetches every body whole and also turns `--embedded-compact-announce` off. |
-| `--embedded-compact-announce[=false]` | on | BIP 152 announce of blocks this node finds: `sendcmpct(0,1)` at verack; every found block goes as the full block to every peer, and when its parent is this node's best block it first goes, once per height and after a local rebuild check, as `cmpctblock` to peers that sent `sendcmpct(1,1)`; `getblocktxn` is answered only for the last announced block, only to a peer that block was sent to as a compact block, and at most once per peer and block. `=false` sends no `sendcmpct` and no `cmpctblock`. |
+| `--embedded-compact-blocks[=false]` | on | BIP 152 compact-block receive: a new tip body is asked for as `getdata(MSG_CMPCT_BLOCK)` and rebuilt from the mempool. `=false` fetches every body whole. On master since 2026-12-15 (not in v0.2.12.20), `=false` also turns `--embedded-compact-announce` off. |
+| `--embedded-compact-announce[=false]` | on | BIP 152 announce of blocks this node finds: `sendcmpct(0,1)` at verack; every found block goes as the full block to every peer, and when its parent is this node's best block it first goes, once per height and after a local rebuild check, as `cmpctblock` to peers that sent `sendcmpct(1,1)`; `getblocktxn` is answered only for the last announced block, only to a peer that block was sent to as a compact block, and at most once per peer and block. `=false` sends no `sendcmpct` and no `cmpctblock`. On master since 2026-12-15; not in v0.2.12.20. |
 
 **Embedded serving levers** (all daemonless-default ON, `=false` opts out;
 dashd-attached default OFF)
@@ -2177,7 +2178,7 @@ loop. Unknown argument → `unknown argument: …`, exit 1. The pool mode is
 | `--give-author PCT` (alias `--dev-donation`) | 0.1 | Author donation percent. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent; needs `--node-owner-address`. |
 | `--node-owner-address ADDR` | — | Node-owner fee destination. |
-| `--import-found-blocks FILE` (repeatable, or `A,B`) | — | Restore the pool's found-block history from another node's `/recent_blocks` or a list of block hashes, each validated against the embedded BCH header chain; needs `--http` (see [Restore found-block history](#restore-found-block-history)). The ledger is kept across restarts in `<data-dir>/bitcoincash/found_blocks_db` (`bitcoincash_testnet`, `bitcoincash_testnet4`, `bitcoincash_regtest` on the test networks). |
+| `--import-found-blocks FILE` (repeatable, or `A,B`) | — | Restore the pool's found-block history from another node's `/recent_blocks` or a list of block hashes, each validated against the embedded BCH header chain; needs `--http` (see [Restore found-block history](#restore-found-block-history)). The ledger is kept across restarts in `<data-dir>/bitcoincash/found_blocks_db` (`bitcoincash_testnet`, `bitcoincash_testnet4`, `bitcoincash_regtest` on the test networks). On master since 2026-12-15; not in v0.2.12.20. |
 
 ### c2pool-bip110 — Bitcoin Knots BLAKE2b fork
 
@@ -2593,7 +2594,8 @@ LIST
 The rows are then kept in `<data-dir>/bitcoin/found_blocks_db` like the
 node's own finds, so the flag is needed once.
 
-`c2pool-bch` takes the same flag (no YAML key): each row is checked against
+`c2pool-bch` takes the same flag (no YAML key; on master since 2026-12-15, not in
+v0.2.12.20): each row is checked against
 the embedded BCH header chain under the `BCH` label, with no merged chain and
 no coinbase check, and the node needs `--http`. On mainnet that chain starts
 at the built-in cold-start anchor (height 955,700). An older block with a
