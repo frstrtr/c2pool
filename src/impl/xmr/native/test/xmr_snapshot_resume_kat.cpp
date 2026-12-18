@@ -77,16 +77,27 @@
 //                    with the boot overlay written beside it: ring resolution
 //                    stays on, twice in a row (the clean stop writes both);
 //                    an image without a usable overlay (a snapshot of a build
-//                    that wrote none, a crash between the two writes: an
-//                    overlay of another image) is not resumed: the boot
-//                    re-walks from its root, and two later starts never resume
-//                    with ring resolution off.
+//                    that wrote none, an overlay of another image and none
+//                    waiting) is not resumed: the boot re-walks from its root,
+//                    and two later starts never resume with ring resolution
+//                    off.
 //   G  ONE FILE    -- the synced write (node/xmr_synced_file.hpp) over a model
 //                    of the disk: its calls in order, short writes continued,
 //                    each call failing in turn (the old file stays, the step is
 //                    named, no temporary is left), and a cut before every call:
 //                    after a kill and after every state a power cut may leave,
 //                    the file is the old one or the new one, whole.
+//   H  THE PAIR    -- the image and its overlay: a cut before every call of two
+//                    saves in a row, and then before every call of the next
+//                    process's save, leaves one whole pair, after a kill and
+//                    after every state a power cut may leave; so does every
+//                    call that fails. The node: a start finishes the last step
+//                    of a save that was cut, or takes the pair as it is when
+//                    that step cannot be made (the stop then writes nothing
+//                    over it); a save finishes it before it writes; saves asked
+//                    for at once run one after the other on the snapshot's
+//                    loop, the clean stop's too; an image alone never takes the
+//                    place of a pair.
 //
 // No sockets are dialled (the node is configured with no peers and no seeds),
 // no daemon is contacted, and no RandomX is linked: the PoW gate is driven by a
@@ -108,6 +119,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1118,8 +1130,8 @@ void test_refused_gate4_writes_nothing() {
 //    The image and the boot overlay beside it (`<snapshot>.outset`: sha256 of
 //    the image, then the set the boot built) resume together: ring resolution
 //    stays on. The node's clean stop writes both again, and the next start
-//    resumes with them. Without the overlay file the image resumes alone and
-//    ring resolution is off (the old posture, still the fallback).
+//    resumes with them. Without a usable overlay the image is not resumed: the
+//    boot re-walks from its root.
 // ===========================================================================
 void test_node_resumes_the_output_set() {
     GenesisChain              src;
@@ -1172,13 +1184,13 @@ void test_node_resumes_the_output_set() {
     // (1) an image with no overlay beside it (a snapshot of a build that wrote none, a lost overlay)
     std::remove((path + ".outset").c_str());
     rewalks("no overlay file (a snapshot of a build that wrote none)");
-    // (2) a crash between the two writes: the overlay of the next image beside the previous image
+    // (2) an overlay of another image and none waiting (a save of an earlier build cut between its two writes)
     {
         (void)write_pair(path, src, image);
         std::vector<std::uint8_t> ofile = read_file(path + ".outset");
         if (!ofile.empty()) ofile[0] ^= 0x01;   // bound to another image
         kat::check(!ofile.empty() && write_file(path + ".outset", ofile), "outset: the KAT writes an overlay of another image");
-        rewalks("a crash between the two writes (the overlay of another image)");
+        rewalks("an overlay of another image, none waiting (an earlier build's save cut between its two writes)");
     }
     // (3) two later starts: each resumes with ring resolution intact or re-walks; none resumes with it off
     for (int run = 4; run <= 5; ++run) {
@@ -1236,6 +1248,7 @@ struct ModelSys {
     std::size_t              cut_at    = kNever;   // the index of the first call that is not made
     std::size_t              write_max = 0;        // the most bytes one write takes (0: all it is given)
     std::string              fail;                 // the call that fails, by name
+    std::size_t              fail_at   = kNever;   // the call that fails, by index
     Names                    now, disk;            // the names as the system has them, and as of the last directory sync
     std::vector<Op>          since;                // what happened to them since that sync
     std::map<int, FileP>     open;
@@ -1258,7 +1271,7 @@ struct ModelSys {
             throw CutHere{};
         }
         calls.push_back(name);
-        return fail == name;
+        return fail == name || calls.size() - 1 == fail_at;
     }
 
     int open_trunc(const std::string& path, int& err) {
@@ -1431,6 +1444,287 @@ void test_one_file_is_whole() {
     std::remove(path.c_str());
 }
 
+// ===========================================================================
+// H. THE PAIR: ONE WHOLE PAIR ON THE DISK AT EVERY CUT
+// ===========================================================================
+namespace {
+
+struct PairBytes {
+    std::vector<std::uint8_t> image, overlay, envelope;
+};
+
+// The n-th pair: the genesis blob n times as the image, and as its overlay the image's digest and the blob.
+PairBytes pair_bytes(std::size_t n) {
+    PairBytes p;
+    const std::vector<std::uint8_t> blob = genesis_blob();
+    for (std::size_t i = 0; i < n; ++i) p.image.insert(p.image.end(), blob.begin(), blob.end());
+    const Hash d = rt::snapshot_image_digest(p.image);
+    p.overlay.assign(d.begin(), d.end());
+    p.overlay.insert(p.overlay.end(), blob.begin(), blob.end());
+    p.envelope = rt::encode_snapshot_envelope(regtest_genesis_key(), p.image);
+    return p;
+}
+
+// Which of `all` (from 1) is on the disk at `path`, image and overlay whole, the overlay under either name; 0: none.
+std::size_t pair_at(const std::string& path, const std::vector<PairBytes>& all) {
+    std::vector<std::uint8_t> file, image;
+    std::string               why;
+    if (!rt::read_snapshot_file(path, file, why)) return 0;
+    if (!rt::decode_snapshot_envelope(file, regtest_genesis_key(), image, why)) return 0;
+    const rt::SnapshotOverlay at = rt::snapshot_overlay_of(path, rt::snapshot_image_digest(image));
+    if (at == rt::SnapshotOverlay::None) return 0;
+    const std::vector<std::uint8_t> overlay = read_file(
+        at == rt::SnapshotOverlay::InPlace ? rt::snapshot_overlay_path(path) : rt::snapshot_overlay_next_path(path));
+    for (std::size_t i = 0; i < all.size(); ++i)
+        if (all[i].image == image && all[i].overlay == overlay) return i + 1;
+    return 0;
+}
+
+// A save as the node makes one: first what an earlier save left open, then the pair. true: all of it was done.
+bool save_pair(const std::string& path, const PairBytes& p, ModelSys& sys, std::string& why) {
+    bool finished = false;
+    return rt::settle_snapshot_pair(path, regtest_genesis_key(), finished, why, sys)
+           && rt::write_snapshot_pair(path, p.overlay, p.envelope, why, sys) == rt::SnapshotPairSave::Done;
+}
+
+void forget(const std::string& path) {   // every name a save of `path` uses
+    for (const char* s : {"", ".tmp", ".outset", ".outset.tmp", ".outset.next", ".outset.next.tmp"}) {
+        std::error_code ec;
+        std::filesystem::remove(path + s, ec);
+    }
+}
+
+} // namespace
+
+void test_the_pair_at_every_cut() {
+    const std::string path = "snapres_kat_pair.snap", cut = "snapres_kat_paircut.snap";
+    std::vector<PairBytes> all;
+    for (std::size_t n = 1; n <= 4; ++n) all.push_back(pair_bytes(n));   // 1: on the disk; 2 to 4: the three saves below
+
+    {   // One process saves 2 and 3 in a row and ends before its call k; the next one saves 4 (its start makes the same
+        // last step first, with the same calls) and ends before its call j. After each end: a pair no older than the
+        // last save that was through.
+        bool        kill = true, power = true, through = false;
+        std::size_t k = 0, states = 0;
+        std::string at;   // the first point with no whole pair
+        for (; !through && kill && power; ++k) {
+            bool through2 = false;
+            for (std::size_t j = 0; !through2 && kill && power; ++j) {
+                forget(path);
+                ModelSys sys;
+                sys.had(path, all[0].envelope);
+                sys.had(rt::snapshot_overlay_path(path), all[0].overlay);
+                std::size_t least = 1;
+                std::string why;
+                const auto  judge = [&](const char* who) {
+                    const auto good = [&](const std::string& p) { return pair_at(p, all) >= least; };
+                    kill  = good(path);
+                    power = sys.every_power_cut(path, cut, [&] { return good(cut); });
+                    ++states;
+                    if (at.empty() && !(kill && power))
+                        at = std::string(who) + " process, k=" + std::to_string(k) + " j=" + std::to_string(j)
+                             + (kill ? ", power cut" : ", kill") + " after: " + joined(sys.calls);
+                };
+                sys.cut_at = k;
+                try {
+                    if (save_pair(path, all[1], sys, why)) least = 2;
+                    if (save_pair(path, all[2], sys, why)) least = 3;
+                    through = true;
+                } catch (const CutHere&) {
+                }
+                judge("the first");
+                if (!kill || !power) break;
+                sys.cut_at = sys.calls.size() + j;
+                try {
+                    if (save_pair(path, all[3], sys, why)) least = 4;
+                    through2 = true;
+                } catch (const CutHere&) {
+                }
+                judge("the next");
+            }
+        }
+        kat::checkf(through && kill, "pair: a kill before any call of two saves in a row and of the next process's save "
+                    "leaves one whole pair (%llu states) %s", (unsigned long long)states, at.c_str());
+        kat::checkf(through && power, "pair: so does a power cut, whatever it keeps of the names not yet synced "
+                    "(%llu states) %s", (unsigned long long)states, at.c_str());
+    }
+    {   // each call of a save failing in turn: the pair stays whole, and the next save goes through
+        bool        whole = true, next = true, through = false;
+        std::size_t n = 0;
+        std::string at;
+        for (; !through && whole && next; ++n) {
+            forget(path);
+            ModelSys sys;
+            sys.had(path, all[0].envelope);
+            sys.had(rt::snapshot_overlay_path(path), all[0].overlay);
+            sys.fail_at = n;
+            std::string why;
+            through = save_pair(path, all[1], sys, why) && sys.calls.size() <= n;   // past the last call: nothing failed
+            whole   = pair_at(path, all) >= 1 && sys.every_power_cut(path, cut, [&] { return pair_at(cut, all) >= 1; });
+            sys.fail_at = ModelSys::kNever;
+            next = save_pair(path, all[2], sys, why) && pair_at(path, all) == 3
+                   && !std::filesystem::exists(rt::snapshot_overlay_next_path(path));
+            if (!whole || !next) at = "call " + std::to_string(n) + ": " + why;
+        }
+        kat::checkf(through && whole, "pair: a failed call anywhere in a save leaves one whole pair (%llu calls) %s",
+                    (unsigned long long)n, at.c_str());
+        kat::checkf(through && next, "pair: and the next save goes through and leaves its own pair, nothing waiting (%s)",
+                    at.c_str());
+    }
+    {   // a last step that cannot be made: the save writes nothing over the only overlay the image has
+        for (const char* call : {"dir", "rename"}) {
+            forget(path);
+            ModelSys sys;
+            sys.had(path, all[1].envelope);
+            sys.had(rt::snapshot_overlay_path(path), all[0].overlay);
+            sys.had(rt::snapshot_overlay_next_path(path), all[1].overlay);
+            sys.fail = call;
+            std::string why;
+            const bool  saved   = save_pair(path, all[2], sys, why);
+            const bool  no_open = std::count(sys.calls.begin(), sys.calls.end(), std::string("open")) == 0;
+            kat::checkf(!saved && no_open && pair_at(path, all) == 2 && !why.empty(),
+                        "pair: while the last step cannot be made (%s fails) a save writes nothing and says so (%s)", call,
+                        why.c_str());
+        }
+    }
+    forget(path);
+    forget(cut);
+}
+
+void test_node_pair_on_the_disk() {
+    namespace fs = std::filesystem;
+    const std::string path = "snapres_kat_nodepair.snap";
+    const std::string overlay = rt::snapshot_overlay_path(path), next = rt::snapshot_overlay_next_path(path);
+    GenesisChain              src;
+    std::vector<std::uint8_t> image;
+    std::string               why;
+    if (!src.idx.save_snapshot(image, why)) {
+        kat::checkf(false, "nodepair: the fixture could not be snapshotted (%s)", why.c_str());
+        return;
+    }
+    const auto resumed = [&](const std::vector<std::string>& log) {
+        return log_has(log, "[snapshot] RESUMED") && log_has(log, "ring resolution intact");
+    };
+    // the disk after a save cut between the switch and its last step; the old overlay: one bound to another image
+    const auto cut_after_the_switch = [&]() -> std::vector<std::uint8_t> {
+        forget(path);
+        if (!write_pair(path, src, image)) return {};
+        const std::vector<std::uint8_t> good = read_file(overlay);
+        std::vector<std::uint8_t>       old  = good;
+        if (!old.empty()) old[0] ^= 0x01;
+        return write_file(next, good) && write_file(overlay, old) ? good : std::vector<std::uint8_t>{};
+    };
+    {   // (1) the start makes the last step and resumes
+        const std::vector<std::uint8_t> good = cut_after_the_switch();
+        rt::NativeNode node(node_cfg(path));
+        std::string    start_why;
+        const bool     started = node.start(start_why);
+        const std::vector<std::string> log = node.take_log();
+        kat::checkf(started && !good.empty() && resumed(log) && log_has(log, "finished the last step"),
+                    "nodepair: a start after a save cut behind its switch resumes the new image with its overlay (%s)",
+                    start_why.c_str());
+        kat::check(read_file(overlay) == good && !fs::exists(next), "nodepair: and the overlay has its own name now");
+        node.stop();
+        const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+        kat::checkf(st.ok == 1 && st.failed == 0 && st.off_loop == 0,
+                    "nodepair: the clean stop's save runs on the snapshot's own loop (ok %llu, failed %llu, off the loop %llu)",
+                    (unsigned long long)st.ok, (unsigned long long)st.failed, (unsigned long long)st.off_loop);
+    }
+    {   // (2) the last step cannot be made (a directory stands under the overlay's name): the start takes the pair as it
+        // is, the stop writes nothing over it, and once the way is free the next start makes the step
+        const std::vector<std::uint8_t> good = cut_after_the_switch();
+        const std::vector<std::uint8_t> file = read_file(path);
+        std::error_code ec;
+        fs::remove(overlay, ec);
+        fs::create_directory(overlay, ec);
+        {
+            rt::NativeNode node(node_cfg(path));
+            std::string    start_why;
+            const bool     started = node.start(start_why);
+            const std::vector<std::string> log = node.take_log();
+            kat::checkf(started && resumed(log) && log_has(log, "takes the overlay where it is"),
+                        "nodepair: a last step that cannot be made does not cost the resume (%s)", start_why.c_str());
+            node.stop();
+            const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+            kat::checkf(st.ok == 0 && st.failed == 1 && st.last_failure.find("cannot rename") != std::string::npos
+                                && read_file(path) == file && read_file(next) == good,
+                        "nodepair: the stop writes nothing over that pair and says why (%s)", st.last_failure.c_str());
+        }
+        fs::remove(overlay, ec);
+        rt::NativeNode node(node_cfg(path));
+        std::string    start_why;
+        const bool     started = node.start(start_why);
+        kat::checkf(started && resumed(node.take_log()) && read_file(overlay) == good && !fs::exists(next),
+                    "nodepair: the next start makes the step and resumes (%s)", start_why.c_str());
+        node.stop();
+    }
+    {   // (3) a save finds the last step open: it makes it before it writes (here the new overlay cannot be written)
+        forget(path);
+        const bool laid = write_pair(path, src, image);
+        const std::vector<std::uint8_t> good = read_file(overlay), file = read_file(path);
+        rt::NativeNode node(node_cfg(path));
+        std::string    start_why;
+        const bool     started = node.start(start_why);
+        std::error_code ec;
+        fs::rename(overlay, next, ec);
+        fs::create_directory(next + ".tmp", ec);
+        node.stop();
+        const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+        kat::checkf(laid && started && read_file(overlay) == good && !fs::exists(next) && read_file(path) == file,
+                    "nodepair: a save makes the open last step before it writes; its own failure leaves that pair (%s)",
+                    st.last_failure.c_str());
+        kat::checkf(st.ok == 0 && st.failed == 1 && st.last_failure.find("cannot open") != std::string::npos,
+                    "nodepair: and that failure is counted and named (%s)", st.last_failure.c_str());
+    }
+    {   // (4) saves asked for at once run one after the other on the snapshot's loop, the clean stop's last
+        forget(path);
+        const bool laid = write_pair(path, src, image);
+        rt::NativeNode node(node_cfg(path));
+        std::string    start_why;
+        const bool     started = node.start(start_why);
+        bool           first = false, second = false;
+        std::thread    a([&] { first = node.save_snapshot_now("asked for at once"); });
+        std::thread    b([&] { second = node.save_snapshot_now("asked for at once"); });
+        a.join();
+        b.join();
+        node.stop();
+        const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+        kat::checkf(laid && started && first && second && st.ok == 3 && st.failed == 0 && st.off_loop == 0,
+                    "nodepair: two saves asked for at once and the clean stop's: three on the snapshot's loop (ok %llu, "
+                    "failed %llu, off the loop %llu)", (unsigned long long)st.ok, (unsigned long long)st.failed,
+                    (unsigned long long)st.off_loop);
+        kat::check(!node.save_snapshot_now("after the stop"), "nodepair: after the stop no save runs, and the caller is told");
+        rt::NativeNode again(node_cfg(path));
+        kat::check(again.start(start_why) && resumed(again.take_log()) && !fs::exists(next),
+                   "nodepair: what they left resumes, nothing waiting");
+        again.stop();
+    }
+    // (5) an index whose output set is not at its tip has only an image to save: it is written where there is no pair
+    // and never over one
+    for (const bool pair : {true, false}) {
+        forget(path);
+        rt::NativeNode node(node_cfg(path));
+        std::string    start_why;
+        const bool     started = node.start(start_why);                      // nothing on the disk: the boot path
+        const bool     loaded  = node.index().load_snapshot(image, why);     // the index moves, the output set does not
+        GenesisChain              older(kChainHeight - 1);
+        std::vector<std::uint8_t> older_image;
+        const bool laid = !pair || (older.idx.save_snapshot(older_image, why) && write_pair(path, older, older_image));
+        const std::vector<std::uint8_t> file = read_file(path), ovl = read_file(overlay);
+        node.stop();
+        const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+        if (pair)
+            kat::checkf(started && loaded && laid && st.ok == 0 && st.failed == 1 && read_file(path) == file
+                                && read_file(overlay) == ovl,
+                        "nodepair: an image alone does not take the place of a pair (%s)", st.last_failure.c_str());
+        else
+            kat::checkf(started && loaded && st.ok == 1 && st.failed == 0 && fs::exists(path) && !fs::exists(overlay),
+                        "nodepair: with no pair on the disk the image alone is written, as before (%s)",
+                        st.last_failure.c_str());
+    }
+    forget(path);
+}
+
 int main() {
     test_fixture();
     test_genesis_resume();
@@ -1442,5 +1736,7 @@ int main() {
     test_refused_gate4_writes_nothing();
     test_node_resumes_the_output_set();
     test_one_file_is_whole();
+    test_the_pair_at_every_cut();
+    test_node_pair_on_the_disk();
     return kat::report("xmr_native_snapshot_resume_kat");
 }

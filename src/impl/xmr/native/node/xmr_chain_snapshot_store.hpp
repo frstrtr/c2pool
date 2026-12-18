@@ -45,6 +45,11 @@
 // tampered ANCHOR is refused by gate 4 before this file is ever opened. There
 // is no flag here that turns either check off.
 //
+// THE IMAGE HAS A PARTNER. A resume also needs the output-set overlay that was
+// taken with the image, a second file. A save switches the two by one rename
+// (THE PAIR, at the end of this file), so every cut of a save leaves one whole
+// pair on the disk.
+//
 // SCOPE FENCE (standing XMR-lane rule): src/impl/xmr/ only. No consensus
 // digest, no src/sharechain/v37.
 //
@@ -52,6 +57,7 @@
 // ---------------------------------------------------------------------------
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -262,6 +268,147 @@ inline bool write_snapshot_file(const std::string& path,
                                 std::string& why) {
     SyncedFileSys sys;
     return write_snapshot_file(path, bytes, why, sys);
+}
+
+// ---------------------------------------------------------------------------
+// THE PAIR: the image at `path` and the output-set overlay taken with it, at
+// `<path>.outset`; the overlay's first 32 bytes are the sha256 of its image. A
+// save puts a new pair on the disk in three steps:
+//
+//   1  the new overlay, whole, at `<path>.outset.next`
+//   2  the new image over `path`                                 (the switch)
+//   3  `<path>.outset.next` over `<path>.outset`
+//
+// Until 2 the pair is the old image with `<path>.outset`; from 2 on it is the
+// new image with `<path>.outset.next`, until 3 gives the overlay its own name.
+// An image on the disk has its overlay under one of the two names, and a reader
+// takes the one that is bound to it.
+//
+// The directory is synced after 1, after 2 and after 3: the switch is on the
+// disk before the old overlay goes, and 3 is on the disk before the next save's
+// 1 takes the name `.next` again. A save therefore begins with
+// settle_snapshot_pair(): a 3 that an earlier save left open is made before
+// anything is written.
+// ---------------------------------------------------------------------------
+inline std::string snapshot_overlay_path(const std::string& path) { return path + ".outset"; }
+inline std::string snapshot_overlay_next_path(const std::string& path) { return snapshot_overlay_path(path) + ".next"; }
+
+// sha256 of the decoded image: what its overlay file begins with.
+inline Hash snapshot_image_digest(const std::vector<std::uint8_t>& image) {
+    anchor_hash::Sha256 h;
+    h.update(image.data(), image.size());
+    const std::array<std::uint8_t, 32> d = h.finish();
+    Hash out{};
+    std::copy(d.begin(), d.end(), out.begin());
+    return out;
+}
+
+namespace snapshot_detail {
+
+inline bool overlay_begins_with(const std::string& overlay, const Hash& digest) {
+    std::ifstream f(overlay, std::ios::binary);
+    Hash head{};
+    if (!f || !f.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head.size()))) return false;
+    return head == digest;
+}
+
+} // namespace snapshot_detail
+
+enum class SnapshotOverlay {
+    None,      // neither name holds the overlay of this image
+    InPlace,   // `<path>.outset` does
+    Waiting    // `<path>.outset.next` does: step 3 of its save was not made
+};
+
+inline SnapshotOverlay snapshot_overlay_of(const std::string& path, const Hash& digest) {
+    if (snapshot_detail::overlay_begins_with(snapshot_overlay_path(path), digest)) return SnapshotOverlay::InPlace;
+    if (snapshot_detail::overlay_begins_with(snapshot_overlay_next_path(path), digest)) return SnapshotOverlay::Waiting;
+    return SnapshotOverlay::None;
+}
+
+// The digest of the image at `path`, if it is one of this key's. false with `unread`: an image may be there and could
+// not be read now, which is no proof that there is none. O(the image).
+inline bool snapshot_digest_on_disk(const std::string& path, const SnapshotKey& key, Hash& digest, bool& unread,
+                                    std::string& why) {
+    unread = false;
+    std::vector<std::uint8_t> file, image;
+    if (!read_snapshot_file(path, file, why)) {
+        std::error_code ec;
+        const std::uintmax_t sz = std::filesystem::file_size(path, ec);
+        unread = !ec && sz != 0 && sz <= kSnapshotMaxBytes;
+        return false;
+    }
+    if (!decode_snapshot_envelope(file, key, image, why)) return false;
+    digest = snapshot_image_digest(image);
+    return true;
+}
+
+// A whole pair of this key's is on the disk, the overlay under either name (or an image that cannot be read now).
+inline bool snapshot_pair_on_disk(const std::string& path, const SnapshotKey& key) {
+    Hash digest{};
+    bool unread = false;
+    std::string why;
+    if (!snapshot_digest_on_disk(path, key, digest, unread, why)) return unread;
+    return snapshot_overlay_of(path, digest) != SnapshotOverlay::None;
+}
+
+// Step 3, when the overlay at `<path>.outset.next` is the one of the image at `path`. false: `why` says what failed;
+// the pair is still whole, its overlay under one of the two names.
+template <class Sys>
+bool finish_snapshot_pair(const std::string& path, std::string& why, Sys& sys) {
+    const std::string overlay = snapshot_overlay_path(path), next = snapshot_overlay_next_path(path);
+    const std::string unsynced = "cannot sync the directory of " + path;
+    int err = sys.sync_dir(path);   // the switch first: a cut may have come before its own sync
+    if (err != 0) { why = unsynced + synced_file_errno_text(err); return false; }
+    err = sys.rename_over(next, overlay);
+    if (err != 0) { why = "cannot rename " + next + " onto " + overlay + synced_file_errno_text(err); return false; }
+    err = sys.sync_dir(path);
+    if (err != 0) { why = unsynced + synced_file_errno_text(err); return false; }
+    return true;
+}
+
+// The first act of every save. An overlay that waits for its step 3 gets it (`finished`), and the directory is synced.
+// false: that could not be done, and the caller writes nothing: a new overlay at `<path>.outset.next` would take the
+// place of the only one the image on the disk has.
+template <class Sys>
+bool settle_snapshot_pair(const std::string& path, const SnapshotKey& key, bool& finished, std::string& why, Sys& sys) {
+    finished = false;
+    snapshot_detail::make_parent_dir(path);
+    const std::string next = snapshot_overlay_next_path(path);
+    std::error_code ec;
+    if (std::filesystem::exists(next, ec)) {
+        Hash digest{};
+        bool unread = false;
+        std::string refused;
+        if (snapshot_digest_on_disk(path, key, digest, unread, refused)) {
+            if (snapshot_overlay_of(path, digest) == SnapshotOverlay::Waiting) {
+                finished = finish_snapshot_pair(path, why, sys);
+                return finished;
+            }
+        } else if (unread) {
+            why = refused + ", and an overlay waits at " + next;
+            return false;
+        }
+        // else that overlay belongs to no image here: its save was cut before the switch
+    }
+    const int err = sys.sync_dir(path);
+    if (err != 0) why = "cannot sync the directory of " + path + synced_file_errno_text(err);
+    return err == 0;
+}
+
+enum class SnapshotPairSave {
+    Failed,         // the pair on the disk is the old one, or the new one when only the sync after the switch failed
+    LastStepOpen,   // the new pair is on the disk; its step 3 is the next save's to make
+    Done
+};
+
+// Steps 1 to 3, after settle_snapshot_pair(). `overlay` begins with the digest of the image in `envelope`.
+template <class Sys>
+SnapshotPairSave write_snapshot_pair(const std::string& path, const std::vector<std::uint8_t>& overlay,
+                                     const std::vector<std::uint8_t>& envelope, std::string& why, Sys& sys) {
+    if (!write_snapshot_file(snapshot_overlay_next_path(path), overlay, why, sys)) return SnapshotPairSave::Failed;
+    if (!write_snapshot_file(path, envelope, why, sys)) return SnapshotPairSave::Failed;
+    return finish_snapshot_pair(path, why, sys) ? SnapshotPairSave::Done : SnapshotPairSave::LastStepOpen;
 }
 
 } // namespace c2pool::xmr::native::rt
