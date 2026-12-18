@@ -7,7 +7,9 @@
 // xmr_window_spend_floor_kat (pathb_window.hpp / pathb_emission.hpp, C38, K11a):
 //   W_max = B(A_t) x d / f_spend PER ENTRY; the F6 vector stops the window at
 //   1,500 bins (W 1,440,000,000, entry value 33,333,333; bin 1,501 would give
-//   W 1,440,240,000, entry value 8,331,944); a window of 47,885 entries at one d
+//   W 1,440,240,000, entry value 8,331,944); the pool's first bins at the least
+//   difficulty are in the window while all its work fits the cap over that
+//   difficulty, and out of it once a newer bin passes the cap; a window of 47,885 entries at one d
 //   (B / f_spend at 6e11, hf 16) and no payee output below f_spend, entry 47,886
 //   excluded; the cap stops at <= (W x f == B x d_min kept, one unit more cut);
 //   f_spend(6e11, 300k, hf16) == 12,530,000; f_spend(6e11, 625k, hf17) ==
@@ -323,6 +325,32 @@ int main() {
               "F6: bin 1,501 would give W 1,440,240,000, entry value 8,331,944 < f_spend");
         const pb::Window w = pb::window(bins, kHugeDnet, B, f, 3747, pb::Hash32{});
         check(w.W == pb::Work(1440000000ull) && w.weight.size() == 12, "F6: window() W 1,440,000,000, 12 payees");
+    }
+
+    // ---- the pool's first bins at the least difficulty, the tip before and past the cap over it ----
+    {
+        const std::uint64_t bin_work = 12 * 80000, first_work = 12 * pb::kDMin;  // a newer bin, a first bin
+        const std::uint64_t cap = B * pb::kDMin / f;                              // W x f <= B x d_min
+        const std::uint64_t n = (cap - 3 * first_work) / bin_work;  // the most newer bins beside all three first bins
+        const auto chain = [&](std::uint64_t newer) {
+            std::vector<pb::WinBin> bins;  // newest first: the newer bins at d 80,000, then the 3 first bins
+            std::uint64_t pos = 2000000;
+            for (std::uint64_t k = 0; k < newer + 3; ++k) {
+                const bool first = k >= newer;
+                pb::WinBin b; b.bin = 2000000 - k;
+                for (int j = 0; j < 12; ++j)
+                    b.entries.push_back(e(static_cast<std::uint8_t>((first ? 0x50 : 0x60) + j), first ? pb::kDMin : 80000, pos--));
+                bins.push_back(b);
+            }
+            return bins;
+        };
+        const std::vector<pb::WinBin> in = chain(n), past = chain(n + 1);
+        check(raw_work(in) <= cap && pb::select_window_bins(in, kHugeDnet, B, f).size() == n + 3
+                      && pb::window(in, kHugeDnet, B, f, 3747, pb::Hash32{}).weight.size() == 24,
+              "the first bins at the least difficulty, all work within the cap: every bin in the window, 24 payees");
+        check((n + 1) * bin_work + first_work > cap && pb::select_window_bins(past, kHugeDnet, B, f).size() == n + 1
+                      && pb::window(past, kHugeDnet, B, f, 3747, pb::Hash32{}).weight.size() == 12,
+              "one newer bin more, the tip past the cap: no first bin in the window, the 12 newer payees only");
     }
 
     // ---- 47,885 entries at one d: B / f_spend = 47,885.03 (6e11, hf 16) ----

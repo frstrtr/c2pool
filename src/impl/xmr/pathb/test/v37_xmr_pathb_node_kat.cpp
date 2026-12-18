@@ -12272,7 +12272,9 @@ Branches branches(Harness& h, FakeWire& w, const KatNet& net, int shared, int ow
 //   day       a derived identity: 59 blocks deep no, 60, 61 and 62 yes, 63 no, 62 again yes (nothing kept); another
 //             block at the starting height: no;
 //   raw       a raw identity: at any depth;
-//   loaded    a store loaded at the first position waits without the order.
+//   loaded    a store loaded at the first position waits without the order;
+//   meet      two chains begun at the first position meet: the lighter one's receipts are pending again, one of them with
+//             its tip on the branch that was left, and the next carrier takes both (past J_0: boundary).
 void launchwait() {
     const KatNet net;
     using R = pb::LaunchReason;
@@ -12385,6 +12387,35 @@ void launchwait() {
         check(waits(h, r, R::NotGiven), "launchwait: a store loaded at the first position, no order: it waits");
         h.hello(r, l);
         check(waits(h, r, R::NotGiven), "launchwait: ... beside a peer at the first position too");
+    }
+    {  // meet
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
+        h.tick_monero();
+        std::vector<pb::Hash32> left;
+        for (std::uint32_t k = 0; k < 2; ++k) {
+            h.mine(a, 1, 4340 + k, false);
+            left.push_back(h[a].tree().best().id);
+        }
+        for (std::uint32_t k = 0; k < 3; ++k) h.mine(b, 2, 4350 + k, false);
+        h.q.clear();
+        const bool two = h[a].tree().best().pos == 2 && h[b].tree().best().pos == 3;
+        std::uint64_t repended = 0;
+        for (std::uint64_t x = 1; two && x <= 3; ++x)
+            repended += h[a].on_carrier(b, *pb::encode_fc_carrier(0, *h[b].bodies().get(*h[b].store().best_at(x)), 16)).repended;
+        check(two && h[a].tree().best().id == h[b].tree().best().id && repended == 2 && h[a].pending().holds(left[0])
+                      && h[a].pending().holds(left[1]),
+              "launchwait: two chains begun at the first position meet: the lighter one's two receipts are pending again");
+        const std::optional<pb::PathbJob> j = h.job(a, 1, 4360);
+        std::size_t both = 0;
+        if (j)
+            for (const pb::ReceiptBodyV3& r : j->carried)
+                both += pb::receipt_id(r) == left[0] || pb::receipt_id(r) == left[1] ? 1 : 0;
+        const pb::NodeEventResult r = j ? h[a].on_own_share(*j, 4360, pb::Hash32{}) : pb::NodeEventResult{};
+        check(both == 2 && r.action == pb::NodeAction::Placed && h[a].tree().best().pos == 4
+                      && !h[a].pending().holds(left[0]) && !h[a].pending().holds(left[1]),
+              "launchwait: ... the next carrier takes both, the second with its tip on the branch that was left");
+        h.q.clear();
     }
 }
 
