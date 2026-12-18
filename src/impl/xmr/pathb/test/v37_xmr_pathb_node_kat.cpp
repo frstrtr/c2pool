@@ -3476,12 +3476,14 @@ pb::StoreForStart start_at(const KatNet& net, MemoryKv& kv, std::uint64_t asked,
             j0(), asked);
 }
 
-// A node over a started store, as the daemon builds it: configured with the depth the start gives it.
-std::size_t started_node(Harness& h, pb::StoreForStart& st, MemoryKv* kv) {
+// A node over a started store, as the daemon builds it: configured with the depth asked, then with the two depths the
+// start gives it.
+std::size_t started_node(Harness& h, pb::StoreForStart& st, std::uint64_t asked, MemoryKv* kv) {
     if (!st.lr.state) return SIZE_MAX;
     const std::size_t i = h.nodes.size();
-    h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(kat_table(h.net), true, st.depth), h.io(i),
-                                                      std::move(*st.lr.state), kv));
+    pb::PathbNodeConfig cfg = h.config(kat_table(h.net), true, asked);
+    pb::configure_depths(cfg, st, asked);
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(i), std::move(*st.lr.state), kv));
     return i;
 }
 
@@ -3733,6 +3735,7 @@ void storestart() {
         std::uint64_t depth = 0;
         StoreFault fault = StoreFault::None;
         std::vector<std::uint64_t> loads;
+        std::uint64_t run = 0, keep = 0;  // the two depths of the node's configuration
     };
     const auto start = [&](const std::vector<std::pair<StoreFault, unsigned>>& results, std::uint64_t named) {
         Seen s;
@@ -3750,6 +3753,11 @@ void storestart() {
         s.what = st.what;
         s.depth = st.depth;
         s.fault = st.lr.fault;
+        pb::PathbNodeConfig cfg;
+        cfg.journal_depth = asked;  // as the daemon sets it before the start
+        pb::configure_depths(cfg, st, asked);
+        s.run = cfg.journal_depth;
+        s.keep = cfg.prune_for_depth;
         return s;
     };
     using Loads = std::vector<std::uint64_t>;
@@ -3768,6 +3776,11 @@ void storestart() {
           "storestart: a second load that fails is a failed load with the depth asked; never a third load");
     check(s4.what == StoreStart::Failed && s4.loads == Loads{asked} && s5.what == StoreStart::NoDepth && s5.loads == Loads{asked},
           "storestart: one load for a fault at another place and for a store no lawful depth loads");
+    check(s0.run == asked && s1.run == most && s2.run == asked && s3.run == asked && s4.run == asked && s5.run == asked
+                  && s0.keep == asked && s1.keep == asked && s2.keep == asked && s3.keep == asked && s4.keep == asked
+                  && s5.keep == asked,
+          "storestart: the node is configured with the depth the start gives it, its prune with the depth asked; both are "
+          "the depth asked after a failed load and with no lawful depth");
     // the lines (J_0 1,152; the tips are the prune chain's 8,400 and its young 5,000)
     check(pb::store_carries_line("DIR", most, asked, kPruneL)
                   == "store: DIR carries --journal-depth up to 2304; 4608 was asked. Running at 2304. If the chain does not "
@@ -3848,9 +3861,10 @@ void ebraise() {
         return std::to_string(loads.size()) + " load(s), depth " + std::to_string(s.depth) + ", " + fault_text(s.lr);
     };
     // run
+    MemoryKv kf = kvl;
+    pb::StoreForStart first = start_at(c.net, kf, asked, loads);
     {
-        MemoryKv k = kvl;
-        pb::StoreForStart s = start_at(c.net, k, asked, loads);
+        pb::StoreForStart& s = first;
         check(jfit > J && same(s, pb::StoreStart::Run, jfit, {asked, jfit}),
               "ebraise run: " + std::to_string(asked) + " asked: the store loads again and runs at " + std::to_string(jfit) + " ("
                       + text(s) + ")");
@@ -3859,7 +3873,7 @@ void ebraise() {
         for (std::uint64_t x = 1; x <= L && placed; ++x)
             placed = place_direct(twin, *c.sn->n.bodies.get(*c.sn->n.store.best_at(x))).outcome == pb::WriteOutcome::Extended;
         Harness hb(c.net), ht(c.net);
-        const std::size_t b = started_node(hb, s, nullptr);
+        const std::size_t b = started_node(hb, s, asked, nullptr);
         ht.nodes.push_back(node_from(ht, twin, jfit, 0));
         bool eq = placed && b != SIZE_MAX;
         const std::uint64_t f = floor_at(L, jfit);
@@ -3947,18 +3961,19 @@ void ebraise() {
               "ebraise steps: the start at " + std::to_string(l2 + asked - fit2) + " runs at the depth asked, one load, no "
               "status line (" + text(s3) + ")");
     }
-    // keep
+    // keep: the node still configured by its start at L; with the depth it runs with in place of the one asked, its prune
+    // keeps no more than that depth needs
     {
         const std::uint64_t l3 = sn.n.tree.best().pos;
-        const auto run_on = [&](MemoryKv& k, std::uint64_t keep_for) {
+        const auto run_on = [&](MemoryKv& k, std::uint64_t asked_then) {
             Harness hr(c.net);
-            pb::PathbNodeConfig cfg = hr.config(kat_table(c.net), true, jfit);
-            cfg.prune_for_depth = keep_for;
+            pb::PathbNodeConfig cfg = hr.config(kat_table(c.net), true, asked_then);
+            pb::configure_depths(cfg, first, asked_then);
             hr.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, hr.io(0), std::move(load_at(c.net, k, jfit).state).value(), &k));
             return hr[0].prune(hr.now);
         };
         MemoryKv ka = sn.kv, kb = sn.kv;
-        const pb::PathbNode::PruneReport pa = run_on(ka, asked), pd = run_on(kb, 0);
+        const pb::PathbNode::PruneReport pa = run_on(ka, asked), pd = run_on(kb, jfit);
         const pb::StoreForStart sa = start_at(c.net, ka, asked, loads);
         check(pa.floors_set && pa.root == root && same(sa, pb::StoreStart::Run, asked, {asked}),
               "ebraise keep: the prune at " + std::to_string(l3) + " for the depth asked leaves the root at "
@@ -11814,7 +11829,7 @@ void ebraisewire() {
     std::vector<std::uint64_t> loads;
     pb::StoreForStart s = start_at(c.net, k, asked, loads);
     const std::uint64_t depth = s.depth;
-    const std::size_t r = started_node(h, s, nullptr);
+    const std::size_t r = started_node(h, s, asked, nullptr);
     check(r != SIZE_MAX && jfit > kPruneJ, "ebraisewire: the store starts at " + std::to_string(depth));
     if (r == SIZE_MAX) return;
     const std::uint64_t from = L - jfit - 12;  // more than J_fit placed carriers above it
@@ -11829,7 +11844,9 @@ void ebraisewire() {
     KatStoreNode sp = *c.sn;
     store_chain(sp, 1, 0x91, 1, 41);
     FakeWire w;
-    KatRelay x = kat_relay_loaded(h, w, sn.kv, h.config(table0(c.net), true, depth), nullptr, nullptr, jfit);
+    pb::PathbNodeConfig cx = h.config(table0(c.net), true, asked);
+    pb::configure_depths(cx, s, asked);
+    KatRelay x = kat_relay_loaded(h, w, sn.kv, cx, nullptr, nullptr, jfit);
     KatRelay y = kat_relay_loaded(h, w, sp.kv, h.config(table0(c.net), true, kPruneJ));
     std::optional<std::uint64_t> most;  // the max of x's first FC_GETHEADERS; nothing is delivered from it on
     w.edit = [&](FakeWire::Msg& m) {

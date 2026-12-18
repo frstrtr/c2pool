@@ -206,6 +206,15 @@ inline StoreForStart load_store_for_start(const std::function<LoadResult(std::ui
     return StoreForStart{std::move(second), loaded ? StoreStart::Run : StoreStart::Failed, loaded ? c.depth : asked};
 }
 
+// The two depths of the node's configuration after its start (Config: PathbNodeConfig): journal_depth, the one the node
+// runs with, is the start's; prune_for_depth, the one its prune keeps for, is the one asked. With no lawful depth and
+// after a failed load both are the one asked (StoreForStart::depth).
+template <class Config>
+inline void configure_depths(Config& c, const StoreForStart& st, std::uint64_t asked) {
+    c.journal_depth = st.depth;
+    c.prune_for_depth = asked;
+}
+
 // ---- the lines ----
 // --help.
 inline std::string journal_depth_help() {

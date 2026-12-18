@@ -1109,8 +1109,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 return pb::pathb_load(*kv, sr.identity.pool_id, G, li);
             },
             depth_floor, depth_asked);
-    nc.journal_depth = started.depth;
-    nc.prune_for_depth = depth_asked;
+    pb::configure_depths(nc, started, depth_asked);
     pb::LoadResult& lr = started.lr;
     if (lr.fault != pb::StoreFault::None && lr.fault != pb::StoreFault::NoHead && !pb::store_readable(*kv)) {
         // a store LevelDB cannot read: an adoption could not write into it; moved aside, an empty store in its place

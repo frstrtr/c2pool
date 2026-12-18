@@ -1322,8 +1322,9 @@ RaisedStart raised_start(Harness& h, const KatNet& net, const MemoryKv& from, st
     o.depth = st.depth;
     if (!st.lr.state) return o;
     o.r = h.nodes.size();
-    h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(kat_table(net), true, st.depth), h.io(o.r),
-                                                      std::move(*st.lr.state), &kv));
+    pb::PathbNodeConfig cfg = h.config(kat_table(net), true, asked);
+    pb::configure_depths(cfg, st, asked);
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(o.r), std::move(*st.lr.state), &kv));
     o.line = pb::journal_depth_line(h[o.r].store().tip_pos(), h[o.r].store().base_pos(), asked).value_or("");
     return o;
 }
