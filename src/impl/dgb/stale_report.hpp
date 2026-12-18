@@ -64,9 +64,9 @@
 // off the chain and its jobs announce doa. So does the ledger: the
 // descendant rule is for on-time shares only. With no best share in the
 // tracker there is no evidence either way: a share keeps the placement it
-// had (a new mint: on chain when on time, off it when DOA). The oracle's
-// sets make a mint recorded twice count once; record_mint ignores a hash
-// already pending.
+// had (a new mint: on chain when on time, off it when DOA); so does a share
+// whose ancestor walk throws. The oracle's sets make a mint recorded twice
+// count once; record_mint ignores a hash already pending.
 //
 // Neither the job's pick (job_stale_info) nor the settle timer's body
 // (settle_tick) throws: a sharechain lookup that throws gives a job that
@@ -187,7 +187,7 @@ enum class StalePlacement {
     in_chain,   ///< ancestor of (or equal to) best, or minted on time on top of best
     off_chain,  ///< not on the best chain
     gone,       ///< no longer in the tracker
-    unknown     ///< no best share in the tracker to place it against: no evidence
+    unknown     ///< no best share in the tracker, or the walk failed: no evidence
 };
 
 /// `depth` receives best_height - minted_height when the share is at or
@@ -196,7 +196,10 @@ enum class StalePlacement {
 /// header). The caller holds the tracker guard (shared is enough):
 /// get_acc_height and get_nth_parent_via_skip guard their caches with their
 /// own mutexes, which take no other lock. A height lookup that throws is not
-/// caught here: job_stale_info and settle_tick contain it.
+/// caught here: job_stale_info and settle_tick contain it. A walk
+/// (get_nth_parent_via_skip) that throws is no evidence either way: it gives
+/// unknown, so the share keeps its last placement and stays pending, never a
+/// false orphan that settle would fold for good.
 template <typename ChainT>
 inline StalePlacement place_minted_share(ChainT& chain, const uint256& best,
                                          const uint256& minted, int32_t& depth, bool doa = false)
@@ -225,7 +228,8 @@ inline StalePlacement place_minted_share(ChainT& chain, const uint256& best,
         return chain.get_nth_parent_via_skip(minted, hm - hb) == best
             ? StalePlacement::in_chain : StalePlacement::off_chain;
     } catch (const std::exception&) {
-        return StalePlacement::off_chain;
+        depth = 0;
+        return StalePlacement::unknown;
     }
 }
 
