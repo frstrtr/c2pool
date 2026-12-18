@@ -15,7 +15,10 @@
 //   6  check_relay_buffers
 //   7  the pool identity: the headline, the raw form on mainnet, a raw form
 //      without its height
-//   8  the block hash at H on the node's own chain (genesis_chain_refusal)
+//   8  the block hash at H on the node's own chain (genesis_chain_refusal); a
+//      starting block on that chain that is not deep enough yet is no refusal:
+//      the start waits for it (start_when_deep: the checks again until they
+//      pass or refuse, or the caller stops)
 // then the store (load_store_for_start over the caller's pathb_load; an empty
 // store starts from position 0; a store that carries less than the
 // --journal-depth asked is loaded once more at the largest depth it carries;
@@ -41,6 +44,8 @@
 #include "impl/xmr/pathb/pathb_pool_identity.hpp"
 #include "impl/xmr/pathb/pathb_ratchet_activation.hpp"
 #include "impl/xmr/pathb/pathb_store.hpp"
+
+#include "c2pool/v37/xmr/pathb/pathb_launch.hpp"
 
 namespace c2pool::xmr::pathb {
 
@@ -100,10 +105,12 @@ struct StartupResult {
     StartupStep refused = StartupStep::Ok;
     std::string why;
     EpochTable T;           // the merged table
-    PoolIdentity identity;  // when ok
+    PoolIdentity identity;  // when ok, and while the start waits
     bool raw_warning = false;  // print kRawGenesisWarning (testnet / stagenet raw form)
+    std::uint64_t wait_blocks = 0;  // not refused, and the starting block needs this many more Monero blocks above it
 
-    bool ok() const noexcept { return refused == StartupStep::Ok; }
+    bool waits() const noexcept { return refused == StartupStep::Ok && wait_blocks != 0; }
+    bool ok() const noexcept { return refused == StartupStep::Ok && wait_blocks == 0; }
 };
 
 // Step 1 alone (the daemon runs it first, before anything starts): the configured sum.
@@ -149,8 +156,11 @@ inline StartupResult startup_checks(const StartupInputs& in) {
             return refuse(StartupStep::Identity, r);  // the headline grammar first (parse_genesis_from runs it)
         // 8
         const std::optional<Hash32> at = in.hash_at ? in.hash_at(g.height) : std::nullopt;
-        if (std::string r = genesis_chain_refusal(g, at, in.monero_tip); !r.empty())
+        // the block itself first: one this chain does not hold at H refuses whatever its depth; then its depth
+        if (std::string r = genesis_chain_refusal(g, at, in.monero_tip, 0); !r.empty())
             return refuse(StartupStep::GenesisChain, r);
+        const std::uint64_t depth = starting_block_depth(in.monero_tip, g.height);
+        if (depth < kGenesisMinDepth) out.wait_blocks = kGenesisMinDepth - depth;
         out.identity = identity_derived(in.net, in.chain_id, g);
         return out;
     }
@@ -159,6 +169,41 @@ inline StartupResult startup_checks(const StartupInputs& in) {
     out.identity = ri.identity;
     out.raw_warning = in.net == LaneNet::Testnet || in.net == LaneNet::Stagenet;
     return out;
+}
+
+// The line of a start that waits for its starting block's depth.
+inline std::string start_wait_line(const StartupResult& r) {
+    return "start: waiting for the starting block: H=" + std::to_string(r.identity.height) + " is " +
+           std::to_string(kGenesisMinDepth - r.wait_blocks) + " blocks deep, the node starts at " +
+           std::to_string(kGenesisMinDepth) + " (" + std::to_string(r.wait_blocks) +
+           " Monero blocks to go; no store, no relay and no miners' port before that)";
+}
+
+struct StartOutcome {
+    bool stopped = false;  // the caller stopped while the start waited
+    StartupResult result;  // the last checks
+};
+
+// The checks of a start, again while its starting block is not deep enough: `check` runs them at the Monero tip of the
+// moment (none: the tip's weights are not recorded yet), `line` is called at each check that waits (first: the wait's
+// first), `pause` between two checks (false: the caller stops). Ends when the checks pass, when they refuse (the
+// starting block left the chain), or at the caller's stop.
+inline StartOutcome start_when_deep(const std::function<std::optional<StartupResult>()>& check,
+                                    const std::function<bool()>& pause,
+                                    const std::function<void(const StartupResult&, bool first)>& line) {
+    StartOutcome out;
+    for (bool first = true;;) {
+        if (std::optional<StartupResult> r = check()) {
+            out.result = std::move(*r);
+            if (!out.result.waits()) return out;
+            line(out.result, first);
+            first = false;
+        }
+        if (!pause()) {
+            out.stopped = true;
+            return out;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

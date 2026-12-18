@@ -1005,8 +1005,6 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         backend->stop();
         return 2;
     }
-    const std::uint8_t hf = tipw->hf_child;
-    const std::uint64_t z_lt = tipw->ltem_child;
 
     // ---- the start-up checks (E1) ----
     pb::StartupInputs in;
@@ -1019,16 +1017,6 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     in.rp = RP;
     in.T.compiled.push_back(pb::CompiledEpoch{0, G, rules0});
     in.deployments = deployments;
-    in.hf = hf;
-    in.z_lt_view = z_lt;
-    const std::optional<pb::RelayBuffers> buffers = pb::relay_buffers_default(hf, z_lt, P.r_max);
-    if (!buffers) {
-        std::printf("REFUSED: no relay buffers for hf %u and Z_lt %llu\n", static_cast<unsigned>(hf),
-                    static_cast<unsigned long long>(z_lt));
-        backend->stop();
-        return 2;
-    }
-    in.buffers = *buffers;
     in.genesis_from = pf.genesis_from;
     in.raw = pb::RawStartInputs{pf.pool_genesis, pf.pool_genesis_height};
     in.hash_at = [nn](std::uint64_t h) -> std::optional<pb::Hash32> {
@@ -1036,8 +1024,62 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         if (!b) return std::nullopt;
         return b->id;
     };
-    in.monero_tip = tip->height;
-    const pb::StartupResult sr = pb::startup_checks(in);
+    std::uint8_t hf = 0;
+    std::uint64_t z_lt = 0;
+    std::optional<pb::RelayBuffers> buffers;
+    // the checks at the follower's tip of the moment: its hf, Z_lt and relay buffers read again each time (none: the
+    // weights of a new tip are not recorded yet)
+    const auto checks_now = [&]() -> std::optional<pb::StartupResult> {
+        const std::optional<node::ChainMainBlock> t = nn->index().tip();
+        std::optional<pb::RowWeights> w;
+        if (t) w = rows.weights(t->id);
+        if (!w) return std::nullopt;
+        tip = t;
+        tipw = w;
+        hf = w->hf_child;
+        z_lt = w->ltem_child;
+        buffers = pb::relay_buffers_default(hf, z_lt, P.r_max);
+        if (!buffers) {
+            pb::StartupResult r;
+            r.refused = pb::StartupStep::RelayBuffers;
+            r.why = "no relay buffers for hf " + std::to_string(static_cast<unsigned>(hf)) + " and Z_lt " + std::to_string(z_lt);
+            return r;
+        }
+        in.hf = hf;
+        in.z_lt_view = z_lt;
+        in.buffers = *buffers;
+        in.monero_tip = t->height;
+        return pb::startup_checks(in);
+    };
+    // a starting block not deep enough yet: the start waits here, before the store, the relay and the listener
+    std::signal(SIGINT, on_sigint);
+    std::signal(SIGTERM, on_sigint);
+    const auto wait_clock_s = []() { return pb::RelayClock::system().mono_ms() / 1000; };
+    std::uint64_t last_wait_line_s = 0;
+    const pb::StartOutcome so = pb::start_when_deep(
+            checks_now,
+            [&] {
+                // the follower goes on as in the serve loop: the consumer frontier
+                if (chain.set_booking_frontier)
+                    if (const auto f = rows.frontier()) chain.set_booking_frontier(*f);
+                if (!g_stop.load()) std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                return !g_stop.load();
+            },
+            [&](const pb::StartupResult& r, bool first) {
+                const std::uint64_t now = wait_clock_s();
+                if (!first && (cfg.status_every_s == 0 || now < last_wait_line_s + cfg.status_every_s)) return;
+                last_wait_line_s = now;
+                std::printf("%s\n", pb::start_wait_line(r).c_str());
+                std::fflush(stdout);
+            });
+    if (so.stopped) {
+        std::string w;
+        if (!rows.save(w)) std::printf("follower: row weights save FAILED: %s\n", w.c_str());
+        backend->stop();
+        std::printf("c2pool-v37-xmr: stopped\n");
+        return 0;
+    }
+    const pb::StartupResult& sr = so.result;
     if (!sr.ok()) {
         std::printf("REFUSED: %s\n", sr.why.c_str());
         backend->stop();

@@ -54,7 +54,11 @@
 //                earlier variants released); the honest branch indexed after
 //                its PoW, its bodies fetched, the switch by headers first;
 //   startup      the start-up refusals in E1's order (the first failing
-//                step refuses; a later failing input does not decide);
+//                step refuses; a later failing input does not decide); the
+//                wait for the starting block's depth;
+//   launchorder  does the launch order count: each condition alone, both
+//                ends of the launch day, a raw identity, the order of the
+//                reasons;
 //   deep         (e) on BinStore + S + AR (D37): a fork at journal depth J
 //                switches by the journal; at J + 1 (below the journal base)
 //                its bodies DEFER (OwnChainDeep, 0 tokens) and its headers
@@ -1595,6 +1599,75 @@ void startup() {
     const pb::StartupResult d = pb::startup_checks(a);
     check(d.ok() && d.identity.form == pb::GenesisForm::Derived && d.identity.height == kPoolH,
           "startup: the derived form on this chain, H deep enough: started");
+    // the starting block right and not deep enough: no refusal, a wait with the blocks missing
+    constexpr std::uint64_t deep = pb::kLaunchDepthFirst;
+    a.monero_tip = kPoolH + deep - 1;
+    const pb::StartupResult w59 = pb::startup_checks(a);
+    a.monero_tip = kPoolH;
+    const pb::StartupResult w0 = pb::startup_checks(a);
+    a.monero_tip = kPoolH + deep;
+    const pb::StartupResult w60 = pb::startup_checks(a);
+    check(w59.waits() && !w59.ok() && w59.wait_blocks == 1 && w59.identity.height == kPoolH && w0.waits()
+                  && w0.wait_blocks == deep && w60.ok() && !w60.waits() && w60.identity == d.identity,
+          "startup (8): the starting block one block short of its depth: the start waits for one; at its depth it passes");
+    check(pb::start_wait_line(w59) == "start: waiting for the starting block: H=" + std::to_string(kPoolH) +
+                                              " is 59 blocks deep, the node starts at 60 (1 Monero blocks to go; no store, "
+                                              "no relay and no miners' port before that)",
+          "startup (8): the line of the wait: " + pb::start_wait_line(w59));
+    {
+        pb::StartupInputs s = a;
+        s.monero_tip = kPoolH + deep - 1;
+        const std::string right = *s.genesis_from;
+        s.genesis_from = std::to_string(kPoolH) + ":" + pb::pid_detail::hex(mon_block(kPoolH + 1)) + ":\"a headline\"";
+        const pb::StartupResult wrong = pb::startup_checks(s);
+        s.genesis_from = right;
+        s.hash_at = [](std::uint64_t) -> std::optional<pb::Hash32> { return std::nullopt; };
+        const pb::StartupResult none = pb::startup_checks(s);
+        check(wrong.refused == pb::StartupStep::GenesisChain && !wrong.waits() && none.refused == pb::StartupStep::GenesisChain
+                      && !none.waits(),
+              "startup (8): another block at H, or none, refuses at once, however deep H is");
+    }
+    // start_when_deep: the checks again at each Monero tip
+    const auto run = [&](const std::vector<std::optional<pb::StartupInputs>>& tips, std::size_t stop_after) {
+        struct Run {
+            pb::StartOutcome out;
+            std::size_t checks = 0, pauses = 0, lines = 0, firsts = 0;
+        } r;
+        r.out = pb::start_when_deep(
+                [&]() -> std::optional<pb::StartupResult> {
+                    const std::optional<pb::StartupInputs>& in = tips[std::min(r.checks++, tips.size() - 1)];
+                    if (!in) return std::nullopt;
+                    return pb::startup_checks(*in);
+                },
+                [&] { return ++r.pauses < stop_after; },
+                [&](const pb::StartupResult&, bool first) {
+                    ++r.lines;
+                    r.firsts += first ? 1 : 0;
+                });
+        return r;
+    };
+    const auto at_tip = [&](std::uint64_t tip) {
+        pb::StartupInputs s = a;
+        s.monero_tip = tip;
+        return std::optional<pb::StartupInputs>(s);
+    };
+    const auto passes = run({at_tip(kPoolH + deep - 2), std::nullopt, at_tip(kPoolH + deep - 1), at_tip(kPoolH + deep)}, 100);
+    check(!passes.out.stopped && passes.out.result.ok() && passes.checks == 4 && passes.pauses == 3 && passes.lines == 2
+                  && passes.firsts == 1,
+          "startup: the wait ends at the depth: the checks again at each tip, none while a tip's weights are not recorded");
+    std::optional<pb::StartupInputs> gone = at_tip(kPoolH + deep - 1);
+    gone->hash_at = [](std::uint64_t h) -> std::optional<pb::Hash32> { return mon_block(h + 1); };
+    const auto left = run({at_tip(kPoolH + deep - 2), gone, at_tip(kPoolH + deep)}, 100);
+    check(!left.out.stopped && left.out.result.refused == pb::StartupStep::GenesisChain && left.checks == 2,
+          "startup: the starting block leaves the chain during the wait: refused");
+    std::optional<pb::StartupInputs> small = at_tip(kPoolH + deep);
+    small->buffers.receipt -= 1;  // the last check's own inputs decide
+    const auto again = run({at_tip(kPoolH + deep - 1), small}, 100);
+    check(!again.out.stopped && again.out.result.refused == pb::StartupStep::RelayBuffers && again.checks == 2,
+          "startup: every check runs again at the wait's end, on that check's inputs (the buffers)");
+    const auto stopped = run({at_tip(kPoolH + deep - 1)}, 2);
+    check(stopped.out.stopped && !stopped.out.result.ok() && stopped.checks == 2 && stopped.lines == 2,
+          "startup: a stop during the wait ends it; nothing started");
     a = base();
     a.net = pb::LaneNet::Stagenet;
     a.T = pb::EpochTable{};
@@ -1602,6 +1675,80 @@ void startup() {
     check(w.refused == pb::StartupStep::LaneRules, "startup: no epoch-0 rules refused");
 }
 
+
+// ---------------------------------------------------------------------------
+// launchorder: does the launch order count (launch_order): the decision alone, no node. Each condition failing alone
+// gives its own reason; the first failing one in order is the reason; both ends of the launch day count and one block
+// outside does not; a raw identity has no first and no last depth, and every other condition holds for it.
+void launchorder() {
+    pb::LaunchInputs base;
+    base.given = true;
+    base.first_position = true;
+    base.synced = true;
+    base.derived = true;
+    base.depth = pb::kLaunchDepthFirst;
+    using R = pb::LaunchReason;
+    const auto with = [&](const std::function<void(pb::LaunchInputs&)>& f) {
+        pb::LaunchInputs in = base;
+        f(in);
+        return pb::launch_order(in);
+    };
+    check(pb::kLaunchDepthFirst == 60 && pb::kLaunchDepthLast == 62, "launchorder: the launch day is 60 to 62 blocks deep");
+    check(pb::launch_order(base) == R::Counts, "launchorder: every condition met: it counts");
+    check(with([](pb::LaunchInputs& in) { in.given = false; }) == R::NotGiven, "launchorder: no order given");
+    check(with([](pb::LaunchInputs& in) { in.first_position = false; }) == R::NotFirstPosition,
+          "launchorder: the node holds a chain");
+    check(with([](pb::LaunchInputs& in) { in.sign = pb::LaunchSign::Held; }) == R::SignHeld,
+          "launchorder: the node held a chain before");
+    check(with([](pb::LaunchInputs& in) { in.synced = false; }) == R::NotSynced, "launchorder: the Monero view not synced");
+    check(with([](pb::LaunchInputs& in) { in.depth.reset(); }) == R::BlockNotHeld,
+          "launchorder: the starting block not on the node's Monero chain");
+    check(with([](pb::LaunchInputs& in) { in.peer_tip = true; }) == R::PeerTip,
+          "launchorder: a peer names a tip not held here");
+    const auto at = [&](std::uint64_t depth) { return with([depth](pb::LaunchInputs& in) { in.depth = depth; }); };
+    check(at(59) == R::TooEarly && at(60) == R::Counts && at(61) == R::Counts && at(62) == R::Counts && at(63) == R::TooLate,
+          "launchorder: both ends count, one block outside either does not");
+    // a raw identity
+    const auto raw = [&](const std::function<void(pb::LaunchInputs&)>& f) {
+        return with([&f](pb::LaunchInputs& in) {
+            in.derived = false;
+            in.depth.reset();
+            f(in);
+        });
+    };
+    check(raw([](pb::LaunchInputs&) {}) == R::Counts && raw([](pb::LaunchInputs& in) { in.depth = 0; }) == R::Counts
+                  && raw([](pb::LaunchInputs& in) { in.depth = pb::kLaunchDepthLast + 1; }) == R::Counts,
+          "launchorder: a raw identity counts at any depth");
+    check(raw([](pb::LaunchInputs& in) { in.given = false; }) == R::NotGiven
+                  && raw([](pb::LaunchInputs& in) { in.first_position = false; }) == R::NotFirstPosition
+                  && raw([](pb::LaunchInputs& in) { in.sign = pb::LaunchSign::Held; }) == R::SignHeld
+                  && raw([](pb::LaunchInputs& in) { in.synced = false; }) == R::NotSynced
+                  && raw([](pb::LaunchInputs& in) { in.peer_tip = true; }) == R::PeerTip,
+          "launchorder: every other condition holds for a raw identity");
+    // the first failing condition in order
+    pb::LaunchInputs none;
+    std::vector<R> seen;
+    seen.push_back(pb::launch_order(none));
+    none.given = true;
+    seen.push_back(pb::launch_order(none));
+    none.first_position = true;
+    none.sign = pb::LaunchSign::Held;
+    seen.push_back(pb::launch_order(none));
+    none.sign = pb::LaunchSign::None;
+    seen.push_back(pb::launch_order(none));
+    none.synced = true;
+    none.derived = true;
+    none.peer_tip = true;
+    seen.push_back(pb::launch_order(none));
+    none.depth = pb::kLaunchDepthLast;
+    seen.push_back(pb::launch_order(none));
+    check(seen == std::vector<R>{R::NotGiven, R::NotFirstPosition, R::SignHeld, R::NotSynced, R::BlockNotHeld, R::PeerTip},
+          "launchorder: the reason is the first condition that fails");
+    std::set<std::string> texts;
+    for (int r = 0; r <= static_cast<int>(R::PeerTip); ++r) texts.insert(pb::launch_reason_text(static_cast<R>(r)));
+    check(texts.size() == static_cast<std::size_t>(R::PeerTip) + 1 && texts.count("?") == 0,
+          "launchorder: every reason has a text of its own");
+}
 
 // ---------------------------------------------------------------------------
 // regtestk30: the regtest rig's K30 set (E-43): with no input the default list's G is the golden regtest G; a rig set
@@ -24372,6 +24519,7 @@ int main(int argc, char** argv) {
                                 {"joinserve", joinserve, 11},
                                 {"n7b2", n7b2, 1},
                                 {"startup", startup, 0},
+                                {"launchorder", launchorder, 0},
                                 {"poison", poison, 0},
                                 {"joinpages", joinpages, 1},
                                 {"tokens", tokens, 0},
