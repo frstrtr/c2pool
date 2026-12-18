@@ -228,7 +228,7 @@ inline std::string journal_depth_help() {
 // The start, a store loaded at a depth below the one asked (depth < asked); `j0`: the floor of --journal-depth.
 // While the tree root stands the store carries one position more with each one its best position rises, and a root the
 // prune moves leaves what the depth asked needs (PathbNodeConfig::prune_for_depth): from asked - depth positions above
-// this start's best one on, every start runs at the depth asked.
+// this start's best one on, the next start at or above that position runs at the depth asked.
 inline std::string store_carries_line(const std::string& dir, std::uint64_t depth, std::uint64_t asked, std::uint64_t j0) {
     const auto s = [](std::uint64_t v) { return std::to_string(v); };
     return "store: " + dir + " carries --journal-depth up to " + s(depth) + "; " + s(asked) + " was asked. Running at " +
