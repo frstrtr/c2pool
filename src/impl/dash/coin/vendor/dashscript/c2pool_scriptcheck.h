@@ -50,6 +50,17 @@ int c2pool_dash_verify_input(const unsigned char* script_pubkey, unsigned int sc
                              const unsigned char* tx_to,         unsigned int tx_to_len,
                              unsigned int nIn, unsigned int flags);
 
+// The same check over ALL inputs of one transaction, which is parsed once.
+// `script_pubkeys[i]` / `script_pubkey_lens[i]` describe the coin input `i`
+// spends; `n_inputs` must equal the transaction's input count and be non-zero.
+// Returns 1 iff c2pool_dash_verify_input would return 1 for every input, else 0
+// (stops at the first input that fails). FAIL-CLOSED, as above.
+C2POOL_DASH_SCRIPT_EXPORT
+int c2pool_dash_verify_tx(const unsigned char* tx_to, unsigned int tx_to_len,
+                          const unsigned char* const* script_pubkeys,
+                          const unsigned int* script_pubkey_lens,
+                          unsigned int n_inputs, unsigned int flags);
+
 // KAT helper: compute the legacy (SigVersion::BASE, amount 0) signature hash for
 // input `nIn` of serialized tx `tx_to` under scriptCode `script_code` and
 // `hash_type`. Writes 32 bytes to `out32`. Returns 1 on success, 0 on
