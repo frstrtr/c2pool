@@ -366,6 +366,10 @@
 //                that counts, and every reason why it does not, as the node
 //                reads them at each template; two empty nodes that see each
 //                other; the waiting node takes the first carrier;
+//   launchsign   the launch sign: after the store's batch and before the
+//                frame, with a cut at each place; a sign that says more than
+//                "not yet", and what it does to the order; a sign that cannot
+//                be written stops the node and not its store;
 //   caughtmark   the store's mark that it caught up: written with the node's
 //                own first carrier, at a catch-up's end and for a node that
 //                waited at the first position at the first carrier it
@@ -444,6 +448,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -1707,6 +1712,10 @@ void launchorder() {
           "launchorder: the node holds a chain");
     check(with([](pb::LaunchInputs& in) { in.sign = pb::LaunchSign::Held; }) == R::SignHeld,
           "launchorder: the node held a chain before");
+    check(with([](pb::LaunchInputs& in) { in.sign = pb::LaunchSign::Unreadable; }) == R::SignUnreadable,
+          "launchorder: the launch sign cannot be read whole");
+    check(with([](pb::LaunchInputs& in) { in.sign = pb::LaunchSign::SetAside; }) == R::StoreSetAside,
+          "launchorder: a store of the pool set aside");
     check(with([](pb::LaunchInputs& in) { in.synced = false; }) == R::NotSynced, "launchorder: the Monero view not synced");
     check(with([](pb::LaunchInputs& in) { in.depth.reset(); }) == R::BlockNotHeld,
           "launchorder: the starting block not on the node's Monero chain");
@@ -12373,6 +12382,279 @@ void launchwait() {
     }
 }
 
+// launchsign: the launch sign (LaunchSignFile) with the nodes that write and read it; the sign is a real file in a
+// directory of this run.
+struct SignDir {
+    std::filesystem::path base;
+    explicit SignDir(const std::string& name)
+        : base(std::filesystem::temp_directory_path()
+               / ("pathb_node_kat_sign_" + name + "_" + std::to_string(::getpid()))) {
+        std::filesystem::remove_all(base);
+        std::filesystem::create_directories(store());
+    }
+    ~SignDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(base, ec);
+    }
+    std::filesystem::path store() const { return base / "pathb_db" / "store"; }
+    std::filesystem::path file(const pb::Hash32& pool) const { return base / pb::launch_sign_file_name(kNet, hex32(pool)); }
+    // the sign as a start reads it
+    pb::LaunchSignFile open(const pb::Hash32& pool) const { return pb::LaunchSignFile(file(pool), kNet, hex32(pool), store()); }
+    static constexpr std::uint8_t kNet = static_cast<std::uint8_t>(pb::LaneNet::Regtest);
+};
+std::string file_bytes(const std::filesystem::path& p) {
+    std::string out;
+    if (std::FILE* f = std::fopen(p.string().c_str(), "rb")) {
+        for (int c = std::fgetc(f); c != EOF; c = std::fgetc(f)) out.push_back(static_cast<char>(c));
+        std::fclose(f);
+    }
+    return out;
+}
+bool put_bytes(const std::filesystem::path& p, const std::string& bytes) {
+    std::FILE* f = std::fopen(p.string().c_str(), "wb");
+    if (f == nullptr) return false;
+    const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+    return std::fclose(f) == 0 && ok;
+}
+// Node `self`'s I/O with the sign `f`, as the daemon binds it; `at` runs when the node asks for the write.
+pb::PathbNodeIo sign_io(Harness& h, std::size_t self, pb::LaunchSignFile& f, std::function<void()> at = nullptr) {
+    pb::PathbNodeIo io = h.io(self);
+    io.launch_sign = [&f] { return f.sign(); };
+    io.sign_chain = [&f, at = std::move(at)] {
+        if (at) at();
+        return f.held();
+    };
+    return io;
+}
+// The FC_CARRIER frames node `from` has sent that nobody has received yet.
+std::size_t carriers_out(const Harness& h, std::size_t from) {
+    std::size_t n = 0;
+    for (const Msg& m : h.q)
+        if (m.from == from && !m.frame.empty() && m.frame[0] == pb::kOpFcCarrier) ++n;
+    return n;
+}
+// The carriers node i serves to a peer that asks for `id`.
+std::size_t carriers_served(Harness& h, std::size_t i, const pb::Hash32& id) {
+    pb::GetCarrier q;
+    q.ids = {id};
+    q.chain_id = 0;
+    return h[i].serve_getcarrier(9, *pb::encode_fc_getcarrier(q, pb::kRuledLaneParams), h.now).frames.size();
+}
+// A node loaded from a copy of `from` with the sign `f`.
+std::size_t load_signed(Harness& h, const MemoryKv& from, const pb::PathbNodeConfig& cfg, pb::LaunchSignFile& f,
+                        std::function<void()> at = nullptr) {
+    h.kvs.push_back(std::make_unique<MemoryKv>(from));
+    MemoryKv& kv = *h.kvs.back();
+    pb::LoadInputs in;
+    in.T = cfg.T;
+    in.journal_depth = cfg.journal_depth;
+    pb::LoadResult lr = pb::pathb_load(kv, h.net.pool_id, h.net.rules_g, in);
+    check(lr.fault == pb::StoreFault::None && lr.state.has_value(), "launchsign: the store loads");
+    const std::size_t i = h.nodes.size();
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, sign_io(h, i, f, std::move(at)), std::move(*lr.state), &kv));
+    return i;
+}
+void launchsign() {
+    namespace fs = std::filesystem;
+    using S = pb::LaunchSign;
+    using R = pb::LaunchReason;
+    const KatNet net;
+    const pb::Hash32 pool = net.pool_id;
+    const std::string tip_key = pb::store_keys::pcarrier(0, 1);
+    Harness h(net);
+    h.mon_tip = kPoolH + pb::kLaunchDepthFirst;
+    pb::PathbNodeConfig cfg = h.config(table0(net), true);  // the owner's order, a derived identity, the launch day
+    cfg.identity.form = pb::GenesisForm::Derived;
+    const auto order = [&](std::size_t i, R want) {
+        const pb::PathbTemplate t = h[i].make_template(h.now);
+        return t.launch == want
+               && t.status == (want == R::Counts ? pb::TemplateStatus::Ok : pb::TemplateStatus::WaitingForChain);
+    };
+    MemoryKv at_start, at_batch;  // the store before the first carrier, and at the moment of the sign's write
+    pb::Hash32 first{};
+    {  // the order of the three: batch, sign, frame
+        SignDir d("order");
+        pb::LaunchSignFile f = d.open(pool);
+        const bool absent = f.sign() == S::None && !fs::exists(d.file(pool));
+        const bool wrote = f.not_yet();
+        const std::string bytes = file_bytes(d.file(pool));
+        check(absent && wrote && f.sign() == S::None && d.open(pool).sign() == S::None && !bytes.empty(),
+              "launchsign: an empty start writes the sign, it says \"not yet\", and that is no sign");
+        h.kvs.push_back(std::make_unique<MemoryKv>());
+        MemoryKv& kv = *h.kvs.back();
+        const std::size_t l = h.nodes.size();
+        std::size_t calls = 0, out_then = 0;
+        bool batch_then = false, not_yet_then = false;
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, sign_io(h, l, f, [&] {
+            ++calls;
+            batch_then = kv.data.count(tip_key) != 0;
+            not_yet_then = file_bytes(d.file(pool)) == bytes;
+            out_then = carriers_out(h, l);
+            at_batch = kv;
+        }), &kv));
+        (void)h.add(table0(net));  // somebody to send to
+        at_start = kv;
+        const bool none_yet = calls == 0 && order(l, R::Counts);
+        const pb::NodeEventResult r = h.mine(l, 1, 4400, false);
+        first = h[l].tree().best().id;
+        const std::string after = file_bytes(d.file(pool));
+        std::size_t differ = 0;
+        for (std::size_t i = 0; i < bytes.size() && i < after.size(); ++i) differ += bytes[i] != after[i] ? 1 : 0;
+        check(none_yet && r.action == pb::NodeAction::Placed && calls == 1 && batch_then && not_yet_then && out_then == 0,
+              "launchsign: the first carrier: the store's batch, then the sign, then the frame");
+        check(carriers_out(h, l) == 1 && f.sign() == S::Held && d.open(pool).sign() == S::Held
+                      && after.size() == bytes.size() && differ == 1,
+              "launchsign: the sign says that the node held a chain (one byte of it changed), and the frame went out");
+        const pb::NodeEventResult r2 = h.mine(l, 1, 4401, false);
+        check(r2.action == pb::NodeAction::Placed && calls == 1 && carriers_out(h, l) == 2,
+              "launchsign: written once: the second carrier writes no sign");
+        h.q.clear();
+    }
+    {  // a cut before the batch: the empty store and "not yet", inside the three blocks
+        SignDir d("cut0");
+        const bool wrote = d.open(pool).not_yet();
+        pb::LaunchSignFile f = d.open(pool);
+        h.mon_tip = kPoolH + pb::kLaunchDepthLast;
+        const bool again = f.not_yet();
+        const std::size_t l = load_signed(h, at_start, cfg, f);
+        check(wrote && again && order(l, R::Counts) && f.sign() == S::None,
+              "launchsign: a restart inside the three blocks with an empty store and \"not yet\": the order still counts");
+    }
+    {  // a cut between the batch and the sign
+        SignDir d("cut1");
+        const bool wrote = d.open(pool).not_yet();
+        pb::LaunchSignFile f = d.open(pool);
+        std::size_t calls = 0;
+        const std::size_t l = load_signed(h, at_batch, cfg, f, [&] { ++calls; });
+        check(wrote && calls == 1 && f.sign() == S::Held && carriers_out(h, l) == 0 && h[l].tree().best().id == first
+                      && carriers_served(h, l, first) == 1,
+              "launchsign: a cut between the batch and the sign: the next start writes the sign first, then serves the "
+              "carrier");
+        // a cut between the sign and the frame: the same store, the sign held
+        pb::LaunchSignFile g = d.open(pool);
+        const std::size_t l2 = load_signed(h, at_batch, cfg, g);
+        check(g.sign() == S::Held && h[l2].tree().best().id == first && carriers_served(h, l2, first) == 1
+                      && tstatus(h, l2) == pb::TemplateStatus::Ok,
+              "launchsign: a cut between the sign and the frame: the next start goes on from the carrier");
+    }
+    {  // the sign's lines beside an empty store
+        const auto with = [&](const SignDir& d, R want, const std::string& line_part) {
+            pb::LaunchSignFile f = d.open(pool);
+            const std::string bytes = file_bytes(d.file(pool));
+            const bool kept = f.not_yet() && file_bytes(d.file(pool)) == bytes;
+            const std::size_t l = load_signed(h, at_start, cfg, f);
+            const std::string line = f.line();
+            std::printf("  launchsign: %s\n", line.c_str());
+            return kept && order(l, want) && line.find(line_part) != std::string::npos
+                   && line.find("the launch order does not count") == 0;
+        };
+        SignDir held("held"), cut("cut"), other("other"), aside("aside");
+        pb::LaunchSignFile fh = held.open(pool);
+        const bool h_ok = fh.not_yet() && fh.held();
+        const std::string whole = file_bytes(held.file(pool));
+        check(h_ok && with(held, R::SignHeld, held.file(pool).string()),
+              "launchsign: the sign says held, the store is empty: the order does not count; the sign stays as it is");
+        check(put_bytes(cut.file(pool), whole.substr(0, whole.size() - 1))
+                      && with(cut, R::SignUnreadable, "cut short"),
+              "launchsign: a sign cut short: the order does not count; the file stays as it is");
+        const pb::Hash32 other_pool = seq32(0x31);
+        pb::LaunchSignFile fo = other.open(other_pool);
+        const bool o_ok = fo.not_yet() && fo.held();
+        pb::LaunchSignFile mine = other.open(pool);
+        check(o_ok && other.file(pool) != other.file(other_pool) && mine.sign() == S::None && mine.not_yet()
+                      && other.open(other_pool).sign() == S::Held,
+              "launchsign: another pool's sign beside it is not read and not changed");
+        check(put_bytes(cut.file(pool), file_bytes(other.file(other_pool)))
+                      && with(cut, R::SignUnreadable, "not this pool's sign"),
+              "launchsign: another pool's text under this pool's name: it cannot be read as this pool's sign");
+        const bool a_ok = aside.open(pool).not_yet();
+        fs::create_directories(aside.store().string() + ".corrupt-1000");
+        pb::LaunchSignFile fa = aside.open(pool);
+        const std::size_t la = load_signed(h, at_start, cfg, fa);
+        std::printf("  launchsign: %s\n", fa.line().c_str());
+        check(a_ok && fa.not_yet() && order(la, R::StoreSetAside) && fa.line().find(".corrupt-1000") != std::string::npos,
+              "launchsign: a store set aside beside the empty one: the order does not count");
+    }
+    {  // the write refused: a directory stands where the sign was
+        SignDir d("refused");
+        pb::LaunchSignFile f = d.open(pool);
+        const bool wrote = f.not_yet();
+        h.kvs.push_back(std::make_unique<MemoryKv>());
+        MemoryKv& kv = *h.kvs.back();
+        const std::size_t l = h.nodes.size();
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, sign_io(h, l, f), &kv));
+        const std::optional<pb::PathbJob> j = h.job(l, 1, 4410);
+        fs::remove(d.file(pool));
+        fs::create_directories(d.file(pool));
+        h.q.clear();
+        const pb::NodeEventResult r = j ? h[l].on_own_share(*j, 4410, pb::Hash32{}) : pb::NodeEventResult{};
+        const pb::Hash32 tip = h[l].tree().best().id;
+        check(wrote && r.action == pb::NodeAction::Placed && h[l].sign_refused() && carriers_out(h, l) == 0
+                      && tstatus(h, l) == pb::TemplateStatus::SignRefused && carriers_served(h, l, tip) == 0,
+              "launchsign: the sign's write refused: the carrier's frame is not sent or served, no template is built");
+        check(!h[l].poisoned() && kv.data.count(pb::store_keys::poison(0)) == 0 && kv.data.count(tip_key) != 0,
+              "launchsign: ... the store holds the carrier and is not marked as failed");
+        const std::string line = pb::launch_sign_refused_line(f);
+        std::printf("  launchsign: %s\n", line.c_str());
+        check(line.find(d.file(pool).string()) != std::string::npos && !f.why().empty()
+                      && line.find(f.why()) != std::string::npos
+                      && line.find("the next start goes on from it") != std::string::npos,
+              "launchsign: ... the line names the file, the reason and the next start");
+        const pb::NodeEventResult r2 = j ? h[l].on_own_share(*j, 4411, pb::Hash32{}) : pb::NodeEventResult{};
+        check(r2.action == pb::NodeAction::NodeInternal && h[l].tree().best().pos == 1,
+              "launchsign: ... nothing is judged after it");
+        // the next start while the write is still refused, then with the place free again
+        pb::LaunchSignFile f2 = d.open(pool);
+        const std::size_t l2 = load_signed(h, kv, cfg, f2);
+        check(h[l2].sign_refused() && !h[l2].poisoned() && h[l2].tree().best().id == tip
+                      && h.kvs.back()->data == kv.data,
+              "launchsign: the next start with the write still refused: refused at the load, the store as it was");
+        fs::remove(d.file(pool));
+        pb::LaunchSignFile f3 = d.open(pool);
+        const std::size_t l3 = load_signed(h, kv, cfg, f3);
+        check(!h[l3].sign_refused() && d.open(pool).sign() == S::Held && h[l3].tree().best().id == tip
+                      && carriers_served(h, l3, tip) == 1 && tstatus(h, l3) == pb::TemplateStatus::Ok,
+              "launchsign: the next start with the place free: the sign first, then the same chain goes on");
+    }
+    {  // a waiting node that takes the chain
+        Harness g(net);
+        SignDir d("waiting");
+        pb::LaunchSignFile f = d.open(pool);
+        const bool wrote = f.not_yet();
+        const std::size_t l = g.add(table0(net), true);
+        g.kvs.push_back(std::make_unique<MemoryKv>());
+        MemoryKv& kv = *g.kvs.back();
+        const std::size_t w = g.nodes.size();
+        std::size_t calls = 0;
+        bool batch_then = false;
+        g.nodes.push_back(std::make_unique<pb::PathbNode>(g.config(table0(net)), sign_io(g, w, f, [&] {
+            ++calls;
+            batch_then = kv.data.count(tip_key) != 0;
+        }), &kv));
+        g.hello(w, l);
+        const bool waits = tstatus(g, w) == pb::TemplateStatus::WaitingForChain && calls == 0;
+        g.mine(l, 1, 4420);
+        check(wrote && waits && calls == 1 && batch_then && d.open(pool).sign() == S::Held
+                      && g[w].tree().best().id == g[l].tree().best().id,
+              "launchsign: a waiting node that takes the pool's first carrier writes the sign too, after its batch");
+    }
+    {  // a batch the store refuses: the store's own failure, the sign stays
+        Harness g(net);
+        SignDir d("batch");
+        pb::LaunchSignFile f = d.open(pool);
+        const bool wrote = f.not_yet();
+        g.kvs.push_back(std::make_unique<MemoryKv>());
+        MemoryKv& kv = *g.kvs.back();
+        const std::size_t l = g.nodes.size();
+        std::size_t calls = 0;
+        g.nodes.push_back(std::make_unique<pb::PathbNode>(g.config(table0(net), true), sign_io(g, l, f, [&] { ++calls; }), &kv));
+        kv.fail_next = 1;
+        (void)g.mine(l, 1, 4430, false);
+        check(wrote && g[l].poisoned() && !g[l].sign_refused() && calls == 0 && d.open(pool).sign() == S::None,
+              "launchsign: a batch the store refuses: the store's failure as before, no sign is written");
+    }
+}
+
 // caughtmark: the store's mark that it caught up (K_CAUGHT), with a restart after each place that writes it.
 //   own      a launch node: no mark at the first position, after a restart there neither; its own first carrier writes
 //            it in that carrier's batch; restarted without the flag and with no peer it builds templates; the batch
@@ -19795,6 +20077,7 @@ const char* status_word(pb::TemplateStatus s) {
         case pb::TemplateStatus::Defer: return "defer";
         case pb::TemplateStatus::NoTemplate: return "no-template";
         case pb::TemplateStatus::WaitingForChain: return "waiting-for-chain";
+        case pb::TemplateStatus::SignRefused: return "sign-refused";
     }
     return "?";
 }
@@ -24894,6 +25177,7 @@ int main(int argc, char** argv) {
                                 {"statustime", statustime, 0},
                                 {"statusroots", statusroots, 0},
                                 {"launchwait", launchwait, 0},
+                                {"launchsign", launchsign, 0},
                                 {"caughtmark", caughtmark, 0},
                                 {"catchkeep", catchkeep, 0},
                                 {"catchlight", catchlight, 0},

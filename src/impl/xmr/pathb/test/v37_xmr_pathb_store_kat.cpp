@@ -89,6 +89,7 @@
 #include <utility>
 #include <vector>
 
+#include "c2pool/v37/xmr/pathb/pathb_launch.hpp"
 #include "c2pool/v37/xmr/pathb/xmr_pathb_store.hpp"
 #include "impl/xmr/pathb/pathb_store.hpp"
 #include "pathb_kat_admit.hpp"
@@ -744,6 +745,12 @@ void archive_corrupt() {
     check(db != nullptr && moved == dir.string() + ".corrupt-1000" && fs::exists(fs::path(moved) / victim.filename())
                   && siblings == 1 && pb::store_readable(*db) && !db->get(pb::store_keys::phead(0)),
           "(8b) moved aside to <dir>.corrupt-1000 (its files kept), an empty store in its place: " + mwhy);
+    // the launch sign's object finds it beside the empty store, whatever its file says
+    const std::uint8_t lane = static_cast<std::uint8_t>(pb::LaneNet::Regtest);
+    pb::LaunchSignFile sign(base / pb::launch_sign_file_name(lane, hex32(net.pool_id)), lane, hex32(net.pool_id), dir);
+    check(sign.sign() == pb::LaunchSign::SetAside && sign.not_yet() && sign.sign() == pb::LaunchSign::SetAside
+                  && sign.line().find(moved) != std::string::npos,
+          "(8b) the launch sign names the store set aside: the launch order does not count");
     if (!db) return;
     pb::LaneBatch adopt;
     bool ok = pb::clear_store_batch(*db, 0, adopt);

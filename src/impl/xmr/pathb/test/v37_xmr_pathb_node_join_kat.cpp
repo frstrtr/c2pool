@@ -193,7 +193,17 @@ void loadfail() {
     const pb::LoadResult lr = pb::pathb_load(kv, net.pool_id, net.rules_g, load_inputs(net, kJ));
     check(lr.fault == pb::StoreFault::Poisoned, "loadfail: the poison mark: a load failure");
     const std::size_t j = h.nodes.size();
-    h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(kat_table(net), false, kJ), h.io(j), &kv, pb::PathbNode::LoadFailed{}));
+    pb::PathbNodeIo io = h.io(j);  // with the launch sign's write: when it is asked for, and what the store holds then
+    std::size_t signs = 0;
+    bool adopted_then = false;
+    io.sign_chain = [&] {
+        ++signs;
+        const auto head = kv.data.find(pb::store_keys::phead(0));
+        const std::optional<pb::StoreHead> ph = head == kv.data.end() ? std::nullopt : pb::decode_phead(head->second);
+        adopted_then = kv.data.count(pb::store_keys::poison(0)) == 0 && ph && ph->root_pos > 0;
+        return true;
+    };
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(kat_table(net), false, kJ), std::move(io), &kv, pb::PathbNode::LoadFailed{}));
     KatTransport tr(h, j);
     h[j].set_join_transport(&tr);
     const pb::LaneKv failed = kv.data;
@@ -216,7 +226,8 @@ void loadfail() {
           "loadfail: resting on claims, a placed carrier and a pending receipt are not relayed (actions "
                   + std::to_string(static_cast<int>(r1.action)) + ", "
                   + std::to_string(static_cast<int>(rr.empty() ? pb::NodeAction::None : rr[0].action)) + ")");
-    check(kv.data == failed, "loadfail: nothing written while the store is the failed one (a placement, a pending receipt)");
+    check(kv.data == failed && signs == 0,
+          "loadfail: nothing written while the store is the failed one (a placement, a pending receipt; no launch sign)");
     // a record above L left in the store too: the adoption deletes it with the failed store
     kv.data[pb::store_keys::pcarrier(0, L + 7)] = "stale";
     const pb::HelloCheck hc = h.hello(j, s);
@@ -228,6 +239,8 @@ void loadfail() {
     check(st.report && st.report->end == pb::AttemptEnd::Completed && st.sw.adopted && st.switched && st.batch_written,
           "loadfail: the attempt completes and is adopted; the adoption batch written" +
                   (st.report ? std::string(": ") + rep_desc(*st.report) : std::string()));
+    check(signs == 1 && adopted_then,
+          "loadfail: the launch sign is written once, at the adoption, after its batch (" + std::to_string(signs) + ")");
     if (!st.switched || h[j].joined() == nullptr) return;
     // the adoption's batch cleared the store's mark that it caught up: it stands again when the drain is done
     const std::string mark = pb::store_keys::caught(0);

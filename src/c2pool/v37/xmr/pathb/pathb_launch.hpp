@@ -16,14 +16,28 @@
 //   names its starting height only: there the order has no first and no last
 //   depth, and every other condition holds.
 //
+//   LaunchSignFile is the launch sign: a small file of fixed size beside the
+//   store directory, one per network and pool id. It says whether this node
+//   held a chain of the pool. At an empty start it says "not yet", written
+//   before the listener starts; when the store first holds a carrier above the
+//   first position, whoever made it, its value is changed in place, after the
+//   store's batch and before a frame of that chain leaves the node. A node that
+//   lost its store later finds the sign and does not begin a second chain.
+//
 // Header-only.
 // ---------------------------------------------------------------------------
 #pragma once
 
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
+#include <filesystem>
 #include <optional>
 #include <string>
+#include <system_error>
+#include <utility>
 
+#include "core/durable_file.hpp"
 #include "impl/xmr/pathb/pathb_pool_identity.hpp"
 
 namespace c2pool::xmr::pathb {
@@ -42,8 +56,10 @@ constexpr std::uint64_t starting_block_depth(std::uint64_t tip, std::uint64_t he
 
 // What the node's own directory says about a chain of this pool it held before.
 enum class LaunchSign : std::uint8_t {
-    None,  // nothing
-    Held,  // it held a chain of this pool
+    None,        // nothing: no sign, or the sign says "not yet"
+    Held,        // the sign says that it held a chain of this pool
+    Unreadable,  // the sign is there and cannot be read whole
+    SetAside,    // a store of this pool was set aside beside the empty one
 };
 
 struct LaunchInputs {
@@ -63,6 +79,8 @@ enum class LaunchReason : std::uint8_t {
     NotGiven,
     NotFirstPosition,
     SignHeld,
+    SignUnreadable,
+    StoreSetAside,
     NotSynced,
     BlockNotHeld,
     TooEarly,
@@ -74,6 +92,8 @@ inline LaunchReason launch_order(const LaunchInputs& in) noexcept {
     if (!in.given) return LaunchReason::NotGiven;
     if (!in.first_position) return LaunchReason::NotFirstPosition;
     if (in.sign == LaunchSign::Held) return LaunchReason::SignHeld;
+    if (in.sign == LaunchSign::Unreadable) return LaunchReason::SignUnreadable;
+    if (in.sign == LaunchSign::SetAside) return LaunchReason::StoreSetAside;
     if (!in.synced) return LaunchReason::NotSynced;
     if (in.derived) {
         if (!in.depth) return LaunchReason::BlockNotHeld;
@@ -90,7 +110,12 @@ inline std::string launch_reason_text(LaunchReason r) {
         case LaunchReason::Counts: return "the launch order counts";
         case LaunchReason::NotGiven: return "no launch order on this node";
         case LaunchReason::NotFirstPosition: return "this node holds a chain of this pool";
-        case LaunchReason::SignHeld: return "this node held a chain of this pool before";
+        case LaunchReason::SignHeld:
+            return "the launch order does not count: this node held a chain of this pool before";
+        case LaunchReason::SignUnreadable:
+            return "the launch order does not count: this node's launch sign cannot be read whole";
+        case LaunchReason::StoreSetAside:
+            return "the launch order does not count: a store of this pool was set aside here";
         case LaunchReason::NotSynced: return "the launch order waits: the Monero view is not synced";
         case LaunchReason::BlockNotHeld:
             return "the launch order does not count: the starting block is not on this node's Monero chain";
@@ -103,6 +128,161 @@ inline std::string launch_reason_text(LaunchReason r) {
         case LaunchReason::PeerTip: return "the launch order waits: a peer names a chain of this pool";
     }
     return "?";
+}
+
+// The launch sign's name: one per network and pool id, beside the store directory (as the relay's peer book).
+inline std::string launch_sign_file_name(std::uint8_t network, const std::string& pool_id_hex) {
+    return "launch_sign_" + std::to_string(network) + "_" + pool_id_hex.substr(0, 16) + ".txt";
+}
+
+class LaunchSignFile {
+public:
+    // `file`: the sign's path; `store_dir`: the pool's store directory, whose set-aside siblings are looked for. Both
+    // are read here, once per start: later only this object changes the sign.
+    LaunchSignFile(const std::filesystem::path& file, std::uint8_t network, std::string pool_id_hex,
+                   const std::filesystem::path& store_dir)
+        : path_(file.string()), dir_(file.parent_path().string()), network_(network), pool_(std::move(pool_id_hex)) {
+        read();
+        find_set_aside(store_dir);
+    }
+
+    LaunchSign sign() const noexcept {
+        if (state_ == State::Held) return LaunchSign::Held;
+        if (state_ == State::Unreadable) return LaunchSign::Unreadable;
+        return set_aside_.empty() ? LaunchSign::None : LaunchSign::SetAside;
+    }
+    const std::string& path() const noexcept { return path_; }
+    // Why the last write was refused, or why the file could not be read whole.
+    const std::string& why() const noexcept { return why_; }
+
+    // An empty start: the sign says "not yet", durable when this returns true. A sign that says more, or cannot be read,
+    // stays as it is. False: not written (why()).
+    bool not_yet() { return state_ == State::Held || state_ == State::Unreadable || put(false); }
+    // The store holds a carrier above the first position: the sign says "held", durable when this returns true. False:
+    // not written (why()).
+    bool held() { return put(true); }
+
+    // The log's line for a sign that is not None: which one it is, and why the order does not count.
+    std::string line() const {
+        switch (sign()) {
+            case LaunchSign::None: return "";
+            case LaunchSign::Held:
+                return "the launch order does not count: " + path_ + " says that this node held a chain of this pool before";
+            case LaunchSign::Unreadable:
+                return "the launch order does not count: " + path_ + " cannot be read whole (" + why_ + ")";
+            case LaunchSign::SetAside:
+                return "the launch order does not count: a store of this pool was set aside beside the empty one, at " +
+                       set_aside_;
+        }
+        return "";
+    }
+
+private:
+    enum class State : std::uint8_t { Absent, NotYet, Held, Unreadable };
+
+    // The whole file. The two records differ in one byte, the value.
+    std::string record(bool held) const {
+        return "c2pool launch sign\nnetwork " + std::to_string(network_) + "\npool " + pool_ + "\nheld a chain: " +
+               (held ? "1" : "0") + "\n";
+    }
+
+    void read() {
+        std::error_code ec;
+        if (!std::filesystem::exists(path_, ec)) {
+            state_ = ec ? State::Unreadable : State::Absent;
+            if (ec) why_ = ec.message();
+            return;
+        }
+        // one byte more than a sign has: a longer file is no sign either
+        const std::size_t size = record(true).size();
+        std::string bytes(size + 1, '\0');
+        errno = 0;
+        std::FILE* f = std::fopen(path_.c_str(), "rb");
+        const std::size_t n = f != nullptr ? std::fread(bytes.data(), 1, bytes.size(), f) : 0;
+        const int e = f == nullptr || std::ferror(f) != 0 ? errno : 0;
+        const bool whole = f != nullptr && std::ferror(f) == 0;
+        if (f != nullptr) std::fclose(f);
+        bytes.resize(n);
+        if (whole && bytes == record(true)) {
+            state_ = State::Held;
+        } else if (whole && bytes == record(false)) {
+            state_ = State::NotYet;
+        } else {
+            state_ = State::Unreadable;
+            why_ = e != 0 ? std::generic_category().message(e)
+                          : n < size ? "it is cut short" : "its text is not this pool's sign";
+        }
+    }
+
+    // A store of this pool moved aside (xmr_pathb_store.hpp): <store dir>.corrupt-<unix s>.
+    void find_set_aside(const std::filesystem::path& store_dir) {
+        std::error_code ec;
+        const std::string prefix = store_dir.filename().string() + ".corrupt-";
+        for (std::filesystem::directory_iterator it(store_dir.parent_path(), ec), end; !ec && it != end; it.increment(ec))
+            if (it->path().filename().string().rfind(prefix, 0) == 0) {
+                set_aside_ = it->path().string();
+                return;
+            }
+    }
+
+    // A sign that can be read is changed in place, and any other is replaced by a whole one; then the file and its
+    // directory entry are flushed.
+    bool put(bool held) {
+        const std::string data = record(held);
+        errno = 0;
+        const bool ok = (state_ == State::NotYet || state_ == State::Held ? in_place(data)
+                                                                          : core::durable_file::replace(path_, data)) &&
+                        sync_directory(dir_);
+        if (!ok) {
+            why_ = errno != 0 ? std::generic_category().message(errno) : "the write did not end";
+            return false;
+        }
+        state_ = held ? State::Held : State::NotYet;
+        why_.clear();
+        return true;
+    }
+
+    bool in_place(const std::string& data) const {
+        std::FILE* f = std::fopen(path_.c_str(), "r+b");
+        if (f == nullptr) return false;
+        bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size() && std::fflush(f) == 0;
+#if defined(_WIN32)
+        ok = ok && core::durable_file::detail::sync_fd(::_fileno(f));
+#else
+        ok = ok && core::durable_file::detail::sync_fd(::fileno(f));
+#endif
+        const int e = errno;
+        ok = std::fclose(f) == 0 && ok;
+        if (!ok && e != 0) errno = e;
+        return ok;
+    }
+
+    static bool sync_directory(const std::string& dir) {
+#if defined(_WIN32)
+        (void)dir;  // no directory handle to flush there
+        return true;
+#else
+        const int fd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        const bool ok = core::durable_file::detail::sync_fd(fd);
+        core::durable_file::detail::close_fd(fd);
+        return ok;
+#endif
+    }
+
+    std::string path_, dir_;
+    std::uint8_t network_ = 0;
+    std::string pool_;
+    State state_ = State::Absent;
+    std::string why_;
+    std::string set_aside_;  // the first one found; empty: none
+};
+
+// The program's last words when the store holds a carrier and the sign could not say so (PathbNode::sign_refused).
+inline std::string launch_sign_refused_line(const LaunchSignFile& f) {
+    return "launch sign " + f.path() + " NOT WRITTEN: " + f.why() +
+           ". The program ends: nothing more is sent and no work is given out. The store is good and is not marked as "
+           "failed; the next start goes on from it and writes the sign first";
 }
 
 }  // namespace c2pool::xmr::pathb

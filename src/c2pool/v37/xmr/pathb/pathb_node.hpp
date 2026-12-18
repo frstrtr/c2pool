@@ -193,6 +193,10 @@ struct PathbNodeIo {
     // what the node's own directory says of a chain it held before (unset: nothing)
     std::function<bool()> monero_synced;
     std::function<LaunchSign()> launch_sign;
+    // writes into the node's own directory that it holds a chain of this pool (the launch sign), durable when it returns
+    // true: called once per session, when the store holds a carrier above the first position, before a frame of that
+    // chain leaves the node; false: refused (sign_refused). Unset: no sign is kept
+    std::function<bool()> sign_chain;
 };
 
 // RandomX through a hash function `hash(bytes, seed, pow, why)`: true with the hash in `pow`, or false with `why`
@@ -313,6 +317,7 @@ enum class TemplateStatus : std::uint8_t {
     Defer,        // a Monero input, a weight input or a bucket is missing (fetch)
     NoTemplate,   // no selection fits (keep the previous template; a status alarm)
     WaitingForChain,  // the first position and no launch order that counts: the pool's chain is another node's to begin
+    SignRefused,      // the launch sign was not written (sign_refused): nothing more is built or sent, the program ends
 };
 
 // One carried list (E3) at `tip` for a carrier of Monero height h_c: the first R_MAX eligible pending receipts in the
@@ -551,6 +556,7 @@ public:
         not_caught_up_ = !loaded.caught_up || at_first_position();
         first_round_ = not_caught_up_;
         init_join();
+        sign_chain();  // a store with a chain: the sign before anything else of this start
     }
 
     PathbNode(const PathbNode&) = delete;
@@ -599,6 +605,10 @@ public:
         return h > f1 ? h - f1 : 0;
     }
     bool poisoned() const noexcept { return poisoned_; }
+    // The store holds a carrier above the first position and the launch sign could not say so (PathbNodeIo::sign_chain).
+    // The store is good and is not marked; the node judges, builds, serves and floods nothing more, and its caller ends
+    // the program: the next start loads the same store and writes the sign first.
+    bool sign_refused() const noexcept { return sign_refused_; }
     std::uint64_t verify_calls() const noexcept { return verify_calls_; }
     // The switches by the journal: their count, the re-pend and lost counts of the last one, and the totals; of the
     // re-pended receipts, those later carried on the best chain, those whose bin sealed while they were pending and
@@ -850,7 +860,7 @@ public:
     // attempt: the queued pair's attempt runs (false: the re-ask only; P-40 not met).
     JoinAttempted attempt_join(bool attempt = true) {
         JoinAttempted out;
-        if (poisoned_) return out;
+        if (stopped()) return out;
         std::vector<std::shared_ptr<PathbJoinLink>> held;  // kept alive to the end of this call
         for (const auto& [peer, l] : links_) held.push_back(l);
         attempting_ = true;
@@ -865,7 +875,7 @@ public:
     }
     JoinStep apply_join(JoinAttempted&& t) {
         JoinStep out;
-        if (poisoned_) {
+        if (stopped()) {
             joiner_->drop_running();  // not applied: its pair is no longer open
             return out;
         }
@@ -982,7 +992,7 @@ public:
     // True: the pair was queued. `root_evidence`: a root-evidence pair (a pruned full node; its attempt checks E-78's
     // condition at a fork at or above its root and below its base); a marked offer marks the pair if queued.
     bool offer_empty_store_tip(std::uint64_t peer, bool root_evidence = false) {
-        if (poisoned_ || load_failed_ || joined_ != nullptr) return false;
+        if (stopped() || load_failed_ || joined_ != nullptr) return false;
         const auto it = peers_.find(peer);
         if (it == peers_.end()) return false;
         const HelloTail& t = it->second;
@@ -1089,7 +1099,7 @@ public:
 
     // A frame this node parked, by its digest, taken out of the deferred store to be run again; nullopt: not held.
     std::optional<ParkedFrame> take_parked(const Hash32& digest) {
-        if (poisoned_) return std::nullopt;
+        if (stopped()) return std::nullopt;
         return deferred_.take(*tree_, digest);
     }
     // The relay's re-run gate (node-local; no verdict reads it): the Monero input a DEFER names is held now:
@@ -1142,7 +1152,7 @@ public:
     // for a later pass. Bound: at most P-47 asks per P-53 per node (the waiting keys; about 105 per second at the
     // defaults), each a one-id FC_GETCARRIER to one peer.
     void reask_parents(const std::function<std::size_t(std::uint64_t peer)>& room = nullptr) {
-        if (poisoned_ || deferred_.waiting_keys() == 0 || headers_first_live()) return;
+        if (stopped() || deferred_.waiting_keys() == 0 || headers_first_live()) return;
         const std::set<Hash32> parked = deferred_.ids();
         std::set<Hash32> missing;
         for (const auto& [parent, senders] : deferred_.waiting_parents()) {
@@ -1235,7 +1245,7 @@ public:
     std::vector<Hash32> take_repended() { return std::exchange(repended_out_, {}); }
     std::vector<ParkedFrame> take_rewalk_frames() {
         std::vector<ParkedFrame> out;
-        if (poisoned_) return out;
+        if (stopped()) return out;
         for (const Hash32& d : deferred_.take_rewalks())
             if (std::optional<ParkedFrame> f = deferred_.take(*tree_, d)) out.push_back(std::move(*f));
         return out;
@@ -1243,7 +1253,7 @@ public:
     // FC_CARRIER from `peer` in reply to this node's FC_GETCARRIER (want_bodies 1) for a walked carrier: its carried
     // bodies as that peer's body set of the carrier (its references learned). False: the frame does not decode.
     bool on_body_set(std::uint64_t peer, std::span<const std::uint8_t> frame) {
-        if (poisoned_ || !check_fc_carrier(frame, cfg_.identity.chain_id, cfg_.buffers).ok()) return false;
+        if (stopped() || !check_fc_carrier(frame, cfg_.identity.chain_id, cfg_.buffers).ok()) return false;
         CarrierBodyV3 c;
         if (decode_carrier_body_v3(frame.data() + kFrameHeaderBytes, frame.size() - kFrameHeaderBytes,
                                    CarrierLimits{cfg_.buffers.receipt, cfg_.p.r_max}, c)
@@ -1271,8 +1281,8 @@ public:
     };
     WalkBind bind_walked_branch(const std::vector<Hash32>& ids) {
         WalkBind out;
-        if (poisoned_) return out;
-        for (bool progress = true; progress && !poisoned_ && !out.rx_failed;) {
+        if (stopped()) return out;
+        for (bool progress = true; progress && !stopped() && !out.rx_failed;) {
             progress = false;
             out.need_bodies.clear();
             for (const Hash32& id : ids) {
@@ -1421,7 +1431,7 @@ public:
         t.relayed = relayed;
         t.arrival = arrival;
         t.generation = generation_;
-        if (poisoned_) return t;  // the latch: nothing judged after the poison
+        if (stopped()) return t;  // the latch: nothing judged after the poison, or after a sign refused
         t.frame.assign(frame.begin(), frame.end());
         const FrameDecode fh = check_fc_carrier(frame, cfg_.identity.chain_id, cfg_.buffers);
         if (!fh.ok()) {
@@ -1445,7 +1455,7 @@ public:
             test_fail_next_complete_.reset();
             throw RandomxNotKeyed("RandomX computed no hash: the seed is not keyed (test_fail_next_complete)", seed);
         }
-        if (poisoned_) return node_internal();
+        if (stopped()) return node_internal();
         note_body_arrival(t);
         if (t.generation != generation_ && admitted(t.admit))
             t.admit = admit_frame_from(env(), t.peer, t.frame, CarrierRole::Frame);
@@ -1475,7 +1485,7 @@ public:
     // ---- FB_RECEIPTS (E8) ----
     std::vector<NodeEventResult> on_receipts(std::uint64_t peer, std::span<const std::uint8_t> frame) {
         std::vector<NodeEventResult> out;
-        if (poisoned_) {
+        if (stopped()) {
             out.push_back(node_internal());
             return out;
         }
@@ -1529,6 +1539,7 @@ public:
     PathbTemplate make_template(std::uint64_t now_ts) {
         PathbTemplate t;
         if (poisoned_) return status(t, TemplateStatus::Poisoned);
+        if (sign_refused_) return status(t, TemplateStatus::SignRefused);
         if (rests_on_claims()) return status(t, TemplateStatus::RestsOnClaims);
         if (at_first_position()) {
             // the pool's chain begins once: a template here only while the launch order counts
@@ -1699,6 +1710,7 @@ public:
     // A request frame above the frame buffer: DROP; one that does not decode:
     // refuse + 1 strike (the token is the relay node's).
     ServeResult serve_getcarrier(std::uint64_t peer, std::span<const std::uint8_t> frame, std::uint64_t now_s) {
+        if (sign_refused_) return {};
         ServeResult out;
         if (frame.size() > cfg_.buffers.frame) return token(out, FrameToken::Drop);
         GetCarrier q;
@@ -1719,6 +1731,7 @@ public:
     // n = min(max, pos(stop), what fits in one frame), chosen from stop down,
     // oldest first, first_pos the position of the first.
     ServeResult serve_getheaders(std::uint64_t peer, std::span<const std::uint8_t> frame, std::uint64_t now_s) {
+        if (sign_refused_) return {};
         ServeResult out;
         if (frame.size() > cfg_.buffers.frame) return token(out, FrameToken::Drop);
         GetHeaders q;
@@ -1747,6 +1760,7 @@ public:
     // FC_GETBUCKETS: the per-peer budget (P-41, P-42), max_bytes = the
     // requester's P-42 bytes left (P-48); serve_buckets packs while it collects.
     ServeResult serve_getbuckets(std::uint64_t peer, std::span<const std::uint8_t> frame, std::uint64_t now_s) {
+        if (sign_refused_) return {};
         ServeResult out;
         if (frame.size() > cfg_.buffers.frame) return token(out, FrameToken::Drop);
         GetBuckets q;
@@ -1881,7 +1895,7 @@ public:
         PruneReport out;
         out.root = tree_->genesis().pos;
         out.first = store_->first_record_pos();
-        if (poisoned_ || load_failed_ || attempting_) return out;
+        if (stopped() || load_failed_ || attempting_) return out;
         out.floors = prune_floors(now_s);
         out.floors_set = true;
         const std::uint64_t held_first = std::max(out.first, head_.first_pos);
@@ -1950,7 +1964,7 @@ public:
     // `stop`, with its max (the arguments are not read).
     bool request_headers(std::uint64_t peer, const Hash32& from, const Hash32& stop, std::uint16_t max,
                          std::uint64_t now_s, HeaderOwner owner = HeaderOwner::CatchUp) {
-        if (poisoned_ || header_req_.count(peer) != 0) return false;
+        if (stopped() || header_req_.count(peer) != 0) return false;
         HeaderRequest r;
         r.owner = owner;
         r.sent_s = now_s;
@@ -2045,7 +2059,7 @@ public:
                               Arrival arrival = {}) {
         HeadersOutcome out;
         clock_s_ = std::max(clock_s_, now_s);
-        if (poisoned_) {
+        if (stopped()) {
             out.kind = HeadersOutcome::Kind::NodeInternal;
             return out;
         }
@@ -2377,7 +2391,7 @@ public:
     // the peer is closed for `at`, or its window has no frame left (FIX-1).
     bool request_buckets(std::uint64_t peer, const Hash32& at, std::uint64_t bin_lo, std::uint64_t bin_hi,
                          std::uint64_t now_s) {
-        if (poisoned_) return false;
+        if (stopped()) return false;
         const std::pair<std::uint64_t, Hash32> key{peer, at};
         if (assemblies_.count(key) != 0 || closed_.count(key) != 0) return false;
         if (!window_.may_request(peer, now_s)) return false;
@@ -2397,7 +2411,7 @@ public:
     // assembly of its (peer, at); none: DROP (unsolicited, late).
     BucketsEventResult on_buckets(std::uint64_t peer, std::span<const std::uint8_t> frame, std::uint64_t now_s) {
         BucketsEventResult out;
-        if (poisoned_) {
+        if (stopped()) {
             out.action = NodeAction::NodeInternal;
             out.frame = FrameOutcome{BucketsFrameVerdict::Drop, BucketsFault::Unsolicited};
             return out;
@@ -2836,6 +2850,19 @@ private:
         NodeEventResult r;
         r.action = NodeAction::NodeInternal;
         return r;
+    }
+
+    // A store write failed, or the launch sign was refused: nothing is judged after either.
+    bool stopped() const noexcept { return poisoned_ || sign_refused_; }
+
+    // The store holds a carrier above the first position: the launch sign says so before a frame of that chain leaves
+    // the node. Once per session. Refused: the node stops (stopped); the store's batch is good, so no poison mark.
+    void sign_chain() {
+        if (signed_ || sign_refused_ || at_first_position() || store_kv() == nullptr || !io_.sign_chain) return;
+        if (io_.sign_chain())
+            signed_ = true;
+        else
+            sign_refused_ = true;
     }
 
     // A store write failed (3.3): the latch (nothing is judged after it), the
@@ -3318,6 +3345,7 @@ private:
             poison(store_->best_tip());
             return true;
         }
+        sign_chain();  // after the adoption batch, before anything of the adopted chain goes out
         written = true;
         return true;
     }
@@ -3459,7 +3487,7 @@ private:
 
     // ---- E8: one receipt body ----
     NodeEventResult on_receipt_body(std::uint64_t peer, const std::vector<std::uint8_t>& body) {
-        if (poisoned_) return node_internal();
+        if (stopped()) return node_internal();
         NodeEventResult out;
         out.admit = admit_receipt_from(env(), peer, body);
         if (out.admit.verdict == AdmitVerdict::AdmitPending) {
@@ -3532,7 +3560,7 @@ private:
         if (draining_ || settle_depth_ != 0) return;
         draining_ = true;
         try {
-            while (!release_q_.empty() && !poisoned_) {
+            while (!release_q_.empty() && !stopped()) {
                 ParkedFrame f = std::move(release_q_.front());
                 release_q_.pop_front();
                 try {
@@ -3622,6 +3650,7 @@ private:
                     }
                 }
                 if (begins) end_not_caught_up();
+                sign_chain();  // the chain's first carrier here: after its batch, before its frame goes out
                 after_best_change();
                 break;
             }
@@ -3650,7 +3679,7 @@ private:
         deferred_.purge(r.id);
         parent_asked_.erase(r.id);
         if (bodies_asked_.count(r.id) != 0) hf_placed_s_ = clock_s_;
-        if ((relayed || peer == kOwnPeer) && !rests_on_claims())
+        if ((relayed || peer == kOwnPeer) && !rests_on_claims() && !sign_refused_)
             flood(frame, peer == kOwnPeer ? std::nullopt : std::optional<std::uint64_t>(peer));
         // the carriers that waited on this one (placed by the outermost event, drain_released)
         for (ParkedFrame& f : deferred_.release(r.id, w.place.released)) release_q_.push_back(std::move(f));
@@ -4242,6 +4271,8 @@ private:
     std::uint64_t gate_now_ms_ = 0;       // the gate clock: the caller's time (ms)
     std::uint64_t gate_busy_ms_ = 0;      // ... and the node lock's busy total then (ms)
     bool poisoned_ = false;
+    bool signed_ = false;        // the launch sign written in this session (sign_chain)
+    bool sign_refused_ = false;  // ... or refused
     StoreFaults faults_;
     std::uint64_t generation_ = 0;
     std::uint64_t verify_calls_ = 0;

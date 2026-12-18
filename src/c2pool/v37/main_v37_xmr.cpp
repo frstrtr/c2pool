@@ -862,6 +862,7 @@ static const char* template_status_name(pb::TemplateStatus s) {
         case pb::TemplateStatus::Ok: return "ok";
         case pb::TemplateStatus::NoPathbPeer: return "no Path B peer (this node's chain may be behind: it waits for one)";
         case pb::TemplateStatus::WaitingForChain: return "waiting for the pool's chain";
+        case pb::TemplateStatus::SignRefused: return "the launch sign was not written: the program ends";
         case pb::TemplateStatus::CatchingUp: return "catching up (the first catch-up round, or verified headers being fetched)";
         case pb::TemplateStatus::Poisoned: return "store poisoned";
         case pb::TemplateStatus::RestsOnClaims: return "rests on claims (joiner path)";
@@ -1169,6 +1170,20 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                     store_dir.string().c_str(), moved.c_str());
     }
 
+    // ---- the launch sign: beside the store directory, one per network and pool id ----
+    // at an empty start it says "not yet", durable before the node, the relay and the listeners are there
+    pb::LaunchSignFile sign(netdir / pb::launch_sign_file_name(static_cast<std::uint8_t>(lnet), hex_of(sr.identity.pool_id)),
+                            static_cast<std::uint8_t>(lnet), hex_of(sr.identity.pool_id), store_dir);
+    const bool empty_start = lr.fault == pb::StoreFault::NoHead ||
+                             (lr.fault == pb::StoreFault::None && lr.state && lr.state->tree.best().pos == 0);
+    if (empty_start && !sign.not_yet()) {
+        std::printf("REFUSED: the launch sign %s was not written: %s; nothing was placed\n", sign.path().c_str(),
+                    sign.why().c_str());
+        backend->stop();
+        return 2;
+    }
+    if (empty_start && pf.launch && sign.sign() != pb::LaunchSign::None) std::printf("launch: %s\n", sign.line().c_str());
+
     // ---- the node's I/O ----
     std::vector<pb::TemplateTx> cur_cands;   // the serve loop's ready snapshot (read by make_template, main thread)
     pb::PathbNodeIo io;
@@ -1202,6 +1217,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     };
     io.tx_source = [&cur_cands]() { return cur_cands; };
     io.monero_synced = [nn]() { return nn->index().sync_state().synced; };
+    io.launch_sign = [&sign]() { return sign.sign(); };
+    io.sign_chain = [&sign]() { return sign.held(); };
 
     // ---- the Path B relay node (one node lock for every PathbNode call) ----
     pb::PathbRelayOptions ro;
@@ -1268,6 +1285,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         node = std::make_unique<pb::PathbNode>(nc, io, kv.get(), pb::PathbNode::LoadFailed{});
         // the joiner path
         std::printf("%s\n", pb::store_failed_lines(store_dir.string(), started, depth_floor).c_str());
+    }
+    if (node->sign_refused()) {  // the loaded store holds a chain and the sign could not say so: nothing has started
+        std::printf("%s\n", pb::launch_sign_refused_line(sign).c_str());
+        backend->stop();
+        return 2;
     }
     relay->attach(*node);
     {
@@ -1640,6 +1662,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         std::string cum_work;
         pb::PathbNode::HoldState hold{};
         bool poisoned = false;
+        bool sign_refused = false;
         bool rests_on_claims = false;
         std::size_t pending = 0;
         std::size_t deferred = 0;
@@ -1669,6 +1692,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             v.cum_work = u128_dec(b.cum_work.lo, b.cum_work.hi);
             v.hold = n.hold_state();
             v.poisoned = n.poisoned();
+            v.sign_refused = n.sign_refused();
             v.rests_on_claims = n.rests_on_claims();
             v.pending = n.pending().size();
             v.deferred = n.deferred().size();
@@ -1700,6 +1724,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     };
 
     AltBytes alt_bytes;
+    bool sign_refused = false;  // the loop ended by a launch sign that was not written, not by a stop signal
     while (!g_stop.load()) {
         const std::uint64_t now = mono_s();
         apply_alt_bytes(cfg, rows, nn->index(), alt_bytes, "follower");
@@ -1747,6 +1772,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
 
         // 2. the best tip and hold()
         const NodeView nv = node_view(now);
+        if (nv.sign_refused) {  // the store holds a carrier and the launch sign could not say so: the program ends
+            std::printf("%s\n", pb::launch_sign_refused_line(sign).c_str());
+            sign_refused = true;
+            break;
+        }
         const bool best_moved = !have_state || nv.best != last_best;
 
         // the --mine hit path (the drain of step 3 and step 5): a Monero block to the exact gate, a share or a block to
@@ -2309,7 +2339,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     for (const std::string& l : listener.drain_log()) std::printf("  [stratum] %s\n", l.c_str());
     backend->stop();
     std::printf("c2pool-v37-xmr: stopped\n");
-    return 0;
+    return sign_refused ? 2 : 0;
 }
 
 // ---------------------------------------------------------------------------
