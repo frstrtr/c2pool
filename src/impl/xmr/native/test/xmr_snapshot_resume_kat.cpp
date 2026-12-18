@@ -115,6 +115,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -1249,9 +1250,14 @@ struct ModelSys {
     std::size_t              write_max = 0;        // the most bytes one write takes (0: all it is given)
     std::string              fail;                 // the call that fails, by name
     std::size_t              fail_at   = kNever;   // the call that fails, by index
+    std::size_t              fail_dir  = kNever;   // the sync of the directory that fails, counted on its own
+    std::size_t              dirs      = 0;        // the syncs of the directory asked for so far
+    int                      fail_err  = EIO;      // what a failing call answers
     Names                    now, disk;            // the names as the system has them, and as of the last directory sync
     std::vector<Op>          since;                // what happened to them since that sync
     std::map<int, FileP>     open;
+    std::size_t              looks_again = 0;      // files looked at once more because they could not be read
+    std::function<void()>    meanwhile;            // what happens between the two looks
     rt::SyncedFileSys        real;
 
     // A file that was on the disk before the writer began.
@@ -1275,7 +1281,7 @@ struct ModelSys {
     }
 
     int open_trunc(const std::string& path, int& err) {
-        if (step("open")) { err = EIO; return -1; }
+        if (step("open")) { err = fail_err; return -1; }
         const int fd = real.open_trunc(path, err);
         if (fd < 0) return fd;
         FileP& f = now[path];
@@ -1289,7 +1295,7 @@ struct ModelSys {
         return fd;
     }
     std::ptrdiff_t write_some(int fd, const unsigned char* p, std::size_t n, int& err) {
-        if (step("write")) { err = EIO; return -1; }
+        if (step("write")) { err = fail_err; return -1; }
         const std::ptrdiff_t w = real.write_some(fd, p, write_max == 0 ? n : std::min(n, write_max), err);
         if (w > 0) {
             File& f = *open[fd];
@@ -1299,7 +1305,7 @@ struct ModelSys {
         return w;
     }
     int sync(int fd) {   // the model's own: no disk is waited for here
-        if (step("sync")) return EIO;
+        if (step("sync")) return fail_err;
         open[fd]->synced = true;
         return 0;
     }
@@ -1307,10 +1313,10 @@ struct ModelSys {
         const bool bad = step("close");
         const int  e   = real.close(fd);
         open.erase(fd);
-        return bad ? EIO : e;
+        return bad ? fail_err : e;
     }
     int rename_over(const std::string& from, const std::string& to) {
-        if (step("rename")) return EIO;
+        if (step("rename")) return fail_err;
         const int e = real.rename_over(from, to);
         if (e != 0) return e;
         const FileP f = now[from];
@@ -1320,15 +1326,21 @@ struct ModelSys {
         return 0;
     }
     int sync_dir(const std::string&) {
-        if (step("dir")) return EIO;
+        const bool bad = step("dir");
+        if (dirs++ == fail_dir || bad) return fail_err;
         disk = now;
         since.clear();
         return 0;
     }
-    void remove(const std::string& path) {   // only after a failed call
+    void remove(const std::string& path) {
+        if (step("remove")) return;
         real.remove(path);
         now.erase(path);
         since.push_back(Op{path, "", nullptr});
+    }
+    void look_again(const std::string&) {   // no call to the system: not a step
+        ++looks_again;
+        if (meanwhile) meanwhile();
     }
 
     // Lays out every state a power cut may leave at this point, the names that begin with `from` under `to`, and asks
@@ -1393,13 +1405,26 @@ void test_one_file_is_whole() {
             ModelSys sys;
             sys.had(path, was);
             sys.fail = c.call;
-            std::string why;
-            const bool  ok = rt::write_snapshot_file(path, is, why, sys);
-            kat::checkf(!ok && why.find(c.says) == 0, "file: a failed '%s' is an error that names it (%s)", c.call, why.c_str());
+            std::string why, unsynced;
+            const bool  ok = rt::write_snapshot_file(path, is, why, sys, &unsynced);
+            kat::checkf(ok == c.in_place && (ok ? unsynced : why).find(c.says) == 0 && (ok ? why : unsynced).empty(),
+                        "file: a failed '%s' %s (%s)", c.call,
+                        c.in_place ? "does not end the write, and what is missing is said" : "is an error that names it",
+                        (ok ? unsynced : why).c_str());
             kat::checkf(read_file(path) == (c.in_place ? is : was) && !fs::exists(tmp),
                         "file: after a failed '%s' the file is the %s one and no temporary is left", c.call,
                         c.in_place ? "new" : "old");
         }
+    }
+    {   // a directory whose sync fails once is asked again
+        ModelSys sys;
+        sys.had(path, was);
+        sys.fail_dir = 0;
+        std::string why, unsynced;
+        const bool  ok = rt::write_snapshot_file(path, is, why, sys, &unsynced);
+        kat::checkf(ok && unsynced.empty() && sys.dirs == 2 && sys.since.empty(),
+                    "file: one failed sync of the directory is made good by the next, nothing is missing (%s)",
+                    unsynced.c_str());
     }
     {   // a cut before every call
         std::size_t points = 0;
@@ -1472,7 +1497,7 @@ std::size_t pair_at(const std::string& path, const std::vector<PairBytes>& all) 
     if (!rt::read_snapshot_file(path, file, why)) return 0;
     if (!rt::decode_snapshot_envelope(file, regtest_genesis_key(), image, why)) return 0;
     const rt::SnapshotOverlay at = rt::snapshot_overlay_of(path, rt::snapshot_image_digest(image));
-    if (at == rt::SnapshotOverlay::None) return 0;
+    if (at != rt::SnapshotOverlay::InPlace && at != rt::SnapshotOverlay::Waiting) return 0;
     const std::vector<std::uint8_t> overlay = read_file(
         at == rt::SnapshotOverlay::InPlace ? rt::snapshot_overlay_path(path) : rt::snapshot_overlay_next_path(path));
     for (std::size_t i = 0; i < all.size(); ++i)
@@ -1481,10 +1506,18 @@ std::size_t pair_at(const std::string& path, const std::vector<PairBytes>& all) 
 }
 
 // A save as the node makes one: first what an earlier save left open, then the pair. true: all of it was done.
-bool save_pair(const std::string& path, const PairBytes& p, ModelSys& sys, std::string& why) {
+// `unsynced` and `unread` as the node keeps them.
+bool save_pair(const std::string& path, const PairBytes& p, ModelSys& sys, std::string& why, std::string& unsynced,
+               bool& unread) {
     bool finished = false;
-    return rt::settle_snapshot_pair(path, regtest_genesis_key(), finished, why, sys)
-           && rt::write_snapshot_pair(path, p.overlay, p.envelope, why, sys) == rt::SnapshotPairSave::Done;
+    return rt::settle_snapshot_pair(path, regtest_genesis_key(), finished, unread, why, unsynced, sys)
+           && rt::write_snapshot_pair(path, regtest_genesis_key(), p.overlay, p.envelope, why, unsynced, sys)
+                      == rt::SnapshotPairSave::Done;
+}
+bool save_pair(const std::string& path, const PairBytes& p, ModelSys& sys, std::string& why) {
+    std::string unsynced;
+    bool        unread = false;
+    return save_pair(path, p, sys, why, unsynced, unread);
 }
 
 void forget(const std::string& path) {   // every name a save of `path` uses
@@ -1571,22 +1604,243 @@ void test_the_pair_at_every_cut() {
         kat::checkf(through && next, "pair: and the next save goes through and leaves its own pair, nothing waiting (%s)",
                     at.c_str());
     }
+    const auto lay_the_first = [&](ModelSys& sys) {
+        forget(path);
+        sys.had(path, all[0].envelope);
+        sys.had(rt::snapshot_overlay_path(path), all[0].overlay);
+    };
     {   // a last step that cannot be made: the save writes nothing over the only overlay the image has
-        for (const char* call : {"dir", "rename"}) {
-            forget(path);
-            ModelSys sys;
-            sys.had(path, all[1].envelope);
-            sys.had(rt::snapshot_overlay_path(path), all[0].overlay);
-            sys.had(rt::snapshot_overlay_next_path(path), all[1].overlay);
-            sys.fail = call;
-            std::string why;
-            const bool  saved   = save_pair(path, all[2], sys, why);
-            const bool  no_open = std::count(sys.calls.begin(), sys.calls.end(), std::string("open")) == 0;
-            kat::checkf(!saved && no_open && pair_at(path, all) == 2 && !why.empty(),
-                        "pair: while the last step cannot be made (%s fails) a save writes nothing and says so (%s)", call,
-                        why.c_str());
-        }
+        forget(path);
+        ModelSys sys;
+        sys.had(path, all[1].envelope);
+        sys.had(rt::snapshot_overlay_path(path), all[0].overlay);
+        sys.had(rt::snapshot_overlay_next_path(path), all[1].overlay);
+        sys.fail = "rename";
+        std::string why;
+        const bool  saved   = save_pair(path, all[2], sys, why);
+        const bool  no_open = std::count(sys.calls.begin(), sys.calls.end(), std::string("open")) == 0;
+        kat::checkf(!saved && no_open && pair_at(path, all) == 2 && !why.empty(),
+                    "pair: while the last step cannot be made a save writes nothing and says so (%s)", why.c_str());
     }
+    {   // A directory whose sync fails ONCE, at any of them, and then a cut before any call: the rule above holds. The
+        // failure is in the two saves of one process, or in the save of the next one after a cut of the first.
+        bool        kill = true, power = true;
+        std::size_t states = 0, syncs = 0;   // the syncs that failed in turn
+        std::string at;
+        for (const bool in_first : {true, false}) {
+            bool met = true;
+            for (std::size_t d = 0; met && kill && power; ++d) {
+                met = false;
+                bool through = false;
+                for (std::size_t k = 0; !through && kill && power; ++k) {
+                    bool through2 = false;
+                    for (std::size_t j = 0; !through2 && kill && power; ++j) {
+                        ModelSys sys;
+                        lay_the_first(sys);
+                        std::size_t least = 1;
+                        std::string why;
+                        if (in_first) sys.fail_dir = d;
+                        sys.cut_at = k;
+                        try {
+                            if (save_pair(path, all[1], sys, why)) least = 2;
+                            if (save_pair(path, all[2], sys, why)) least = 3;
+                            through = true;
+                        } catch (const CutHere&) {
+                        }
+                        through2 = in_first;
+                        if (!in_first) {
+                            sys.fail_dir = sys.dirs + d;
+                            sys.cut_at   = sys.calls.size() + j;
+                            try {
+                                if (save_pair(path, all[3], sys, why)) least = 4;
+                                through2 = true;
+                            } catch (const CutHere&) {
+                            }
+                        }
+                        met = met || sys.dirs > sys.fail_dir;
+                        const auto good = [&](const std::string& p) { return pair_at(p, all) >= least; };
+                        kill  = good(path);
+                        power = sys.every_power_cut(path, cut, [&] { return good(cut); });
+                        ++states;
+                        if (!kill || !power)
+                            at = "sync " + std::to_string(d) + (in_first ? " of the first" : " of the next")
+                                 + " process, k=" + std::to_string(k) + " j=" + std::to_string(j)
+                                 + (kill ? ", power cut" : ", kill") + " after: " + joined(sys.calls);
+                    }
+                }
+                if (met) ++syncs;
+            }
+        }
+        kat::checkf(syncs > 1 && kill && power,
+                    "pair: a directory whose sync fails once keeps one whole pair at every kill and power cut "
+                    "(%llu syncs, %llu states) %s", (unsigned long long)syncs, (unsigned long long)states, at.c_str());
+    }
+    {   // A directory whose sync fails EVERY time: the saves go through, and a kill before any call leaves a whole pair,
+        // from which the next process's save goes through too.
+        bool        kill = true, next = true, through = false;
+        std::size_t k = 0;
+        std::string unsynced, at;
+        for (; !through && kill && next; ++k) {
+            ModelSys sys;
+            lay_the_first(sys);
+            sys.fail   = "dir";
+            sys.cut_at = k;
+            std::size_t least = 1;
+            std::string why;
+            bool        unread = false;
+            try {
+                if (save_pair(path, all[1], sys, why, unsynced, unread)) least = 2;
+                if (save_pair(path, all[2], sys, why, unsynced, unread)) least = 3;
+                through = true;
+            } catch (const CutHere&) {
+            }
+            kill       = pair_at(path, all) >= least && (!through || least == 3);
+            sys.cut_at = ModelSys::kNever;
+            next       = save_pair(path, all[3], sys, why) && pair_at(path, all) == 4
+                   && !std::filesystem::exists(rt::snapshot_overlay_next_path(path));
+            if (!kill || !next) at = "k=" + std::to_string(k) + " " + why + " after: " + joined(sys.calls);
+        }
+        kat::checkf(through && kill, "pair: a directory whose sync fails every time gets its saves, whole after a kill "
+                    "before any call (%llu points) %s", (unsigned long long)k, at.c_str());
+        kat::checkf(through && next, "pair: and the next process's save goes through there too, nothing waiting (%s)",
+                    at.c_str());
+        rt::SnapshotUnsyncedLine said;
+        const std::string        nothing = said.once(""), line = said.once(unsynced), again = said.once(unsynced);
+        kat::checkf(nothing.empty() && again.empty() && line.find("cannot sync the directory of " + path) != std::string::npos
+                            && line.find("a power cut may cost the snapshot") != std::string::npos,
+                    "pair: the log's line says once what is missing (%s)", line.c_str());
+    }
+    {   // The room. A new image that finds none leaves the old pair, says what a save needs, and its overlay gives its
+        // room back, unless that overlay is the only one the image on the disk has.
+        for (const bool same_image : {false, true}) {
+            std::size_t second_write = 0;
+            for (const bool full : {false, true}) {
+                forget(path);
+                ModelSys sys;
+                sys.had(path, all[same_image ? 1 : 0].envelope);
+                sys.had(rt::snapshot_overlay_path(path), all[0].overlay);
+                if (full) {
+                    sys.fail_at  = second_write;
+                    sys.fail_err = ENOSPC;
+                }
+                std::string why;
+                const bool  saved = save_pair(path, all[1], sys, why);
+                if (!full) {   // where the image's write stands in a save
+                    const auto first = std::find(sys.calls.begin(), sys.calls.end(), std::string("write"));
+                    const auto image = first == sys.calls.end() ? first
+                                                                : std::find(first + 1, sys.calls.end(), std::string("write"));
+                    second_write     = static_cast<std::size_t>(image - sys.calls.begin());
+                    continue;
+                }
+                kat::checkf(!saved && why.find("short write on " + path) == 0
+                                    && why.find("room for a second image and a second overlay") != std::string::npos,
+                            "room: a save with no room for the new image says what it needs (%s)", why.c_str());
+                kat::checkf(pair_at(path, all) == (same_image ? 2u : 1u)
+                                    && std::filesystem::exists(rt::snapshot_overlay_next_path(path)) == same_image,
+                            "room: a whole pair is left, and the new overlay %s",
+                            same_image ? "stays: it is the only one of the image on the disk" : "gives its room back");
+            }
+        }
+        ModelSys sys;   // an overlay left by a save that was cut before its switch
+        lay_the_first(sys);
+        sys.had(rt::snapshot_overlay_next_path(path), all[1].overlay);
+        sys.fail = "open";
+        std::string why;
+        const bool  saved = save_pair(path, all[2], sys, why);
+        kat::checkf(!saved && pair_at(path, all) == 1 && !std::filesystem::exists(rt::snapshot_overlay_next_path(path)),
+                    "room: an overlay that belongs to no image is taken away before a new one is written (%s)", why.c_str());
+    }
+#if !defined(_WIN32)
+    const std::string in_place = rt::snapshot_overlay_path(path), waits = rt::snapshot_overlay_next_path(path);
+    const auto shut = [](const std::string& name) {   // a name that cannot be read now: a link to itself
+        std::error_code ec;
+        std::filesystem::create_symlink(name, name, ec);
+        return !ec;
+    };
+    const auto is = [](const std::string& name, std::filesystem::file_type t) {   // the name itself, no link followed
+        std::error_code ec;
+        return std::filesystem::symlink_status(name, ec).type() == t;
+    };
+    constexpr auto kLink = std::filesystem::file_type::symlink, kNothing = std::filesystem::file_type::not_found;
+    for (const bool image : {true, false}) {   // The image cannot be read now, or neither of the two overlays can: one
+        // save writes nothing, the next one goes on.
+        forget(path);
+        ModelSys sys;
+        bool     laid = true;
+        if (image) {
+            laid = shut(path);
+            sys.had(in_place, all[0].overlay);
+            sys.had(waits, all[1].overlay);
+        } else {
+            sys.had(path, all[1].envelope);
+            laid = shut(in_place) && shut(waits);
+        }
+        const bool  may_be = laid && rt::snapshot_pair_on_disk(path, regtest_genesis_key());
+        std::string why, unsynced;
+        bool        unread  = false;
+        const bool  first   = save_pair(path, all[2], sys, why, unsynced, unread);
+        const bool  no_open = std::count(sys.calls.begin(), sys.calls.end(), std::string("open")) == 0;
+        kat::checkf(may_be && !first && no_open && unread && is(image ? path : waits, kLink)
+                            && why.find("may be the only overlay of the image") != std::string::npos,
+                    "unread: while the %s cannot be read a save writes nothing over it and says so (%s)",
+                    image ? "image" : "two overlays", why.c_str());
+        const bool second = save_pair(path, all[2], sys, why, unsynced, unread);
+        kat::checkf(second && pair_at(path, all) == 3 && is(waits, kNothing),
+                    "unread: what cannot be read at the next save either is written anew (%s)", why.c_str());
+    }
+    for (const bool image : {true, false}) {   // The same, but the second look, made at once, can read them: that save is
+        // made, after the last step that waited.
+        forget(path);
+        ModelSys sys;
+        bool     laid = true;
+        if (image) {
+            laid = shut(path);
+            sys.had(in_place, all[0].overlay);
+            sys.had(waits, all[1].overlay);
+        } else {
+            sys.had(path, all[1].envelope);
+            laid = shut(in_place) && shut(waits);
+        }
+        sys.meanwhile = [&] {
+            if (image) {
+                std::remove(path.c_str());
+                sys.had(path, all[1].envelope);
+                return;
+            }
+            std::remove(in_place.c_str());
+            std::remove(waits.c_str());
+            sys.had(in_place, all[0].overlay);
+            sys.had(waits, all[1].overlay);
+        };
+        std::string why, unsynced;
+        bool        finished = false, unread = false;
+        const bool  settled  = rt::settle_snapshot_pair(path, regtest_genesis_key(), finished, unread, why, unsynced, sys);
+        kat::checkf(laid && settled && finished && !unread && sys.looks_again == 1 && pair_at(path, all) == 2
+                            && is(waits, kNothing),
+                    "unread: one failed read of the %s costs no save: the second look is made at once (%s)",
+                    image ? "image" : "two overlays", why.c_str());
+    }
+    for (const bool waiting : {true, false}) {   // One overlay cannot be read now and the other was read and is not the
+        // image's. The one that waits is then finished, never taken away; the one in place stays and the other one goes.
+        forget(path);
+        ModelSys sys;
+        sys.had(path, all[1].envelope);
+        sys.had(waiting ? in_place : waits, all[0].overlay);
+        const bool  laid = shut(waiting ? waits : in_place);
+        std::string why, unsynced;
+        bool        finished = false, unread = false;
+        const bool  settled  = rt::settle_snapshot_pair(path, regtest_genesis_key(), finished, unread, why, unsynced, sys);
+        kat::checkf(laid && settled && finished == waiting && !unread && is(in_place, kLink) && is(waits, kNothing),
+                    "unread: an overlay that cannot be read %s (%s)",
+                    waiting ? "and waits is finished when the one in place is not the image's, and is not taken away"
+                            : "and is in place stays, and the one that waits and is not the image's goes",
+                    why.c_str());
+        const bool saved = rt::write_snapshot_pair(path, regtest_genesis_key(), all[2].overlay, all[2].envelope, why,
+                                                   unsynced, sys) == rt::SnapshotPairSave::Done;
+        kat::checkf(settled && saved && pair_at(path, all) == 3 && is(waits, kNothing),
+                    "unread: and that save is not refused (%s)", why.c_str());
+    }
+#endif
     forget(path);
     forget(cut);
 }
@@ -1723,6 +1977,35 @@ void test_node_pair_on_the_disk() {
                         st.last_failure.c_str());
     }
     forget(path);
+    {   // (6) a directory that can be written and not read, so its sync fails every time: the saves go on and the log
+        // says once what is missing. A user who reads every directory syncs this one: then nothing is said.
+        const std::string dir = "snapres_kat_shut", in = dir + "/node.snap";
+        std::error_code   ec;
+        fs::remove_all(dir, ec);
+        fs::create_directory(dir, ec);
+        const bool     laid = write_pair(in, src, image);
+        rt::NativeNode node(node_cfg(in));
+        std::string    start_why;
+        const bool     started = node.start(start_why);
+        fs::permissions(dir, fs::perms::owner_write | fs::perms::owner_exec, ec);
+        std::error_code                  shut;
+        const fs::directory_iterator     look(dir, shut);
+        const bool first = node.save_snapshot_now("in a shut directory"), second = node.save_snapshot_now("and once more");
+        node.stop();
+        fs::permissions(dir, fs::perms::owner_all, ec);
+        std::size_t said = 0;
+        for (const std::string& l : node.take_log())
+            if (l.find("a power cut may cost the snapshot") != std::string::npos) ++said;
+        const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+        kat::checkf(laid && started && first && second && st.ok == 3 && st.failed == 0 && said == (shut ? 1u : 0u),
+                    "nodepair: a directory that cannot be synced gets its saves, and the log says so once (ok %llu, failed "
+                    "%llu, said %llu; %s)", (unsigned long long)st.ok, (unsigned long long)st.failed,
+                    (unsigned long long)said, shut ? "shut" : "this user reads every directory");
+        rt::NativeNode again(node_cfg(in));
+        kat::check(again.start(start_why) && resumed(again.take_log()), "nodepair: what they left there resumes");
+        again.stop();
+        fs::remove_all(dir, ec);
+    }
 }
 
 int main() {

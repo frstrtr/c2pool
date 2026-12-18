@@ -2019,16 +2019,26 @@ private:
     // cannot be made, this start takes the overlay where it is and the next save makes it. An image that has no
     // overlay: the own name, and the load says what is wrong there.
     std::string overlay_of_image_(const Hash& digest) {
-        if (snapshot_overlay_of(cfg_.snapshot_path, digest) != SnapshotOverlay::Waiting) return overlay_path_();
+        const SnapshotOverlay at = snapshot_overlay_of(cfg_.snapshot_path, digest);
+        snap_unread_ = at == SnapshotOverlay::Unread;
+        if (at != SnapshotOverlay::Waiting) return overlay_path_();
         const std::string next = snapshot_overlay_next_path(cfg_.snapshot_path);
         SyncedFileSys sys;
-        std::string why;
-        if (finish_snapshot_pair(cfg_.snapshot_path, why, sys)) {
+        std::string why, unsynced;
+        const bool finished = finish_snapshot_pair(cfg_.snapshot_path, why, unsynced, sys);
+        note_unsynced_(unsynced);
+        if (finished) {
             note_("[snapshot] finished the last step of an earlier save: " + next + " is now " + overlay_path_());
             return overlay_path_();
         }
         note_("[snapshot] " + why + "; this start takes the overlay where it is, the next save makes that step");
-        return snapshot_overlay_of(cfg_.snapshot_path, digest) == SnapshotOverlay::Waiting ? next : overlay_path_();
+        return next;
+    }
+
+    // A directory that cannot be synced: the log says it once. On the start's thread before snap_loop_ runs, then there.
+    void note_unsynced_(const std::string& unsynced) {
+        const std::string line = snap_unsynced_.once(unsynced);
+        if (!line.empty()) note_(line);
     }
 
     void load_snapshot_() {
@@ -2047,6 +2057,7 @@ private:
             return;
         }
         if (!read_snapshot_file(cfg_.snapshot_path, file, why)) {
+            snap_unread_ = snapshot_image_unread(cfg_.snapshot_path);
             note_("[snapshot] no resume (" + why + "); starting from the "
                 + (cfg_.boot == BootMode::Anchor ? "confirmed anchor" : "genesis"));
             return;
@@ -2090,7 +2101,11 @@ private:
         {
             SyncedFileSys sys;
             bool finished = false;
-            if (!settle_snapshot_pair(cfg_.snapshot_path, snapshot_key_(), finished, why, sys)) {
+            std::string unsynced;
+            const bool settled = settle_snapshot_pair(cfg_.snapshot_path, snapshot_key_(), finished, snap_unread_, why,
+                                                      unsynced, sys);
+            note_unsynced_(unsynced);
+            if (!settled) {
                 snap_log_(false, std::string("[snapshot] not written (") + occasion + "): " + why
                     + "; what is on the disk is kept");
                 return;
@@ -2117,7 +2132,11 @@ private:
         }
         const std::vector<std::uint8_t> file =
             encode_snapshot_envelope(snapshot_key_(), image);
-        if (!write_snapshot_file(cfg_.snapshot_path, file, why)) {
+        SyncedFileSys sys;
+        std::string unsynced;
+        const bool in_place = write_snapshot_file(cfg_.snapshot_path, file, why, sys, &unsynced);
+        note_unsynced_(unsynced);
+        if (!in_place) {
             snap_log_(false, std::string("[snapshot] WRITE FAILED (") + occasion + "): " + why);
             return;
         }
@@ -2137,17 +2156,23 @@ private:
         std::vector<std::uint8_t> image, ovl;
         bool ok = false;
         std::uint64_t idx_h = 0, set_h = 0;
+        // The capture is the save's largest allocation and runs on the loop that connects blocks: what it throws is
+        // caught there and ends this save.
         verify_loop_.call([&] {
-            const auto t = index_.tip();
-            if (!t) { why = "the index has no tip"; return; }
-            idx_h = t->height;
-            set_h = outputs_.tip_height();
-            if (!index_.save_snapshot(image, why)) return;
-            if (t->height != set_h || t->id != outputs_.tip_id()) {
-                why = "output-set overlay tip does not match the index tip";
-                return;
+            try {
+                const auto t = index_.tip();
+                if (!t) { why = "the index has no tip"; return; }
+                idx_h = t->height;
+                set_h = outputs_.tip_height();
+                if (!index_.save_snapshot(image, why)) return;
+                if (t->height != set_h || t->id != outputs_.tip_id()) {
+                    why = "output-set overlay tip does not match the index tip";
+                    return;
+                }
+                ok = outputs_.serialize_overlay(ovl, why);
+            } catch (const std::exception& e) {
+                why = e.what();
             }
-            ok = outputs_.serialize_overlay(ovl, why);
         });
         if (!ok) {
             if (outputs_.has_anchor_snapshot())
@@ -2164,7 +2189,10 @@ private:
         const std::vector<std::uint8_t> file =
             encode_snapshot_envelope(snapshot_key_(), image);
         SyncedFileSys sys;
-        const SnapshotPairSave saved = write_snapshot_pair(cfg_.snapshot_path, ofile, file, why, sys);
+        std::string unsynced;
+        const SnapshotPairSave saved = write_snapshot_pair(cfg_.snapshot_path, snapshot_key_(), ofile, file, why, unsynced,
+                                                           sys);
+        note_unsynced_(unsynced);
         if (saved == SnapshotPairSave::Failed) {
             snap_log_(false, std::string("[snapshot] WRITE FAILED (") + occasion + "): " + why);
             return true;
@@ -2247,6 +2275,7 @@ private:
         std::vector<std::uint8_t> file, image;
         std::string why;
         if (!read_snapshot_file(cfg_.snapshot_path, file, why)) {
+            snap_unread_ = snapshot_image_unread(cfg_.snapshot_path);
             note_("[snapshot] no resume (" + why + ")" + fallback);
             return;
         }
@@ -2474,6 +2503,8 @@ private:
     std::uint64_t                     chain_events_seen_ = 0;
     std::uint64_t                     snap_ok_ = 0, snap_failed_ = 0;   // COLD-BOOT-2: snapshot saves (rec_mu_)
     std::uint64_t                     snap_off_loop_ = 0;               // saves run off the snapshot's loop (rec_mu_)
+    bool                              snap_unread_ = false;             // the last look at the pair could not read it
+    SnapshotUnsyncedLine              snap_unsynced_;                   // (both: the start, then the snapshot's loop)
     // COLD-BOOT-3: event-queue overflow / backpressure evidence (rec_mu_; the
     // atomic mirrors the queue size for the index's download hold).
     std::atomic<std::size_t>          chain_events_n_{0};

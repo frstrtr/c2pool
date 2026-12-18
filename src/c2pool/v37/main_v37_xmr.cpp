@@ -641,13 +641,15 @@ static int run_follow_only(XmrNodeConfig& cfg, const PathbFlags& pf) {
     };
     io.now_s = now_s;
     AltBytes alt_bytes;
+    pb::RowsSaver rows_saver([&rows](std::string& w) { return rows.save(w); }, [](const std::string& w) {
+        std::printf("follow-only: row weights %s\n", w.c_str());
+    });
     io.idle = [&]() {
         for (const std::string& l : nn->take_log()) std::printf("  node: %s\n", l.c_str());
         apply_alt_bytes(cfg, rows, nn->index(), alt_bytes, "follow-only");
         if (now_s() >= last_save_s + 60) {
             last_save_s = now_s();
-            std::string w;
-            if (!rows.save(w)) std::printf("follow-only: row weights save FAILED: %s\n", w.c_str());
+            rows_saver.ask();
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(std::min<std::uint32_t>(cfg.poll_ms, 1000)));
     };
@@ -659,8 +661,7 @@ static int run_follow_only(XmrNodeConfig& cfg, const PathbFlags& pf) {
     std::signal(SIGINT, on_sigint);
     std::signal(SIGTERM, on_sigint);
     const pb::FollowOnlyState st = pb::serve_follow_only(io, fo);
-    std::string w;
-    if (!rows.save(w)) std::printf("follow-only: row weights save FAILED: %s\n", w.c_str());
+    rows_saver.last();
     std::printf("follow-only: stopped (passes=%llu records=%llu none=%llu compares=%llu)\n",
                 static_cast<unsigned long long>(st.passes), static_cast<unsigned long long>(st.records),
                 static_cast<unsigned long long>(st.nones), static_cast<unsigned long long>(st.compares));
@@ -1556,6 +1557,10 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     const std::uint64_t refresh_every_s = std::max<std::uint64_t>(cfg.native_backlog_refresh_s, 1);
     const std::uint64_t prune_every_s = 60;
     const std::uint64_t save_every_s = 60;
+    // the follower rows' periodic save, off this thread; declared after the rows and the native node, so it ends first
+    pb::RowsSaver rows_saver([&rows](std::string& w) { return rows.save(w); }, [](const std::string& w) {
+        std::printf("follower: row weights %s\n", w.c_str());
+    });
     LaneSuspendState lane_state;
     bool have_state = false;
     pb::Hash32 last_best{};
@@ -1938,8 +1943,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         std::fflush(stdout);  // the pass's log lines
         if (now >= last_save_s + save_every_s) {
             last_save_s = now;
-            std::string w;
-            if (!rows.save(w)) std::printf("follower: row weights save FAILED: %s\n", w.c_str());
+            rows_saver.ask();
         }
         const std::optional<pb::PathbTemplate> cur = jobs.current();
         if (cfg.status_every_s != 0 && now >= last_status_s + cfg.status_every_s) {
@@ -2235,8 +2239,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     sops.stop_keyer = [&] { rxio.keyer->stop(); };
     sops.stop_relay = [&] { relay->stop(); };
     sops.save = [&] {
-        std::string w;
-        if (!rows.save(w)) std::printf("follower: row weights save FAILED: %s\n", w.c_str());
+        rows_saver.last();  // after a running save; before the native node goes, whose index a save reads
         for (const std::string& l : listener.drain_log()) std::printf("  [stratum] %s\n", l.c_str());
     };
     sops.p2p_first = p2p_first;

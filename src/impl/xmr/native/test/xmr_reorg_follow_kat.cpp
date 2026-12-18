@@ -63,6 +63,10 @@
 //                   below its resume point.
 //   I  KEPT CAP -- the kept file's rows bounded by (k_alt + 1) +
 //                   alt_max_blocks: at the cap it loads, one above is refused.
+//   L  ROWS SAVER -- the rows' periodic save on its own thread: who asks does
+//                   not wait, no two saves meet, what comes while one runs is in
+//                   the next, a failed one is said and tried again, the stop's
+//                   holds every row.
 //   D  BOUNDS    -- the relaxation buys no new powers. Deeper than
 //                   max_reorg_depth is refused and journaled; equal work
 //                   against our own block is KEPT (D-14) and the rival is held
@@ -77,6 +81,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <filesystem>
@@ -86,6 +92,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1214,6 +1221,19 @@ static void test_alt_rows_restart() {
         for (const std::string& f : files) left = left || fs::exists(f + ".tmp");
         checkf(saved && !left && bytes_of(table) != before[1],
                "rowsfiles: the next save writes the three files, no temporary is left (%s)", why.c_str());
+        // a directory that can be written and not read cannot be synced: the files are in their places and the save says
+        // what is missing. A user who reads every directory syncs this one: then there is nothing to say.
+        std::error_code ec, shut;
+        const OfferResult r14 = g.idx->offer_block(nullptr, Rig::block_for(r13.id, 14, agc_at(*g.idx, 13), 0, 0), true);
+        before[1] = bytes_of(table);
+        fs::permissions(dir, fs::perms::owner_write | fs::perms::owner_exec, ec);
+        const fs::directory_iterator look(dir, shut);
+        const bool placed = rows.save(why);
+        fs::permissions(dir, fs::perms::owner_all, ec);
+        checkf(r14.outcome == OfferOutcome::Connected && placed && bytes_of(table) != before[1] &&
+                       (shut ? why.find("cannot sync the directory of ") == 0 : why.empty()),
+               "rowsfiles: a save whose directory cannot be synced is in its place and says what is missing (%s; %s)",
+               why.c_str(), shut ? "shut" : "this user reads every directory");
     }
     fs::remove_all(dir);
 }
@@ -1507,6 +1527,200 @@ static void test_kept_cap() {
     fs::remove_all(dir);
 }
 
+// Until `done` holds, looked at 300 times 10 ms apart at the most (the bound of the stratum KAT's waits); its last answer.
+template <class Done>
+static bool comes_true(Done done) {
+    for (int i = 0; i < 300; ++i) {
+        if (done()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return done();
+}
+
+// L. THE ROWS' SAVE OFF THE SERVING PASS (RowsSaver). The rig's save is the rows' own; the first one is then held, as by
+// a disk, until `go`. No leg can hang when its rule is broken: a save made on the asking thread is never held, and every
+// wait ends by itself.
+static void test_rows_saver() {
+    namespace fs = std::filesystem;
+    namespace pbn = c2pool::xmr::pathb;
+    const fs::path dir = fs::temp_directory_path() / ("xmr_reorg_follow_kat_saver_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string table = (dir / "row_weights").string();
+    const auto on_disk = [&](const Hash& id) {
+        pbn::PathbFollowerRows r(table);
+        std::string why;
+        return r.load(why) && r.weights(id).has_value();
+    };
+    Rig g(12);
+    pbn::PathbFollowerRows rows(table);
+    rows.bind(g.idx);
+    g.idx->subscribe_rows([&rows](const ConsensusState& st, const ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); });
+    const auto connect = [&](std::uint64_t h) -> Hash {   // one main block more: its row is recorded
+        const OfferResult r = g.idx->offer_block(nullptr, Rig::block_for(g.main_ids.back(), h, agc_at(*g.idx, h - 1), 0, 0), true);
+        checkf(r.outcome == OfferOutcome::Connected && rows.weights(r.id).has_value(),
+               "saver: the main block at %llu connected, its row recorded", static_cast<unsigned long long>(h));
+        g.main_ids.push_back(r.id);
+        return r.id;
+    };
+
+    const std::thread::id asker = std::this_thread::get_id();
+    std::mutex m;
+    std::condition_variable cv;
+    bool go = false;
+    std::atomic<int> begun{0}, written{0}, done{0}, inside{0}, met{0}, on_asker{0};
+    std::vector<std::string> said;   // under m
+    const pbn::RowsSaver::Save save = [&](std::string& why) {
+        const int n = ++begun;
+        if (++inside > 1) ++met;
+        const bool here = std::this_thread::get_id() == asker;
+        if (here) ++on_asker;
+        const bool ok = rows.save(why);
+        ++written;
+        if (n == 1 && !here) {
+            std::unique_lock<std::mutex> lk(m);
+            cv.wait(lk, [&] { return go; });
+        }
+        --inside;
+        ++done;
+        return ok;
+    };
+    const pbn::RowsSaver::Say say = [&](const std::string& w) {
+        std::lock_guard<std::mutex> lk(m);
+        said.push_back(w);
+    };
+    const auto let_go = [&](bool to) {
+        {
+            std::lock_guard<std::mutex> lk(m);
+            go = to;
+        }
+        cv.notify_all();
+    };
+    const auto again = [&] {   // the counts from zero, the next first save held
+        begun = written = done = inside = met = on_asker = 0;
+        let_go(false);
+    };
+
+    {   // one save held: the asks return, the row recorded meanwhile is in the one save made after it
+        const Hash r13 = connect(13);
+        pbn::RowsSaver saver(save, say);
+        saver.ask();
+        const bool runs = comes_true([&] { return written.load() == 1; });
+        const Hash r14 = connect(14);
+        for (int i = 0; i < 3; ++i) saver.ask();
+        checkf(runs && begun == 1 && done == 0 && on_asker == 0,
+               "saver: who asks does not wait for a save (begun %d, done %d, on the asking thread %d)", begun.load(),
+               done.load(), on_asker.load());
+        checkf(on_disk(r13) && !on_disk(r14), "saver: the running save holds the rows recorded before it began");
+        let_go(true);
+        const bool second = comes_true([&] { return done.load() >= 2; });
+        checkf(second && on_disk(r14), "saver: a row recorded while a save runs is in the next one (%d saves)", done.load());
+        const Hash r15 = connect(15);
+        saver.last();
+        checkf(begun == 3 && on_asker == 1 && on_disk(r15),
+               "saver: three asks during a save make one more, and the stop's last save holds every row (%d saves)", begun.load());
+        saver.ask();
+        checkf(begun == 3 && met == 0 && said.empty(), "saver: after the last save an ask makes none (%d saves, %d met)",
+               begun.load(), met.load());
+    }
+    {   // the stop while a save runs and another one waits: its save comes after the running one, the waiting one falls away
+        again();
+        pbn::RowsSaver saver(save, say);
+        saver.ask();
+        const bool runs = comes_true([&] { return written.load() == 1; });
+        const Hash r16 = connect(16);
+        saver.ask();
+        std::thread stop([&] { saver.last(); });
+        const bool early = comes_true([&] { return begun.load() > 1; });
+        let_go(true);
+        stop.join();
+        checkf(runs && !early && begun == 2 && met == 0 && on_disk(r16),
+               "saver: the stop waits for the running save and makes the last one, every row in it (%d saves, %d met)",
+               begun.load(), met.load());
+    }
+    {   // the end of the object with a save running and one that waits: it waits for the first and makes none
+        again();
+        std::thread release;
+        {
+            pbn::RowsSaver saver(save, say);
+            saver.ask();
+            (void)comes_true([&] { return written.load() == 1; });
+            saver.ask();
+            release = std::thread([&] {   // not before the end has begun: one that makes a save at once is seen too
+                (void)comes_true([&] { return begun.load() > 1; });
+                let_go(true);
+            });
+        }
+        checkf(begun == 1 && done == 1, "saver: its end waits for the running save and makes none (begun %d, done %d)",
+               begun.load(), done.load());
+        release.join();
+    }
+    {   // a save that fails, by its result or by what it throws, is said each time, and the next ask tries again
+        std::atomic<int> n{0};
+        const auto said_now = [&] {
+            std::lock_guard<std::mutex> lk(m);
+            return said.size();
+        };
+        pbn::RowsSaver saver(
+                [&](std::string& why) -> bool {
+                    const int k = ++n;
+                    if (k == 1) why = "refused";
+                    if (k == 2) throw std::runtime_error("thrown");
+                    return k > 2;
+                },
+                say);
+        saver.ask();
+        (void)comes_true([&] { return said_now() >= 1; });
+        saver.ask();
+        (void)comes_true([&] { return said_now() >= 2; });
+        saver.ask();
+        const bool third = comes_true([&] { return n.load() >= 3; });
+        saver.last();
+        checkf(third && n == 4 && said.size() == 2 && said[0] == "save FAILED: refused" && said[1] == "save FAILED: thrown",
+               "saver: a failed save is said and tried again at the next ask (%d saves, %zu said)", n.load(), said.size());
+    }
+    {   // a save in its place whose directory could not be synced: no failure, and said once
+        std::atomic<int> n{0};
+        {
+            std::lock_guard<std::mutex> lk(m);
+            said.clear();
+        }
+        pbn::RowsSaver saver(
+                [&](std::string& why) -> bool {
+                    why = "unsynced";
+                    ++n;
+                    return true;
+                },
+                say);
+        saver.ask();
+        const bool first = comes_true([&] { return n.load() >= 1; });
+        saver.ask();
+        const bool second = comes_true([&] { return n.load() >= 2; });
+        saver.last();
+        checkf(first && second && n == 3 && said.size() == 1 && said[0].find("saved; unsynced") == 0,
+               "saver: a save whose directory cannot be synced is no failure and is said once (%d saves, %zu said)", n.load(),
+               said.size());
+    }
+    {   // two threads that call the rows' own save at once, one save each per main block: they run one after the other
+        std::atomic<int> failed{0};
+        const std::size_t each = g.main_ids.size();
+        const auto worker = [&] {
+            for (std::size_t i = 0; i < each; ++i) {
+                std::string why;
+                if (!rows.save(why)) ++failed;
+            }
+        };
+        std::thread a(worker), b(worker);
+        a.join();
+        b.join();
+        bool left = false;
+        for (const std::string& f : {rows.blobs_path(), table, rows.kept_path()}) left = left || fs::exists(f + ".tmp");
+        checkf(failed == 0 && !left && on_disk(g.main_ids.back()),
+               "saver: no two saves meet on a file, whoever calls (%d failed)", failed.load());
+    }
+    fs::remove_all(dir);
+}
+
 int main() {
     test_young_window();
     test_follow_after_race_loss();
@@ -1522,6 +1736,7 @@ int main() {
     test_kept_blobs();
     test_alt_classes();
     test_alt_bytes_lower_only();
+    test_rows_saver();
 
     std::printf("xmr_native_reorg_follow_kat: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;

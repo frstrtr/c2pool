@@ -31,7 +31,10 @@
 //
 // Threading: on_row runs under the chain index mutex (the native node's verify
 // thread); every other call takes the table mutex without the index mutex held
-// and calls the index only outside the table mutex.
+// and calls the index only outside the table mutex. save() holds a mutex of its
+// own for its whole time, so no two saves meet on a file name, and no other
+// during its writes; a serve loop has RowsSaver (below) make its periodic save
+// on a thread of its own.
 //
 // Header-only.
 // ---------------------------------------------------------------------------
@@ -39,8 +42,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <fstream>
@@ -57,6 +62,7 @@
 #include "impl/xmr/native/chain/xmr_chain_index.hpp"
 #include "impl/xmr/native/consensus/xmr_block_id.hpp"
 #include "impl/xmr/native/node/xmr_synced_file.hpp"
+#include "impl/xmr/native/node/xmr_worker_loops.hpp"
 #include "impl/xmr/pathb/pathb_branch_follower.hpp"
 #include "impl/xmr/pathb/pathb_caps.hpp"  // kAltDepth (P-07), blob_cap_ctx, zone
 #include "impl/xmr/pathb/pathb_emission.hpp"  // kHf16
@@ -375,13 +381,23 @@ public:
     }
     // Writes the main-chain rows the index holds to `row_weights` and every row within k_alt of the index tip, with
     // the row, to `row_weights_kept` (each a temp file renamed over the old one); drops the rows off the main chain
-    // below k_alt.
+    // below k_alt. It waits for the disk: the serve loop has RowsSaver (below) make it. One save at a time, from any
+    // thread. The bounds are taken once, as they are when it begins; a row recorded after that is the next save's.
+    // true: the three files are in their places; `why`, if it is not empty, then says that their directory could not be
+    // synced (a power cut may bring an earlier save's back). false: `why` says which file is the one it was.
     bool save(std::string& why) {
+        std::lock_guard<std::mutex> one(save_mu_);  // only another save waits here; never taken under mu_
+        why.clear();
         std::vector<Hash32> ids;
+        std::uint64_t alt_keep = 0, alt_max_bytes = 0;
+        std::size_t alt_max_blocks = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
             ids.reserve(table_.size());
             for (const auto& [id, w] : table_) ids.push_back(id);
+            alt_keep = alt_keep_;
+            alt_max_bytes = alt_max_bytes_;
+            alt_max_blocks = alt_max_blocks_;
         }
         // each row: main-chain held or not, and the row as the index holds it (else as recorded / kept before)
         std::vector<std::tuple<Hash32, bool, std::optional<BranchBlock>>> rows;
@@ -408,7 +424,7 @@ public:
                 }
                 const auto w = table_.find(id);
                 if (w == table_.end()) continue;
-                const bool recent = row && row->height + alt_keep_ >= tip_h;
+                const bool recent = row && row->height + alt_keep >= tip_h;
                 if (is_main) main.emplace(id, w->second);
                 if (recent) {
                     kept.emplace(id, KeptRow{*row, w->second});
@@ -424,7 +440,7 @@ public:
             }
             for (auto it = rows_.begin(); it != rows_.end();)  // rows of ids no longer in the table
                 it = table_.count(it->first) ? std::next(it) : rows_.erase(it);
-            const std::uint64_t cap = kept_rows_cap(alt_max_blocks_);
+            const std::uint64_t cap = kept_rows_cap(alt_max_blocks);
             if (kept.size() > cap) {  // the file's bound: the highest rows kept
                 std::vector<std::pair<std::uint64_t, Hash32>> by_h;
                 for (const auto& [id, kr] : kept) by_h.emplace_back(kr.row.height, id);
@@ -442,7 +458,7 @@ public:
         std::map<Hash32, std::vector<std::uint8_t>> blobs;
         std::uint64_t sum = 0;
         for (const auto& [h, id] : alt_ids) {
-            if (blobs.size() >= alt_max_blocks_) break;
+            if (blobs.size() >= alt_max_blocks) break;
             std::vector<std::uint8_t> blob;
             bool have = false;
             if (index_ != nullptr) {
@@ -458,7 +474,7 @@ public:
                     have = true;
                 }
             }
-            if (!have || blob.empty() || blob.size() > alt_max_bytes_ - sum) continue;
+            if (!have || blob.empty() || blob.size() > alt_max_bytes - sum) continue;
             sum += blob.size();
             blobs.emplace(id, std::move(blob));
         }
@@ -468,21 +484,29 @@ public:
             for (auto it = kept_blobs_.begin(); it != kept_blobs_.end();)  // what is no longer kept leaves memory too
                 it = blobs.count(it->first) ? std::next(it) : kept_blobs_.erase(it);
         }
-        // A file whose directory could not be synced is in its place: the next one is still written, and it is said.
-        bool synced = true;
-        const bool placed = write_file(blobs_path(), bbytes, why, synced) && write_file(path_, bytes, why, synced) &&
-                            write_file(kept_path(), kbytes, why, synced);
-        return placed && synced;
+        return write_file(blobs_path(), bbytes, why) && write_file(path_, bytes, why) && write_file(kept_path(), kbytes, why);
     }
     // k_alt (P-07): how far below the index tip a row off the main chain is kept.
-    void set_alt_keep(std::uint64_t k) noexcept { alt_keep_ = k; }
+    void set_alt_keep(std::uint64_t k) {
+        std::lock_guard<std::mutex> lk(mu_);
+        alt_keep_ = k;
+    }
     // The native index's alt store count (--alt-max-blocks): the kept rows' bound is (k_alt + 1) + this.
-    void set_alt_max_blocks(std::size_t n) noexcept { alt_max_blocks_ = n; }
-    std::uint64_t kept_cap() const noexcept { return kept_rows_cap(alt_max_blocks_); }
+    void set_alt_max_blocks(std::size_t n) {
+        std::lock_guard<std::mutex> lk(mu_);
+        alt_max_blocks_ = n;
+    }
+    std::uint64_t kept_cap() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return kept_rows_cap(alt_max_blocks_);
+    }
     std::string kept_path() const { return path_ + "_kept"; }
     std::string blobs_path() const { return path_ + "_kept_blobs"; }
     // The native alt store's verified class byte cap (alt_verified_bytes_cap): the kept blobs' bound on disk.
-    void set_alt_max_bytes(std::uint64_t n) noexcept { alt_max_bytes_ = n; }
+    void set_alt_max_bytes(std::uint64_t n) {
+        std::lock_guard<std::mutex> lk(mu_);
+        alt_max_bytes_ = n;
+    }
     std::size_t loaded() const noexcept { return loaded_; }
     std::size_t kept_blobs_loaded() const noexcept { return kept_blobs_loaded_; }
 
@@ -528,9 +552,9 @@ private:
         kept_blobs_loaded_ = kept;
     }
 
-    // false: the file at `path` is the one it was. `synced` is cleared when the new one is in its place but the sync
-    // of its directory failed (a power cut may still bring the old one back). `why` says either.
-    static bool write_file(const std::string& path, const std::vector<std::uint8_t>& bytes, std::string& why, bool& synced) {
+    // false: the file at `path` is the one it was, and `why` says what failed. true: the new one is in its place; if the
+    // sync of its directory failed `why` says that (a power cut may still bring the old one back).
+    static bool write_file(const std::string& path, const std::vector<std::uint8_t>& bytes, std::string& why) {
         namespace rt = ::c2pool::xmr::native::rt;
         const rt::SyncedFileResult r = rt::write_synced_file(path, bytes.data(), bytes.size());
         switch (r.failed) {
@@ -549,7 +573,6 @@ private:
                 break;
             case rt::SyncedFileStep::DirSync:
                 why = "cannot sync the directory of " + path + rt::synced_file_errno_text(r.err);
-                synced = false;
                 break;
         }
         return r.in_place();
@@ -567,7 +590,8 @@ private:
 
     std::string path_;
     const ::c2pool::xmr::native::ChainIndex* index_ = nullptr;
-    mutable std::mutex mu_;
+    std::mutex save_mu_;     // held by a whole save, its writes and syncs included
+    mutable std::mutex mu_;  // the rows and the bounds below; never held during a write
     std::map<Hash32, RowWeights> table_;
     std::map<Hash32, BranchBlock> rows_;  // the row of every RowWeights recorded or loaded with one
     std::map<Hash32, BranchBlock> kept_;  // rows kept across a restart (served by block() when not held)
@@ -578,6 +602,71 @@ private:
     std::size_t kept_blobs_loaded_ = 0;
     std::uint64_t recorded_ = 0;
     std::size_t loaded_ = 0;
+};
+
+// THE ROWS' SAVE OFF THE SERVING PASS. A save waits for the disk (three files, each synced with its directory); the
+// pass that asks for one every period waits for nothing. One thread, which does nothing else:
+//   ask()   returns at once. One save runs at a time and at most one waits: whatever is asked for while a save runs is
+//           made after it, once. It reads the rows when it begins, so it holds every row recorded before the ask.
+//   last()  the stop's: waits for a running save, ends the thread, then makes the last save on the caller's thread. A
+//           save that still waited is not made apart: the last one holds more.
+// A save that fails (its result, or what it throws) is said each time, on the thread that made it, and nothing is kept
+// of it: the next ask tries again. A save that is in its place and has something to say all the same (true, with `why`:
+// the directory could not be synced) is said once. The end of the object waits for a running save and makes none, the
+// one that waits included; it is declared after the rows and their index, so that it goes before them on every way out.
+class RowsSaver {
+public:
+    using Save = std::function<bool(std::string& why)>;
+    using Say = std::function<void(const std::string& why)>;
+
+    RowsSaver(Save save, Say say) : save_(std::move(save)), say_(std::move(say)) { loop_.start(); }
+    RowsSaver(const RowsSaver&) = delete;
+    RowsSaver& operator=(const RowsSaver&) = delete;
+    ~RowsSaver() { end(); }
+
+    void ask() {
+        if (waits_.exchange(true)) return;
+        const bool posted = loop_.post(
+                [this] {
+                    waits_.store(false);  // first: what is recorded from here on is the next ask's
+                    if (!ending_.load()) make();
+                },
+                /*control=*/true);
+        if (!posted) waits_.store(false);  // after last(): no thread any more
+    }
+
+    void last() {
+        end();
+        make();
+    }
+
+private:
+    void end() {
+        ending_.store(true);
+        loop_.stop();
+    }
+    void make() {
+        std::string why;
+        bool placed = false;
+        try {
+            placed = save_(why);
+        } catch (const std::exception& e) {
+            why = e.what();
+        }
+        if (!placed) {
+            say_("save FAILED: " + why);
+        } else if (!why.empty() && !unsynced_said_) {
+            unsynced_said_ = true;
+            say_("saved; " + why + " (said once; a power cut may bring the rows of an earlier save back)");
+        }
+    }
+
+    Save save_;
+    Say say_;
+    std::atomic<bool> waits_{false};
+    std::atomic<bool> ending_{false};
+    bool unsynced_said_ = false;  // the saving thread's, then last()'s, when that thread has ended
+    ::c2pool::xmr::native::rt::WorkerLoop loop_{"rows-save"};
 };
 
 // The Monero context a node serves (FB_GETCTX): a block its index holds (a connected body, or a PoW-checked

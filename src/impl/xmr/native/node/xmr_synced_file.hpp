@@ -16,7 +16,10 @@
 // A kill at any point leaves the old file or the new one. The file is synced
 // before the rename, so a name never stands for bytes that are not on the disk;
 // the directory is synced after it, so a later write cannot reach the disk
-// while this rename does not.
+// while this rename does not. A directory whose sync fails is asked once more
+// (sync_dir_of). A second call that succeeds is taken for the sync of all that
+// was renamed before it: that is the file system's promise, not shown here. One
+// that refuses both cannot be synced.
 //
 // The bytes are taken by pointer and size and are not copied: a chain image is
 // large, and a stop may come because the memory is short.
@@ -32,7 +35,8 @@
 // does not sync the directory.
 //
 // Windows: as that helper does it (_commit for the sync, a rename that replaces
-// its target); the directory has no sync of its own there.
+// its target); the directory has no sync of its own there, and a rename's error
+// is the system's own number, translated to an errno where it has one.
 //
 // SyncedFileSys holds the system calls, one each, so that a test can see their
 // order, cut the write short after any of them, or let one fail.
@@ -65,7 +69,7 @@ enum class SyncedFileStep { None, Open, Write, Sync, Close, Rename, DirSync };
 
 struct SyncedFileResult {
     SyncedFileStep failed = SyncedFileStep::None;
-    int            err    = 0;   // the failed step's errno (0: it gave none)
+    int            err    = 0;   // the failed step's errno (0, -1: it gave none)
 
     bool ok() const noexcept { return failed == SyncedFileStep::None; }
     // `path` names the new bytes.
@@ -74,10 +78,10 @@ struct SyncedFileResult {
 
 // ": <the system's words for err>", or nothing when the step gave no errno.
 inline std::string synced_file_errno_text(int err) {
-    return err == 0 ? std::string() : std::string(": ") + std::strerror(err);
+    return err <= 0 ? std::string() : std::string(": ") + std::strerror(err);
 }
 
-// The system calls. sync, close, rename_over and sync_dir return 0 or an errno.
+// The system calls. sync, close, rename_over and sync_dir return 0 or an errno (rename_over -1: an error without one).
 struct SyncedFileSys {
     // The file at `path`, created or emptied, with the mode a stream gives a new file (0666 under the umask).
     // Its descriptor, or -1 with `err` set.
@@ -140,7 +144,9 @@ struct SyncedFileSys {
     int rename_over(const std::string& from, const std::string& to) {
         std::error_code ec;
         std::filesystem::rename(from, to, ec);
-        return ec ? ec.value() : 0;
+        if (!ec) return 0;
+        const std::error_condition c = ec.default_error_condition();
+        return c.category() == std::generic_category() ? c.value() : -1;
     }
 
     // The directory that holds `path`. A file system that offers no sync of a directory answers EINVAL or ENOTSUP:
@@ -167,7 +173,16 @@ struct SyncedFileSys {
         std::error_code ec;
         std::filesystem::remove(path, ec);
     }
+
+    // Called before a file that could not be read is looked at once more. Nothing is done here: a test sees it.
+    void look_again(const std::string& path) { (void)path; }
 };
+
+// The sync of the directory that holds `path`, asked for once more when it fails. An errno: it failed both times.
+template <class Sys>
+int sync_dir_of(const std::string& path, Sys& sys) {
+    return sys.sync_dir(path) == 0 ? 0 : sys.sync_dir(path);
+}
 
 // Writes `size` bytes at `data` to `path` as the header says. The directory must exist. O(size).
 template <class Sys>
@@ -203,7 +218,7 @@ SyncedFileResult write_synced_file(const std::string& path, const void* data, st
         sys.remove(tmp);
         return SyncedFileResult{failed, err};
     }
-    err = sys.sync_dir(path);
+    err = sync_dir_of(path, sys);
     if (err != 0) return SyncedFileResult{SyncedFileStep::DirSync, err};
     return SyncedFileResult{};
 }
