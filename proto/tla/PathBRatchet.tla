@@ -647,15 +647,19 @@ JoinerAgreesR5 ==
      /\ Held(JN) => h[FolJ] <= h[JN]
 
 \* NoStrikeOfHonestAfterHold read against the Sem r6 H_hold (where the node should stop): a node that struck
-\* an honest carrier at y did so below the H_hold the Sem r6 rule gives on (S_{y-1}, y, T), the activation
-\* position of its lock window that the chain went past without activating included
+\* an honest carrier at y, as a fork or as a split, did so below the H_hold the Sem r6 rule gives on
+\* (S_{y-1}, y, T), the activation position of its lock window that the chain went past without activating
+\* included.  A split by a node without an own attempt for epoch_cur + 1 is read against no hold: kept levels set
+\* none for that node
 NoStrikeAtOrAfterR6Hold ==
-  \A n \in AN : div[n] = "strike" =>
+  \A n \in AN : div[n] \in {"strike", "split"} =>
      LET s == S[n]  y == h[n]  T == TN(n)  e == EImplR6(s, y, T, n)
          ks == {i \in 1..WR : s.J[i] >= e - s.ec + 1}
          kh == IF ks = {} THEN INF ELSE MinS({HactW(KK(y, i)) : i \in ks})
          mh == MissedH(s, y, T, n)
-         hh == IF ~Base(s, T) THEN y ELSE IF mh < kh THEN mh ELSE kh
+         hh == IF ~Base(s, T) THEN y
+               ELSE IF div[n] = "split" /\ ~HasD(T, s.ec + 1) THEN INF
+               ELSE IF mh < kh THEN mh ELSE kh
      IN y < hh
 
 RECURSIVE FoldC(_, _)
@@ -761,9 +765,11 @@ WSplitHold == ~( rel2 /\ acts = {} /\ \E p \in PendAct("n2") : p.ep = 1 /\ div["
                  /\ NoSpuriousHold /\ NoFork )
 \* a joiner that came after the split at a re-proposal's activation takes the chain of the release without the
 \* attempt; the own attempt of its release ended without success, so it holds at the activation position of the
-\* later window of the re-proposal's vote, and NoSpuriousHold accepts that hold only through LateJoinHold
+\* later window of the re-proposal's vote, and NoSpuriousHold accepts that hold only through LateJoinHold.  MissedN
+\* is INF there: no window of its own attempt passed (the hold at such a window has the WJoinHeld lines)
 WLateJoinHold ==
   ~( JN \in ActiveSet /\ Held(JN) /\ BaseN(JN) /\ EImplN(JN) >= S[JN].ec
+     /\ MissedN(JN) = INF
      /\ ~(\E a \in acts : a.at = HHoldN(JN))
      /\ ~(\E m \in ActiveSet \ {JN} : \E p \in PendAct(m) : p.at = HHoldN(JN))
      /\ ~(\E m \in AN \ {JN} : div[m] = "split" /\ \E p \in PendAct(m) : p.at = HHoldN(JN) /\ h[m] = p.at)
@@ -801,4 +807,12 @@ WJoinHeldW2W3 == ~JoinHeldAt(HactW(2), HactW(3))
 \* holds at the activation position of the re-proposal's later window, which its state still keeps
 WJoinHeldOther == ~( acts = {} /\ JN \in ActiveSet /\ Held(JN) /\ HHoldN(JN) = HactW(3) /\ MissedN(JN) = INF
                      /\ LateJoinHold(JN) /\ HoldOnlyOnConfirmedLockIn /\ NoSpuriousHold /\ NoFork )
+\* the split of a joiner that JoinerDivOK admits: the joiner came after the activation of 1, its own attempt of 2
+\* locked in, and at that attempt's activation position it struck the carrier of a release without the attempt (a
+\* split), while the follower of its release is still active, held since the activation of 1
+WJoinerSplit ==
+  ~( jr = "R1b" /\ div[JN] = "split" /\ Covered(JN)
+     /\ (\E p \in PendAct(JN) : p.ep = 2 /\ p.at = h[JN])
+     /\ FolJ \in ActiveSet /\ Held(FolJ) /\ h[FolJ] < jp0
+     /\ JoinerAgreesWithFollower /\ NoFork )
 =============================================================================

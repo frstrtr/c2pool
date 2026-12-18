@@ -4,7 +4,7 @@
 #   proto/tla/check-ratchet.sh <path/to/tla2tools.jar> [out-dir]
 #
 # Model values L 4 / GRACE 6 / TIMEOUT 9 / EPOCH_MAX 3 (small CI bounds; about
-# 16 minutes on 4 workers).  Per-PR configs, one verdict line per run:
+# 16 minutes on 4 workers, measured on an older model).  Per-PR configs, one verdict line per run:
 #   GREEN (no error, the whole space explored, distinct states and depth at
 #   or above the floor given on its line):
 #                                                G_A_n22 G_S_n22 G_B_n24 G_BS_n24
@@ -16,6 +16,7 @@
 #   no error since the next-only tally (no window reaches level 2):
 #                                                P_supermajority_A W_sc5
 #   no error since a late node remembers the passed vote (no late activation): W_lateact
+#   (these four have a floor on their line too, so that a cut space does not pass)
 #   finding probes (the encoded text is not the rule, so it stays violated):
 #                                                P_strict_A_n22 P_strict_long_T
 #                                                P_tipconv_T_adv2 P_overlap28_MS
@@ -28,7 +29,9 @@
 #   witnesses of a joined node's holds:          W_jheld_w0_B W_jheld_w1_B W_jheld_w0w1_B
 #                                                W_jheld_w0_MT W_jheld_w1_MT W_jheld_w0w1_MT
 #                                                W_jheld_w0w1_A W_jheld_w2_A W_jheld_other_A
-# Extended (TLC_LONG=1; about 95 minutes in all on 4 workers, GREEN with floors):
+#   witness of a joined node's split:            W_joinersplit
+# Extended (TLC_LONG=1; about 95 minutes in all on 4 workers, measured on an older model;
+# GREEN with floors):
 #                                                G_T_adv2_n18 G_M_n38 G_MT_n40; witnesses
 #                                                W_sc2 W_jheld_w2w3_M
 # Env: TLC_WORKERS (default 4), TLC_HEAP (default 4g), TLC_LONG (default 0).
@@ -88,7 +91,7 @@ run C09_norulescur;       expect C09_norulescur       'Invariant JoinerAgreesWit
 run C12a_pendingtally;    expect C12a_pendingtally    'Invariant SameActivation is violated'
 run C13_stales;           expect C13_stales           'Invariant RsRootIsFunctionOfChain is violated'
 run C03_helloneither;     expect C03_helloneither     'Invariant FollowerNeverDiverges is violated'
-run C04_neverreuse;       expect C04_neverreuse       "$OK"
+run C04_neverreuse;       green C04_neverreuse        1227 25
 run C06b_r5eimpl_fnd;     expect C06b_r5eimpl_fnd     'Invariant FollowerNeverDiverges is violated'
 run C06d_r5eimpl_sah6;    expect C06d_r5eimpl_sah6    'Invariant NoStrikeAtOrAfterR6Hold is violated'
 run C07_r5joiner;         expect C07_r5joiner         'Invariant JoinerAgreesWithFollower is violated'
@@ -107,14 +110,14 @@ run P_strict_A_n22;       expect P_strict_A_n22       'Invariant NoSpuriousHold 
 run P_strict_long_T;      expect P_strict_long_T      'Invariant NoSpuriousHold is violated'
 run P_tipconv_T_adv2;     expect P_tipconv_T_adv2     'Invariant NoSpuriousHold is violated'
 run P_overlap28_MS;       expect P_overlap28_MS       'Invariant ActiveEqualsHoldTrigger is violated'
-run P_supermajority_A;    expect P_supermajority_A    "$OK"
+run P_supermajority_A;    green P_supermajority_A     581 14
 run R5_B_n24;             expect R5_B_n24             'Invariant ActiveEqualsHoldTrigger is violated'
 
 run W_rp_A;               expect W_rp_A               'Invariant RPWitness is violated'
 run W_rp_MT;              expect W_rp_MT              'Invariant RPWitness is violated'
 run W_noattempt;          expect W_noattempt          'Invariant WNoAttempt is violated'
 run W_noattempt_own;      expect W_noattempt_own      'Invariant WNoAttemptOwn is violated'
-run W_sc5;                expect W_sc5                "$OK"
+run W_sc5;                green W_sc5                 143 10
 run W_sc10;               expect W_sc10               'Invariant Sc10 is violated'
 run W_rp_S;               expect W_rp_S               'Invariant RPWitness is violated'
 run W_ep2_M;              expect W_ep2_M              'Invariant WEp2 is violated'
@@ -128,7 +131,8 @@ run W_sc9;                expect W_sc9                'Invariant Sc9 is violated
 run W_notopen;            expect W_notopen            'Invariant WNotOpenHolds is violated'
 run W_splithold;          expect W_splithold          'Invariant WSplitHold is violated'
 run W_latejoinhold;       expect W_latejoinhold       'Invariant WLateJoinHold is violated'
-run W_lateact;            expect W_lateact            "$OK"
+run W_lateact;            green W_lateact             6614 28
+run W_joinersplit;        expect W_joinersplit        'Invariant WJoinerSplit is violated'
 
 run W_jheld_w0_B;         expect W_jheld_w0_B         'Invariant WJoinHeldW0 is violated'
 run W_jheld_w1_B;         expect W_jheld_w1_B         'Invariant WJoinHeldW1 is violated'
