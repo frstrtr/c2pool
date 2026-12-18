@@ -22,6 +22,10 @@
 //   pid_report    reply Ok with its own pid in the reply's elapsed_us
 //   env_empty     reply Ok when started with no environment entries,
 //                 else Bad, code 1 (rule)
+//   p2_fee_range  P2: every step done, a fee of -1 (libmw never returns it)
+//   p2_frozen_flag P2: every step done, the frozen flag without rule #22
+//   p2_fault2     P2: a Fault at step 2 (only step 1 done)
+//   p2_fault5     P2: a Fault at step 5 (steps 1-4 done)
 #include "mweb_check_prologue.hpp"
 #include "mweb_check_protocol.hpp"
 
@@ -74,12 +78,37 @@ bool read_request(RequestHeader& req, std::vector<uint8_t>& bytes, bool body)
     if (!body) return true;
     if (req.length > kMaxBlockBytes) _exit(kExitOversize);
     bytes.resize(req.length);
-    return req.length == 0 || read_all(kJobFd, bytes.data(), bytes.size());
+    if (req.length != 0 && !read_all(kJobFd, bytes.data(), bytes.size())) return false;
+    // A P2 job's trailer is read and not used: every kind's reply comes
+    // after the whole request.
+    if (!req.p2 || req.trailer_length == 0) return true;
+    if (req.trailer_length > kMaxTrailerBytes) _exit(kExitOversize);
+    std::vector<uint8_t> trailer(req.trailer_length);
+    return read_all(kJobFd, trailer.data(), trailer.size());
 }
 
-void reply(const RequestHeader& req, uint8_t verdict, uint8_t code, uint64_t extra)
+// The P2 fields of a made-up reply.
+struct P2Fields {
+    uint8_t steps_done = 0;
+    uint8_t fault_step = 0;
+    bool fee_present = false;
+    int64_t fee = 0;
+    bool supply_present = false;
+    int64_t supply_change = 0;
+    bool frozen_hit = false;
+};
+
+void reply(const RequestHeader& req, uint8_t verdict, uint8_t code, uint64_t extra,
+           const P2Fields& p2 = {})
 {
     Reply rep;
+    rep.steps_done = p2.steps_done;
+    rep.fault_step = p2.fault_step;
+    rep.fee_present = p2.fee_present;
+    rep.fee = p2.fee;
+    rep.supply_present = p2.supply_present;
+    rep.supply_change = p2.supply_change;
+    rep.frozen_hit = p2.frozen_hit;
     rep.job_id = req.job_id;
     rep.verdict = verdict;
     rep.code = code;
@@ -155,6 +184,23 @@ int main(int argc, char** argv)
     }
     if (kind == "verdict_bad") {
         reply(req, kVerdictBad, 1, 0);
+        _exit(0);
+    }
+    if (kind == "p2_fee_range" || kind == "p2_frozen_flag") {
+        P2Fields f;
+        f.steps_done = 0xff;
+        f.fee_present = true;
+        f.fee = kind == "p2_fee_range" ? -1 : 0;
+        f.supply_present = true;
+        f.frozen_hit = kind == "p2_frozen_flag";
+        reply(req, kVerdictOk, 0, 0, f);
+        _exit(0);
+    }
+    if (kind == "p2_fault2" || kind == "p2_fault5") {
+        P2Fields f;
+        f.steps_done = kind == "p2_fault2" ? 0x01 : 0x0f;
+        f.fault_step = kind == "p2_fault2" ? 2 : 5;
+        reply(req, kVerdictFault, 0, 0, f);
         _exit(0);
     }
     if (kind == "pid_report") {

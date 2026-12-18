@@ -69,6 +69,16 @@ inline nlohmann::json mweb_advisor_stats_json(const MwebAdvisorStats& s)
                 {"message", c.message}, {"recheck", c.recheck}};
     }
     j["last_not_ok_copy"] = last;
+    // P2 verdicts per copy (#2137 P2 note §10): litecoind's block-level MWEB
+    // rules, advisory.
+    const auto& p = s.p2;
+    j["p2"] = {{"no_p2_rule_failed", p.no_p2_rule_failed},
+               {"rule_bad", p.rule_bad},
+               {"rule_bad_partial", p.rule_bad_partial},
+               {"rule_not_run", p.rule_not_run},
+               {"pre_p2", p.pre_p2},
+               {"parse_bad", p.parse_bad},
+               {"proto_bad", p.proto_bad}};
     return j;
 }
 

@@ -3515,6 +3515,14 @@ int main(int argc, char* argv[]) {
                     }
                 }
                 mweb_tracker    = std::make_unique<ltc::coin::MWEBTracker>();
+                // P2's network values (#2137): the activation pin, the
+                // kernel feature heights and the frozen output. Regtest
+                // activates MWEB by signalling: no pin.
+                mweb_tracker->set_p2_network(
+                    coin_regtest ? ltc::coin::p2::net_regtest()
+                    : settings->m_testnet
+                        ? ltc::coin::p2::net_testnet4(ltc_params.mweb_activation_height)
+                        : ltc::coin::p2::net_mainnet(ltc_params.mweb_activation_height));
                 // Advisory libmw verdict on the MWEB block copies the tracker
                 // takes (#2137): a helper process per check, so nothing libmw
                 // does can end this process. The verdict is logged and counted
@@ -5161,9 +5169,14 @@ int main(int argc, char* argv[]) {
                                 // (#2137). Its own statement, never part of the
                                 // condition above.
                                 if (tracker && on_best_chain) {
-                                    if (auto* advisor = tracker->advisor())
+                                    if (auto* advisor = tracker->advisor()) {
+                                        // The same P2 data update() posts.
+                                        const auto p2post = tracker->p2_post_for(
+                                            block, height, block.m_mweb_raw);
                                         advisor->maybe_recheck(ltc::coin::to_mweb_hash(block_hash),
-                                                               peer, block.m_mweb_raw);
+                                                               peer, block.m_mweb_raw,
+                                                               &p2post.node, p2post.net);
+                                    }
                                 }
                                 auto pit = pending_merged_resolve->find(block_hash);
                                 if (pit != pending_merged_resolve->end()

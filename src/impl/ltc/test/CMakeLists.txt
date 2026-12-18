@@ -165,6 +165,10 @@ if (BUILD_TESTING AND GTest_FOUND)
     # REAL mainnet blocks 3200604 and litecoind's 3200605 template
     # (ltc_mweb_tx_fixtures.hpp). Same folding rule.
     #
+    # mweb_p2_node_test.cpp: MWEB P2's node rules, walk, parent rules and
+    # trailer (no libmw), on REAL mainnet block 3200572 changed one field at a
+    # time; every V1 refusal is named by a P2 failure. Same folding rule.
+    #
     # mweb_tx_wire_test.cpp: txs carrying an mw::Transaction (REAL mainnet
     # peg-in and peg-out) parse to the end of the message with litecoind's
     # txid / wtxid / locktime / re-encoding; truncation, trailing bytes and
@@ -777,6 +781,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         mweb_ext_poller_test.cpp
         mweb_fetch_retry_test.cpp
         mweb_next_header_test.cpp
+        mweb_p2_node_test.cpp
         mweb_state_hash_binding_test.cpp
         mweb_tx_wire_test.cpp
         node_fee_job_target_test.cpp
@@ -927,8 +932,10 @@ if (BUILD_TESTING AND GTest_FOUND AND NOT MSVC)
     # mainnet MWEB blocks (ltc_mweb_native_fixtures.hpp), in the same binary
     # as c2pool's btclibs, whose HexStr and EncodeBase64 have the names of
     # Litecoin code inside the libmw object. Linux only, as that object.
+    # mweb_p2_native_kat_test.cpp: MWEB P2's libmw steps on the same blocks,
+    # and the peg-check port against libmw's own BlockValidator (C-2).
     if (TARGET ltc_mweb_native)
-        target_sources(ltc_mweb_zkp_kat PRIVATE mweb_native_kat_test.cpp)
+        target_sources(ltc_mweb_zkp_kat PRIVATE mweb_native_kat_test.cpp mweb_p2_native_kat_test.cpp)
         target_link_libraries(ltc_mweb_zkp_kat PRIVATE ltc_mweb_native btclibs)
         # The libmw object's symbol checks (G1, G2, G4), run on the built
         # object as well as when it is made.
@@ -962,7 +969,8 @@ if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT)
     target_compile_definitions(ltc_mweb_advisor_kat PRIVATE
         LTC_MWEB_CHECK_BIN="$<TARGET_FILE:c2pool-ltc-mweb-check>"
         LTC_MWEB_CHECK_TEST_HELPER="$<TARGET_FILE:ltc_mweb_check_test_helper>"
-        LTC_MAIN_LTC_CPP="${CMAKE_SOURCE_DIR}/src/c2pool/main_ltc.cpp")
+        LTC_MAIN_LTC_CPP="${CMAKE_SOURCE_DIR}/src/c2pool/main_ltc.cpp"
+        LTC_IMPL_LTC_DIR="${CMAKE_SOURCE_DIR}/src/impl/ltc")
     gtest_add_tests(ltc_mweb_advisor_kat "" AUTO)
 
     add_test(NAME LtcMwebNoLibmwInNode

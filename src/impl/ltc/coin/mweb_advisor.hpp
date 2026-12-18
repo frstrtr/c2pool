@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Advisory libmw verdict on copies of MWEB blocks (#2137).
 //
+// P2 (mweb_p2.hpp): a post may carry the node pass of its block. The helper
+// then also runs P2's libmw rules, and combine() gives one P2 verdict per
+// copy: the node rules, the helper rules and the parent rules (#16-#21,
+// against the parent's HogEx data in this advisor's per-hash table), walked
+// in litecoind's order. It is logged and counted like the V1 verdict.
+//
 // When MWEBTracker::update() takes a block as the new MWEB state at a
 // tagged site, it posts a copy of the block's MWEB bytes here. A helper
 // process (c2pool-ltc-mweb-check, one per job) runs libmw on that copy and
@@ -16,6 +22,7 @@
 #pragma once
 
 #include "../mweb_check/mweb_check_protocol.hpp"
+#include "mweb_p2.hpp"
 
 #include <array>
 #include <atomic>
@@ -57,6 +64,10 @@ struct MwebPost {
     // The job is then block+sums; otherwise block only.
     bool has_prev_offset = false;
     MwebHash prev_kernel_offset{};
+    // P2: the node pass of the block (copied by post(); nullptr: a V1-only
+    // job, no P2 verdict) and the network's P2 values.
+    const p2::NodeData* p2 = nullptr;
+    p2::NetParams net;
 };
 
 struct MwebSourceStats {
@@ -76,6 +87,17 @@ struct MwebNotOkCopy {
     int code = 0;
     std::string message;
     bool recheck = false;
+};
+
+// P2 verdicts per copy (§10 of the P2 note).
+struct MwebP2Stats {
+    uint64_t no_p2_rule_failed = 0;
+    std::map<std::string, uint64_t> rule_bad;           // "#:reason"
+    std::map<std::string, uint64_t> rule_bad_partial;   // "#:reason"
+    std::map<std::string, uint64_t> rule_not_run;       // "#:cause", every not_run rule
+    std::map<std::string, uint64_t> pre_p2;             // the rule 4-6 reason
+    uint64_t parse_bad = 0;
+    uint64_t proto_bad = 0;
 };
 
 struct MwebAdvisorStats {
@@ -99,6 +121,7 @@ struct MwebAdvisorStats {
     uint64_t rechecks = 0;
     uint64_t spawn_ms_max = 0, last_ms = 0, max_ms = 0, vm_peak_kb_max = 0, rss_hwm_kb_max = 0;
     MwebNotOkCopy last_not_ok_copy;
+    MwebP2Stats p2;
     // For tests; not in /local_stats.
     uint64_t jobs_run = 0;
     size_t queued_jobs = 0;
@@ -168,8 +191,15 @@ public:
 
     // A later copy of a block whose first checked copy was not Ok, from a
     // different peer: one recheck per hash.
+    // With `p2`, the recheck also carries the block's P2 data (the same
+    // node pass and values update() posts).
     void maybe_recheck(const MwebHash& block_hash, std::string_view peer,
-                       const std::vector<unsigned char>& mweb_raw) noexcept;
+                       const std::vector<unsigned char>& mweb_raw,
+                       const p2::NodeData* p2 = nullptr, const p2::NetParams& net = {}) noexcept;
+
+    // A copy update() refused: no job runs; a P2 verdict from the node pass
+    // alone is counted when it names a failure (§2). Never throws.
+    void note_refused(const p2::NodeData& node, const MwebAdviceTag& tag) noexcept;
 
     // Stops the I/O thread: a running helper is killed and reaped there,
     // queued jobs end not checked. Safe to call twice.
@@ -193,6 +223,11 @@ private:
         MwebHash prev_offset{};
         std::string peer;
         std::vector<unsigned char> bytes;
+        // P2: set when the post carried the node pass.
+        bool p2 = false;
+        p2::NodeData node;
+        p2::NetParams net;
+        std::vector<unsigned char> trailer;   // encoded at post()
     };
 
     // The in-flight job's process and fds. An advisor member owned by the
@@ -219,6 +254,13 @@ private:
         bool first_done = false;
         bool first_not_ok = false;
         bool recheck_posted = false;
+        // P2 parent data (§3), from the node pass at post().
+        bool has_hogex = false;
+        p2::Hash32 hogex_txid{};
+        int64_t mweb_amount = 0;   // HogEx vout[0]
+        // The first job's P2 verdict: final, and whether it failed.
+        bool p2_final = false;
+        bool p2_bad = false;
     };
 
     struct HashKey {
@@ -253,6 +295,9 @@ private:
     void insert_entry_locked(const Job& job);
     void erase_entry_locked(const MwebHash& hash);
     void release_entry_locked(const MwebHash& hash, MwebSource source);
+    // P2: fills a job's P2 fields from a post; false when the trailer is
+    // over kMaxTrailerBytes.
+    static bool fill_p2(Job& job, const p2::NodeData* node, const p2::NetParams& net);
     std::optional<Job> pop();
     void disable(const std::string& why);
 
@@ -266,8 +311,14 @@ private:
     void wait_event(long timeout_ms);
     void signal_event() noexcept;
     void throw_point(int point);
-    void warn(const std::string& kind, const std::string& line);
+    void warn(const std::string& kind, const std::string& line, const char* tag = "[MWEB-V1] ");
     void save_copy(const Job& job, const std::string& verdict, const std::string& err_text);
+    // P2: the verdict of a finished job (§7), and the count and log of one.
+    p2::Verdict combine(const Job& job, bool replied, p2::Cause no_reply_cause,
+                        const mweb_check::Reply& reply);
+    // `log`: only on the I/O thread (warn() is that thread's).
+    void record_p2(const p2::Verdict& v, const std::string& where, bool log);
+    static uint64_t job_bytes(const Job& j) { return j.bytes.size() + j.trailer.size(); }
     void seed_saved();
 
     Config m_cfg;
@@ -314,6 +365,7 @@ private:
     uint64_t m_ready_as_cap = 0;
     std::string m_ready_cap_off;
     MwebNotOkCopy m_last_not_ok;
+    MwebP2Stats m_p2;
 };
 
 } // namespace coin
