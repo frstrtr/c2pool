@@ -3398,12 +3398,15 @@ void prune_hold() {
 //   fall edge a fall to L_b (the lowest tip with H(L_b - J - J_0) = H(anchor - J - J_0)) loads; to L_b - 1:
 //             Phase1 at the tree root (the joiner path);
 //   J raised  no fall: a restart with the largest J' whose H(L - J' - J_0) is the anchor's loads; J' + 1: Phase1
-//             at the tree root; J 64 loads;
+//             at the tree root; J 64 loads. The fault names J', whatever larger depth was asked; on the store without
+//             its bodies from the root to s2(L), which stops a load right after the tree root, one depth per Monero
+//             height from J to J' passes the root, J' + 1 does not;
 //   mining    the restarted node mines 120 positions as the never-restarted node: the same lane digest after
 //             each, no alarm, entry_floor() unchanged;
 //   span root a store pruned at min(P-51, s_span(L), view), s_span the first x with H(x) > H(L - J) - F - Fresh:
 //             the restart at L faults Phase1 at its root (the joiner path); the same store extended to the first tip
-//             whose floor is above H(root) + Fresh loads, one position before it faults.
+//             whose floor is above H(root) + Fresh loads, one position before it faults. The depth it names is below
+//             J_0, one position before that tip J_0 - 1.
 namespace ebn {
 
 const pb::LaneParams& P = pb::kRuledLaneParams;
@@ -3542,6 +3545,32 @@ void ebrestart() {
                       && r3.fault == pb::StoreFault::None,
               "ebrestart J raised: no fall; J' " + std::to_string(jmax) + " loads (" + fault_text(r1) + "), J' + 1 faults Phase1 "
               "at the tree root (" + fault_text(r2) + "), J 64 loads (" + fault_text(r3) + ")");
+        MemoryKv k4 = kvp;
+        const pb::LoadResult r4 = load_at(c.net, k4, L);
+        check(r2.check == pb::kPhase1Root && r2.depth_max == jmax && r4.fault == pb::StoreFault::Phase1 && r4.at == root
+                      && r4.check == pb::kPhase1Root && r4.depth_max == jmax && !r1.depth_max && !r3.depth_max,
+              "ebrestart J raised: the fault at the tree root names J' (" + std::to_string(r2.depth_max.value_or(0))
+                      + " asked with J' + 1, " + std::to_string(r4.depth_max.value_or(0)) + " asked with L)");
+        // a load of this copy that passes the tree root ends at s2, the first position whose body it needs
+        MemoryKv k5 = kvp;
+        for (std::uint64_t x = root + 1; x <= s2_l; ++x) {
+            pb::CarrierRecord rec = *pb::decode_pcarrier(k5.data.at(pb::store_keys::pcarrier(0, x)));
+            rec.kind = pb::RecordBody::None;
+            rec.bytes.clear();
+            k5.data[pb::store_keys::pcarrier(0, x)] = pb::encode_pcarrier(rec);
+        }
+        const std::uint64_t named = r4.depth_max.value_or(0);
+        std::uint64_t tried = 0, passed = 0;
+        for (std::uint64_t j = J; j <= std::min(named, L); j += 12) {  // 12 positions per Monero height (h_pos)
+            const pb::LoadResult r = load_at(c.net, k5, j);
+            ++tried;
+            if (r.fault == pb::StoreFault::Phase1 && r.check == 3 && r.at == s2_at(floor_at(L, j), root)) ++passed;
+        }
+        const pb::LoadResult r5 = load_at(c.net, k5, named), r6 = load_at(c.net, k5, named + 1);
+        check(tried > 1 && passed == tried && r5.fault == pb::StoreFault::Phase1 && r5.check == 3
+                      && r6.fault == pb::StoreFault::Phase1 && r6.at == root && r6.check == pb::kPhase1Root,
+              "ebrestart J raised: " + std::to_string(passed) + " of " + std::to_string(tried) + " depths from J to J', one per "
+              "Monero height, and J' itself pass the tree root; J' + 1 does not");
     }
     // mining after the restart
     {
@@ -3593,6 +3622,10 @@ void ebrestart() {
               "ebrestart span root: a store pruned at min(P-51, s_span, view) = " + std::to_string(span_root) + ": the restart at L faults "
               "Phase1 at its root (the joiner path; " + fault_text(r0) + "); extended to " + std::to_string(l_ok - 1)
                       + ": Phase1 (" + fault_text(r1) + "); to " + std::to_string(l_ok) + ": loads (" + fault_text(r2) + ")");
+        check(r0.check == pb::kPhase1Root && r0.depth_max && *r0.depth_max < j0() && r1.check == pb::kPhase1Root
+                      && r1.depth_max == j0() - 1 && !r2.depth_max,
+              "ebrestart span root: the depth the fault names is below J_0: " + std::to_string(r0.depth_max.value_or(0))
+                      + " at L, " + std::to_string(r1.depth_max.value_or(0)) + " one position before the first tip that loads");
     }
 }
 
