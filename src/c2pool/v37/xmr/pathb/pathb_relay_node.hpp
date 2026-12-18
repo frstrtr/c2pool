@@ -1890,6 +1890,7 @@ private:
             {
                 std::lock_guard<std::mutex> lk(cumtx_);
                 catchup_.erase(p);
+                last_ask_ms_.erase(p);
                 handed_over_.erase(p);
                 caught_up_locked();
             }
@@ -3570,6 +3571,7 @@ private:
         c.from_pos0 = fn != nullptr && fn->pos == 0;
         c.asked_best = b.id;
         c.asked_ms = now_ms();
+        last_ask_ms_[p] = c.asked_ms;
         st_.catchup_requests++;
         if (c.step > 0) st_.catchup_steps++;
     }
@@ -4426,6 +4428,19 @@ private:
             }
             std::lock_guard<std::mutex> lk(cumtx_);
             bool done_any = false;
+            // a late node follows the chains its linked peers move to: the newest carrier of each is the stop of the
+            // comparison with it; a peer with none open gets one, asked a full abandon timeout after its last ask. A pair
+            // at the joiner needs none: each of its attempts asks for the server's chain of that moment
+            for (const auto& [p, tip] : node_->moved_to()) {
+                const auto ho = handed_over_.find(p);
+                if (node_->holds_tip(tip) || (ho != handed_over_.end() && node_->pair_lives(ho->second, p))) continue;
+                const auto [c, fresh] = catchup_.try_emplace(p);
+                c->second.tip = tip;
+                if (!fresh) continue;
+                c->second.asked_best = node_->tree().best().id;
+                const auto a = last_ask_ms_.find(p);
+                c->second.asked_ms = a != last_ask_ms_.end() ? a->second : 0;
+            }
             for (auto it = catchup_.begin(); it != catchup_.end();) {
                 const CarrierNode& b = node_->tree().best();
                 const bool done = node_->holds_tip(it->second.tip) || node_->rests_on_claims();
@@ -5322,6 +5337,7 @@ private:
     mutable std::mutex cumtx_;  // catch-up and t's branch headers waiting for a free request (under the node lock)
     std::map<std::uint64_t, Catchup> catchup_;
     std::map<std::uint64_t, Hash32> handed_over_;  // catch-ups handed to the joiner: peer -> its HELLO tip (cumtx_)
+    std::map<std::uint64_t, std::uint64_t> last_ask_ms_;  // the catch-up's last header ask, by connected peer (cumtx_)
     std::map<std::uint64_t, std::deque<HdrWant>> header_wants_;  // peer -> its waiting header requests, oldest first
     std::map<std::uint64_t, std::vector<HdrOnCtx>> headers_on_ctx_;  // deferred on a P_r: peer -> per (owner, from, stop)
     std::map<std::uint64_t, HdrSent> hdr_sent_;  // the tip request in flight per peer and its objects (cumtx_)

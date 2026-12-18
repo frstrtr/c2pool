@@ -124,6 +124,9 @@
 //                the jobs back for its limit only, one clock for two peers;
 //   memory_passed  the same wait from a joiner's attempt: it ends when the old
 //                chain went past the memory of the vote, and at an adoption;
+//   open_link_moved_peer  a waiting node follows its linked peers: the newest
+//                carrier of each is the stop of the comparison with it, on the
+//                clock of its asks; a peer gone over to the new rules ends it;
 //   hp_stale     one FC_GETHEADERS in flight per peer until a frame of its
 //                reply arrives: an arrived reply is not retired at P-53; a
 //                retired request takes no new one, its reply DROPs; the relay;
@@ -8969,7 +8972,7 @@ struct LateRig {
     }
     explicit LateRig(bool short_pages) {
         v = kat_relay(h, w, with, true, false, nullptr, old_rules);
-        o = kat_relay(h, w, table0(net), true, false, nullptr, short_pages ? old_rules_short : old_rules);
+        o = kat_relay(h, w, table0(net), true, false, nullptr, short_pages ? old_rules_short : old_rules, nullptr, /*persist=*/true);
         j = kat_relay(h, w, with, false, false, one_tail, old_rules);
         w.connect(v.node, o.node);
         w.connect(o.node, j.node);
@@ -9177,6 +9180,124 @@ void memory_passed() {
                       + (st2.report ? ": " + rep_desc(*st2.report) : std::string()));
         h[j].set_join_transport(nullptr);
     }
+}
+
+// open_link_moved_peer, the header path: O's old chain goes on while J waits. Each ask names O's newest carrier, and the
+// asks keep their clock, however many carriers O sends.
+void open_link_old_chain_grows() {
+    const std::uint64_t F = pb::kRuledLaneParams.open_bins, timeout = pb::kAbandonTimeoutDefault;
+    LateRig r(false);
+    Harness& h = r.h;
+    (void)r.old_chain(F + 1, 47000);
+    r.w.reconnect(r.o.node, r.j.node);
+    for (int i = 0; i < 3; ++i) r.second();
+    const bool late = r.ok && h[r.j.node].hold_state().late;
+    std::uint64_t asks = 0;
+    std::set<pb::Hash32> stops;
+    r.w.edit = [&](FakeWire::Msg& m) {
+        if (m.from != r.j.node || m.to != r.o.node || m.f.empty() || m.f[0] != pb::kOpFcGetHeaders) return;
+        pb::GetHeaders q;
+        ++asks;
+        if (pb::decode_fc_getheaders(m.f, 0, q).ok()) stops.insert(q.stop);
+    };
+    const std::uint64_t rounds = 3;
+    bool mined = true;
+    for (std::uint64_t i = 0; i < rounds * timeout; ++i) {
+        mined = mined && mine_on(h, r.w, r.o.node, static_cast<std::size_t>(i % 5), 47200 + static_cast<std::uint32_t>(i));
+        r.second();
+    }
+    check(late && mined && asks >= rounds - 1 && asks <= rounds + 1 && stops.size() == asks
+                  && h[r.j.node].hold_state().late && h[r.j.node].tree().best().pos == r.y - 1
+                  && r.j.relay->strikes_of(r.w.id(r.j.node, r.o.node)) == 0,
+          "open_link_moved_peer: O sends a carrier a second: J asks it " + std::to_string(asks) + " times in "
+                  + std::to_string(rounds * timeout) + " s, each time up to O's newest carrier, and waits on");
+}
+
+// ... C, a node updated late on the old chain, is J's one peer; V's heavier chain takes C over. C's next carrier names the
+// chain C is on now: J compares anew from 23 and takes the new rules, without a restart and with no new HELLO.
+void open_link_peer_goes_over() {
+    const std::uint64_t F = pb::kRuledLaneParams.open_bins;
+    LateRig r(false);
+    Harness& h = r.h;
+    (void)r.old_chain(F + 1, 47400);
+    if (!r.ok) return check(false, "open_link_moved_peer: set-up: the old chain");
+    pb::PathbNodeConfig cfg = h.config(r.with, false);
+    cfg.rp = kVoteRp;
+    KatRelay c = kat_relay_loaded(h, r.w, *h.kvs[0], cfg, one_tail, nullptr, std::nullopt);
+    r.w.connect(c.node, r.j.node);
+    for (int i = 0; i < 3; ++i) r.second({c.relay.get()});
+    const bool late = h[r.j.node].hold_state().late && h[c.node].table().attempts.empty();
+    bool grown = true;
+    while (grown && h[r.v.node].tree().best().cum_work.lo <= h[c.node].tree().best().cum_work.lo)
+        grown = mine_more(h, r.w, r.v, 1, 47600);
+    r.w.connect(r.v.node, c.node);
+    for (int i = 0; i < 60 && h[c.node].tree().best().id != h[r.v.node].tree().best().id; ++i)
+        join_second(h, r.w, {r.v.relay.get(), c.relay.get()}, *c.relay);
+    check(late && grown && h[c.node].tree().best().id == h[r.v.node].tree().best().id && h[c.node].table().attempts.size() == 1
+                  && h[r.j.node].hold_state().late && h[r.j.node].tree().best().pos == r.y - 1,
+          "open_link_moved_peer: set-up: J waits at 23 on C's old chain; C went over to V's chain with the new rules");
+    const bool mined = mine_more(h, r.w, r.v, 1, 47900);
+    int secs = 0;
+    for (; secs < 60 && h[r.j.node].tree().best().id != h[r.v.node].tree().best().id; ++secs)
+        r.second({r.v.relay.get(), c.relay.get()});
+    const pb::PathbNode::HoldState s = h[r.j.node].hold_state();
+    check(mined && h[r.j.node].tree().best().id == h[r.v.node].tree().best().id && !s.late && s.epoch_cur == 1
+                  && h[r.j.node].ar().rows().size() == 1 && r.j.relay->strikes_of(r.w.id(r.j.node, c.node)) == 0,
+          "open_link_moved_peer: C's next carrier is the new stop: in " + std::to_string(secs)
+                  + " s J is on C's chain past 24, over the same link");
+}
+
+// ... the joiner path: J, an empty store, waits after an attempt at a server on the old chain. The server goes over to a
+// chain with the new rules; the same pair's next attempt, with no new HELLO, reads that chain.
+void open_link_joiner() {
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t y = pb::window_h_act(kVoteRp, 0), young = 60;
+    ChainShape votes, up;
+    votes.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t x) {
+        b.side.ballot = pb::make_ballot(x / kVoteRp.window == 0 ? 1 : 0, false);
+    };
+    up.tweak = [y](pb::ReceiptBodyV3& b, std::uint64_t x) {
+        b.side.ballot = pb::make_ballot(1, false);
+        if (x >= y) b.side.rules_epoch = 1;
+    };
+    KatNode old(net, kPruneJ, kVoteRp), release(net, kPruneJ, kVoteRp, with);
+    grow(old, young, votes);
+    grow(release, young, up);
+    Harness h(net);
+    const auto server = [&](const KatNode& n) {
+        pb::LoadedState st{kat_head(*n.net), n.tree, n.store, n.ar, n.bodies, 0, 0, {}};
+        for (const auto& [id, ref] : n.net->book.refs) st.refs[id] = ref;
+        st.refs[n.net->author_id] = n.net->author;
+        pb::PathbNodeConfig cfg = h.config(n.T, true, kPruneJ);
+        cfg.rp = kVoteRp;
+        return std::make_unique<pb::PathbNode>(cfg, h.io(0), std::move(st), nullptr);
+    };
+    h.nodes.push_back(server(old));
+    pb::PathbNodeConfig cfg = h.config(with, false);
+    cfg.rp = kVoteRp;
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(1)));
+    KatTransport tr(h, 1);
+    h[1].set_join_transport(&tr);
+    h.mon_tip = h_pos(young) + 1;
+    (void)h.hello(1, 0);
+    (void)h[1].offer_empty_store_tip(0);
+    const pb::JoinStep st = h[1].run_join();
+    const bool late = st.report && st.report->vote_at == y && h[1].hold_state().late && !h[1].joiner().queue().excluded(0)
+                      && h[1].joiner().queue().size() == 1;
+    h.nodes[0] = server(release);
+    const pb::JoinStep st2 = h[1].run_join();
+    const pb::PathbNode::HoldState s = h[1].hold_state();
+    check(late && st2.switched && h[1].tree().best().id == release.store.best_tip() && !s.late && s.epoch_cur == 1
+                  && h[1].ar().rows().size() == 1 && h[1].ar().rows()[0].h_act == y,
+          "open_link_moved_peer, the joiner path: the server is kept after the hold; its next attempt reads the chain with the "
+          "new rules and the wait is over" + (st2.report ? ": " + rep_desc(*st2.report) : std::string()));
+    h[1].set_join_transport(nullptr);
+}
+void open_link_moved_peer() {
+    open_link_old_chain_grows();
+    open_link_peer_goes_over();
+    open_link_joiner();
 }
 
 // relaybindswitch: a carrier the walk of a receipt binds and places is counted as a received frame. A, L and X: L, cut
@@ -26241,6 +26362,7 @@ int main(int argc, char** argv) {
                                 {"open_page_never_answered", open_page_never_answered, 1},
                                 // 4,680 grown carriers to below's 16,800
                                 {"memory_passed", memory_passed, 31},
+                                {"open_link_moved_peer", open_link_moved_peer, 3},
                                 {"hp_stale", hp_stale, 0},
                                 {"hp_tipkeep", hp_tipkeep, 2},
                                 {"hp_tip_in_page", hp_tip_in_page, 0},

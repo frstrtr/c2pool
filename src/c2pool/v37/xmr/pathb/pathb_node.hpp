@@ -1388,6 +1388,7 @@ public:
         deferred_.forget_peer(peer);
         header_req_.erase(peer);
         drop_comparison(peer);
+        moved_to_.erase(peer);
         timers_.done(Req{peer, ReqKind::Headers, Hash32{}});
         for (auto it = assemblies_.begin(); it != assemblies_.end();) {
             if (it->first.first == peer) {
@@ -2008,6 +2009,8 @@ public:
         if (const auto pz = owner == HeaderOwner::CatchUp ? paused_.find(peer) : paused_.end(); pz != paused_.end()) {
             r.fold = std::move(pz->second);
             paused_.erase(pz);
+            // a late node: the peer's chain moved on; the comparison goes on to its newest carrier
+            if (const auto m = moved_to_.find(peer); late_ && m != moved_to_.end()) r.fold->stop = m->second;
             r.fork = r.fold->seed;
             r.from = r.fold->last;
             r.stop = r.fold->stop;
@@ -2038,6 +2041,9 @@ public:
     }
     // The catch-up toward `peer` has a paused comparison (its next request resumes it).
     bool comparison_paused(std::uint64_t peer) const { return paused_.count(peer) != 0; }
+    // A late node's peers that moved on: the newest carrier each sent whose parent this node does not hold. The caller
+    // makes it the stop of the catch-up toward that peer. Empty while the node does not wait.
+    const std::map<std::uint64_t, Hash32>& moved_to() const noexcept { return moved_to_; }
     // The node's own next carrier takes new rules by a vote, and the comparison with `peer` shows the old epoch there:
     // bodies asked of that peer from this position on are not placed here.
     bool shows_other_side(std::uint64_t peer) const {
@@ -2183,7 +2189,13 @@ public:
             // a continuation answered with no header decides nothing: the catch-up's comparison pauses
             if (fo.n > 0 && req.owner == HeaderOwner::CatchUp && !fo.ended) {
                 out.kind = HeadersOutcome::Kind::Paused;
-                pause_fold(peer, req);
+                // a late node: nothing from the last checked header up to the moved stop: the peer went over to another
+                // chain, and the caller's next request compares anew from the own tip
+                if (late_ && fo.last != req.stop) {
+                    drop_comparison(peer);
+                } else {
+                    pause_fold(peer, req);
+                }
                 return out;
             }
             out.kind = HeadersOutcome::Kind::Keep;
@@ -3409,6 +3421,7 @@ private:
         if (late_ && b.pos >= late_->h_act) {  // a chain with the new rules took the node past that position
             late_.reset();
             paused_.clear();  // the comparisons were made against the tip below it
+            moved_to_.clear();
         }
         const std::uint64_t x = b.pos + 1;
         if (late_ || !vote_acts(cfg_.rp, b.rs, x, table())) return;
@@ -3519,6 +3532,7 @@ private:
         late_.reset();
         late_clock_.reset();
         late_open_ = false;
+        moved_to_.clear();
         assemblies_.clear();
         abandoned_.clear();
         closed_.clear();
@@ -3934,7 +3948,13 @@ private:
                 return;
             }
         }
+        const Hash32 id = f.id;
         const bool stored = deferred_.park(*tree_, std::move(f));
+        // a late node: the chain a linked peer is on now (a carrier asked as a parent is an older one of the same chain)
+        if (late_ && *r.missing == Missing::ParentUnknown && stored && id != Hash32{} && peers_.count(peer) != 0
+            && parent_asked_.count(id) == 0) {
+            moved_to_[peer] = id;
+        }
         // FC_GETCARRIER(parent) for a frame parked now (a copy held already asks nothing), whose parent is neither held,
         // nor parked, nor asked within P-53, while headers first is not live
         if (*r.missing == Missing::ParentUnknown && peer != kOwnPeer && stored && !headers_first_live()
@@ -4500,6 +4520,7 @@ private:
     std::optional<LateWait> late_;                // the node waits below this activation position (memory only)
     std::optional<LateWait> late_clock_;          // the one clock of the question's open comparisons
     bool late_open_ = false;                      // such a comparison was open at the last question
+    std::map<std::uint64_t, Hash32> moved_to_;    // a late node: its peers' newest carrier with no held parent, by peer
     std::map<Hash32, std::uint64_t> bodies_asked_;  // FetchBodies ids not placed yet: their last ask time (s)
     std::map<Hash32, std::uint64_t> parent_asked_;  // parent asks of ParentUnknown DEFERs: their last ask time (s)
     std::uint64_t parent_asks_ = 0;                 // parent asks sent
