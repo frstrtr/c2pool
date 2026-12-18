@@ -199,8 +199,8 @@ ServePassOut serve_pass(Ops& ops, ServePassState& st, ServeDueIn in) {
 }
 
 // THE ORDERED STOP of the serve loop (main's teardown), in this order:
-//   1 intake    the listener's intake stop: no new submit is read; the queued ones stay queued, still verified and
-//               answered by the listener
+//   1 intake    the listener's intake stop: one last read, then the listening socket and every miner's connection
+//               closed; the queued submits stay queued, still verified by the listener, with no reply
 //   2 hits      the lane gate read ONCE, from the listener (lane_suspended(): the gate the last pass applied); the CPU
 //               miner halted, its queued hits handed back and each run through withdraw_miner_job: to the hit
 //               function (main's on_hit) with the gate open, dropped with it closed
