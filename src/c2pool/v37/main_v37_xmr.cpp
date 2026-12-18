@@ -1098,9 +1098,18 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     li.p = P;
     li.rp = RP;
     li.T = nc.T;
-    li.journal_depth = nc.journal_depth;
     li.chain = nc.record_chain;
-    pb::LoadResult lr = pb::pathb_load(*kv, sr.identity.pool_id, G, li);
+    // the depth asked (--journal-depth) and the depth the node runs with, which every reader of the configuration sees
+    const std::uint64_t depth_asked = in.journal_depth;
+    const std::uint64_t depth_floor = pb::journal_j0(P, pb::kSealDepth);
+    pb::StoreForStart started = pb::load_store_for_start(
+            [&](std::uint64_t depth) {
+                li.journal_depth = depth;
+                return pb::pathb_load(*kv, sr.identity.pool_id, G, li);
+            },
+            depth_floor, depth_asked);
+    nc.journal_depth = started.depth;
+    pb::LoadResult& lr = started.lr;
     if (lr.fault != pb::StoreFault::None && lr.fault != pb::StoreFault::NoHead && !pb::store_readable(*kv)) {
         // a store LevelDB cannot read: an adoption could not write into it; moved aside, an empty store in its place
         // (the load failure stands: the joiner path)
@@ -1205,12 +1214,16 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         node = std::make_unique<pb::PathbNode>(nc, io, std::move(*lr.state), kv.get());
         std::printf("store: %s loaded: best position %llu\n", store_dir.string().c_str(),
                     static_cast<unsigned long long>(node->tree().best().pos));
+        if (nc.journal_depth < depth_asked)
+            std::printf("%s\n", pb::store_carries_line(store_dir.string(), nc.journal_depth, depth_asked,
+                                                       node->tree().best().pos)
+                                        .c_str());
         std::printf("store: side carriers (K_PSIDE): %zu placed, %zu skipped, %zu torn rows moved aside\n",
                     side_loaded, side_skipped, side_aside);
     } else {
         node = std::make_unique<pb::PathbNode>(nc, io, kv.get(), pb::PathbNode::LoadFailed{});
-        std::printf("store: %s load failed (fault %u at %llu, check %u): the joiner path\n", store_dir.string().c_str(),
-                    static_cast<unsigned>(lr.fault), static_cast<unsigned long long>(lr.at), static_cast<unsigned>(lr.check));
+        // the joiner path
+        std::printf("%s\n", pb::store_failed_lines(store_dir.string(), started, depth_floor).c_str());
     }
     relay->attach(*node);
     {
@@ -1579,6 +1592,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     struct NodeView {
         pb::Hash32 best{};
         std::uint64_t pos = 0;
+        std::uint64_t base = 0;  // the journal base
         std::string cum_work;
         pb::PathbNode::HoldState hold{};
         bool poisoned = false;
@@ -1607,6 +1621,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             const pb::CarrierNode& b = n.tree().best();
             v.best = b.id;
             v.pos = b.pos;
+            v.base = n.store().base_pos();
             v.cum_work = u128_dec(b.cum_work.lo, b.cum_work.hi);
             v.hold = n.hold_state();
             v.poisoned = n.poisoned();
@@ -1978,6 +1993,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         tstatus_why.empty() ? "" : " ", tstatus_why.c_str(), static_cast<unsigned long long>(templates));
             std::printf("%s\n", pb::status_time_line(status_t_ms).c_str());
             std::printf("%s\n", pb::status_roots_line(cur ? &cur->tip : nullptr).c_str());
+            if (const std::optional<std::string> jl = pb::journal_depth_line(nv.pos, nv.base, depth_asked))
+                std::printf("%s\n", jl->c_str());
             if (nv.poisoned || fork_fuse || template_kept || nv.coinbase_internal != 0 || nv.hold.hold)
                 std::printf("  ALARM:%s%s%s%s%s\n", nv.poisoned ? " store-poisoned(no template; the joiner path at the next start)" : "",
                             fork_fuse ? " fork-fuse" : "", template_kept ? " template-kept" : "",
@@ -2439,7 +2456,7 @@ static void print_help() {
             " the pool:\n"
             "  --pathb-launch               the pool's first node: build templates with no Path B peer\n"
             "  --vote no                    ballot no for the open deployment (default yes)\n"
-            "  --journal-depth <n>          positions rewound by the journal (default and floor 1152; raise only)\n"
+            "%s"
             "  --pathb-deployments <file>   kind-2 deployment descriptors, 59-byte records (test networks)\n"
             "  --pathb-key-cache-mb <n>     the coinbase key cache (default 64)\n"
             "  --pathb-penalty-fill         fill the template into the penalty zone (default off)\n"
@@ -2522,7 +2539,8 @@ static void print_help() {
             "  --alt-max-blocks <n>         alternative Monero blocks the follower keeps and serves (default 720 = k_alt,\n"
             "                               one full context climb; at least 1)\n"
             "  --alt-max-bytes <n>          lowers the bytes of verified alternative blocks kept (derived: the blocks x\n"
-            "                               the context block cap at the node's view)\n");
+            "                               the context block cap at the node's view)\n",
+            pb::journal_depth_help().c_str());
 }
 
 int main(int argc, char** argv) {
