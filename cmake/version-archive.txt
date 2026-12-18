@@ -1,1 +1,1 @@
-$Format:%(describe:tags=true)$
+$Format:%(describe:tags=true,abbrev=12)$
