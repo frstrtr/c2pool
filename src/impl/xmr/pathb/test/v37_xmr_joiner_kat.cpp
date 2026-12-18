@@ -2406,7 +2406,7 @@ void latejoin() {
               "late_join_at_first_position: the carrier at x0 is judged on its claimed epoch; the end comes at the next "
               "position, a local alarm, no token" + tail(x));
     }
-    // the adopted S past the activation position, window 0 no longer kept: x0 1,565
+    // the adopted S past the activation position, window 0 its one kept window: x0 1,565
     {
         OneJoin x = join_with(T, so, 4900);
         check(x.r && x.r->span.x0 == 1565 && x.r->end == pb::AttemptEnd::NotServed && x.r->at == x.r->span.x0 &&
