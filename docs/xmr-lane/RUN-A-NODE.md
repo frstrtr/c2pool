@@ -407,6 +407,7 @@ What the flags do:
 | `--relay-peer <host:port>` | dial a pool node. Repeat it for more peers. |
 | `--join-min-peers <n>` | pool nodes this node must be linked to before it takes over the pool's payout state (default 2) |
 | `--no-relay-bootstrap` | do not dial the network's bootstrap peers (see [BOOTSTRAP-NODES.md](BOOTSTRAP-NODES.md)) |
+| `--relay-discovery <on\|off>` | ask the peers for more peers, keep a list of them and dial them (default on) |
 | `--payout-address <addr>` | the payee of the in-process miner's jobs |
 | `--stratum-bind-host <ip>`, `--stratum-port <p>` | where miners connect (default `127.0.0.1:3333`) |
 | `--give-author-pct <p>` | the author's weight share in this node's jobs, in percent |
@@ -471,6 +472,35 @@ its jobs back, and one `launch:` log line names the reason:
   (`lane SUSPEND: causes=launch-order-over`). New work comes when the pool's
   chain arrives, or when a change of the Monero chain makes the order count
   again: the starting block is 62 deep once more, or back on the chain.
+
+**A peer's name can keep the order waiting.** The log then says
+`the launch order waits: a peer names a chain of this pool`. It waits as long
+as that peer is connected, also when the chain turns out not to be valid. Ask
+the other owners first. If one of them holds a chain of this pool, do nothing:
+it comes to your node. Go on without peers only when you know that nobody
+holds one and that no other node has `--pathb-launch`. If a chain does exist,
+you begin a second one, and work is lost when the two meet.
+
+1. Stop the node and start it with the same flags, but without
+   `--relay-listen` and `--relay-peer`, and with `--no-relay-bootstrap` and
+   `--relay-discovery off`. The log says `listen=off peers=0 seeds=0
+   discovery=off`: nobody can reach the node and it dials nobody. The launch
+   day goes on meanwhile. If you expect this case, start like this on the day
+   before.
+2. Wait for the first carrier: the `status:` line shows `best pos=1` or more.
+   Each carrier is on the disk before the node goes on, so a power cut loses
+   none. The node then goes on alone after a restart too.
+3. Take your miners off and wait until the `status:` line shows `pending=0`.
+   Pending shares are not on the disk, and without a peer no other node has
+   them: they are lost when the node stops. If the number stays above 0,
+   connect one miner until its next share has taken them in. With `--mine`,
+   stop at a moment when the line shows `pending=0`.
+4. Stop the node and start it with its usual flags. Its peers take the chain
+   from it. The launch sign keeps it from beginning a second one.
+
+The price: from the first carrier until a peer has taken the chain in step 4,
+the chain stands in one store only. If that store is lost, all the work in it
+is lost, and the node does not begin again. Keep this time short.
 
 **If the three blocks pass without a carrier,** nobody can begin this pool's
 chain any more. Every node of the pool needs a new pool identity with a new
