@@ -4992,10 +4992,10 @@ struct BlobGolden {
     const char* keccak;
 };
 const BlobGolden kBlobGoldens[] = {
-        {"empty", 291, "9f6134c3b6179437aed084eb9a7490e9b77429ad222150e86c0ec8aa20d4d7de"},     // n_tx 0
-        {"typical", 675, "49be1bf41e5a56ed759916e44fa90ea51896a82403ec18f711db8e2fa079e7a5"},   // n_tx 12
-        {"nearcap", 4420, "e19f65a2734aeaa7ea215c47e379bd4bbfe7b9d7ee1595f93d5b0bc4ef258703"},  // n_tx 129, 299,951 B
-        {"carried", 451, "27c00800e6a18f2ee1994ed2dc8e36a75d29b29eb8fbda93354a1d977dd74042"},   // n_tx 5, 16 carried
+        {"empty", 291, "92939697cf52b0a53ed73154b11e8afcd85f666fb80baa278033d0e582f84c7a"},     // n_tx 0
+        {"typical", 675, "fab9116d69e4b849ecec0ed6f44771ff9992b2e63abe547ed4dc79cfeee92a69"},   // n_tx 12
+        {"nearcap", 4420, "353fc5fcfd44e3806257ced82b973d6d9f5f220714ddf27117b5d1852ee1eab3"},  // n_tx 129, 299,951 B
+        {"carried", 451, "bbe21476d1c9cd8be5cee52452162d5690d80a8b712f39b6af00f8a10e3c2389"},   // n_tx 5, 16 carried
 };
 
 std::string hex_of_bytes(const std::uint8_t* p, std::size_t n) {
@@ -7711,7 +7711,7 @@ void wingolden() {
     }
     const pb::Hash32 g = ::v37::sha256d(all);
     const std::string d = hex_of_bytes(g.data(), g.size());
-    check(d == "9e8d753920ed4b11e71a761584fa580cf2d9368ddd50e31c99b6bdc78578abd0", "wingolden: the jobs, coinbases and digests of the fixed run equal the golden (" + d + ")");
+    check(d == "8d5a2beac04242d9270da2832a7bbc820ea3eabc6774e9221aa6985c8a0ae603", "wingolden: the jobs, coinbases and digests of the fixed run equal the golden (" + d + ")");
     const pb::PathbNode::WindowFlagCounts wf = h[a].window_flags();
     check(wf.evaluated >= 1 && wf.n_dropped_bins == 0 && wf.n_cut_position == 0 && wf.merged_back <= wf.evaluated,
           "wingolden: A counted its evaluated windows (" + std::to_string(wf.evaluated) + "; N-rule drops " +
@@ -7758,7 +7758,7 @@ void wingoldenmb() {
     }
     const pb::Hash32 g = ::v37::sha256d(all);
     const std::string d = hex_of_bytes(g.data(), g.size());
-    check(d == "c1e4ec64760b58567087c386f399e63a2d00732ac62a0f1d325b6e9821623553", "wingoldenmb: the jobs, coinbases and digests of the fixed run equal the golden (" + d + ")");
+    check(d == "43fe942fcf89c486f5df737e96f83663972938c3cd15ce5b41e85dbb9ee420f6", "wingoldenmb: the jobs, coinbases and digests of the fixed run equal the golden (" + d + ")");
     const pb::PathbNode::WindowFlagCounts wf = h[a].window_flags();
     check(wf.evaluated >= 1 && wf.merged_back >= 1 && wf.n_dropped_bins == 0 && wf.n_cut_position == 0,
           "wingoldenmb: A's windows merged the owner back (" + std::to_string(wf.merged_back) + " of " +

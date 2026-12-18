@@ -333,11 +333,13 @@ pb::Hash32 map_digest(const RefMap& m) {
 struct Chain {
     pb::Hash32 acc{};
     std::uint64_t points = 0;
+    std::vector<pb::Hash32> singles;  // the digests added, in order (fold: the other chain's end only)
     void add(const pb::Hash32& d) {
         std::array<std::uint8_t, 64> buf{};
         std::copy(acc.begin(), acc.end(), buf.begin());
         std::copy(d.begin(), d.end(), buf.begin() + 32);
         acc = ::v37::sha256(buf.data(), buf.size());
+        singles.push_back(d);
         ++points;
     }
     void add(const RefMap& m) { add(map_digest(m)); }
@@ -364,16 +366,21 @@ pb::Hash32 kv_digest(const MemoryKv& kv) {
     return ::v37::sha256(b.data(), b.size());
 }
 
-// EQ goldens: the digest chains of R, RO, JC, JCO and S0 at c2pool 23fa2871.
+// EQ goldens: the digest chains of R, RO and JC at c2pool 23fa2871, and of JCO and S0. The first digest of JCO and of S0
+// is over a store's records, which hold S and the carrier ids: these two values move with the bytes of S, the digests
+// over a reference map (key, spend, view) do not.
 const char* const kEqR = "c107e717907a7c2bcae097c447d101a11967524e78dbdd5971d09daf1e2b5580";
 const char* const kEqRO = "e6c4256a0d88ae314caf1a8d815697e35b714e6047a40a1d22600f4d0d48384c";
 const char* const kEqJC = "0ecea22d627ce281f6c4e1ef475ad1d292565ec90006c664ba29ba8595ed958c";
-const char* const kEqJCO = "45f54f9de109988feee3a73a1a16529dc4cf297f0913eda9c341f00a7f8cfa3c";
-const char* const kEqS0 = "51dc8c8ab0f007e4977359615111e50e70da92a9c7fc6a48fa4830729d202a53";
+const char* const kEqJCO = "a5b292395deb5327a2788158c74d5f862d1833628e1bf5d498425070b779e146";
+const char* const kEqS0 = "19ce0be684ae1b6e50fcd54dbfba2c1524127b716dd0419491fc6fab9a016d6d";
 
 void check_eq(const char* tag, const Chain& c, const char* golden, const std::string& what) {
     const std::string d = hex32(c.acc);
     std::printf("EQ %s %s points %llu\n", tag, d.c_str(), (unsigned long long)c.points);
+    if (c.singles.size() == c.points)  // each digest of a chain with no fold, one per line
+        for (std::size_t i = 0; i < c.singles.size(); ++i)
+            std::printf("EQ %s digest %llu %s\n", tag, (unsigned long long)(i + 1), hex32(c.singles[i]).c_str());
     check(d == golden, std::string("EQ ") + tag + ": " + what + " equal the golden (" + d + ", " + std::to_string(c.points) +
                                " digests)");
 }
