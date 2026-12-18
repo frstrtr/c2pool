@@ -76,11 +76,19 @@ green() {
     echo "$v $1 expect='$OK' distinct=${ds:-?}>=$2 depth=${dp:-?}>=$3 log=$log"
 }
 
-run G_A_n22;        green G_A_n22        62429 28
-run G_S_n22;        green G_S_n22        62293 28
-run G_B_n24;        green G_B_n24        84067 30
-run G_BS_n24;       green G_BS_n24       84904 30
-run P_overlap36_MT; green P_overlap36_MT 206128 41
+# The next-only tally counts a ballot for a later epoch as a no, so the states
+# that kept such a ballot apart are gone and these five floors are lower than
+# before it.  Shown by three variants of the model: the tally and the three
+# other changes since taken out, the old numbers come back exactly; only the
+# tally taken out, each run is above its old number; only the tally left in,
+# each run is below it.
+# The three long GREEN runs (G_T_adv2_n18 G_M_n38 G_MT_n40) have not run on
+# this model.  They keep their old floors, which the same cause can make fail.
+run G_A_n22;        green G_A_n22        58765 28
+run G_S_n22;        green G_S_n22        58713 28
+run G_B_n24;        green G_B_n24        79345 30
+run G_BS_n24;       green G_BS_n24       79794 30
+run P_overlap36_MT; green P_overlap36_MT 175958 41
 
 run C01_framehold;        expect C01_framehold        'Invariant HoldOnlyOnConfirmedLockIn is violated'
 run C02_hellodesc;        expect C02_hellodesc        'Invariant FollowerNeverDiverges is violated'
