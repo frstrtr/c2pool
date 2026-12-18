@@ -393,10 +393,11 @@ public:
 
     // INTAKE STOP, the first step of the ordered stop (not on the listener
     // thread). When it returns, the listening socket and every miner's
-    // connection are closed, so a miner goes on to its next pool at once. Each
-    // connection had one last read of what its socket already held: the submits
-    // in it that its budget and its queue have room for were queued, and
-    // nothing else in it was served (close_intake). The queued submits stay,
+    // connection are closed, so a miner goes on to its next pool at once. The
+    // listening socket went first; then each connection had one last read of
+    // what its socket already held, and its close: the submits in it that its
+    // budget and its queue have room for were queued, and nothing else in it
+    // was served (close_intake). The queued submits stay,
     // without their connections: the loop still verifies them one by one
     // (drain_submits takes what is left). For them no reply is written, no share
     // score moves and no ban is recorded, and nothing clears the queue before

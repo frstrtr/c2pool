@@ -2243,11 +2243,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         for (const std::string& l : listener.drain_log()) std::printf("  [stratum] %s\n", l.c_str());
     };
     sops.p2p_first = p2p_first;
-    sops.reannounce = [&] {
+    sops.reannounce = [&](bool last) {
         if (!publisher) return;
         const std::size_t parked = publisher->parked();
         const std::uint64_t late = publisher->late_reached();
-        publisher->reannounce_parked();
+        publisher->reannounce_parked(last);
         std::printf("publish: stop: the parked set (%zu) re-announced once: %llu reached a peer, %zu still parked\n",
                     parked, static_cast<unsigned long long>(publisher->late_reached() - late), publisher->parked());
     };

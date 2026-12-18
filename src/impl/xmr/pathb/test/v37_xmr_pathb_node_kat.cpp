@@ -307,9 +307,10 @@
 //                gate read once, the miner's queued hits (open: every hit
 //                to the sink, a Monero block's submit before its share;
 //                closed: dropped), one run_kept() pass, then the listener,
-//                the keyer, the relay, the save, the re-announce under
-//                p2p-first only, the native node last; the two waits with
-//                no value named as not run;
+//                the re-announce under p2p-first only, one run_kept() pass
+//                more, the keyer, the relay, the save, the re-announce again,
+//                the native node last; the two waits with no value named as
+//                not run;
 //   listwithdraw a change of the carried list (the tick: changed, seq + 1)
 //                withdraws the jobs of the earlier list: their shares are
 //                receipts (own demoted, watched); the re-issued template's
@@ -18877,19 +18878,21 @@ void orderedstop() {
             ops.stop_relay = [&] { order.push_back("relay"); };
             ops.save = [&] { order.push_back("save"); };
             ops.p2p_first = p2p;
-            ops.reannounce = [&] { order.push_back("reannounce"); };
+            ops.reannounce = [&](bool last) { order.push_back(last ? "reannounce(last)" : "reannounce"); };
             ops.stop_backend = [&] { order.push_back("backend"); };
             const pb::OrderedStop s = pb::ordered_stop(ops);
             std::vector<std::string> want = {"intake", "gate", "hits"};
             if (!closed)
                 for (const char* e : {"block", "share(block)", "share"}) want.push_back(e);
-            for (const char* e : {"kept", "listener", "keyer", "relay", "save"}) want.push_back(e);
+            for (const char* e : {"kept", "listener"}) want.push_back(e);
             if (p2p) want.push_back("reannounce");
+            for (const char* e : {"kept", "keyer", "relay", "save"}) want.push_back(e);
+            if (p2p) want.push_back("reannounce(last)");
             want.push_back("backend");
             std::string got;
             for (const std::string& e : order) got += (got.empty() ? "" : ",") + e;
-            check(order == want, leg + "the order: intake stop, gate, hit run, kept, listener, keyer, relay, save, " +
-                                         "re-announce (p2p-first only), native node (" + got + ")");
+            check(order == want, leg + "the order: intake stop, gate, hit run, kept, listener, re-announce (p2p-first " +
+                                         "only), kept, keyer, relay, save, the last re-announce, native node (" + got + ")");
             check(gate_reads == 1 && s.gate_closed == closed,
                   leg + "the lane gate is read once (" + std::to_string(gate_reads) + " reads)");
             const bool hits_ok = closed ? (s.hits && s.hits->dropped == 2 && s.hits->submitted == 0 && sink.shares == 0 &&

@@ -260,17 +260,24 @@ struct Rig {
     }
     // The intake stop while the loop is held in the verification of the first submit of `queued`: that line and the
     // ones after it are read and queued first, `meanwhile` runs (what it sends stays in the sockets), the stop is asked
-    // for, and then the first verification ends (the later ones are held until ver.allow). true: in that order.
+    // for, and then the first verification ends (the later ones are held until ver.allow). true: in that order, and the
+    // stop was through before a later one; else those are let go too, so that no broken rule can hang the rig.
     bool stop_held(int fd, const std::string& queued, const std::function<void()>& meanwhile) {
         ver.allow(0);
         send_raw(fd, queued);
         const bool held = comes_true([&] { return ver.hashes.load() == 1; });
         meanwhile();
-        std::thread t([&] { L.stop_intake(); });
+        std::atomic<bool> returned{false};
+        std::thread t([&] {
+            L.stop_intake();
+            returned = true;
+        });
         const bool asked = comes_true([&] { return L.intake_stopped(); });
         ver.allow(1);
+        const bool through = comes_true([&] { return returned.load(); });
+        if (!through) ver.allow(-1);
         t.join();
-        return held && asked;
+        return held && asked && through;
     }
 };
 std::size_t count_lines(const std::vector<std::string>& log, const std::string& what) {
@@ -883,6 +890,38 @@ int main() {
             P.L.stop();
         }
         bounded("inbound cap", inbound, "127.0.0.74", 5, 3, nullptr);
+
+        // the lines of a last read: first one of the kind named (`spoil` makes it), then a good submit
+        const auto lines = [&](const char* what, const char* src, int taken, bool begun,
+                               const std::function<void(std::string& line)>& spoil) {
+            Rig R(inbound);
+            check((std::string("SD16 listener up (") + what + ")").c_str(), R.up());
+            int fa = -1;
+            const std::string jid = R.login(fa, src, "");
+            std::string line = submit_req(621, jid, 6021);
+            spoil(line);
+            const std::size_t early = begun ? line.size() / 2 : 0;   // sent before the stop and kept by the listener
+            const bool order = R.stop_held(fa, submit_req(620, jid, 6020) + "\n" + line.substr(0, early), [&] {
+                send_raw(fa, line.substr(early) + "\n" + submit_req(622, jid, 6022) + "\n");
+            });
+            bool eof = false;
+            (void)lines_to_eof(fa, 3000, eof);
+            R.ver.allow(-1);
+            const bool all = comes_true([&] { return R.sink.shares.load() == 1 + taken; });
+            R.L.stop();
+            const auto s = R.L.stats();
+            const std::vector<std::string> log = R.L.drain_log();
+            check((std::string("SD16 ") + what + ", and the submit behind it is verified").c_str(),
+                  !jid.empty() && order && eof && all && R.ver.hashes.load() == 1 + taken && s.bans == 0 &&
+                      count_lines(log, " closed, " + std::to_string(taken) + " queued submit(s) kept") == 1,
+                  "verified=" + std::to_string(R.ver.hashes.load() - 1) + " bans=" + std::to_string(s.bans));
+            ::close(fa);
+        };
+        lines("a submit begun before the stop and ended in the last read is taken", "127.0.0.83", 2, true, [](std::string&) {});
+        lines("a line over the line cap is left out of the last read", "127.0.0.84", 1, false,
+              [](std::string& l) { l.insert(1, 1, ' '); });   // still a whole submit, one byte over the cap
+        lines("a line that does not parse is left out of the last read", "127.0.0.85", 1, false,
+              [](std::string& l) { l.pop_back(); });
     }
 
     // ── SD17 bad submits after the close ────────────────────────────────────
@@ -965,6 +1004,7 @@ int main() {
             Q.L.set_lane_suspended(true);
         });
         const bool refused2 = comes_true([&] { return Q.L.stats().rejected_submits == 2; });
+        Q.ver.allow(-1);   // if one of them is hashed after all it must end, or the stop waits for it
         Q.L.stop();
         const auto t = Q.L.stats();
         check("SD19 the lane gate closed before the last read: the submit in it and the queued one are refused unhashed",

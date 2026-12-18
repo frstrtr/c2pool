@@ -37,7 +37,9 @@
 //       the tick's own steps (a block our own best chain disowns is dropped
 //       with no frame); every parked block in one call (three captured
 //       blocks); at most max_parked of them (a policy lowered below the
-//       parked count, a test input).
+//       parked count, a test input). A stop's first call (last = false) ends
+//       no block: one out of attempts or window, or not on our own best chain
+//       at that moment, stays parked; the last call delivers it or ends it.
 //
 // No sockets, no daemon, no RandomX, no threads. Links xmr_node + xmr_coin.
 //
@@ -420,6 +422,58 @@ static void suite_r(const BlockFixture& f) {
             r.pub.reannounce_parked();
             check(r.frames() == 1 && r.pub.orphaned_unreached() == 1 && r.pub.delivered() == 0 && r.pub.parked() == 0,
                   "R6e the tick's own steps: a block our own best chain disowns is dropped without a frame");
+        }
+        for (const bool late_peer : {true, false}) {   // out of attempts at the stop's first call
+            Rig r(f);
+            o2::P2pBlockPublisher::RetryPolicy pol{};
+            pol.max_attempts = 1;                 // test input: the first re-announce is the last one allowed
+            r.pub.set_retry_policy(pol);
+            r.pub.submit_network_block(1, f.nonce, 0);
+            r.pub.reannounce_parked(/*last=*/false);
+            check(r.frames() == 2 && r.pub.parked() == 1 && r.pub.abandoned() == 0,
+                  "R6i the stop's first call sends its frame and abandons no block that is out of attempts");
+            if (late_peer) r.port.state_normal_peers = 2;   // a peer comes during the saves
+            r.pub.reannounce_parked(/*last=*/true);
+            if (late_peer)
+                check(r.frames() == 3 && r.pub.delivered() == 1 && r.found.size() == 1 && r.pub.parked() == 0 &&
+                          r.pub.abandoned() == 0,
+                      "R6j ... so a peer that came before the last call gets it, once", r.pub.last_error());
+            else
+                check(r.frames() == 3 && r.pub.delivered() == 0 && r.pub.parked() == 0 && r.pub.abandoned() == 1 &&
+                          r.logged("RELAY ABANDONED"),
+                      "R6k ... and with no peer the last call ends it, at ERROR");
+        }
+        {
+            Rig r(f);
+            r.pub.submit_network_block(1, f.nonce, 0);
+            r.now += o2::P2pBlockPublisher::RetryPolicy{}.window_ms;   // the window's edge
+            r.pub.reannounce_parked(/*last=*/false);
+            const bool kept = r.frames() == 2 && r.pub.parked() == 1 && r.pub.abandoned() == 0;
+            r.pub.reannounce_parked(/*last=*/true);
+            check(kept && r.pub.parked() == 0 && r.pub.abandoned() == 1,
+                  "R6l the same at the window's edge: the first call leaves it, the last one ends it");
+        }
+        for (const bool back : {true, false}) {   // not on our own best chain at the stop's first call
+            Rig r(f, /*on_best_chain=*/false);
+            r.pub.submit_network_block(1, f.nonce, 0);
+            r.port.state_normal_peers = 2;
+            r.pub.reannounce_parked(/*last=*/false);
+            check(r.frames() == 1 && r.pub.parked() == 1 && r.pub.orphaned_unreached() == 0,
+                  "R6m a block our own best chain does not carry at the first call gets no frame and stays parked");
+            if (back) {                           // our own chain takes it back
+                native::node::ChainMainBlock row{};
+                row.height = f.height;
+                row.id     = f.id;
+                r.chain.rows.push_back(row);
+            }
+            r.pub.reannounce_parked(/*last=*/true);
+            if (back)
+                check(r.frames() == 2 && r.pub.delivered() == 1 && r.pub.parked() == 0,
+                      "R6n ... carried again at the last call, it is announced and delivered", r.pub.last_error());
+            else
+                check(r.frames() == 1 && r.pub.delivered() == 0 && r.pub.parked() == 0 &&
+                          r.pub.orphaned_unreached() == 1,
+                      "R6o ... else the last call drops it without a frame");
         }
         std::vector<BlockFixture> v(3);           // test input: three captured blocks with no transactions
         bool loaded = true;
