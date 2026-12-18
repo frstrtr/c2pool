@@ -12695,6 +12695,8 @@ void launchsign() {
               "launchsign: the sign's write refused, the order given, inside the launch day: the carrier's frame is not "
               "sent, nothing is served, no template is built");
         check(!h[l].sign_owed(), "launchsign: ... the node stopped: no later try in this session");
+        check(tip != pool && h[l].our_hello(1077, 0).tail.best_tip == pool,
+              "launchsign: ... its HELLO names the first position, not the chain that it does not send");
         check(!h[l].poisoned() && kv.data.count(pb::store_keys::poison(0)) == 0 && kv.data.count(tip_key) != 0,
               "launchsign: ... the store holds the carrier and is not marked as failed");
         if (h[l].poisoned() || h[l].tree().best().pos != 1) return;  // no store to load again

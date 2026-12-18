@@ -915,6 +915,8 @@ public:
     JoinStep run_join() { return apply_join(attempt_join()); }
 
     // ---- HELLO (E10) ----
+    // After a refused launch sign it names the tree's root, not the chain that this node does not send: a name that
+    // nobody serves holds back the launch order of the peers.
     PathbHello our_hello(std::uint64_t node_nonce, std::uint16_t listen_port) const {
         PathbHello h;
         h.network = static_cast<std::uint8_t>(cfg_.identity.network);
@@ -922,7 +924,7 @@ public:
         h.pool_id = cfg_.identity.pool_id;
         h.node_nonce = node_nonce;
         h.listen_port = listen_port;
-        const CarrierNode& b = tree_->best();
+        const CarrierNode& b = sign_refused_ ? tree_->genesis() : tree_->best();
         const LaneView v = store_->view_at(b.id);
         // the rules list of the node's epoch_cur (the compiled table's; epoch 0: the network's list)
         PathbLaneRules rules = epoch0_lane_rules(cfg_.identity.network);

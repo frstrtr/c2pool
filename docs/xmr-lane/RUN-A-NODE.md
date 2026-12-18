@@ -482,7 +482,7 @@ when a damaged store was moved aside to `<store>.corrupt-<time>`. One log
 line names the reason. Do not delete or copy this file.
 
 When a node with `--pathb-launch` cannot write the sign before the launch day
-is over, it sends nothing more and the program ends. The log line
+is over, it sends no carrier, gives out no work, and the program ends. The log line
 `launch sign ... NOT WRITTEN` names the file and the reason. The store is good:
 remove the reason (a full disk, for example) and start the node again with the
 same command. Any other node goes on with its work: one log line,

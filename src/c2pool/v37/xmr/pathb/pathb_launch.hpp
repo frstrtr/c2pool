@@ -315,7 +315,7 @@ private:
 // The program's last words when the store holds a carrier and the sign could not say so (PathbNode::sign_refused).
 inline std::string launch_sign_refused_line(const LaunchSignFile& f) {
     return "launch sign " + f.path() + " NOT WRITTEN: " + f.why() +
-           ". The program ends: nothing more is sent and no work is given out. The store is good and is not marked as "
+           ". The program ends: no carrier is sent and no work is given out. The store is good and is not marked as "
            "failed; the next start goes on from it and writes the sign first";
 }
 
