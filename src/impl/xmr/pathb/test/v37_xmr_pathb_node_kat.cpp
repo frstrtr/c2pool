@@ -12442,6 +12442,15 @@ std::size_t carriers_served(Harness& h, std::size_t i, const pb::Hash32& id) {
     q.chain_id = 0;
     return h[i].serve_getcarrier(9, *pb::encode_fc_getcarrier(q, pb::kRuledLaneParams), h.now).frames.size();
 }
+// The frames node i answers to a peer that asks for its headers, and for its buckets at `at` (both answers are at least
+// one frame, a "not served" one too).
+std::size_t pages_served(Harness& h, std::size_t i, const pb::Hash32& at) {
+    const std::vector<std::uint8_t> page = pb::encode_fc_getheaders(pb::GetHeaders{0, pb::Hash32{}, pb::Hash32{}, 16});
+    const std::vector<std::uint8_t> bins = *pb::encode_getbuckets(pb::GetBuckets{0, at, kLaneB0, kLaneB0 + 1});
+    const std::size_t headers = h[i].serve_getheaders(9, page, h.now).frames.size();
+    const std::size_t buckets = h[i].serve_getbuckets(9, bins, h.now).frames.size();
+    return headers == 0 && buckets == 0 ? 0 : headers != 0 && buckets != 0 ? 2 : 1;
+}
 // A node loaded from a copy of `from` with the sign `f`.
 std::size_t load_signed(Harness& h, const MemoryKv& from, const pb::PathbNodeConfig& cfg, pb::LaunchSignFile& f,
                         std::function<void()> at = nullptr) {
@@ -12497,6 +12506,7 @@ void launchsign() {
         (void)h.add(table0(net));  // somebody to send to
         at_start = kv;
         const bool none_yet = calls == 0 && order(l, R::Counts);
+        fs::create_hard_link(d.file(pool), d.base / "same_file");  // a second name of the file that is there now
         const pb::NodeEventResult r = h.mine(l, 1, 4400, false);
         first = h[l].tree().best().id;
         const std::string after = file_bytes(d.file(pool));
@@ -12507,6 +12517,8 @@ void launchsign() {
         check(carriers_out(h, l) == 1 && f.sign() == S::Held && d.open(pool).sign() == S::Held
                       && after.size() == bytes.size() && differ == 1,
               "launchsign: the sign says that the node held a chain (one byte of it changed), and the frame went out");
+        check(file_bytes(d.base / "same_file") == after,
+              "launchsign: the value is changed in place: the file is the one that the empty start wrote");
         const pb::NodeEventResult r2 = h.mine(l, 1, 4401, false);
         check(r2.action == pb::NodeAction::Placed && calls == 1 && carriers_out(h, l) == 2,
               "launchsign: written once: the second carrier writes no sign");
@@ -12593,8 +12605,10 @@ void launchsign() {
         const pb::NodeEventResult r = j ? h[l].on_own_share(*j, 4410, pb::Hash32{}) : pb::NodeEventResult{};
         const pb::Hash32 tip = h[l].tree().best().id;
         check(wrote && r.action == pb::NodeAction::Placed && h[l].sign_refused() && carriers_out(h, l) == 0
-                      && tstatus(h, l) == pb::TemplateStatus::SignRefused && carriers_served(h, l, tip) == 0,
-              "launchsign: the sign's write refused: the carrier's frame is not sent or served, no template is built");
+                      && tstatus(h, l) == pb::TemplateStatus::SignRefused && carriers_served(h, l, tip) == 0
+                      && pages_served(h, l, tip) == 0,
+              "launchsign: the sign's write refused: the carrier's frame is not sent, nothing is served, no template is "
+              "built");
         check(!h[l].poisoned() && kv.data.count(pb::store_keys::poison(0)) == 0 && kv.data.count(tip_key) != 0,
               "launchsign: ... the store holds the carrier and is not marked as failed");
         if (h[l].poisoned() || h[l].tree().best().pos != 1) return;  // no store to load again
@@ -12617,7 +12631,8 @@ void launchsign() {
         pb::LaunchSignFile f3 = d.open(pool);
         const std::size_t l3 = load_signed(h, kv, cfg, f3);
         check(!h[l3].sign_refused() && d.open(pool).sign() == S::Held && h[l3].tree().best().id == tip
-                      && carriers_served(h, l3, tip) == 1 && tstatus(h, l3) == pb::TemplateStatus::Ok,
+                      && carriers_served(h, l3, tip) == 1 && pages_served(h, l3, tip) == 2
+                      && tstatus(h, l3) == pb::TemplateStatus::Ok,
               "launchsign: the next start with the place free: the sign first, then the same chain goes on");
     }
     {  // a waiting node that takes the chain
