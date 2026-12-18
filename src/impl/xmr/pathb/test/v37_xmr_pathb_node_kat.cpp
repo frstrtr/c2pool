@@ -347,24 +347,31 @@
 //                evicted past the deferred store's cap leave it (at most
 //                the cap more indexed);
 //   catchjoin    a store not caught up whose catch-up step stays deferred
-//                on a P_r no node serves: the record stays, the tip offered
-//                to the joiner after kCtxTtlMs, the pair paced on that P_r;
+//                on a P_r no node serves: no mark in its store, the tip
+//                offered to the joiner after kCtxTtlMs, the pair paced on
+//                that P_r;
 //   catchwalk    the same past position 0: a parent walk places the
 //                carriers below the P_r no node serves; the tip is still
 //                offered to the joiner after kCtxTtlMs and attempted;
 //   catchgate    the template gate of a store not caught up: the first
 //                round in flight, verified headers whose bodies are in
 //                flight; a node caught up keeps its templates;
-//   catchrestart the record across a restart; a launch node writes none;
+//   catchrestart no mark that it caught up across a restart, the mark at the
+//                catch-up's end; a launch node at the first position has none;
+//   caughtmark   the store's mark that it caught up: written with the node's
+//                own first carrier, at a catch-up's end and for a node that
+//                waited at the first position at the first carrier it
+//                received, a restart after each; a store without it and with
+//                no peer builds no template; a torn one is a load failure;
 //   catchlocator the catch-up's locator steps after a partition;
 //   catchkeep    a store not caught up whose one HELLO peer holds an unheld
 //                lighter tip: the catch-up ends at its reply (its chain kept)
-//                and the store is caught up (the record gone, templates);
+//                and the store is caught up (its mark written, templates);
 //   catchlight   an unheld lighter tip: at most one locator round per HELLO,
 //                none after its reply; the chain never switches;
 //   catchoffer   a store not caught up, partly walked, offered an unheld
 //                lighter tip: one pair, one attempt, rule (4) keeps its chain
-//                and the store is caught up (no record; after a restart no
+//                and the store is caught up (its mark; after a restart no
 //                NoPathbPeer and no first round);
 //   revcatchundec  the catch-up of a store not caught up ended by an
 //                undecodable reply (STRIKE): caught up, its chain kept;
@@ -1250,6 +1257,7 @@ std::unique_ptr<pb::PathbNode> node_from(Harness& h, const KatNode& n, std::uint
     pb::LoadedState st{kat_head(*n.net), n.tree, n.store, n.ar, n.bodies, 0, 0, {}};
     for (const auto& [id, ref] : n.net->book.refs) st.refs[id] = ref;
     st.refs[n.net->author_id] = n.net->author;
+    st.caught_up = true;
     return std::make_unique<pb::PathbNode>(h.config(n.T, true, J), h.io(self), std::move(st), nullptr);
 }
 
@@ -10018,11 +10026,11 @@ void ctxgate() {
 }
 
 // ---------------------------------------------------------------------------
-// catchjoin: a store not caught up (its record K_NCU) whose catch-up DEFERs on a P_r no node serves, before any PoW:
-// the record stays (no reply that DEFERs ends the catch-up), templates continue with the unverified claim noted; once
+// catchjoin: a store not caught up (no mark in it) whose catch-up DEFERs on a P_r no node serves, before any PoW:
+// not caught up (no reply that DEFERs ends the catch-up), templates continue with the unverified claim noted; once
 // the step stays deferred kCtxTtlMs the peer's tip is offered to the joiner; the attempt ends NotServed on that P_r and
 // the pair waits on it (no attempt per tick); a new Path B peer releases it once; the P_r resolving releases it and
-// the node reaches the tip, caught up, its record gone.
+// the node reaches the tip, caught up, its mark written.
 std::function<void(pb::PathbNodeIo&)> hide_blocks(std::set<pb::Hash32>& hidden, const pb::FollowerBranchView& view) {
     return [&hidden, &view](pb::PathbNodeIo& io) {
         const auto inner = io.resolve_pr;
@@ -10114,17 +10122,17 @@ void catchjoin() {
     KatRelay j = kat_relay(h, w, table0(net), false, false, [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; }, nullptr,
                            hide_blocks(hidden, hview), true);
     MemoryKv& kvj = *h.kvs.back();
-    const std::string ncu = pb::store_keys::ncu(0);
-    const bool rec0 = kvj.data.count(ncu) != 0;
+    const std::string mark = pb::store_keys::caught(0);
+    const bool rec0 = kvj.data.count(mark) == 0;
     pb::PathbRelayNode& rj = *j.relay;
     w.connect(0, 1);
     w.run();
     const pb::TemplateStatus t1 = h[j.node].make_template(h.now).status;
-    check(rec0 && kvj.data.count(ncu) != 0 && !h[j.node].caught_up() && h[j.node].tree().best().pos == 0
+    check(rec0 && kvj.data.count(mark) == 0 && !h[j.node].caught_up() && h[j.node].tree().best().pos == 0
                   && rj.stats().headers_ctx_deferred.load() >= 1 && t1 != pb::TemplateStatus::CatchingUp
                   && t1 != pb::TemplateStatus::NoPathbPeer && h[j.node].unverified_claims()
                   && h[j.node].joiner().queue().size() == 0,
-          "catchjoin: the catch-up DEFERs on a P_r no node serves, before any PoW: not caught up, the record stays, no "
+          "catchjoin: the catch-up DEFERs on a P_r no node serves, before any PoW: not caught up, no mark, no "
           "template gate (the unverified claim noted), no join yet");
     std::uint64_t offers_before = 0;
     for (int k = 0; k < 125; ++k) {  // 625 s
@@ -10181,10 +10189,10 @@ void catchjoin() {
                 h[j.node].caught_up() ? 1 : 0, (unsigned long long)rj.stats().join_releases.load(),
                 (unsigned long long)rj.stats().join_attempts.load());
     bool rec_gone = true;
-    for (const auto& kv : h.kvs) rec_gone = rec_gone && (kv.get() != &kvj || kvj.data.count(ncu) == 0);
+    for (const auto& kv : h.kvs) rec_gone = rec_gone && (kv.get() != &kvj || kvj.data.count(mark) != 0);
     check(h[j.node].tree().best().id == h[a.node].tree().best().id && h[j.node].caught_up() && rec_gone
                   && rj.stats().join_releases.load() >= 1 && rj.stats().strikes.load() == 0 && rj.stats().bans.load() == 0,
-          "catchjoin: the P_r resolves: the pair released, J reaches A's tip, caught up, its record gone; no token");
+          "catchjoin: the P_r resolves: the pair released, J reaches A's tip, caught up, its mark written; no token");
     (void)c;
 }
 
@@ -10194,7 +10202,7 @@ void catchjoin() {
 //             ends it; a later connection never opens it again;
 //   verified  headers J verified win while their bodies are in flight: CatchingUp; no progress within P-53 lapses it,
 //             and that tip does not hold the gate again;
-//   caught    a node caught up (its record gone) whose peer reconnects every 11 s with heavier verified headers and
+//   caught    a node caught up (its mark written) whose peer reconnects every 11 s with heavier verified headers and
 //             bodies in flight: templates continue.
 pb::TemplateStatus tstatus(Harness& h, std::size_t i) { return h[i].make_template(h.now).status; }
 void catchgate() {
@@ -10275,7 +10283,7 @@ void catchgate() {
             j.relay->tick();
             w.run();
         }
-        const bool caught = h[j.node].caught_up() && kvj.data.count(pb::store_keys::ncu(0)) == 0
+        const bool caught = h[j.node].caught_up() && kvj.data.count(pb::store_keys::caught(0)) != 0
                             && h[j.node].tree().best().id == h[a.node].tree().best().id;
         bool cont = true;
         for (int r = 0; r < 3; ++r) {
@@ -10289,15 +10297,16 @@ void catchgate() {
             cont = cont && tstatus(h, j.node) != pb::TemplateStatus::CatchingUp;
             w.edit = nullptr;
         }
-        check(ok && caught && cont, "catchgate: a node caught up (its record gone) keeps its templates while its peer "
+        check(ok && caught && cont, "catchgate: a node caught up (its mark written) keeps its templates while its peer "
                                     "reconnects every 11 s with heavier headers and bodies in flight");
     }
 }
 
 // ---------------------------------------------------------------------------
-// catchrestart: a store not caught up keeps its record across a restart: J placed three carriers by a partial walk,
-// restarted with no peer: NoPathbPeer; a peer whose claim wins opens the first round (CatchingUp) and P-53 with nothing
-// in flight ends it; caught up, the record leaves and a restart builds templates; a launch node writes no record.
+// catchrestart: a store not caught up stays so across a restart: J placed three carriers by a partial walk, restarted
+// with no peer: NoPathbPeer; a peer whose claim wins opens the first round (CatchingUp) and P-53 with nothing in flight
+// ends it; caught up, the mark is written and a restart builds templates; a launch node at the first position has no
+// mark, after a restart there neither, and builds.
 void catchrestart() {
     const KatNet net;
     Harness h(net);
@@ -10308,13 +10317,13 @@ void catchrestart() {
     }
     const std::size_t jn = h.add(table0(net), false, 1152, true);
     MemoryKv& kvj = *h.kvs.back();
-    const std::string ncu = pb::store_keys::ncu(0);
+    const std::string mark = pb::store_keys::caught(0);
     for (std::uint64_t x = 1; x <= 3; ++x) {
         const std::optional<pb::Hash32> id = h[a].store().best_at(x);
         if (id) (void)h[jn].on_carrier(a, *pb::encode_fc_carrier(0, *h[a].bodies().get(*id), 16));
         h.pump();
     }
-    const bool walked = h[jn].tree().best().pos == 3 && !h[jn].caught_up() && kvj.data.count(ncu) != 0;
+    const bool walked = h[jn].tree().best().pos == 3 && !h[jn].caught_up() && kvj.data.count(mark) == 0;
     const std::size_t j2 = load_node(h, kvj, h.config(table0(net)));
     MemoryKv& kv2 = *h.kvs.back();
     const pb::TemplateStatus s0 = tstatus(h, j2);
@@ -10336,10 +10345,11 @@ void catchrestart() {
     const std::size_t al = h.add(table0(net), true, 1152, true);
     MemoryKv& kva = *h.kvs.back();
     const std::size_t a2 = load_node(h, kva, h.config(table0(net), true));
-    check(kv2.data.count(ncu) == 0 && h[j3].caught_up() && tstatus(h, j3) != pb::TemplateStatus::NoPathbPeer
-                  && kva.data.count(ncu) == 0 && h[al].caught_up() && h[a2].caught_up()
+    check(kv2.data.count(mark) != 0 && h[j3].caught_up() && tstatus(h, j3) != pb::TemplateStatus::NoPathbPeer
+                  && kva.data.count(mark) == 0 && !h[al].caught_up() && !h[a2].caught_up()
                   && tstatus(h, a2) == pb::TemplateStatus::Ok,
-          "catchrestart: caught up, the record leaves and a restart builds templates; a launch node writes none");
+          "catchrestart: caught up, the mark is written and a restart builds templates; a launch node at the first "
+          "position has none and builds");
 }
 
 // ---------------------------------------------------------------------------
@@ -12077,10 +12087,107 @@ Branches branches(Harness& h, FakeWire& w, const KatNet& net, int shared, int ow
     return o;
 }
 
-// catchkeep: a store not caught up (its record K_NCU) holding A's chain (6 positions, placed by a walk with no HELLO,
+// caughtmark: the store's mark that it caught up (K_CAUGHT), with a restart after each place that writes it.
+//   own      a launch node: no mark at the first position, after a restart there neither; its own first carrier writes
+//            it in that carrier's batch; restarted without the flag and with no peer it builds templates; the batch
+//            refused: no mark, the store poisoned;
+//   before   a store without the mark, with the row an earlier version wrote or without it: not caught up; with no
+//            peer no template; that row is not read;
+//   torn     a torn mark: a load failure;
+//   cleared  an empty start over leftover rows: both deleted in its batch;
+//   waiting  a node at the first position beside a launch node at the first position: not caught up, no line; the first
+//            carrier it receives ends it: one line at position 1, the mark; restarted with no peer it builds templates.
+void caughtmark() {
+    const KatNet net;
+    const std::string mark = pb::store_keys::caught(0);
+    pb::LoadInputs in;
+    in.T = table0(net);
+    in.journal_depth = 1152;
+    {
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true, 1152, true);
+        MemoryKv& kv = *h.kvs.back();
+        const bool none = kv.data.count(mark) == 0 && !h[a].caught_up();
+        const std::size_t r0 = load_node(h, kv, h.config(table0(net), true));
+        check(none && h.kvs.back()->data.count(mark) == 0 && !h[r0].caught_up(),
+              "caughtmark: a launch node at the first position: no mark, not caught up, after a restart there neither");
+        const auto commits = kv.commits;
+        h.tick_monero();
+        const pb::NodeEventResult own = h.mine(a, 1, 4100, false);
+        h.q.clear();
+        check(own.action == pb::NodeAction::Placed && h[a].tree().best().pos == 1 && kv.commits == commits + 1
+                      && kv.data.count(mark) != 0 && h[a].caught_up(),
+              "caughtmark: its own first carrier writes the mark in that carrier's batch");
+        const std::size_t r1 = load_node(h, kv, h.config(table0(net)));
+        check(h[r1].caught_up() && tstatus(h, r1) == pb::TemplateStatus::Ok,
+              "caughtmark: restarted without the flag and with no peer it builds templates");
+        MemoryKv before = kv;
+        before.data.erase(mark);
+        const std::size_t r2 = load_node(h, before, h.config(table0(net)));
+        before.data[pb::store_keys::ncu(0)] = "a row of an earlier version";
+        const std::size_t r3 = load_node(h, before, h.config(table0(net)));
+        check(!h[r2].caught_up() && tstatus(h, r2) == pb::TemplateStatus::NoPathbPeer && !h[r3].caught_up()
+                      && tstatus(h, r3) == pb::TemplateStatus::NoPathbPeer,
+              "caughtmark: a store without the mark: not caught up, no template with no peer; an earlier version's row is "
+              "not read");
+        MemoryKv torn = kv;
+        torn.data[mark].pop_back();
+        check(pb::pathb_load(torn, net.pool_id, net.rules_g, in).fault == pb::StoreFault::Work,
+              "caughtmark: a torn mark is a load failure");
+        MemoryKv left = kv;
+        left.data[pb::store_keys::ncu(0)] = "a row of an earlier version";
+        const std::size_t e = h.nodes.size();
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(table0(net), true), h.io(e), &left));
+        check(left.data.count(mark) == 0 && left.data.count(pb::store_keys::ncu(0)) == 0 && !h[e].caught_up(),
+              "caughtmark: an empty start over leftover rows deletes both and is not caught up");
+        h.nodes[e].reset();  // before its store goes
+    }
+    {
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true, 1152, true);
+        MemoryKv& kv = *h.kvs.back();
+        h.tick_monero();
+        kv.fail_next = 1;
+        const pb::NodeEventResult own = h.mine(a, 1, 4110, false);
+        check(own.action == pb::NodeAction::NodeInternal && h[a].poisoned() && kv.data.count(mark) == 0 && !h[a].caught_up(),
+              "caughtmark: the first carrier's batch refused: the store poisoned, no mark, not caught up");
+    }
+    {
+        Harness h(net);
+        FakeWire w;
+        KatRelay a = kat_relay(h, w, table0(net), true);
+        KatRelay j = kat_relay(h, w, table0(net), false, false, nullptr, nullptr, nullptr, true);
+        MemoryKv& kvj = *h.kvs.back();
+        std::map<std::size_t, std::vector<std::string>> lines;
+        g_relay_lines = &lines;
+        w.connect(1, 0);
+        w.run();
+        for (int k = 0; k < 3; ++k) {
+            h.now += 1;
+            j.relay->tick();
+            w.run();
+        }
+        check(h[j.node].tree().best().pos == 0 && !h[j.node].caught_up() && kvj.data.count(mark) == 0
+                      && caught_of(lines, j.node).empty(),
+              "caughtmark: a node at the first position beside a peer at the first position: not caught up, no line");
+        h.tick_monero();
+        const bool mined = mine_on(h, w, a.node, 1, 4120);
+        g_relay_lines = nullptr;
+        const std::vector<std::string> cl = caught_of(lines, j.node);
+        const std::optional<CaughtLine> c = cl.size() == 1 ? parse_caught(cl[0]) : std::nullopt;
+        check(mined && h[j.node].tree().best().pos == 1 && h[j.node].caught_up() && kvj.data.count(mark) != 0 && c
+                      && c->form == kCaughtDone && c->pos == 1,
+              "caughtmark: the first carrier it receives ends it: one caught-up line at position 1, the mark written");
+        const std::size_t r = load_node(h, kvj, h.config(table0(net)));
+        check(h[r].caught_up() && tstatus(h, r) == pb::TemplateStatus::Ok,
+              "caughtmark: that node restarted with no peer builds templates");
+    }
+}
+
+// catchkeep: a store not caught up (no mark in it) holding A's chain (6 positions, placed by a walk with no HELLO,
 // then restarted) whose one HELLO peer B holds a lighter branch (positions 1..4 and its own 5): the catch-up toward B's
 // unheld tip steps down to the fork, its reply is kept by the node's own header work, and the catch-up ending by that
-// reply leaves the store caught up: the record leaves, the chain is A's, and with no peer it builds templates.
+// reply leaves the store caught up: the mark is written, the chain is A's, and with no peer it builds templates.
 void catchkeep() {
     const KatNet net;
     Harness h(net);
@@ -12094,8 +12201,8 @@ void catchkeep() {
         if (const std::optional<pb::Hash32> id = h[a].store().best_at(x))
             (void)h[jw].on_carrier(77, *pb::encode_fc_carrier(0, *h[a].bodies().get(*id), 16));
     h.q.clear();
-    const std::string ncu = pb::store_keys::ncu(0);
-    const bool walked = h[jw].tree().best().id == tip_a && !h[jw].caught_up() && kvw.data.count(ncu) != 0;
+    const std::string mark = pb::store_keys::caught(0);
+    const bool walked = h[jw].tree().best().id == tip_a && !h[jw].caught_up() && kvw.data.count(mark) == 0;
     KatRelay j = kat_relay_loaded(h, w, kvw, h.config(table0(net)));
     MemoryKv& kvj = *h.kvs.back();
     const pb::TemplateStatus s0 = tstatus(h, j.node);
@@ -12108,7 +12215,7 @@ void catchkeep() {
     w.run();
     const std::uint64_t t_line = h.now * 1000;  // the relay clock's wall_s() * 1000 (the KAT clock sets no wall_ms)
     const std::uint64_t asks = j.relay->stats().catchup_requests.load();
-    const bool caught = h[j.node].caught_up() && kvj.data.count(ncu) == 0 && !h[j.node].first_round_open();
+    const bool caught = h[j.node].caught_up() && kvj.data.count(mark) != 0 && !h[j.node].first_round_open();
     const bool kept = h[j.node].tree().best().id == tip_a && !h[j.node].holds_tip(h[b].tree().best().id);
     w.links[2]->disconnect(w.id(2, 1));
     w.run();
@@ -12121,10 +12228,10 @@ void catchkeep() {
                 (unsigned long long)h[j.node].tree().best().pos, (unsigned long long)h[b].tree().best().pos,
                 (unsigned long long)asks, caught ? 1 : 0, static_cast<int>(s0), static_cast<int>(s1));
     check(br.ok && walked && claim_loses && s0 == pb::TemplateStatus::NoPathbPeer,
-          "catchkeep: setup (J not caught up at A's tip 6, its record kept; B's tip 5 lighter and not held at J)");
+          "catchkeep: setup (J not caught up at A's tip 6, no mark; B's tip 5 lighter and not held at J)");
     check(asks >= 2 && kept && caught && s1 != pb::TemplateStatus::NoPathbPeer && s1 != pb::TemplateStatus::CatchingUp,
           "catchkeep: the catch-up toward B's unheld lighter tip ends at its reply (A's chain kept) and leaves the store "
-          "caught up: the record gone, templates with no peer (asks " + std::to_string(asks) + ")");
+          "caught up: the mark written, templates with no peer (asks " + std::to_string(asks) + ")");
     std::printf("  catchkeep: %s\n", cl.empty() ? "no caught-up line" : cl[0].c_str());
     check(c && c->form == kCaughtDone && c->pos == 6 && c->pos == h[j.node].tree().best().pos && c->t == t_line,
           "catchkeep: one caught-up line, the done-test form ending \" at pos 6 t=" + std::to_string(t_line) +
@@ -12467,7 +12574,7 @@ void gatepassidle() {
 }
 
 // gatenowin (E-194 (v)): after the first round a page or side-header delivery holds the gate only toward a tip whose
-// verified header work wins. J, a store not caught up (its record K_NCU), holds A's chain (6 shared positions and 35
+// verified header work wins. J, a store not caught up (no mark in it), holds A's chain (6 shared positions and 35
 // of A's own, walked with no HELLO, then restarted); its one HELLO peer B holds a lighter branch (the 6 shared and 30 of
 // its own), so no header B serves wins against J's best. B answers every request of J's catch-up (its locator steps,
 // then its branch in pages of a few headers), one frame every 2 s, for more than P-53: past the first round the gate
@@ -12529,7 +12636,7 @@ void gatenowin() {
                 h[j.node].caught_up() ? 1 : 0, secs, h[j.node].tree().best().id == tip_a ? 1 : 0);
     check(br.ok && walked && !pb::fork_choice_prefers(pb::ChainTip{h[b].tree().best().cum_work, tip_b},
                                                       pb::ChainTip{h[j.node].tree().best().cum_work, tip_a}),
-          "gatenowin: setup (J not caught up at A's tip, its record kept; B's tip lighter, not held at J)");
+          "gatenowin: setup (J not caught up at A's tip, no mark; B's tip lighter, not held at J)");
     check(after_round >= 4 && last_after - first_after > p53 && open_s > p53 && held_s == 0,
           "gatenowin: B keeps answering J's page requests inside P-53 for more than P-53 with no verified win: past the "
           "first round the gate stays open (held " + std::to_string(held_s) + " s, open " + std::to_string(open_s) + " s)");
@@ -12781,7 +12888,7 @@ void draindrop() {
 struct GateReads {
     int open_in_hand = 0, held_in_hand = 0, open_after = 0, held_after = 0;
     void read(Harness& h, std::size_t node) {
-        const bool open = gate_open(h, node), in_hand = !h[node].drain_done();
+        const bool open = gate_open(h, node), in_hand = !h[node].nothing_in_hand();
         if (in_hand) ++(open ? open_in_hand : held_in_hand);
         else ++(open ? open_after : held_after);
     }
@@ -15750,7 +15857,7 @@ void gatewin() {
 // after kCtxTtlMs. The P_r shown again (no Monero tip event: the catch-up's deferred request waits), a frame of A is
 // parked at J's relay (received and not judged; run again 30 s later) and J's attempt completes and adopts: K_NCU
 // stays (its record in the adopted store), no template is built and no caught-up line is printed while that frame is
-// in hand; once it is judged, K_NCU ends, the record leaves the store and the caught-up line is printed.
+// in hand; once it is judged, K_NCU ends, the store gets its mark and the caught-up line is printed.
 void adoptdrain() {
     const KatNet net;
     Harness h(net);
@@ -15777,7 +15884,7 @@ void adoptdrain() {
     KatRelay j = kat_relay(h, w, table0(net), false, false, [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; }, nullptr,
                            hide_blocks(hidden, hview), true);
     MemoryKv& kvj = *h.kvs.back();
-    const std::string ncu = pb::store_keys::ncu(0);
+    const std::string mark = pb::store_keys::caught(0);
     pb::PathbRelayNode& rj = *j.relay;
     std::map<std::size_t, std::vector<std::string>> lines;
     g_relay_lines = &lines;
@@ -15798,13 +15905,13 @@ void adoptdrain() {
         w.run();
     }
     const bool adopted = st && st->switched && st->sw.adopted && h[j.node].joined() != nullptr;
-    const bool kept = !h[j.node].caught_up() && kvj.data.count(ncu) != 0 && rj.parked_size() == 1
+    const bool kept = !h[j.node].caught_up() && kvj.data.count(mark) == 0 && rj.parked_size() == 1
                       && caught_of(lines, j.node).empty();
     h.now += 1;
     rj.tick();
     w.run();
     const pb::TemplateStatus s_due = tstatus(h, j.node);
-    const bool still = !h[j.node].caught_up() && kvj.data.count(ncu) != 0;
+    const bool still = !h[j.node].caught_up() && kvj.data.count(mark) == 0;
     int secs = 0;
     for (; secs < 60 && !h[j.node].caught_up(); ++secs) {  // the parked frame runs at its time and is judged
         h.now += 1;
@@ -15815,18 +15922,18 @@ void adoptdrain() {
     g_relay_lines = nullptr;
     const std::optional<CaughtLine> c = cl.size() == 1 ? parse_caught(cl[0]) : std::nullopt;
     std::printf("  adoptdrain: offered %d; adopted %d (J at %llu); K_NCU kept with the frame in hand %d, after a tick %d "
-                "(status %d); caught up after %d s, the record %s; parked %zu\n",
+                "(status %d); caught up after %d s, the mark %s; parked %zu\n",
                 offered ? 1 : 0, adopted ? 1 : 0, (unsigned long long)h[j.node].tree().best().pos, kept ? 1 : 0,
-                still ? 1 : 0, static_cast<int>(s_due), secs, kvj.data.count(ncu) == 0 ? "gone" : "kept",
+                still ? 1 : 0, static_cast<int>(s_due), secs, kvj.data.count(mark) != 0 ? "written" : "absent",
                 rj.parked_size());
     std::printf("  adoptdrain: %s\n", cl.empty() ? "no caught-up line" : cl[0].c_str());
     check(offered && adopted, "adoptdrain: setup (J's catch-up DEFERs, A's tip offered; the attempt adopts)");
     check(kept && still && (s_due == pb::TemplateStatus::CatchingUp || s_due == pb::TemplateStatus::RestsOnClaims),
-          "adoptdrain: the adoption with a frame received and not judged: K_NCU stays (its record in the adopted store), "
+          "adoptdrain: the adoption with a frame received and not judged: K_NCU stays (no mark in the adopted store), "
           "no template (status " + std::to_string(static_cast<int>(s_due)) + ")");
-    check(h[j.node].caught_up() && kvj.data.count(ncu) == 0 && h.now >= until_s && rj.parked_size() == 0
+    check(h[j.node].caught_up() && kvj.data.count(mark) != 0 && h.now >= until_s && rj.parked_size() == 0
                   && h[j.node].tree().best().id == tip && rj.stats().strikes.load() == 0 && rj.stats().bans.load() == 0,
-          "adoptdrain: the frame judged: K_NCU ends, its record leaves the store; J at A's tip; no token");
+          "adoptdrain: the frame judged: K_NCU ends, the store gets its mark; J at A's tip; no token");
     check(c && c->form == kCaughtDone && c->pos == h[j.node].tree().best().pos,
           "adoptdrain: one caught-up line when K_NCU ends, with its \" at pos <n> t=<ms>\" suffix (lines " +
                   std::to_string(cl.size()) + ")");
@@ -16402,7 +16509,7 @@ void catchoffer() {
     const pb::Hash32 own_tip = h[jn].tree().best().id;
     const pb::Hash32 tip_b = h[b].tree().best().id;
     const bool walked = h[jn].tree().best().pos == 8 && own_tip == h[a].store().best_tip() && !h[jn].caught_up()
-                        && kvj.data.count(pb::store_keys::ncu(0)) != 0 && h[b].tree().best().pos == 3
+                        && kvj.data.count(pb::store_keys::caught(0)) == 0 && h[b].tree().best().pos == 3
                         && h[jn].store().base_pos() > 2;
     const bool lighter = ::c2pool::xmr::native::u128_greater(h[jn].tree().best().cum_work, h[b].tree().best().cum_work);
     KatTransport tr(h, jn);
@@ -16429,9 +16536,9 @@ void catchoffer() {
                   && h[jn].joiner().queue().size() == 0,
           "catchoffer: the one attempt completes and rule (4) keeps J's chain; the pair is not queued again" +
                   (st.report ? std::string(": ") + rep_desc(*st.report) : std::string(": no attempt")));
-    // the completed attempt that rule (4) did not take ends K_NCU: no record; with no peer, and after a restart, no
+    // the completed attempt that rule (4) did not take ends K_NCU: the mark; with no peer, and after a restart, no
     // NoPathbPeer and no first round
-    const bool ended = st.caught_up && h[jn].caught_up() && kvj.data.count(pb::store_keys::ncu(0)) == 0;
+    const bool ended = st.caught_up && h[jn].caught_up() && kvj.data.count(pb::store_keys::caught(0)) != 0;
     const std::size_t jr = load_node(h, kvj, h.config(table0(net), false, J));
     const pb::TemplateStatus s_restart = tstatus(h, jr);
     const pb::HelloCheck hr = h.hello(jr, b);
@@ -16443,7 +16550,7 @@ void catchoffer() {
     check(ended && h[jr].caught_up() && s_restart != pb::TemplateStatus::NoPathbPeer
                   && s_restart != pb::TemplateStatus::CatchingUp && hr.verdict == pb::HelloVerdict::Accept
                   && !h[jr].first_round_open() && s_hello != pb::TemplateStatus::CatchingUp,
-          "catchoffer: the completed attempt that rule (4) did not take ends K_NCU: the record gone; restarted with no "
+          "catchoffer: the completed attempt that rule (4) did not take ends K_NCU: the mark written; restarted with no "
           "peer, templates; a HELLO opens no first round");
 }
 
@@ -16465,8 +16572,8 @@ void revcatchundec() {
         if (const std::optional<pb::Hash32> id = h[a].store().best_at(x))
             (void)h[jw].on_carrier(77, *pb::encode_fc_carrier(0, *h[a].bodies().get(*id), 16));
     h.q.clear();
-    const std::string ncu = pb::store_keys::ncu(0);
-    const bool walked = h[jw].tree().best().id == tip_a && !h[jw].caught_up() && kvw.data.count(ncu) != 0;
+    const std::string mark = pb::store_keys::caught(0);
+    const bool walked = h[jw].tree().best().id == tip_a && !h[jw].caught_up() && kvw.data.count(mark) == 0;
     KatRelay j = kat_relay_loaded(h, w, kvw, h.config(table0(net)));
     MemoryKv& kvj = *h.kvs.back();
     const pb::TemplateStatus s0 = tstatus(h, j.node);
@@ -16482,7 +16589,7 @@ void revcatchundec() {
     w.run();
     const std::uint64_t asks = j.relay->stats().catchup_requests.load();
     const std::uint64_t strikes = j.relay->stats().strikes.load();
-    const bool caught = h[j.node].caught_up() && kvj.data.count(ncu) == 0 && !h[j.node].first_round_open();
+    const bool caught = h[j.node].caught_up() && kvj.data.count(mark) != 0 && !h[j.node].first_round_open();
     const bool kept = h[j.node].tree().best().id == tip_a;
     w.links[2]->disconnect(w.id(2, 1));
     w.run();
@@ -16505,7 +16612,7 @@ void revcatchundec() {
 //   strike  B holds 4 shared and its own 5, 6; J at A's tip 7; B's reply 4, 5, 6 reaches J as 4, 6 (a link broken
 //           inside the reply): STRIKE;
 //   ban     B holds 4 shared and its own 5, which fails its PoW at d at J: BAN.
-// Either way the store not caught up becomes caught up (the record leaves), its chain is kept, and with no peer it
+// Either way the store not caught up becomes caught up (its mark written), its chain is kept, and with no peer it
 // builds templates.
 void catchtok() {
     const KatNet net;
@@ -16523,8 +16630,8 @@ void catchtok() {
             if (const std::optional<pb::Hash32> id = h[a].store().best_at(x))
                 (void)h[jw].on_carrier(77, *pb::encode_fc_carrier(0, *h[a].bodies().get(*id), 16));
         h.q.clear();
-        const std::string ncu = pb::store_keys::ncu(0);
-        const bool walked = h[jw].tree().best().id == tip_a && !h[jw].caught_up() && kvw.data.count(ncu) != 0;
+        const std::string mark = pb::store_keys::caught(0);
+        const bool walked = h[jw].tree().best().id == tip_a && !h[jw].caught_up() && kvw.data.count(mark) == 0;
         KatRelay j = kat_relay_loaded(h, w, kvw, h.config(table0(net)));
         MemoryKv& kvj = *h.kvs.back();
         const pb::TemplateStatus s0 = tstatus(h, j.node);
@@ -16544,7 +16651,7 @@ void catchtok() {
         w.run();
         const pb::PathbRelayStats& st = j.relay->stats();
         const std::uint64_t asks = st.catchup_requests.load(), strikes = st.strikes.load(), bans = st.bans.load();
-        const bool caught = h[j.node].caught_up() && kvj.data.count(ncu) == 0 && !h[j.node].first_round_open();
+        const bool caught = h[j.node].caught_up() && kvj.data.count(mark) != 0 && !h[j.node].first_round_open();
         const bool kept = h[j.node].tree().best().id == tip_a;
         if (w.links[2]->live.count(w.id(2, 1)) != 0) w.links[2]->disconnect(w.id(2, 1));
         w.run();
@@ -16566,7 +16673,7 @@ void catchtok() {
 }
 
 // ---------------------------------------------------------------------------
-// catchheavy: a store not caught up (its record K_NCU; journal depth 4) that walked D's chain 1..8 meets B (A's 1, 2
+// catchheavy: a store not caught up (no mark in it; journal depth 4) that walked D's chain 1..8 meets B (A's 1, 2
 // and its own 3: lighter) and C (A's 1, 2 and its own 3..14: heavier); both forks at 2, below J's journal base. B and C
 // answer J's catch-up requests (from a held id) with no header, as servers that hold none of J's positions; their
 // joiner pages are served. B's tip is offered from the empty reply at position 0 and its attempt completes, rule (4)
@@ -16629,8 +16736,8 @@ HeavyResult catch_heavy(int mode) {  // 0 later, 1 open, 2 silent
         if (const std::optional<pb::Hash32> id = h[d.node].store().best_at(x))
             (void)h[jw].on_carrier(77, *pb::encode_fc_carrier(0, *h[d.node].bodies().get(*id), 16));
     h.q.clear();
-    const std::string ncu = pb::store_keys::ncu(0);
-    out.setup = ok && h[jw].tree().best().pos == 8 && !h[jw].caught_up() && kvw.data.count(ncu) != 0
+    const std::string mark = pb::store_keys::caught(0);
+    out.setup = ok && h[jw].tree().best().pos == 8 && !h[jw].caught_up() && kvw.data.count(mark) == 0
                 && h[a.node].tree().best().pos == 14 && h[b.node].tree().best().pos == 3;
     KatRelay j = kat_relay_loaded(h, w, kvw, h.config(table0(net), false, J),
                                   [](pb::PathbRelayOptions& o) { o.join_min_peers = 1; });
@@ -16717,7 +16824,7 @@ HeavyResult catch_heavy(int mode) {  // 0 later, 1 open, 2 silent
     out.c_asks = rj.stats().catchup_requests.load() - asks0;
     out.j_pos = h[j.node].tree().best().pos;
     out.at_c = h[j.node].tree().best().id == tip_c;
-    out.ncu_end = !h[j.node].caught_up() || kvj.data.count(ncu) != 0;
+    out.ncu_end = !h[j.node].caught_up() || kvj.data.count(mark) == 0;
     if (mode == 2) {
         const std::size_t jr = load_node(h, kvj, h.config(table0(net), false, J));
         (void)h.hello(jr, a.node);
@@ -21345,7 +21452,7 @@ void ownseed() {
 // adoption due.
 bool vii_alone(Harness& h, std::size_t n) {
     const pb::PathbNode& x = h[n];
-    return x.drain_done() && !x.first_round_open() && !x.delivering() && !x.kept_due() && !x.adopt_due();
+    return x.nothing_in_hand() && !x.first_round_open() && !x.delivering() && !x.kept_due() && !x.adopt_due();
 }
 struct ViiReads {
     int open = 0, held = 0, alone = 0;
@@ -24491,6 +24598,7 @@ int main(int argc, char** argv) {
                                 {"revnotcarrier", revnotcarrier, 0},
                                 {"statustime", statustime, 0},
                                 {"statusroots", statusroots, 0},
+                                {"caughtmark", caughtmark, 0},
                                 {"catchkeep", catchkeep, 0},
                                 {"catchlight", catchlight, 0},
                                 {"catchoffer", catchoffer, 0},

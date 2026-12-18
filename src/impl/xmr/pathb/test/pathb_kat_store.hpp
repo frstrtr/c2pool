@@ -126,8 +126,10 @@ struct KatStoreNode {
     pb::WriteResult place(const pb::CarrierBodyV3& c) {
         pb::WriteResult w = place_direct(n, c);
         if (w.outcome == pb::WriteOutcome::Extended) {
-            const pb::LaneBatch b =
+            pb::LaneBatch b =
                     pb::extension_batch(chain, head, n.tree, n.store, n.bodies, pb::receipt_id(c.own), w.batch, w.ar_row);
+            // as a node whose own carrier extends the first position: the store's mark that it caught up
+            if (n.tree.best().pos == 1) b.put(pb::store_keys::caught(chain), pb::encode_caught());
             if (!pb::commit_lane_batch(kv, b)) poison();
         }
         return w;

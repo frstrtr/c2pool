@@ -506,11 +506,10 @@ private:
             const bool cleared = clear_store_batch(*kv_, cfg_.record_chain, b);
             const LaneBatch g = genesis_batch(cfg_.record_chain, head_, *tree_, *store_);
             b.ops.insert(b.ops.end(), g.ops.begin(), g.ops.end());
-            // a store that starts empty and is not launched here has not caught up (K_NCU, cleared when it does)
-            if (!cfg_.launch) b.put(store_keys::ncu(cfg_.record_chain), encode_ncu());
             if (!cleared || !commit_lane_batch(*kv_, b)) poison(tree_->genesis().id);
-            not_caught_up_ = !cfg_.launch;
-            first_round_ = not_caught_up_;
+            // a store that starts empty has not caught up: it holds no K_CAUGHT, with --pathb-launch or without it
+            not_caught_up_ = true;
+            first_round_ = true;
         }
         init_join();
     }
@@ -543,7 +542,8 @@ public:
             resumed_.set_x1(loaded.bound_lo - 1);
             claims_ = &resumed_;
         }
-        not_caught_up_ = loaded.not_caught_up && !cfg_.launch;  // K_NCU: still not caught up after the restart
+        // no K_CAUGHT in the store: not caught up after the restart either; never caught up at the first position
+        not_caught_up_ = !loaded.caught_up || at_first_position();
         first_round_ = not_caught_up_;
         init_join();
     }
@@ -884,7 +884,7 @@ public:
             watch_own_carriers();
         }
         // a completed attempt whose candidate rule (4) did not take: the node keeps its own chain, and a store not
-        // caught up (K_NCU) is caught up (the record leaves the store) once its drain is done (E-193; else the
+        // caught up (K_NCU) is caught up (the store gets K_CAUGHT) once its drain is done (E-193; else the
         // caller's finish_kept)
         if (out.report && out.report->end == AttemptEnd::Completed && !out.sw.adopted && !out.sw.replaced
             && not_caught_up_) {
@@ -1009,33 +1009,39 @@ public:
         const std::optional<AttemptQueue::Pair>& r = open_attempt();
         return r && peers_.count(r->server) == 0;
     }
-    // Caught up (node policy; K_NCU): a store that started empty and was not launched here is not caught up until
-    // every catch-up the caller started from a HELLO ended (its tip held, or its reply's own decision), a join adopts,
-    // or a join attempt completes and rule (4) keeps the node's chain; each also waits until the node holds no frame
-    // it received and has not judged, and no parked frame whose parent it holds (E-193: drain_done).
+    // The best tip is the first position: the node holds no chain of this pool yet.
+    bool at_first_position() const { return tree_->best().pos == 0; }
+    // Caught up (node policy; the state's end is K_NCU's end in these comments, its record K_CAUGHT): a store without
+    // K_CAUGHT is not caught up until the node's own carrier extends the first position, every catch-up the caller
+    // started from a HELLO ended (its tip held, or its reply's own decision), a join adopts, or a join attempt
+    // completes and rule (4) keeps the node's chain; each but the first also waits until the best tip is above the
+    // first position and the node holds no frame it received and has not judged, and no parked frame whose parent it
+    // holds (E-193: drain_done).
     bool caught_up() const noexcept { return !not_caught_up_; }
     // The first catch-up round after the start is in flight (the template gate's first clause).
     bool first_round_open() const noexcept { return first_round_open_; }
-    // The caller's catch-ups ended: the record leaves the store (one batch).
+    // The caller's catch-ups ended, or an adoption's drain is done: the store gets K_CAUGHT (one batch). Nothing at the
+    // first position.
     void note_caught_up() {
-        if (!not_caught_up_) return;
-        not_caught_up_ = false;
-        first_round_ = first_round_open_ = false;
-        ncu_due_ = NcuDue::None;
-        reset_delivery();
+        if (at_first_position() || (!not_caught_up_ && ncu_due_ == NcuDue::None)) return;
+        end_not_caught_up();
         if (kv_ == nullptr || poisoned_) return;
         LaneBatch b;
-        b.del(store_keys::ncu(cfg_.record_chain));
+        put_caught_up(b);
         if (!commit_lane_batch(*kv_, b)) poison(tree_->best().id);
     }
-    // E-193's second half: the node holds no frame it received and has not judged (the caller's inbound frames, the
-    // released carriers not run yet, a RandomX failure's re-run) and no parked frame whose parent it holds.
-    bool drain_done() const {
+    // The node holds no frame it received and has not judged (the caller's inbound frames, the released carriers not
+    // run yet, a RandomX failure's re-run) and no parked frame whose parent it holds.
+    bool nothing_in_hand() const {
         if (!release_q_.empty() || !rx_failed_.empty()) return false;
         for (const auto& [parent, peers] : deferred_.waiting_parents())
             if (const CarrierNode* pn = tree_->find(parent); pn != nullptr && pn->verified) return false;
         return !inbound_idle_ || inbound_idle_();
     }
+    // E-193's second half: nothing in hand, and the best tip above the first position. A due end of a catch-up at the
+    // first position stays due: the caller tries it again after each judged frame, so that the first carrier of the
+    // pool's chain a waiting node receives ends it.
+    bool drain_done() const { return !at_first_position() && nothing_in_hand(); }
     // The caller's inbound frames: true when it holds none it received and has not given to the node (unset: none).
     void set_inbound_idle(std::function<bool()> f) { inbound_idle_ = std::move(f); }
     // The caller's catch-ups: one not ended toward a tip this node does not hold (the template gate's claim case).
@@ -1045,19 +1051,21 @@ public:
     void set_join_delivered(std::function<bool(std::uint64_t)> f) { join_delivered_ = std::move(f); }
     // The template gate's final state (the KATs).
     bool gate_held() const { return gate_holds(); }
-    // A completed join attempt that rule (4) did not take, or an adoption, at a store not caught up: K_NCU ends when
-    // the drain is done (finish_kept, finish_adopted).
+    // A completed join attempt that rule (4) did not take at a store not caught up, or an adoption (its batch cleared
+    // the store): the store gets K_CAUGHT when the drain is done (finish_kept, finish_adopted).
     bool kept_due() const noexcept { return ncu_due_ == NcuDue::Kept && not_caught_up_; }
-    bool adopt_due() const noexcept { return ncu_due_ == NcuDue::Adopted && not_caught_up_; }
+    bool adopt_due() const noexcept { return ncu_due_ == NcuDue::Adopted; }
     bool finish_kept() {
         if (!kept_due() || !drain_done()) return false;
         note_caught_up();
         return true;
     }
+    // True: a store not caught up is caught up now. A node caught up before its adoption only gets its mark again.
     bool finish_adopted() {
         if (!adopt_due() || !drain_done()) return false;
+        const bool ends = not_caught_up_;
         note_caught_up();
-        return true;
+        return ends;
     }
     // Not caught up, templates built: the gate open (gate_holds) with a HELLO tail's tip not held here (the caller logs
     // it).
@@ -3260,10 +3268,11 @@ private:
         load_failed_ = false;
         poisoned_ = false;
         reask_pending_ = false;
-        // an adoption catches up once the drain is done (E-193); until then the adopted store keeps K_NCU
-        // (finish_adopted)
-        not_caught_up_ = ncu && !drain_done();
-        ncu_due_ = not_caught_up_ ? NcuDue::Adopted : NcuDue::None;
+        // an adoption catches up once the drain is done (E-193); until then the adopted store holds no K_CAUGHT
+        // (finish_adopted), at a node that was caught up before it too: its batch clears the mark with the store
+        const bool drained = drain_done();
+        not_caught_up_ = ncu && !drained;
+        ncu_due_ = drained ? NcuDue::None : NcuDue::Adopted;
         first_round_ = first_round_open_ = false;
         reset_delivery();
         ++generation_;
@@ -3276,7 +3285,7 @@ private:
         put_sides(b, cfg_.record_chain, *tree_, *store_, *bodies_);  // the adopted tree's side carriers (K_PSIDE)
         // the lower edge of A's bound work (x1 + 1), read at a restart (K_BLO)
         if (!js->young) b.put(store_keys::blo(cfg_.record_chain), encode_blo(js->x1 + 1));
-        if (not_caught_up_) b.put(store_keys::ncu(cfg_.record_chain), encode_ncu());  // K_NCU until the drain
+        if (drained) put_caught_up(b);  // K_CAUGHT: here, or at the drain's end
         for (const auto& [bin, at] : js->claimed)  // the leaves adopted as claims (K_BCLAIM)
             b.put(store_keys::bclaim(cfg_.record_chain, bin), encode_bclaim(BclaimRecord{bin, at.id, at.digest}));
         if (!cleared || !ab || !commit_lane_batch(*kv_, b)) {
@@ -3573,15 +3582,20 @@ private:
             case WriteOutcome::Extended: {
                 out.action = NodeAction::Placed;
                 ++generation_;
+                // the node's own carrier extends the first position: it begins the pool's chain here, and the store
+                // gets K_CAUGHT in the same batch
+                const bool begins = peer == kOwnPeer && tree_->best().pos == 1;
                 if (PathbKv* kv = store_kv()) {
-                    const LaneBatch b = extension_batch(cfg_.record_chain, head_, *tree_, *store_, *bodies_, r.id,
-                                                        std::move(w.batch), w.ar_row);
+                    LaneBatch b = extension_batch(cfg_.record_chain, head_, *tree_, *store_, *bodies_, r.id,
+                                                  std::move(w.batch), w.ar_row);
+                    if (begins) put_caught_up(b);
                     if (!commit_lane_batch(*kv, b)) {
                         poison(r.id);
                         out.action = NodeAction::NodeInternal;
                         return out;
                     }
                 }
+                if (begins) end_not_caught_up();
                 after_best_change();
                 break;
             }
@@ -3998,6 +4012,16 @@ private:
     BucketServeBudget budget_;
     PathbKv* kv_ = nullptr;
     StoreHead head_;
+    // The store's mark that it caught up (K_CAUGHT), into the caller's batch. Never while the best tip is the first
+    // position.
+    void put_caught_up(LaneBatch& b) const { b.put(store_keys::caught(cfg_.record_chain), encode_caught()); }
+    // The not-caught-up state ends in memory.
+    void end_not_caught_up() {
+        not_caught_up_ = false;
+        first_round_ = first_round_open_ = false;
+        ncu_due_ = NcuDue::None;
+        reset_delivery();
+    }
     // The template gate's state: not caught up (K_NCU), not launched here.
     bool gate_applies() const noexcept { return not_caught_up_ && !cfg_.launch; }
     // The first round ends at its reply or at its request's P-53.
@@ -4083,7 +4107,7 @@ private:
     bool gate_holds() const {
         if (!gate_applies()) return false;
         if (first_round_open_ || delivery_hold()) return true;
-        if (!drain_done()) return true;             // frames in hand
+        if (!nothing_in_hand()) return true;        // frames in hand
         if (ncu_due_ != NcuDue::None) return true;  // a kept attempt or an adoption, until K_NCU ends
         if (join_hold()) return true;               // a join attempt open, its server delivered in it
         return !claim_open();                       // until K_NCU ends, but for a claim-only open catch-up
@@ -4168,7 +4192,7 @@ private:
     }
 
     bool started_empty_ = false;
-    bool not_caught_up_ = false;          // K_NCU
+    bool not_caught_up_ = false;          // K_NCU: in memory; in the store the absence of K_CAUGHT
     bool first_round_ = false;            // the first catch-up round after the start not run yet
     bool first_round_open_ = false;       // ... and in flight (opened by a HELLO tail whose tip is not held)
     std::uint64_t first_round_s_ = 0;     // since when it is open with no request in flight
