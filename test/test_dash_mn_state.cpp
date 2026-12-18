@@ -32,6 +32,8 @@
 
 #include <gtest/gtest.h>
 
+#include <boost/log/core.hpp>
+
 #include <impl/dash/coin/mn_state_machine.hpp>
 #include <impl/dash/coin/mn_seed.hpp>
 #include <impl/dash/coin/mn_checkpoint.hpp>
@@ -42,6 +44,7 @@
 #include <impl/dash/coin/mn_state_db.hpp>
 #include <impl/dash/coin/vendor/providertx.hpp>
 #include <impl/dash/coin/vendor/simplifiedmns.hpp>
+#include <impl/dash/coin/vendor/llmq_commitment.hpp>
 #include <impl/dash/coin/transaction.hpp>
 #include <impl/dash/coin/block.hpp>
 
@@ -49,9 +52,13 @@
 #include <core/pack.hpp>
 #include <core/hash.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <map>
+#include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -2310,6 +2317,10 @@ TEST(DashMnReviveBanState, UnmeasuredBanIsCountedNotGuessed) {
            " (ban height -1, PoSe penalty 0) and dashd set no revive height."
            " Guessing one there moves the masternode 1568 blocks DOWN the"
            " queue — a divergence in the other direction, not a fix.";
+    // This very block pays the masternode, so it stood first before the block
+    // and was not banned: its place is certain again.
+    EXPECT_EQ(r.paid, 1u);
+    EXPECT_TRUE(f.m.entries().at(f.mn).place_certain());
 }
 
 // ── CASE B. A list dated EXACTLY at the pre-block height attesting the
@@ -2421,6 +2432,723 @@ TEST(DashMnReviveBanState, LoadRetiresTheMeasurement) {
     EXPECT_EQ(f.m.ban_state_measured_at(), 0u);
     EXPECT_FALSE(f.m.ban_state_measured_for(2514574));
     EXPECT_EQ(f.m.apply_block(f.blk, 2514574).revive_unmeasured, 1u);
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// More than one possible place in the payment queue (MNState::laterPlaces)
+// ════════════════════════════════════════════════════════════════════════
+//
+// A ProUpServTx on a masternode whose ban state before that block is unknown
+// leaves two possible places: the one it has, or the height of the update if it
+// was banned and the update revived it. The set keeps both, serves nothing
+// while such a masternode stands first, and lets the paid blocks settle it.
+
+namespace {
+
+/// One masternode of a small network: where it stands, what it is paid to.
+struct PlaceMn { uint256 id; uint32_t at; uint8_t script; bool ok{true}; };
+
+MNState place_state(const PlaceMn& m)
+{
+    MNState s;
+    s.nVersion            = ProTxVersion::BASIC_BLS;
+    s.nType               = MnType::REGULAR;
+    s.isValid             = m.ok;
+    s.nRegisteredHeight   = 1;
+    s.nLastPaidHeight     = m.at;
+    s.nPoSeBanHeight      = m.ok ? 0 : m.at;
+    s.collateralOutpoint.hash = m.id;
+    s.pubKeyOperator      = seq_array<48>(0x41);
+    s.keyIDOwner          = raw160(0x42);
+    s.keyIDVoting         = raw160(0x43);
+    s.netInfo.ip          = seq_array<16>(0x22);
+    s.netInfo.port_be     = 0x2334;
+    s.payoutSplitProvenance = MNState::SPLIT_KNOWN;
+    s.scriptPayout.m_data = script_bytes(m.script);
+    return s;
+}
+
+void load_places(MnStateMachine& m, const std::vector<PlaceMn>& mns, uint32_t height)
+{
+    std::vector<std::pair<uint256, MNState>> v;
+    for (const auto& mn : mns) v.emplace_back(mn.id, place_state(mn));
+    m.load(std::move(v), height);
+    m.set_v24_height(1);          // the rules of every new mainnet block
+}
+
+MutableTransaction service_update(const uint256& mn)
+{
+    CProUpServTx p;
+    p.nVersion  = ProTxVersion::BASIC_BLS;
+    p.nType     = MnType::REGULAR;
+    p.proTxHash = mn;
+    p.netInfo.ip = seq_array<16>(0x22);
+    p.netInfo.port_be = 0x2334;
+    p.inputsHash = raw256(0x41);
+    p.sig        = seq_array<96>(0x42);
+    return special_tx(CProUpServTx::SPECIALTX_TYPE, protx_payload(p));
+}
+
+MutableTransaction revocation(const uint256& mn)
+{
+    CProUpRevTx p;
+    p.nVersion  = ProTxVersion::BASIC_BLS;
+    p.proTxHash = mn;
+    p.nReason   = 1;
+    p.inputsHash = raw256(0x44);
+    p.sig        = seq_array<96>(0x45);
+    return special_tx(CProUpRevTx::SPECIALTX_TYPE, protx_payload(p));
+}
+
+MutableTransaction new_operator_key(const uint256& mn, uint8_t script, uint8_t key)
+{
+    CProUpRegTx p;
+    p.nVersion  = ProTxVersion::BASIC_BLS;
+    p.proTxHash = mn;
+    p.pubKeyOperator = seq_array<48>(key);
+    p.keyIDVoting    = raw160(0x43);
+    p.scriptPayout.m_data = script_bytes(script);
+    p.inputsHash = raw256(0x46);
+    return special_tx(CProUpRegTx::SPECIALTX_TYPE, protx_payload(p));
+}
+
+/// A quorum commitment with `failed` of its eight members marked as failed.
+MutableTransaction commitment(size_t failed)
+{
+    dash::coin::vendor::CFinalCommitmentTxPayload p;
+    p.nHeight = 1;
+    p.commitment.nVersion = dash::coin::vendor::CFinalCommitment::BASIC_BLS_NON_INDEXED_QUORUM_VERSION;
+    p.commitment.llmqType = dash::coin::vendor::CFinalCommitment::LLMQ_50_60;
+    p.commitment.quorumHash = raw256(0x47);
+    p.commitment.signers.assign(8, true);
+    p.commitment.validMembers.assign(8, true);
+    for (size_t i = 0; i < failed; ++i) p.commitment.validMembers[i] = false;
+    return special_tx(dash::coin::vendor::CFinalCommitmentTxPayload::SPECIALTX_TYPE, protx_payload(p));
+}
+
+BlockType paying(std::vector<uint8_t> scripts, std::vector<MutableTransaction> txs = {})
+{
+    std::vector<std::vector<unsigned char>> outs;
+    for (const uint8_t t : scripts) outs.push_back(script_bytes(t));
+    BlockType b;
+    b.m_txs.push_back(coinbase_tx(outs));
+    for (auto& t : txs) b.m_txs.push_back(std::move(t));
+    return b;
+}
+
+CSimplifiedMNList list_of(const std::vector<std::pair<uint256, bool>>& valid)
+{
+    std::vector<CSimplifiedMNListEntry> v;
+    for (const auto& [h, ok] : valid) {
+        CSimplifiedMNListEntry e;
+        e.proRegTxHash = h;
+        e.isValid      = ok;
+        v.push_back(e);
+    }
+    return CSimplifiedMNList(std::move(v));
+}
+
+/// A, B, C, D stand in this order; scripts 0xA0, 0xB0, 0xC0, 0xD0 unless said.
+struct FourPlaces {
+    uint256 A{raw256(0x01)}, B{raw256(0x21)}, C{raw256(0x41)}, D{raw256(0x61)};
+    MnStateMachine m;
+
+    explicit FourPlaces(bool a_ok = true, uint8_t a_script = 0xA0, uint8_t b_script = 0xB0)
+    {
+        load_places(m, {{A, 10, a_script, a_ok}, {B, 20, b_script}, {C, 30, 0xC0}, {D, 40, 0xD0}}, 100);
+    }
+    void list(uint32_t height, bool a, bool b = true)
+    {
+        m.sync_validity_from_sml(list_of({{A, a}, {B, b}, {C, true}, {D, true}}), height);
+    }
+    const MNState& a() const { return m.entries().at(A); }
+    const MNState& b() const { return m.entries().at(B); }
+    uint32_t at(const uint256& h) const
+    { return static_cast<uint32_t>(MnStateMachine::payee_score(m.entries().at(h))); }
+    using Later = std::vector<uint32_t>;
+};
+
+} // namespace
+
+// No list is dated before the update: both places stay. Once A is first, the
+// next payee is not certain; the block that pays B settles A at its update.
+TEST(DashMnPlaces, AnUnknownBanKeepsBothPlacesAndTheNextBlockSettlesIt) {
+    FourPlaces f;
+    f.list(100, true);
+    ASSERT_EQ(f.m.apply_block(paying({0xA0}), 101).paid, 1u);
+    ASSERT_EQ(f.m.apply_block(paying({0xB0}), 102).paid, 1u);
+    const auto r3 = f.m.apply_block(paying({0xC0}, {service_update(f.A)}), 103);
+    ASSERT_FALSE(r3.payee_desync);
+    EXPECT_EQ(r3.paid, 1u);
+    EXPECT_EQ(r3.revive_unmeasured, 1u);
+    EXPECT_EQ(f.at(f.A), 101u) << "it stands at its earliest possible place";
+    EXPECT_EQ(f.a().laterPlaces, FourPlaces::Later{103});
+    EXPECT_EQ(f.m.uncertain_places(), 1u);
+    EXPECT_EQ(f.m.uncertain_payee(), std::nullopt) << "D stands first, and D is certain";
+    ASSERT_EQ(f.m.apply_block(paying({0xD0}), 104).paid, 1u);
+    EXPECT_EQ(f.m.uncertain_payee(), std::optional<uint256>{f.A});
+    {   // B is paid: A had been banned and stands behind B
+        MnStateMachine m = f.m;
+        const auto r = m.apply_block(paying({0xB0}), 105);
+        EXPECT_FALSE(r.payee_desync);
+        EXPECT_EQ(r.paid, 1u);
+        EXPECT_EQ(r.places_moved, 1u);
+        EXPECT_EQ(m.entries().at(f.B).nLastPaidHeight, 105u);
+        EXPECT_EQ(MnStateMachine::payee_score(m.entries().at(f.A)), 103);
+        EXPECT_EQ(m.uncertain_places(), 0u);
+    }
+    {   // A is paid: it had not been banned
+        MnStateMachine m = f.m;
+        const auto r = m.apply_block(paying({0xA0}), 105);
+        EXPECT_FALSE(r.payee_desync);
+        EXPECT_EQ(m.entries().at(f.A).nLastPaidHeight, 105u);
+        EXPECT_TRUE(m.entries().at(f.A).place_certain());
+    }
+}
+
+TEST(DashMnPlaces, ASkippedMasternodeMovesToItsNextPlace) {
+    FourPlaces f;
+    f.m.restore_measurement_ledgers(100, {{f.A, 50}, {f.A, 60}});
+    ASSERT_EQ(f.a().laterPlaces, (FourPlaces::Later{50, 60}));
+    const auto r = f.m.apply_block(paying({0xB0}), 101);
+    EXPECT_FALSE(r.payee_desync);
+    EXPECT_EQ(r.places_moved, 1u);
+    EXPECT_EQ(r.paid, 1u);
+    EXPECT_EQ(f.at(f.A), 50u);
+    EXPECT_EQ(f.a().laterPlaces, FourPlaces::Later{60}) << "one step only: 50 is still possible";
+    EXPECT_EQ(f.m.find_expected_payee(), std::optional<uint256>{f.C});
+}
+
+// A certain masternode in between had to be paid: a real difference, and
+// nothing is changed for it.
+TEST(DashMnPlaces, ACertainMasternodeInBetweenIsARealDifference) {
+    FourPlaces f;
+    f.m.restore_measurement_ledgers(100, {{f.A, 50}});
+    const auto r = f.m.apply_block(paying({0xC0}), 101);     // B was certain and first behind A
+    EXPECT_TRUE(r.payee_desync);
+    EXPECT_EQ(r.paid, 0u);
+    EXPECT_EQ(f.at(f.A), 10u);
+    EXPECT_EQ(f.a().laterPlaces, FourPlaces::Later{50});
+    EXPECT_EQ(f.at(f.C), 30u);
+    FourPlaces g;
+    EXPECT_TRUE(g.m.apply_block(paying({0xB0}), 101).payee_desync) << "a certain head, as before";
+}
+
+// A and B share their payout script. The payment fits both and proves nothing:
+// each may have been paid now, and only A loses the place it had.
+TEST(DashMnPlaces, ASharedPaymentLeavesBothPlacesOpen) {
+    FourPlaces f(true, 0xB0, 0xB0);
+    f.m.restore_measurement_ledgers(100, {{f.A, 50}});
+    const auto r = f.m.apply_block(paying({0xB0}), 101);
+    EXPECT_FALSE(r.payee_desync);
+    EXPECT_TRUE(r.payee_ambiguous);
+    EXPECT_EQ(r.paid, 0u);
+    EXPECT_EQ(f.at(f.A), 50u);
+    EXPECT_EQ(f.a().laterPlaces, FourPlaces::Later{101});
+    EXPECT_EQ(f.at(f.B), 20u);
+    EXPECT_EQ(f.b().laterPlaces, FourPlaces::Later{101});
+    EXPECT_EQ(f.m.uncertain_payee(), std::optional<uint256>{f.B});
+    {   // C is paid next: B was paid at 101
+        MnStateMachine m = f.m;
+        ASSERT_FALSE(m.apply_block(paying({0xC0}), 102).payee_desync);
+        EXPECT_EQ(MnStateMachine::payee_score(m.entries().at(f.B)), 101);
+        EXPECT_TRUE(m.entries().at(f.B).place_certain());
+    }
+    {   // B is paid next: it had not been paid at 101
+        MnStateMachine m = f.m;
+        ASSERT_FALSE(m.apply_block(paying({0xB0}), 102).payee_desync);
+        EXPECT_EQ(m.entries().at(f.B).nLastPaidHeight, 102u);
+        EXPECT_TRUE(m.entries().at(f.B).place_certain());
+    }
+}
+
+// The commitment in front of the update may have banned A in this very block.
+// Both lists say "valid", so only the transactions show it.
+TEST(DashMnPlaces, ACommitmentWithAFailedMemberBeforeTheUpdateKeepsBothPlaces) {
+    struct Case { std::vector<MutableTransaction> txs; bool open; const char* what; };
+    FourPlaces id;
+    const Case cases[] = {
+        {{commitment(1), service_update(id.B)}, true,  "failed member, then the update"},
+        {{service_update(id.B), commitment(1)}, false, "the update came first"},
+        {{commitment(0), service_update(id.B)}, false, "nobody failed"},
+        {{commitment(8), service_update(id.B)}, true,  "everybody failed, signers set"},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.what);
+        FourPlaces f;
+        f.list(100, true);
+        const auto r = f.m.apply_block(paying({0xA0}, c.txs), 101);
+        ASSERT_TRUE(r.refused.empty()) << r.refused;
+        ASSERT_FALSE(r.payee_desync);
+        EXPECT_EQ(f.b().laterPlaces, c.open ? FourPlaces::Later{101} : FourPlaces::Later{});
+        EXPECT_EQ(r.revive_unmeasured, c.open ? 1u : 0u);
+        EXPECT_EQ(r.revive_declined_measured, c.open ? 0u : 1u);
+    }
+    // A payload that does not parse is no proof that nobody failed.
+    FourPlaces f;
+    f.list(100, true);
+    auto broken = commitment(0);
+    broken.extra_payload.resize(5);
+    f.m.apply_block(paying({0xA0}, {broken, service_update(f.B)}), 101);
+    EXPECT_EQ(f.b().laterPlaces, FourPlaces::Later{101});
+    // A null commitment punishes nobody.
+    dash::coin::vendor::CFinalCommitmentTxPayload none;
+    none.commitment.signers.assign(8, false);
+    none.commitment.validMembers.assign(8, false);
+    EXPECT_FALSE(MnStateMachine::commitment_may_ban(special_tx(6, protx_payload(none))));
+    EXPECT_TRUE(MnStateMachine::commitment_may_ban(commitment(3)));
+    EXPECT_FALSE(MnStateMachine::commitment_may_ban(service_update(f.A)));
+}
+
+// The list of the new tip may arrive before its block. It calls A valid again;
+// the block behind it holds the update that did it, and that is A's place.
+TEST(DashMnPlaces, AListAheadOfItsBlocksIsSettledByTheirUpdates) {
+    FourPlaces f(false);                      // A is banned
+    f.list(100, false);
+    f.list(103, true);                        // three blocks in one list
+    ASSERT_TRUE(f.a().isValid);
+    ASSERT_FALSE(f.m.apply_block(paying({0xB0}), 101).payee_desync);
+    auto r = f.m.apply_block(paying({0xC0}, {service_update(f.A)}), 102);
+    EXPECT_EQ(r.revived, 1u);
+    EXPECT_EQ(f.at(f.A), 102u) << "the update height, not the height of the list";
+    EXPECT_TRUE(f.a().place_certain());
+    r = f.m.apply_block(paying({0xD0}, {service_update(f.A)}), 103);
+    EXPECT_EQ(r.revive_unmeasured, 1u) << "it may have been banned again in between";
+    EXPECT_EQ(f.at(f.A), 102u);
+    EXPECT_EQ(f.a().laterPlaces, FourPlaces::Later{103});
+    // One list per block: the same update is certain.
+    FourPlaces g;
+    g.list(100, true);
+    g.list(101, true);
+    r = g.m.apply_block(paying({0xA0}, {service_update(g.B)}), 101);
+    EXPECT_EQ(r.revive_declined_measured, 1u);
+    EXPECT_TRUE(g.b().place_certain());
+}
+
+// A masternode a list already revived IN the block to be paid is not in the
+// queue of that block: dashd pays from the list before it.
+TEST(DashMnPlaces, APlaceInTheBlockItselfIsNotInItsQueue) {
+    MnStateMachine m;
+    const uint256 A = raw256(0x01), B = raw256(0x21);
+    load_places(m, {{A, 10, 0xA0, false}, {B, 100, 0xB0}}, 100);
+    m.sync_validity_from_sml(list_of({{A, false}, {B, true}}), 100);
+    m.sync_validity_from_sml(list_of({{A, true}, {B, true}}), 101);
+    EXPECT_FALSE(m.apply_block(paying({0xB0}, {service_update(A)}), 101).payee_desync);
+    EXPECT_EQ(m.entries().at(B).nLastPaidHeight, 101u);
+    EXPECT_EQ(m.entries().at(A).nPoSeRevivedHeight, 101u);
+    // Alone and revived in this very block, it could not be paid by it: the
+    // block pays no masternode, and that is no difference.
+    MnStateMachine lone;
+    load_places(lone, {{A, 10, 0xA0, false}}, 100);
+    lone.sync_validity_from_sml(list_of({{A, false}}), 100);
+    lone.sync_validity_from_sml(list_of({{A, true}}), 101);
+    EXPECT_FALSE(lone.apply_block(paying({0xEE}, {service_update(A)}), 101).payee_desync);
+    EXPECT_EQ(lone.entries().at(A).nPoSeRevivedHeight, 101u);
+    EXPECT_FALSE(lone.apply_block(paying({0xA0}), 102).payee_desync);
+}
+
+// A ban, a revocation or a new operator key takes the masternode out of the
+// queue, and a later revive is exact: nothing stays open.
+TEST(DashMnPlaces, ABanEndsTheOpenPlaces) {
+    auto open = [](FourPlaces& f) {
+        f.m.restore_measurement_ledgers(100, {{f.B, 50}});
+        ASSERT_FALSE(f.b().place_certain());
+    };
+    {
+        FourPlaces f; open(f);
+        f.list(100, true, false);
+        EXPECT_TRUE(f.b().place_certain());
+        EXPECT_FALSE(f.b().isValid);
+    }
+    for (const bool revoke : {true, false}) {
+        FourPlaces f; open(f);
+        const auto r = f.m.apply_block(
+            paying({0xA0}, {revoke ? revocation(f.B) : new_operator_key(f.B, 0xB0, 0x91)}), 101);
+        ASSERT_TRUE(r.refused.empty()) << r.refused;
+        EXPECT_FALSE(f.b().isValid);
+        EXPECT_TRUE(f.b().place_certain());
+        const auto r2 = f.m.apply_block(paying({0xC0}, {service_update(f.B)}), 102);
+        EXPECT_EQ(r2.revived, revoke ? 0u : 1u) << "an empty operator key revives nothing";
+        EXPECT_EQ(f.b().isValid, !revoke);
+        EXPECT_TRUE(f.b().place_certain());
+        if (!revoke) EXPECT_EQ(f.at(f.B), 102u);
+        // A block before v24 takes another way through the code.
+        FourPlaces g; open(g);
+        g.m.set_v24_height(1000000);
+        g.m.apply_block(paying({0xA0}, {revoke ? revocation(g.B) : new_operator_key(g.B, 0xB0, 0x91)}), 101);
+        EXPECT_FALSE(g.b().isValid);
+        EXPECT_TRUE(g.b().place_certain());
+    }
+}
+
+// The update rides the block that should have paid A. No list is dated before
+// it, so A may have been out of the queue already: a place is open, no desync.
+// With a list dated there, A had to be paid.
+TEST(DashMnPlaces, AnUpdateInThePaidBlockOpensThePlaceBeforeIt) {
+    FourPlaces f;
+    const auto r = f.m.apply_block(paying({0xB0}, {service_update(f.A)}), 101);
+    EXPECT_FALSE(r.payee_desync);
+    EXPECT_EQ(f.at(f.A), 101u);
+    EXPECT_TRUE(f.a().place_certain());
+    FourPlaces g;
+    g.list(100, true);
+    EXPECT_TRUE(g.m.apply_block(paying({0xB0}, {commitment(1), service_update(g.A)}), 101).payee_desync)
+        << "banned IN the block means payable before it";
+    // A new operator key and the update in one block: the revive is exact, but
+    // the place before the block is as open as above.
+    FourPlaces k;
+    const auto rk = k.m.apply_block(
+        paying({0xB0}, {new_operator_key(k.A, 0xA0, 0x91), service_update(k.A)}), 101);
+    EXPECT_FALSE(rk.payee_desync);
+    EXPECT_EQ(k.at(k.B), 101u);
+    EXPECT_EQ(k.at(k.A), 101u);
+    EXPECT_TRUE(k.a().place_certain());
+}
+
+// A and B share a payout script and A was banned without our noticing. Block
+// 101 paid B, we wrote it to A. The list that shows A banned takes it back.
+TEST(DashMnPlaces, ABanFoundLaterReopensThePaymentForTheNextOfTheSameScript) {
+    FourPlaces f(true, 0xB0, 0xB0);
+    f.m.mark_ban_state_measured(98);
+    ASSERT_FALSE(f.m.apply_block(paying({0xB0}), 101).payee_desync);
+    ASSERT_EQ(f.at(f.A), 101u);
+    {   // the list at the same height: B may have been paid, so it is not certain
+        FourPlaces g(true, 0xB0, 0xB0);
+        g.m.mark_ban_state_measured(98);
+        g.m.apply_block(paying({0xB0}), 101);
+        g.list(101, false);
+        EXPECT_EQ(g.m.uncertain_payee(), std::optional<uint256>{g.B});
+        EXPECT_EQ(g.b().laterPlaces, FourPlaces::Later{101});
+        EXPECT_FALSE(g.m.apply_block(paying({0xC0}), 102).payee_desync);
+        EXPECT_EQ(g.at(g.B), 101u);
+    }
+    // No list yet: block 102 pays C, B looks skipped. The list of 102 settles it.
+    const auto blk = paying({0xC0});
+    ASSERT_TRUE(f.m.apply_block(blk, 102).payee_desync);
+    const auto sml = list_of({{f.A, false}, {f.B, true}, {f.C, true}, {f.D, true}});
+    f.m.sync_validity_from_sml(sml, 102);
+    const auto rr = f.m.readjudicate_payee(blk, 102, sml);
+    EXPECT_TRUE(rr.recovered) << rr.refusal;
+    EXPECT_EQ(rr.excluded, 0u);
+    EXPECT_EQ(f.at(f.B), 101u);
+    EXPECT_EQ(f.at(f.C), 102u);
+    EXPECT_TRUE(f.b().place_certain());
+    // With the list of block 100 in hand A's payment is proven: B had to be paid.
+    FourPlaces h(true, 0xB0, 0xB0);
+    h.m.mark_ban_state_measured(100);
+    h.m.apply_block(paying({0xB0}), 101);
+    h.list(101, false);
+    EXPECT_TRUE(h.b().place_certain());
+    // A payment the loaded set came with is proven as well.
+    FourPlaces k(true, 0xB0, 0xB0);
+    k.m.apply_block(paying({0xB0}), 101);
+    k.list(101, false);
+    EXPECT_TRUE(k.b().place_certain()) << "loaded at 100: the set itself says A was payable at 101";
+}
+
+// Both places of A stand in front of B, and the block pays B: A had to be paid
+// if it was payable. The list calls it banned, so it leaves the queue, and
+// nothing stays open.
+TEST(DashMnPlaces, ABannedOneWithNoPlaceLeftLeavesTheQueue) {
+    FourPlaces f;
+    f.m.restore_measurement_ledgers(100, {{f.A, 15}});
+    ASSERT_EQ(f.m.uncertain_payee(), std::optional<uint256>{f.A});
+    f.m.set_sml_validity_fn(attest({{f.A, false}, {f.B, true}, {f.C, true}, {f.D, true}}));
+    f.m.set_sml_recovery_cap(4);
+    ASSERT_FALSE(f.m.apply_block(paying({0xB0}), 101).payee_desync);
+    EXPECT_FALSE(f.a().isValid);
+    EXPECT_EQ(f.at(f.B), 101u);
+    EXPECT_FALSE(f.m.uncertain_payee());
+    EXPECT_EQ(f.m.uncertain_places(), 0u);
+    EXPECT_FALSE(f.m.apply_block(paying({0xC0}), 102).payee_desync);
+}
+
+// A payment is reopened up to the first certain masternode and no further: B
+// was payable in block 101, so the payee does not stand behind it, and C keeps
+// its one place although it has A's script. D, open for another reason, makes
+// the walk look further than B.
+TEST(DashMnPlaces, AReopenedPaymentStopsAtTheFirstCertainMasternode) {
+    MnStateMachine m;
+    const uint256 A = raw256(0x01), B = raw256(0x21), C = raw256(0x41), D = raw256(0x61);
+    load_places(m, {{A, 10, 0xB0}, {B, 20, 0xC0}, {C, 30, 0xB0}, {D, 40, 0xD0}}, 100);
+    m.restore_measurement_ledgers(98, {{D, 60}});
+    ASSERT_FALSE(m.apply_block(paying({0xB0}), 101).payee_desync);
+    m.sync_validity_from_sml(list_of({{A, false}, {B, true}, {C, true}, {D, true}}), 101);
+    ASSERT_FALSE(m.entries().at(D).place_certain());
+    EXPECT_TRUE(m.entries().at(B).place_certain());
+    EXPECT_TRUE(m.entries().at(C).place_certain());
+    EXPECT_FALSE(m.uncertain_payee());
+    EXPECT_FALSE(m.apply_block(paying({0xC0}), 102).payee_desync);
+    EXPECT_FALSE(m.uncertain_payee()) << "C is next, and its place is certain";
+}
+
+// The same with the list of 103 in front of its blocks: A was banned in 101 and
+// revived in 103, and B was paid in 102. The list of 100 is the last one that
+// says something about A at 102.
+TEST(DashMnPlaces, AnUpdateReopensThePaymentAlsoUnderAListAhead) {
+    FourPlaces f(true, 0xB0, 0xB0);
+    load_places(f.m, {{f.A, 10, 0xB0}, {f.B, 20, 0xB0}, {f.C, 30, 0xC0}, {f.D, 5, 0xD0}}, 100);
+    f.list(100, true);
+    f.list(103, true);
+    ASSERT_FALSE(f.m.apply_block(paying({0xD0}, {commitment(1)}), 101).payee_desync);
+    ASSERT_FALSE(f.m.apply_block(paying({0xB0}), 102).payee_desync);
+    ASSERT_EQ(f.at(f.A), 102u);
+    ASSERT_FALSE(f.m.apply_block(paying({0xB0}, {service_update(f.A)}), 103).payee_desync);
+    EXPECT_EQ(f.a().laterPlaces, FourPlaces::Later{103});
+    EXPECT_EQ(f.at(f.B), 103u) << "B is paid here, whether or not it was paid at 102";
+    FourPlaces g(true, 0xB0, 0xB0);
+    load_places(g.m, {{g.A, 10, 0xB0}, {g.B, 20, 0xB0}, {g.C, 30, 0xC0}, {g.D, 5, 0xD0}}, 100);
+    g.list(100, true);
+    g.list(103, true);
+    g.m.apply_block(paying({0xD0}, {commitment(1)}), 101);
+    g.m.apply_block(paying({0xB0}), 102);
+    ASSERT_FALSE(g.m.apply_block(paying({0xC0}, {service_update(g.A)}), 103).payee_desync)
+        << "B was paid at 102, so C is the payee of 103";
+    EXPECT_EQ(g.at(g.B), 102u);
+    EXPECT_EQ(g.at(g.C), 103u);
+}
+
+// The record of the bridge keeps every place, and a restored set holds what the
+// running one held. Places a payment has overtaken are dropped.
+TEST(DashMnPlaces, TheLedgerCarriesEveryPlace) {
+    FourPlaces f;
+    f.m.restore_measurement_ledgers(100, {{f.A, 50}, {f.A, 60}, {f.C, 25}, {f.C, 70}, {raw256(0x99), 70}});
+    const std::vector<std::pair<uint256, uint32_t>> want{{f.A, 50}, {f.A, 60}, {f.C, 70}};
+    EXPECT_EQ(f.m.later_places(), want);
+    MnStateMachine g;
+    g.load(f.m.snapshot(), 100);
+    EXPECT_EQ(g.later_places(), want) << "the places ride inside the entries";
+    g.restore_measurement_ledgers(100, {});
+    EXPECT_EQ(g.uncertain_places(), 0u);
+}
+
+// ── Random small networks ─────────────────────────────────────────────────
+//
+// The truth follows Dash Core: the payee comes from the list before the block,
+// transactions act in block order, only a service update revives, and only with
+// an operator key set. The machine sees blocks and masternode lists, nothing
+// else. After every list it either names the right payee, or it says that the
+// payee is not certain. A wrong payee and a false stop are both failures.
+namespace {
+
+struct TruthMn { uint32_t at; uint8_t script; bool ok; bool key; uint8_t keyno; };
+using Truth = std::map<uint256, TruthMn>;
+
+bool truth_before(const Truth& t, const uint256& a, const uint256& b)
+{
+    const uint32_t x = t.at(a).at, y = t.at(b).at;
+    return x != y ? x < y : std::memcmp(a.data(), b.data(), 32) < 0;
+}
+std::optional<uint256> truth_payee(const Truth& t)
+{
+    std::optional<uint256> best;
+    for (const auto& [h, m] : t)
+        if (m.ok && (!best || truth_before(t, h, *best))) best = h;
+    return best;
+}
+CSimplifiedMNList truth_list(const Truth& t)
+{
+    std::vector<std::pair<uint256, bool>> v;
+    for (const auto& [h, m] : t) v.emplace_back(h, m.ok);
+    return list_of(v);
+}
+
+struct PlacesTally {
+    size_t served{0}, refused{0}, wrong{0}, stops{0}, lost{0}, ambiguous{0}, moved{0}, unmeasured{0}, ranges{0}, blocks{0}, ondemand{0};
+    std::string first;      // the first failure: seed, height, what
+    void note(uint32_t seed, uint32_t h, const std::string& what)
+    { if (first.empty()) first = "seed " + std::to_string(seed) + " h " + std::to_string(h) + ": " + what; }
+};
+
+struct MinedRange { std::vector<BlockType> blocks; std::vector<CSimplifiedMNList> lists; bool paid_then_out{false}; bool hidden_ban{false}; };
+
+/// `len` blocks on top of `h`, with bans, service updates, revocations and new
+/// operator keys in random order. Some blocks pay one more output, to a script
+/// from `extra` on: the masternodes' scripts start at 0xA0.
+MinedRange mine_range(std::mt19937& g, Truth& t, uint32_t h, uint32_t len, uint8_t n_scripts, uint8_t extra)
+{
+    auto p = [&g](double x) { return (g() >> 5) < x * (1u << 27); };
+    MinedRange r;
+    std::set<uint256> paid, updated;
+    for (uint32_t i = 1; i <= len; ++i) {
+        const uint32_t at = h + i;
+        const auto payee = truth_payee(t);
+        std::vector<uint8_t> outs;
+        if (payee) outs.push_back(t.at(*payee).script);
+        if (p(0.15)) outs.push_back(static_cast<uint8_t>(extra + g() % n_scripts));
+        if (payee) paid.insert(*payee);
+        size_t valid = 0;
+        for (const auto& [id, m] : t) valid += m.ok;
+        struct Ev { char kind; uint256 id; };
+        std::vector<Ev> ev;
+        for (const auto& [id, m] : t) {
+            if (m.ok && valid > 2 && p(0.03)) ev.push_back({'b', id});
+            if (m.key && p(m.ok ? 0.05 : 0.10)) ev.push_back({'u', id});
+            if (m.key && valid > 2 && p(0.02)) ev.push_back({'v', id});
+            if (p(m.key ? 0.01 : 0.15)) ev.push_back({'r', id});
+        }
+        if (p(0.05)) ev.push_back({'n', {}});        // a failed member, but nobody is banned
+        for (size_t k = ev.size(); k > 1; --k) std::swap(ev[k - 1], ev[g() % k]);
+        std::vector<MutableTransaction> txs;
+        for (const auto& e : ev) {
+            if (e.kind == 'n') { txs.push_back(commitment(1)); continue; }
+            TruthMn& m = t.at(e.id);
+            // One masternode stays: a block without a payee tells nothing.
+            if (e.kind != 'u' && m.ok) {
+                if (valid < 2) continue;
+                --valid;
+            }
+            if (e.kind == 'b') { txs.push_back(commitment(1)); m.ok = false; }
+            else if (e.kind == 'v') { txs.push_back(revocation(e.id)); m.ok = false; m.key = false; }
+            else if (e.kind == 'r') {
+                m.keyno = static_cast<uint8_t>(m.keyno == 0xFF ? 1 : m.keyno + 1);
+                txs.push_back(new_operator_key(e.id, m.script, m.keyno));
+                m.ok = false; m.key = true;
+            } else {
+                txs.push_back(service_update(e.id));
+                updated.insert(e.id);
+                if (!m.ok && m.key) { m.ok = true; m.at = at; ++valid; }
+            }
+            if (e.kind != 'u') {
+                r.hidden_ban |= i < len;
+                r.paid_then_out |= paid.count(e.id) != 0 || updated.count(e.id) != 0;
+            }
+        }
+        if (payee) t.at(*payee).at = std::max(t.at(*payee).at, at);
+        r.blocks.push_back(paying(outs, std::move(txs)));
+        r.lists.push_back(truth_list(t));
+    }
+    return r;
+}
+
+/// Which lists the machine gets for a range of blocks.
+enum class Feed { ListAfterEachBlock, ListBeforeEachBlock, OneListAfter, OneListBefore };
+
+void run_network(uint32_t seed, Feed feed, uint32_t max_len, PlacesTally& n, bool own_scripts = false)
+{
+    std::mt19937 g(seed);
+    const size_t   count   = 4 + g() % 11;
+    const uint8_t  scripts = static_cast<uint8_t>(own_scripts ? count : 1 + g() % 6);
+    Truth t;
+    std::vector<std::pair<uint256, MNState>> set;
+    std::vector<std::pair<uint256, uint32_t>> open;
+    for (size_t i = 0; i < count; ++i) {
+        uint256 id;
+        for (size_t b = 0; b < 32; ++b) id.data()[b] = static_cast<uint8_t>(g());
+        TruthMn m{1 + g() % 900, static_cast<uint8_t>(0xA0 + (own_scripts ? i : g() % scripts)), g() % 5 != 0, true, 0x41};
+        set.emplace_back(id, place_state({id, m.at, m.script, m.ok}));
+        // Some start with an update nobody measured; the truth is one of the places.
+        if (m.ok && g() % 5 < 2) {
+            const uint32_t u1 = 901 + g() % 49, u2 = 950 + g() % 49;
+            open.emplace_back(id, u1);
+            const bool two = g() % 2;
+            if (two) open.emplace_back(id, u2);
+            const uint32_t pick = g() % (two ? 3 : 2);
+            if (pick) m.at = pick == 1 ? u1 : u2;
+        }
+        t.emplace(id, m);
+    }
+    MnStateMachine m;
+    m.load(std::move(set), 1000);
+    m.set_v24_height(1);
+    m.restore_measurement_ledgers(1000, open);
+    for (uint32_t h = 1000; h < 1400; ) {
+        const uint32_t len = 1 + g() % max_len;
+        const bool one_list_before = feed == Feed::OneListBefore || feed == Feed::ListBeforeEachBlock;
+        // The other output of a block may go to a masternode's script. If that
+        // masternode was banned in a block no list is dated at, the block looks
+        // like its payment, and nothing in it says otherwise. So a range with
+        // one list pays its other outputs to strangers.
+        const bool strangers = feed == Feed::OneListAfter || (feed == Feed::OneListBefore && own_scripts);
+        const MinedRange r = mine_range(g, t, h, len, scripts, strangers ? 0xC0 : 0xA0);
+        // A list ahead of its blocks also shows what they do at their end.
+        // Whoever was paid or updated first and left the queue after that is
+        // today's case of the tip, not this rule: then list by list.
+        Feed f = feed;
+        if (one_list_before && r.paid_then_out) f = Feed::ListAfterEachBlock;
+        // A ban no list shows, and masternodes of one script on both sides of
+        // the banned one: then a payment alone does not say who got it.
+        const bool one_list = f == Feed::OneListAfter || f == Feed::OneListBefore;
+        if (one_list && !own_scripts && r.hidden_ban) f = Feed::ListAfterEachBlock;
+        if (f == Feed::OneListBefore) m.sync_validity_from_sml(r.lists.back(), h + len);
+        for (uint32_t i = 0; i < len; ++i) {
+            const uint32_t at = h + i + 1;
+            if (f == Feed::ListBeforeEachBlock) m.sync_validity_from_sml(r.lists[i], at);
+            const auto res = m.apply_block(r.blocks[i], at);
+            ASSERT_TRUE(res.refused.empty()) << res.refused;
+            n.ambiguous += res.payee_ambiguous;
+            n.moved += res.places_moved;
+            n.unmeasured += res.revive_unmeasured;
+            if (f == Feed::ListAfterEachBlock || (f == Feed::OneListAfter && i + 1 == len))
+                m.sync_validity_from_sml(r.lists[i], at);
+            if (res.payee_desync) {
+                // The replay asks for the list of exactly this block.
+                m.sync_validity_from_sml(r.lists[i], at);
+                ++n.ondemand;
+                const auto rr = m.readjudicate_payee(r.blocks[i], at, r.lists[i]);
+                if (!rr.recovered) { ++n.stops; n.note(seed, at, "stop, " + rr.refusal); return; }
+            }
+        }
+        h += len;
+        ++n.ranges;
+        n.blocks += len;
+        const auto want = truth_payee(t), got = m.find_expected_payee();
+        ASSERT_EQ(want.has_value(), got.has_value()) << "seed " << seed << " h " << h;
+        if (want) {
+            if (m.uncertain_payee()) ++n.refused;
+            else {
+                ++n.served;
+                if (t.at(*want).script != t.at(*got).script) { ++n.wrong; n.note(seed, h, "wrong payee"); }
+            }
+        }
+        // The true place is always among the places the machine holds possible.
+        for (const auto& [id, x] : t) {
+            if (!x.ok) continue;
+            const MNState& st = m.entries().at(id);
+            const auto& l = st.laterPlaces;
+            if (static_cast<uint32_t>(MnStateMachine::payee_score(st)) != x.at
+                && std::find(l.begin(), l.end(), x.at) == l.end()) {
+                ++n.lost;
+                n.note(seed, h, "the true place " + std::to_string(x.at) + " is not among the possible ones");
+            }
+        }
+    }
+}
+
+} // namespace
+
+TEST(DashMnPlaces, RandomNetworksNameTheRightPayeeOrNone) {
+    struct Run { const char* what; Feed feed; uint32_t len; bool own; };
+    const Run runs[] = {
+        {"one list after every block",             Feed::ListAfterEachBlock,  1, false},
+        {"one list before every block",            Feed::ListBeforeEachBlock, 1, false},
+        {"one list after up to 3 blocks",          Feed::OneListAfter,        3, false},
+        {"one list after up to 12, own scripts",   Feed::OneListAfter,       12, true},
+        {"one list before up to 3 blocks",         Feed::OneListBefore,       3, false},
+        {"one list before up to 12, own scripts",  Feed::OneListBefore,      12, true},
+    };
+    // Two million log lines would take longer than the networks themselves.
+    struct QuietLog {
+        bool was = boost::log::core::get()->set_logging_enabled(false);
+        ~QuietLog() { boost::log::core::get()->set_logging_enabled(was); }
+    } quiet;
+    for (const auto& run : runs) {
+        SCOPED_TRACE(run.what);
+        PlacesTally n;
+        for (uint32_t seed = 1; seed <= 100 && !::testing::Test::HasFatalFailure(); ++seed)
+            run_network(seed, run.feed, run.len, n, run.own);
+        EXPECT_EQ(n.wrong, 0u) << n.first;
+        EXPECT_EQ(n.stops, 0u) << n.first;
+        EXPECT_EQ(n.lost, 0u) << n.first;
+        EXPECT_GT(n.served, 3000u);
+        // The run did meet what it is for.
+        EXPECT_GT(n.refused, 100u);
+        EXPECT_GT(n.unmeasured, 100u);
+        EXPECT_GT(n.moved, 100u);
+        if (!run.own) EXPECT_GT(n.ambiguous, 100u);
+        std::printf("[ places   ] %-38s served %zu refused %zu wrong %zu stops %zu lost %zu shared %zu moved %zu open %zu on-demand %zu\n",
+                    run.what, n.served, n.refused, n.wrong, n.stops, n.lost, n.ambiguous, n.moved, n.unmeasured, n.ondemand);
+    }
 }
 
 // --- same-block self-ProUpReg: pay the PRE-block script (dashd ordering) ----

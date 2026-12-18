@@ -135,12 +135,20 @@ struct MnBridgeCursor
     uint32_t    registered{0};
     uint32_t    spent{0};
 
-    // ── THE MACHINE'S MEASUREMENT LEDGERS for THIS set (v5). They describe
-    // the entries below and nothing else, so they travel with them: a resumed
-    // machine must know what a continuous one knows about which ban state was
-    // measured and which revives are still unmeasured. A record whose entries
-    // come from another machine (the live-follow and re-arm records) carries
-    // none (0 and empty), as a v4 record did.
+    // ── THE MEASUREMENT LEDGERS for THIS set (v5). They describe the entries
+    // below and nothing else, so they travel with them: a resumed machine must
+    // know what a continuous one knows.
+    //
+    // ban_state_measured_at belongs to the machine that measured it. A record
+    // whose entries come from another machine (the live-follow and re-arm
+    // records) carries 0, as a v4 record did.
+    //
+    // unmeasured_revive_at holds every place in the payment queue that is
+    // still possible for a masternode besides the one its row gives
+    // (MNState::laterPlaces; the row codec does not carry them). A masternode
+    // may appear more than once, its places ascending. revive_unmeasured is
+    // their number: a record where the two differ was written by a build that
+    // kept only some of the places, and the bridge refuses it (R9).
     uint32_t    ban_state_measured_at{0};
     std::vector<std::pair<uint256, uint32_t>> unmeasured_revive_at;
 
