@@ -631,6 +631,14 @@ then resumes from the saved index when the index and its overlay match.
 Otherwise it re-walks from the anchor. The Path B store in `--data-dir`
 keeps the carrier chain. Do not delete `--data-dir` between restarts.
 
+A start that prints `store: ... load failed (fault 15 at <position>, ...):
+the joiner path` is a node updated late. The chain in its store went past
+the position where the new release changes the pool's rules, and did not
+change them. The node does not go on with that chain. It gives miners no
+jobs, waits for a peer whose chain follows its release's rules, and joins
+that chain. Until it joins, the store stays on disk as it is, and a restart
+prints the same line.
+
 The follower keeps its Monero rows across a restart in the node's data
 directory: `row_weights`, `row_weights_kept` (the rows within 720 blocks of the tip,
 off the main chain too) and `row_weights_kept_blobs` (the blocks of the

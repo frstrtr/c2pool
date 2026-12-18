@@ -1096,7 +1096,7 @@ void passed_vote() {
             check(false, "(13) carrier not placed at " + std::to_string(x));
             return;
         }
-        for (const std::uint64_t t : {20, 80, 100, 153, 154, 160})
+        for (const std::uint64_t t : {20, 80, 100, 104, 153, 154, 160})
             if (t == x) at_tip.emplace(x, sn.kv);
     }
     check(h_act == 24 && sn.n.ar.rows().empty() && sn.n.tree.best().rs.epoch_cur == 0 && !sn.poisoned,
@@ -1119,6 +1119,14 @@ void passed_vote() {
         check(o.r.fault == pb::StoreFault::None && o.r.state && o.r.state->q0 == 37 && o.n && kv.data.count(stale) == 0
                       && o.n->tree.best().pos == 100 && o.n->tree.best().rs.remembered[30 - 20] == pb::kLevelNext,
               "(13) load_same_table: the same store loads under the table it was built with: " + why(o.r));
+    }
+    // a tip at a window's last position (104 of the window 100 .. 104): S has taken that window in, so the kept and the
+    // remembered windows are those of tip + 1
+    {
+        MemoryKv kv = at_tip.at(104);
+        const Reloaded r = reload_under(net, kv, 64, rp, with);
+        check(r.r.fault == pb::StoreFault::Passed && r.r.at == 104 && !r.n,
+              "(13) load_passed_window_end: the tip the last position of a window: Passed at the tip: " + why(r.r));
     }
     // the tip below the position: it loads, and the node activates there
     {
