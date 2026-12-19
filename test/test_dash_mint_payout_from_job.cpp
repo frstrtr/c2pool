@@ -65,12 +65,14 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <ctime>
 #include <functional>
 #include <future>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <thread>
@@ -782,9 +784,9 @@ public:
         return true;
     }
 
-    std::optional<json> authorize(int id, const std::string& user)
+    std::optional<json> authorize(int id, const std::string& user, const std::string& password = "x")
     {
-        send({{"id", id}, {"method", "mining.authorize"}, {"params", json::array({user, "x"})}});
+        send({{"id", id}, {"method", "mining.authorize"}, {"params", json::array({user, password})}});
         return wait_response(id);
     }
 
@@ -1048,4 +1050,306 @@ TEST(DashMintPayoutFromJobStratum, SetPayoutAcceptanceRefusesAnEmptySet)
     EXPECT_FALSE(v.btc) << "an emptied acceptance set let a BTC address through the door";
     EXPECT_TRUE(v.p2pkh);
     EXPECT_TRUE(v.p2sh);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// The header time of a job (DASHWorkSource::job_time, StratumConfig::
+// new_time_per_job). Every job over one template and one best share has the
+// same coinbase; only its time can make it new work for a miner that starts
+// each job's search from the beginning. Rules pinned here:
+//   1. through a real StratumServer, no two jobs of a connection share a
+//      header, whoever sent them: refreshes within one second, a job after a
+//      difficulty change, the idle repeat;
+//   2. the time is all that changes: coinbase, ref and branches of a repeated
+//      job are the first one's, as long as the producer job is the same;
+//   3. a share found on an earlier job, and a share and a block at a raised
+//      time, are accepted, minted and dispatched as the miner solved them;
+//   4. mainnet: the clock, never below the template's time or mintime; testnet:
+//      never past the last time the template's bits are known to hold for;
+//   5. over 40 minutes of sends, a miner that starts over at each job repeats no
+//      work; at the template's time it does part of its work twice.
+// ═════════════════════════════════════════════════════════════════════════════
+namespace {
+
+// The 80-byte header a miner hashes for `notify` at one extranonce2 and nonce.
+std::string header_hex(const json& notify, const std::string& en1)
+{
+    const auto coinbase = reassemble(notify[2].get<std::string>(), en1, "00000002", notify[3].get<std::string>());
+    uint256 root = dash::coin::coinbase_txid(coinbase);
+    for (const auto& branch : notify[4]) {
+        const auto b = ParseHex(branch.get<std::string>());
+        unsigned char buf[64];
+        std::memcpy(buf, root.data(), 32);
+        std::memcpy(buf + 32, b.data(), 32);
+        root = dash::coinbase::sha256d(std::span<const unsigned char>(buf, 64));
+    }
+    uint256 prev;
+    prev.SetHex(kPrev);
+    const auto u32 = [&](int i) { return static_cast<uint32_t>(std::stoul(notify[i].get<std::string>(), nullptr, 16)); };
+    unsigned char hdr[80];
+    dash::coin::serialize_header80(hdr, static_cast<int32_t>(u32(5)), prev, root, u32(7), u32(6), 7u);
+    return HexStr(std::span<const unsigned char>(hdr, 80));
+}
+
+uint32_t ntime_of(const json& notify)
+{
+    return static_cast<uint32_t>(std::stoul(notify[7].get<std::string>(), nullptr, 16));
+}
+
+uint32_t wall_clock() { return static_cast<uint32_t>(std::time(nullptr)); }
+
+}  // namespace
+
+TEST(DashJobTime, NoTwoJobsOfAConnectionShareAHeader)
+{
+    Loopback lb;
+    // The idle repeat every second instead of every 25.
+    ASSERT_TRUE(lb.start({}, [](DASHWorkSource& ws) {
+        const_cast<core::stratum::StratumConfig&>(ws.get_stratum_config()).keepalive_notify_sec = 1;
+    }));
+    EXPECT_TRUE(lb.ws->get_stratum_config().new_time_per_job);
+    // A pool-share difficulty of 2^-24: the session's difficulty has room to
+    // rise from the lowest one that can be sent (2^-32).
+    lb.ws->set_share_target(0x1f00ffffu, 0x1f00ffffu);
+    Client c;
+    ASSERT_TRUE(c.connect(lb.port));
+    ASSERT_TRUE(c.subscribe());
+    // The lowest start difficulty: a few quick results will raise it.
+    ASSERT_TRUE(Client::accepted(c.authorize(2, address(0xaa), "d=0.00000000001")));
+    ASSERT_TRUE(c.collect_notifies(2));
+    const size_t first = c.notifies.size() - 1;      // the login's first job
+
+    // Refreshes that change nothing, all within one second.
+    {
+        std::promise<void> done;
+        asio::post(lb.ioc, [&] {
+            for (int i = 0; i < 4; ++i) lb.server->notify_all();
+            done.set_value();
+        });
+        done.get_future().wait();
+    }
+    ASSERT_TRUE(c.collect_notifies(first + 5));
+
+    // Difficulty changes: quick results, each on the newest job.
+    size_t after_difficulty = 0;
+    for (int id = 100; id < 180 && after_difficulty < 1; ++id) {
+        const size_t n = c.notifies.size();
+        c.submit(id, c.notifies.back(), "00000" + std::to_string(id), "00000001");
+        if (c.notifies.size() > n) ++after_difficulty;
+    }
+    EXPECT_GE(after_difficulty, 1u) << "premise: a difficulty change sent a job";
+
+    // The idle repeat.
+    const size_t busy = c.notifies.size();
+    ASSERT_TRUE(c.collect_notifies(busy + 3)) << "premise: the idle repeat runs";
+
+    std::set<std::string> headers;
+    std::set<std::string> works;
+    for (size_t i = first; i < c.notifies.size(); ++i) {
+        const json& n = c.notifies[i];
+        EXPECT_TRUE(headers.insert(header_hex(n, c.extranonce1)).second)
+            << "job " << i - first << " of " << c.notifies.size() - first << " repeats an earlier job's work";
+        works.insert(n[1].dump() + n[2].dump() + n[3].dump() + n[4].dump() + n[5].dump() + n[6].dump());
+        EXPECT_LE(ntime_of(n), wall_clock() + core::stratum::MAX_JOB_TIME_AHEAD);
+        if (i > first) EXPECT_GT(ntime_of(n), ntime_of(c.notifies[i - 1]));
+    }
+    EXPECT_EQ(works.size(), 1u) << "premise: all of them are one work, but for the time";
+}
+
+TEST(DashJobTime, AnEarlierJobsShareIsMintedAfterTwoRepeats)
+{
+    Loopback lb;
+    ASSERT_TRUE(lb.start());
+    Client c;
+    ASSERT_TRUE(c.connect(lb.port));
+    ASSERT_TRUE(c.subscribe());
+    ASSERT_TRUE(Client::accepted(c.authorize(2, address(0xaa))));
+    ASSERT_TRUE(c.collect_notifies(2));
+    const json job = c.notifies.back();
+    const size_t n = c.notifies.size();
+    {
+        std::promise<void> done;
+        asio::post(lb.ioc, [&] { lb.server->notify_all(); lb.server->notify_all(); done.set_value(); });
+        done.get_future().wait();
+    }
+    ASSERT_TRUE(c.collect_notifies(n + 2));
+    const json last = c.notifies.back();
+    ASSERT_GT(ntime_of(last), ntime_of(job));
+    int id = 10;
+    for (const json& j : {job, last}) {
+        const auto r = c.submit(id++, j, "00000002", share_solve(*lb.ws, j, c.extranonce1, "00000002"));
+        ASSERT_TRUE(Client::accepted(r)) << (r ? r->dump() : std::string("no reply"));
+    }
+    const auto m = lb.minted();
+    ASSERT_EQ(m.size(), 2u);
+    const auto time_in = [](const DASHWorkSource::MintShareInputs& in) {
+        uint32_t t = 0;
+        if (in.header_bytes.size() == 80) std::memcpy(&t, in.header_bytes.data() + 68, 4);
+        return t;
+    };
+    EXPECT_EQ(time_in(m[0]), ntime_of(job)) << "each share has its own job's time";
+    EXPECT_EQ(time_in(m[1]), ntime_of(last));
+    EXPECT_EQ(m[0].coinbase_bytes, m[1].coinbase_bytes);
+}
+
+// Two jobs out of one producer job (main_dash's cache, within its 30 s), at
+// least one second apart: everything but the time is equal, and both mint the
+// share their coinbase commits to.
+TEST(DashJobTime, OnlyTheTimeOfARepeatedJobChanges)
+{
+    RealMintRig rig;
+    const auto a = pkh_script(0xaa);
+    dash::mint::ProducerJobCache cache;
+    int hits = 0, builds = 0;
+    rig.ws->set_producer_job_fn(
+        [&](const uint256& prev, const std::vector<unsigned char>& payout, const DashWorkData& wd,
+            const std::optional<double>& share_diff) -> std::optional<DASHWorkSource::ProducerJob> {
+            const auto now = std::chrono::steady_clock::now();
+            const dash::mint::ProducerJobCache::Key key{prev, payout, share_diff};
+            const auto hit = cache.find(key, wd, now);
+            if (hit.outcome == dash::mint::ProducerJobCache::Outcome::hit) {
+                ++hits;
+                return hit.build->job;
+            }
+            ++builds;
+            auto built = dash::mint::build_producer_job(rig.tracker.chain, rig.params, prev, payout, wd,
+                                                        wall_clock(), rig.next_share_nonce++, 0, "c2pool");
+            if (!built) return std::nullopt;
+            rig.registry[built->job.ref_hash] = built->frozen;
+            auto shared = std::make_shared<const dash::mint::ProducerJobBuild>(std::move(*built));
+            cache.store(key, shared, wd.m_previous_block, wd.m_height, now);
+            return shared->job;
+        });
+    rig.freeze(a);
+    const auto first = rig.job;
+    const uint32_t t1 = rig.ntime;
+    while (wall_clock() <= t1) std::this_thread::sleep_for(20ms);
+    rig.freeze(a);
+    const uint32_t t2 = rig.ntime;
+    ASSERT_EQ(builds, 1);
+    ASSERT_EQ(hits, 1) << "premise: the second job is the cached one";
+    EXPECT_GT(t2, t1);
+    EXPECT_EQ(rig.job.coinb1, first.coinb1);
+    EXPECT_EQ(rig.job.coinb2, first.coinb2);
+    EXPECT_EQ(rig.job.frozen_ref.ref_hash, first.frozen_ref.ref_hash);
+    EXPECT_EQ(rig.job.merkle_branches, first.merkle_branches);
+    EXPECT_EQ(rig.job.share_bits, first.share_bits);
+
+    uint256 hash[2];
+    uint32_t share_time[2] = {0, 0};
+    for (int i = 0; i < 2; ++i) {
+        rig.ntime = i == 0 ? t1 : t2;
+        rig.minted.reset();
+        const uint32_t nonce = rig.share_nonce();
+        const auto r = rig.submit(address(0xaa), nonce);
+        ASSERT_TRUE(r.is_boolean() && r.get<bool>());
+        ASSERT_TRUE(rig.minted.has_value()) << "the rebuilt share does not reproduce the solved header";
+        hash[i] = dash::share_init_verify(rig.minted->share, rig.params, /*check_pow=*/true);
+        EXPECT_EQ(hash[i], rig.pow_for(nonce));
+        EXPECT_EQ(rig.minted->share.m_min_header.m_timestamp, rig.ntime) << "the header carries the job's time";
+        share_time[i] = rig.minted->share.m_timestamp;
+    }
+    EXPECT_NE(hash[0], hash[1]);
+    EXPECT_EQ(share_time[0], share_time[1]) << "the share's own time is committed in the ref and stays";
+}
+
+TEST(DashJobTime, ABlockAtARaisedTimeIsDispatchedAsSolved)
+{
+    Rig rig(kEasyBits);                              // a trivial block target
+    rig.freeze(p2pkh(0xaa));
+    const uint32_t tmpl_time = work_with_bits(kEasyBits).m_curtime;
+    ASSERT_GT(rig.ntime, tmpl_time) << "premise: the clock is past the template's time";
+    rig.ntime += 3;                                  // the third job within one second
+    const uint256 block_t = dash::coin::target_from_nbits(kEasyBits);
+    const uint32_t nonce = rig.find_nonce([&](const uint256& p) { return p <= block_t; });
+    const auto r = rig.submit(address(0xaa), nonce);
+    ASSERT_TRUE(r.is_boolean() && r.get<bool>());
+    ASSERT_TRUE(rig.block_submitted);
+    // Header || tx count || coinbase || the template's transactions.
+    std::vector<unsigned char> want = rig.header_for(nonce);
+    const auto txs = work_with_bits(kEasyBits).m_tx_data_hex;
+    want.push_back(static_cast<unsigned char>(1 + txs.size()));
+    const auto coinbase = reassemble(rig.job.coinb1, rig.en1, rig.en2, rig.job.coinb2);
+    want.insert(want.end(), coinbase.begin(), coinbase.end());
+    for (const auto& hex : txs) {
+        const auto b = ParseHex(hex);
+        want.insert(want.end(), b.begin(), b.end());
+    }
+    EXPECT_EQ(HexStr(rig.block), HexStr(want));
+    uint32_t t = 0;
+    std::memcpy(&t, rig.block.data() + 68, 4);
+    EXPECT_EQ(t, rig.ntime);
+}
+
+TEST(DashJobTime, TheClockAndItsLimits)
+{
+    DashWorkData w;
+    w.m_curtime = 1800000000u;
+    w.m_mintime = 1799999000u;
+    const auto at = [&](uint32_t now, bool testnet) { return DASHWorkSource::job_time(w, now, testnet); };
+    // Mainnet: the clock, not below the template's time; no limit.
+    EXPECT_EQ(at(1800000025u, false).time, 1800000025u);
+    EXPECT_EQ(at(1799999990u, false).time, 1800000000u) << "a clock set back";
+    EXPECT_EQ(at(1800009999u, false).bits_hold_until, 0u);
+    w.m_mintime = 1800000050u;
+    EXPECT_EQ(at(1800000025u, false).time, 1800000050u) << "never below mintime";
+    w.m_mintime = 1799999000u;
+    // Testnet, bits known for another 90 s.
+    w.m_bits_hold_until = 1800000090u;
+    EXPECT_EQ(at(1800000025u, true).time, 1800000025u);
+    EXPECT_EQ(at(1800000025u, true).bits_hold_until, 1800000090u);
+    EXPECT_EQ(at(1800000120u, true).time, 1800000090u);
+    EXPECT_EQ(at(1800000120u, false).time, 1800000120u) << "mainnet does not read the limit";
+    // Testnet, not known (dashd's template): the template's time.
+    w.m_bits_hold_until = 0;
+    EXPECT_EQ(at(1800000025u, true).time, 1800000000u);
+    EXPECT_EQ(at(1800000025u, true).bits_hold_until, 1800000000u);
+}
+
+// 40 minutes of sends to one connection, in tenths of a second, built from the
+// rules that cause them: a new best share after 1 to 40 s, else the idle repeat
+// 25 s after the last send; a template is kept for up to 30 s. A miner that
+// starts every job from the beginning covers the same headers again whenever
+// work and time are those of an earlier job.
+TEST(DashJobTime, APatternOfSendsRepeatsNoWork)
+{
+    struct Send { int at_ds; int tmpl_time; int best; };
+    std::vector<Send> sends;
+    {
+        uint32_t x = 1;
+        const auto wait = [&] { x = x * 1103515245u + 12345u; return 10 + static_cast<int>((x >> 16) % 391u); };
+        int best = 0, tmpl = 0, next_best = wait();
+        for (int at = 0; at < 24000;) {
+            if (at == next_best) { ++best; tmpl = at; next_best = at + wait(); }
+            else if (at - tmpl > 300) tmpl = at;
+            sends.push_back({at, tmpl / 10, best});
+            at = std::min(next_best, at + 250);
+        }
+    }
+    constexpr uint32_t base = 1800000000u;
+    const auto repeated = [&](bool rule) {
+        std::map<std::pair<int, uint32_t>, int> covered;   // (best share, time) -> tenths of a second searched
+        uint32_t last = 0;
+        long total = 0, again = 0;
+        for (size_t i = 0; i + 1 < sends.size(); ++i) {
+            const uint32_t now = base + static_cast<uint32_t>(sends[i].at_ds / 10);
+            DashWorkData w;
+            w.m_curtime = base + sends[i].tmpl_time;
+            uint32_t t = w.m_curtime;
+            if (rule) {
+                const auto jt = DASHWorkSource::job_time(w, now, false);
+                t = core::stratum::next_job_time(jt.time, last, now, jt.bits_hold_until);
+                last = std::max(last, t);
+                EXPECT_LE(t, now + core::stratum::MAX_JOB_TIME_AHEAD);
+            }
+            const int span = sends[i + 1].at_ds - sends[i].at_ds;
+            int& have = covered[{sends[i].best, t}];
+            total += span;
+            again += std::min(span, have);
+            have = std::max(have, span);
+        }
+        return static_cast<double>(again) / static_cast<double>(total);
+    };
+    EXPECT_GT(repeated(false), 0.1) << "premise: at the template's time part of the work is done twice";
+    EXPECT_EQ(repeated(true), 0.0);
 }
