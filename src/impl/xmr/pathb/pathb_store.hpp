@@ -1136,12 +1136,11 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
     }();
     // The largest J whose floor lies above every bin the tree root can hold (H(root_pos) + Fresh < f): its anchor
     // tip - J - J_0 is x_min, the lowest position from first_pos up with H(x) >= H(root_pos) + Fresh + 2 x (F + Fresh)
-    // (H never falls along the chain: a binary search). None: no such position, or x_min above tip - J_0.
+    // (tip + 1 where no record has it). None: x_min above tip - J_0.
     const auto depth_max = [&]() -> std::optional<std::uint64_t> {
-        const auto it = std::lower_bound(records.begin(), records.end(), rec_at(H.root_pos).H + p.fresh_max + span2);
-        if (it == records.end() || tip < j0) return std::nullopt;
-        const std::uint64_t x_min = H.first_pos + static_cast<std::uint64_t>(it - records.begin());
-        if (x_min > tip - j0) return std::nullopt;
+        const std::uint64_t x_min =
+                first_above(records, H.first_pos, H.first_pos, rec_at(H.root_pos).H + p.fresh_max + span2 - 1);
+        if (tip < j0 || x_min > tip - j0) return std::nullopt;
         return tip - j0 - x_min;
     };
     // s2: the first position above the tree root with H(x) >= f - Fresh
