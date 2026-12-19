@@ -74,7 +74,7 @@ varied in the measurement (every build used `-j8`).
 | Build RUNPATH `<CONAN_HOME>/p/boost…/p/lib` in `.dynamic` | **leaked** before this change | `SKIP_BUILD_RPATH ON` on `c2pool-v37-xmr`. That directory holds only static archives. The daemon's `NEEDED` list is libstdc++, libgcc_s and libc, so the RUNPATH never resolved anything. |
 | Source dir / build dir in `__FILE__` or debug info | not present in this target today (0 strings), but guarded | `-ffile-prefix-map=<src>=.` and `-ffile-prefix-map=<build>=.` (the build dir is listed last so that it wins when nested) |
 | `__DATE__` / `__TIME__` / `__TIMESTAMP__` | none in the target (0 date-like strings) | nothing to do. `SOURCE_DATE_EPOCH` is not needed, and the script unsets it to prove that. |
-| Version string (`git describe --tags --always --dirty`, generated at build time) | a function of the commit and the tags | see *Version string* |
+| Version string (`git describe --tags --always --dirty --abbrev=12`, generated at build time) | a function of the commit and the tags | see *Version string* |
 | build-id | GNU ld's default `--build-id=sha1` is content-derived | identical once the content is identical |
 | Static archives (`ar`) | Ubuntu binutils 2.46 `ar` is deterministic (`D`) by default. Member order comes from CMake. | nothing to do |
 | LTO / PGO | not used (`-O3 -DNDEBUG`) | the optimisation flags are unchanged |
@@ -95,7 +95,7 @@ switches them off.
 ## What an outsider must match
 
 1. **The commit and its tags.** Use a full clone (`git clone`, not `--depth 1`).
-   The embedded version is `git describe --tags --always --dirty`. A shallow or
+   The embedded version is `git describe --tags --always --dirty --abbrev=12`. A shallow or
    tag-less clone yields a different string, and so a different binary. A
    modified tree yields a `-dirty` suffix.
 2. **The host OS image.** Measured on Ubuntu 26.04.1 LTS (glibc 2.43) with

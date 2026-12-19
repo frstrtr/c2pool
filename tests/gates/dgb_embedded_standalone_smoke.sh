@@ -25,7 +25,8 @@
 # Listeners: both nodes' HTTP is bound to 127.0.0.1 (--http). c2pool-dgb has no
 # listen-address flag for the sharechain port, so each node's sharechain
 # listener (--sharechain-port) binds all interfaces; neither dials anything but
-# 127.0.0.1.
+# 127.0.0.1. --offline binds a sharechain listener only when --sharechain-port
+# is given, as both nodes here do.
 set -euo pipefail
 
 BUILD_DIR="${BUILD_DIR:-build_ci}"

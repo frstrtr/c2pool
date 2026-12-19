@@ -59,6 +59,10 @@ struct ConnJobRequest {
     // txid_merkle_link over [None] + txids, wtxid_merkle_root over [0] +
     // wtxids; default: none, {[], 0} (coinbase-only).
     SegwitData segwit_data;
+    // #2250: the job's stale_info byte (0 none, 253 orphan, 254 doa; main_dgb:
+    // mint::job_stale_info at prev_share_hash, stale_report.hpp). The ref_hash
+    // commits to it and the job carries it to the mint.
+    uint8_t stale_info = 0;
 };
 
 /// {mint version, vote version} for the job, asked once (the AutoRatchet in
@@ -239,7 +243,7 @@ std::optional<coin::ConnCoinbasePplnsInputs> build_conn_job_inputs(
     rin.payout_script      = req.payout_script;
     rin.subsidy            = subsidy;
     rin.donation           = req.donation;
-    rin.stale_info         = 0;
+    rin.stale_info         = req.stale_info;
     // V35 is segwit-activated (python SEGWIT_ACTIVATION_VERSION 35): every
     // V35 share carries segwit_data and its generation transaction starts
     // with the P2Pool witness commitment over the segwit_data's wtxid root
@@ -279,6 +283,7 @@ std::optional<coin::ConnCoinbasePplnsInputs> build_conn_job_inputs(
     out.frozen_bits               = bits;
     out.frozen_timestamp          = timestamp;
     out.frozen_merged_payout_hash = merged_payout_hash;
+    out.frozen_stale_info         = req.stale_info;
     return out;
 }
 

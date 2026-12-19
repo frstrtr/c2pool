@@ -6,17 +6,19 @@
 // local_stats, its test_web.py pins):
 //   network_height        the template's height (the block it builds);
 //   payment_scheme        "PPLNS", or "SOLO" on a node that pays one address;
-//   last_block_found      ts of the newest found block (here: the newest
-//                         CONFIRMED primary-chain row of the found-block
-//                         ledger; pending, orphaned, stale and merged rows
-//                         skipped);
+//   last_block_found      ts of the newest found block (here: the
+//                         /global_stats last_block row, the highest
+//                         parent-chain row /recent_blocks lists as
+//                         main_chain -- confirmed, or pending with no
+//                         evidence against it; orphaned, stale and merged
+//                         rows skipped);
 //   miner_count           distinct miner addresses among the connected
 //                         stratum workers (rigs of one address are one miner);
 //   min_payout_threshold  the smallest payout, in coins.
 //
 // Pinned:
 //   - every field, and its null when its source is absent (no template, no
-//     confirmed row, the payout floor unset);
+//     found row, the payout floor unset);
 //   - network_height from the WebServer template, else from the coin-work
 //     feed (a coin target that drives its own work pipeline);
 //   - miner_count dedupes rigs and skips an empty login;
@@ -30,6 +32,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -147,8 +150,11 @@ TEST(LocalStatsPoolSiteFields, SeededValues)
     EXPECT_EQ(j["payment_scheme"], "SOLO");
     EXPECT_DOUBLE_EQ(j["min_payout_threshold"].get<double>(), 0.03);
     EXPECT_EQ(j["miner_count"], 2) << "two addresses: two rigs of one, one of the other; the empty login is none";
-    EXPECT_EQ(j["last_block_found"], 1794498365u)
-        << "the newest CONFIRMED LTC row: the pending and orphaned LTC rows and the merged DOGE row are skipped";
+    EXPECT_EQ(j["last_block_found"], 1794500000u)
+        << "the highest LTC row /recent_blocks lists as main_chain: the pending 3211900 with no evidence"
+           " against it (no template: no height bound); the orphaned LTC row and the merged DOGE row are"
+           " skipped";
+    EXPECT_EQ(j["last_block_found"], mi.rest_global_stats()["last_block_ts"]) << "one rule for both endpoints";
     mi.set_min_payout_threshold_sat(0);
     EXPECT_DOUBLE_EQ(mi.rest_local_stats()["min_payout_threshold"].get<double>(), 0.0) << "0 is a value, not unset";
 }
@@ -192,5 +198,47 @@ TEST(LocalStatsPoolSiteFields, ExistingKeysAndValuesAreUnchanged)
     for (auto it = golden.begin(); it != golden.end(); ++it) {
         ASSERT_TRUE(j.contains(it.key())) << it.key();
         EXPECT_EQ(j[it.key()], it.value()) << it.key();
+    }
+}
+
+// /global_stats network_height is /local_stats network_height: the height
+// of the block the parent chain's template builds (the WebServer template's,
+// else the coin-work summary's), null when not known. current_height stays
+// the sharechain's.
+TEST(LocalStatsPoolSiteFields, GlobalStatsServesTheSameNetworkHeight)
+{
+    {
+        MiningInterface mi(false, nullptr, Blockchain::LITECOIN);
+        const json g = mi.rest_global_stats();
+        ASSERT_TRUE(g.contains("network_height")) << g.dump();
+        EXPECT_TRUE(g["network_height"].is_null()) << "no template, no coin-work summary";
+        EXPECT_EQ(g["network_height"], mi.rest_local_stats()["network_height"]);
+    }
+    {
+        LtcNode node;
+        MiningInterface mi(false, nullptr, Blockchain::LITECOIN);
+        mi.set_coin_node(&node);
+        mi.refresh_work();
+        const json g = mi.rest_global_stats();
+        EXPECT_EQ(g["network_height"], 100) << "the WebServer template's height";
+        EXPECT_EQ(g["network_height"], mi.rest_local_stats()["network_height"]);
+    }
+    {
+        MiningInterface feed(false, nullptr, Blockchain::DASH);
+        auto valid = std::make_shared<bool>(true);
+        feed.set_coin_work_fn([valid] {
+            MiningInterface::CoinWorkInfo w;
+            w.valid = *valid;
+            w.network_difficulty = 28231.0;
+            w.height = 2200000;
+            return w;
+        });
+        feed.set_sharechain_stats_fn([] { return json{{"chain_height", 8940}}; });
+        const json g = feed.rest_global_stats();
+        EXPECT_EQ(g["network_height"], 2200000) << "a coin target's own work pipeline";
+        EXPECT_EQ(g["network_height"], feed.rest_local_stats()["network_height"]);
+        EXPECT_EQ(g["current_height"], 8940) << "the sharechain's height";
+        *valid = false;
+        EXPECT_TRUE(feed.rest_global_stats()["network_height"].is_null()) << "no valid summary";
     }
 }

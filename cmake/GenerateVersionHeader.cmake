@@ -30,8 +30,13 @@ if(_c2pool_git_top)
     get_filename_component(_c2pool_git_top "${_c2pool_git_top}" REALPATH)
 endif()
 if(_c2pool_git_top STREQUAL _c2pool_src_real)
+    # --abbrev=12: without it git sizes the hash from the number of objects in
+    # the clone, so one commit gives "1f9e0fc" in a shallow CI checkout and
+    # "0.2.12.20-74-g1f9e0fcec" in a full clone, and the string is compiled into
+    # every binary. A fixed length keeps it the same in every clone that has the
+    # tags (release.yml fetches full history for this; a tag build is exact).
     execute_process(
-        COMMAND git -c safe.directory=* describe --tags --always --dirty
+        COMMAND git -c safe.directory=* describe --tags --always --dirty --abbrev=12
         WORKING_DIRECTORY ${SRC_DIR}
         OUTPUT_VARIABLE C2POOL_GIT_VERSION
         OUTPUT_STRIP_TRAILING_WHITESPACE

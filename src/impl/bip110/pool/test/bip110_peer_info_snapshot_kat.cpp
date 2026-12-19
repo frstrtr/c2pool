@@ -2,7 +2,7 @@
 //
 // bip110_peer_info_snapshot_kat — the 'c2pool Nodes' card / /peer_list feed KAT.
 //
-// LIVE BUG (contabo + federation node2, 2026-09-03): under M3 flag-ON the
+// LIVE BUG (two federation nodes): under M3 flag-ON the
 // sharechain :9337 had 2 ESTABLISHED TCP connections actively syncing shares,
 // yet the dashboard 'c2pool Nodes' card showed CONNECTIONS '-' / 'No peers
 // connected' / badge 0 and Node Topology showed '0 peers'. Root cause: the web
@@ -292,9 +292,18 @@ uint16_t self_free_port()
 // Per-peer remembered-tx cap KAT (bip110_remembered_txs_cap_kat.cpp) rides
 // this target, which compiles node.cpp + protocol_actual.cpp.
 int run_bip110_remembered_txs_cap_checks();
+int run_bip110_raw_share_bytes_checks();     // bip110_raw_share_bytes_kat.cpp
+int run_bip110_ingest_ownership_checks();    // bip110_ingest_ownership_kat.cpp
+int run_bip110_share_late_end_checks();      // bip110_share_late_end_kat.cpp
 // The #925 (b) listen-port guard KAT (bip110_listen_port_guard_kat.cpp) too.
 int run_bip110_listen_port_guard_checks();
 int run_bip110_one_link_per_peer_checks();   // bip110_one_link_per_peer_kat.cpp
+int run_bip110_known_txs_cap_checks();       // bip110_known_txs_cap_kat.cpp
+int run_bip110_download_stops_lock_checks(); // bip110_download_stops_lock_kat.cpp
+int run_bip110_version_gate_checks();        // bip110_version_gate_kat.cpp
+int run_bip110_best_share_lock_checks();     // bip110_best_share_lock_kat.cpp
+int run_bip110_think_slot_checks();          // bip110_think_slot_kat.cpp
+int run_bip110_send_shares_lock_checks();    // bip110_send_shares_lock_kat.cpp
 
 int main()
 {
@@ -311,6 +320,16 @@ int main()
     std::filesystem::remove_all(tmp, ec);
     std::filesystem::create_directories(tmp, ec);
     core::filesystem::set_data_dir(tmp);
+    // Removed on exit, after every node below (declared later, destroyed
+    // first) has closed its store; every per-node dir lies under it.
+    struct RemoveOnExit {
+        std::filesystem::path dir;
+        ~RemoveOnExit()
+        {
+            std::error_code e;
+            std::filesystem::remove_all(dir, e);
+        }
+    } remove_tmp{tmp};
 
     // Loopback pairs MUST outlive the node (the node owns the peers that own the
     // core::Sockets that own the moved boost sockets; the ioc lives here).
@@ -684,8 +703,17 @@ int main()
         expect_true("[n2] an endpoint for localhost from (n1)", false);
 
     g_fail += run_bip110_remembered_txs_cap_checks();
+    g_fail += run_bip110_raw_share_bytes_checks();
+    g_fail += run_bip110_ingest_ownership_checks();
+    g_fail += run_bip110_share_late_end_checks();
     g_fail += run_bip110_listen_port_guard_checks();
     g_fail += run_bip110_one_link_per_peer_checks();
+    g_fail += run_bip110_known_txs_cap_checks();
+    g_fail += run_bip110_download_stops_lock_checks();
+    g_fail += run_bip110_version_gate_checks();
+    g_fail += run_bip110_best_share_lock_checks();
+    g_fail += run_bip110_think_slot_checks();
+    g_fail += run_bip110_send_shares_lock_checks();
 
     if (g_fail == 0) std::printf("RESULT: PASS — peer-info feed reflects live "
                                  "sharechain peers; empty only when genuinely none.\n");

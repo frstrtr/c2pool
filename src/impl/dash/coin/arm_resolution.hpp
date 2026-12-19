@@ -68,6 +68,7 @@ struct ArmInputs {
     bool embedded_mainnet  = false;  ///< --embedded-mainnet (the embedded opt-in)
     bool coin_p2p_connect  = false;  ///< at least one --coin-p2p-connect HOST:PORT
     bool coin_p2p_discover = false;  ///< --coin-p2p-discover
+    bool offline           = false;  ///< --offline: the opt-in implies no discovery
 };
 
 struct ArmResolution {
@@ -105,7 +106,8 @@ inline ArmResolution resolve_embedded_arm(const ArmInputs& in)
     // ★ The one-way implication. ONLY the embedded opt-in may imply a feed, and
     // only when the operator named no transport of their own. The converse is
     // deliberately absent: no transport flag ever sets embedded_arm_enabled.
-    r.discover_implied = in.embedded_mainnet && !explicit_feed;
+    // --offline (dash/network_plan.hpp) turns discovery off, implied too.
+    r.discover_implied = in.embedded_mainnet && !explicit_feed && !in.offline;
     r.coin_feed_armed  = explicit_feed || r.discover_implied;
 
     if (!r.embedded_arm_enabled) {

@@ -49,6 +49,7 @@
 #include <core/pool_luck.hpp>
 #include <core/template_refresh.hpp>
 #include <core/mining_interface.hpp>   // MiningInterface, SharechainTip
+#include <core/latest_event_pass.hpp>
 
 namespace core {
 
@@ -60,6 +61,15 @@ using tcp = net::ip::tcp;
 // Forward declarations
 class MiningInterface;
 class StratumServer;
+
+/// --external-ip / settings key web.external_ip of c2pool-btc, c2pool-bch and
+/// c2pool-dgb ("" = not given); their web wiring passes it to
+/// MiningInterface::set_external_ip.
+inline std::string& external_ip_setting()
+{
+    static std::string value;
+    return value;
+}
 
 /// How an HttpSession serves its connection. The default is the web port.
 struct HttpSessionOptions {
@@ -193,6 +203,64 @@ private:
 bool is_direct_local_request(const boost::asio::ip::address& peer,
                              const http::fields& headers);
 
+/// Coin peer rows (/broadcaster_status "peers" and "connected_peers",
+/// /merged_broadcaster_status "peers") for a viewer that is not direct local.
+/// Every row is masked, outgoing and pinned (--coin-p2p-connect) peers
+/// included: a coin peer list names the hosts this node talks to. The rule
+/// holds at every depth: objects and arrays inside the rows are walked, and a
+/// value that is not an array is walked from its top.
+///   - The string value of an address key (addr, address, addrlocal,
+///     addrbind, host, ip, endpoint, peer, remote) becomes its
+///     core::mask_coin_peer_endpoint() token, a host name too.
+///   - Any other string that names a peer becomes its token as well, as a
+///     row, an array element or under any key: an IP endpoint, a host name
+///     with a port ("seed.example.org:9999", an onion endpoint), an I2P
+///     host with port 0 ("<b32>.b32.i2p:0"), or an onion or I2P host with
+///     no port ("<b32>.onion", "<b32>.b32.i2p"). A host name token ignores
+///     case.
+///   - Under an address key a value that is not a string (a number, an
+///     object such as PeerEndpoint's {"host","port"}, an array) is null.
+///   - An object key that names a peer (the same rule) becomes its token.
+///   - "" and the literal "private" (a row with no routable address) are kept,
+///     and so are numbers, booleans, null and other strings under other keys.
+/// A token is the token of the host alone (core::mask_coin_peer_endpoint()):
+/// the port is dropped, an IP host is hashed in its canonical text and an
+/// IPv4-mapped IPv6 address as its IPv4 address, so one host has one token in
+/// every written form. NetService::to_string() writes an IPv6 peer with no
+/// brackets; "2001:db8::5:9999" and "2001:db8::22:22556" are read as
+/// "v6:port" and give the tokens of "[2001:db8::5]:9999" and
+/// "[2001:db8::22]:22556".
+void mask_coin_peer_rows(nlohmann::json& rows);
+
+/// /api/coin_peers for a viewer that is not direct local. The route is also
+/// the HTTP peer-seed feed remote c2pool nodes fetch
+/// (CoinPeerManager::http_fetch_coin_peers). `feed` is
+/// {"<coin>": ["ip:port", ...]}; `in_use` is
+/// {"<coin>": {"connected": [...], "pinned": [...]}}. The result has the
+/// keys of `feed`, each an array of the entries of that coin, as written,
+/// that meet every rule:
+///   - "ip:port" with an IP literal host (core::coin_peer_endpoint_ip()) and
+///     a port in 1..65535: no host name, onion or I2P endpoint, token or "";
+///   - the IP is publicly routable (::classify_address() is routable): no
+///     loopback, private LAN (10/8, 172.16/12, 192.168/16, fc00::/7),
+///     link-local (169.254/16, fe80::/10), CGNAT (100.64/10), unspecified,
+///     multicast, reserved (240/4), documentation or benchmark address;
+///   - not site-local fec0::/10 (the shared classifier counts it routable);
+///   - an IPv6 form that carries an IPv4 (6to4 2002::/16, NAT64
+///     64:ff9b::/96, IPv4-compatible ::/96) carries a publicly routable one;
+///   - its IP, and the IPv4 it carries, is not the IP of an entry of
+///     in_use["<coin>"]["connected"] (inbound peers too: the port is not
+///     compared);
+///   - its IP, and the IPv4 it carries, is not the IP of an entry of
+///     in_use["<coin>"]["pinned"].
+/// A coin with no entry left has an empty array; a coin value that is not an
+/// array is an empty array; a coin with no object in `in_use` is an empty
+/// array (its peers in use are not known); a feed that is not an object
+/// gives {}.
+nlohmann::json coin_peer_seeds_for_remote_viewer(const nlohmann::json& feed,
+                                                 const nlohmann::json& in_use);
+
+
 /// Main Web Server class
 class WebServer
 {
@@ -254,6 +322,11 @@ class WebServer
     std::chrono::steady_clock::time_point m_last_work_refresh{};  // last executed refresh
     std::string m_last_refresh_tip_hash;  // sharechain tip at last executed refresh
     core::RefreshCause m_work_refresh_pending_cause = core::RefreshCause::share;  // the trailing refresh's
+    // The tip-cache pass of the latest refresh (post_tip_caches), on ioc_.
+    // Reset first in the destructor: a pass still queued, or waiting to retry,
+    // then runs nothing.
+    std::unique_ptr<core::LatestEventPass> m_tip_caches =
+        std::make_unique<core::LatestEventPass>(ioc_);
 
     // Transaction-triggered refresh (trigger_work_refresh_mempool, #2137 S1):
     // the pacer (core/template_refresh.hpp) and its timer. Every rebuild,
@@ -348,6 +421,7 @@ public:
     // Explorer API — forward to MiningInterface
     void set_explorer_enabled(bool enabled);
     void set_explorer_url(const std::string& url);
+    void set_explorer_local_only(bool local_only);
 
     // Wire the per-coin node (embedded and/or RPC) behind the agnostic seam
     void set_coin_node(core::coin::ICoinNode* node);
@@ -406,9 +480,16 @@ private:
     void handle_accept(beast::error_code ec, tcp::socket socket);
     // Move a stratum-port HTTP connection onto the HTTP thread and serve it.
     bool adopt_stratum_http(StratumHttpRequest& req);
-    // Body of a debounced work refresh (capture prev tip → refresh → caches →
-    // SSE). Runs on the leading edge and on the trailing coalesced timer.
+    // Body of a debounced work refresh (capture prev tip → refresh → post the
+    // caches + SSE). Runs on the leading edge and on the trailing coalesced timer.
     void execute_debounced_work_refresh(core::RefreshCause cause);
+    // Queue one event's tip caches (window, PPLNS, delta, SSE) as their own
+    // handler on ioc_, after the refresh that notified the miners. Only the
+    // latest event's pass runs.
+    void post_tip_caches(std::string prev_tip_hash);
+    // False: the tip feed was busy at the probe before or after the pass.
+    // Run it again.
+    bool run_tip_caches(const std::string& prev_tip_hash);
     // Arm the transaction-triggered refresh timer for `at`.
     void arm_tx_refresh_timer(core::TxRefreshPacer::clock::time_point at);
 };

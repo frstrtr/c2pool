@@ -216,6 +216,12 @@ TEST(DgbMainWiring, TheCoinPeerPoolIsWired)
              "w.manager = coin_peer_mgr.get();",
              "r[\"dgb_peers\"]  = coin_p2p ? coin_p2p->live_count() : 0;",
              "coin_p2p ? coin_p2p->rows() : std::vector<btc::coin::CoinPeerRow>{}, {});",
+             // /api/coin_peers in-use sets: the pin as resolved too (the
+             // manager's protected local nodes).
+             "mi->set_coin_peers_in_use_fn([&coin_p2p, &coin_peer_mgr, pin = coin_daemon]() {\n"
+             "            return dgb::coin::coin_peers_in_use(\n"
+             "                coin_p2p ? coin_p2p->rows() : std::vector<btc::coin::CoinPeerRow>{},\n"
+             "                coin_peer_mgr.get(), pin);",
              "else if (std::strcmp(argv[i], \"--coin-p2p-exclusive\") == 0) coin_p2p_exclusive = true;",
              "rc.get_string(\"coin_p2p.exclusive\").value_or(\"\") == \"true\") coin_p2p_exclusive = true;"})
         EXPECT_NE(s.find(line), std::string::npos) << line;
@@ -294,4 +300,67 @@ TEST(DgbMainWiring, AMisbehavingCoinPeerIsDropped)
               std::string::npos);
     EXPECT_EQ(s.find("header_opts.connection_generation"), std::string::npos)
         << "one score for every pooled peer";
+}
+
+// The dashboard's live node (embedded_coin.live_status(), read by
+// /api/node_topology and /api/spv_progress on the HTTP thread): set where the
+// coin peer pool starts, from the pool's snapshots: live is the coin side's
+// handshake, height the header tip, synced the caught-up flag. Without a
+// pool (--offline) nothing is set: "no live node".
+TEST(DgbMainWiring, TheLiveNodeIsTheCoinPeerPools)
+{
+    const std::string s = main_src();
+    ASSERT_FALSE(s.empty()) << DGB_MAIN_SRC;
+    const auto start = s.find("        coin_p2p->start();\n");
+    const auto probe = s.find(
+        "        embedded_coin.set_live_node_probe([&coin_p2p]() { return coin_p2p && coin_p2p->is_handshake_complete(); });");
+    const auto readings = s.find("        embedded_coin.set_live_node_readings(\n");
+    ASSERT_NE(start, std::string::npos);
+    ASSERT_NE(probe, std::string::npos);
+    ASSERT_NE(readings, std::string::npos);
+    // Inside the pool's block: after it starts, before the block closes.
+    EXPECT_LT(start, probe);
+    EXPECT_LT(probe, readings);
+    EXPECT_LT(readings, s.find("\n    }\n", start)) << "set only where the pool exists";
+    EXPECT_EQ(s.find("set_live_node_probe("), s.rfind("set_live_node_probe(")) << "set once";
+    const std::string body = s.substr(readings, s.find("});", readings) + 3 - readings);
+    EXPECT_NE(body.find("return coin_p2p->tip_height();"), std::string::npos);
+    EXPECT_NE(body.find("[&coin_p2p]() { return coin_p2p && coin_p2p->caught_up(); });"), std::string::npos);
+    EXPECT_EQ(body.find("header_chain"), std::string::npos) << "never the chain from the HTTP thread";
+    // Both dashboard rows read it.
+    EXPECT_NE(s.find("mi->set_spv_progress_fn([&embedded_coin, &coin_p2p]() {"), std::string::npos);
+    EXPECT_NE(s.find("mi->set_node_topology_fn([&embedded_coin, &coin_node, &coin_p2p,"), std::string::npos);
+    size_t reads = 0;
+    for (auto at = s.find("embedded_coin.live_status();"); at != std::string::npos;
+         at = s.find("embedded_coin.live_status();", at + 1))
+        ++reads;
+    EXPECT_EQ(reads, 2u);
+}
+
+// The sharechain window marks the stratum workers' shares as this node's: the
+// worker list is read before the tracker lock (the two locks never nest), each
+// login is read with the running network's acceptance, and a share's miner is
+// written by the same label the addresses are.
+TEST(DgbMainWiring, TheWindowMarksTheStratumWorkersAsThisNodes)
+{
+    const std::string s = main_src();
+    ASSERT_FALSE(s.empty()) << DGB_MAIN_SRC;
+    const auto fn = s.find("mi->set_sharechain_window_fn([&p2p_node, mi, own = dgb::address_acceptance(testnet, regtest)]()");
+    ASSERT_NE(fn, std::string::npos);
+    const auto end = s.find("            return result;\n        });", fn);
+    ASSERT_NE(end, std::string::npos);
+    const std::string body = s.substr(fn, end - fn);
+
+    const auto workers = body.find("for (const auto& [session, worker] : mi->get_stratum_workers())");
+    const auto guard = body.find("auto guard = p2p_node.read_tracker();");
+    ASSERT_NE(workers, std::string::npos) << "the window does not read the stratum workers";
+    ASSERT_NE(guard, std::string::npos);
+    EXPECT_LT(workers, guard) << "the worker list is read under the tracker lock";
+    EXPECT_NE(body.find("worker_addresses.push_back(worker.username);"), std::string::npos);
+    EXPECT_NE(body.find("dgb::explorer::write_self_addresses(result, mi ? mi->get_payout_address() : std::string{},\n"
+                        "                                                worker_addresses, own);"),
+              std::string::npos)
+        << "the window does not write the workers' addresses";
+    EXPECT_EQ(body.find("result[\"my_address\"]"), std::string::npos) << "my_address written past the helper";
+    EXPECT_NE(body.find("s[\"m\"] = dgb::explorer::miner_label(script);"), std::string::npos);
 }

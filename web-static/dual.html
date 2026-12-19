@@ -153,6 +153,20 @@
         while (h >= 1000 && i < u.length - 1) { h /= 1000; i++; }
         return h.toFixed(h >= 100 ? 1 : 2) + ' ' + u[i];
     }
+    // BEGIN c2pNetShare (same copy in dashboard.html and dual.html)
+    // The pool's share of the network hash rate, as percent text: two
+    // decimals from 0.1% up (2.09%), below it rounded at the second
+    // significant digit (0.0038%, not 0.00%). null, and nothing is shown,
+    // when the network rate is missing or not above 0 or the pool rate is
+    // not a number >= 0.
+    function c2pNetShareText(poolRate, networkRate) {
+        if (typeof networkRate !== 'number' || !isFinite(networkRate) || networkRate <= 0) return null;
+        if (typeof poolRate !== 'number' || !isFinite(poolRate) || poolRate < 0) return null;
+        var pct = poolRate / networkRate * 100;
+        if (pct === 0 || pct >= 0.1) return pct.toFixed(2) + '%';
+        return pct.toFixed(Math.min(20, 1 - Math.floor(Math.log10(pct)))) + '%';
+    }
+    // END c2pNetShare
     function fmtDur(s) {
         if (!(s >= 0) || !isFinite(s)) return '-';
         var d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
@@ -236,11 +250,11 @@
         var box = document.querySelector('#tiles-' + p.id + ' .tiles');
         box.innerHTML = '';
         var pr = gs ? gs.pool_hash_rate : 0, nr = gs ? gs.network_hashrate : 0;
-        var share = nr > 0 ? pr / nr * 100 : 0;
+        var share = c2pNetShareText(pr, nr);
         var ttb = gs && pr > 0 ? gs.network_block_difficulty * 4294967296 / pr : NaN;
         var last = blocks && blocks.length ? blocks[0] : null;
         box.appendChild(tile('Pool hashrate', fmtHash(pr), 'stale ' + ((gs && gs.pool_stale_prop || 0) * 100).toFixed(1) + '%'));
-        box.appendChild(tile('Network share', share.toFixed(2) + '%', 'of ' + fmtHash(nr)));
+        box.appendChild(tile('Network share', share === null ? '-' : share, share === null ? '' : 'of ' + fmtHash(nr)));
         box.appendChild(tile('Expected block', fmtDur(ttb), 'at the current hashrate'));
         box.appendChild(tile('Last block', last ? ago(last.ts) : '-', last ? '#' + (last.height || last.number) : ''));
         box.appendChild(tile('Shares in chain', gs ? String(gs.shares_in_chain) : '-', ''));
@@ -384,13 +398,21 @@
     // other entry gets a private card ("connect_note" overrides its text), so
     // the page never advertises an address its deployment did not publish.
     var STRATUM_RE = /^stratum\+(tcp|ssl):\/\/[A-Za-z0-9.-]{1,253}:[0-9]{1,5}$/;
+    function stratumHostOf(ni) {
+        // The configured host name, else external_ip when it is an address
+        // (not 0.0.0.0), else the page's own host.
+        if (ni && typeof ni.external_host === 'string' && ni.external_host)
+            return ni.external_host;
+        if (ni && typeof ni.external_ip === 'string' && ni.external_ip && ni.external_ip !== '0.0.0.0')
+            return ni.external_ip;
+        return window.location.hostname;
+    }
     function stratumOf(p, ni) {
         if (typeof p.stratum === 'string') return STRATUM_RE.test(p.stratum) ? p.stratum : null;
         if (p.connect !== true || !ni) return null;
         var port = Number(ni.worker_port);
         if (!(port > 0 && port < 65536)) return null;
-        var host = (typeof ni.external_ip === 'string' && ni.external_ip && ni.external_ip !== '0.0.0.0')
-            ? ni.external_ip : window.location.hostname;
+        var host = stratumHostOf(ni);
         var u = 'stratum+tcp://' + host + ':' + port;
         return STRATUM_RE.test(u) ? u : null;
     }

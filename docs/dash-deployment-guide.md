@@ -1,4 +1,13 @@
-# DASH Deployment Guide — c2pool v0.2.3
+# DASH Deployment Guide — c2pool v0.2.3 (historical)
+
+> **Historical document.** This guide describes c2pool v0.2.3: solo payouts
+> (the finder takes the block) and a node attached to a local dashd. Current
+> releases pay through the share chain (PPLNS) and run without dashd by
+> default. To run a Dash node today, follow
+> [Run your own node](../README.md#run-your-own-node-recommended) in the
+> README. Every flag is in the
+> [c2pool-dash launch reference](../README.md#c2pool-dash--dash-x11). The
+> rest of this page is unchanged.
 
 Operator handbook for running c2pool as a DASH stratum endpoint at a professional
 mining site. Applies to v0.2.3 on Ubuntu-class Linux x86_64.

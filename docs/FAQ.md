@@ -110,8 +110,8 @@ no extra configuration.
 | P2PKH  (`L...`, legacy)      | ✅ yes |
 | P2SH   (`M...` / `3...`)     | ✅ yes, as P2SH — ⚠️ supply your DOGE address if segwit-wrapped |
 | P2WPKH (`ltc1q...`, segwit)  | ✅ yes |
-| P2WSH  (`ltc1q...`, 32-byte) | ❌ not usable — use a P2PKH or P2WPKH address |
-| P2TR   (`ltc1p...`, taproot) | ❌ not usable — use a P2PKH or P2WPKH address |
+| P2WSH  (`ltc1q...`, 32-byte) | ❌ no: a share cannot carry it; give a DOGE address, else the work is redistributed |
+| P2TR   (`ltc1p...`, taproot) | ❌ no: a share cannot carry it; give a DOGE address, else the work is redistributed |
 
 A P2SH address is paid on the merged chains as the P2SH of the same hash.
 That is right for a legacy P2SH (a multisig) but not for a segwit-wrapped
@@ -210,19 +210,24 @@ Just open that URL in a browser. Change the port with `--web-port PORT`
 (`web_port:` in YAML). The dashboard files live in `web-static/` and are
 fully user-customizable — edit the HTML/JS/CSS there to restyle it.
 
-**Optional lite block explorer** — a separate bundled Python app for browsing
-recent blocks, decoded coinbase scripts, and THE commitment proofs:
+**Lite block explorer** — a separate bundled Python app for browsing recent
+blocks, decoded coinbase scripts, and THE commitment proofs. c2pool-ltc serves
+its API by default (`explorer: false` or `--no-explorer` turns it off; without
+a YAML config, `web.explorer = false` in the TOML settings file), and
+`start.sh` / `start.bat` start it on 127.0.0.1:9090 (`explorer_host:` in the
+config names another address) unless it is off. On 127.0.0.1 the dashboard
+shows its Explorer link to a visitor on the node's host only; `explorer_url`
+sets a link for every visitor:
 
 ```yaml
 # in your config
-explorer: true
 explorer_url: "http://localhost:9090"
 ```
 
 ```bash
 python3 explorer/explorer.py \
   --ltc-c2pool http://127.0.0.1:8080/api/explorer \
-  --web-port 9090
+  --host 127.0.0.1 --web-port 9090
 ```
 
 Then browse `http://localhost:9090/`.
