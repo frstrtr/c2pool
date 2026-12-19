@@ -373,8 +373,8 @@ TEST(DashMintPayoutFromJob, PreAuthorizeProducerJobReachesTheMintWithItsOwnEmpty
     ref.SetHex("7e57000000000000000000000000000000000000000000000000000000000001");
     const auto owner = p2pkh(0x99);                  // the identity --redistribute chose
     rig.ws->set_producer_job_fn(
-        [&](const uint256&, const std::vector<unsigned char>& payout, const DashWorkData&)
-            -> std::optional<DASHWorkSource::ProducerJob> {
+        [&](const uint256&, const std::vector<unsigned char>& payout, const DashWorkData&,
+            const std::optional<double>&) -> std::optional<DASHWorkSource::ProducerJob> {
             if (!payout.empty()) return std::nullopt;
             return producer_job_for(side, owner, ref);
         });
@@ -463,8 +463,8 @@ struct RealMintRig : JobView {
         src.set(real_work());
         ws = std::make_unique<DASHWorkSource>(src.coin_state, src.fallback(), DASHWorkSource::SubmitBlockFn{});
         ws->set_producer_job_fn(
-            [this](const uint256& prev, const std::vector<unsigned char>& payout, const DashWorkData& wd)
-                -> std::optional<DASHWorkSource::ProducerJob> {
+            [this](const uint256& prev, const std::vector<unsigned char>& payout, const DashWorkData& wd,
+                   const std::optional<double>&) -> std::optional<DASHWorkSource::ProducerJob> {
                 std::vector<unsigned char> identity = payout;
                 uint16_t donation = 0;
                 if (policy) {

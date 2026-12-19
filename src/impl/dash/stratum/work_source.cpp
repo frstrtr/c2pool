@@ -2641,6 +2641,26 @@ core::stratum::CoinbaseResult DASHWorkSource::build_connection_coinbase(
     const std::vector<unsigned char>& payout_script,
     const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& /*merged_addrs*/) const
 {
+    return serve_connection_coinbase(prev_share_hash, payout_script, std::nullopt);
+}
+
+core::stratum::CoinbaseResult DASHWorkSource::build_connection_coinbase_for(
+    const core::stratum::PayoutKey& /*login_key*/,
+    const uint256& prev_share_hash,
+    const std::string& /*extranonce1_hex*/,
+    const std::vector<unsigned char>& payout_script,
+    const std::vector<std::pair<uint32_t, std::vector<unsigned char>>>& /*merged_addrs*/,
+    const std::optional<uint16_t>& /*share_donation*/,
+    const std::optional<double>& desired_share_difficulty) const
+{
+    return serve_connection_coinbase(prev_share_hash, payout_script, desired_share_difficulty);
+}
+
+core::stratum::CoinbaseResult DASHWorkSource::serve_connection_coinbase(
+    const uint256& prev_share_hash,
+    const std::vector<unsigned char>& payout_script,
+    const std::optional<double>& desired_share_difficulty) const
+{
     // 4c per-connection coinbase. Payout split + serialization go through the
     // EXISTING verifier-shared SSOTs (compute_dash_payouts -> build ->
     // split_coinb) so the coinbase a miner hashes is byte-identical to the
@@ -2734,7 +2754,7 @@ core::stratum::CoinbaseResult DASHWorkSource::build_connection_coinbase(
         }
         if (pfn) {
             try {
-                if (auto pj = pfn(prev_share_hash, payout_script, *wd)) {
+                if (auto pj = pfn(prev_share_hash, payout_script, *wd, desired_share_difficulty)) {
                     if (pj->nonce64_offset + 8 <= pj->gentx_bytes.size()) {
                         core::stratum::CoinbaseResult out;
                         std::span<const unsigned char> b1(
