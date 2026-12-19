@@ -38,7 +38,7 @@ for t in conan cmake git strip objdump sha256sum tar; do
     command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 1; }
 done
 
-VERSION="$(git -C "$SRC" describe --tags --always --dirty 2>/dev/null || echo unknown)"
+VERSION="$(git -C "$SRC" describe --tags --always --dirty --abbrev=12 2>/dev/null || echo unknown)"
 COMMIT="$(git -C "$SRC" rev-parse HEAD 2>/dev/null || echo unknown)"
 NAME="c2pool-xmr-${VERSION}-linux-x86_64"
 echo "== building $NAME (commit $COMMIT)"

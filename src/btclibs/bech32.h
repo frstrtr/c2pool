@@ -2,9 +2,9 @@
 // Distributed under the MIT software license, see
 // https://opensource.org/licenses/MIT
 //
-// Minimal bech32 encoder for segwit address generation (BIP 173).
-// Only encoding is provided; decoding is not needed for payout address
-// derivation and is deliberately omitted to keep the surface area small.
+// Minimal bech32 / bech32m codec for segwit addresses (BIP 173, BIP 350).
+// A witness version 0 address takes the bech32 checksum constant (1), versions
+// 1 to 16 take bech32m (0x2bc830a3).
 
 #pragma once
 
@@ -46,13 +46,25 @@ inline std::vector<uint8_t> hrp_expand(const std::string& hrp)
     return ret;
 }
 
+// The checksum constants: bech32 (BIP173) and bech32m (BIP350).
+inline constexpr uint32_t BECH32_CONST  = 1;
+inline constexpr uint32_t BECH32M_CONST = 0x2bc830a3;
+
+// BIP350: the checksum constant of a segwit address of witness version
+// `witver`: bech32 for version 0, bech32m for versions 1 to 16.
+inline constexpr uint32_t segwit_checksum_const(int witver)
+{
+    return witver == 0 ? BECH32_CONST : BECH32M_CONST;
+}
+
 inline std::vector<uint8_t> create_checksum(const std::string&                hrp,
-                                             const std::vector<uint8_t>& data)
+                                             const std::vector<uint8_t>& data,
+                                             uint32_t                    constant)
 {
     auto values = hrp_expand(hrp);
     values.insert(values.end(), data.begin(), data.end());
     values.resize(values.size() + 6);          // 6 zero bytes for checksum
-    uint32_t mod = polymod(values) ^ 1;
+    uint32_t mod = polymod(values) ^ constant;
     std::vector<uint8_t> ret(6);
     for (int i = 0; i < 6; ++i)
         ret[i] = static_cast<uint8_t>((mod >> (5 * (5 - i))) & 31);
@@ -86,11 +98,12 @@ inline bool convertbits(const std::vector<uint8_t>& in,
 
 } // namespace detail
 
-/// Encode a segwit native address.
-/// @param hrp    Human-readable part (e.g. "ltc1", "bc1", "tb1", "tltc1")
-/// @param witver Witness version (0 for P2WPKH / P2WSH)
-/// @param prog   Witness program bytes (20 bytes for P2WPKH, 32 for P2WSH)
-/// @returns      Bech32-encoded address, or empty string on error.
+/// Encode a segwit native address, with its witness version's checksum
+/// constant (BIP350: bech32 for version 0, bech32m for versions 1 to 16).
+/// @param hrp    Human-readable part (e.g. "ltc", "bc", "tb", "tltc")
+/// @param witver Witness version (0 for P2WPKH / P2WSH, 1 for P2TR)
+/// @param prog   Witness program bytes (20 bytes for P2WPKH, 32 for P2WSH / P2TR)
+/// @returns      The encoded address, or empty string on error.
 inline std::string encode_segwit(const std::string&          hrp,
                                   int                         witver,
                                   const std::vector<uint8_t>& prog)
@@ -102,7 +115,7 @@ inline std::string encode_segwit(const std::string&          hrp,
     if (!detail::convertbits(prog, 8, 5, /*pad=*/true, data))
         return {};
 
-    auto checksum = detail::create_checksum(hrp, data);
+    auto checksum = detail::create_checksum(hrp, data, detail::segwit_checksum_const(witver));
     data.insert(data.end(), checksum.begin(), checksum.end());
 
     std::string result = hrp + '1';
@@ -128,17 +141,20 @@ inline std::string fold_all_upper(const std::string& s)
     return out;
 }
 
-/// Decode a segwit native address.
-/// @param hrp    Expected human-readable part (e.g. "ltc", "tltc", "bc", "tb");
-///               for an all-upper-case address it is compared lower-cased
-/// @param addr   Bech32-encoded address
-/// @param witver [out] Witness version (0 for P2WPKH / P2WSH)
-/// @param prog   [out] Witness program bytes
-/// @returns      true on success
-inline bool decode_segwit(const std::string& hrp,
-                          const std::string& addr,
-                          int& witver,
-                          std::vector<uint8_t>& prog)
+/// Decode a segwit native address whose checksum is either constant (bech32
+/// or bech32m), whatever its witness version; `constant` is the one it has.
+/// @param hrp      Expected human-readable part (e.g. "ltc", "tltc", "bc", "tb");
+///                 for an all-upper-case address it is compared lower-cased
+/// @param addr     Bech32-encoded address
+/// @param witver   [out] Witness version (0 for P2WPKH / P2WSH)
+/// @param prog     [out] Witness program bytes
+/// @param constant [out] The checksum constant (BECH32_CONST or BECH32M_CONST)
+/// @returns        true on success
+inline bool decode_segwit_with_constant(const std::string& hrp,
+                                        const std::string& addr,
+                                        int& witver,
+                                        std::vector<uint8_t>& prog,
+                                        uint32_t& constant)
 {
     // Lowercase the address for decoding
     std::string lower;
@@ -170,12 +186,11 @@ inline bool decode_segwit(const std::string& hrp,
         data.push_back(static_cast<uint8_t>(p - detail::CHARSET));
     }
 
-    // Verify checksum: bech32 (polymod == 1) or bech32m (polymod == 0x2bc830a3)
-    // BIP-350: witness v0 uses bech32, witness v1+ uses bech32m
+    // Verify the checksum: either constant, bech32 or bech32m.
     auto values = detail::hrp_expand(got_hrp);
     values.insert(values.end(), data.begin(), data.end());
     uint32_t pm = detail::polymod(values);
-    if (pm != 1 && pm != 0x2bc830a3) return false;
+    if (pm != detail::BECH32_CONST && pm != detail::BECH32M_CONST) return false;
 
     // Strip 6-byte checksum
     if (data.size() < 7) return false;  // witness version + at least 1 data char + 6 checksum
@@ -196,7 +211,32 @@ inline bool decode_segwit(const std::string& hrp,
     // For v0: must be exactly 20 (P2WPKH) or 32 (P2WSH)
     if (witver == 0 && prog.size() != 20 && prog.size() != 32) return false;
 
+    constant = pm;
     return true;
+}
+
+/// Decode a segwit native address whose checksum is either constant, whatever
+/// its witness version (the reading this decoder has always had; the readers
+/// of stored, configured and share addresses keep it).
+inline bool decode_segwit(const std::string& hrp,
+                          const std::string& addr,
+                          int& witver,
+                          std::vector<uint8_t>& prog)
+{
+    uint32_t constant = 0;
+    return decode_segwit_with_constant(hrp, addr, witver, prog, constant);
+}
+
+/// Decode a segwit native address whose checksum is its witness version's
+/// (BIP350: bech32 for version 0, bech32m for versions 1 to 16).
+inline bool decode_segwit_bip350(const std::string& hrp,
+                                 const std::string& addr,
+                                 int& witver,
+                                 std::vector<uint8_t>& prog)
+{
+    uint32_t constant = 0;
+    return decode_segwit_with_constant(hrp, addr, witver, prog, constant)
+        && constant == detail::segwit_checksum_const(witver);
 }
 
 } // namespace bech32

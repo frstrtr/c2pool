@@ -454,6 +454,25 @@ EOF
 
 The job height is the network tip plus one.
 
+### 7.1 A second pool for the time this node is down
+
+Give the miner a second entry in the `pools` list of its configuration: this
+node first, then another node of the same pool, both with the **same** payout
+address. The shares then count for the same address, whichever node takes them.
+
+XMRig (read at version 6.27.0) goes to the second entry after `retries` failed
+connections to the first one in a row, with `retry-pause` seconds between them.
+It keeps trying the first one and comes back when that login works again.
+
+The miner does **not** move while this node is up but has no work to give (the
+log says `template: none`). The node keeps its miners connected then, answers
+shares on the withdrawn job with `Stale share`, and sends a new job as soon as
+it has a template.
+
+If that lasts, put the second node first in the miner's list, or stop this
+node: its miners then move on. A stopped node does not catch up with the
+network, so start it again later.
+
 ## 8. Read the status block
 
 Every `--status-every` seconds the node prints a block of lines to its log.

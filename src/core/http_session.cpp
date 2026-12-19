@@ -19,6 +19,7 @@
 #include "analytics_tag.hpp"       // --analytics-id: the tag in every served HTML page
 #include "config_endpoint.hpp"   // #157 Slice B: check_control_token() on the submit route
 #include "filesystem.hpp"
+#include "static_file_path.hpp"     // the one static-file resolver (web + stratum port)
 #include "p2p_message_stats.hpp"
 #include "inject_ledger_obs.hpp"   // S4: /api/tx-inject/ledger
 
@@ -89,6 +90,21 @@ static nlohmann::json build_p2p_stats_json()
         {"delta_saturated",        saturated},
         {"saturation_fraction",    samples ? static_cast<double>(saturated) / samples : 0.0},
         {"updated_at",             s.sharechain_updated_at.load(std::memory_order_relaxed)}
+    };
+
+    // Inbound-share accounting; null on a lane that does not publish it.
+    auto opt = [](const std::atomic<std::int64_t>& v) {
+        const auto n = v.load(std::memory_order_relaxed);
+        return n < 0 ? nlohmann::json(nullptr) : nlohmann::json(n);
+    };
+    out["ingest"] = {
+        {"shares_adopted",        opt(s.ingest_shares_adopted)},
+        {"shares_freed",          opt(s.ingest_shares_freed)},
+        {"raw_pending_entries",   opt(s.raw_share_pending_entries)},
+        {"raw_pending_bytes",     opt(s.raw_share_pending_bytes)},
+        {"raw_cache_entries",     opt(s.raw_share_cache_entries)},
+        {"raw_cache_bytes",       opt(s.raw_share_cache_bytes)},
+        {"updated_at",            s.ingest_updated_at.load(std::memory_order_relaxed)}
     };
     return out;
 }
@@ -1009,34 +1025,36 @@ void HttpSession::process_request()
 
                 // Merged mining endpoints
                 else if (target == "/merged_stats")
-                    rest_result = mining_interface_->rest_merged_stats();
+                    rest_result = mining_interface_->rest_merged_stats(is_direct_local());
                 else if (target == "/current_merged_payouts")
                     rest_result = mining_interface_->rest_current_merged_payouts();
                 else if (target == "/pplns/current")
                     rest_result = mining_interface_->rest_pplns_current();
                 else if (target.rfind("/pplns/miner/", 0) == 0) {
-                    // /pplns/miner/<address> — extract address from path.
-                    std::string addr = target.substr(std::string("/pplns/miner/").size());
-                    // URL-decode (spec §5.2 "MUST be URL-encoded by the client").
-                    std::string decoded;
-                    decoded.reserve(addr.size());
-                    for (size_t i = 0; i < addr.size(); ++i) {
-                        if (addr[i] == '%' && i + 2 < addr.size()) {
-                            auto hex = addr.substr(i + 1, 2);
-                            try {
-                                decoded.push_back(static_cast<char>(
-                                    std::stoi(hex, nullptr, 16)));
-                                i += 2;
-                            } catch (...) {
-                                decoded.push_back(addr[i]);
-                            }
-                        } else if (addr[i] == '+') {
-                            decoded.push_back(' ');
+                    // /pplns/miner/<address>, URL-decoded (spec §5.2 "MUST be
+                    // URL-encoded by the client").
+                    const std::string addr =
+                        url_decode(target.substr(std::string("/pplns/miner/").size()));
+                    rest_result = mining_interface_->rest_pplns_miner(addr);
+                    // #2065: a miner found in the window is 200 whatever the
+                    // key's form. No miner and a well-formed address (the
+                    // /miner_stats/ rule: 1..128 chars of [0-9A-Za-z]): 404,
+                    // {"error":"miner_not_found","address":...}. No miner and
+                    // any other address: 400, {"error":"invalid_address",
+                    // "address":...}, invalid UTF-8 replaced by U+FFFD.
+                    if (rest_result.is_object() && rest_result.contains("error")) {
+                        if (is_valid_address_chars(addr)) {
+                            response.result(http::status::not_found);
                         } else {
-                            decoded.push_back(addr[i]);
+                            response.result(http::status::bad_request);
+                            response.body() =
+                                nlohmann::json{{"error", "invalid_address"}, {"address", addr}}
+                                    .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                            response.prepare_payload();
+                            send_response(std::move(response));
+                            return;
                         }
                     }
-                    rest_result = mining_interface_->rest_pplns_miner(decoded);
                 }
                 else if (target == "/recent_merged_blocks")
                     rest_result = mining_interface_->rest_recent_merged_blocks();
@@ -1045,9 +1063,9 @@ void HttpSession::process_request()
                 else if (target == "/discovered_merged_blocks")
                     rest_result = mining_interface_->rest_discovered_merged_blocks();
                 else if (target == "/broadcaster_status")
-                    rest_result = mining_interface_->rest_broadcaster_status();
+                    rest_result = mining_interface_->rest_broadcaster_status(is_direct_local());
                 else if (target == "/merged_broadcaster_status")
-                    rest_result = mining_interface_->rest_merged_broadcaster_status();
+                    rest_result = mining_interface_->rest_merged_broadcaster_status(is_direct_local());
                 else if (target == "/network_difficulty") {
                     // #1142 item 11: honour ?period=; no period keeps the full history.
                     const std::string period = getQueryParam("period");
@@ -1187,9 +1205,13 @@ void HttpSession::process_request()
                 }
 
                 // ── Coin peer sharing (public, rate-limited) ──────────────
+                // The full feed only for a direct local viewer; any other
+                // viewer (remote seed fetchers too) gets the publicly routable
+                // "ip:port" entries this node does not use now
+                // (core::coin_peer_seeds_for_remote_viewer).
                 else if (target == "/api/coin_peers") {
                     auto remote_ip = socket_.remote_endpoint().address().to_string();
-                    auto result = mining_interface_->rest_coin_peers(remote_ip);
+                    auto result = mining_interface_->rest_coin_peers(remote_ip, is_direct_local());
                     if (result.contains("error")) {
                         response.result(http::status::too_many_requests);
                         response.set(http::field::retry_after, "10");
@@ -1496,14 +1518,12 @@ void HttpSession::process_request()
                             }
                         }
 
-                        std::error_code fec;
-                        std::filesystem::path base = std::filesystem::weakly_canonical(dashboard_dir);
-                        std::filesystem::path requested = base / file_path.substr(1);
-                        auto resolved = std::filesystem::canonical(requested, fec);
-
-                        if (!fec && resolved.string().substr(0, base.string().size()) == base.string()
-                                 && std::filesystem::is_regular_file(resolved))
+                        // A regular file below the dashboard directory, by path
+                        // components (core/static_file_path.hpp), or a 404 below.
+                        const auto static_file = core::resolve_static_file(dashboard_dir, file_path);
+                        if (static_file)
                         {
+                            const std::filesystem::path& resolved = *static_file;
                             // MIME type detection
                             std::string ext = resolved.extension().string();
                             std::string mime = "application/octet-stream";

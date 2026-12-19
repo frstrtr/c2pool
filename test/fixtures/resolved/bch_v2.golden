@@ -1,6 +1,7 @@
+coin_p2p.port=9350 source=cli
 meta.data_dir=<DATADIR> source=cli
 money.give_author_pct=0.1 source=compiled
 network.testnet=true source=cli
-sharechain.listen=9350 source=cli
+sharechain.listen=0.0.0.0:9349 source=compiled
 stratum.bind=3333 source=cli
 web.port=0 source=compiled

@@ -5,13 +5,18 @@
 //   mint_submitted_share — the share mint on a stratum submit
 //                          (Bip110WorkSource::set_create_share_fn);
 //   job_ref_hash         — the coinbase ref commitment of a job
-//                          (Bip110WorkSource::set_ref_hash_fn).
+//                          (Bip110WorkSource::set_ref_hash_fn);
+//   report_block_share   — a won block's round segment (#1830, display only;
+//                          Bip110WorkSource::set_block_share_fn), with
+//                          make_round_queue, watch_round_removals and
+//                          arm_round_flush.
 // The bodies are main_bip110.cpp's former lambdas, moved verbatim; the one
 // capture (node_raw) is now the first parameter. A KAT drives this code, the
 // same code the node runs.
 
 #include "work_source.hpp"                  // extract_coinbase_scriptsig
 #include "../coin/block.hpp"                // coin::BlockHeaderType
+#include "../coin/header_chain.hpp"         // coin::block_hash (a block's identity)
 #include "../pool/node.hpp"                 // bip110::pool::Node, create_local_share, compute_ref_hash_for_work
 #include "../pool/stale_report.hpp"         // #2250: the node's own orphan/DOA report
 
@@ -21,7 +26,12 @@
 #include <core/target_utils.hpp>
 #include <core/uint256.hpp>
 #include <btclibs/util/strencodings.h>      // ParseHex
-#include <boost/asio/steady_timer.hpp>        // arm_stale_settle
+#include <c2pool/storage/round_record_queue.hpp>     // #1830 the ordered record queue
+#include <c2pool/storage/round_split_recorder.hpp>   // #1830 round segments
+
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
 
 #include <chrono>
 #include <cstdint>
@@ -29,7 +39,10 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace bip110::stratum {
@@ -362,6 +375,146 @@ inline core::stratum::RefHashResult job_ref_hash(bip110::pool::Node* node_raw,
         // result.ref_hash stays null -> build_connection_coinbase refuses.
     }
     return result;
+}
+
+// ── #1830 round segments ─────────────────────────────────────────────────────
+// DISPLAY ONLY: nothing below reaches a share target, a PPLNS weight, a payout
+// or a block. A won block's segment is the work per payout script from the
+// share minted on the block back to the previous recorded finder's share
+// (c2pool/storage/round_split_recorder.hpp), stored under the block's identity
+// hash, the key of its found-block row.
+//
+// Threads: report_block_share runs on the won-block arm and only queues the
+// report. The record runs on the IO context through the lane's one RoundRecordQueue
+// (c2pool/storage/round_record_queue.hpp): its drain walks under the tracker's
+// read guard (a try-lock) and writes after the guard is released. The flush
+// runs as an IO-context task. The removal watcher runs inside chain.remove(),
+// under the tracker's exclusive lock, and touches memory only. No LevelDB
+// write happens under the tracker's lock.
+
+using RoundRecorderPtr = std::shared_ptr<c2pool::storage::RoundSplitRecorder>;
+
+/// A share's payout script, as the PPLNS walk reads it.
+struct RoundShareScript {
+    std::vector<unsigned char> operator()(const auto* share) const
+    {
+        return bip110::pool::get_share_script(share);
+    }
+};
+
+/// The start of a report without one. A BIP110 report always names its
+/// start share (the minted share, or the share its job was built on); a job
+/// built on no share (the genesis job) has no round to walk, so its block
+/// gets an empty segment. Nothing is read from the node under the guard.
+struct RoundBestShare {
+    uint256 operator()(bip110::pool::Node& /*node*/, auto& /*guard*/) const
+    {
+        return uint256();
+    }
+};
+
+/// The lane's round-record queue: one per recorder.
+using RoundQueue = c2pool::storage::RoundRecordQueue<bip110::pool::Node, RoundBestShare, RoundShareScript>;
+using RoundQueuePtr = std::shared_ptr<RoundQueue>;
+
+/// The queue of `recorder` over `node`'s tracker, its tasks on `ioc`. The
+/// node runs it on the default timing (2 s settle, 10 s at most, 1 s retry,
+/// 30 busy tries). null without a node or a recorder.
+inline RoundQueuePtr make_round_queue(boost::asio::io_context& ioc, bip110::pool::Node* node,
+                                      RoundRecorderPtr recorder,
+                                      c2pool::storage::RoundQueueTiming timing = {})
+{
+    if (!node || !recorder) return nullptr;
+    return RoundQueue::create(ioc, node, std::move(recorder), RoundBestShare{}, RoundShareScript{},
+                              "BIP110-ROUND", timing);
+}
+
+/// The most shares the tracker holds below its head (node.cpp prune rule).
+inline uint64_t round_held_window()
+{
+    return 2 * static_cast<uint64_t>(bip110::pool::PoolConfig::chain_length()) + 10;
+}
+
+/// The directory of the round-segment LevelDB: one per sharechain net, as the
+/// share store is (bip110::pool::sharechain_net_name).
+inline std::string round_split_db_dir(const bip110::pool::Config& cfg)
+{
+    return bip110::pool::sharechain_net_name(cfg.m_regtest, cfg.m_testnet);
+}
+
+/// The body of Bip110WorkSource::set_block_share_fn. Runs on the won-block
+/// arm: it reads the block's identity off the header and puts the block's
+/// report on `queue`'s pending list in this call (RoundRecordQueue::report:
+/// the list's own mutex, then one posted arm task) -- no tracker lock, no
+/// store write, no wait. The report is pending when this returns, so a
+/// shutdown's drain_now() records it even if the IO context never runs
+/// again. The report:
+///   {id, minted ? the share minted on the block : the share its job was
+///    built on, minted, 0 share tries, no walk from the best share}.
+/// A block without a minted share has no finder. A block whose job was built
+/// on no share (a null start share) gets an empty segment (RoundBestShare).
+/// `ioc` is the queue's context; the queue posts to it itself.
+inline void report_block_share(boost::asio::io_context& /*ioc*/, RoundQueuePtr queue,
+                               const std::vector<unsigned char>& header_164b,
+                               const core::stratum::JobSnapshot& job,
+                               const uint256& share_hash)
+{
+    if (!queue) return;
+    const bool minted = !share_hash.IsNull();
+    const uint256 start = minted ? share_hash : job.prev_share_hash;
+    bip110::coin::BlockHeaderType hdr;
+    try {
+        PackStream ps(header_164b);
+        ps >> hdr;
+    } catch (const std::exception&) {
+        return;
+    }
+    const uint256 id = bip110::coin::block_hash(hdr);
+    if (id == uint256::ZERO) return;
+    c2pool::storage::RoundReport report;
+    report.block_hash = id.GetHex();
+    report.start = start;
+    report.start_is_finder = minted;
+    report.share_tries = 0;
+    report.absent_walks_from_best = false;
+    queue->report(report);   // pending now; any thread
+}
+
+/// Feed the recorder's accumulator from the chain's removed signal. Call it
+/// on the IO thread, after the node is constructed (its own removal watcher
+/// is registered by then) and before the IO context runs: the chain's watcher
+/// map is not locked, and the compute thread starts with the first think.
+inline void watch_round_removals(bip110::pool::Node* node, RoundRecorderPtr recorder)
+{
+    if (!node || !recorder) return;
+    node->tracker().chain.on_removed([node, recorder = std::move(recorder)](const uint256& hash) {
+        recorder->on_removed(node->tracker().chain, hash, RoundShareScript{});
+    });
+}
+
+/// Save the recorder's accumulator every `every`, on `timer`'s IO context,
+/// until the timer is cancelled. The save takes the recorder's own store
+/// mutex and no tracker lock.
+inline void arm_round_flush(std::shared_ptr<boost::asio::steady_timer> timer,
+                            RoundRecorderPtr recorder,
+                            std::chrono::milliseconds every = std::chrono::seconds(30))
+{
+    if (!timer || !recorder) return;
+    timer->expires_after(every);
+    timer->async_wait([timer, recorder = std::move(recorder), every](
+                          const boost::system::error_code& ec) mutable {
+        if (ec) return;
+        try {
+            if (!recorder->flush())
+                LOG_WARNING << "[BIP110-ROUND] accumulator write failed";
+        } catch (...) {
+        }
+        try {
+            arm_round_flush(std::move(timer), std::move(recorder), every);
+        } catch (...) {
+            LOG_WARNING << "[BIP110-ROUND] accumulator save timer not re-armed";
+        }
+    });
 }
 
 /// The ledger's periodic settle (every kStaleSettlePeriod on the IO thread):

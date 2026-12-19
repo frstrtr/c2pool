@@ -171,7 +171,6 @@ C2P_PARAM("sharechain.listen", Sharechain, HOSTPORT, RESTART, C_ALL, FROM_POOL_C
   C2P_ALIAS("sharechain.listen", BIN_LTC, "--port", VALUE)
   C2P_ALIAS("sharechain.listen", BIN_BTC, "--sharechain-port", VALUE)
   C2P_ALIAS("sharechain.listen", BIN_DGB, "--sharechain-port", VALUE)
-  C2P_ALIAS("sharechain.listen", BIN_BCH, "--p2p-port", VALUE)
 
 C2P_PARAM("sharechain.addnodes", Sharechain, LIST_HOSTPORT, RESTART, C_DASH|C_BTC|C_BIP110|C_BCH|C_DGB, LIT, "", HOSTPORT_V, "persistent outbound sharechain peers")
   C2P_ALIAS("sharechain.addnodes", BIN_DASH, "--addnode", VALUE)
@@ -246,9 +245,17 @@ C2P_PARAM("coin_p2p.connect", CoinP2P, LIST_HOSTPORT, RESTART, C_DASH|C_BCH, LIT
 C2P_PARAM("coin_p2p.externalip", CoinP2P, STRING, RESTART, C_BIP110, LIT, "", NONE, "operator-pinned reachable IP for self-address advertisement")
   C2P_ALIAS("coin_p2p.externalip", BIN_BIP110, "--coin-externalip", VALUE)
 
-C2P_PARAM("coin_p2p.offline", CoinP2P, BOOL, RESTART, C_DGB|C_BIP110, LIT, "false", NONE, "no coin-P2P discovery, no inbound coin listener, no default sharechain seed; only explicit peers are dialed")
+C2P_PARAM("coin_p2p.offline", CoinP2P, BOOL, RESTART, C_DASH|C_LTC|C_BTC|C_DGB|C_BCH|C_BIP110, LIT, "false", NONE, "no coin-P2P discovery, no inbound coin listener, no default sharechain seed; only explicit peers are dialed; no sharechain listener unless its port is given (bch, bip110: no port flag, so none)")
+  C2P_ALIAS("coin_p2p.offline", BIN_DASH, "--offline", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_DASH, "--no-discovery", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_LTC, "--offline", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_LTC, "--no-discovery", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_BTC, "--offline", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_BTC, "--no-discovery", FLAG)
   C2P_ALIAS("coin_p2p.offline", BIN_DGB, "--offline", FLAG)
   C2P_ALIAS("coin_p2p.offline", BIN_DGB, "--no-discovery", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_BCH, "--offline", FLAG)
+  C2P_ALIAS("coin_p2p.offline", BIN_BCH, "--no-discovery", FLAG)
   C2P_ALIAS("coin_p2p.offline", BIN_BIP110, "--offline", FLAG)
   C2P_ALIAS("coin_p2p.offline", BIN_BIP110, "--no-discovery", FLAG)
 
@@ -296,10 +303,11 @@ C2P_PARAM("coin_p2p.ltc_connect", CoinP2P, STRING, RESTART, C_LTC, LIT, "", NONE
 C2P_PARAM("coin_p2p.doge_connect", CoinP2P, STRING, RESTART, C_LTC|C_DOGE, LIT, "", NONE, "dial only this DOGE peer IP[:PORT] (repeatable; Core -connect; no names)")
   C2P_ALIAS("coin_p2p.doge_connect", BIN_LTC, "--doge-connect", VALUE)
 
-C2P_PARAM("coin_p2p.port", CoinP2P, INT64, RESTART, C_LTC|C_DGB, LIT, "-1", NONE, "coind P2P port (-1 auto,0 off)")
+C2P_PARAM("coin_p2p.port", CoinP2P, INT64, RESTART, C_LTC|C_DGB|C_BCH, LIT, "-1", NONE, "coind P2P port (-1 auto,0 off; bch: the --leg-c-capture-p2p daemon port)")
   C2P_ALIAS("coin_p2p.port", BIN_LTC, "--coind-p2p-port", VALUE)
   C2P_ALIAS("coin_p2p.port", BIN_LTC, "--bitcoind-p2p-port", VALUE)
   C2P_ALIAS("coin_p2p.port", BIN_DGB, "--coind-p2p-port", VALUE)
+  C2P_ALIAS("coin_p2p.port", BIN_BCH, "--p2p-port", VALUE)
 
 C2P_PARAM("daemon_rpc.endpoint", DaemonRpc, HOSTPORT, RESTART, C_DASH|C_BTC|C_DGB, LIT, "", HOSTPORT_V, "coin daemon RPC endpoint (empty=daemonless)")
   C2P_ALIAS("daemon_rpc.endpoint", BIN_DASH, "--coin-rpc", VALUE)
@@ -461,21 +469,27 @@ C2P_PARAM("web.host", WebOps, STRING, RESTART, C_DASH|C_LTC, LIT, "0.0.0.0", NON
   C2P_ALIAS("web.host", BIN_DASH, "--web-host", VALUE)
   C2P_ALIAS("web.host", BIN_LTC, "--http-host", VALUE)
 
-C2P_PARAM("web.external_ip", WebOps, STRING, LIVE, C_DASH|C_LTC, LIT, "", NONE, "miner-facing host for stratum URL")
+C2P_PARAM("web.external_ip", WebOps, STRING, LIVE, C_DASH|C_LTC|C_BTC|C_DGB|C_BCH, LIT, "", NONE, "miner-facing host for stratum URL")
   C2P_ALIAS("web.external_ip", BIN_DASH, "--external-ip", VALUE)
   C2P_ALIAS("web.external_ip", BIN_DASH, "--public-host", VALUE)
   C2P_ALIAS("web.external_ip", BIN_LTC, "--external-ip", VALUE)
+  C2P_ALIAS("web.external_ip", BIN_BTC, "--external-ip", VALUE)
+  C2P_ALIAS("web.external_ip", BIN_DGB, "--external-ip", VALUE)
+  C2P_ALIAS("web.external_ip", BIN_BCH, "--external-ip", VALUE)
 
-C2P_PARAM("web.dashboard_dir", WebOps, PATH, RESTART, C_DASH|C_LTC, LIT, "web-static", NONE, "dashboard static asset dir")
+C2P_PARAM("web.dashboard_dir", WebOps, PATH, RESTART, C_DASH|C_LTC|C_BIP110, LIT, "web-static", NONE, "dashboard static asset dir")
   C2P_ALIAS("web.dashboard_dir", BIN_DASH, "--dashboard-dir", VALUE)
   C2P_ALIAS("web.dashboard_dir", BIN_LTC, "--dashboard-dir", VALUE)
+  C2P_ALIAS("web.dashboard_dir", BIN_BIP110, "--dashboard-dir", VALUE)
 
 C2P_PARAM("web.mempool_entry_probe", WebOps, BOOL, RESTART, C_DASH, LIT, "false", NONE, "direct-local GET /mempool_entry probe (fee-parity shadow tooling)")
   C2P_ALIAS("web.mempool_entry_probe", BIN_DASH, "--mempool-entry-probe", FLAG)
 
-C2P_PARAM("web.explorer", WebOps, TRISTATE_BOOL, RESTART, C_DASH|C_BTC|C_DGB|C_BIP110|C_BCH, NONE, "", NONE, "/api/explorer surface, direct local requests only (default on)")
+C2P_PARAM("web.explorer", WebOps, TRISTATE_BOOL, RESTART, C_DASH|C_LTC|C_BTC|C_DGB|C_BIP110|C_BCH, NONE, "", NONE, "/api/explorer surface, direct local requests only (default on)")
   C2P_ALIAS("web.explorer", BIN_DASH, "--explorer", FLAG)
   C2P_ALIAS("web.explorer", BIN_DASH, "--no-explorer", FLAG_NO_PREFIX)
+  C2P_ALIAS("web.explorer", BIN_LTC, "--explorer", FLAG)
+  C2P_ALIAS("web.explorer", BIN_LTC, "--no-explorer", FLAG_NO_PREFIX)
   C2P_ALIAS("web.explorer", BIN_BIP110, "--explorer", FLAG)
   C2P_ALIAS("web.explorer", BIN_BIP110, "--no-explorer", FLAG_NO_PREFIX)
   C2P_ALIAS("web.explorer", BIN_BTC, "--explorer", FLAG)
@@ -674,13 +688,14 @@ C2P_PARAM("utility.ltc_utxo_stats", Meta, PATH, COMPILE_TIME_READONLY, C_LTC, LI
 // One-shot on a RUNNING node (not print-and-exit): import found-block history
 // (core/found_block_import.hpp) from another node's /recent_blocks JSON or a
 // list of block hashes, each block validated against the node's own header
-// chain (LTC and DOGE on c2pool-ltc, BTC on c2pool-btc). CLI and, on
+// chain (LTC and DOGE on c2pool-ltc, BTC on c2pool-btc, BCH on c2pool-bch). CLI and, on
 // c2pool-ltc, the legacy YAML key import_found_blocks only; compile-time
 // readonly so a settings file is refused rather than silently ignored, and
 // nothing is mirrored into the resolved config.
-C2P_PARAM("utility.import_found_blocks", Meta, PATH, COMPILE_TIME_READONLY, C_LTC|C_BTC, LIT, "", NONE, "import found-block history from FILE (repeatable or FILE,FILE: another node's /recent_blocks and /recent_merged_blocks JSON, or block hashes one per line), each block validated against its own chain's header chain")
+C2P_PARAM("utility.import_found_blocks", Meta, PATH, COMPILE_TIME_READONLY, C_LTC|C_BTC|C_BCH, LIT, "", NONE, "import found-block history from FILE (repeatable or FILE,FILE: another node's /recent_blocks and /recent_merged_blocks JSON, or block hashes one per line), each block validated against its own chain's header chain")
   C2P_ALIAS("utility.import_found_blocks", BIN_LTC, "--import-found-blocks", VALUE)
   C2P_ALIAS("utility.import_found_blocks", BIN_BTC, "--import-found-blocks", VALUE)
+  C2P_ALIAS("utility.import_found_blocks", BIN_BCH, "--import-found-blocks", VALUE)
 
 C2P_PARAM("embedded.ltc_cmpct_v3", Embedded, TRISTATE_BOOL, RESTART, C_LTC, NONE, "", NONE, "ask LTC MWEB peers for v3 compact blocks (default on)")
   C2P_ALIAS("embedded.ltc_cmpct_v3", BIN_LTC, "--ltc-cmpct-v3", FLAG)
@@ -702,11 +717,16 @@ C2P_PARAM("embedded.template_tx_check", Embedded, ENUM_STR, RESTART, C_LTC, LIT,
 C2P_PARAM("embedded.ltc_mweb_ext", Embedded, ENUM_STR, RESTART, C_LTC, LIT, "none", ENUM_MEMBER, "LTC MWEB extension source: none (empty body, daemonless) or litecoind (the local litecoind's, checked against c2pool's MWEB state; needs the LTC RPC settings)")
   C2P_ALIAS("embedded.ltc_mweb_ext", BIN_LTC, "--ltc-mweb-ext", VALUE)
 
+C2P_PARAM("embedded.ltc_mweb_check_bin", Embedded, PATH, RESTART, C_LTC, LIT, "", NONE, "the MWEB check helper: advisory libmw verdict on copies of MWEB blocks (default c2pool-ltc-mweb-check beside this binary; missing = the check is off)")
+  C2P_ALIAS("embedded.ltc_mweb_check_bin", BIN_LTC, "--ltc-mweb-check-bin", VALUE)
+
 C2P_PARAM("embedded.anchor", Embedded, STRING, RESTART, C_BCH, LIT, "", NONE, "BCH anchor H:HASH")
   C2P_ALIAS("embedded.anchor", BIN_BCH, "--anchor", VALUE)
 
 C2P_PARAM("embedded.abla_backfill_kbps", Embedded, INT64, RESTART, C_BCH, LIT, "1024", NONE, "BCH ABLA body catch-up between the anchor and the tip, KiB/s cap (0 = off)")
   C2P_ALIAS("embedded.abla_backfill_kbps", BIN_BCH, "--abla-backfill-kbps", VALUE)
+C2P_PARAM("coin_p2p.exclusive", CoinP2P, BOOL, RESTART, C_BCH, LIT, "false", NONE, "BCH coin peer pool: dial only the --peer pin")
+  C2P_ALIAS("coin_p2p.exclusive", BIN_BCH, "--coin-p2p-exclusive", FLAG)
 
 C2P_PARAM("embedded.mainnet", Embedded, TRISTATE_BOOL, MONEY_RESTART, C_DASH, NONE, "", NONE, "gate-lift: embedded template on MAINNET")
   C2P_ALIAS("embedded.mainnet", BIN_DASH, "--embedded-mainnet", FLAG)
@@ -737,11 +757,14 @@ C2P_PARAM("embedded.govsync", Embedded, BOOL, RESTART, C_DASH, LIT, "false", NON
 C2P_PARAM("embedded.superblock_unfunded_mainnet", Embedded, BOOL, RESTART, C_DASH, LIT, "false", NONE, "TEST/SOAK ONLY - never set on a production mainnet node: serve a superblock height the node believes unfunded with a normal coinbase (default off = refuse; testnet always on)")
   C2P_ALIAS("embedded.superblock_unfunded_mainnet", BIN_DASH, "--embedded-superblock-unfunded-mainnet", FLAG)
 
-C2P_PARAM("embedded.serve_mempool_txs", Embedded, TRISTATE_BOOL, RESTART, C_DASH|C_BIP110|C_DGB, NONE, "", NONE, "fee-carrying templates (daemonless default ON; DGB: advisory GBT only -- the mined stratum job stays coinbase-only until the S2 job-commit lands)")
+C2P_PARAM("embedded.serve_mempool_txs", Embedded, TRISTATE_BOOL, RESTART, C_DASH|C_BIP110|C_DGB, NONE, "", NONE, "fee-carrying templates (daemonless default ON; DGB: the S1 fee-proof lane only, the stratum job body is --embedded-serve-mempool-body)")
   C2P_ALIAS("embedded.serve_mempool_txs", BIN_DASH, "--embedded-serve-mempool-txs", FLAG_OPT_EQFALSE)
   C2P_ALIAS("embedded.serve_mempool_txs", BIN_DGB, "--embedded-serve-mempool-txs", FLAG_OPT_EQFALSE)
   C2P_ALIAS("embedded.serve_mempool_txs", BIN_BIP110, "--serve-mempool-txs", FLAG)
   C2P_ALIAS("embedded.serve_mempool_txs", BIN_BIP110, "--no-serve-mempool-txs", FLAG_NO_PREFIX)
+
+C2P_PARAM("embedded.serve_mempool_body", Embedded, TRISTATE_BOOL, RESTART, C_DGB, NONE, "", NONE, "S2: stratum jobs carry the fee-proven mempool body (default OFF; needs the fee-proof lane; no tx is served until the announce quorum is wired)")
+  C2P_ALIAS("embedded.serve_mempool_body", BIN_DGB, "--embedded-serve-mempool-body", FLAG_OPT_EQFALSE)
 
 C2P_PARAM("embedded.tx_serve_own_set", Embedded, TRISTATE_BOOL, MONEY_RESTART, C_DASH, NONE, "", NONE, "serve-time self-validation referee (default ON)")
   C2P_ALIAS("embedded.tx_serve_own_set", BIN_DASH, "--embedded-tx-serve-own-set", FLAG_OPT_EQFALSE)
@@ -787,6 +810,9 @@ C2P_PARAM("embedded.getmnlistd_tracker", Embedded, TRISTATE_BOOL, LIVE, C_DASH, 
 
 C2P_PARAM("embedded.compact_blocks", Embedded, TRISTATE_BOOL, RESTART, C_DASH, NONE, "", NONE, "BIP 152 compact-block receive for new tip bodies (default ON; =false fetches every body whole)")
   C2P_ALIAS("embedded.compact_blocks", BIN_DASH, "--embedded-compact-blocks", FLAG_OPT_EQFALSE)
+
+C2P_PARAM("embedded.compact_announce", Embedded, TRISTATE_BOOL, RESTART, C_DASH, NONE, "", NONE, "BIP 152: sendcmpct(0,1); a found block goes as cmpctblock first to peers that sent sendcmpct(1,1), then whole to every peer (default ON; needs embedded.compact_blocks)")
+  C2P_ALIAS("embedded.compact_announce", BIN_DASH, "--embedded-compact-announce", FLAG_OPT_EQFALSE)
 
 C2P_PARAM("embedded.asn_diversity", Embedded, TRISTATE_BOOL, LIVE, C_DASH, NONE, "", NONE, "require >=2 ASNs in racing set")
   C2P_ALIAS("embedded.asn_diversity", BIN_DASH, "--embedded-asn-diversity", FLAG_OPT_EQFALSE)
@@ -882,12 +908,19 @@ C2P_PARAM("embedded.utxo_fold_expect", Embedded, HEX, RESTART, C_DASH, LIT, "", 
 
 C2P_PARAM("embedded.creditpool_publish_at_serve_tip", Embedded, BOOL, MONEY_RESTART, C_DASH, LIT, "false", NONE, "PR-5 creditpool publish (MONEY)")
   C2P_ALIAS("embedded.creditpool_publish_at_serve_tip", BIN_DASH, "--embedded-mined-commitment-index", FLAG)
+  C2P_ALIAS("embedded.creditpool_publish_at_serve_tip", BIN_DASH, "--embedded-publish-at-serve-tip", FLAG)
+
+C2P_PARAM("embedded.sml_publish_at_serve_tip", Embedded, BOOL, MONEY_RESTART, C_DASH, LIT, "false", NONE, "tip SML and quorum set published at the serve tip (MONEY)")
+  C2P_ALIAS("embedded.sml_publish_at_serve_tip", BIN_DASH, "--embedded-sml-publish-at-serve-tip", FLAG)
 
 C2P_PARAM("embedded.no_dashd_mn_seed", Embedded, BOOL, RESTART, C_DASH, LIT, "false", NONE, "cut E2c protx-list seed")
   C2P_ALIAS("embedded.no_dashd_mn_seed", BIN_DASH, "--embedded-no-dashd-mn-seed", FLAG)
 
 C2P_PARAM("embedded.fold_only_proof", Embedded, BOOL, RESTART, C_DASH, LIT, "false", NONE, "strict fold-only payee population")
   C2P_ALIAS("embedded.fold_only_proof", BIN_DASH, "--embedded-fold-only-proof", FLAG)
+
+C2P_PARAM("embedded.sml_auth", Embedded, ENUM_STR, RESTART, C_DASH, LIT, "strict", ENUM_MEMBER, "tip mnlistdiff check: strict (apply only a diff whose cbTx is proven against the best-chain header and whose roots match) or shadow (apply as before, count the same checks)")
+  C2P_ALIAS("embedded.sml_auth", BIN_DASH, "--coin-sml-auth", VALUE)
 
 C2P_PARAM("embedded.mn_bridge_max", Embedded, INT64, RESTART, C_DASH, LIT, "0", NONE, "anchor staleness bound")
   C2P_ALIAS("embedded.mn_bridge_max", BIN_DASH, "--embedded-mn-bridge-max", VALUE)

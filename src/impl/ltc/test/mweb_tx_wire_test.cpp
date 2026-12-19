@@ -576,8 +576,9 @@ TEST(LtcMwebTxWire, BlockWithMwebDataInATransactionIsRefused)
     EXPECT_EQ(hex_of(to_bytes(reps)), hex_of(spliced)) << "byte-exact round trip";
 
     MWEBTracker tracker;
-    EXPECT_FALSE(tracker.update(s, fx::kBlock3200572Height, s.m_mweb_raw))
-        << "unexpected-mweb-data";
+    EXPECT_FALSE(tracker.update(s, fx::kBlock3200572Height, s.m_mweb_raw));
+    // The refusal is named by P2's rule #1 (mweb_p2.hpp).
+    EXPECT_EQ(tracker.last_refusal(), "rule=#1 unexpected-mweb-data cls=M");
     EXPECT_FALSE(tracker.has_state());
 }
 

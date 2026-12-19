@@ -206,9 +206,9 @@ void NodeImpl::disconnect_ip(const std::string& ip)
     for (const auto& [service, peer] : m_connections)
         if (service.address() == ip)
             to_close.push_back(service);
-    // error(), not close_connection(): error() also drops the peer's nonce
-    // entry from m_peers, so a reconnect after the ban expires is not refused
-    // as a duplicate, and it cancels the peer's pending share requests.
+    // error() logs the reason. Like close_connection() it drops the peer's
+    // nonce entry from m_peers, so a reconnect after the ban expires is not
+    // refused as a duplicate, and it cancels the peer's pending share requests.
     for (const auto& service : to_close)
         error("misbehaviour score crossed the ban threshold", service);
     for (auto it = m_pending_outbound.begin(); it != m_pending_outbound.end(); )
@@ -243,6 +243,12 @@ void NodeImpl::add_verified_shares(HandleSharesData& data, NetService addr)
                 LOG_WARNING << "[ASYNC-DEFER] add_verified_shares: pending queue full ("
                             << MAX_PENDING_ADDS << ") — dropping batch from "
                             << addr.to_string();
+                // None of the batch was adopted: free its shares
+                // (unadopted_shares.hpp).
+                m_unadopted_shares_freed.fetch_add(
+                    free_unadopted_shares(data.m_items), std::memory_order_relaxed);
+                data.m_raw_items.clear();
+                data.m_txs.clear();
             }
             return;
         }
@@ -495,7 +501,7 @@ void NodeImpl::load_persisted_shares()
             std::memcpy(&ver, data.data(), 8);
             chain::RawShare rshare(ver, PackStream(
                 std::vector<unsigned char>(data.begin() + 8, data.end())));
-            auto share = dash::load_share(rshare, NetService{"database", 0});
+            auto share = dash::load_share(rshare, dash::restored_share_origin());
             // A row of a type this chain does not admit is skipped, never
             // inserted (invariant; the version-keyed subdir already keeps
             // other-type rows out of this store).
@@ -1067,7 +1073,7 @@ void NodeImpl::drain_pending_adds()
 // think() root + verify the previously-orphaned live-pushed shares.
 // ════════════════════════════════════════════════════════════════════════════
 
-void NodeImpl::download_shares(peer_ptr peer, const uint256& target_hash)
+bool NodeImpl::download_shares(peer_ptr peer, const uint256& target_hash)
 {
     // C++ implementation of the p2pool share-download loop (ltc parity):
     //   1. de-dup + per-cycle fail gate (no re-request while in flight);
@@ -1076,14 +1082,14 @@ void NodeImpl::download_shares(peer_ptr peer, const uint256& target_hash)
     //   4. on reply: feed processing_shares, then continue from the oldest
     //      received share's parent until the chain roots.
     if (target_hash.IsNull())
-        return;
+        return true;
     if (!m_download_gate.try_begin(target_hash))
-        return;  // already in flight, or failed out this think() cycle
+        return true;  // already in flight, or failed out this think() cycle
 
     // p2pool: if len(self.peers) == 0: sleep(1); continue
     if (m_peers.empty()) {
         m_download_gate.abort(target_hash);
-        return;
+        return true;
     }
 
     // Ask the supplied peer when it is still connected (the handshake-advert
@@ -1106,14 +1112,16 @@ void NodeImpl::download_shares(peer_ptr peer, const uint256& target_hash)
         core::random::random_uint256().GetLow64() % pool::download::DASH_PARENTS_RANGE;
 
     // stops need a tracker read — try_to_lock per the architectural rule (the
-    // IO thread NEVER blocks on m_tracker_mutex). If think() holds it, skip;
-    // the next think() cycle re-derives desired and retries.
+    // IO thread NEVER blocks on m_tracker_mutex). Busy: nothing is sent and
+    // the caller sees false. A best share named by a peer, and a backfill
+    // step, are parked by request_or_park and asked for again at the next
+    // drain; a parent from think()'s desired set returns with the next cycle.
     std::vector<uint256> stops;
     {
         std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);
         if (!lock.owns_lock()) {
             m_download_gate.abort(target_hash);
-            return;
+            return false;
         }
         stops = pool::download::build_stops(m_tracker.chain);
     }
@@ -1177,8 +1185,8 @@ void NodeImpl::download_shares(peer_ptr peer, const uint256& target_hash)
             // lock (try_to_lock, IO thread never blocks). During the join
             // burst think() holds the exclusive lock most of the time, and
             // this callback fires on EVERY sharereply — the hottest of the
-            // formerly-unlocked walks. Busy ⇒ queue the continuation on the
-            // advert queue; the 2s advert timer / think()-IO-phase drain
+            // formerly-unlocked walks. Busy ⇒ park the continuation in the
+            // best-share queue; the 2s advert timer / think()-IO-phase drain
             // re-checks under its own lock and resumes the backfill.
             const uint256 next = pool::download::oldest_parent(reply.m_items);
             if (!next.IsNull())
@@ -1188,42 +1196,75 @@ void NodeImpl::download_shares(peer_ptr peer, const uint256& target_hash)
                     std::shared_lock<std::shared_mutex> lk(m_tracker_mutex,
                                                            std::try_to_lock);
                     if (!lk.owns_lock()) {
-                        m_peer_best_adverts.emplace_back(weak_peer, next);
+                        note_advert_busy();
+                        park_best_advert(next, weak_peer);
                         return;
                     }
                     known = m_chain->contains(next);
                 }
                 if (!known)
-                {
-                    if (auto locked = weak_peer.lock())
-                        download_shares(locked, next);
-                }
+                    request_or_park(weak_peer, next);
             }
         });
+    return true;
+}
+
+void NodeImpl::note_advert_busy()
+{
+    if (++m_advert_busy_deferrals % 100 == 1)
+        LOG_INFO << "[Pool] best-share check parked (tracker busy): busy="
+                 << m_advert_busy_deferrals << " queued=" << m_peer_best_adverts.size()
+                 << " dropped=" << m_advert_cap_dropped
+                 << " peer_gone=" << m_advert_peer_gone;
+}
+
+void NodeImpl::request_or_park(std::weak_ptr<peer_t> weak_peer, const uint256& hash, uint64_t seq)
+{
+    auto peer = weak_peer.lock();
+    if (!peer) {
+        ++m_advert_peer_gone;
+        return;
+    }
+    // False: the stops build found the tracker busy and nothing was sent.
+    if (!download_shares(peer, hash)) {
+        note_advert_busy();
+        park_best_advert(hash, std::move(weak_peer), seq);
+    }
 }
 
 void NodeImpl::drain_peer_best_adverts()
 {
-    if (m_peer_best_adverts.empty())
+    for (auto it = m_peer_best_adverts.begin(); it != m_peer_best_adverts.end(); ) {
+        if (it->second.peer.expired()) {
+            it = m_peer_best_adverts.erase(it);
+            ++m_advert_peer_gone;
+        } else {
+            ++it;
+        }
+    }
+    // No peers: keep the queue (p2pool: no peers, sleep and retry).
+    if (m_peer_best_adverts.empty() || m_peers.empty())
         return;
     // contains() below reads the chain map — reader discipline: shared lock
-    // (try_to_lock, IO thread never blocks). Busy ⇒ leave the queue intact;
-    // the next 2s advert tick / think()-IO-phase drain retries. The lock is
-    // scoped to the contains() partition only — download_shares()/run_think()
-    // take their own locks.
-    std::vector<std::pair<std::weak_ptr<peer_t>, uint256>> to_download;
+    // (try_to_lock, IO thread never blocks), one for every entry, released
+    // before any request or think(): download_shares() and run_think() take
+    // their own locks. Busy ⇒ counted, every entry kept for the next drain.
+    struct Retry {
+        uint256 hash;
+        std::weak_ptr<peer_t> peer;
+        uint64_t seq;
+    };
+    std::vector<Retry> to_download;
     bool rethink = false;
     {
         std::shared_lock<std::shared_mutex> lk(m_tracker_mutex, std::try_to_lock);
-        if (!lk.owns_lock())
+        if (!lk.owns_lock()) {
+            note_advert_busy();
             return;
-        auto adverts = std::move(m_peer_best_adverts);
-        m_peer_best_adverts.clear();
-        for (auto& [weak_peer, best] : adverts)
+        }
+        for (const auto& [hash, parked] : m_peer_best_adverts)
         {
-            if (weak_peer.expired())
-                continue;
-            if (m_chain->contains(best))
+            if (m_chain->contains(hash))
             {
                 // Known share: re-run think() to re-evaluate the best chain
                 // with the peer's perspective (ltc node.cpp:328-334 —
@@ -1232,9 +1273,15 @@ void NodeImpl::drain_peer_best_adverts()
                 rethink = true;
                 continue;
             }
-            to_download.emplace_back(weak_peer, best);
+            to_download.push_back({hash, parked.peer, parked.seq});
         }
     }
+    m_peer_best_adverts.clear();
+    // The requests go first: a think() started below takes the tracker on
+    // the compute thread, and their stops builds would find it busy.
+    // A re-park (the stops build found the tracker busy) keeps its age.
+    for (auto& r : to_download)
+        request_or_park(std::move(r.peer), r.hash, r.seq);
     // #854 (was a TODO here): when drain_peer_best_adverts runs FROM the
     // think() IO-phase, m_think_running is still true, so this run_think()
     // cannot start a cycle. It is no longer a no-op — acquire_think_slot()
@@ -1243,11 +1290,6 @@ void NodeImpl::drain_peer_best_adverts()
     // than left to the next 2 s advert-timer tick.
     if (rethink)
         run_think();
-    for (auto& [weak_peer, best] : to_download)
-    {
-        if (auto peer = weak_peer.lock())
-            download_shares(peer, best);
-    }
 }
 
 void NodeImpl::start_outbound_connections()
@@ -1507,18 +1549,11 @@ void NodeImpl::clean_tracker()
         // (clean_drop_tails.hpp).
         {
             // Restart-reorg: never drop the tail of the converging challenger
-            // segment. An unrooted challenger needs its FULL ~2*CL depth to
-            // reach CHAIN_LENGTH verified shares; trimming its bottom
-            // mid-verification silently restarts convergence. The exemption
-            // lifts once it verifies to CHAIN_LENGTH and the hint deactivates.
-            // Matched by segment id.
+            // segment while the supersede hint is active. The exemption lifts
+            // once the hint deactivates. Matched by segment id: the tail key
+            // is the segment's missing parent (supersede_exempts_tail).
             auto exempt_tail = [this](const uint256& tail_hash) -> bool {
-                if (!m_supersede_hint.active) return false;
-                try {
-                    return m_tracker.chain.contains(tail_hash) &&
-                           m_tracker.chain.get_last(tail_hash) == m_supersede_hint.target_segment_last;
-                } catch (...) {}
-                return false;
+                return dash::supersede_exempts_tail(m_supersede_hint, tail_hash);
             };
             // 512 per pass while the head-height cache is on, 32 once the
             // safety net has switched it off (clean_drop_tails_effective_cap).
@@ -1599,6 +1634,10 @@ void NodeImpl::clean_tracker()
             }
             run_deferred_mint_drain();   // same order and slot rule as run_think's epilogue
             drain_pending_adds();
+            // #1948: peer-learned known txs past their byte budget that no
+            // peer or template holds any more leave here too, not only on
+            // the next remember_tx. IO thread, like every m_known_txs writer.
+            shrink_peer_known_txs();
         } catch (const std::exception& e) {
             LOG_ERROR << "[CLEAN] IO phase failed: " << e.what();
         } catch (...) {
@@ -1636,6 +1675,18 @@ uint256 NodeImpl::best_share_hash()
     std::shared_lock<std::shared_mutex> lock(m_tracker_mutex, std::try_to_lock);
     if (!lock.owns_lock())
         return snapshot_best_share();
+    return dash::mint::elect_best_share(m_tracker, m_best_share_hash, has_peers);
+}
+
+uint256 NodeImpl::best_share_hash(const TrackerReadGuard& held)
+{
+    // The caller's guard covers the walk: no lock is taken here.
+    assert(!is_compute_thread() &&
+           "best_share_hash(guard) is for IO-side guards; the compute thread "
+           "reads the tracker directly");
+    if (!held)
+        return snapshot_best_share();
+    const bool has_peers = m_peer_count.load(std::memory_order_relaxed) > 0;
     return dash::mint::elect_best_share(m_tracker, m_best_share_hash, has_peers);
 }
 
@@ -2055,25 +2106,13 @@ NodeImpl::LocalAddResult NodeImpl::add_local_share_ex(ShareType share, bool bloc
     return {hash, LocalAddStatus::added};
 }
 
-bool NodeImpl::tx_held_by_peer_or_template(const uint256& hash) const
-{
-    for (const auto& set : m_recent_template_tx_sets)
-        if (set.count(hash))
-            return true;
-    for (const auto& [addr, p] : m_connections)
-        if (p && p->m_remembered_txs.count(hash))
-            return true;
-    return false;
-}
-
 void NodeImpl::learn_peer_tx(const uint256& hash, const coin::Transaction& tx, std::size_t charge)
 {
     if (m_known_txs.contains(hash))
         return;
     m_known_txs.emplace(hash, tx);
     m_peer_known_txs.note(hash, charge);
-    m_peer_known_txs.evict_to_cap(m_known_txs, MAX_PEER_KNOWN_TXS_BYTES,
-                                  [this](const uint256& h) { return tx_held_by_peer_or_template(h); });
+    shrink_peer_known_txs();
 }
 
 // #950: standing remembered-set seed (canonical p2p.py:267-269). Declared in

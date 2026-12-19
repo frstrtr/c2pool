@@ -48,16 +48,21 @@
 
 #include "transaction.hpp"
 #include "block.hpp"
+#include "mweb_advisor.hpp"
+#include "mweb_p2.hpp"
 
 #include <core/pack.hpp>
 #include <core/hash.hpp>
 #include <core/log.hpp>
+#include <core/coin/check_transaction.hpp>
+#include <core/coin/sigop_cost.hpp>
 #include <btclibs/uint256.h>
 #include <btclibs/serialize.h>
 #include <btclibs/util/strencodings.h>
 #include <crypto/blake3/blake3.h>
 
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -219,8 +224,14 @@ public:
     /// Extract MWEB state from a full block received via P2P.
     /// The block must have at least 2 transactions, with the last being HogEx.
     /// Returns true if extraction succeeded.
-    static bool extract_state(const BlockType& block, uint32_t block_height, MWEBState& state) {
+    /// With `why`, a refusal is stored there instead of logged.
+    static bool extract_state(const BlockType& block, uint32_t block_height, MWEBState& state,
+                              std::string* why = nullptr) {
         if (block.m_txs.size() < 2) {
+            if (why) {
+                *why = "need >=2 txs for HogEx";
+                return false;
+            }
             LOG_DEBUG_COIND << "[MWEB] Block has " << block.m_txs.size()
                            << " txs, need >=2 for HogEx";
             return false;
@@ -231,6 +242,10 @@ public:
         // is mutated (mweb_node.cpp CheckBlock: unexpected-mweb-data).
         for (size_t i = 0; i < block.m_txs.size(); ++i) {
             if (block.m_txs[i].HasMWEBTx()) {
+                if (why) {
+                    *why = "unexpected-mweb-data (tx " + std::to_string(i) + ")";
+                    return false;
+                }
                 LOG_WARNING << "[MWEB] Block at height " << block_height
                             << " refused: unexpected-mweb-data (tx " << i << ")";
                 return false;
@@ -240,6 +255,10 @@ public:
         // Last transaction should be HogEx
         const auto& hogex_tx = block.m_txs.back();
         if (hogex_tx.vout.empty()) {
+            if (why) {
+                *why = "last tx has no outputs";
+                return false;
+            }
             LOG_WARNING << "[MWEB] Last tx has no outputs — not a valid HogEx";
             return false;
         }
@@ -251,6 +270,10 @@ public:
             script.m_data[0] != 0x58 ||  // OP_8
             script.m_data[1] != 0x20)     // PUSH 32 bytes
         {
+            if (why) {
+                *why = "first output not HogAddr (script size=" + std::to_string(script.m_data.size()) + ")";
+                return false;
+            }
             LOG_WARNING << "[MWEB] First output not HogAddr (script size="
                        << script.m_data.size() << ")";
             return false;
@@ -284,9 +307,14 @@ public:
     /// The bytes must be exactly one mw::Block (header + body walked to the
     /// end), and the header's kernel count must be the body's
     /// (mw::Block::Validate); otherwise the block is not trusted for state.
+    /// With `why`, a refusal is stored there instead of logged.
     static bool extract_mweb_header_from_raw(const std::vector<unsigned char>& mweb_raw,
-                                              MWEBState& state) {
+                                              MWEBState& state, std::string* why = nullptr) {
         if (mweb_raw.empty()) {
+            if (why) {
+                *why = "empty MWEB raw data";
+                return false;
+            }
             LOG_WARNING << "[MWEB] Empty MWEB raw data";
             return false;
         }
@@ -297,11 +325,22 @@ public:
             MWEBBlock mweb_block;
             ps >> mweb_block;
             if (ps.cursor_size() != 0) {
+                if (why) {
+                    *why = "mweb-body-malformed: " + std::to_string(ps.cursor_size())
+                         + " bytes after the mw::Block";
+                    return false;
+                }
                 LOG_WARNING << "[MWEB] mweb-body-malformed: " << ps.cursor_size()
                             << " bytes after the mw::Block (" << mweb_raw.size() << " B)";
                 return false;
             }
             if (mweb_block.header.kernel_mmr_size != mweb_block.body.summary.kernels.size()) {
+                if (why) {
+                    *why = "mweb-body-malformed: header kernel count "
+                         + std::to_string(mweb_block.header.kernel_mmr_size) + " != body kernels "
+                         + std::to_string(mweb_block.body.summary.kernels.size());
+                    return false;
+                }
                 LOG_WARNING << "[MWEB] mweb-body-malformed: header kernel count "
                             << mweb_block.header.kernel_mmr_size << " != body kernels "
                             << mweb_block.body.summary.kernels.size();
@@ -318,6 +357,10 @@ public:
                      << mweb_block.body.summary.kernels.size();
             return true;
         } catch (const std::exception& e) {
+            if (why) {
+                *why = std::string("MWEB block does not parse: ") + e.what();
+                return false;
+            }
             LOG_WARNING << "[MWEB] Failed to parse MWEB block: " << e.what();
             return false;
         }
@@ -493,13 +536,326 @@ public:
             return std::string("mweb-height-mismatch");
         return std::nullopt;
     }
+
+    /// A peg-in output script (CScript::IsMWEBPegin, script.cpp:237-252): a
+    /// witness program of version 9 and 32 bytes, `0x59 0x20 <32 bytes>`.
+    /// `kernel_id` (optional) gets the program.
+    static bool is_mweb_pegin(const OPScript& script, p2::Hash32* kernel_id = nullptr)
+    {
+        int version = -1;
+        core::coin::sigops::Bytes program;
+        if (!core::coin::sigops::witness_program(
+                core::coin::sigops::Bytes(script.m_data.data(), script.m_data.size()), version, program))
+            return false;
+        if (version != 9 || program.size() != 32) return false;
+        if (kernel_id) std::memcpy(kernel_id->data(), program.data(), 32);
+        return true;
+    }
+
+    /// P2's node rules (mweb_p2.hpp) on a full block, in litecoind's order
+    /// (mweb_node.cpp:16-161), stopping at the first failure:
+    ///   - the value pre-check: Core's CheckTransaction rules 4-6
+    ///     (check_transaction.hpp:13-15) on the coinbase, every tx with a
+    ///     peg-in output and the last tx; litecoind runs them in CheckBlock,
+    ///     before #1;
+    ///   - the MWEB bytes parse as exactly one mw::Block (litecoind would
+    ///     not deserialize the block otherwise);
+    ///   - #1-#7, the node half of #8 (the HogAddr hash against c2pool's
+    ///     MWEB header hash), #9, the node half of #10 (the header's kernel
+    ///     count against the body's), #13 and #14.
+    /// It also collects the peg-ins, the peg-outs (HogEx vout[1..]) and the
+    /// HogEx data the helper and the parent rules need. Pure: it reads only
+    /// its arguments, and it decides nothing about the block.
+    static p2::NodeData p2_node_pass(const BlockType& block, uint32_t height,
+                                     const p2::NetParams& net,
+                                     const std::vector<unsigned char>& mweb_raw)
+    {
+        p2::NodeData d;
+        d.ran = true;
+        d.has_pin = net.pin != 0;
+        d.first_hogex = d.has_pin && height == net.pin;
+        std::memcpy(d.prev_block.data(), block.m_previous_block.data(), 32);
+        const auto& txs = block.m_txs;
+        const size_t n = txs.size();
+
+        // The peg lists for the helper, as litecoind's ValidateMWEBBlock
+        // collects them (mweb_node.cpp:178-195): peg-in outputs of every tx
+        // but the first and the last, and the HogEx's outputs but its first.
+        // Before the first rule: a block that fails one can still be posted.
+        for (size_t i = 1; i + 1 < n; ++i)
+            for (const auto& out : txs[i].vout) {
+                p2::PegIn p;
+                if (is_mweb_pegin(out.scriptPubKey, &p.kernel_id)) {
+                    p.amount = out.value;
+                    d.pegins.push_back(p);
+                }
+            }
+        if (n != 0 && txs.back().m_hogEx)
+            for (size_t i = 1; i < txs.back().vout.size(); ++i)
+                d.pegouts.push_back(
+                    p2::PegOut{txs.back().vout[i].value, txs.back().vout[i].scriptPubKey.m_data});
+
+        // Values: rules 4-6 of Core's CheckTransaction (the later rules
+        // are not P2's to name). Middle txs only when they peg in.
+        for (size_t i = 0; i < n; ++i) {
+            if (i != 0 && i + 1 != n) {
+                bool pegs_in = false;
+                for (const auto& out : txs[i].vout) pegs_in = pegs_in || is_mweb_pegin(out.scriptPubKey);
+                if (!pegs_in) continue;
+            }
+            std::string why;
+            const bool ok = core::coin::check_transaction(
+                txs[i], core::coin::LTC_LIMITS, UINT64_MAX, [](const auto&) { return 0; }, why,
+                /*mweb_only=*/true, /*mempool=*/false);
+            if (!ok && (why == "bad-txns-vout-negative" || why == "bad-txns-vout-toolarge"
+                        || why == "bad-txns-txouttotal-toolarge")) {
+                d.pre_p2_bad = true;
+                d.pre_p2_reason = why + " (tx " + std::to_string(i) + ")";
+                return d;
+            }
+        }
+
+        // The MWEB bytes, by c2pool's parser.
+        MWEBBlock mb;
+        const bool have_mweb = !mweb_raw.empty();
+        if (have_mweb) {
+            try {
+                PackStream ps(mweb_raw);
+                ps >> mb;
+                if (ps.cursor_size() != 0) {
+                    d.parse_bad = true;
+                    return d;
+                }
+            } catch (const std::exception&) {
+                d.parse_bad = true;
+                return d;
+            }
+        }
+
+        p2::States& st = d.states;
+        // #1 (mweb_node.cpp:22-26).
+        for (const auto& tx : txs)
+            if (tx.HasMWEBTx()) {
+                p2::fail(st, 1);
+                return d;
+            }
+        p2::pass(st, 1);
+
+        // #2 and #3 (mweb_node.cpp:33-49). Without a pin the node cannot
+        // tell whether MWEB is active at this height.
+        bool any_hogex = false;
+        for (const auto& tx : txs) any_hogex = any_hogex || tx.m_hogEx;
+        if (!d.has_pin) {
+            if (have_mweb || any_hogex)
+                p2::not_run(st, 2, p2::Cause::NoPin);
+            else
+                p2::pass(st, 2);
+            if (!have_mweb) {
+                p2::not_run(st, 3, p2::Cause::NoPin);
+                d.no_pin_no_mweb = true;
+                return d;
+            }
+            p2::pass(st, 3);
+        } else if (height < net.pin) {
+            if (have_mweb || any_hogex) {
+                p2::fail(st, 2);
+                return d;
+            }
+            p2::pass(st, 2);
+            d.pre_activation = true;
+            return d;
+        } else {
+            p2::pass(st, 2);
+            if (!have_mweb) {
+                p2::fail(st, 3);
+                return d;
+            }
+            p2::pass(st, 3);
+        }
+
+        // #4 and #5 (mweb_node.cpp:54-64).
+        if (n == 0 || !txs.back().m_hogEx) {
+            p2::fail(st, 4);
+            return d;
+        }
+        p2::pass(st, 4);
+        for (size_t i = 0; i + 1 < n; ++i)
+            if (txs[i].m_hogEx) {
+                p2::fail(st, 5);
+                return d;
+            }
+        p2::pass(st, 5);
+
+        // #6: no peg-in output in the coinbase or the HogEx (mweb_node.cpp:68-77).
+        for (const auto& tx : txs) {
+            if (!core::coin::is_coinbase_tx(tx) && !tx.m_hogEx) continue;
+            for (const auto& out : tx.vout)
+                if (is_mweb_pegin(out.scriptPubKey)) {
+                    p2::fail(st, 6);
+                    return d;
+                }
+        }
+        p2::pass(st, 6);
+
+        // #7: the HogEx's first output is the HogAddr (mweb_node.cpp:84-86).
+        const auto& hogex = txs.back();
+        if (hogex.vout.empty() || hogex.vout[0].scriptPubKey.m_data.size() != 34
+            || hogex.vout[0].scriptPubKey.m_data[0] != 0x58
+            || hogex.vout[0].scriptPubKey.m_data[1] != 0x20) {
+            p2::fail(st, 7);
+            return d;
+        }
+        p2::pass(st, 7);
+
+        // What the parent rules need.
+        d.has_hogex = true;
+        const uint256 hogex_txid = compute_hogex_txid(hogex);
+        std::memcpy(d.hogex_txid.data(), hogex_txid.data(), 32);
+        d.hogex_vout0 = hogex.vout[0].value;
+        for (const auto& out : hogex.vout) d.hogex_value_out += out.value;   // in range: rule 6 held
+        d.hogex_has_vin = !hogex.vin.empty();
+        if (d.hogex_has_vin) {
+            std::memcpy(d.hogex_vin0_hash.data(), hogex.vin[0].prevout.hash.data(), 32);
+            d.hogex_vin0_n = hogex.vin[0].prevout.index;
+        }
+
+        // #8, node half: the HogAddr hash against c2pool's header hash.
+        const uint256 mweb_hash = blake3_hash_serialized(mb.header);
+        if (std::memcmp(hogex.vout[0].scriptPubKey.m_data.data() + 2, mweb_hash.data(), 32) != 0) {
+            p2::fail(st, 8);
+            return d;
+        }
+        p2::pass(st, 8);
+
+        // #9 (mweb_node.cpp:94-96).
+        if (mb.header.height != static_cast<int64_t>(height)) {
+            p2::fail(st, 9);
+            return d;
+        }
+        p2::pass(st, 9);
+
+        // #10, node half: the header's kernel count against the body's.
+        if (mb.header.kernel_mmr_size != mb.body.summary.kernels.size()) {
+            p2::fail(st, 10);
+            return d;
+        }
+        p2::pass(st, 10);
+
+        // #11 and #12 are the helper's. #13 and #14 (mweb_node.cpp:129-161):
+        // the HogEx inputs after the parent HogEx input are exactly the
+        // block's peg-in outputs, in order.
+        if (!d.has_pin) {
+            p2::not_run(st, 13, p2::Cause::NoPin);
+            p2::not_run(st, 14, p2::Cause::NoPin);
+            return d;
+        }
+        size_t next_pegin_idx = d.first_hogex ? 0 : 1;
+        for (size_t i = 1; i + 1 < n; ++i) {
+            const auto& tx = txs[i];
+            bool have_txid = false;
+            uint256 txid;
+            for (size_t o = 0; o < tx.vout.size(); ++o) {
+                if (!is_mweb_pegin(tx.vout[o].scriptPubKey)) continue;
+                if (hogex.vin.size() <= next_pegin_idx) {
+                    p2::fail(st, 13, "pegins-missing");
+                    return d;
+                }
+                if (!have_txid) {
+                    txid = compute_hogex_txid(tx);   // the txid: no witness, no MWEB data
+                    have_txid = true;
+                }
+                const auto& in = hogex.vin[next_pegin_idx++].prevout;
+                if (in.index != o || in.hash != txid) {
+                    p2::fail(st, 13, "pegin-mismatch");
+                    return d;
+                }
+            }
+        }
+        p2::pass(st, 13);
+        if (next_pegin_idx != hogex.vin.size()) {
+            p2::fail(st, 14);
+            return d;
+        }
+        p2::pass(st, 14);
+        return d;
+    }
+
+    /// p2_node_pass for update() and the recheck: when it throws (no
+    /// memory) the data says that it did not run, and the block is handled
+    /// as it is without P2.
+    static p2::NodeData p2_node_pass_or_none(const BlockType& block, uint32_t height,
+                                             const p2::NetParams& net,
+                                             const std::vector<unsigned char>& mweb_raw) noexcept
+    {
+        try {
+            return p2_node_pass(block, height, net, mweb_raw);
+        } catch (...) {
+            return p2::NodeData{};
+        }
+    }
+
+    /// How update() names a refusal: the node pass's first failure, else
+    /// V1's own reason with "no P2 rule failed" (§2).
+    static std::string p2_refusal_text(const p2::NodeData& d, const std::string& v1_reason)
+    {
+        if (!d.ran) return v1_reason;
+        const p2::Verdict v = p2::node_only_verdict(d, p2::Cause::NotPosted);
+        if (v.kind == p2::Kind::NoRuleFailed)
+            return v1_reason + " (" + p2::verdict_text(v) + ")";
+        return p2::verdict_text(v);
+    }
 };
 
 // ─── Thread-safe MWEB State Tracker ─────────────────────────────────────────
 
+/// uint256 bytes as the MWEB advisor keys them.
+inline MwebHash to_mweb_hash(const uint256& h)
+{
+    MwebHash out{};
+    std::memcpy(out.data(), h.data(), out.size());
+    return out;
+}
+
 /// Tracks the latest MWEB state, updated when full blocks are received.
 class MWEBTracker {
 public:
+    /// The advisory libmw check of MWEB block copies (#2137); set once at
+    /// startup, nullptr for none. It outlives the tracker's callers.
+    void set_advisor(MwebAdvisor* advisor) { m_advisor.store(advisor); }
+    MwebAdvisor* advisor() const { return m_advisor.load(); }
+
+    /// The network's P2 values (mweb_p2.hpp NetParams: the activation pin,
+    /// the kernel feature heights, the frozen output); set once at startup.
+    /// The default has no pin.
+    void set_p2_network(const p2::NetParams& net) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_net = net;
+    }
+    p2::NetParams p2_network() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_net;
+    }
+
+    /// The text of update()'s last refusal (for the tests).
+    std::string last_refusal() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_last_refusal;
+    }
+
+    /// The P2 node pass and post of a block, for a recheck (§3): the same
+    /// post update() builds.
+    struct P2Post {
+        p2::NodeData node;
+        p2::NetParams net;
+    };
+    P2Post p2_post_for(const BlockType& block, uint32_t height,
+                       const std::vector<unsigned char>& mweb_raw) const {
+        P2Post out;
+        out.net = p2_network();
+        out.node = MWEBBuilder::p2_node_pass_or_none(block, height, out.net, mweb_raw);
+        return out;
+    }
+
     /// Update state from a full block.
     /// Called when a new block is received via P2P. The caller has checked
     /// the header (it is in the header chain: PoW, difficulty, connects) and
@@ -512,40 +868,79 @@ public:
     /// captured_block_hash, set by extract_state).
     /// Only accepts blocks that advance the state — bootstrap/historical blocks
     /// are silently ignored to prevent stale HogEx references.
+    ///
+    /// With `tag` and an advisor set, a block taken as the new state is
+    /// posted for the advisory libmw check, after the state is taken. The
+    /// post never throws and never changes the result or the state.
     bool update(const BlockType& block, uint32_t height,
-                const std::vector<unsigned char>& mweb_raw) {
-        if (mweb_raw.empty()) {
-            LOG_WARNING << "[MWEB] Block has no MWEB raw data — cannot extract header roots";
+                const std::vector<unsigned char>& mweb_raw,
+                const MwebAdviceTag* tag = nullptr) {
+        // P2 (#2137): the node rules first, in litecoind's order. They
+        // decide nothing here; a refusal below is named by their first
+        // failure (§2 of the P2 note).
+        const p2::NetParams net = p2_network();
+        const p2::NodeData p2d = MWEBBuilder::p2_node_pass_or_none(block, height, net, mweb_raw);
+        const auto refuse = [&](const std::string& v1_reason) {
+            const std::string text = MWEBBuilder::p2_refusal_text(p2d, v1_reason);
+            LOG_WARNING << "[MWEB] Block at height " << height << " refused: " << text;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_last_refusal = text;
+            }
+            if (tag != nullptr) {
+                if (MwebAdvisor* advisor = m_advisor.load())
+                    advisor->note_refused(p2d, *tag);
+            }
             return false;
-        }
+        };
+
+        if (mweb_raw.empty())
+            return refuse("no MWEB raw data");
         size_t hogex_count = 0;
         for (const auto& tx : block.m_txs)
             hogex_count += tx.m_hogEx ? 1 : 0;
-        if (block.m_txs.empty() || !block.m_txs.back().m_hogEx || hogex_count != 1) {
-            LOG_WARNING << "[MWEB] Block at height " << height << " refused: "
-                        << (hogex_count > 1 ? "more than one HogEx" : "last tx is not a HogEx");
-            return false;
-        }
+        if (block.m_txs.empty() || !block.m_txs.back().m_hogEx || hogex_count != 1)
+            return refuse(hogex_count > 1 ? "more than one HogEx" : "last tx is not a HogEx");
         MWEBState new_state;
-        if (!MWEBBuilder::extract_state(block, height, new_state))
-            return false;
-        if (!MWEBBuilder::extract_mweb_header_from_raw(mweb_raw, new_state))
-            return false;
-        if (auto why = MWEBBuilder::check_commitment(block.m_txs.back(), new_state.prev_header, height)) {
-            LOG_WARNING << "[MWEB] Block at height " << height << " refused: " << *why
-                        << " (mweb header height=" << new_state.prev_header.height << ")";
-            return false;
+        std::string why;
+        if (!MWEBBuilder::extract_state(block, height, new_state, &why))
+            return refuse(why);
+        if (!MWEBBuilder::extract_mweb_header_from_raw(mweb_raw, new_state, &why))
+            return refuse(why);
+        if (auto commit = MWEBBuilder::check_commitment(block.m_txs.back(), new_state.prev_header, height))
+            return refuse(*commit + " (mweb header height="
+                          + std::to_string(new_state.prev_header.height) + ")");
+        MwebPost post;
+        post.block_hash = to_mweb_hash(new_state.captured_block_hash);
+        post.height = height;
+        // The header hash the HogEx commits to (check_commitment above).
+        std::memcpy(post.expected_header_hash.data(),
+                    block.m_txs.back().vout[0].scriptPubKey.m_data.data() + 2, 32);
+        post.p2 = &p2d;
+        post.net = net;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            // Only accept blocks that advance or match current height.
+            // Bootstrap delivers hundreds of old blocks whose HogEx references
+            // are long spent — accepting them would produce invalid templates.
+            if (m_state.valid && height < m_state.captured_at_height) {
+                return false;
+            }
+            // Parent rule for the kernel sums: the previous kernel offset is
+            // sent only when the state held before this block is its parent.
+            // A sibling, a gap or a reorg is checked without sums.
+            if (m_state.valid && m_state.captured_block_hash == block.m_previous_block) {
+                post.has_prev_offset = true;
+                post.prev_kernel_offset = m_state.prev_header.kernel_offset;
+            }
+            m_state = std::move(new_state);
+            if (height > m_seen_height)
+                m_seen_height = height;
         }
-        std::lock_guard<std::mutex> lock(m_mutex);
-        // Only accept blocks that advance or match current height.
-        // Bootstrap delivers hundreds of old blocks whose HogEx references
-        // are long spent — accepting them would produce invalid templates.
-        if (m_state.valid && height < m_state.captured_at_height) {
-            return false;
+        if (tag != nullptr) {
+            if (MwebAdvisor* advisor = m_advisor.load())
+                advisor->post(post, *tag, mweb_raw);
         }
-        m_state = std::move(new_state);
-        if (height > m_seen_height)
-            m_seen_height = height;
         return true;
     }
 
@@ -616,6 +1011,9 @@ private:
     mutable std::mutex m_mutex;
     MWEBState m_state;
     uint32_t  m_seen_height{0};
+    p2::NetParams m_net;
+    std::string m_last_refusal;
+    std::atomic<MwebAdvisor*> m_advisor{nullptr};
 };
 
 } // namespace coin

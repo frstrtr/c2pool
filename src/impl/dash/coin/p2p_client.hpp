@@ -92,6 +92,7 @@
 #include <impl/dash/crypto/hash_x11.hpp>   // block identity on Dash = X11(header)
 #include <impl/dash/coin/governance_object.hpp> // govobject_hash / govvote_signature_hash (dashcore-exact digests)
 #include <impl/dash/coin/historical_sml.hpp>    // HistoricalMnListDiffDemux (reward-critical tip/historical split)
+#include <impl/dash/coin/tip_mnlist_ask_book.hpp> // TipMnlistAskBook + TipDiffContext (solicited tip mnlistdiff replies)
 #include <impl/dash/coin/bulk_peer_policy.hpp>   // #154 select_bulk_eligible_keys (LEVER 1 pure logic)
 #include <impl/dash/coin/arrival_timing.hpp>     // PR-0: per-peer per-datum-class delivery-latency EWMA (instrumentation only)
 #include <impl/dash/coin/fresh_datum_race.hpp>   // PR-2: fresh-datum race (K-way fan-out selector + single-flight dedup; flag/K default-OFF)
@@ -99,12 +100,14 @@
 #include <impl/dash/coin/coin_peer_manager.hpp> // PR-2: peer_network_group() for distinct-netgroup racing
 #include <impl/dash/coin/compact_block_receive.hpp>      // #968a: BIP152 cmpctblock/blocktxn receive state machine
 #include <impl/dash/coin/compact_negotiation.hpp>        // #968a slice 2: BIP152 sendcmpct negotiation
+#include <impl/dash/coin/compact_announce.hpp>           // #968: BIP152 cmpctblock push of blocks we found
 #include <impl/dash/coin/proactive_rotation_policy.hpp>  // PR-3: LOW-RATE proactive rotation decision helpers (pure, shared with the KAT)
 #include <impl/dash/coin/locked_tx_request.hpp>  // asks peers for the tx of a verified lock we hold without it
 #include <impl/dash/coin/tip_body_fanout.hpp>            // new tip body asked from up to K peers at once (pure policy + ledger)
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -122,8 +125,10 @@
 #include <boost/asio.hpp>
 
 #include <core/config.hpp>
+#include <core/log_text.hpp>
 #include <core/log.hpp>
 #include <core/netaddress.hpp>   // classify_address / AddrClass (#154 protected-local primary predicate)
+#include <core/p2p_message_stats.hpp>   // core::obs::trim_command (wire command NUL padding)
 #include <core/random.hpp>
 #include <core/factory.hpp>
 #include <core/timer.hpp>
@@ -157,10 +162,12 @@ inline std::string parse_net_error(const boost::system::error_code& ec)
 //   Connected --on_version()--> VersionReceived (peer version seen, verack sent)
 //   VersionReceived --on_verack()--> Complete   (peer verack seen)
 //
-// verack-before-version is tolerated (Connected --on_verack()--> Complete;
-// some implementations ack eagerly). Events received while Idle are ignored
-// (a stray message must not fabricate a session). reset() returns to Idle on
-// any disconnect/error.
+// verack-before-version is tolerated here (Connected --on_verack()-->
+// Complete; some implementations ack eagerly), but CoinClient never feeds it
+// one: like Dash Core it ignores every message other than version until the
+// peer's version is accepted (CoinClient::handle). Events received while Idle
+// are ignored (a stray message must not fabricate a session). reset() returns
+// to Idle on any disconnect/error.
 class HandshakeTracker
 {
 public:
@@ -172,6 +179,10 @@ private:
 public:
     State state() const { return m_state; }
     bool complete() const { return m_state == State::Complete; }
+    // The peer's version has been accepted (Dash Core pfrom.nVersion != 0).
+    // Complete counts: through CoinClient it is reached only after a version.
+    bool version_received() const
+    { return m_state == State::VersionReceived || m_state == State::Complete; }
 
     void on_connected() { m_state = State::Connected; }
 
@@ -530,6 +541,10 @@ struct PeerSession
     std::unique_ptr<Connection> conn;
     NetService  addr;
     std::string key;                 // addr.to_string() — the demux key
+    // Dialed for an operator-pinned --coin-p2p-connect target: the dial target
+    // (the plan entry as given; a HOST:PORT name stays a name) is in the
+    // protected set. `key` is the address the dial landed on. Set at attach.
+    bool        pinned{false};
 
     HandshakeTracker handshake;      // per-peer
     PeerLiveness     liveness;       // per-peer (own nonce, own deadlines)
@@ -833,6 +848,10 @@ private:
     int64_t m_last_outbound_rotate{0};
     // Just-evicted addresses held OFF redial: addr -> skip-until wall-second.
     std::map<std::string, int64_t> m_rotation_cooldown;
+    // Peers disconnected at their version only because the initial block
+    // download wanted NODE_NETWORK (they offer NODE_NETWORK_LIMITED): addr ->
+    // skip-until. Read only while the IBD flag is false (is_rotation_cooled).
+    std::map<std::string, int64_t> m_ibd_service_cooldown;
     // Telemetry: how many demoted slot-holders we have rotated out for a fresh
     // archival dial (asserted by the KATs, surfaced in the pool-status log).
     uint64_t m_outbound_rotations{0};
@@ -871,10 +890,19 @@ private:
     // bound passed down is Dash Core's MaxBlockSize() in BYTES: InitData
     // divides it by MIN_TRANSACTION_SIZE itself (2'000'000 / 10 = 200'000 tx).
     dash::coin::CompactBlockReceiver m_cmpct_rx{nullptr, dash::coin::DASH_MAX_BLOCK_SIZE};
-    // Per-peer sendcmpct state (dashcore m_provides_cmpctblocks). Read before
-    // asking a peer for MSG_CMPCT_BLOCK. We send no sendcmpct ourselves
-    // (compact_negotiation.hpp).
+    // Per-peer sendcmpct state (dashcore m_provides_cmpctblocks /
+    // m_requested_hb_cmpctblocks). Read before asking a peer for
+    // MSG_CMPCT_BLOCK, and when a block we found goes out: a peer that sent
+    // sendcmpct(1, 1) gets it as cmpctblock first (compact_negotiation.hpp).
     dash::coin::CompactPeerNegotiation m_cmpct_neg;
+    // #968: the send half (dashcore NewPoWValidBlock / GETBLOCKTXN): one
+    // fast announce per height, and the last block announced, which
+    // getblocktxn is answered from (compact_announce.hpp).
+    dash::coin::CompactAnnouncer m_cmpct_tx;
+    uint64_t m_cmpct_announced_blocks{0};  // won blocks that went out as cmpctblock
+    uint64_t m_cmpct_announced{0};         // cmpctblock messages pushed (per peer)
+    uint64_t m_cmpct_announce_skipped{0};  // won blocks with an hb peer but no cmpctblock
+    uint64_t m_cmpct_txn_served{0};        // blocktxn answers sent
     // The header chain as the cmpctblock gate sees it (lookups only). Unset =
     // compact blocks are OFF: nothing is requested as MSG_CMPCT_BLOCK and a
     // cmpctblock is dropped unprocessed.
@@ -903,14 +931,39 @@ private:
     std::deque<uint256> m_body_ask_order;
     // dashcore DISCOURAGEMENT_THRESHOLD. Crossing it disconnects the peer and
     // keeps its address off the dial plan for MISBEHAVE_BACKOFF_SEC (not
-    // dashcore's day-long discouragement: the only trigger left is a malformed
-    // answer to our own compact request, and a backoff this short bounds the
-    // damage if the fault is ours, e.g. a codec bug, while a hostile peer that
-    // comes back is cut again on its next bad answer). Protected peers
+    // dashcore's day-long discouragement: the triggers are a malformed
+    // answer to our own compact request, a body that does not bind to its
+    // header, and a getblocktxn index past the block we announced; a backoff
+    // this short bounds the damage if the fault is ours, e.g. a codec bug,
+    // while a hostile peer that comes back is cut again on its next bad
+    // answer). Protected peers
     // (operator-pinned, local) are never disconnected, and neither is our
     // last handshaked peer.
     static constexpr int     DISCOURAGEMENT_THRESHOLD = 100;
     static constexpr int64_t MISBEHAVE_BACKOFF_SEC = 30 * 60;
+public:
+    // Like Dash Core VERSION, an outbound peer that is not protected and does
+    // not offer the desirable services (has_all_desirable_service_flags) is
+    // disconnected (version handler). Its address stays off the dial plan this
+    // long, the misbehaving() backoff, so the refill does not dial it again at
+    // once.
+    static constexpr int64_t NO_BLOCK_SERVICE_BACKOFF_SEC = MISBEHAVE_BACKOFF_SEC;
+    // A full pool's worth of peers (max_peers()) in a row disconnected at the
+    // version for not offering the expected services, with no peer
+    // handshaked, logs one WARN, and at most one per this interval
+    // (note_no_block_service_drop).
+    static constexpr int64_t NO_BLOCK_SERVICE_WARN_INTERVAL_SEC = 10 * 60;
+private:
+    uint64_t m_no_block_service_disconnects{0};
+    // Such drops since a handshake last completed, counted while no peer is
+    // handshaked; a completed handshake resets it.
+    uint64_t m_unserved_no_block_service_drops{0};
+    uint64_t m_no_block_service_warnings{0};
+    int64_t  m_last_no_block_service_warn{0};
+    // Dash Core g_initial_block_download_completed (protocol.cpp:12): false
+    // until set_initial_block_download_completed() says the node has left its
+    // initial block download.
+    std::atomic<bool> m_initial_block_download_completed{false};
     std::set<std::string> m_protected_peer_keys;
     uint64_t m_cmpct_requests{0};          // getdata(MSG_CMPCT_BLOCK) sent
     uint64_t m_cmpct_reconstructed{0};     // bodies delivered via cmpctblock
@@ -984,12 +1037,54 @@ private:
     {
         for (auto it = m_tx_pull_inflight.begin(); it != m_tx_pull_inflight.end(); ) {
             if (now - it->second > TX_PULL_TIMEOUT_SEC) {
+                // Kept answerable, once, inside the late window.
+                if (now - it->second <= TX_PULL_LATE_WINDOW_SEC)
+                    m_tx_pull_recent.emplace_back(it->first, it->second);
                 it = m_tx_pull_inflight.erase(it);
                 ++m_tx_pull_expired;
             } else {
                 ++it;
             }
         }
+        prune_tx_pull_recent(now);
+    }
+
+    /// Drop late-answer records past the window, then the oldest beyond the cap.
+    /// Records enter in expiry order, which is not ask order, so the window is
+    /// applied to every record, not just the front.
+    void prune_tx_pull_recent(int64_t now)
+    {
+        m_tx_pull_recent.erase(
+            std::remove_if(m_tx_pull_recent.begin(), m_tx_pull_recent.end(),
+                           [now](const std::pair<uint256, int64_t>& r) {
+                               return now - r.second > TX_PULL_LATE_WINDOW_SEC;
+                           }),
+            m_tx_pull_recent.end());
+        while (m_tx_pull_recent.size() > tx_pull_recent_cap())
+            m_tx_pull_recent.pop_front();
+    }
+
+    /// How a tx or dstx body relates to this node's own asks.
+    enum class TxBodyAsk : uint8_t { asked, wanted, late, unsolicited };
+
+    /// Classify a body BEFORE any slot is freed: matching after the free would
+    /// make every answer look unasked. `alt` is the instance hash of a version-2
+    /// asset unlock, which may have been asked by either hash. A late match
+    /// spends its record: one answer per ask.
+    TxBodyAsk classify_tx_body(const uint256& txid, const uint256* alt, int64_t now)
+    {
+        expire_tx_pulls(now);   // a slot past its timeout answers as late, not in time
+        if (m_tx_pull_inflight.count(txid) || (alt && m_tx_pull_inflight.count(*alt)))
+            return TxBodyAsk::asked;
+        if (m_locked_tx_req.wanted(txid))
+            return TxBodyAsk::wanted;
+        for (auto it = m_tx_pull_recent.begin(); it != m_tx_pull_recent.end(); ++it) {
+            if (it->first == txid || (alt && it->first == *alt)) {
+                m_tx_pull_recent.erase(it);
+                return TxBodyAsk::late;
+            }
+        }
+        return TxBodyAsk::unsolicited;
     }
 
     /// Re-issue getdata for tx/dstx invs parked while a tip body was in flight
@@ -1300,6 +1395,26 @@ private:
     uint64_t m_tx_received{0};       // tx bodies that arrived
     uint64_t m_tx_pull_expired{0};   // getdata that never got an answer
 
+    // ── Asked-for bodies only ────────────────────────────────────────────
+    // A tx or dstx body is passed on only when this node asked for it
+    // (classify_tx_body). An ask whose slot expired stays answerable, once,
+    // until TX_PULL_LATE_WINDOW_SEC (the InvDedup TTL) after it was sent. A
+    // slot holds an unanswered ask for more than TX_PULL_TIMEOUT_SEC before
+    // it expires, so beside its own ask in flight one slot leaves at most
+    // WINDOW / TIMEOUT - 1 expired asks inside the window: asks in flight plus
+    // records stay within m_tx_pull_inflight_cap * WINDOW / TIMEOUT (640 at
+    // the default cap of 64). The record cap is that bound less the slots
+    // (tx_pull_recent_cap). The records go with the slots when the pull is
+    // switched off. A notfound frees no slot and adds no record.
+    static constexpr int64_t TX_PULL_LATE_WINDOW_SEC = InvDedup::DEFAULT_TTL_SEC;
+    static_assert(TX_PULL_LATE_WINDOW_SEC % TX_PULL_TIMEOUT_SEC == 0,
+                  "the record bound counts whole slot timeouts per window");
+    std::deque<std::pair<uint256, int64_t>> m_tx_pull_recent;   // (hash, requested-at)
+    uint64_t m_tx_unsolicited{0};    // tx bodies dropped: not asked for
+    uint64_t m_tx_late{0};           // tx bodies taken as a late answer
+    uint64_t m_dstx_unsolicited{0};  // dstx bodies dropped: not asked for
+    uint64_t m_dstx_late{0};         // dstx bodies taken as a late answer
+
     // ── Tip-body-busy retry queue (mempool-ingest-completeness) ──────────
     // A tx/dstx inv admitted by InvDedup but then SKIPPED because a tip body
     // was in flight is parked here — NOT dropped. InvDedup holds the (type,
@@ -1525,6 +1640,8 @@ private:
     // (coin/coin_peer_manager.hpp). Fired with the peer's "host:port" key so the
     // manager can score connects/disconnects and persist anchors. Both optional;
     // unset on the legacy single-peer --coin-p2p-connect path (no behaviour change).
+    // m_on_peer_connected fires when the peer's handshake completes (verack),
+    // m_on_peer_disconnected when any session is removed.
     using PeerLifecycleCallback = std::function<void(const NetService&)>;
     PeerLifecycleCallback m_on_peer_connected;
     PeerLifecycleCallback m_on_peer_disconnected;
@@ -1546,6 +1663,25 @@ private:
     // registered => every diff falls through to the tip feed, as before.
     using MnListDiffFilter = HistoricalMnListDiffDemux::Filter;
     HistoricalMnListDiffDemux m_historical_mnlistdiff_demux;
+
+    // Every getmnlistd we write for the tip feed (AskPurpose::Tip) is
+    // recorded here as (target, peer asked), so a tip mnlistdiff reply can be
+    // classified as solicited or not (tip_mnlist_ask_book.hpp). Each send
+    // site passes the peer the message actually went to. A historical ask
+    // (AskPurpose::Historical) is not recorded: a copy of its reply that
+    // reaches the tip feed is unsolicited.
+    dash::coin::TipMnlistAskBook m_tip_ask_book;
+    void note_getmnlistd_ask(dash::coin::AskPurpose purpose, const uint256& target,
+                             const std::string& peer_key)
+    {
+        if (purpose != dash::coin::AskPurpose::Tip) return;
+        m_tip_ask_book.note_ask(target, peer_key, tip_ask_now_sec());
+    }
+    // The context of the tip diff being handled: set in the mnlistdiff
+    // handler just before the tip feed runs and reset right after it, so it
+    // is valid only for the duration of new_mnlistdiff.happened().
+    std::optional<dash::coin::TipDiffContext> m_tip_diff_ctx;
+    int64_t tip_ask_now_sec() const { return m_now_ms_fn() / 1000; }
 
     // DIP-24 qrinfo consumers. Unlike mnlistdiff there is no tip-feed hazard
     // (nothing else consumes qrinfo, so nothing can be corrupted by a stray
@@ -1696,7 +1832,11 @@ public:
             return;
         }
         const NetService addr = socket ? socket->get_addr() : NetService{};
-        attach_peer(std::move(socket), addr);
+        // The plan entry this socket was dialed for (Factory set_dial_target; a
+        // HOST:PORT name stays a name). Read before the socket is handed on.
+        const std::optional<NetService> dialed =
+            socket ? socket->dial_target() : std::optional<NetService>{};
+        attach_peer(std::move(socket), addr, dialed);
     }
 
     void disconnect() override
@@ -1709,6 +1849,7 @@ public:
         // stay.
         m_cmpct_rx.clear_parked();
         m_cmpct_neg.clear();
+        m_cmpct_tx.clear_peers();
         m_cmpct_requested.clear();
     }
 
@@ -2060,6 +2201,12 @@ public:
     {
         attach_peer(nullptr, addr);
     }
+    /// TEST-ONLY: as attach_peer_for_test(), for a dial made for `dialed` (a
+    /// plan entry, e.g. a HOST:PORT name) that landed on `addr`.
+    void attach_dialed_peer_for_test(const NetService& addr, const NetService& dialed)
+    {
+        attach_peer(nullptr, addr, dialed);
+    }
 
     // ── E2+ seams ────────────────────────────────────────────────────────
     /// addr-message peer discovery feed.
@@ -2087,6 +2234,11 @@ public:
     void set_compact_mempool_provider(dash::coin::vendor::MempoolShortIdProvider p)
     { m_cmpct_rx.set_mempool_provider(std::move(p)); }
     bool has_compact_mempool_provider() const { return m_cmpct_rx.has_mempool_provider(); }
+    /// Dash Core's extra-txn ring, matched after the mempool (build it with
+    /// make_mempool_extra_txn, compact_mempool_provider.hpp). Same rule.
+    void set_compact_extra_txn(dash::coin::CompactExtraTxn x)
+    { m_cmpct_rx.set_extra_txn(std::move(x)); }
+    bool has_compact_extra_txn() const { return m_cmpct_rx.has_extra_txn(); }
     /// #968a: the header chain the cmpctblock gate reads (build it with
     /// make_header_chain_compact_view, compact_mempool_provider.hpp; bind it
     /// with CompactChainViewBinding when the chain can die first). An empty
@@ -2102,9 +2254,19 @@ public:
         return dash::coin::embedded_compact_blocks_enabled()
             && static_cast<bool>(m_cmpct_view) && m_cmpct_rx.has_mempool_provider();
     }
-    /// Peers that misbehaving() never disconnects: the operator's
-    /// --coin-p2p-connect targets (the pinned local dashd among them). Peers on
-    /// loopback / private-LAN addresses are protected as well.
+    /// #968: blocks we find go out as cmpctblock too (to the peers that asked
+    /// for high-bandwidth announcements) when --embedded-compact-blocks and
+    /// --embedded-compact-announce are both on (both default ON). Also gates
+    /// our sendcmpct(0, 1) at verack and the getblocktxn answer.
+    bool compact_announce_enabled() const
+    {
+        return dash::coin::embedded_compact_blocks_enabled()
+            && dash::coin::embedded_compact_announce_enabled();
+    }
+    /// Peers that misbehaving() and the version service check never
+    /// disconnect: the operator's --coin-p2p-connect targets (the pinned local
+    /// dashd among them). Peers on loopback / private-LAN addresses are
+    /// protected as well.
     void set_protected_peer_keys(std::set<std::string> keys)
     { m_protected_peer_keys = std::move(keys); }
     /// One greppable line for the compact lane (logged with POOL-STATUS).
@@ -2125,7 +2287,12 @@ public:
              + " unbound_blamed=" + std::to_string(m_unbound_blamed)
              + " misbehavior_disconnects=" + std::to_string(m_misbehavior_disconnects)
              + " misbehavior_spared=" + std::to_string(m_misbehavior_spared)
-             + " parked=" + std::to_string(m_cmpct_rx.parked_count());
+             + " parked=" + std::to_string(m_cmpct_rx.parked_count())
+             + " announce=" + std::to_string(compact_announce_enabled() ? 1 : 0)
+             + " announced_blocks=" + std::to_string(m_cmpct_announced_blocks)
+             + " announced=" + std::to_string(m_cmpct_announced)
+             + " announce_skipped=" + std::to_string(m_cmpct_announce_skipped)
+             + " txn_served=" + std::to_string(m_cmpct_txn_served);
     }
     uint64_t cmpct_requests() const        { return m_cmpct_requests; }
     uint64_t cmpct_reconstructed() const   { return m_cmpct_reconstructed; }
@@ -2134,6 +2301,10 @@ public:
     uint64_t cmpct_rejected() const        { return m_cmpct_rejected; }
     uint64_t cmpct_unsolicited() const     { return m_cmpct_unsolicited; }
     uint64_t cmpct_gate_dropped() const    { return m_cmpct_gate_dropped; }
+    uint64_t cmpct_announced_blocks() const { return m_cmpct_announced_blocks; }
+    uint64_t cmpct_announced() const       { return m_cmpct_announced; }
+    uint64_t cmpct_announce_skipped() const { return m_cmpct_announce_skipped; }
+    uint64_t cmpct_txn_served() const      { return m_cmpct_txn_served; }
     uint64_t bodies_unbound() const        { return m_bodies_unbound; }
     uint64_t self_bind_faults() const      { return m_self_bind_faults; }
     uint64_t bodies_undecodable() const    { return m_bodies_undecodable; }
@@ -2153,6 +2324,44 @@ public:
     }
     uint64_t misbehavior_disconnects() const { return m_misbehavior_disconnects; }
     uint64_t misbehavior_spared() const    { return m_misbehavior_spared; }
+    /// Peers disconnected at their version for not offering the desirable
+    /// services.
+    uint64_t no_block_service_disconnects() const { return m_no_block_service_disconnects; }
+    /// WARN lines logged because no reachable peer serves blocks
+    /// (note_no_block_service_drop).
+    uint64_t no_block_service_warnings() const { return m_no_block_service_warnings; }
+    /// Dash Core SetServiceFlagsIBDCache (protocol.cpp:259-261). Fed the way
+    /// PeerManagerImpl::UpdatedBlockTip feeds it (net_processing.cpp:2281,
+    /// !fInitialDownload on every tip update): main_dash passes
+    /// !HeaderChain::is_initial_block_download() on every header tip change.
+    void set_initial_block_download_completed(bool state)
+    { m_initial_block_download_completed.store(state); }
+    bool initial_block_download_completed() const
+    { return m_initial_block_download_completed.load(); }
+    /// Dash Core GetDesirableServiceFlags (protocol.cpp:252-257): a peer that
+    /// offers NODE_NETWORK_LIMITED needs only that once the initial block
+    /// download is completed; every other peer needs NODE_NETWORK.
+    uint64_t desirable_service_flags(uint64_t services) const
+    {
+        if ((services & NODE_NETWORK_LIMITED) && m_initial_block_download_completed.load())
+            return NODE_NETWORK_LIMITED;
+        return NODE_NETWORK;
+    }
+    /// Dash Core HasAllDesirableServiceFlags (protocol.h:383-386).
+    bool has_all_desirable_service_flags(uint64_t services) const
+    { return !(desirable_service_flags(services) & ~services); }
+    /// Service flags as Dash Core logs them (%08x).
+    static std::string services_hex(uint64_t v)
+    {
+        static constexpr char digits[] = "0123456789abcdef";
+        std::string s;
+        do { s.insert(s.begin(), digits[v & 0xf]); v >>= 4; } while (v != 0);
+        if (s.size() < 8) s.insert(0, 8 - s.size(), '0');
+        return s;
+    }
+    /// TEST-ONLY: is `key` held off the dial plan right now?
+    bool rotation_cooled_for_test(const std::string& key) const
+    { return is_rotation_cooled(key, now_sec()); }
     /// TEST-ONLY: observe every message written to any peer (key, message).
     /// Stamped onto sessions attached AFTER the call and onto live ones.
     void set_write_tap_for_test(std::function<void(const std::string&, const RawMessage&)> tap)
@@ -2167,6 +2376,8 @@ public:
     bool cmpct_parked_for_test(const std::string& key, const uint256& h) const
     { return m_cmpct_rx.has_parked(key, h); }
     size_t cmpct_parked_count_for_test() const { return m_cmpct_rx.parked_count(); }
+    /// TEST-ONLY: the send half (nonce source, last announced block).
+    dash::coin::CompactAnnouncer& cmpct_announcer_for_test() { return m_cmpct_tx; }
     bool have_body_for_test(const uint256& h) const { return have_body(h); }
     int misbehavior_for_test(const std::string& key) const
     { for (const auto& p : m_pool) if (p->key == key) return p->misbehavior; return 0; }
@@ -2235,6 +2446,14 @@ public:
     {
         m_historical_mnlistdiff_demux.add_filter(std::move(f));
     }
+    /// The context of the tip mnlistdiff being handled (peer + solicited).
+    /// Outside the tip feed of the mnlistdiff handler: no peer, unsolicited.
+    dash::coin::TipDiffContext current_tip_diff_context() const
+    {
+        return m_tip_diff_ctx.value_or(dash::coin::TipDiffContext{});
+    }
+    const dash::coin::TipMnlistAskBook& tip_ask_book() const { return m_tip_ask_book; }
+
     size_t historical_mnlistdiff_filter_count() const
     {
         return m_historical_mnlistdiff_demux.filter_count();
@@ -2398,14 +2617,18 @@ public:
         return true;
     }
 
-    /// Fired on socket connect (before handshake) with the peer endpoint — the
-    /// DashCoinPeerManager scores the connect + tracks anchors off this.
+    /// Fired when a peer's handshake completes (its verack, after an accepted
+    /// version) with the peer endpoint — the DashCoinPeerManager scores the
+    /// connect, tracks anchors and marks the address good off this. A peer
+    /// disconnected at its version never fires it.
     void set_on_peer_connected(PeerLifecycleCallback cb) { m_on_peer_connected = std::move(cb); }
     /// Fired on disconnect/error with the peer endpoint — the DashCoinPeerManager
     /// scores the drop + applies exponential backoff off this.
     void set_on_peer_disconnected(PeerLifecycleCallback cb) { m_on_peer_disconnected = std::move(cb); }
     /// #940: fired when an outbound dial fails before the socket comes up — the
     /// DashCoinPeerManager penalises the dead target so it stops being reselected.
+    /// Also fired for a peer disconnected at its version for not offering the
+    /// expected services: it is scored as a dial that failed.
     void set_on_dial_failed(PeerLifecycleCallback cb) { m_on_dial_failed = std::move(cb); }
 
     // ── request/response legs — PRIMARY-TARGETED ─────────────────────────
@@ -2510,7 +2733,10 @@ public:
     {
         m_tx_pull_enabled      = on;
         m_tx_pull_inflight_cap = cap ? cap : 1;
-        if (!on) m_tx_pull_inflight.clear();
+        if (!on) {
+            m_tx_pull_inflight.clear();
+            m_tx_pull_recent.clear();
+        }
     }
     bool tx_pull_enabled() const { return m_tx_pull_enabled; }
 
@@ -2644,6 +2870,10 @@ public:
              + " dstx_inv=" + std::to_string(m_dstx_inv_seen)
              + " dstx_getdata=" + std::to_string(m_dstx_pull_sent)
              + " dstx_received=" + std::to_string(m_dstx_received)
+             + " not_asked(tx/dstx)=" + std::to_string(m_tx_unsolicited)
+             + "/" + std::to_string(m_dstx_unsolicited)
+             + " late(tx/dstx)=" + std::to_string(m_tx_late)
+             + "/" + std::to_string(m_dstx_late)
              + " drain_isdlock(asked/delivered)=" + std::to_string(m_lock_drain_pulled)
              + "/" + std::to_string(m_lock_drain_delivered)
              + " drain_tx_not_pulled=" + std::to_string(m_lock_drain_tx_skipped)
@@ -2662,6 +2892,18 @@ public:
     uint64_t dstx_inv_seen_count()       const { return m_dstx_inv_seen; }
     uint64_t dstx_pull_sent_count()      const { return m_dstx_pull_sent; }
     uint64_t dstx_received_count()       const { return m_dstx_received; }
+    uint64_t tx_unsolicited_count()      const { return m_tx_unsolicited; }
+    uint64_t tx_late_count()             const { return m_tx_late; }
+    uint64_t dstx_unsolicited_count()    const { return m_dstx_unsolicited; }
+    uint64_t dstx_late_count()           const { return m_dstx_late; }
+    size_t   tx_pull_recent_count()      const { return m_tx_pull_recent.size(); }
+    /// At most this many late-answer records: per slot, one expired ask per
+    /// timeout inside the window, less the slot's own ask in flight.
+    size_t tx_pull_recent_cap() const
+    {
+        return m_tx_pull_inflight_cap
+             * static_cast<size_t>(TX_PULL_LATE_WINDOW_SEC / TX_PULL_TIMEOUT_SEC - 1);
+    }
 
     /// Request a full block via plain MSG_BLOCK getdata (E2 pull seam).
     /// Routed to the peer that ANNOUNCED this block (block_source), which holds
@@ -2803,7 +3045,11 @@ public:
     /// Full hashes, not a prefix: at mainnet difficulty the leading ~14 nibbles
     /// of a block hash are difficulty padding and carry no information, and
     /// this line fires about once per tip so it can afford the bytes.
-    void send_getmnlistd(const uint256& base_block_hash, const uint256& block_hash)
+    ///
+    /// `purpose` says what the ask is for (tip_mnlist_ask_book.hpp): only a
+    /// Tip ask is recorded in the tip ask book.
+    void send_getmnlistd(const uint256& base_block_hash, const uint256& block_hash,
+                         dash::coin::AskPurpose purpose)
     {
         if (!m_primary) {
             LOG_WARNING << "[COIN-P2P] getmnlistd DROPPED (no primary peer):"
@@ -2834,6 +3080,7 @@ public:
                  << " target=" << block_hash.GetHex();
         auto msg = message_getmnlistd::make_raw(base_block_hash, block_hash);
         carrier->write(msg);
+        note_getmnlistd_ask(purpose, block_hash, carrier->key);
     }
 
     /// Fold-snapshot variant of send_getmnlistd that ROTATES its carrier across
@@ -2848,7 +3095,8 @@ public:
     /// the served MN-payee/quorum-root bytes (those stay DIP-4 client-verified
     /// against the block's own cbTx commitment before they are believed).
     void send_getmnlistd_rotating(const uint256& base_block_hash,
-                                  const uint256& block_hash)
+                                  const uint256& block_hash,
+                                  dash::coin::AskPurpose purpose)
     {
         PeerSession* p = next_stateful_peer();
         if (!p) {
@@ -2864,6 +3112,7 @@ public:
                  << " target=" << block_hash.GetHex();
         auto msg = message_getmnlistd::make_raw(base_block_hash, block_hash);
         p->write(msg);
+        note_getmnlistd_ask(purpose, block_hash, p->key);
         // PR-0 instrumentation (record-only): stamp the mnlistdiff ask on this
         // carrier so the matching reply can be timed. Pure telemetry.
         p->note_request_sent(DatumClass::MnListDiff, arrival_now_ms());
@@ -2889,6 +3138,7 @@ public:
     ///
     /// Incremental asks only: a ZERO base asks for the full list, too large to
     /// ask for twice. Returns the peer asked, or empty when none qualified.
+    /// Always a tip ask (AskPurpose::Tip): it is recorded in the tip ask book.
     std::string send_getmnlistd_second(const uint256& base_block_hash,
                                        const uint256& block_hash)
     {
@@ -2919,6 +3169,7 @@ public:
                  << " target=" << block_hash.GetHex();
         auto msg = message_getmnlistd::make_raw(base_block_hash, block_hash);
         p->write(msg);
+        note_getmnlistd_ask(dash::coin::AskPurpose::Tip, block_hash, p->key);
         p->note_request_sent(DatumClass::MnListDiff, arrival_now_ms());
         return p->key;
     }
@@ -2998,7 +3249,8 @@ public:
     // Reward-safe: this only changes FROM-WHOM and HOW-MANY; every reply still
     // flows through the identical DIP-4/merkle/payee self-check before it is
     // believed, and exactly one fold is licensed.
-    int race_getmnlistd(const uint256& base_block_hash, const uint256& block_hash)
+    int race_getmnlistd(const uint256& base_block_hash, const uint256& block_hash,
+                        dash::coin::AskPurpose purpose)
     {
         const int width = dash::coin::fresh_datum_race_width();
         if (width <= 1) return 0;   // flag OFF or K==1 -> single carrier (today)
@@ -3012,6 +3264,7 @@ public:
             if (!p) continue;
             auto msg = message_getmnlistd::make_raw(base_block_hash, block_hash);
             p->write(msg);
+            note_getmnlistd_ask(purpose, block_hash, p->key);
             // PR-0 instrumentation (record-only): time each carrier's leg.
             p->note_request_sent(DatumClass::MnListDiff, arrival_now_ms());
             ++sent;
@@ -3027,13 +3280,42 @@ public:
     }
 
     void send_getmnlistd_reask(const uint256& base_block_hash,
-                               const uint256& block_hash)
+                               const uint256& block_hash,
+                               dash::coin::AskPurpose purpose)
     {
         // (A) the carrier we last asked demonstrably did not answer in time —
         // strike it so the acquisition pump treats it as a slot-holding non-
         // server and expands/rotates the outbound set toward a real server.
         if (!m_last_stateful_peer.empty() && holds_key(m_last_stateful_peer))
             note_bulk_nonserver(m_last_stateful_peer);
+        reask_getmnlistd(base_block_hash, block_hash, purpose);
+    }
+
+    /// The re-ask after the maintainer refused a solicited tip mnlistdiff
+    /// (CoinStateMaintainer::refuse_tip_diff, at most
+    /// kTipDiffRefusalsBeforeResync per header tip). The peer struck as a
+    /// non-server is the one whose reply was refused (refused_peer, the
+    /// TipDiffContext key), not m_last_stateful_peer: a refused reply usually
+    /// comes from the primary or the second carrier, which never set that
+    /// slot. An empty or no longer held key strikes nobody. The re-ask
+    /// itself is the same as send_getmnlistd_reask's, always as a tip ask
+    /// (AskPurpose::Tip).
+    void send_getmnlistd_reask_refused(const uint256& base_block_hash,
+                                       const uint256& block_hash,
+                                       const std::string& refused_peer)
+    {
+        if (!refused_peer.empty() && holds_key(refused_peer))
+            note_bulk_nonserver(refused_peer);
+        reask_getmnlistd(base_block_hash, block_hash, dash::coin::AskPurpose::Tip);
+    }
+
+    /// The re-ask shared by send_getmnlistd_reask and
+    /// send_getmnlistd_reask_refused (after their strike): the tracker, else
+    /// K distinct-netgroup carriers at once, else one rotating carrier.
+    void reask_getmnlistd(const uint256& base_block_hash,
+                          const uint256& block_hash,
+                          dash::coin::AskPurpose purpose)
+    {
         // #154 TRACKER-GOVERNED re-ask (flag default-OFF). When armed, the slot
         // tracker OWNS this re-ask: it applies the proto>=70214 capability
         // filter, the <=K in-flight budget, the fixed 10s per-slot timer (no
@@ -3044,7 +3326,7 @@ public:
         // the tracker is never consulted and the race+rotating ladder below runs
         // verbatim (byte-identical to master).
         if (dash::coin::embedded_getmnlistd_tracker_enabled()) {
-            reask_via_tracker(base_block_hash, block_hash);
+            reask_via_tracker(base_block_hash, block_hash, purpose);
             return;
         }
         // (B') PR-2: race the re-ask across K distinct-netgroup carriers so a
@@ -3053,10 +3335,10 @@ public:
         // m_snapshot_hash and DIP-4 self-checked before it is folded. Flag OFF
         // or K==1 or <2 carriers => race_getmnlistd() returns 0 and we take the
         // identical single rotating carrier below (byte-identical to master).
-        if (race_getmnlistd(base_block_hash, block_hash) > 0) return;
+        if (race_getmnlistd(base_block_hash, block_hash, purpose) > 0) return;
         // (B) rotate to a fresh archival carrier and send (never drops: the
         // rotating send falls back to any handshaked peer, then m_primary).
-        send_getmnlistd_rotating(base_block_hash, block_hash);
+        send_getmnlistd_rotating(base_block_hash, block_hash, purpose);
     }
 
     /// #154: project the live pool into the slot tracker and let it GOVERN the
@@ -3067,7 +3349,8 @@ public:
     /// decided no NEW ask is due). Reward-safe: only WHEN a slot retargets and
     /// FROM-WHOM changes; the reply is matched by the unchanged m_snapshot_hash
     /// and DIP-4 self-checked before it is folded, and no fold is rewound.
-    int reask_via_tracker(const uint256& base_block_hash, const uint256& block_hash)
+    int reask_via_tracker(const uint256& base_block_hash, const uint256& block_hash,
+                          dash::coin::AskPurpose purpose)
     {
         m_getmnlistd_tracker.configure(dash::coin::fresh_datum_race_width());
         const int64_t now = arrival_now_ms();
@@ -3090,6 +3373,7 @@ public:
             m_last_stateful_peer = p->key;
             auto msg = message_getmnlistd::make_raw(base_block_hash, block_hash);
             p->write(msg);
+            note_getmnlistd_ask(purpose, block_hash, p->key);
             p->note_request_sent(DatumClass::MnListDiff, now);
             ++sent;
         }
@@ -3564,18 +3848,91 @@ public:
     /// coin-P2P peer and the caller must fall back to the submitblock-RPC arm.
     /// The dual-path broadcaster's NEVER-SILENT-DROP contract depends on that
     /// count being honest, so it is logged either way.
+    ///
+    /// #968 BIP 152: a peer that asked us for high-bandwidth announcements
+    /// (sendcmpct(1, 1), dashcore m_requested_hb_cmpctblocks) gets the block
+    /// as cmpctblock FIRST and then the full block as well (dashcore
+    /// NewPoWValidBlock; compact_announce.hpp). Those peers go in a second
+    /// pass, so building the cmpctblock never delays any other peer's block.
+    /// Every handshaked peer still gets exactly one `block`.
     std::size_t submit_block_p2p_raw(const std::vector<unsigned char>& raw_block)
     {
+        const bool announce = compact_announce_enabled();
         std::size_t sent = 0;
         std::string targets;
-        for (auto& p : m_pool)
-        {
-            if (!p->handshake.complete()) continue;
+        std::vector<std::string> hb_keys;
+        auto send_block = [&](PeerSession* p) {
             auto rmsg = std::make_unique<RawMessage>("block", PackStream(raw_block));
             p->write(rmsg);
             if (!targets.empty()) targets += ",";
             targets += p->key;
             ++sent;
+        };
+        for (auto& p : m_pool)
+        {
+            if (!p->handshake.complete()) continue;
+            if (announce && m_cmpct_neg.prefers_compact_announce(p->key))
+            {
+                hb_keys.push_back(p->key);
+                continue;
+            }
+            send_block(p.get());
+        }
+        std::size_t compact_sent = 0;
+        if (!hb_keys.empty())
+        {
+            // Anything thrown while the cmpctblock is built means no
+            // cmpctblock; the loop below still writes the full block to every
+            // marked peer.
+            std::string why;
+            std::shared_ptr<const dash::coin::vendor::CBlockHeaderAndShortTxIDs> cmpct;
+            std::vector<unsigned char> cmpct_bytes;
+            try
+            {
+                cmpct = prepare_compact_announce(raw_block, why);
+                if (cmpct)
+                {
+                    auto ps = pack(*cmpct);
+                    auto sp = ps.get_span();
+                    const auto* b = reinterpret_cast<const unsigned char*>(sp.data());
+                    cmpct_bytes.assign(b, b + sp.size());
+                }
+            } catch (const std::exception& e)
+            {
+                cmpct.reset();
+                cmpct_bytes.clear();
+                why = std::string("cmpctblock build threw: ") + e.what();
+            } catch (...)
+            {
+                cmpct.reset();
+                cmpct_bytes.clear();
+                why = "cmpctblock build threw";
+            }
+            if (cmpct)
+            {
+                ++m_cmpct_announced_blocks;
+            }
+            else
+            {
+                ++m_cmpct_announce_skipped;
+                LOG_INFO << "[" << m_chain_label << "] won-block cmpctblock NOT sent ("
+                         << why << "); " << hb_keys.size()
+                         << " high-bandwidth peer[s] get the full block only";
+            }
+            for (const auto& k : hb_keys)
+            {
+                PeerSession* p = find_peer(k);
+                if (!p || !p->handshake.complete()) continue;
+                if (cmpct)
+                {
+                    auto cmsg = std::make_unique<RawMessage>("cmpctblock", PackStream(cmpct_bytes));
+                    p->write(cmsg);
+                    m_cmpct_tx.note_pushed(p->key);
+                    ++m_cmpct_announced;
+                    ++compact_sent;
+                }
+                send_block(p);
+            }
         }
         if (sent == 0)
         {
@@ -3585,8 +3942,47 @@ public:
         }
         LOG_INFO << "[" << m_chain_label << "] won-block BROADCAST over embedded P2P ("
                  << raw_block.size() << " bytes) to " << sent
-                 << " peer[s]: " << targets;
+                 << " peer[s]: " << targets
+                 << (compact_sent ? " (cmpctblock first to " + std::to_string(compact_sent)
+                                        + " high-bandwidth peer[s])"
+                                  : std::string());
         return sent;
+    }
+
+    /// #968: the cmpctblock for a block we found, or null with `why` set.
+    /// dashcore raises NewPoWValidBlock only for a block on top of its active
+    /// tip (validation.cpp:4845); ours is the best body we hold (m_body_tip,
+    /// the same tip the cmpctblock receive gate uses). No best body (compact
+    /// receive not wired, or cold) = no cmpctblock.
+    std::shared_ptr<const dash::coin::vendor::CBlockHeaderAndShortTxIDs>
+    prepare_compact_announce(const std::vector<unsigned char>& raw_block, std::string& why)
+    {
+        BlockType block;
+        try
+        {
+            PackStream ps(raw_block);
+            ps >> block;
+        } catch (const std::exception& e)
+        {
+            why = std::string("block does not decode: ") + e.what();
+            return nullptr;
+        }
+        {
+            auto re = pack(block);
+            auto sp = re.get_span();
+            const auto* b = reinterpret_cast<const unsigned char*>(sp.data());
+            if (sp.size() != raw_block.size() || !std::equal(b, b + sp.size(), raw_block.begin()))
+            {
+                why = "re-encoded block differs from the submitted bytes";
+                return nullptr;
+            }
+        }
+        auto hp = pack(static_cast<const BlockHeaderType&>(block));
+        const uint256 hash = dash::crypto::hash_x11(hp.get_span());
+        const bool on_tip = m_body_tip.has_value()
+                            && block.m_previous_block == m_body_tip->hash;
+        const uint32_t height = on_tip ? m_body_tip->height + 1 : 0;
+        return m_cmpct_tx.announce(block, hash, on_tip, height, why);
     }
 
     // ICommunicator
@@ -3633,13 +4029,30 @@ public:
                             << service.to_string() << " — dropped";
             return;
         }
+        // The command as both gates below compare and log it. A command off
+        // the wire is the header's 12 bytes, NUL padded (core::Packet::
+        // to_message() keeps the padding; MessageHandler::parse() strips it
+        // later), so it is taken without the padding: "version\0\0\0\0\0" is
+        // "version".
+        const std::string wire_cmd = rmsg ? std::string(core::obs::trim_command(rmsg->m_command))
+                                          : std::string("<null>");
         // dashcore fDisconnect: a peer flagged by Misbehaving() is not
         // processed any further; the pool tick removes it.
         if (!peer->disconnect_reason.empty())
         {
-            LOG_DEBUG_COIND << "[" << m_chain_label << "] dropping '"
-                            << (rmsg ? rmsg->m_command : std::string("<null>"))
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] dropping '" << wire_cmd
                             << "' from " << peer->key << " (flagged for disconnect)";
+            return;
+        }
+        // Like Dash Core (net_processing.cpp:4186-4190), until the peer's
+        // version is accepted every other message is logged and ignored: a
+        // verack does not advance the handshake, and the message does not
+        // extend the pre-handshake deadline.
+        if (rmsg && wire_cmd != "version" && !peer->handshake.version_received())
+        {
+            LOG_DEBUG_COIND << "[" << m_chain_label
+                            << "] non-version message before version handshake. Message \""
+                            << wire_cmd << "\" from peer=" << peer->key;
             return;
         }
         m_active = peer;
@@ -3654,8 +4067,12 @@ public:
         on_activity(*peer);
 
         // Copy the command BEFORE parse: parse() consumes rmsg, and the guard
-        // below has to be able to name what threw.
-        const std::string cmd = rmsg ? rmsg->m_command : std::string("<null>");
+        // below has to be able to name what threw. A command off the wire is
+        // the header's 12 bytes, NUL padded (core::Packet::to_message() keeps
+        // the padding; MessageHandler::parse() strips it later), so compare
+        // and log it without the padding: "block\0\0\0\0\0\0\0" is "block".
+        const std::string cmd = rmsg ? std::string(core::obs::trim_command(rmsg->m_command))
+                                     : std::string("<null>");
 
         // N1 (F3): a `block` our codec cannot decode is still that peer's
         // ANSWER (the codec may be what is wrong). Its 80-byte header names the
@@ -3674,8 +4091,8 @@ public:
             result = m_handler.parse(rmsg);
         } catch (const std::runtime_error& ec)
         {
-            LOG_ERROR << "[" << m_chain_label << "] handle(" << cmd
-                      << ") from " << peer->key << ": " << ec.what();
+            LOG_ERROR << "[" << m_chain_label << "] handle(" << core::log_text(cmd)
+                      << ") from " << peer->key << ": " << core::log_text(ec.what(), 512);
             if (have_block_hdr) note_undecodable_block(peer, block_hdr);
             return;
         } catch (const std::out_of_range&)
@@ -3697,7 +4114,7 @@ public:
             // commands), so it still cannot flood; repeats stay at DEBUG.
             if (peer->unhandled_seen.insert(cmd).second) {
                 LOG_WARNING << "[" << m_chain_label << "] peer " << peer->key
-                            << " DROPPED unhandled p2p command '" << cmd
+                            << " DROPPED unhandled p2p command '" << core::log_text(cmd)
                             << "' cause=not_in_handler_set value="
                             << (rmsg ? rmsg->m_data.size() : 0) << "B (first occurrence "
                                "for this peer; further drops log at debug). If this is a "
@@ -3705,7 +4122,7 @@ public:
                                "is silently dead — add the type to p2p::Handler.";
             } else {
                 LOG_DEBUG_COIND << "[" << m_chain_label << "] ignoring unhandled command '"
-                                << cmd << "' from " << peer->key << " ("
+                                << core::log_text(cmd) << "' from " << peer->key << " ("
                                 << (rmsg ? rmsg->m_data.size() : 0) << " bytes)";
             }
             return;
@@ -3714,8 +4131,8 @@ public:
             // Anything else out of the codec (std::length_error / bad_alloc /
             // ios_base::failure variants) — see the dispatch guard below for
             // why NOTHING may escape this function.
-            LOG_ERROR << "[" << m_chain_label << "] parse('" << cmd
-                      << "') threw: " << ec.what() << " — message dropped";
+            LOG_ERROR << "[" << m_chain_label << "] parse('" << core::log_text(cmd)
+                      << "') threw: " << core::log_text(ec.what(), 512) << " — message dropped";
             // R2: an allocation failure is ours, not a property of the bytes.
             if (have_block_hdr && !dynamic_cast<const std::bad_alloc*>(&ec))
                 note_undecodable_block(peer, block_hdr);
@@ -4788,10 +5205,15 @@ private:
 
     /// A peer misbehaving() never disconnects: an operator-pinned target
     /// (--coin-p2p-connect, set_protected_peer_keys) or one on a loopback /
-    /// private-LAN address (the local dashd).
+    /// private-LAN address (the local dashd). A pinned target is matched by
+    /// its key or by the dial target it was dialed for (PeerSession::pinned),
+    /// so a HOST:PORT pin is protected at whatever address it resolved to. The
+    /// version handler's service check treats it as Dash Core treats a manual
+    /// connection: exempt (ExpectServicesFromConn, net.h:939-949).
     bool is_protected_peer(const PeerSession* p) const
     {
         if (!p) return false;
+        if (p->pinned) return true;
         if (m_protected_peer_keys.count(p->key)) return true;
         const AddrClass c = classify_address(p->addr.address());
         return c == AddrClass::loopback || c == AddrClass::private_net;
@@ -4840,6 +5262,35 @@ private:
         m_cmpct_rx.on_disconnect(p->key);
     }
 
+    /// One peer was disconnected at its version for not offering the expected
+    /// services. While no peer is handshaked, count it; once max_peers() such
+    /// drops come in a row, every peer this node reaches lacks block service
+    /// and nothing can move the header tip (nor, in the initial block
+    /// download, the flag that lets NODE_NETWORK_LIMITED peers in). Dash Core
+    /// is stuck the same way. Say so in one WARN, at most one per
+    /// NO_BLOCK_SERVICE_WARN_INTERVAL_SEC, with the remedy.
+    void note_no_block_service_drop()
+    {
+        if (handshaked_peer_count() != 0) return;
+        ++m_unserved_no_block_service_drops;
+        if (m_unserved_no_block_service_drops < m_max_peers) return;
+        const int64_t now = now_sec();
+        if (m_no_block_service_warnings != 0
+            && now - m_last_no_block_service_warn < NO_BLOCK_SERVICE_WARN_INTERVAL_SEC)
+            return;
+        m_last_no_block_service_warn = now;
+        ++m_no_block_service_warnings;
+        LOG_WARNING << "[" << m_chain_label << "] no coin peer serves blocks: "
+                    << m_unserved_no_block_service_drops
+                    << " peers in a row were disconnected at their version for not offering "
+                    << (initial_block_download_completed()
+                            ? "NODE_NETWORK or NODE_NETWORK_LIMITED"
+                            : "NODE_NETWORK (required during the initial block download)")
+                    << ", and no peer is handshaked, so the header tip cannot move."
+                       " Add a coin peer that offers NODE_NETWORK, or pin one with"
+                       " --coin-p2p-connect.";
+    }
+
     bool holds_key(const std::string& key) const
     {
         for (const auto& p : m_pool) if (p->key == key) return true;
@@ -4855,7 +5306,9 @@ private:
     /// Stand a peer session up: own Connection, own handshake tracker, own
     /// liveness policy (stamped with this client's thresholds), own
     /// pre-handshake deadline, own unhandled-command set. Then send OUR version.
-    void attach_peer(std::shared_ptr<core::Socket> socket, const NetService& addr)
+    /// `dialed` is the plan entry the socket was dialed for, when known.
+    void attach_peer(std::shared_ptr<core::Socket> socket, const NetService& addr,
+                     const std::optional<NetService>& dialed = std::nullopt)
     {
         const std::string key = addr.to_string();
         // Never hold two sockets to the same endpoint: it would burn a pool
@@ -4881,6 +5334,11 @@ private:
         session->conn = std::make_unique<Connection>(m_context, socket);
         session->addr = addr;
         session->key = key;
+        // A --coin-p2p-connect target given as a HOST:PORT name lands on an
+        // address that is not in the protected set: the pin is read from the
+        // dial target (Dash Core marks -connect/-addnode by connection type,
+        // ConnectionType::MANUAL, whatever the name; net.h:939-949).
+        session->pinned = dialed && m_protected_peer_keys.count(dialed->to_string()) != 0;
         session->liveness.configure(m_ping_interval_sec, m_peer_timeout_sec);
         session->write_tap = m_write_tap;
         session->handshake.on_connected();
@@ -4897,9 +5355,8 @@ private:
 
         LOG_INFO << "[" << m_chain_label << "] connected to " << key
                  << " — sending version (proto " << PROTOCOL_VERSION
-                 << "); pool " << m_pool.size() << "/" << m_max_peers;
-        if (m_on_peer_connected)
-            m_on_peer_connected(addr);
+                 << "); pool " << m_pool.size() << "/" << m_max_peers
+                 << (p->pinned ? " [pinned " + dialed->to_string() + "]" : std::string());
 
         ensure_pool_timer();
 
@@ -4952,6 +5409,7 @@ private:
         // watchdog, which re-asks another peer.
         m_cmpct_rx.on_disconnect(key);
         m_cmpct_neg.on_disconnect(key);
+        m_cmpct_tx.on_disconnect(key);
         for (auto cit = m_cmpct_requested.begin(); cit != m_cmpct_requested.end();)
             if (cit->second.key == key) cit = m_cmpct_requested.erase(cit);
             else ++cit;
@@ -4997,15 +5455,24 @@ private:
     /// Pick a primary from the handshaked survivors, oldest-first (longest-held
     /// connection is the most proven one), and re-fire the handshake-complete
     /// seam so the sync legs re-ask on their new carrier — the same re-ask the
-    /// single-peer client performed on every reconnect.
+    /// single-peer client performed on every reconnect. The oldest peer that
+    /// can serve blocks (dashd CanServeBlocks) is preferred; the oldest
+    /// handshaked peer is taken only when none can. The version check drops
+    /// every other peer without block service, so that fallback is a protected
+    /// peer that advertises none.
     void elect_primary()
     {
         if (m_primary) return;
         PeerSession* best = nullptr;
-        for (auto& up : m_pool)
+        for (const bool need_blocks : {true, false})
         {
-            if (!up->handshake.complete()) continue;
-            if (!best || up->age_sec() > best->age_sec()) best = up.get();
+            for (auto& up : m_pool)
+            {
+                if (!up->handshake.complete()) continue;
+                if (need_blocks && !can_serve_blocks(up.get())) continue;
+                if (!best || up->age_sec() > best->age_sec()) best = up.get();
+            }
+            if (best) break;
         }
         if (!best) return;
         promote_primary(best);
@@ -5136,12 +5603,24 @@ private:
     bool is_rotation_cooled(const std::string& key, int64_t now) const
     {
         auto it = m_rotation_cooldown.find(key);
-        return it != m_rotation_cooldown.end() && it->second > now;
+        if (it != m_rotation_cooldown.end() && it->second > now) return true;
+        // A peer disconnected at its version only because the initial block
+        // download wanted NODE_NETWORK is held off only while the flag is
+        // false: once it is set, NODE_NETWORK_LIMITED passes the check. Dash
+        // Core has no backoff here; it skips such an address only while the
+        // flag is false (net.cpp:3255, protocol.cpp:252-257).
+        auto ibd = m_ibd_service_cooldown.find(key);
+        return ibd != m_ibd_service_cooldown.end() && ibd->second > now
+            && !m_initial_block_download_completed.load();
     }
     void prune_rotation_cooldown(int64_t now)
     {
         for (auto it = m_rotation_cooldown.begin(); it != m_rotation_cooldown.end(); )
             if (it->second <= now) it = m_rotation_cooldown.erase(it);
+            else ++it;
+        const bool ibd_done = m_initial_block_download_completed.load();
+        for (auto it = m_ibd_service_cooldown.begin(); it != m_ibd_service_cooldown.end(); )
+            if (ibd_done || it->second <= now) it = m_ibd_service_cooldown.erase(it);
             else ++it;
     }
 
@@ -5587,7 +6066,7 @@ private:
         auto ping = message_ping::make_raw(p.lock_drain.ping_nonce);
         p.write(ping);
         LOG_INFO << "[" << m_chain_label << "] lock drain: mempool + ping -> " << p.key
-                 << " (" << p.subver << " height=" << p.start_height << " services=0x"
+                 << " (" << core::log_text(p.subver) << " height=" << p.start_height << " services=0x"
                  << std::hex << p.services << std::dec << "); its isdlock invs are asked"
                     " for and its tx invs are not pulled until its reply has ended (at"
                     " most " << LOCK_DRAIN_CAP_SEC << "s)";
@@ -5962,6 +6441,15 @@ private:
     {
         PeerSession* p = m_active;
         if (!p) return;
+        // Like Dash Core (net_processing.cpp:3944-3948), a version after the
+        // accepted one is logged and ignored: no misbehaviour, and nothing
+        // about the peer changes (services, version, subver, start height).
+        if (p->handshake.version_received())
+        {
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] redundant version message from peer="
+                            << p->key;
+            return;
+        }
         p->services = msg->m_services;
         p->version = msg->m_version;
         p->subver = msg->m_subversion;
@@ -5970,7 +6458,41 @@ private:
                  << " version: proto=" << msg->m_version
                  << " start_height=" << msg->m_start_height
                  << " services=0x" << std::hex << msg->m_services << std::dec
-                 << " subver=" << msg->m_subversion;
+                 << " subver=" << core::log_text(msg->m_subversion);
+        // Like Dash Core (net_processing.cpp:3972-3977), a peer we expect
+        // services from that does not offer the desirable ones is disconnected:
+        // pfrom.ExpectServicesFromConn() && !HasAllDesirableServiceFlags.
+        // ExpectServicesFromConn (net.h:939-949) is false for inbound, manual
+        // and feeler connections. Every coin peer here is outbound; a protected
+        // peer (is_protected_peer) is our manual connection and is exempt.
+        // Until the initial block download is completed NODE_NETWORK is
+        // required; after it NODE_NETWORK_LIMITED is enough
+        // (desirable_service_flags). The peer is flagged like misbehaving()
+        // flags one: handle() drops its later messages and the pool tick
+        // removes it. It gets no verack, its height is not used, and its
+        // address stays off the dial plan for NO_BLOCK_SERVICE_BACKOFF_SEC;
+        // a peer that offers NODE_NETWORK_LIMITED was dropped only because of
+        // the initial block download, and its hold ends when the flag is set
+        // (is_rotation_cooled). The scorer counts it as a dial that failed
+        // (m_on_dial_failed): it never completed a handshake, so it earns no
+        // connect credit, no anchor and no addrman good().
+        if (!is_protected_peer(p) && !has_all_desirable_service_flags(p->services))
+        {
+            LOG_INFO << "[" << m_chain_label << "] peer=" << p->key
+                     << " does not offer the expected services ("
+                     << services_hex(p->services) << " offered, "
+                     << services_hex(desirable_service_flags(p->services))
+                     << " expected); disconnecting";
+            p->disconnect_reason = "does not offer the expected services";
+            const bool ibd_only = (p->services & NODE_NETWORK_LIMITED) != 0;
+            auto& until = (ibd_only ? m_ibd_service_cooldown : m_rotation_cooldown)[p->key];
+            until = std::max<int64_t>(until, now_sec() + NO_BLOCK_SERVICE_BACKOFF_SEC);
+            ++m_no_block_service_disconnects;
+            if (m_on_dial_failed)
+                m_on_dial_failed(p->addr);
+            note_no_block_service_drop();
+            return;
+        }
         // MONOTONE across the pool: the height callback drives a sync-progress
         // gauge, and with N peers a lagging member would otherwise walk the
         // target backwards every time it (re)connected. Only a NEW best is
@@ -5991,8 +6513,15 @@ private:
     {
         PeerSession* p = m_active;
         if (!p) return;
+        // Like Dash Core (net_processing.cpp:4194-4199), a verack after the
+        // handshake is ignored. A verack before the version never gets here
+        // (handle()).
         if (!p->handshake.on_verack())
-            return;   // stray verack outside a session
+        {
+            LOG_DEBUG_COIND << "[" << m_chain_label
+                            << "] ignoring redundant verack message from peer=" << p->key;
+            return;
+        }
 
         // Arm THIS peer's request matchers. The lambdas capture the session
         // pointer, not `this`+m_peer: a deferred request must be re-issued to
@@ -6016,6 +6545,16 @@ private:
                  << " height=" << p->start_height << "); handshaked "
                  << handshaked_peer_count() << "/" << m_pool.size();
 
+        // The scorer hears of a connect only now (CoinPeerManager
+        // notify_connected: score, backoff reset, anchor, addrman good()), so a
+        // peer disconnected at its version is never credited. Dash Core calls
+        // AddrMan::Good() only after the version check (net_processing.cpp:3972-3977
+        // returns before 4158) and AddrMan::Connected() only for a peer that
+        // completed the handshake (net_processing.cpp:1853-1858).
+        if (m_on_peer_connected)
+            m_on_peer_connected(p->addr);
+        m_unserved_no_block_service_drops = 0;   // a peer is handshaked
+
         // The handshake deadline has been met — retire it. From here liveness
         // is the ping/pong policy, NOT a bare "peer went quiet" stopwatch.
         p->handshake_deadline = 0;
@@ -6032,10 +6571,19 @@ private:
         auto msg_getsporks = message_getsporks::make_raw();
         p->write(msg_getsporks);
 
-        // #968a: NO sendcmpct (dashcore sends sendcmpct(0, 1) at VERACK
-        // because it serves compact blocks; we serve none and never ask for
-        // high-bandwidth push, and receiving by getdata(MSG_CMPCT_BLOCK) needs
-        // nothing from us: compact_negotiation.hpp).
+        // #968: sendcmpct(0, 1), as dashcore sends it at VERACK
+        // (net_processing.cpp:4224-4231): we provide version 1 compact
+        // blocks, and we do not ask this peer to push cmpctblock to us
+        // (receiving by getdata(MSG_CMPCT_BLOCK) needs nothing from us). We
+        // provide them for the blocks we find (submit_block_p2p_raw): a peer
+        // that picks us as a high-bandwidth announcer says so with
+        // sendcmpct(1, 1) (compact_announce.hpp).
+        if (compact_announce_enabled())
+        {
+            auto msg_sendcmpct = message_sendcmpct::make_raw(
+                false, dash::coin::CMPCTBLOCKS_VERSION);
+            p->write(msg_sendcmpct);
+        }
 
         // E-SUPERBLOCK GOVSYNC PRIME (routing class 3), mirroring getsporks:
         // ask THIS peer for the full governance object set exactly once, so a
@@ -6057,6 +6605,11 @@ private:
         {
             // First peer to become answerable carries the request/response legs
             // and fires the sync kick — identical to the single-peer behaviour.
+            // No other peer is handshaked here, so this is elect_primary()'s
+            // pick. A verack is processed only after an accepted version
+            // (handle()), so after the version check only a protected peer
+            // reaches this point without block service; it may still be
+            // promoted.
             promote_primary(p);
         }
         else if (m_addr_callback)
@@ -6318,18 +6871,32 @@ private:
     ADD_P2P_HANDLER(tx)
     {
         ++m_tx_received;
-        // Release the budget slot. The txid is the SHA256d of the serialized
-        // body; computing it here (rather than trusting the announcement we
-        // asked for) means an unsolicited or substituted body cannot free a
-        // slot it never occupied.
+        // The txid is the SHA256d of the serialized body; computing it here
+        // (rather than trusting the announcement we asked for) means an
+        // unsolicited or substituted body cannot free a slot it never occupied.
         // A version-2 asset unlock is announced by its STABLE txid to peers
         // below protocol 70242 (ours), by instance hash (MSG_ASSET_UNLOCK) to
-        // newer ones (Dash Core v24 GetTxAnnouncement): free either slot.
-        m_tx_pull_inflight.erase(dash_txid(msg->m_tx));
-        if (is_asset_unlock_with_stable_txid(msg->m_tx))
-            m_tx_pull_inflight.erase(dash_instance_hash(msg->m_tx));
-        m_locked_tx_req.on_tx(dash_txid(msg->m_tx));
-        lock_drain_watch_seen(dash_txid(msg->m_tx));   // counter only
+        // newer ones (Dash Core v24 GetTxAnnouncement): either slot matches.
+        const uint256 txid = dash_txid(msg->m_tx);
+        const bool v2_unlock = is_asset_unlock_with_stable_txid(msg->m_tx);
+        const uint256 instance = v2_unlock ? dash_instance_hash(msg->m_tx) : uint256();
+        // Only bodies this node asked for go on. With the pull off nothing
+        // was asked. No score and no disconnect: Dash Core does not treat an
+        // unasked tx as misbehaviour.
+        const TxBodyAsk ask = m_tx_pull_enabled
+            ? classify_tx_body(txid, v2_unlock ? &instance : nullptr, now_sec())
+            : TxBodyAsk::unsolicited;
+        if (ask == TxBodyAsk::unsolicited) {
+            ++m_tx_unsolicited;
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] tx txid="
+                            << txid.GetHex().substr(0, 16) << " not asked for: dropped";
+            return;
+        }
+        if (ask == TxBodyAsk::late) ++m_tx_late;
+        m_tx_pull_inflight.erase(txid);
+        if (v2_unlock) m_tx_pull_inflight.erase(instance);
+        m_locked_tx_req.on_tx(txid);
+        lock_drain_watch_seen(txid);   // counter only
         m_coin->new_tx.happened(Transaction(msg->m_tx));
     }
 
@@ -6529,8 +7096,9 @@ private:
 
     ADD_P2P_HANDLER(clsig)
     {
-        // ChainLock announcement — finalization signal. Fire the event seam;
-        // recording into chainlocked_blocks is state population (E2+).
+        // ChainLock announcement — finalization signal. Fire the event seam
+        // only; nothing per message is stored (the signature is unverified
+        // here — the maintainer adopts the best one after it verifies).
         LOG_INFO << "[" << m_chain_label << "] chainlock from "
                  << (m_active ? m_active->key : std::string("?"))
                  << ": height=" << msg->m_height
@@ -6669,25 +7237,37 @@ private:
         // decision here — the maintainer-side BLS gate
         // (CoinStateMaintainer::on_new_dstx, fail-closed without a verifier)
         // decides whether the zero-fee admission path ever runs. This
-        // handler: (1) releases the shared tx-pull budget slot by the
-        // COMPUTED txid (never the announcement's — an unsolicited or
-        // substituted body cannot free a slot it never occupied, same rule
-        // as the tx handler); (2) applies dashd's STRUCTURAL refusals
-        // (CCoinJoinBroadcastTx::IsValidStructure, coinjoin.cpp:83-102 —
-        // local drop + log, no ban); (3) fires new_dstx when the lane is
-        // armed.
+        // handler: (1) passes on only a body this node asked for, as the tx
+        // handler does (classify_tx_body; a getdata of either type may be
+        // answered with a dstx); (2) releases the shared tx-pull budget slot
+        // by the COMPUTED txid (never the announcement's — an unsolicited or
+        // substituted body cannot free a slot it never occupied); (3) applies
+        // dashd's STRUCTURAL refusals (CCoinJoinBroadcastTx::IsValidStructure,
+        // coinjoin.cpp:83-102 — local drop + log, no ban); (4) fires new_dstx
+        // when the lane is armed.
         ++m_dstx_received;
         const uint256 txid = dash_txid(msg->m_tx);
-        m_tx_pull_inflight.erase(txid);
 
         if (!m_dstx_pull_enabled) {
-            // Off-flag no getdata was ever sent; an unsolicited dstx is
-            // decode-and-discard (belt-and-suspenders).
+            // Off-flag no dstx getdata was ever sent: the body is discarded.
+            // If it answers a tx getdata, that slot is freed by the computed
+            // txid (only a body with that txid can free it).
+            m_tx_pull_inflight.erase(txid);
+            ++m_dstx_unsolicited;
             LOG_DEBUG_COIND << "[" << m_chain_label << "] dstx from "
                             << (m_active ? m_active->key : std::string("?"))
                             << " DISCARDED (--embedded-ingest-dstx off)";
             return;
         }
+        const TxBodyAsk ask = classify_tx_body(txid, nullptr, now_sec());
+        if (ask == TxBodyAsk::unsolicited) {
+            ++m_dstx_unsolicited;
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] dstx txid="
+                            << txid.GetHex().substr(0, 16) << " not asked for: dropped";
+            return;
+        }
+        if (ask == TxBodyAsk::late) ++m_dstx_late;
+        m_tx_pull_inflight.erase(txid);
 
         // dashd IsValidStructure, KAT-pinned free predicate
         // (p2p_messages.hpp dstx_is_valid_structure).
@@ -6780,6 +7360,19 @@ private:
         const bool consumed = m_historical_mnlistdiff_demux.dispatch(
             msg->m_diff,
             [this](const vendor::CSimplifiedMNListDiff& d) {
+                // Tip diff only (the demux did not consume it): name the peer
+                // that sent it and whether we asked that peer for this target
+                // (consumes the ask: one ask covers one reply). The context is
+                // valid only while the tip feed runs, for the maintainer's
+                // CoinStateMaintainer::set_tip_diff_context_fn.
+                const std::string key = m_active ? m_active->key : std::string();
+                m_tip_diff_ctx = dash::coin::TipDiffContext{
+                    key, !key.empty()
+                             && m_tip_ask_book.consume(d.blockHash, key, tip_ask_now_sec())};
+                struct ResetCtx {
+                    std::optional<dash::coin::TipDiffContext>& c;
+                    ~ResetCtx() { c.reset(); }
+                } reset_ctx{m_tip_diff_ctx};
                 m_coin->new_mnlistdiff.happened(d);
             });
         if (consumed) {
@@ -6873,6 +7466,7 @@ private:
             msg->m_vch_sig);
         rec.object_type = msg->m_object_type;
         rec.vch_data    = msg->m_vch_data;
+        rec.time        = msg->m_time;
         rec.peer_key    = m_active ? m_active->key : std::string();
         gov_mark_received(static_cast<uint32_t>(inventory_type::govobject), rec.object_hash);
         // C3: the signer + its signature over CGovernanceObject::
@@ -7021,14 +7615,14 @@ private:
 
     ADD_P2P_HANDLER(alert)
     {
-        LOG_WARNING << "[" << m_chain_label << "] alert: " << msg->m_signature;
+        LOG_WARNING << "[" << m_chain_label << "] alert: " << core::log_text(msg->m_signature);
     }
 
     ADD_P2P_HANDLER(reject)
     {
-        LOG_WARNING << "[" << m_chain_label << "] peer rejected " << msg->m_message
+        LOG_WARNING << "[" << m_chain_label << "] peer rejected " << core::log_text(msg->m_message)
                     << " (code=" << static_cast<int>(msg->m_ccode)
-                    << "): " << msg->m_reason
+                    << "): " << core::log_text(msg->m_reason)
                     << " hash=" << msg->m_data.GetHex();
     }
 
@@ -7107,7 +7701,55 @@ private:
     ADD_P2P_HANDLER(getheaders)    { /* we don't serve headers */ }
     ADD_P2P_HANDLER(getmnlistd)    { /* we don't serve SML diffs */ }
     ADD_P2P_HANDLER(getqrinfo)     { /* we don't serve rotation info either */ }
-    ADD_P2P_HANDLER(getblocktxn)   { /* we don't serve compact blocks (no sendcmpct) */ }
+
+    // #968: dashcore GETBLOCKTXN, the m_most_recent_block branch
+    // (net_processing.cpp:4722-4737), and SendBlockTransactions (3118-3129).
+    // Served only for the last block we found and pushed as cmpctblock, only
+    // to a peer it was pushed to, at most once per peer and block; anything
+    // else gets nothing. An index past that block is Misbehaving(100) and
+    // gets no answer.
+    ADD_P2P_HANDLER(getblocktxn)
+    {
+        PeerSession* p = m_active;
+        if (!p) return;
+        const auto& req = msg->m_req;
+        const auto tag = req.blockhash.GetHex().substr(0, 16);
+        if (!compact_announce_enabled())
+        {
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] getblocktxn " << tag << "... from "
+                            << p->key << " ignored (compact announce off)";
+            return;
+        }
+        using TK = dash::coin::CompactAnnouncer::TxnKind;
+        auto a = m_cmpct_tx.on_getblocktxn(p->key, req);
+        switch (a.kind)
+        {
+        case TK::Answer:
+        {
+            auto out = message_blocktxn::make_raw(a.resp);
+            p->write(out);
+            ++m_cmpct_txn_served;
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] blocktxn " << tag << "... to "
+                            << p->key << ": " << req.indexes.size() << " tx";
+            break;
+        }
+        case TK::NotOurs:
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] getblocktxn " << tag << "... from "
+                            << p->key << ": not the block we last announced, nothing sent";
+            break;
+        case TK::NotPushed:
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] getblocktxn " << tag << "... from "
+                            << p->key << ": its cmpctblock did not go to this peer, nothing sent";
+            break;
+        case TK::Repeat:
+            LOG_DEBUG_COIND << "[" << m_chain_label << "] getblocktxn " << tag << "... from "
+                            << p->key << ": already answered once, nothing sent";
+            break;
+        case TK::OutOfBounds:
+            misbehaving(p, 100, "getblocktxn with out-of-bounds tx indices");
+            break;
+        }
+    }
 
     // #968a: BIP 152 receive (dashcore ProcessMessage CMPCTBLOCK, the
     // requested_block_from_this_peer path only). A cmpctblock is processed
