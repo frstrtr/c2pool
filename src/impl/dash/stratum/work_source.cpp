@@ -227,6 +227,9 @@ DASHWorkSource::DASHWorkSource(const coin::NodeCoinState& coin_state,
     // of the job before them. Some rigs start each job's search from the
     // beginning: the new time makes such a job new work.
     config_.new_time_per_job         = true;
+    // The same result sent twice on one job is counted and dispatched once; the
+    // repeat is refused with error 22 (p2pool work.py received_header_hashes).
+    config_.reject_duplicate_submits = true;
     // #961: a share carries the payout its job was built with, and the stratum
     // session sets that payout from the login at mining.authorize and at each
     // job build, classified against StratumConfig.payout_*. Publish DASH's own
