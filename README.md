@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/frstrtr/c2pool/actions/workflows/build.yml/badge.svg)](https://github.com/frstrtr/c2pool/actions/workflows/build.yml)
 [![Claude for Open Source](https://img.shields.io/badge/Claude%20for%20Open%20Source-supported-D97757?logo=claude&logoColor=white)](https://claude.com/contact-sales/claude-for-oss)
+[![c2pool Dash pool: live hashrate on MiningBoard](https://miningboard.com/widget/pools/dash.voidbind.com.svg?coin=DASH)](https://miningboard.com/pools/dash.voidbind.com)
 
 Mine Dash or Litecoin + Dogecoin with no pool operator holding your coins.
 Every block pays miners directly in the coinbase. No account, no sign-up, no
