@@ -105,6 +105,21 @@ std::string read_line(int fd, int timeout_ms) {
     }
     return buf;
 }
+// The outer limit of a wait for an event (a reply, a close, a counter): far above what a busy machine needs; it is
+// reached only when the event never comes. A window in which something must NOT happen keeps its own short time.
+constexpr int kEventLimitMs = 30000;
+
+// Polls `done` until it holds or the outer limit passes; returns whether it held.
+template <class Pred>
+bool wait_for_event(Pred done) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(kEventLimitMs);
+    while (!done()) {
+        if (std::chrono::steady_clock::now() >= until) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return true;
+}
+
 const char* kLogin = R"({"id":1,"jsonrpc":"2.0","method":"login","params":{"login":"4TESTADDRESS.w1","pass":"x","agent":"selfcheck/1"}})";
 
 // A one-shot latch: wait() blocks until open().
@@ -173,7 +188,7 @@ int main() {
 
     const int c1 = connect_to(L.bound_port());
     send_line(c1, kLogin);
-    const std::string r1 = read_line(c1, 3000);
+    const std::string r1 = read_line(c1, kEventLimitMs);
     check("LS1 logged-in session is handed a job", r1.find("\"job\"") != std::string::npos, r1.substr(0, 60));
 
     // The serve loop's pass: hold() -> LaneSuspendState -> apply_lane_gate.
@@ -185,8 +200,9 @@ int main() {
     };
 
     const auto h1 = hold_pass(true);
-    const std::string r2 = read_line(c1, 3000);
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const std::string r2 = read_line(c1, kEventLimitMs);
+    // The listener counts the edge and the disconnect (the count follows the close the session saw).
+    (void)wait_for_event([&] { const auto s = L.stats(); return s.suspend_edges >= 1 && s.suspend_disconnects >= 1; });
     const auto s1 = L.stats();
     check("LS2 the suspend EDGE (hold) disconnects the session (job withdrawn), counted", h1.suspend_edge &&
           h1.causes == c2pool::v37n::xmr::LaneSuspendState::kHold && r2 == "<EOF>" && s1.suspend_edges == 1 &&
@@ -205,7 +221,7 @@ int main() {
     check("LS4 a login while suspended is PARKED (the withdrawn job is never handed out)", r3.empty(), "read=" + r3.substr(0, 60));
 
     const auto h4 = hold_pass(false);
-    const std::string r5 = read_line(c2, 3000);
+    const std::string r5 = read_line(c2, kEventLimitMs);
     check("LS6 the RESUME edge (hold cleared) serves the parked login a fresh job", h4.resume_edge &&
           r5.find("\"job\"") != std::string::npos, r5.substr(0, 60));
     ::close(c2);
@@ -226,15 +242,16 @@ int main() {
         L8.notify_new_template(); L8.start();
         const int c = connect_to(L8.bound_port());
         send_line(c, kLogin);
-        const std::string first = read_line(c, 3000);
+        const std::string first = read_line(c, kEventLimitMs);
         const auto pushes0 = L8.stats().job_pushes;
         L8.notify_new_template();          // the listener enters the hook and blocks there
         hook_in.wait();
         L8.set_lane_suspended(true);       // returns at once: the hook does not hold the gate
         hook_go.open();                    // the template push resumes AFTER the flip
         std::string got, l;
-        while ((l = read_line(c, 2000)) != "<EOF>" && !l.empty()) got += l;
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        while ((l = read_line(c, kEventLimitMs)) != "<EOF>" && !l.empty()) got += l;
+        // The resumed template push has reached the re-checked gate and been refused.
+        (void)wait_for_event([&] { return L8.stats().suspended_push_refused >= 1; });
         const auto s8s = L8.stats();
         check("LS8 D4: a template push whose seed-prefetch hook straddles the suspend flip pushes NO job afterwards (gate re-checked per push); the session sees only the disconnect",
               first.find("\"job\"") != std::string::npos && got.find("\"job\"") == std::string::npos &&
@@ -254,7 +271,7 @@ int main() {
         L9.notify_new_template(); L9.start();
         const int c = connect_to(L9.bound_port());
         send_line(c, kLogin);
-        const std::string first = read_line(c, 3000);
+        const std::string first = read_line(c, kEventLimitMs);
         const std::string jid = job_id_of(first);
         send_line(c, std::string(R"({"id":2,"jsonrpc":"2.0","method":"submit","params":{"id":"1","job_id":")") + jid +
                      R"(","nonce":"01000000","result":")" + std::string(64, '0') + R"("}})");
