@@ -3723,6 +3723,23 @@ void StratumSession::send_notify_work(bool force_clean, const uint256* frozen_be
     bool clean_jobs = force_clean || (prevhash != last_prevhash_);
     last_prevhash_ = prevhash;
 
+    // ── A job is new work (StratumConfig::new_time_per_job) ──
+    // Every sender ends here: a new tip or share, a difficulty change, the idle
+    // repeat, a refresh that changed nothing. One number per connection covers
+    // them all, also work A, work B and A again within one second.
+    if (mining_interface_->get_stratum_config().new_time_per_job) {
+        const uint32_t t = core::stratum::next_job_time(
+            curtime, last_job_time_, static_cast<uint32_t>(std::time(nullptr)),
+            cbr.snapshot.bits_hold_until);
+        if (t != curtime) {
+            curtime = t;
+            std::ostringstream ts;
+            ts << std::hex << std::setw(8) << std::setfill('0') << curtime;
+            ntime = ts.str();
+        }
+        last_job_time_ = std::max(last_job_time_, curtime);
+    }
+
     // ── Shared per-generation payload (interim hardening fix #2) ──
     // coinb1/coinb2 (coinb2 carries the PPLNS outputs) + the merkle branch
     // vectors are the dominant per-job allocations. Within one work generation

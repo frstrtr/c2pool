@@ -15,6 +15,7 @@
 // MUST appear in BOTH this ctest registration AND the build.yml --target
 // allowlist, or it becomes a #143-style NOT_BUILT sentinel that reds master.
 
+#include <ctime>
 #include <impl/dash/stratum/work_source.hpp>
 #include <impl/dash/coin/vendor/bls_mode_guard.hpp>  // DashBlsModeGuard
 
@@ -1154,14 +1155,20 @@ TEST(DashStratumWorkSource, SnapshotFreezesHeaderAtomicallyWithCoinbase)
 {
     Fixture fx(true);
     auto ws = fx.make();
+    const auto before = static_cast<uint32_t>(std::time(nullptr));
     auto cbr = ws->build_connection_coinbase(uint256::ZERO, "00000000",
                                              fixture_miner_script(), {});
+    const auto after = static_cast<uint32_t>(std::time(nullptr));
     ASSERT_FALSE(cbr.coinb1.empty());
     EXPECT_TRUE(cbr.snapshot.has_header);
     EXPECT_EQ(cbr.snapshot.gbt_prevhash, std::string(kPrevHashHex));
     EXPECT_EQ(cbr.snapshot.header_version, static_cast<uint32_t>(kVersion));
     EXPECT_EQ(cbr.snapshot.block_nbits_hex, "1e0ffff0");
-    EXPECT_EQ(cbr.snapshot.curtime, kCurtime);
+    // The time is the job's own: the clock, for a template older than it.
+    ASSERT_GT(before, kCurtime);
+    EXPECT_GE(cbr.snapshot.curtime, before);
+    EXPECT_LE(cbr.snapshot.curtime, after);
+    EXPECT_EQ(cbr.snapshot.bits_hold_until, 0u) << "mainnet: the bits do not depend on the time";
     EXPECT_EQ(cbr.snapshot.height, 424242u);
     // require_job_snapshot is set: the core session refuses mixed jobs.
     EXPECT_TRUE(ws->get_stratum_config().require_job_snapshot);
@@ -2222,6 +2229,38 @@ TEST(DashStratumC1MainnetGate, TestnetPopulatedCoinStateServesEmbedded)
     auto gw = ws.get_work(job_in);
     EXPECT_EQ(gw.source, dash::coin::WorkSource::Embedded);
     EXPECT_EQ(gw.work.m_height, kEmbeddedPrevHeight + 1u);
+}
+
+// Testnet: a block's bits depend on its own time (10 minutes and 2 hours after
+// the parent they ease). A job's time follows the clock only as far as the
+// template's bits are known to hold: to the end of TEMPLATE_TIME_ROOM when they
+// are the same there, else not past the template's own time.
+TEST(DashStratumC1MainnetGate, TestnetJobTimeStopsWhereTheBitsChange)
+{
+    const auto serve = [](uint32_t eases_after) {
+        dash::coin::NodeCoinState cs;
+        seed_populated(cs);
+        cs.set_bits_at_time_fn([=](const uint256&, uint32_t t) -> std::optional<uint32_t> {
+            return t > kCurtime + eases_after ? 0x1e0fffffu : 0x1e0ffff0u;
+        });
+        auto fallback = []() -> dash::coin::DashWorkData { return rich_work(); };
+        auto submit   = [](const std::vector<unsigned char>&, uint32_t, bool) { return true; };
+        dash::stratum::DASHWorkSource ws(cs, fallback, submit, core::stratum::StratumConfig{},
+                                         /*is_testnet=*/true);
+        return ws.build_connection_coinbase(uint256::ZERO, "00000000", fixture_miner_script(), {}).snapshot;
+    };
+    // The clock is long past the template's time in every case.
+    ASSERT_GT(static_cast<uint32_t>(std::time(nullptr)), kCurtime + 1000u);
+
+    const auto steady = serve(600);
+    EXPECT_EQ(steady.block_nbits_hex, "1e0ffff0");
+    EXPECT_EQ(steady.bits_hold_until, kCurtime + dash::coin::TEMPLATE_TIME_ROOM);
+    EXPECT_EQ(steady.curtime, kCurtime + dash::coin::TEMPLATE_TIME_ROOM);
+
+    const auto changing = serve(40);
+    EXPECT_EQ(changing.block_nbits_hex, "1e0ffff0");
+    EXPECT_EQ(changing.bits_hold_until, kCurtime) << "the bits ease within the room";
+    EXPECT_EQ(changing.curtime, kCurtime);
 }
 
 // RE-SOAK integration: a stale-cached EMBEDDED template (built with an older

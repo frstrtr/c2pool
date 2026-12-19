@@ -221,6 +221,9 @@ struct DashWorkData {
     uint32_t              m_bits{0};
     uint32_t              m_curtime{0};
     uint32_t              m_mintime{0};
+    // Testnet: the latest block time m_bits is known to be right for (its bits
+    // depend on the block's own time). 0 = not known. Not used on mainnet.
+    uint32_t              m_bits_hold_until{0};
     std::string           m_coinbase_flags_hex;
 
     // Transactions from GBT (parsed into full tx objects + their ids).

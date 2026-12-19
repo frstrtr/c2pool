@@ -642,6 +642,18 @@ public:
     /// grace (dash::mint::kFrozenJobAge, kFrozenJobGrace) are derived from it.
     static constexpr uint32_t kKeepaliveNotifySec = 25;
 
+    /// The header time of a job built over `wd` at clock `now`: the clock, never
+    /// below the template's own time or mintime. On testnet the block's bits
+    /// depend on its time: there the time stops at the last one the template's
+    /// bits are known to hold for (bits_hold_until, see WorkSnapshot). The
+    /// share's own timestamp is not this one; it is committed in the coinbase's
+    /// ref and does not move.
+    struct JobTime {
+        uint32_t time{0};
+        uint32_t bits_hold_until{0};
+    };
+    static JobTime job_time(const coin::DashWorkData& wd, uint32_t now, bool testnet);
+
     /// The frozen-job registry's SAFETY BRAKE (dash::mint::FrozenJobRegistry::
     /// brake_on): true while the registry is over its byte cap with no
     /// evictable entry left. While it holds, the template store keeps the
