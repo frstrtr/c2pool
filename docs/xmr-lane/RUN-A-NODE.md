@@ -151,8 +151,9 @@ cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=build/conan_toolchain.cmake \
 cmake --build build --target c2pool-v37-xmr -j$JOBS
 ```
 
-- The first `conan install` builds Boost and the other dependencies from
-  source into `~/.conan2`. That is the slow step. Later builds reuse it.
+- The first `conan install` downloads the dependencies into `~/.conan2`
+  (prebuilt where Conan Center has them, otherwise it builds them from
+  source, which is slow). Later builds reuse them.
 - `-DXMR_BUILD_RANDOMX=ON` is required. Without RandomX the node cannot
   verify the proof of work of the blocks it receives.
 - If `conan install` stalls downloading bzip2 sources, see the mirror fix in
@@ -304,6 +305,14 @@ STRATUM_BIND=0.0.0.0            # 127.0.0.1 if the miners run on this machine
 STRATUM_PORT=3333
 ```
 
+Use at least two relay peers when the pool has them: repeat `--relay-peer` in
+the command of section 6. A node that is new to a running pool takes over the
+pool's payout state only while it is linked to at least two of the pool's nodes
+(`--join-min-peers`, default 2).
+If the pool has only one other node, set `--join-min-peers 1`; otherwise the
+new node keeps waiting. It then relies on that one node to name the pool's best
+position.
+
 Open `STRATUM_PORT` to your miners and `RELAY_LISTEN` to the other pool
 nodes. The node opens no levin listen port. It only dials out: to
 `LEVIN_PEER`, and to other Monero peers it learns from it.
@@ -395,6 +404,7 @@ What the flags do:
 | `--pathb-launch` | the pool's first node: build templates with no Path B peer |
 | `--relay-listen <host:port>` | accept relay connections from other pool nodes |
 | `--relay-peer <host:port>` | dial a pool node. Repeat it for more peers. |
+| `--join-min-peers <n>` | pool nodes this node must be linked to before it takes over the pool's payout state (default 2) |
 | `--no-relay-bootstrap` | do not dial the network's bootstrap peers (see [BOOTSTRAP-NODES.md](BOOTSTRAP-NODES.md)) |
 | `--payout-address <addr>` | the payee of the in-process miner's jobs |
 | `--stratum-bind-host <ip>`, `--stratum-port <p>` | where miners connect (default `127.0.0.1:3333`) |
