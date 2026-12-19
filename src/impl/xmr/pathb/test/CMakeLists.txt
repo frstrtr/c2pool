@@ -38,6 +38,7 @@
 #   v37_xmr_coinbase_reserve_kat     N(B) at Z/2; the two written forms are equal
 #   xmr_coinbase_output_gate_kat     N rule caps outputs; in-bin cut; cap 10000
 #   xmr_window_split_kat             q_i = floor(R w_i / W), Sum(vout) == R
+#   v37_xmr_window_independent_kat   window + split against a second, independent Python calculation
 #   v37_xmr_coinbase_output_order_kat  hf16 by identity ascending; no fee output; hf17 Ko order, equal Ko
 #   v37_xmr_coinbase_extra_layout_kat  hf16 PBX1 extra 74 B; miner tx weighed; hf17 extra; mainnet sample
 #   v37_xmr_bin_fold_kat             fold at f, seal D_fin 0, late push REFUSED
@@ -129,6 +130,7 @@ if (BUILD_TESTING)
             v37_xmr_coinbase_reserve_kat
             xmr_coinbase_output_gate_kat
             xmr_window_split_kat
+            v37_xmr_window_independent_kat
             v37_xmr_coinbase_output_order_kat
             v37_xmr_coinbase_extra_layout_kat
             v37_xmr_bin_fold_kat
