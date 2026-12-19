@@ -21,7 +21,7 @@
 // byte for byte, the prefix hash and the tx hash. The login texts that must be
 // refused are refused, and the C++ answer of each is printed.
 //
-// Header cases are regenerated with
+// To print the header of cases again:
 //   python3 src/impl/xmr/pathb/test/gen_wallet_side.py > src/impl/xmr/pathb/test/v37_xmr_wallet_side_cases.hpp
 // ---------------------------------------------------------------------------
 
