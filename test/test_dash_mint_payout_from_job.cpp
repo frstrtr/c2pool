@@ -1192,6 +1192,51 @@ TEST(DashJobTime, AnEarlierJobsShareIsMintedAfterTwoRepeats)
     EXPECT_EQ(m[0].coinbase_bytes, m[1].coinbase_bytes);
 }
 
+// StratumConfig::reject_duplicate_submits, on for DASH: a result sent twice on
+// one job is refused the second time [22], counted once and minted once. The
+// same extranonce2 and nonce on the connection's next job are another header
+// (its time is later) and are taken.
+TEST(DashRepeatedResult, TheSecondCopyIsRefusedAndNotMinted)
+{
+    Loopback lb;
+    ASSERT_TRUE(lb.start());
+    EXPECT_TRUE(lb.ws->get_stratum_config().reject_duplicate_submits);
+    Client c;
+    ASSERT_TRUE(c.connect(lb.port));
+    ASSERT_TRUE(c.subscribe());
+    ASSERT_TRUE(Client::accepted(c.authorize(2, address(0xaa))));
+    ASSERT_TRUE(c.collect_notifies(2));
+    const json job = c.notifies.back();
+    const std::string en2 = "00000002";
+    const std::string nonce = share_solve(*lb.ws, job, c.extranonce1, en2);
+
+    const auto first = c.submit(10, job, en2, nonce);
+    ASSERT_TRUE(Client::accepted(first)) << (first ? first->dump() : std::string("no reply"));
+    ASSERT_EQ(lb.minted().size(), 1u) << "premise: the result makes a share";
+
+    const auto again = c.submit(11, job, en2, nonce);
+    ASSERT_TRUE(again.has_value());
+    EXPECT_FALSE(Client::accepted(again)) << again->dump();
+    ASSERT_TRUE(again->contains("error") && again->at("error").is_array()) << again->dump();
+    EXPECT_EQ(again->at("error")[0].get<int>(), 22);
+    EXPECT_EQ(lb.minted().size(), 1u) << "the repeat was minted";
+
+    const auto other = c.submit(12, job, "00000003", nonce);
+    EXPECT_TRUE(Client::accepted(other)) << "another extranonce2 is another header";
+
+    const size_t n = c.notifies.size();
+    {
+        std::promise<void> done;
+        asio::post(lb.ioc, [&] { lb.server->notify_all(); done.set_value(); });
+        done.get_future().wait();
+    }
+    ASSERT_TRUE(c.collect_notifies(n + 1));
+    const json next = c.notifies.back();
+    ASSERT_NE(header_hex(next, c.extranonce1), header_hex(job, c.extranonce1));
+    const auto on_next = c.submit(13, next, en2, nonce);
+    EXPECT_TRUE(Client::accepted(on_next)) << (on_next ? on_next->dump() : std::string("no reply"));
+}
+
 // Two jobs out of one producer job (main_dash's cache, within its 30 s), at
 // least one second apart: everything but the time is equal, and both mint the
 // share their coinbase commits to.
