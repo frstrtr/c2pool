@@ -22,7 +22,7 @@ compiled and has been removed. The rules above are pinned by `core_test`
 `PayoutRules.*` (`src/core/test/payout_manager_rules_test.cpp`).
 
 This module is **not** part of the v37 settlement code: neither the v37
-reference engine (W4 settlement, W5 coinbase) nor `c2pool-v37-xmr` (Path B)
+reference engine (the retired W4 settlement and W5 coinbase) nor `c2pool-v37-xmr` (Path B)
 includes it. Path B's fee percentages are stated in every stratum login reply
 (`src/c2pool/v37/xmr/pathb/pathb_stratum_hooks.hpp`); see
 `docs/xmr-lane/payout-fairness.md` §1.

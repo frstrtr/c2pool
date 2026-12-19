@@ -15,7 +15,7 @@ is about:
 |---|---|---|---|
 | **Status** | In production use on Litecoin (with DOGE merged mining) and Dash | Reference/prototype behind CI; it settles nothing on a live network | Experimental: can run a pool on Monero regtest, stagenet and testnet; on mainnet it runs only `--follow-only` |
 | **Accounting unit** | Shares, by share weight from the share chain | Work Receipts | Work Receipts in the block's window |
-| **Carry-over debt** | Not covered on this page | In the reference design only (§4) | None: no carried balance and no payout queue |
+| **Carry-over debt** | Not covered on this page | None in any v37 program: the earlier carry-over settlement is retired (§4) | None: no carried balance and no payout queue |
 | **What a block pays** | The miners of the share-chain window, by share weight, at their own payout addresses in the coinbase | No live block (§4) | Its full reward, to the Work Receipts in its window |
 
 ## 1. c2pool-v37-xmr (Path B): what it guarantees and what it does not
@@ -52,7 +52,7 @@ What it does not do:
 
 | Layer | On `master` today | What it checks | What it does not establish |
 |---|---|---|---|
-| Lean 4 model of the payout split | No. In progress; the Lean project will live under `proto/lean/` | Planned theorems: every paying block's outputs sum to exactly the block reward; a larger contribution never lowers that payee's output within the window; the order in which work arrives does not change the outputs; the arithmetic's integer widths and division by zero | Anything about the C++: it is a model |
+| Lean 4 model of the payout split | No. In progress; `proto/lean/` holds only the Dash coinbase work today (PR #2517) | Planned theorems: every paying block's outputs sum to exactly the block reward; a larger contribution never lowers that payee's output within the window; the order in which work arrives does not change the outputs; the arithmetic's integer widths and division by zero | Anything about the C++: it is a model |
 | Machine proofs of those theorems | No. Planned: each proof to be re-checked by several independent proof kernels in an isolated gate | Proves the model | Anything about the C++: the proofs cover the model only |
 | Differential fuzzing | No. Planned | Runs the model against the production C++ | A proof about the C++: the C++ is tied to the model by fuzzing, not by proof |
 | Mainnet refusal gate and its test | Yes. The node runs the gate at start, before anything is constructed; the test `v37_xmr_mainnet_refusal_kat` runs in CI | On mainnet the node refuses to start without `--follow-only` and `--i-understand-mainnet`, and refuses every flag that would serve miners or run the pool. The test pins each refused input, the order of the refusals, and that no other flag lifts a refusal | Anything about the payout split: the gate keeps pool mode off mainnet |
@@ -69,14 +69,15 @@ path's flags at start.
 
 ## 4. The v37 reference engine (Roundabout / MRR)
 
-- The v37 reference engine under `src/c2pool/v37/` is the Work Receipts /
-  Roundabout settlement pipeline as a reference/prototype engine behind CI,
-  not a production node. It settles nothing on a live network, and its lanes
-  run on simnet / loopback only.
-- Its settlement keeps unpaid amounts from block to block, and its coinbase
-  assembly pays the oldest first (W4 per-lane settlement, PR #1486; W5
-  coinbase assembly, PR #1487). These carry-over rules are reference-design
-  behaviour, not live pool guarantees.
+- The v37 reference engine under `src/c2pool/v37/` is the Work Receipts
+  engine on the Roundabout data structure (ring buffers, MRR and MMR), a
+  reference/prototype engine behind CI, not a production node. It settles
+  nothing on a live network, and its lanes run on simnet / loopback only.
+- Its earlier settlement code (W4, PR #1486; W5, PR #1487) kept unpaid
+  amounts from block to block. That payout is retired: since PR #2662 no v37
+  program can be built with it, `c2pool-v37-btc` and `c2pool-v37-btc-dash`
+  refuse every start except `--help`, and Path B is the only v37 payout mode.
+  The code stays in the tree for its tests until it is deleted.
 - Its settlement/lanes core is specified in TLA⁺ and model-checked with TLC:
   green over the bounded configurations checked in. That is a proof over a
   model, not evidence at scale.
