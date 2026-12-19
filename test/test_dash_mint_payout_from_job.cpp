@@ -51,6 +51,7 @@
 #include <core/address_utils.hpp>
 #include <core/stratum_server.hpp>
 #include <core/stratum_types.hpp>
+#include <core/stratum_username.hpp>           // a login's "/N"
 #include <core/stratum_work_source.hpp>
 #include <core/target_utils.hpp>
 #include <core/uint256.hpp>
@@ -181,13 +182,16 @@ struct JobView {
     std::string en1 = "0000000a";
     std::string en2 = "00000002";
 
-    // send_notify_work: build_connection_coinbase for the connection's payout,
+    // send_notify_work: build_connection_coinbase_for the connection's payout,
     // then JobEntry -> JobSnapshot (has_payout is set for every job a session
     // builds; payout_script is the payout the coinbase was built with). The
     // share bits are the job's own (a producer job's), else the live ones.
-    void freeze(const std::vector<unsigned char>& payout, bool has_payout = true)
+    // `share_diff` is the login's "/N", as send_notify_work hands it over.
+    void freeze(const std::vector<unsigned char>& payout, bool has_payout = true,
+                const std::optional<double>& share_diff = std::nullopt)
     {
-        const auto cbr = ws->build_connection_coinbase(uint256::ZERO, en1, payout, {});
+        const auto cbr = ws->build_connection_coinbase_for(core::stratum::PayoutKey{}, uint256::ZERO, en1,
+                                                           payout, {}, std::nullopt, share_diff);
         ASSERT_TRUE(cbr.snapshot.has_header);
         job = core::stratum::JobSnapshot{};
         job.coinb1          = cbr.coinb1;
@@ -1237,42 +1241,56 @@ TEST(DashRepeatedResult, TheSecondCopyIsRefusedAndNotMinted)
     EXPECT_TRUE(Client::accepted(on_next)) << (on_next ? on_next->dump() : std::string("no reply"));
 }
 
+// RealMintRig with main_dash's producer job cache: a job is built once per
+// (prev share, payout, login "/N") and served again for 30 s.
+namespace {
+
+struct CachedMintRig : RealMintRig {
+    dash::mint::ProducerJobCache cache;
+    int hits = 0, builds = 0;
+
+    CachedMintRig()
+    {
+        ws->set_producer_job_fn(
+            [this](const uint256& prev, const std::vector<unsigned char>& payout, const DashWorkData& wd,
+                   const std::optional<double>& share_diff) -> std::optional<DASHWorkSource::ProducerJob> {
+                const auto now = std::chrono::steady_clock::now();
+                const dash::mint::ProducerJobCache::Key key{prev, payout, share_diff};
+                const auto hit = cache.find(key, wd, now);
+                if (hit.outcome == dash::mint::ProducerJobCache::Outcome::hit) {
+                    ++hits;
+                    return hit.build->job;
+                }
+                ++builds;
+                auto built = dash::mint::build_producer_job(tracker.chain, params, prev, payout, wd, wall_clock(),
+                                                            next_share_nonce++, 0, "c2pool",
+                                                            /*local_hash_rate=*/0.0, /*message_data=*/{}, share_diff);
+                if (!built) return std::nullopt;
+                registry[built->job.ref_hash] = built->frozen;
+                auto shared = std::make_shared<const dash::mint::ProducerJobBuild>(std::move(*built));
+                cache.store(key, shared, wd.m_previous_block, wd.m_height, now);
+                return shared->job;
+            });
+    }
+};
+
+}  // namespace
+
 // Two jobs out of one producer job (main_dash's cache, within its 30 s), at
 // least one second apart: everything but the time is equal, and both mint the
 // share their coinbase commits to.
 TEST(DashJobTime, OnlyTheTimeOfARepeatedJobChanges)
 {
-    RealMintRig rig;
+    CachedMintRig rig;
     const auto a = pkh_script(0xaa);
-    dash::mint::ProducerJobCache cache;
-    int hits = 0, builds = 0;
-    rig.ws->set_producer_job_fn(
-        [&](const uint256& prev, const std::vector<unsigned char>& payout, const DashWorkData& wd,
-            const std::optional<double>& share_diff) -> std::optional<DASHWorkSource::ProducerJob> {
-            const auto now = std::chrono::steady_clock::now();
-            const dash::mint::ProducerJobCache::Key key{prev, payout, share_diff};
-            const auto hit = cache.find(key, wd, now);
-            if (hit.outcome == dash::mint::ProducerJobCache::Outcome::hit) {
-                ++hits;
-                return hit.build->job;
-            }
-            ++builds;
-            auto built = dash::mint::build_producer_job(rig.tracker.chain, rig.params, prev, payout, wd,
-                                                        wall_clock(), rig.next_share_nonce++, 0, "c2pool");
-            if (!built) return std::nullopt;
-            rig.registry[built->job.ref_hash] = built->frozen;
-            auto shared = std::make_shared<const dash::mint::ProducerJobBuild>(std::move(*built));
-            cache.store(key, shared, wd.m_previous_block, wd.m_height, now);
-            return shared->job;
-        });
     rig.freeze(a);
     const auto first = rig.job;
     const uint32_t t1 = rig.ntime;
     while (wall_clock() <= t1) std::this_thread::sleep_for(20ms);
     rig.freeze(a);
     const uint32_t t2 = rig.ntime;
-    ASSERT_EQ(builds, 1);
-    ASSERT_EQ(hits, 1) << "premise: the second job is the cached one";
+    ASSERT_EQ(rig.builds, 1);
+    ASSERT_EQ(rig.hits, 1) << "premise: the second job is the cached one";
     EXPECT_GT(t2, t1);
     EXPECT_EQ(rig.job.coinb1, first.coinb1);
     EXPECT_EQ(rig.job.coinb2, first.coinb2);
@@ -1296,6 +1314,85 @@ TEST(DashJobTime, OnlyTheTimeOfARepeatedJobChanges)
     }
     EXPECT_NE(hash[0], hash[1]);
     EXPECT_EQ(share_time[0], share_time[1]) << "the share's own time is committed in the ref and stays";
+}
+
+// The same for a login with its own share difficulty ("ADDR/N"): the later time
+// and the "/N" do not touch each other. A repeated job is the cached one, with
+// the login's share bits and a later time; a login that comes back with another
+// N gets a job of its own, and every result, before and after, mints at the
+// share bits of the job it was found on.
+TEST(DashJobTime, ALoginsShareDifficultyStaysWithItsJobs)
+{
+    CachedMintRig rig;
+    const auto a = pkh_script(0xaa);
+    // An easiest share of difficulty 2^-24 (256 hashes), so that a solve takes
+    // a few thousand. Both N are inside the band of 30 the chain allows below
+    // it: 4 and 8 times as hard.
+    rig.params.max_target.SetHex("00" + std::string(62, 'f'));
+    rig.tracker.m_coin_params = rig.params;
+    const auto n_of = [](std::string login) {
+        return core::stratum_username::parse_login(std::move(login)).slash.share_diff;
+    };
+    const auto n1 = n_of(address(0xaa) + "/2.384185791015625e-07");
+    const auto n2 = n_of(address(0xaa) + "/4.76837158203125e-07");
+    ASSERT_TRUE(n1.has_value());
+    ASSERT_TRUE(n2.has_value());
+
+    rig.freeze(a);
+    const uint32_t bits_without = rig.job.share_bits;
+    ASSERT_EQ(rig.builds, 1);
+
+    struct Sent {
+        core::stratum::JobSnapshot job;
+        uint32_t ntime;
+    };
+    std::vector<Sent> sent;
+    const auto send = [&](const std::optional<double>& n) {
+        rig.freeze(a, /*has_payout=*/true, n);
+        sent.push_back({rig.job, rig.ntime});
+    };
+    send(n1);
+    while (wall_clock() <= sent[0].ntime) std::this_thread::sleep_for(20ms);
+    send(n1);
+    EXPECT_EQ(rig.builds, 2) << "a \"/N\" login is not served the job of one without it";
+    EXPECT_EQ(rig.hits, 1) << "the repeated job is the cached one";
+    ASSERT_NE(sent[0].job.share_bits, bits_without) << "premise: the login's \"/N\" sets its job's share bits";
+    EXPECT_EQ(sent[1].job.share_bits, sent[0].job.share_bits);
+    EXPECT_EQ(sent[1].job.frozen_ref.ref_hash, sent[0].job.frozen_ref.ref_hash);
+    EXPECT_EQ(sent[1].job.coinb1, sent[0].job.coinb1);
+    EXPECT_EQ(sent[1].job.coinb2, sent[0].job.coinb2);
+    EXPECT_GT(sent[1].ntime, sent[0].ntime);
+
+    const auto mint = [&](const Sent& s) {
+        rig.job   = s.job;
+        rig.ntime = s.ntime;
+        rig.minted.reset();
+        const uint32_t nonce = rig.share_nonce();
+        const auto r = rig.submit(address(0xaa), nonce);
+        ASSERT_TRUE(r.is_boolean() && r.get<bool>());
+        ASSERT_TRUE(rig.minted.has_value()) << "the rebuilt share does not reproduce the solved header";
+        EXPECT_EQ(dash::share_init_verify(rig.minted->share, rig.params, /*check_pow=*/true), rig.pow_for(nonce));
+        EXPECT_EQ(rig.minted->share.m_bits, s.job.share_bits) << "the share has its own job's bits";
+        EXPECT_EQ(rig.minted->share.m_min_header.m_timestamp, s.ntime) << "and its own job's time";
+    };
+    {
+        SCOPED_TRACE("before the login changes its N");
+        mint(sent[0]);
+    }
+
+    send(n2);   // the same address logs in again with another N
+    EXPECT_EQ(rig.builds, 3) << "another N is another job";
+    EXPECT_NE(sent[2].job.share_bits, sent[0].job.share_bits);
+    EXPECT_NE(sent[2].job.share_bits, bits_without);
+    EXPECT_NE(sent[2].job.frozen_ref.ref_hash, sent[0].job.frozen_ref.ref_hash);
+    {
+        SCOPED_TRACE("after it, on the job sent before");
+        mint(sent[1]);
+    }
+    {
+        SCOPED_TRACE("after it, on the new job");
+        mint(sent[2]);
+    }
 }
 
 TEST(DashJobTime, ABlockAtARaisedTimeIsDispatchedAsSolved)
