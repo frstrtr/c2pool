@@ -52,7 +52,9 @@
 //   ebjoined   a joined node restarted from its unpruned store (the P-37
 //              floor at or below its adopt bound): a receipt whose tip lies
 //              below the restart root carried on the best tip is placed as
-//              at the session's node, the same lane digest;
+//              at the session's node, the same lane digest; started with a
+//              larger --journal-depth it loads at once and rewinds to its
+//              own root at most;
 //   youngr     a young joined node and its restart (a plain full node): the
 //              same carrier, corrupted carrier and HELLO give the same
 //              verdicts, tokens and bans; the session's candidate attempt
@@ -118,6 +120,7 @@
 #include <vector>
 
 #include "c2pool/v37/xmr/pathb/pathb_relay_node.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_startup.hpp"
 
 #include "pathb_kat_join.hpp"
 #include "pathb_kat_node.hpp"
@@ -1296,6 +1299,52 @@ std::size_t restarted(Harness& h, const KatNet& net, MemoryKv& kv, const std::fu
     return r;
 }
 
+// The daemon's start over a copy of `from` with --journal-depth `asked`: the depths it loaded at, the node it builds
+// (launched: it builds templates with no peer) and that node's status line ("": none).
+struct RaisedStart {
+    pb::StoreStart what = pb::StoreStart::Failed;
+    std::uint64_t depth = 0;
+    std::vector<std::uint64_t> loads;
+    std::size_t r = SIZE_MAX;
+    std::string line;
+};
+RaisedStart raised_start(Harness& h, const KatNet& net, const MemoryKv& from, std::uint64_t asked) {
+    RaisedStart o;
+    h.kvs.push_back(std::make_unique<MemoryKv>(from));
+    MemoryKv& kv = *h.kvs.back();
+    pb::StoreForStart st = pb::load_store_for_start(
+            [&](std::uint64_t depth) {
+                o.loads.push_back(depth);
+                return pb::pathb_load(kv, net.pool_id, net.rules_g, load_inputs(net, depth));
+            },
+            pb::journal_j0(pb::kRuledLaneParams, pb::kSealDepth), asked);
+    o.what = st.what;
+    o.depth = st.depth;
+    if (!st.lr.state) return o;
+    o.r = h.nodes.size();
+    pb::PathbNodeConfig cfg = h.config(kat_table(net), true, asked);
+    pb::configure_depths(cfg, st, asked);
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(o.r), std::move(*st.lr.state), &kv));
+    o.line = pb::journal_depth_line(h[o.r].store().tip_pos(), h[o.r].rewind_base(), asked).value_or("");
+    return o;
+}
+
+// The started node r against the session's node j and the node `s` that holds the whole chain a: the lane digest and
+// the window at the best tip of j, the next block's coinbase outputs of s.
+bool same_next(Harness& h, std::size_t r, std::size_t j, std::size_t s, const KatNode& a) {
+    if (r == SIZE_MAX) return false;
+    const pb::Hash32 tip = a.tree.best().id;
+    const pb::FollowerBranchView mon(a.net->rows);
+    const auto window = [&](std::size_t i) {
+        return pb::evaluate_window_at(h[i].store(), tip, a.prev_of(tip), mon, 16, a.net->author_id);
+    };
+    const pb::TipWindow wr = window(r), wj = window(j);
+    const std::optional<pb::PathbJob> jr = h.job(r, 1, 8800), js = h.job(s, 1, 8800);
+    return h[r].lane_digest() == h[j].lane_digest() && wr.ok() && wj.ok() && wr.window_root == wj.window_root
+           && wr.mmr_root == wj.mmr_root && jr && js && jr->tip == tip && !jr->miner_tx.outs.empty()
+           && jr->miner_tx.outs == js->miner_tx.outs;
+}
+
 // F-6's shape against a node whose prune root is `root` (store `kv`): A's work from a height `h_c` below the root,
 // w + 2 more there and w + 1 less at the root's next height, w = the work below the floor at the root's height.
 // Counted from x1 + 1 it replaces A; counted from the root's height it would not.
@@ -1453,6 +1502,9 @@ void bwkeep() {
 // a carrier on the best tip carrying a receipt whose tip t lies on the best chain below the restart root R = L - J,
 // H(t) = H(L) - 97 < H(R), h(r) = h(t) + 2 open at L (window(t) reads bins placed at positions the adoption batch
 // wrote): the restarted node places it as the session's node (no BAN at row 26), the same lane digest.
+// The start at the depth it ran with, at 4,000 and at L: one load each; the session's digest and window, the whole
+// chain's node's next coinbase; the journal base goes down to the join's root x0 - 1, the node's own switch only to
+// x1 + 1, and the status line counts from there while the depth asked reaches below it.
 void ebjoined() {
     const auto t0 = std::chrono::steady_clock::now();
     JoinNet net(900);
@@ -1477,6 +1529,23 @@ void ebjoined() {
     check(r != SIZE_MAX && h[r].lane_digest() == h[j].lane_digest(),
           "ebjoined: the unpruned joined store restarted at " + std::to_string(L) + " loads, live-equal");
     if (r == SIZE_MAX) return;
+    {
+        const std::size_t whole = h.nodes.size();
+        h.nodes.push_back(server_from(h, a, kJ, whole));
+        for (const std::uint64_t asked : {kJ, std::uint64_t{4000}, L}) {
+            const RaisedStart s = raised_start(h, net, kv, asked);
+            const std::uint64_t has = std::min(asked, L - (js.x1 + 1));
+            const std::string want = has < asked ? "  journal depth " + std::to_string(has) + " of " + std::to_string(asked) : "";
+            check(s.what == pb::StoreStart::Run && s.depth == asked && s.loads == std::vector<std::uint64_t>{asked}
+                          && s.line == want,
+                  "ebjoined: started with " + std::to_string(asked) + ": one load, the depth asked; the status line \"" + s.line
+                          + "\"");
+            check(same_next(h, s.r, j, whole, a),
+                  "ebjoined: started with " + std::to_string(asked) + ": the session's lane digest and window, the whole "
+                  "chain's node's next coinbase");
+        }
+        h.q.clear();
+    }
     const std::uint64_t HL = a.tree.best().H;
     std::uint64_t tpos = 1;
     while (a.node(at_pos(a, tpos)).H + 97 < HL) ++tpos;
@@ -2088,7 +2157,9 @@ void adoptbelowr() {
 // prunedj: a joined node pruned (--pathb-body-keep 10) and restarted. With its P-01 its store reloads with the
 // session's adopt bound H(x0 - 1) + Fresh (from base_leaf_count, pruned or not). With P-01 raised to 4,000 its replay
 // would start at the prune root: the load fails, as a pruned full node's does (the joiner path); an honest heavier
-// branch forking at 5,490 is never answered by a BAN.
+// branch forking at 5,490 is never answered by a BAN. The start with --journal-depth 4,000 loads it once more at the
+// largest depth it carries: the session's digest and window, the whole chain's node's next coinbase, the status line
+// with both depths; with its P-01 one load and no line.
 void prunedj() {
     JoinNet net(900);
     const std::uint64_t L = 6000, J2 = 4000, f = 5490;
@@ -2122,6 +2193,30 @@ void prunedj() {
                   && h[j].store().adopt_bound() == ab_session,
           "prunedj: pruned at root " + std::to_string(pr.root) + " and restarted with its P-01: the session's adopt bound ("
                   + std::to_string(ab_session.value_or(0)) + ", restart " + std::to_string(ab_restart.value_or(0)) + ")");
+    {
+        // the largest depth whose floor lies above every bin the prune root can hold
+        const pb::LaneParams& p = pb::kRuledLaneParams;
+        const std::uint64_t tip = a.store.tip_pos(), j0 = pb::journal_j0(p, pb::kSealDepth);
+        std::uint64_t carries = 0;
+        while (carries + 1 + j0 < tip
+               && h_pos(tip - (carries + 1) - j0) >= h_pos(pr.root) + p.fresh_max + 2 * (p.open_bins + p.fresh_max))
+            ++carries;
+        const std::size_t whole = h.nodes.size();
+        h.nodes.push_back(server_from(h, a, kJ, whole));
+        const RaisedStart s0 = raised_start(h, net, kv, kJ), s1 = raised_start(h, net, kv, J2);
+        using Loads = std::vector<std::uint64_t>;
+        check(s0.what == pb::StoreStart::Run && s0.depth == kJ && s0.loads == Loads{kJ} && s0.line.empty()
+                      && same_next(h, s0.r, j, whole, a),
+              "prunedj: started with its P-01: one load, no status line; the session's digest and window, the whole chain's "
+              "node's next coinbase");
+        check(carries > kJ && carries < J2 && s1.what == pb::StoreStart::Run && s1.depth == carries
+                      && s1.loads == Loads({J2, carries})
+                      && s1.line == "  journal depth " + std::to_string(carries) + " of " + std::to_string(J2)
+                      && same_next(h, s1.r, j, whole, a),
+              "prunedj: started with 4,000: loaded again at " + std::to_string(carries) + ", the same digest, window and "
+              "coinbase; the status line \"" + s1.line + "\"");
+        h.q.clear();
+    }
     // P-01 4,000
     pb::LoadResult lp = pb::pathb_load(kvp, net.pool_id, net.rules_g, load_inputs(net, J2));
     std::string seen = "load fault " + std::to_string(static_cast<int>(lp.fault));
