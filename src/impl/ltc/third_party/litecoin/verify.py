@@ -39,8 +39,8 @@ VENDORED = os.path.join(HERE, "src")
 PINNED = {
     "commit": "ec1b6489a900d09cf5991e220dce089c77a232a2",
     "libmw-tree": "987493297decc2da2c388968df7252a37bfe58e8",
-    "core-set": "3c28bf00cc90afd4dfa0b1f1b5f01bc83edc30b2",
-    "vendored-tree": "0e115554e1e683927768893ab23f2e5a2232df08",
+    "core-set": "70eff57bd0ec81629df3a28dc1dee45737be8e92",
+    "vendored-tree": "77fe00803d643989201d9c03b8cc7762cdf18893",
 }
 
 # Upstream libmw files that are not vendored, with the reason. Their blob ids
