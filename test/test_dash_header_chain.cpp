@@ -2033,9 +2033,9 @@ struct ForkRig {
 
 }  // namespace
 
-// [B4 (equal-work flip off A4), B5]: one callback, from A4, a reorg. Master
-// kept only the last step (B4 -> B5, linear) and reported no reorg from B4,
-// so no consumer ran its undo.
+// [B4 (off A3, equal work: stored, A4 stays the tip), B5]: one callback, from
+// A4, marked was_reorg (B5 does not descend from A4), so a consumer runs its
+// undo.
 TEST(DashHeaderChainCoalescedTip, FlipThenExtendIsOneReorgFromTheFirstOldTip) {
     ForkRig r(4);
     auto b4 = r.mine_on(r.a[3]);
@@ -2051,17 +2051,21 @@ TEST(DashHeaderChainCoalescedTip, FlipThenExtendIsOneReorgFromTheFirstOldTip) {
     EXPECT_EQ(r.undo_calls, 1) << "a was_reorg consumer must run its undo";
 }
 
-// [B4 (flip off A4), A5 (on A4)]: the batch leaves and comes back. The final
-// tip extends A4, the tip the consumers hold, so this is no reorg for them.
+// [B4, B5 (off A3: B5 takes the tip), A5 (on A4, equal work to B5: stored),
+// A6 (takes the tip back)]: the tip leaves A4's line and comes back inside one
+// batch. The final tip extends A4, the tip the consumers hold, so this is no
+// reorg for them.
 TEST(DashHeaderChainCoalescedTip, FlipAndBackInsideOneBatchIsNotAReorg) {
     ForkRig r(4);
     auto b4 = r.mine_on(r.a[3]);
+    auto b5 = r.mine_on(x11_hash(b4));
     auto a5 = r.mine_on(r.a[4]);
-    EXPECT_EQ(r.hc->add_headers({b4, a5}), 2);
+    auto a6 = r.mine_on(x11_hash(a5));
+    EXPECT_EQ(r.hc->add_headers({b4, b5, a5, a6}), 4);
     ASSERT_EQ(r.events.size(), 1u);
     EXPECT_EQ(r.events[0].old_tip.GetHex(), r.a[4].GetHex());
-    EXPECT_EQ(r.events[0].new_tip.GetHex(), x11_hash(a5).GetHex());
-    EXPECT_FALSE(r.events[0].was_reorg) << "A5 extends A4: no wipe, no undo";
+    EXPECT_EQ(r.events[0].new_tip.GetHex(), x11_hash(a6).GetHex());
+    EXPECT_FALSE(r.events[0].was_reorg) << "A6 extends A4: no wipe, no undo";
     EXPECT_EQ(r.undo_calls, 0);
 }
 
@@ -2084,12 +2088,12 @@ TEST(DashHeaderChainCoalescedTip, ShorterHeavierBranchBelowTheOldHeightIsAReorg)
         << "the descent check must not create an index entry at the old height";
 }
 
-// A flip in slice 0 and the extension in slice 1 of ONE add_headers call
-// (slices are 500 headers): still one callback, from the first old tip.
+// A sibling in slice 0 and the extension in slice 1 of ONE add_headers call
+// (slices are 500 headers): one callback, from the first old tip.
 TEST(DashHeaderChainCoalescedTip, FlipAndExtendAcrossSlicesMergeIntoOneReorg) {
     ForkRig r(4);
     std::vector<BlockHeaderType> batch;
-    batch.push_back(r.mine_on(r.a[3]));                 // B4: flip (slice 0)
+    batch.push_back(r.mine_on(r.a[3]));                 // B4: equal work, stored (slice 0)
     while (batch.size() < 501)                          // B5..B504
         batch.push_back(r.mine_on(x11_hash(batch.back())));
     EXPECT_EQ(r.hc->add_headers(batch), 501);
@@ -2100,44 +2104,53 @@ TEST(DashHeaderChainCoalescedTip, FlipAndExtendAcrossSlicesMergeIntoOneReorg) {
     EXPECT_EQ(r.undo_calls, 1);
 }
 
-// A flip as the LAST header of slice 0 and the way back as the first header
-// of slice 1 (slice 0 padded with headers the chain already holds): the merged
-// change must be recomputed against the first old tip, which the final tip
-// extends, so no reorg. Reporting slice 1 alone (B500 -> A501), or OR-ing the
-// slices, would say reorg.
+// The tip leaves A500's line with the LAST header of slice 0 (B501 on B500,
+// off A499) and comes back in slice 1 (A501, equal work to B501: stored; A502
+// takes the tip back), slice 0 padded with headers the chain already holds:
+// the merged change must be recomputed against the first old tip, which the
+// final tip extends, so no reorg. Reporting slice 1 alone (B501 -> A502), or
+// OR-ing the slices, would say reorg.
 TEST(DashHeaderChainCoalescedTip, FlipAtSliceEndAndBackInNextSliceIsNotAReorg) {
     ForkRig r(500);
     std::vector<BlockHeaderType> batch;
-    for (uint32_t h = 1; h <= 499; ++h) {               // held: accepted == 0
+    for (uint32_t h = 1; h <= 498; ++h) {               // held: accepted == 0
         auto e = r.hc->get_header_by_height(h);
         ASSERT_TRUE(e.has_value());
         batch.push_back(e->header);
     }
-    auto b500 = r.mine_on(r.a[499]);                    // index 499: flip
-    auto a501 = r.mine_on(r.a[500]);                    // index 500: back
+    auto b500 = r.mine_on(r.a[499]);                    // index 498: stored
+    auto b501 = r.mine_on(x11_hash(b500));              // index 499: takes the tip
+    auto a501 = r.mine_on(r.a[500]);                    // index 500: stored
+    auto a502 = r.mine_on(x11_hash(a501));              // index 501: back
     batch.push_back(b500);
+    batch.push_back(b501);
     batch.push_back(a501);
-    ASSERT_EQ(batch.size(), 501u);
-    EXPECT_EQ(r.hc->add_headers(batch), 2);
+    batch.push_back(a502);
+    ASSERT_EQ(batch.size(), 502u);
+    EXPECT_EQ(r.hc->add_headers(batch), 4);
     ASSERT_EQ(r.events.size(), 1u);
     EXPECT_EQ(r.events[0].old_tip.GetHex(), r.a[500].GetHex());
-    EXPECT_EQ(r.events[0].new_tip.GetHex(), x11_hash(a501).GetHex());
+    EXPECT_EQ(r.events[0].new_tip.GetHex(), x11_hash(a502).GetHex());
     EXPECT_FALSE(r.events[0].was_reorg);
     EXPECT_EQ(r.undo_calls, 0);
 }
 
 // Two separate calls are two callbacks, each from the tip the consumers hold
-// at that moment: no merging across calls.
+// at that moment: no merging across calls. B4 (equal work) is stored and moves
+// nothing; B5 takes the tip from A4; B6 extends B5.
 TEST(DashHeaderChainCoalescedTip, SeparateCallsReportSeparateTransitions) {
     ForkRig r(4);
     auto b4 = r.mine_on(r.a[3]);
     auto b5 = r.mine_on(x11_hash(b4));
+    auto b6 = r.mine_on(x11_hash(b5));
     EXPECT_EQ(r.hc->add_headers({b4}), 1);
+    EXPECT_TRUE(r.events.empty()) << "equal work: the header seen first stays the tip";
     EXPECT_EQ(r.hc->add_headers({b5}), 1);
+    EXPECT_EQ(r.hc->add_headers({b6}), 1);
     ASSERT_EQ(r.events.size(), 2u);
     EXPECT_EQ(r.events[0].old_tip.GetHex(), r.a[4].GetHex());
     EXPECT_TRUE(r.events[0].was_reorg);
-    EXPECT_EQ(r.events[1].old_tip.GetHex(), x11_hash(b4).GetHex());
+    EXPECT_EQ(r.events[1].old_tip.GetHex(), x11_hash(b5).GetHex());
     EXPECT_FALSE(r.events[1].was_reorg);
     EXPECT_EQ(r.undo_calls, 1);
 }
@@ -2173,7 +2186,8 @@ TEST(DashHeaderChainCoalescedTip, LinearBatchIsNotAReorg) {
 
 // The production shape: a store that starts at the fast-start anchor, so the
 // first old tip of the first batch is the anchor itself. Linear catch-up is no
-// reorg; a later [flip, extend] above the anchor is one, from the tip held.
+// branch switch; a later [sibling, extend] above the anchor is one, from the
+// tip held.
 TEST(DashHeaderChainCoalescedTip, AnchoredStoreCatchUpAndFlipAboveTheAnchor) {
     constexpr uint32_t A = 40, K = 50;
     AnchoredNet n = make_anchored_net(K, A);
@@ -2200,5 +2214,5 @@ TEST(DashHeaderChainCoalescedTip, AnchoredStoreCatchUpAndFlipAboveTheAnchor) {
     ASSERT_EQ(events.size(), 2u);
     EXPECT_EQ(events[1].old_tip.GetHex(), n.hash[K].GetHex());
     EXPECT_EQ(events[1].new_height, K + 1);
-    EXPECT_TRUE(events[1].was_reorg) << "[flip, extend] above the anchor";
+    EXPECT_TRUE(events[1].was_reorg) << "[sibling, extend] above the anchor";
 }

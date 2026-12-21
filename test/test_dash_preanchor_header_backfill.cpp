@@ -388,13 +388,17 @@ TEST(DashPreanchorHeaderBackfill, ReinstallReindexesHeldHeadersAfterARebuild)
         EXPECT_EQ(e->hash, id);
     }
 
-    // Two competing children of the anchor with equal work: the second takes
-    // the tip by the equal-work rule and forces a height-index REBUILD.
+    // Two competing children of the anchor with equal work, then a child of
+    // the second: its branch has more work, takes the tip and forces a
+    // height-index REBUILD.
     BlockHeaderType a = mine_hdr(c.anchor_hash, c.params.pow_limit, c.anchor_height + 1);
     BlockHeaderType b = mine_hdr(c.anchor_hash, c.params.pow_limit, c.anchor_height + 101);
+    BlockHeaderType b2 = mine_hdr(x11_hash(b), c.params.pow_limit, c.anchor_height + 102);
     ASSERT_TRUE(hc.add_header(a));
     ASSERT_TRUE(hc.add_header(b));
-    ASSERT_EQ(hc.tip()->hash, x11_hash(b)) << "fixture: the rebuild did not happen";
+    ASSERT_EQ(hc.tip()->hash, x11_hash(a)) << "fixture: equal work keeps the first";
+    ASSERT_TRUE(hc.add_header(b2));
+    ASSERT_EQ(hc.tip()->hash, x11_hash(b2)) << "fixture: the rebuild did not happen";
     for (const auto& [h, id] : c.below) {
         EXPECT_TRUE(hc.has_header(id)) << "still held by hash at h=" << h;
         EXPECT_FALSE(hc.get_header_by_height(h).has_value())
