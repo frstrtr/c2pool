@@ -808,9 +808,9 @@ public:
     /// installs → leg (b) still fails closed.
     ///
     /// Returns the number of headers newly installed. A header the walk
-    /// links that is ALREADY held (loaded from the header DB after a restart,
-    /// or dropped from the height index by a reorg's rebuild, which stops at
-    /// the synthetic anchor) is re-entered into the height index — the same
+    /// links that is ALREADY held (loaded from the header DB after a restart:
+    /// the index rebuilt at load stops at the synthetic anchor) is re-entered
+    /// into the height index — the same
     /// downward proof that installs a header also dates it — and counted in
     /// `*reindexed` when given. Without that, after a restart every
     /// pre-anchor HEIGHT lookup stayed empty for good while the hashes were
@@ -1141,11 +1141,13 @@ private:
     /// and a linear extension costs one lookup. A side branch costs its depth.
     ///
     /// INVARIANT the shortcut relies on: at heights between the anchor and the
-    /// tip, m_height_index holds the best chain (rebuild_height_index on every
-    /// non-linear tip change), and it holds no entry above the tip (a rebuild
-    /// clears the map; a linear extension adds only the new tip's height). Anything that moves the tip without rebuilding
-    /// the index (e.g. set_dynamic_checkpoint, not used by Dash) breaks it.
-    /// tip_change_is_reorg_locked relies on the same invariant.
+    /// tip, m_height_index holds the best chain (reindex_from_fork_point on
+    /// every non-linear tip change), and it holds no entry above the tip
+    /// (reindex_from_fork_point drops them; a linear extension adds only the
+    /// new tip's height). Anything that moves the tip without these breaks
+    /// it (e.g. set_dynamic_checkpoint, not used by the Dash node: it keeps
+    /// the heights below its stub). tip_change_is_reorg_locked relies on the
+    /// same invariant.
     bool descends_from_anchor_locked(const IndexEntry& e) const
     {
         if (!m_params.fast_start_checkpoint.has_value()) return true;
@@ -1555,7 +1557,8 @@ private:
 
     /// Make `entry` (held, on a chain through the anchor) the tip, from any
     /// tip: a linear extension adds one height-index entry, anything else
-    /// rebuilds the index. The change is recorded for the tip-changed
+    /// re-points the index from the fork point up (reindex_from_fork_point).
+    /// The change is recorded for the tip-changed
     /// callback, which fires once per message after the mutex is released.
     /// m_best_work becomes the new tip's work, also when that is less (a
     /// ChainLock moved the tip). Caller holds m_mutex.
@@ -1571,7 +1574,7 @@ private:
         if (linear_extension) {
             m_height_index[entry.height] = entry.hash;
         } else {
-            rebuild_height_index(entry.hash);
+            reindex_from_fork_point(entry);
             // SPV B4 (parity audit): alert on deep reorgs — operator
             // visibility for serious network events. Threshold 3 blocks
             // since Dash ChainLocks make anything deeper very rare.
@@ -1682,6 +1685,41 @@ private:
         return it == m_height_index.end() || it->second != old_tip;
     }
 
+    /// Point the height index at the chain of `new_tip` after a tip move
+    /// that is not a one-block extension. The heights above the new tip
+    /// leave the index. Then the walk goes down from the new tip and writes
+    /// each header at its height, until it reaches a header the index already
+    /// holds at that height: the fork point. From there down the old chain
+    /// and the new one are the same. The cost is the depth of the fork plus
+    /// the heights dropped above the new tip, not the length of the chain.
+    ///
+    /// Each height the index holds is the tip's ancestor at that height, or a
+    /// header below the fast-start anchor that install_preanchor_span dated.
+    /// So the result equals rebuild_height_index(new_tip), except that the
+    /// dated heights below the anchor stay dated: every tip runs through the
+    /// anchor, so they are on the new chain too. (set_dynamic_checkpoint, not
+    /// used by the Dash node, keeps the heights below its stub; a later move
+    /// above the stub keeps them too, where a rebuild drops them.) Caller
+    /// holds m_mutex.
+    void reindex_from_fork_point(const IndexEntry& new_tip) {
+        m_height_index.erase(m_height_index.upper_bound(new_tip.height),
+                             m_height_index.end());
+        const IndexEntry* e = &new_tip;
+        while (true) {
+            auto [at, added] = m_height_index.try_emplace(e->height, e->hash);
+            if (!added) {
+                if (at->second == e->hash) return;   // the fork point
+                at->second = e->hash;
+            }
+            if (e->prev_hash.IsNull()) return;
+            auto it = m_headers.find(e->prev_hash);
+            if (it == m_headers.end()) return;
+            e = &it->second;
+        }
+    }
+
+    /// The height index from scratch: the chain of `new_tip` down to the
+    /// first header whose parent is not held (or null). Used at load.
     void rebuild_height_index(const uint256& new_tip) {
         m_height_index.clear();
         uint256 current = new_tip;

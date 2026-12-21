@@ -889,7 +889,7 @@ TEST(DashHeaderStoreRules, InitLogsTheActiveRulesOnce)
 // LevelDB as at a start (C2POOL_DASH_HC_BENCH_N, default 2,600,000). Prints
 // how long apply_verified_chainlock holds the store lock: the scan for the
 // most-work header on the locked block's chain, the tip move with its height
-// index rebuild, and the tip write.
+// index re-pointed from the fork point, and the tip write.
 //   test_dash_header_chain --gtest_also_run_disabled_tests \
 //       --gtest_filter='*ChainLockOnALargeStoreTiming*'
 TEST(DashHeaderStoreRules, DISABLED_ChainLockOnALargeStoreTiming)
