@@ -278,6 +278,11 @@ int main() {
     };
     const auto l1 = launch_pass(true);
     const std::string r6 = read_line(c2, 3000);
+    // The listener counts the disconnect after the close the session saw: wait for the count (outer limit 30 s, reached
+    // only when it never comes).
+    for (const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+         L.stats().suspend_disconnects < 2 && std::chrono::steady_clock::now() < until;)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
     const auto s2 = L.stats();
     ::close(c2);
     const int c3 = connect_to(L.bound_port());
