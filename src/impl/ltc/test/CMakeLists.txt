@@ -991,6 +991,9 @@ endif()
 #     every step, wrong stored data, refusals. --wrap: it counts the calls
 #     that reach the disk and ends a child process at each of them.
 #   mweb_state_server_test.cpp: the helper's state mode, on the helper.
+#   mweb_tx_kat_test.cpp: Core's relay checks of one transaction
+#     (../mweb_native/mweb_tx.hpp); mweb_tx_server_test.cpp: the helper's
+#     transaction mode, on the helper.
 #   mweb_core_tests_test.cpp: libmw's own tests of its tree, leafset, coins
 #     view and blocks, unmodified, on the state's store (mweb_core_shim/).
 if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT)
@@ -1009,6 +1012,8 @@ if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT)
     add_executable(ltc_mweb_state_kat
         mweb_state_kat_test.cpp
         mweb_state_server_test.cpp
+        mweb_tx_kat_test.cpp
+        mweb_tx_server_test.cpp
         mweb_power_cut_env.cpp
         mweb_core_tests_test.cpp
         ${_libmw_test_files}
@@ -1042,7 +1047,8 @@ if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT)
         target_link_libraries(ltc_mweb_state_kat PRIVATE Boost::headers)
     endif()
     gtest_add_tests(TARGET ltc_mweb_state_kat
-                    SOURCES mweb_state_kat_test.cpp mweb_state_server_test.cpp mweb_core_tests_test.cpp)
+                    SOURCES mweb_state_kat_test.cpp mweb_state_server_test.cpp mweb_tx_kat_test.cpp
+                            mweb_tx_server_test.cpp mweb_core_tests_test.cpp)
 endif()
 
 # ─────────────────────────────────────────────────────────────────────────────

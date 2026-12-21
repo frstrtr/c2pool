@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// What Litecoin Core's block sources (mweb_node.cpp, coins.cpp,
-// primitives/block.cpp) call outside themselves, for mweb_state.cpp.
+// What Litecoin Core's block and transaction sources (mweb_node.cpp,
+// coins.cpp, primitives/block.cpp, consensus/tx_verify.cpp) call outside
+// themselves, for mweb_state.cpp and mweb_tx.cpp.
 
 #include <chain.h>
+#include <chainparams.h>
 #include <consensus/params.h>
 #include <crypto/scrypt.h>
 #include <logging.h>
@@ -30,3 +32,7 @@ bool IsMWEBEnabled(const CBlockIndex* pindexPrev, const Consensus::Params& param
 // CBlockHeader::GetPoWHash. The node checks proof of work before a block
 // gets here; nothing in the state asks for it.
 void scrypt_1024_1_1_256(const char*, char*) { std::abort(); }
+
+// Consensus::CheckTxInputs alone asks for the network, and mweb_tx.cpp does
+// not call it: it needs the coins' heights and the chain.
+const CChainParams& Params() { std::abort(); }
