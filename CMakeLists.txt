@@ -233,12 +233,23 @@ endif()
 # (scripts/ci/build_macos_deps.sh, the Windows CI and release jobs), whose build
 # enables both by default. A library without them is a configure error, never a
 # build that silently cannot check Taproot spends.
+#
+# The DASH node (c2pool-dash and the test_dash_* executables, part of every
+# configuration) also needs the recovery module: it recovers the public key of a
+# spork signature (secp256k1_ecdsa_recoverable_signature_parse_compact,
+# secp256k1_ecdsa_recover). Upstream secp256k1 leaves that module OFF, so a
+# library built with its default flags lacks both the header and the symbols.
+# Ubuntu 24.04's libsecp256k1-dev and every CI and release build
+# (scripts/ci/build_linux_secp256k1.sh, scripts/ci/build_macos_deps.sh, the
+# Windows jobs) have it. Without it the build would stop at link time; the check
+# below stops it at configure instead.
 include(CheckSymbolExists)
 set(CMAKE_REQUIRED_LIBRARIES ${SECP256K1_LIBRARIES})
 set(CMAKE_REQUIRED_INCLUDES ${SECP256K1_INCLUDE_DIRS})
 check_symbol_exists(secp256k1_selftest "secp256k1.h" C2POOL_SECP256K1_HAS_SELFTEST)
 check_symbol_exists(secp256k1_schnorrsig_verify "secp256k1.h;secp256k1_schnorrsig.h" C2POOL_SECP256K1_HAS_SCHNORRSIG)
 check_symbol_exists(secp256k1_xonly_pubkey_tweak_add_check "secp256k1.h;secp256k1_extrakeys.h" C2POOL_SECP256K1_HAS_EXTRAKEYS)
+check_symbol_exists(secp256k1_ecdsa_recover "secp256k1.h;secp256k1_recovery.h" C2POOL_SECP256K1_HAS_RECOVERY)
 unset(CMAKE_REQUIRED_LIBRARIES)
 unset(CMAKE_REQUIRED_INCLUDES)
 if(NOT C2POOL_SECP256K1_HAS_SELFTEST)
@@ -248,6 +259,12 @@ if(NOT C2POOL_SECP256K1_HAS_SCHNORRSIG OR NOT C2POOL_SECP256K1_HAS_EXTRAKEYS)
     message(FATAL_ERROR "libsecp256k1 must be built with the schnorrsig and extrakeys modules "
                         "(-DSECP256K1_ENABLE_MODULE_SCHNORRSIG=ON -DSECP256K1_ENABLE_MODULE_EXTRAKEYS=ON, "
                         "or --enable-module-schnorrsig --enable-module-extrakeys)")
+endif()
+if(NOT C2POOL_SECP256K1_HAS_RECOVERY)
+    message(FATAL_ERROR "libsecp256k1 must be built with the recovery module, which upstream leaves off "
+                        "(-DSECP256K1_ENABLE_MODULE_RECOVERY=ON, or --enable-module-recovery): "
+                        "secp256k1_ecdsa_recover or secp256k1_recovery.h not found for ${SECP256K1_LIBRARIES}. "
+                        "See doc/build-unix.md, \"build libsecp256k1 from source\".")
 endif()
 
 # ── E1 Phase-L: optional dashbls (BLS12-381) backend for type-6 quorum-
