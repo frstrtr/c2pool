@@ -13,6 +13,11 @@
 // The bodies are main_bip110.cpp's former lambdas, moved verbatim; the one
 // capture (node_raw) is now the first parameter. A KAT drives this code, the
 // same code the node runs.
+//
+// `donation` is the share's donation field (u16 over 65535), from --give-author
+// by core::donation_percent_to_u16 (default 0.1% -> 66). The ref_hash commits to
+// it, so the node hands the same value to both seams. Every peer reads it off
+// the share.
 
 #include "work_source.hpp"                  // extract_coinbase_scriptsig
 #include "../coin/block.hpp"                // coin::BlockHeaderType
@@ -52,6 +57,7 @@ inline uint256 mint_submitted_share(bip110::pool::Node* node_raw,
                                     const std::vector<unsigned char>& header_164b,
                                     const core::stratum::JobSnapshot&  job,
                                     const std::vector<unsigned char>& payout_script,
+                                    uint16_t donation,
                                     bip110::pool::stale::LocalStaleLedger* stale_ledger = nullptr,
                                     bool solve_doa = false)
 {
@@ -137,7 +143,7 @@ inline uint256 mint_submitted_share(bip110::pool::Node* node_raw,
             /* prev_share */            job.prev_share_hash,
             merkle_branches,
             payout_script,
-            /* donation */              66,   // WIRE-GENESIS FREEZE (0.1%)
+            /* donation */              donation,   // the job's ref_hash committed to it
             /* merged_addrs */          {},   // no merged mining on bip110
             /* stale_info */            static_cast<bip110::pool::StaleInfo>(job.frozen_ref.stale_info),
             /* segwit_active */         job.segwit_active,
@@ -207,6 +213,7 @@ inline core::stratum::RefHashResult job_ref_hash(bip110::pool::Node* node_raw,
                                                  const std::vector<unsigned char>& scriptSig,
                                                  const std::vector<unsigned char>& payout_script,
                                                  uint64_t subsidy, uint32_t block_bits, uint32_t timestamp,
+                                                 uint16_t donation,
                                                  bip110::pool::stale::LocalStaleLedger* stale_ledger = nullptr)
 {
     core::stratum::RefHashResult result;
@@ -221,7 +228,7 @@ inline core::stratum::RefHashResult job_ref_hash(bip110::pool::Node* node_raw,
     p.coinbase_scriptSig = scriptSig;
     p.share_nonce     = 0;                // share commitment nonce (== m_nonce)
     p.subsidy         = subsidy;          // BLOCK subsidy (== job.subsidy)
-    p.donation        = 66;               // WIRE-GENESIS freeze (0.1%)
+    p.donation        = donation;         // the minted share carries the same
     p.stale_info      = 0;
     p.timestamp       = timestamp;
 

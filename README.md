@@ -2292,7 +2292,7 @@ cd /opt/c2pool-bip110 && ./c2pool-bip110 --run --coin-p2p-discover \
 | `--sharechain-addnode HOST:PORT` (repeatable) | beacon list | Override the default sharechain bootstrap beacons. |
 | `--explorer` / `--no-explorer` | on | `/api/explorer` (direct local requests only) + raw-block retention. |
 | `--node-owner-address ADDR` (alias `--donation`) | — | Node-owner fee destination and subsidy fallback when a miner's username has no resolvable address. |
-| `--give-author PCT` (alias `--dev-donation`) | 0.1 (catalog `money.give_author_pct`) | Author donation percent. |
+| `--give-author PCT` (alias `--dev-donation`) | 0.1 (catalog `money.give_author_pct`) | Author donation percent. With `--bip110-sharechain` every share the node mints carries it. |
 | `-f` / `--fee PCT` | 0 | Node-owner fee percent. |
 
 ## Running as a systemd service

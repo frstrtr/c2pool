@@ -71,6 +71,7 @@
 #include <core/target_utils.hpp>
 #include <core/found_block_lookups.hpp>
 #include <core/address_utils.hpp>
+#include <core/author_fee.hpp>              // donation_percent_to_u16 (--give-author)
 #include <core/netaddress.hpp>
 #include <core/stratum_server.hpp>
 #include <core/web_server.hpp>              // shared coin-generic dashboard + /node_info
@@ -533,6 +534,11 @@ int run_embedded(bool coin_p2p_discover,
              << give_author_ppm << " ppm) node-owner-fee=" << node_owner_fee_pct << "% ("
              << node_owner_fee_ppm << " ppm) — integer floor split, miner absorbs remainder"
              << (node_owner_fee_ppm > 0 ? "; owner+donation consolidated (single key)" : "");
+    // The donation field of every share this node mints (--bip110-sharechain).
+    const uint16_t share_donation = core::donation_percent_to_u16(give_author_pct);
+    if (sharechain_enabled)
+        LOG_INFO << "[EMB-BIP110] share donation: " << share_donation << "/65535 (--give-author "
+                 << give_author_pct << "%)";
 
     // ── M3 SHARECHAIN MINT (behind --bip110-sharechain; DEFAULT OFF) ─────────
     // With the flag OFF this block is skipped ENTIRELY: no bip110::pool::Node is
@@ -546,7 +552,8 @@ int run_embedded(bool coin_p2p_discover,
     // server, and ioc.run() (the lambda captures the raw node pointer; the
     // io_context drives its peers). WIRE-GENESIS FREEZE: params live in
     // params.hpp / config_pool.hpp (9337 / 8640 / SPREAD 3 / proto 3600 /
-    // donation u16 66) — DO NOT change them here and DO NOT default the flag ON;
+    // donation u16 66 by default) — DO NOT change them here and DO NOT default the flag ON;
+    // the donation is a field of each share, set by --give-author (share_donation);
     // the operator performs the explicit params-freeze checkpoint before enabling
     // it in production.
     std::unique_ptr<bip110::pool::Config> sharechain_cfg;
@@ -702,7 +709,7 @@ int run_embedded(bool coin_p2p_discover,
         bip110::stratum::arm_stale_settle(std::make_shared<boost::asio::steady_timer>(ioc),
                                           stale_ledger, node_raw);
         work_source->set_create_share_fn(
-            [node_raw, stale_ledger, ws = work_source.get()](const std::vector<unsigned char>& full_coinbase,
+            [node_raw, stale_ledger, share_donation, ws = work_source.get()](const std::vector<unsigned char>& full_coinbase,
                        const std::vector<unsigned char>& header_164b,
                        const core::stratum::JobSnapshot&  job,
                        const std::vector<unsigned char>& payout_script) -> uint256
@@ -712,7 +719,8 @@ int run_embedded(bool coin_p2p_discover,
                 const bool solve_doa = bip110::pool::stale::prevhash_changed(
                     job.gbt_prevhash, ws->get_current_gbt_prevhash());
                 return bip110::stratum::mint_submitted_share(node_raw, full_coinbase, header_164b,
-                                                             job, payout_script, stale_ledger.get(),
+                                                             job, payout_script, share_donation,
+                                                             stale_ledger.get(),
                                                              solve_doa);
             });
 
@@ -780,7 +788,7 @@ int run_embedded(bool coin_p2p_discover,
         //
         // Near-verbatim port of main_btc.cpp:1869-2125 with the bip110 v36 deltas:
         //   • share_version = desired_version = 36 (no AutoRatchet — v36 always)
-        //   • donation u16 = 66 (WIRE-GENESIS freeze, 0.1%; NOT btc's 50)
+        //   • donation u16 = share_donation (--give-author; default 66 = 0.1%)
         //   • no merged mining (merged_addresses / merged_coinbase_info empty)
         //   • segwit_data = a REAL SegwitData with the coinbase-only witness merkle
         //     root ZERO (merkle([0]), python v36 data.py:1090) — NOT the 0xff None-
@@ -793,14 +801,15 @@ int run_embedded(bool coin_p2p_discover,
         //     matching create_local_share's ordering (share_check.hpp:2256-2269) so
         //     the (bits,max_bits) the ref commits equal what peers derive.
         work_source->set_ref_hash_fn(
-            [node_raw, stale_ledger](const uint256& prev_share_hash,
+            [node_raw, stale_ledger, share_donation](const uint256& prev_share_hash,
                        const std::vector<unsigned char>& scriptSig,
                        const std::vector<unsigned char>& payout_script,
                        uint64_t subsidy, uint32_t block_bits, uint32_t timestamp)
             -> core::stratum::RefHashResult
             {
                 return bip110::stratum::job_ref_hash(node_raw, prev_share_hash, scriptSig, payout_script,
-                                                     subsidy, block_bits, timestamp, stale_ledger.get());
+                                                     subsidy, block_bits, timestamp, share_donation,
+                                                     stale_ledger.get());
             });
 
         LOG_INFO << "[EMB-BIP110] M3 PR-C ref-commitment wired (best_share + ref_hash;"
@@ -1945,17 +1954,17 @@ int run_embedded(bool coin_p2p_discover,
         web_server->set_dashboard_dir(dashboard_dir);
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
         // Fees for the Node fee card and local_stats.author_fee_percent.
-        // With --bip110-sharechain the shares carry the donation 66 whatever
-        // --give-author says (sharechain_wiring.hpp, WIRE-GENESIS freeze);
-        // the node fee is --fee. Without it no share is minted, and the
-        // donation script is the --node-owner-address (above): --give-author
-        // is paid to the node owner, in one output with --fee
-        // (work_source.cpp build_connection_coinbase). The author gets
-        // nothing there, and the node owner gets --fee plus --give-author.
-        // With no --node-owner-address there is no owner output (no owner
-        // script, no donation script): nobody is paid a node fee.
+        // With --bip110-sharechain the shares carry --give-author
+        // (share_donation, sharechain_wiring.hpp) and the node fee is --fee.
+        // Without it no share is minted, and the donation script is the
+        // --node-owner-address (above): --give-author is paid to the node
+        // owner, in one output with --fee (work_source.cpp
+        // build_connection_coinbase). The author gets nothing there, and the
+        // node owner gets --fee plus --give-author. With no
+        // --node-owner-address there is no owner output (no owner script, no
+        // donation script): nobody is paid a node fee.
         mi->set_pool_fee_percent(sharechain_enabled ? node_owner_fee_pct : (donation_address.empty() ? 0.0 : node_owner_fee_pct + give_author_pct));
-        mi->set_author_fee_percent(sharechain_enabled ? 66 * 100.0 / 65535.0 : 0.0);
+        mi->set_author_fee_percent(sharechain_enabled ? share_donation * 100.0 / 65535.0 : 0.0);
 
         // Node topology card: embedded SPV follower state + the old StatusHttp
         // fork fields (blake2b_height / on_blake2b_chain) find their honest new

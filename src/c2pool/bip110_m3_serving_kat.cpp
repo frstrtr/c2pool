@@ -39,6 +39,7 @@
 #include <impl/bip110/coin/utxo_reorg.hpp>
 #include <impl/bip110/stratum/serve_xcheck.hpp>
 #include <impl/bip110/stratum/work_source.hpp>
+#include <core/author_fee.hpp>                  // (18) donation_percent_to_u16
 #include <core/filesystem.hpp>                  // (18) the node's data dir
 #include <impl/bip110/stratum/sharechain_wiring.hpp>   // (18) mint_submitted_share, job_ref_hash
 #include <impl/bip110/coin/header_chain.hpp>
@@ -81,6 +82,7 @@
 
 #include <unistd.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -806,9 +808,12 @@ void round_segment_seams(bip110::pool::Node* node_raw, const uint256& minted,
     if (rio_thread.joinable()) rio_thread.join();
 }
 
-void genesis_mint()
+// `donation`: the node's --give-author as the share's u16 (the two seams get the
+// same value from main_bip110). `rounds`: also run the round-segment seams (18r).
+void genesis_mint(uint16_t donation, bool rounds)
 {
-    std::printf("(18) a stratum submit on an empty share chain mints the genesis share\n");
+    std::printf("(18) a stratum submit on an empty share chain mints the genesis share (donation %u)\n",
+                static_cast<unsigned>(donation));
     using bip110::pool::PoolConfig;
     uint256 easy;
     easy.SetHex("7fffff0000000000000000000000000000000000000000000000000000000000");
@@ -843,7 +848,7 @@ void genesis_mint()
     auto mined_ref = std::make_shared<core::stratum::RefHashResult>();
     auto mined_hdr = std::make_shared<std::vector<unsigned char>>();   // (18r) its 164-byte header
     ws->set_create_share_fn(
-        [node_raw, mined_cb, mined_ref, mined_hdr](const std::vector<unsigned char>& full_coinbase,
+        [node_raw, donation, mined_cb, mined_ref, mined_hdr](const std::vector<unsigned char>& full_coinbase,
                              const std::vector<unsigned char>& header_164b,
                              const core::stratum::JobSnapshot&  job,
                              const std::vector<unsigned char>& payout_script) -> uint256
@@ -852,7 +857,7 @@ void genesis_mint()
             *mined_ref = job.frozen_ref;
             *mined_hdr = header_164b;
             return bip110::stratum::mint_submitted_share(node_raw, full_coinbase, header_164b,
-                                                         job, payout_script);
+                                                         job, payout_script, donation);
         });
     ws->set_best_share_hash_fn([node_raw]() -> uint256 {
         if (!node_raw) return uint256::ZERO;
@@ -872,14 +877,14 @@ void genesis_mint()
             }
         });
     ws->set_ref_hash_fn(
-        [node_raw](const uint256& prev_share_hash,
+        [node_raw, donation](const uint256& prev_share_hash,
                    const std::vector<unsigned char>& scriptSig,
                    const std::vector<unsigned char>& payout_script,
                    uint64_t subsidy, uint32_t block_bits, uint32_t timestamp)
         -> core::stratum::RefHashResult
         {
             return bip110::stratum::job_ref_hash(node_raw, prev_share_hash, scriptSig, payout_script,
-                                                 subsidy, block_bits, timestamp);
+                                                 subsidy, block_bits, timestamp, donation);
         });
 
     const std::vector<uint8_t> payout_h(20, 0x5a);
@@ -952,6 +957,24 @@ void genesis_mint()
                 bool pays = s->m_pubkey_type == 1;
                 for (size_t k = 0; k < 20; ++k) pays = pays && s->m_pubkey_hash.data()[k] == 0x5a;
                 expect("[18] it pays the miner's P2WPKH", pays);
+                expect("[18d] it carries the node's donation", s->m_donation == donation);
+                // The next job's payouts: the share's weight splits into the
+                // miner's and the donation script's by the share's own field.
+                {
+                    const uint64_t subsidy = 5000000000ULL;
+                    const auto ds = PoolConfig::get_donation_script(36);
+                    const auto pay = tk.get_expected_payouts(
+                        minted, chain::bits_to_target(0x207fffff), subsidy, ds);
+                    double total = 0.0;
+                    for (const auto& [script, amount] : pay) { (void)script; total += amount; }
+                    const auto it = pay.find(ds);
+                    const double got = it == pay.end() ? 0.0 : it->second;
+                    const double want = static_cast<double>(subsidy) * donation / 65535.0;
+                    std::printf("      donation output on the next job: %.0f of %.0f (%.0f by the field)\n",
+                                got, total, want);
+                    expect("[18d] the next job pays the donation script that share of the subsidy",
+                           std::fabs(got - want) <= 2.0 && total == static_cast<double>(subsidy));
+                }
                 // A peer's reconstruction of the generation tx equals, byte for
                 // byte, the coinbase the miner's job carried.
                 std::vector<unsigned char> peer_cb;
@@ -986,7 +1009,7 @@ void genesis_mint()
         });
     }
 
-    if (!minted.IsNull())
+    if (rounds && !minted.IsNull())
         round_segment_seams(node_raw, minted, *mined_hdr, tmp);
 
     std::promise<void> done;
@@ -2061,7 +2084,11 @@ int main() {
     ec::empty_chain_work();
 
     // ── (18) a stratum submit mints the genesis share (production seams) ─────
-    mint::genesis_mint();
+    // With the default donation (0.1% -> 66), then with --give-author 0.5 (328).
+    expect("(18) --give-author 0.1 is 66, 0.5 is 328", core::donation_percent_to_u16(0.1) == 66
+                                                         && core::donation_percent_to_u16(0.5) == 328);
+    mint::genesis_mint(core::donation_percent_to_u16(0.1), /*rounds=*/true);
+    mint::genesis_mint(core::donation_percent_to_u16(0.5), /*rounds=*/false);
 
     // ── (19) sharechain jobs wait for the login; a share carries its job's payout
     pa::jobs_wait_for_login();
