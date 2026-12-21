@@ -36,6 +36,7 @@
 #include <cstdint>
 #include <ctime>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -2215,4 +2216,87 @@ TEST(DashHeaderChainCoalescedTip, AnchoredStoreCatchUpAndFlipAboveTheAnchor) {
     EXPECT_EQ(events[1].old_tip.GetHex(), n.hash[K].GetHex());
     EXPECT_EQ(events[1].new_height, K + 1);
     EXPECT_TRUE(events[1].was_reorg) << "[sibling, extend] above the anchor";
+}
+
+// ─── height index after a tip move ─────────────────────────────────────────
+
+namespace {
+
+// The height index as a rebuild from scratch gives it: the tip's chain down
+// to the first header whose parent is not held, and no height above the tip.
+// Checked at every height up to `top`.
+void expect_index_is_the_tip_chain(const HeaderChain& hc, uint32_t top, const std::string& step)
+{
+    std::map<uint32_t, uint256> want;
+    for (auto e = hc.tip(); e; e = hc.get_header(e->prev_hash)) {
+        want[e->height] = e->hash;
+        if (e->prev_hash.IsNull()) break;
+    }
+    ASSERT_FALSE(want.empty()) << step;
+    for (uint32_t h = 0; h <= top; ++h) {
+        const auto got = hc.get_header_by_height(h);
+        const auto w = want.find(h);
+        if (w == want.end()) {
+            EXPECT_FALSE(got.has_value()) << step << ": h=" << h << " is not on the tip's chain";
+        } else {
+            ASSERT_TRUE(got.has_value()) << step << ": h=" << h << " missing";
+            EXPECT_EQ(got->hash, w->second) << step << ": h=" << h;
+        }
+    }
+}
+
+}  // namespace
+
+// After every tip move (one-block extensions, a switch to a branch that
+// forks 5 below the tip, one that forks 23 below it, a ChainLock that moves
+// the tip 10 heights down, extensions after it), the height index is exactly
+// the new tip's chain.
+TEST(DashHeaderChain, HeightIndexIsTheTipsChainAfterEveryTipMove)
+{
+    auto mc = build_mined_chain(30, /*tip_time=*/kTestClock);
+    HeaderChain& hc = *mc.hc;
+    const uint32_t bits = mc.params.pow_limit.GetCompact();
+    constexpr uint32_t kTop = 45;
+    std::map<uint256, uint32_t> time_of;
+    for (uint32_t h = 1; h < mc.hashes.size(); ++h)
+        time_of[mc.hashes[h]] = hc.get_header(mc.hashes[h])->header.m_timestamp;
+    time_of[mc.hashes[0]] = mc.tip_time - 30 * 150;
+    expect_index_is_the_tip_chain(hc, kTop, "start");
+
+    // A branch of `len` headers on `parent`; every header is checked.
+    auto branch = [&](uint256 parent, uint32_t len, const std::string& name) {
+        std::vector<uint256> out;
+        for (uint32_t i = 0; i < len; ++i) {
+            const uint32_t t = time_of[parent] + 151;   // +1 s: not the main header
+            const auto h = mine_header(parent, t, bits, mc.params.pow_limit);
+            EXPECT_TRUE(hc.add_header(h)) << name << " #" << i;
+            parent = x11_hash(h);
+            time_of[parent] = t;
+            out.push_back(parent);
+            expect_index_is_the_tip_chain(hc, kTop, name + " #" + std::to_string(i));
+        }
+        return out;
+    };
+
+    // Branch A on height 25: equal work at 30, takes the tip at 31 (it forks
+    // 5 below the tip), then two extensions.
+    const auto a = branch(mc.hashes[25], 8, "A");
+    ASSERT_EQ(hc.tip()->hash, a.back());
+    ASSERT_EQ(hc.height(), 33u);
+
+    // Branch B on height 10: takes the tip at 34 (it forks 23 below the
+    // tip), up to 40.
+    const auto b = branch(mc.hashes[10], 30, "B");
+    ASSERT_EQ(hc.tip()->hash, b.back());
+    ASSERT_EQ(hc.height(), 40u);
+
+    // A ChainLock on the first chain's header at 30: the tip moves down to it.
+    ASSERT_TRUE(hc.apply_verified_chainlock(30, mc.hashes[30]));
+    ASSERT_EQ(hc.tip()->hash, mc.hashes[30]);
+    expect_index_is_the_tip_chain(hc, kTop, "ChainLock at 30");
+
+    // Extensions on the locked chain.
+    const auto c = branch(mc.hashes[30], 3, "C");
+    ASSERT_EQ(hc.tip()->hash, c.back());
+    ASSERT_EQ(hc.height(), 33u);
 }
