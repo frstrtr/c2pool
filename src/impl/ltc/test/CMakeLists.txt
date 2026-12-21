@@ -765,6 +765,7 @@ if (BUILD_TESTING AND GTest_FOUND)
         mempool_memory_bounds_test.cpp
         mempool_final_tx_test.cpp
         mempool_mweb_admission_test.cpp
+        mempool_mweb_entries_test.cpp
         mempool_relay_quorum_test.cpp
         mempool_script_verify_test.cpp
         relay_peer_wiring_test.cpp
@@ -1049,6 +1050,89 @@ if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT)
     gtest_add_tests(TARGET ltc_mweb_state_kat
                     SOURCES mweb_state_kat_test.cpp mweb_state_server_test.cpp mweb_tx_kat_test.cpp
                             mweb_tx_server_test.cpp mweb_core_tests_test.cpp)
+endif()
+
+# mempool_mweb_reference_test.cpp (share_test): the LTC pool against
+# Litecoin Core's own, CTxMemPool of v0.21.5.8 (txmempool.cpp, unmodified),
+# with the same txs, made by libmw's test framework, and the same blocks.
+# The Litecoin side (mweb_pool_ref/) is one object made as the libmw object
+# is (../mweb_native/CMakeLists.txt): hidden visibility, one relocatable
+# object, and only the functions in pool_ref.symbols global, so that
+# Litecoin's names (uint256, CTransaction...) never meet c2pool's.
+if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT AND TARGET share_test)
+    set(_ltc_src ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/litecoin/src)
+    set(_mwn_dir ${CMAKE_CURRENT_SOURCE_DIR}/../mweb_native)
+    add_library(ltc_mweb_pool_ref_units OBJECT EXCLUDE_FROM_ALL
+        mweb_pool_ref/pool_ref.cpp
+        ${_ltc_src}/txmempool.cpp
+        ${_ltc_src}/libmw/test/framework/src/TxBuilder.cpp
+        ${_ltc_src}/libmw/test/framework/src/models/Tx.cpp)
+    set_target_properties(ltc_mweb_pool_ref_units PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        POSITION_INDEPENDENT_CODE ON
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON)
+    # Litecoin's headers, never c2pool's: many have the same names.
+    set_property(TARGET ltc_mweb_pool_ref_units PROPERTY INCLUDE_DIRECTORIES
+        ${_ltc_src}/libmw/test/framework/include
+        $<TARGET_PROPERTY:ltc_mweb_native_units,INCLUDE_DIRECTORIES>)
+    if(TARGET Boost::headers)
+        target_link_libraries(ltc_mweb_pool_ref_units PRIVATE Boost::headers)
+    endif()
+    ltc_mweb_check_drop_forced_include(ltc_mweb_pool_ref_units)
+    target_compile_definitions(ltc_mweb_pool_ref_units PRIVATE HAVE_CONFIG_H FMT_HEADER_ONLY)
+    # As for the libmw object (../mweb_native/CMakeLists.txt).
+    target_compile_options(ltc_mweb_pool_ref_units PRIVATE
+        -w
+        -UNDEBUG
+        -fno-sanitize=bool
+        -fno-gnu-unique
+        -include ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/secp256k1-zkp/c2pool_zkp_prefix.h)
+
+    # G4: the libmw object's list and mweb_pool_ref/undefined.allow, joined.
+    file(READ ${_mwn_dir}/undefined.allow _pr_allow)
+    file(READ ${CMAKE_CURRENT_SOURCE_DIR}/mweb_pool_ref/undefined.allow _pr_allow_more)
+    set(_pr_allow_file ${CMAKE_CURRENT_BINARY_DIR}/ltc_mweb_pool_ref_undefined.allow)
+    file(CONFIGURE OUTPUT ${_pr_allow_file} CONTENT "${_pr_allow}${_pr_allow_more}" @ONLY)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        ${_mwn_dir}/undefined.allow ${CMAKE_CURRENT_SOURCE_DIR}/mweb_pool_ref/undefined.allow)
+
+    set(_pr_merged ${CMAKE_CURRENT_BINARY_DIR}/ltc_mweb_pool_ref_merged.o)
+    set(_pr_local ${CMAKE_CURRENT_BINARY_DIR}/ltc_mweb_pool_ref_local.o)
+    set(_pr_object ${CMAKE_CURRENT_BINARY_DIR}/ltc_mweb_pool_ref.o)
+    add_custom_command(
+        OUTPUT ${_pr_object}
+        COMMAND ${CMAKE_LINKER} -r --force-group-allocation -o ${_pr_merged}
+                $<TARGET_OBJECTS:ltc_mweb_pool_ref_units>
+                $<TARGET_OBJECTS:ltc_mweb_native_units>
+        COMMAND ${CMAKE_OBJCOPY} --localize-hidden
+                --keep-global-symbols=${CMAKE_CURRENT_SOURCE_DIR}/mweb_pool_ref/pool_ref.symbols
+                ${_pr_merged} ${_pr_local}
+        COMMAND ${CMAKE_COMMAND}
+                -DNM=${CMAKE_NM}
+                -DMERGED=${_pr_merged}
+                -DOBJ=${_pr_local}
+                -DFACADE=${CMAKE_CURRENT_SOURCE_DIR}/mweb_pool_ref/pool_ref.symbols
+                -DUNDEFINED_ALLOW=${_pr_allow_file}
+                -P ${_mwn_dir}/check_symbols.cmake
+        COMMAND ${CMAKE_COMMAND} -E copy ${_pr_local} ${_pr_object}
+        DEPENDS ltc_mweb_pool_ref_units ltc_mweb_native_units
+                $<TARGET_OBJECTS:ltc_mweb_pool_ref_units>
+                $<TARGET_OBJECTS:ltc_mweb_native_units>
+                ${CMAKE_CURRENT_SOURCE_DIR}/mweb_pool_ref/pool_ref.symbols
+                ${_pr_allow_file}
+                ${_mwn_dir}/check_symbols.cmake
+        COMMENT "mweb_pool_ref: one object, pool_ref.symbols only (G1, G2, G4)"
+        COMMAND_EXPAND_LISTS
+        VERBATIM)
+    set_source_files_properties(${_pr_object} PROPERTIES
+        EXTERNAL_OBJECT TRUE
+        GENERATED TRUE)
+    target_sources(share_test PRIVATE mempool_mweb_reference_test.cpp ${_pr_object})
+    target_link_libraries(share_test PRIVATE ltc_secp256k1_zkp)
+    gtest_add_tests(TARGET share_test SOURCES mempool_mweb_reference_test.cpp)
 endif()
 
 # ─────────────────────────────────────────────────────────────────────────────
