@@ -55,6 +55,8 @@
 # Slice S3b-2 KAT (pathb_miner_tx.hpp, pathb_coinbase_split.hpp; unwired):
 #   v37_xmr_pathb_miner_tx_kat       mainnet blocks 3755897 / 3755902 / 3774472 byte for byte;
 #                                    canonical miner tx self-golden; KeyCache; #12 outcomes
+#   v37_xmr_wallet_side_kat          the miner's wallet (gen_wallet_side.py) finds and spends
+#                                    every output of build_miner_tx_hf16; login texts
 #
 # Slice S4 (the ratchet activation module; pathb_ratchet_activation.hpp,
 # pathb_lane_rules.hpp, pathb_hello.hpp; unwired) KATs:
@@ -97,6 +99,7 @@
 # tools/ci/check_test_target_allowlist.py, so every target below is listed by
 # hand in BOTH `--target` lists of .github/workflows/build.yml.
 # gen_pathb_golden.py regenerates the side_data_v3 and ratchet-state golden vectors.
+# gen_wallet_side.py regenerates v37_xmr_wallet_side_cases.hpp.
 # ─────────────────────────────────────────────────────────────────────────────
 
 if (BUILD_TESTING)
@@ -143,6 +146,7 @@ if (BUILD_TESTING)
             v37_xmr_pathb_coinbase_kat
             v37_xmr_pathb_e2e_kat
             v37_xmr_pathb_miner_tx_kat
+            v37_xmr_wallet_side_kat
             v37_xmr_epoch_kat
             xmr_epoch_tally_kat
             v37_xmr_ballot_kat
