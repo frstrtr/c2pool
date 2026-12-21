@@ -2256,13 +2256,17 @@ private:
     /// (`refused_peer` set) and the SmlResyncWatchdog timeout re-ask
     /// (`refused_peer` null). The base comes from the plan, never from the
     /// held block directly. Returns the kind of the plan; Skip means nothing
-    /// was sent.
-    TipAskPlan::Kind send_tip_reask(const uint256& target, const std::string* refused_peer) {
+    /// was sent. `strike_carrier` false (the first empty-list repeats) sends
+    /// the re-ask without striking the carrier asked last.
+    TipAskPlan::Kind send_tip_reask(const uint256& target, const std::string* refused_peer,
+                                    bool strike_carrier = true) {
         const TipAskPlan plan = take_tip_ask(
             refused_peer ? TipAskPath::RefusalReask : TipAskPath::TimeoutReask, target);
         if (plan.kind == TipAskPlan::Kind::Skip) return plan.kind;
         if (refused_peer && m_on_tip_refusal_reask)
             m_on_tip_refusal_reask(plan.base, target, *refused_peer);
+        else if (!strike_carrier && m_on_sml_rerequest_no_strike)
+            m_on_sml_rerequest_no_strike(plan.base, target);
         else if (m_on_sml_rerequest)
             m_on_sml_rerequest(plan.base, target);
         return plan.kind;
@@ -2425,6 +2429,17 @@ public:
         m_chainlock_verify = std::move(fn);
     }
 
+    /// Where a ChainLock goes once the verifier has accepted its signature,
+    /// besides the bestCL* adoption below (main_dash: HeaderChain::
+    /// apply_verified_chainlock, which keeps the header tip on the locked
+    /// block's chain). Called last in on_new_chainlock, and only for a
+    /// verified lock; no verifier, or a failed check, calls nothing. Unset:
+    /// nothing.
+    using VerifiedChainLockFn = std::function<void(int32_t height, const uint256& block_hash)>;
+    void set_on_verified_chainlock(VerifiedChainLockFn fn) {
+        m_on_verified_chainlock = std::move(fn);
+    }
+
     /// ChainLock reception: adopt the freshly-observed ChainLock as the best CL
     /// for the CCbTx bestCL* fields. The clsig message carries {height,
     /// block_hash, 96-byte recovered threshold sig}. Only advances forward.
@@ -2481,6 +2496,9 @@ public:
         // A fresher bestCL* changes the next template's committed CCbTx —
         // re-issue work so the served template carries the new ChainLock.
         if (adopt) notify_state_dirty();
+        // Last: the header chain may move its tip to the locked block, and
+        // the tip-changed callback re-enters this maintainer.
+        if (m_on_verified_chainlock) m_on_verified_chainlock(height, block_hash);
     }
 
     /// Verifier seam for isdlock adoption (G4 conflict-tx-lock feed):
@@ -4107,6 +4125,22 @@ public:
         m_on_sml_rerequest = std::move(fn);
     }
 
+    /// The same re-ask without striking the carrier asked last: the first
+    /// repeats of a full list ask for an empty list (reask_empty_list, attempts
+    /// below kEmptyListStrikeFromAttempt). main_dash points this at
+    /// CoinClient::send_getmnlistd_reask_no_strike. Unset: those repeats go to
+    /// m_on_sml_rerequest.
+    void set_on_sml_rerequest_no_strike(
+        std::function<void(const uint256& base, const uint256& target)> fn) {
+        m_on_sml_rerequest_no_strike = std::move(fn);
+    }
+
+    /// The empty-list repeat strikes the carrier asked last from this attempt
+    /// on (about 28 s without a list: 4 + 8 + 16 s). Every start begins with
+    /// an empty list and a full list can take more than 4 s to arrive, so the
+    /// first two repeats only ask another carrier.
+    static constexpr uint32_t kEmptyListStrikeFromAttempt = 3;
+
     /// Wall-clock tick (main_dash calls it once a second on the io thread).
     ///
     /// The SML re-request (m_sml_resync, min_quiet 4 s) and the 30 s
@@ -4126,7 +4160,38 @@ public:
     /// reissue_on_superblock_verdict_change).
     void on_clock_tick() {
         check_tip_body_overdue();
+        reask_empty_list();
         reissue_on_superblock_verdict_change();
+    }
+
+    /// An empty list (cold, or wiped when the header tip switched branches)
+    /// while the header tip is known: the full list ask (ZERO base) is
+    /// repeated by m_sml_resync (observe_empty), min_quiet (4 s) after the
+    /// first sighting, then with the same back-off and clamp. Each repeat
+    /// goes through send_tip_reask to main_dash's re-ask, which sends it to
+    /// a carrier not yet asked for that block (CoinClient::
+    /// next_stateful_peer_not_asked). Repeats below
+    /// kEmptyListStrikeFromAttempt do not strike the carrier asked last; from
+    /// that attempt on each repeat strikes it, as the timeout re-ask does.
+    /// The full list ask
+    /// hold in take_tip_ask applies only while a list is held, so it does not
+    /// hold this ask back. The serve-tip state does not gate it: an empty
+    /// list does not hold the serve tip pending (the ZERO carve-out in
+    /// maybe_promote_pending_tip), so check_tip_body_overdue does not cover
+    /// it. Runs on the 1 s clock tick only.
+    void reask_empty_list() {
+        if (!m_on_sml_rerequest || !m_have_hdr_tip || m_hdr_prev_hash.IsNull()) return;
+        if (!effective_held().hash.IsNull()) return;   // effective_held() site 11
+        auto req = m_sml_resync.observe_empty(m_hdr_prev_hash, m_now_fn());
+        if (!req) return;
+        const bool strike = req->attempt >= kEmptyListStrikeFromAttempt;
+        if (send_tip_reask(req->target, nullptr, strike) != TipAskPlan::Kind::Skip)
+            LOG_WARNING << "[EMB-DASH] masternode list empty at header tip h="
+                        << m_hdr_prev_height << " ..."
+                        << discriminating_hash_tail(m_hdr_prev_hash)
+                        << " -> asking another peer for the full list (attempt "
+                        << req->attempt << (strike ? ", the carrier asked last is struck" : "")
+                        << ")";
     }
 
     /// Wire the credit-pool PERSISTENCE sink (main_dash points this at
@@ -5862,6 +5927,8 @@ private:
     MnGapRepairFn m_mn_gap_repair;           // diff-store gap repair (mn_gap_repair.hpp); unset = historical fail-closed
     std::function<void()> m_on_full_resync;  // H-1 heal -> reset sml_base + full re-sync
     std::function<void(const uint256&, const uint256&)> m_on_sml_rerequest;  // SML-behind-tip -> bounded getmnlistd(base,target)
+    std::function<void(const uint256&, const uint256&)> m_on_sml_rerequest_no_strike;  // first empty-list repeats: re-ask, no strike
+    VerifiedChainLockFn m_on_verified_chainlock;  // verified ChainLock -> header chain (apply_verified_chainlock)
     // #1153 policy: bounds the getmnlistd re-request to at most a few attempts
     // per stuck (tip, sml) pair. min_quiet 4 s « the 30 s doomed-tip demote, so
     // it fires INSIDE the silent window the conjunct would otherwise open.

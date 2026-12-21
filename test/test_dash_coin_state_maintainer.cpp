@@ -1491,6 +1491,84 @@ TEST(DashCoinStateMaintainer, OnNewChainlockRejectedWhenVerifierSaysNo) {
     EXPECT_EQ(dirty, 1);
 }
 
+// A ChainLock reaches the header chain (main_dash: HeaderChain::
+// apply_verified_chainlock, which may move the tip to the locked block) only
+// once the verifier accepted it: no verifier, or a failed check, moves no tip.
+TEST(DashCoinStateMaintainer, OnlyAVerifiedChainlockReachesTheHeaderChain) {
+    NodeCoinState st;
+    CoinStateMaintainer m(st);
+    std::vector<std::pair<int32_t, uint256>> sunk;
+    m.set_on_verified_chainlock(
+        [&sunk](int32_t h, const uint256& bh) { sunk.emplace_back(h, bh); });
+    const uint256 locked = raw256(0x5C);
+    std::array<uint8_t, 96> sig{}; sig[0] = 0x11;
+
+    m.on_new_chainlock(1500000, locked, sig);
+    EXPECT_TRUE(sunk.empty()) << "no verifier: the tip does not move";
+
+    bool accept = false;
+    int calls = 0;
+    m.set_chainlock_verify_fn(
+        [&accept, &calls](int32_t, const uint256&, const std::array<uint8_t, 96>&) {
+            ++calls;
+            return accept;
+        });
+    m.on_new_chainlock(1500000, locked, sig);
+    EXPECT_EQ(calls, 1);
+    EXPECT_TRUE(sunk.empty()) << "a bad signature: the tip does not move";
+
+    accept = true;
+    m.on_new_chainlock(1500000, locked, sig);
+    ASSERT_EQ(sunk.size(), 1u);
+    EXPECT_EQ(sunk[0].first, 1500000);
+    EXPECT_EQ(sunk[0].second, locked);
+
+    // A lock below the one verified is not checked again and goes nowhere.
+    m.on_new_chainlock(1499999, raw256(0x5D), sig);
+    EXPECT_EQ(calls, 2);
+    EXPECT_EQ(sunk.size(), 1u);
+}
+
+// main_dash hands a verified ChainLock to the header chain. Comments are
+// stripped.
+TEST(DashCoinStateMaintainer, MainDashHandsAVerifiedChainlockToTheHeaderChain) {
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream buf;
+    buf << in.rdbuf();
+    std::string code;
+    std::istringstream lines(buf.str());
+    for (std::string line; std::getline(lines, line);) {
+        const auto c = line.find("//");
+        code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    const auto sink = code.find("maintainer->set_on_verified_chainlock(");
+    ASSERT_NE(sink, std::string::npos) << "the verified ChainLock is not wired";
+    const auto apply = code.find("hc->apply_verified_chainlock(", sink);
+    ASSERT_NE(apply, std::string::npos) << "the sink does not reach the header chain";
+    EXPECT_LT(apply - sink, 400u) << "the sink's own body applies it";
+}
+
+// main_dash sends the first repeats of an empty-list ask through the re-ask
+// that strikes nobody (CoinClient::send_getmnlistd_reask_no_strike).
+TEST(DashCoinStateMaintainer, MainDashSendsTheFirstEmptyListRepeatsWithoutAStrike) {
+    std::ifstream in(DASH_MAIN_SRC);
+    ASSERT_TRUE(in.good()) << "cannot open " << DASH_MAIN_SRC;
+    std::stringstream buf;
+    buf << in.rdbuf();
+    std::string code;
+    std::istringstream lines(buf.str());
+    for (std::string line; std::getline(lines, line);) {
+        const auto c = line.find("//");
+        code += (c == std::string::npos ? line : line.substr(0, c)) + "\n";
+    }
+    const auto hook = code.find("maintainer->set_on_sml_rerequest_no_strike(");
+    ASSERT_NE(hook, std::string::npos) << "the no-strike re-ask is not wired";
+    const auto send = code.find("cp->send_getmnlistd_reask_no_strike(", hook);
+    ASSERT_NE(send, std::string::npos) << "the hook does not reach the no-strike re-ask";
+    EXPECT_LT(send - hook, 300u) << "the hook's own body sends it";
+}
+
 // H-1 (PR #780): a malformed quorum tail must NOT be papered over. It heals like
 // a quorum-axis reorg (wipe + force full re-sync); a later clean INCREMENTAL diff
 // is REJECTED by base-continuity (state stays wiped) — only a full snapshot
