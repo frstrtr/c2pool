@@ -1323,9 +1323,11 @@ public:
     /// --embedded-fold-checkscripts (which itself requires --embedded-fold-live).
     /// Unset (default) => the selector runs no script check and template
     /// selection is byte-identical to master.
-    void set_script_check(dash::coin::Mempool::ScriptCheckFn fn)
+    /// `all_inputs` is the same check in one call per tx (Mempool::TxScriptCheckFn).
+    void set_script_check(dash::coin::Mempool::ScriptCheckFn fn,
+                          dash::coin::Mempool::TxScriptCheckFn all_inputs = {})
     {
-        m_mempool.set_script_check(std::move(fn));
+        m_mempool.set_script_check(std::move(fn), std::move(all_inputs));
     }
 
     /// Superblock-height guard. On a Dash superblock height the coinbase MUST

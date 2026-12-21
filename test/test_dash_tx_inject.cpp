@@ -1906,10 +1906,12 @@ TEST(DashTxInject, ScriptFlagsPerServedHeightAreDashds)
         ++calls;
         return true;
     };
-    Mempool mp; mp.set_utxo(&utxo);
-    mp.set_script_check(spy);
-    ASSERT_TRUE(mp.add_tx(make_signed_spend(k, prev, 90'000)));
+    const auto tx = make_signed_spend(k, prev, 90'000);
     auto flags_at = [&](uint32_t next_height) {
+        // A fresh pool per height: an entry keeps its verdict per flag set.
+        Mempool mp; mp.set_utxo(&utxo);
+        mp.set_script_check(spy);
+        EXPECT_TRUE(mp.add_tx(tx));
         seen = 0xffffffffu;
         calls = 0;
         auto [selected, fees] = mp.get_sorted_txs_with_fees(1u << 20, false, next_height, 0);
