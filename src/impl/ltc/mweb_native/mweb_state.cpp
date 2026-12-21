@@ -33,7 +33,6 @@ namespace {
 
 // Keys of this file. libmw's tables start with 'U' (outputs), 'O' (leaves)
 // and 'M' (file numbers).
-const char kOutputTable = 'U';
 const char* const kTipKey = "ctip";
 // libmw's row of the files in use (MMRInfoDB.cpp: the table and LATEST_INDEX).
 const char* const kLastFilesKey = "M4294967295";
@@ -252,8 +251,12 @@ private:
             r = make(on_exception, std::string(where) + "-exception", "unknown exception");
         }
         // Whatever libmw made of a failed read is worth nothing.
-        if (m_db->failed()) r = make(StateStatus::Fatal, "store-read", r.reason);
-        if (r.status == StateStatus::Fatal) m_dead = true;
+        if (m_db->not_a_row()) {
+            r = make(StateStatus::BadState, "stored-row", r.reason);
+        } else if (m_db->failed()) {
+            r = make(StateStatus::Fatal, "store-read", r.reason);
+        }
+        if (r.status == StateStatus::Fatal || m_db->failed()) m_dead = true;
         return r;
     }
 

@@ -144,6 +144,10 @@ struct NetParams {
     uint32_t extradata_feature_height = 0;   // #12 from this height
     bool has_frozen = false;                 // one frozen output id (#22)
     Hash32 frozen_id{};                      // ParseHex bytes of chainparams.cpp:63
+    // The one block whose MWEB inputs are not checked against the stored
+    // outputs' data (chainparams.cpp:109); uint256 bytes as stored.
+    bool has_grandfathered = false;
+    Hash32 grandfathered_block{};
 };
 
 // chainparams.cpp:63 "2f3a08d9…94f7" as ParseHex gives it (bytes in text
@@ -156,14 +160,22 @@ inline Hash32 litecoin_frozen_id()
              0xf4, 0xec, 0x5c, 0x81, 0x94, 0x2b, 0x82, 0xe6, 0x94, 0xf7}};
 }
 
+// chainparams.cpp:109 "d1695b5d…e622", last byte of the text first.
+inline Hash32 litecoin_grandfathered_block()
+{
+    return {{0x22, 0xe6, 0x8b, 0x00, 0x6f, 0x8f, 0xa0, 0x1f, 0x68, 0xa0, 0xe1,
+             0x44, 0x58, 0x31, 0x8b, 0xa8, 0x8b, 0x11, 0x18, 0x82, 0x76, 0x63,
+             0x97, 0x7a, 0x92, 0x86, 0x5f, 0x11, 0x5d, 0x5b, 0x69, 0xd1}};
+}
+
 inline NetParams net_mainnet(uint32_t pin)
 {
-    return NetParams{pin, 3'154'440, 3'172'640, true, litecoin_frozen_id()};
+    return NetParams{pin, 3'154'440, 3'172'640, true, litecoin_frozen_id(), true, litecoin_grandfathered_block()};
 }
-inline NetParams net_testnet4(uint32_t pin) { return NetParams{pin, 0, 0, false, {}}; }
+inline NetParams net_testnet4(uint32_t pin) { return NetParams{pin, 0, 0, false, {}, false, {}}; }
 // Litecoin regtest activates MWEB by signalling (chainparams.cpp:326-328),
 // so there is no pin.
-inline NetParams net_regtest() { return NetParams{0, 0, 0, true, litecoin_frozen_id()}; }
+inline NetParams net_regtest() { return NetParams{0, 0, 0, true, litecoin_frozen_id(), false, {}}; }
 
 struct PegIn {
     int64_t amount = 0;

@@ -36,7 +36,7 @@ LevelDbStateStore::LevelDbStateStore(leveldb::DB* db) : m_db(db) {}
 LevelDbStateStore::~LevelDbStateStore() = default;
 
 std::unique_ptr<LevelDbStateStore> LevelDbStateStore::open(const std::string& dir, std::string& error,
-                                                           leveldb::Env* env)
+                                                           leveldb::Env* env, bool* damaged)
 {
     leveldb::Options o;
     o.create_if_missing = true;
@@ -51,9 +51,18 @@ std::unique_ptr<LevelDbStateStore> LevelDbStateStore::open(const std::string& di
     const leveldb::Status s = leveldb::DB::Open(o, dir, &db);
     if (!s.ok()) {
         error = s.ToString();
+        if (damaged != nullptr) *damaged = s.IsCorruption();
         return nullptr;
     }
     return std::unique_ptr<LevelDbStateStore>(new LevelDbStateStore(db));
+}
+
+// Always false.
+bool LevelDbStateStore::failed(const leveldb::Status& s)
+{
+    m_error = s.ToString();
+    m_damaged = m_damaged || s.IsCorruption();
+    return false;
 }
 
 LevelDbStateStore::Get LevelDbStateStore::get(const std::string& key, std::vector<uint8_t>& value)
@@ -62,7 +71,7 @@ LevelDbStateStore::Get LevelDbStateStore::get(const std::string& key, std::vecto
     const leveldb::Status s = m_db->Get(read_options(), key, &bytes);
     if (s.IsNotFound()) return Get::Missing;
     if (!s.ok()) {
-        m_error = s.ToString();
+        failed(s);
         return Get::Error;
     }
     value.assign(bytes.begin(), bytes.end());
@@ -76,8 +85,7 @@ bool LevelDbStateStore::write(const std::vector<Op>& ops)
     leveldb::WriteOptions o;
     o.sync = true;
     const leveldb::Status s = m_db->Write(o, &batch);
-    if (!s.ok()) m_error = s.ToString();
-    return s.ok();
+    return s.ok() || failed(s);
 }
 
 bool LevelDbStateStore::replace_all(const std::vector<Op>& ops)
@@ -85,16 +93,12 @@ bool LevelDbStateStore::replace_all(const std::vector<Op>& ops)
     leveldb::WriteBatch batch;
     const std::unique_ptr<leveldb::Iterator> it(m_db->NewIterator(read_options()));
     for (it->SeekToFirst(); it->Valid(); it->Next()) batch.Delete(it->key());
-    if (!it->status().ok()) {
-        m_error = it->status().ToString();
-        return false;
-    }
+    if (!it->status().ok()) return failed(it->status());
     append(batch, ops);
     leveldb::WriteOptions o;
     o.sync = true;
     const leveldb::Status s = m_db->Write(o, &batch);
-    if (!s.ok()) m_error = s.ToString();
-    return s.ok();
+    return s.ok() || failed(s);
 }
 
 bool LevelDbStateStore::count(char prefix, uint64_t& n)
@@ -105,10 +109,7 @@ bool LevelDbStateStore::count(char prefix, uint64_t& n)
     n = 0;
     const leveldb::Slice start(&prefix, 1);
     for (it->Seek(start); it->Valid() && it->key().starts_with(start); it->Next()) ++n;
-    if (!it->status().ok()) {
-        m_error = it->status().ToString();
-        return false;
-    }
+    if (!it->status().ok()) return failed(it->status());
     return true;
 }
 

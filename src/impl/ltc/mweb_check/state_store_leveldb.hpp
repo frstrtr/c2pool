@@ -13,6 +13,7 @@
 
 namespace leveldb {
 class DB;
+class Status;
 class Env;
 } // namespace leveldb
 
@@ -23,9 +24,10 @@ class LevelDbStateStore final : public mweb::native::StateStore
 {
 public:
     // Opens or creates the database in `dir`. Null on a failure, with
-    // LevelDB's text in `error`. `env` is LevelDB's own when null.
+    // LevelDB's text in `error`. `env` is LevelDB's own when null. `damaged`:
+    // the files are there and wrong.
     static std::unique_ptr<LevelDbStateStore> open(const std::string& dir, std::string& error,
-                                                   leveldb::Env* env = nullptr);
+                                                   leveldb::Env* env = nullptr, bool* damaged = nullptr);
     ~LevelDbStateStore() override;
 
     Get get(const std::string& key, std::vector<uint8_t>& value) override;
@@ -36,11 +38,17 @@ public:
     // LevelDB's text for the last call that failed.
     const std::string& last_error() const noexcept { return m_error; }
 
+    // A call failed on stored bytes that are wrong.
+    bool damaged() const noexcept { return m_damaged; }
+
 private:
     explicit LevelDbStateStore(leveldb::DB* db);
 
     std::unique_ptr<leveldb::DB> m_db;
+    bool failed(const leveldb::Status& s);
+
     std::string m_error;
+    bool m_damaged = false;
 };
 
 } // namespace mweb_check

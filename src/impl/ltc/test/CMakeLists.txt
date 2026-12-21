@@ -953,7 +953,8 @@ endif()
 #   ltc_mweb_check_test_helper: a stand-in helper for each way a helper can
 #     fail; it links the production first statements and no libmw.
 #   ltc_mweb_advisor_kat: mweb_advisor_kat_test.cpp, the real helper on
-#     mainnet MWEB blocks and the test helper's kinds.
+#     mainnet MWEB blocks and the test helper's kinds;
+#     mweb_state_client_kat_test.cpp, the node's side of the state process.
 #   LtcMwebNoLibmwInNode: c2pool-ltc defines no libmw facade symbol and no
 #     zkp symbol, and needs no such library.
 if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT)
@@ -961,7 +962,7 @@ if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT)
     target_link_libraries(ltc_mweb_check_test_helper PRIVATE ltc_mweb_check_prologue)
     ltc_mweb_check_drop_forced_include(ltc_mweb_check_test_helper)
 
-    add_executable(ltc_mweb_advisor_kat mweb_advisor_kat_test.cpp)
+    add_executable(ltc_mweb_advisor_kat mweb_advisor_kat_test.cpp mweb_state_client_kat_test.cpp)
     target_link_libraries(ltc_mweb_advisor_kat PRIVATE
         GTest::gtest_main GTest::gtest
         core ltc
@@ -989,6 +990,7 @@ endif()
 #   mweb_state_kat_test.cpp: connect, undo, reorgs, flushes that end at
 #     every step, wrong stored data, refusals. --wrap: it counts the calls
 #     that reach the disk and ends a child process at each of them.
+#   mweb_state_server_test.cpp: the helper's state mode, on the helper.
 #   mweb_core_tests_test.cpp: libmw's own tests of its tree, leafset, coins
 #     view and blocks, unmodified, on the state's store (mweb_core_shim/).
 if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT)
@@ -1006,6 +1008,7 @@ if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT)
     endforeach()
     add_executable(ltc_mweb_state_kat
         mweb_state_kat_test.cpp
+        mweb_state_server_test.cpp
         mweb_power_cut_env.cpp
         mweb_core_tests_test.cpp
         ${_libmw_test_files}
@@ -1025,7 +1028,9 @@ if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT)
         $<TARGET_PROPERTY:ltc_mweb_native_units,INCLUDE_DIRECTORIES>)
     ltc_mweb_check_drop_forced_include(ltc_mweb_state_kat)
     target_compile_definitions(ltc_mweb_state_kat PRIVATE
-        HAVE_CONFIG_H FMT_HEADER_ONLY MWEB_CORE_TEST_CASES=${_libmw_test_cases})
+        HAVE_CONFIG_H FMT_HEADER_ONLY MWEB_CORE_TEST_CASES=${_libmw_test_cases}
+        MWEB_CHECK_HELPER="$<TARGET_FILE:c2pool-ltc-mweb-check>")
+    add_dependencies(ltc_mweb_state_kat c2pool-ltc-mweb-check)
     # -fno-sanitize=bool: as for the objects (../mweb_native/CMakeLists.txt).
     target_compile_options(ltc_mweb_state_kat PRIVATE
         -UNDEBUG -fno-sanitize=bool -include ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/secp256k1-zkp/c2pool_zkp_prefix.h)
@@ -1037,7 +1042,7 @@ if (BUILD_TESTING AND GTest_FOUND AND LTC_MWEB_CHECK_BUILT)
         target_link_libraries(ltc_mweb_state_kat PRIVATE Boost::headers)
     endif()
     gtest_add_tests(TARGET ltc_mweb_state_kat
-                    SOURCES mweb_state_kat_test.cpp mweb_core_tests_test.cpp)
+                    SOURCES mweb_state_kat_test.cpp mweb_state_server_test.cpp mweb_core_tests_test.cpp)
 endif()
 
 # ─────────────────────────────────────────────────────────────────────────────

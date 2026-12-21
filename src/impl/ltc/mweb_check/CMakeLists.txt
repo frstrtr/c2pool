@@ -46,8 +46,8 @@ if(LEVELDB_INCLUDE_DIRS)
 endif()
 ltc_mweb_check_drop_forced_include(ltc_mweb_state_store)
 
-add_executable(c2pool-ltc-mweb-check EXCLUDE_FROM_ALL mweb_check_main.cpp)
-target_link_libraries(c2pool-ltc-mweb-check PRIVATE ltc_mweb_check_prologue ltc_mweb_native)
+add_executable(c2pool-ltc-mweb-check EXCLUDE_FROM_ALL mweb_check_main.cpp mweb_state_server.cpp)
+target_link_libraries(c2pool-ltc-mweb-check PRIVATE ltc_mweb_check_prologue ltc_mweb_native ltc_mweb_state_store)
 ltc_mweb_check_drop_forced_include(c2pool-ltc-mweb-check)
 # Beside c2pool-ltc: the node's default helper path is the directory of
 # /proc/self/exe.

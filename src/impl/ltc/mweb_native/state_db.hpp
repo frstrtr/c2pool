@@ -6,7 +6,12 @@
 #include "mweb_state.hpp"
 
 #include <mw/interfaces/db_interface.h>
+#include <mw/mmr/MMRInfo.h>
+#include <mw/models/tx/UTXO.h>
+#include <streams.h>
+#include <version.h>
 
+#include <exception>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -16,6 +21,14 @@
 namespace ltc {
 namespace mweb {
 namespace native {
+
+// libmw's three tables (db/CoinDB.cpp, db/MMRInfoDB.cpp; mmr/PMMR.cpp and
+// CoinsViewDB.cpp for the leaves, which are written and not read here).
+constexpr char kOutputTable = 'U';
+constexpr char kLeafTable = 'O';
+constexpr char kFilesTable = 'M';
+// Every key of the state's own rows starts with this.
+constexpr char kOwnRows = 'c';
 
 class StateBatch final : public mw::DBBatch
 {
@@ -54,7 +67,9 @@ public:
 
     // libmw reads inside noexcept functions and knows only found and not
     // found. A failed read is kept in failed(); the state looks at it
-    // before it uses what libmw computed.
+    // before it uses what libmw computed. libmw also decodes the row there,
+    // and an exception would end the process at every start again, so a row
+    // that does not decode is found here: not_a_row().
     bool Read(const std::string& key, std::vector<uint8_t>& value) const final
     {
         if (m_held != nullptr && key == m_held->m_key) {
@@ -63,7 +78,13 @@ public:
         }
         const StateStore::Get got = m_store.get(key, value);
         if (got == StateStore::Get::Error) m_failed = true;
-        return got == StateStore::Get::Found;
+        if (got != StateStore::Get::Found) return false;
+        if (!decodes(key, value)) {
+            m_failed = true;
+            m_not_a_row = true;
+            return false;
+        }
+        return true;
     }
 
     // One row as read when this was made: while it lives, libmw is given
@@ -100,10 +121,34 @@ public:
     }
 
     bool failed() const noexcept { return m_failed; }
+    bool not_a_row() const noexcept { return m_not_a_row; }
 
 private:
+    template <typename T>
+    static bool decodes_as(const std::vector<uint8_t>& value)
+    {
+        try {
+            T item;
+            CDataStream(value, SER_DISK, PROTOCOL_VERSION) >> item;   // as libmw's Database::Get
+            return true;
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
+    static bool decodes(const std::string& key, const std::vector<uint8_t>& value)
+    {
+        switch (key.front()) {
+        case kOutputTable: return decodes_as<UTXO>(value);
+        case kLeafTable: return decodes_as<std::vector<uint8_t>>(value);
+        case kFilesTable: return decodes_as<MMRInfo>(value);
+        case kOwnRows: return true;   // read_row() looks at them
+        default: return false;        // no table known here
+        }
+    }
+
     StateStore& m_store;
     mutable bool m_failed = false;
+    mutable bool m_not_a_row = false;
     const Held* m_held = nullptr;
 };
 

@@ -8,6 +8,7 @@
 #include "mweb_state_test_util.hpp"
 
 #include "../mweb_check/state_store_leveldb.hpp"
+#include "../mweb_native/state_db.hpp"
 
 #include <consensus/params.h>
 #include <hash.h>
@@ -1368,6 +1369,113 @@ TEST_F(MwebStateDamage, OpenRefusesRowsThatAreNotTheTips)
     EXPECT_TRUE(is(try_open(), StateStatus::BadState, "files"));
 }
 
+// libmw decodes rows inside a noexcept function.
+TEST_F(MwebStateDamage, ARowThatDoesNotDecodeIsABadState)
+{
+    const auto key_of = [](const Id& id) { return "U" + mw::Hash(id).ToHex(); };
+    const auto ended = [&](MwebState& s) {
+        EXPECT_TRUE(is(connect(s, c.at(m_tip + 1)), StateStatus::Fatal, "closed"));
+        EXPECT_TRUE(is(s.flush(), StateStatus::Fatal, "closed"));
+        EXPECT_EQ(s.has_output(*c.at(m_tip).unspent.begin()), -1);
+    };
+    // An output the next block spends, and one made last, in block `maker`.
+    const auto only_in = [&](int32_t there, int32_t not_there) {
+        for (const Id& id : c.at(there).unspent)
+            if (c.at(not_there).unspent.count(id) == 0) return id;
+        ADD_FAILURE() << "no such output";
+        return Id{};
+    };
+    const std::string spent = key_of(only_in(m_tip, m_tip + 1));
+    int32_t maker = m_tip;
+    const auto all_there_before = [&](int32_t h) {
+        const auto &now = c.at(m_tip).unspent, &then = c.at(h - 1).unspent;
+        return std::includes(then.begin(), then.end(), now.begin(), now.end());
+    };
+    while (all_there_before(maker)) --maker;
+    const std::string made = key_of(only_in(m_tip, maker - 1));
+    const size_t size = rows.at(spent).size();
+    for (const size_t n : {size_t{0}, size_t{1}, size / 2, size - 1}) {
+        SCOPED_TRACE(n);
+        mem.rows[spent].resize(n);
+        auto s = open(dir.sub("s"), mem, params());
+        ASSERT_TRUE(s);
+        EXPECT_TRUE(is(connect(*s, c.at(m_tip + 1)), StateStatus::BadState, "stored-row"));
+        ended(*s);
+        reset();
+        mem.rows[spent].resize(n);
+        s = open(dir.sub("s"), mem, params());
+        ASSERT_TRUE(s);
+        EXPECT_EQ(s->has_output(only_in(m_tip, m_tip + 1)), -1);
+        EXPECT_TRUE(is(s->flush(), StateStatus::BadState, "stored-row"));
+        ended(*s);
+        reset();
+    }
+    // Read by the flush that takes it away again.
+    {
+        auto s = open(dir.sub("s"), mem, params());
+        ASSERT_TRUE(s);
+        for (int32_t h = m_tip; h >= maker; --h) ASSERT_TRUE(ok(s->disconnect(c.at(h).hash())));
+        mem.rows[made].resize(1);
+        const auto before = mem.rows;
+        EXPECT_TRUE(is(s->flush(), StateStatus::BadState, "stored-row"));
+        EXPECT_EQ(mem.rows, before);
+        ended(*s);
+    }
+    // The row with the file numbers.
+    const std::string last_files = "M4294967295";
+    for (const size_t n : {size_t{0}, size_t{1}, rows.at(last_files).size() - 1}) {
+        reset();
+        mem.rows[last_files].resize(n);
+        EXPECT_TRUE(is(try_open(), StateStatus::BadState, "stored-row")) << n;
+        reset();
+        auto s = open(dir.sub("s"), mem, params());
+        ASSERT_TRUE(s);
+        ASSERT_TRUE(ok(connect(*s, c.at(m_tip + 1))));
+        mem.rows[last_files].resize(n);
+        EXPECT_TRUE(is(s->flush(), StateStatus::BadState, "stored-row")) << n;
+        ended(*s);
+    }
+    reset();
+    EXPECT_TRUE(ok(try_open()));
+}
+
+// Every table of libmw, and nothing else but the state's own rows.
+TEST(MwebStateRows, EachTablesRowsAreDecodedBeforeLibmwSeesThem)
+{
+    MemStore mem;
+    const std::string id(64, 'a');
+    const auto read = [&](const std::string& key, const std::vector<uint8_t>& row) {
+        mem.rows[key] = row;
+        native::StateDb db(mem);
+        std::vector<uint8_t> got;
+        const bool found = db.Read(key, got);
+        EXPECT_EQ(found, !db.not_a_row()) << key;
+        EXPECT_EQ(found, !db.failed()) << key;
+        if (found) {
+            EXPECT_EQ(got, row) << key;
+        }
+        return found;
+    };
+    // Version, index, hash, compact index, no second hash.
+    std::vector<uint8_t> files(1 + 4 + 32 + 4 + 1, 0);
+    EXPECT_TRUE(read("M7", files));
+    files.pop_back();
+    EXPECT_FALSE(read("M7", files));
+    EXPECT_TRUE(read("O12", {3, 1, 2, 3}));
+    EXPECT_FALSE(read("O12", {3, 1, 2}));
+    EXPECT_FALSE(read("O12", {}));
+    EXPECT_FALSE(read("U" + id, {3, 1, 2, 3}));
+    EXPECT_TRUE(read("cundo/00000001", {1, 2}));
+    EXPECT_TRUE(read("ctip", {}));
+    EXPECT_FALSE(read("X1", {1, 2}));
+    // A row that is not there is neither.
+    native::StateDb db(mem);
+    std::vector<uint8_t> got;
+    EXPECT_FALSE(db.Read("O13", got));
+    EXPECT_FALSE(db.failed());
+    EXPECT_FALSE(db.not_a_row());
+}
+
 TEST_F(MwebStateDamage, SelfCheckNamesThePartThatDiffers)
 {
     const auto check = [&] {
@@ -1569,6 +1677,32 @@ TEST(MwebStateStore, RowsBatchesAndCounts)
     EXPECT_EQ(n, 0u);
 }
 
+// A read the disk refuses is a failure of the process, not a damaged
+// store: only LevelDB's corruption is the state's fault.
+TEST(MwebStateStore, OnlyACorruptionMarksItDamaged)
+{
+    const auto reads = RefusedReads::create();
+    TempDir dir;
+    std::string why;
+    StateStore::Op op;
+    op.key = "key";
+    op.value = std::vector<uint8_t>(400, 0x5a);
+    {
+        auto db = LevelDbStateStore::open(dir.sub("db"), why, reads->env());
+        ASSERT_TRUE(db) << why;
+        ASSERT_TRUE(db->write({op}));
+    }
+    // Opening moves the log into a table file; the next one reads it.
+    ASSERT_TRUE(LevelDbStateStore::open(dir.sub("db"), why, reads->env())) << why;
+    auto db = LevelDbStateStore::open(dir.sub("db"), why, reads->env());
+    ASSERT_TRUE(db) << why;
+    reads->refuse();
+    std::vector<uint8_t> v;
+    EXPECT_EQ(db->get("key", v), StateStore::Get::Error);
+    EXPECT_NE(db->last_error().find("refused by the test"), std::string::npos) << db->last_error();
+    EXPECT_FALSE(db->damaged());
+}
+
 TEST(MwebStateStore, ChangedBytesAreAnErrorNotAnAnswer)
 {
     TempDir dir;
@@ -1593,6 +1727,7 @@ TEST(MwebStateStore, ChangedBytesAreAnErrorNotAnAnswer)
     std::vector<uint8_t> v;
     EXPECT_EQ(db->get("key", v), StateStore::Get::Error);
     EXPECT_FALSE(db->last_error().empty());
+    EXPECT_TRUE(db->damaged());
     uint64_t n = 0;
     EXPECT_FALSE(db->count('k', n));
     EXPECT_FALSE(db->replace_all({}));

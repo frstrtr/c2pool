@@ -5,6 +5,7 @@
 
 #include <leveldb/env.h>
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -93,8 +94,31 @@ private:
     std::map<std::string, Sizes> m_files;   // node-based: the files keep references
 };
 
+class RefusedReadsEnv final : public leveldb::EnvWrapper, public RefusedReads
+{
+public:
+    RefusedReadsEnv() : leveldb::EnvWrapper(leveldb::Env::Default()) {}
+
+    leveldb::Env* env() override { return this; }
+    void refuse() override { m_refuse = true; }
+
+    leveldb::Status NewRandomAccessFile(const std::string& name, leveldb::RandomAccessFile** file) override
+    {
+        if (m_refuse) return leveldb::Status::IOError(name, "refused by the test");
+        return target()->NewRandomAccessFile(name, file);
+    }
+
+private:
+    std::atomic<bool> m_refuse{false};
+};
+
 } // namespace
 
 std::unique_ptr<PowerCut> PowerCut::create() { return std::unique_ptr<PowerCut>(new PowerCutEnv()); }
+
+std::unique_ptr<RefusedReads> RefusedReads::create()
+{
+    return std::unique_ptr<RefusedReads>(new RefusedReadsEnv());
+}
 
 } // namespace mweb_state_test

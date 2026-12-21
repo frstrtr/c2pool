@@ -25,4 +25,18 @@ public:
     virtual int cut() = 0;
 };
 
+// LevelDB's own files, and a switch: from then on every table file it opens
+// for reading fails with an I/O error, as a disk that refuses reads does.
+class RefusedReads
+{
+public:
+    static std::unique_ptr<RefusedReads> create();
+    virtual ~RefusedReads() = default;
+
+    // For the database; it must outlive it.
+    virtual leveldb::Env* env() = 0;
+
+    virtual void refuse() = 0;
+};
+
 } // namespace mweb_state_test

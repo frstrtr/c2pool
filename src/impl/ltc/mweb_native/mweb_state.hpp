@@ -102,8 +102,9 @@ struct StateCounts {
     uint32_t file_index = 0;       // libmw's MMR file number
 };
 
-// Not thread-safe. A call that returns Fatal leaves the object unusable;
-// every other failure leaves the state as it was.
+// Not thread-safe. A call that returns Fatal leaves the object unusable, and
+// so does BadState with the reason "stored-row" (a row of the store is not
+// what it has to be); every other failure leaves the state as it was.
 class MwebState
 {
 public:
@@ -132,7 +133,8 @@ public:
     virtual StateTip tip() const noexcept = 0;
     virtual StateCounts counts() const noexcept = 0;
 
-    // Is the output unspent at the tip? -1: the store failed.
+    // Is the output unspent at the tip? -1: the store failed, or the row is
+    // not an output.
     virtual int has_output(const Id& output_id) const noexcept = 0;
 };
 
