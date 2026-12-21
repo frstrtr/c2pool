@@ -875,7 +875,7 @@ TEST(DashboardData, EveryCoinMainWiresItsFeesIntoItsWebServer)
          "mi->set_pool_fee_percent(armed_node_owner_fee);",
          "armed_node_owner_fee = node_owner_fee;"},
         {"c2pool/main_bip110.cpp", "web_server->set_dashboard_dir(dashboard_dir);",
-         "mi->set_author_fee_percent(sharechain_enabled ? 66 * 100.0 / 65535.0 : 0.0);",
+         "mi->set_author_fee_percent(sharechain_enabled ? share_donation * 100.0 / 65535.0 : 0.0);",
          "mi->set_pool_fee_percent(sharechain_enabled ? node_owner_fee_pct : (donation_address.empty() "
          "? 0.0 : node_owner_fee_pct + give_author_pct));",
          nullptr},
@@ -911,10 +911,13 @@ TEST(DashboardData, EveryCoinMainWiresItsFeesIntoItsWebServer)
         EXPECT_LT(armed - arm, 120u) << file << ": armed_node_owner_fee is set away from the arm";
         EXPECT_EQ(count_of(m, "double armed_node_owner_fee = 0.0;"), 1u) << file;
     }
-    // BIP110's sharechain shares commit the donation 66 whatever --give-author
-    // says: the constant above is that one.
-    EXPECT_NE(slurp_squashed("impl/bip110/stratum/sharechain_wiring.hpp")
-                  .find("p.donation = 66; // WIRE-GENESIS freeze (0.1%)"),
+    // BIP110's sharechain shares carry the --give-author donation: the
+    // author fee shown is the share_donation both seams receive.
+    const std::string wiring = slurp_squashed("impl/bip110/stratum/sharechain_wiring.hpp");
+    EXPECT_NE(wiring.find("p.donation = donation; // the minted share carries the same"), std::string::npos);
+    EXPECT_NE(wiring.find("/* donation */ donation, // the job's ref_hash committed to it"), std::string::npos);
+    EXPECT_NE(slurp_squashed("c2pool/main_bip110.cpp")
+                  .find("const uint16_t share_donation = core::donation_percent_to_u16(give_author_pct);"),
               std::string::npos);
     // Without --bip110-sharechain the donation script is the
     // --node-owner-address and --give-author is paid to it; the owner output

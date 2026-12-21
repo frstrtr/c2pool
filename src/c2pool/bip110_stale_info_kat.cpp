@@ -486,7 +486,7 @@ void real_node_announces_its_orphan()
         {
             job_bytes->push_back(job.frozen_ref.stale_info);
             const uint256 h = bip110::stratum::mint_submitted_share(node_raw, full_coinbase, header_164b,
-                                                                    job, payout_script, ledger.get(), false);
+                                                                    job, payout_script, /*donation=*/66, ledger.get(), false);
             if (!h.IsNull()) (*mints)[h] = MintedJob{job.frozen_ref.stale_info, full_coinbase};
             return h;
         });
@@ -519,7 +519,7 @@ void real_node_announces_its_orphan()
         -> core::stratum::RefHashResult
         {
             return bip110::stratum::job_ref_hash(node_raw, prev_share_hash, scriptSig, payout_script,
-                                                 subsidy, block_bits, timestamp, ledger.get());
+                                                 subsidy, block_bits, timestamp, /*donation=*/66, ledger.get());
         });
 
     const std::vector<uint8_t> payout_h(20, 0x5a);
@@ -544,9 +544,9 @@ void real_node_announces_its_orphan()
         // The seam alone: with the ledger the job on B announces orphan, and the
         // byte is in the ref (it differs from the same job without the ledger).
         const auto with = bip110::stratum::job_ref_hash(node_raw, B, {0x01, 0x02}, std::vector<unsigned char>(22, 0x00),
-                                                        5000000000ULL, 0x207fffff, 1700000000, ledger.get());
+                                                        5000000000ULL, 0x207fffff, 1700000000, 66, ledger.get());
         const auto without = bip110::stratum::job_ref_hash(node_raw, B, {0x01, 0x02}, std::vector<unsigned char>(22, 0x00),
-                                                           5000000000ULL, 0x207fffff, 1700000000, nullptr);
+                                                           5000000000ULL, 0x207fffff, 1700000000, 66, nullptr);
         expect("[22d] job_ref_hash on B returns orphan (253)", with.stale_info == 253);
         expect("[22d] without the ledger: none", without.stale_info == 0);
         expect("[22d] the byte is committed in the ref hash", with.ref_hash != without.ref_hash);
@@ -583,7 +583,7 @@ void real_node_announces_its_orphan()
                 const auto byte_on = [&](const uint256& prev) -> int {
                     return bip110::stratum::job_ref_hash(node_raw, prev, {0x01, 0x02},
                                                          std::vector<unsigned char>(22, 0x00), 5000000000ULL,
-                                                         0x207fffff, 1700000000, ledger.get()).stale_info;
+                                                         0x207fffff, 1700000000, 66, ledger.get()).stale_info;
                 };
                 *best = D;
                 int at_job = -1, at_submit = -1;
@@ -664,12 +664,14 @@ void production_wiring()
     expect("[22e] main_bip110.cpp read", !main.empty());
     expect("[22e] one ledger in main",
            count_of(main, "autostale_ledger=std::make_shared<bip110::pool::stale::LocalStaleLedger>();") == 1);
-    expect("[22e] the ref seam gets the ledger",
-           count_of(main, "subsidy,block_bits,timestamp,stale_ledger.get());") == 1);
+    expect("[22e] the shares' donation is --give-author",
+           count_of(main, "constuint16_tshare_donation=core::donation_percent_to_u16(give_author_pct);") == 1);
+    expect("[22e] the ref seam gets the donation and the ledger",
+           count_of(main, "subsidy,block_bits,timestamp,share_donation,stale_ledger.get());") == 1);
     expect("[22e] DOA is the block change since the job",
            count_of(main, "constboolsolve_doa=bip110::pool::stale::prevhash_changed(job.gbt_prevhash,ws->get_current_gbt_prevhash());") == 1);
-    expect("[22e] the mint seam gets the ledger and the DOA flag",
-           count_of(main, "job,payout_script,stale_ledger.get(),solve_doa);") == 1);
+    expect("[22e] the mint seam gets the donation, the ledger and the DOA flag",
+           count_of(main, "job,payout_script,share_donation,stale_ledger.get(),solve_doa);") == 1);
     expect("[22e] the ledger settles periodically",
            count_of(main, "bip110::stratum::arm_stale_settle(std::make_shared<boost::asio::steady_timer>(ioc),stale_ledger,node_raw);") == 1
                && count_of(wiring, "if(guard)ledger->settle(guard->chain,best);") == 1);
