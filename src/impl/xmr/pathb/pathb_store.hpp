@@ -73,7 +73,8 @@
 //   deleted, those below root_pos header records, K_BWORK of the heights
 //   whose counted work the prune moved below the floor.
 //
-//   pathb_load (in order; any fault: the joiner path):
+//   pathb_load (in order; any fault: the joiner path, but a start may load the
+//   store once more at the depth a fault names, LoadResult::depth_max):
 //     0. no poison mark;
 //     1. K_PHEAD decodes and names the directory's pool_id and G (NoHead only
 //        when no key of the store exists; an unreadable K_PHEAD, or one absent
@@ -830,10 +831,20 @@ struct LoadedState {
     std::size_t side_aside = 0;    // K_PSIDE: torn rows moved aside
 };
 
+// LoadResult::check of a Phase1 fault at the tree root.
+inline constexpr std::uint8_t kPhase1Root = 1;
+
 struct LoadResult {
     StoreFault fault = StoreFault::None;
     std::uint64_t at = 0;    // the position a Records / Phase1 / Phase2 fault names
-    std::uint8_t check = 0;  // the check of that position that failed (diagnostics)
+    // the check of that position that failed; of Phase1: 1 (kPhase1Root) the tree root can hold a placement of a bin
+    // >= f, 2 a row below s2 holds one, 3 the body, its id or its parent link, 4 the receipts_root fold, 5 the number
+    // of stored placements
+    std::uint8_t check = 0;
+    // set with kPhase1Root only: the largest journal depth at which this store's tree root passes that check (every
+    // smaller depth passes it too); none: no depth does. The store is as it was: that check comes before every write
+    // of the load
+    std::optional<std::uint64_t> depth_max;
     std::optional<LoadedState> state;
 };
 
@@ -1114,22 +1125,34 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
     // tip - J - J_0)
     const std::uint64_t root = q0 - 1;
     const std::uint64_t H_root = rec_at(root).H;
+    // the floor f and its inverse depth_max read the same values: 2 x (F + Fresh), J_0, the records from first_pos up
+    const std::uint64_t span2 = 2 * (p.open_bins + p.fresh_max);
+    const std::uint64_t j0 = journal_j0(p, kSealDepth);
     const std::uint64_t f = [&] {
-        const std::uint64_t span2 = 2 * (p.open_bins + p.fresh_max);
-        const std::uint64_t j0 = journal_j0(p, kSealDepth);
         const std::uint64_t back = in.journal_depth > UINT64_MAX - j0 ? UINT64_MAX : in.journal_depth + j0;
         const std::uint64_t at = tip > back ? tip - back : 0;
         const std::uint64_t a = rec_at(std::max(at, H.first_pos)).H;
         return std::max(H.h0, (a > span2 ? a - span2 : 0) + 1);
     }();
+    // The largest J whose floor lies above every bin the tree root can hold (H(root_pos) + Fresh < f): its anchor
+    // tip - J - J_0 is x_min, the lowest position from first_pos up with H(x) >= H(root_pos) + Fresh + 2 x (F + Fresh)
+    // (tip + 1 where no record has it). None: x_min above tip - J_0.
+    const auto depth_max = [&]() -> std::optional<std::uint64_t> {
+        const std::uint64_t x_min =
+                first_above(records, H.first_pos, H.first_pos, rec_at(H.root_pos).H + p.fresh_max + span2 - 1);
+        if (tip < j0 || x_min > tip - j0) return std::nullopt;
+        return tip - j0 - x_min;
+    };
     // s2: the first position above the tree root with H(x) >= f - Fresh
     const std::uint64_t s2 = f > p.fresh_max ? first_above(records, H.first_pos, H.root_pos + 1, f - p.fresh_max - 1)
                                              : std::max(H.root_pos + 1, H.first_pos);
     // the tree root (and the positions below it) may hold a placement of a bin >= f that phase 1 does not place
     // (an unpruned joined store: its positions below x0 hold no placements)
     const bool joined_unpruned = joined && rows[0].h_act == H.root_pos;
-    if (H.root_pos > 0 && !joined_unpruned && rec_at(H.root_pos).H + p.fresh_max >= f)
-        return fail(StoreFault::Phase1, H.root_pos);
+    if (H.root_pos > 0 && !joined_unpruned && rec_at(H.root_pos).H + p.fresh_max >= f) {
+        out.depth_max = depth_max();
+        return fail(StoreFault::Phase1, H.root_pos, kPhase1Root);
+    }
     std::vector<Placement> placements;
     CarrierBodies bodies;
     for (std::uint64_t x = std::max(H.root_pos, H.first_pos); x <= root; ++x) {
@@ -1140,17 +1163,17 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
             // a position in (root_pos, s2) holds no stored placement of a bin >= f
             if (x > H.root_pos)
                 for (const StoredPlacement& sp : c.placements)
-                    if (sp.bin >= f) return fail(StoreFault::Phase1, x);
+                    if (sp.bin >= f) return fail(StoreFault::Phase1, x, 2);
             continue;
         }
         // x > root_pos: its body, its id, its parent link and its receipts_root fold over S_{x-1}
-        if (!b || receipt_id(b->own) != c.id || b->own.side.tip != c.parent) return fail(StoreFault::Phase1, x);
+        if (!b || receipt_id(b->own) != c.id || b->own.side.tip != c.parent) return fail(StoreFault::Phase1, x, 3);
         std::vector<Hash32> carried;
         for (const ReceiptBodyV3& r : b->carried) carried.push_back(receipt_id(r));
         if (check_carried_fold(b->own.side.receipts_root, carried, decode_ratchet_state(*rec_at(x - 1).state))
             != FoldVerdict::Match)
-            return fail(StoreFault::Phase1, x);
-        if (c.placements.size() != b->carried.size() + 1) return fail(StoreFault::Phase1, x);
+            return fail(StoreFault::Phase1, x, 4);
+        if (c.placements.size() != b->carried.size() + 1) return fail(StoreFault::Phase1, x, 5);
         // the placements of the bins at or above the P-37 floor
         const auto held = [&](const StoredPlacement& sp) { return sp.bin >= f; };
         for (std::size_t k = 0; k < b->carried.size(); ++k)

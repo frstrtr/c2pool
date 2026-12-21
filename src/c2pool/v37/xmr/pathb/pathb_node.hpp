@@ -141,7 +141,11 @@ struct PathbNodeConfig {
     EpochTable T;
     LaneParams p = kRuledLaneParams;
     RatchetParams rp = kRuledRatchetParams;
-    std::uint64_t journal_depth = 0;  // P-01 (floor J_0, journal_depth_refusal)
+    std::uint64_t journal_depth = 0;  // P-01 (floor J_0, journal_depth_refusal): the depth the node runs with
+    // The --journal-depth asked, when the store carried less at the start (0, or at most journal_depth: nothing more):
+    // own_body_horizon alone reads it, so that the prune leaves a later start what it needs to load at that depth. No
+    // journal, frame, request, template or verdict does.
+    std::uint64_t prune_for_depth = 0;
     RelayBuffers buffers{};           // P-10, P-11
     std::uint64_t headers_frame_bytes = 0;  // P-14: one FC_HEADERS frame
     BucketWirePolicy bucket_policy{};       // P-39, P-41, P-42
@@ -807,6 +811,12 @@ public:
     std::optional<std::uint64_t> switch_x1() const {
         if (joined_ != nullptr) return joined_->young ? std::nullopt : std::optional<std::uint64_t>(joined_->x1);
         return own_chain_.joined_x1();
+    }
+    // The lowest fork position this node's own switch rewinds to by its journal (deep_switch): the journal base; at a
+    // joined node the position above its x1 where that one is higher.
+    std::uint64_t rewind_base() const {
+        const std::optional<std::uint64_t> x1 = switch_x1();
+        return std::max(store_->base_pos(), x1 ? *x1 + 1 : 0);
     }
     // The pair of the attempt taken from the queue and not yet applied; nullopt: none.
     const std::optional<AttemptQueue::Pair>& open_attempt() const noexcept { return joiner_->running(); }
@@ -2753,10 +2763,11 @@ private:
     // position x with H(x) >= f(L) - Fresh, f(L) the P-37 floor at the anchor (max(b0, H(anchor - J - J_0) -
     // 2 x (F + Fresh) + 1)), the anchor base_pos + 1 (the lowest best tip a switch of this session reaches), x searched
     // in [the first record above genesis, q0 - 1], q0 = max(base_pos + 1, L - J + 1) (the store head's base);
-    // P-04 = max(the backfill formula, J).
+    // P-04 = max(the backfill formula, J). J: the larger of the depth the node runs with and prune_for_depth (the
+    // anchor stays this session's).
     std::uint64_t own_body_horizon() const {
         const std::uint64_t tip = store_->tip_pos();
-        const std::uint64_t J = store_->journal_depth();
+        const std::uint64_t J = std::max(store_->journal_depth(), cfg_.prune_for_depth);
         const std::uint64_t p04 = std::max(relay_horizons(cfg_.p).backfill, J);
         const std::uint64_t back = tip + 1 > p04 ? tip + 1 - p04 : 0;
         const std::uint64_t q0 = std::max(head_.base_pos + 1, tip + 1 > J ? tip + 1 - J : 0);
