@@ -348,12 +348,15 @@ void PageLaunch::setupUi()
         giveAuthorSpinBox_->setSuffix(" %");
         giveAuthorSpinBox_->setValue(0.0);
         // ★ Tri-state / reward-safety: at 0.00 the flag is OMITTED so the
-        // binary default applies (0.1% for all coins). The special-value text
-        // says so; an explicit 0 requires the ack below.
-        giveAuthorSpinBox_->setSpecialValueText("binary default (0.1% for all coins)");
+        // binary default applies (0.5%; BTC, BCH and DGB 0.1% while they mint
+        // V35 shares). The special-value text says so; an explicit 0 requires
+        // the ack below.
+        giveAuthorSpinBox_->setSpecialValueText("binary default (0.5%; BTC/BCH/DGB 0.1% until V36)");
         giveAuthorSpinBox_->setToolTip(
             "--give-author / --dev-donation\n"
             "0.00 ⇒ OMITTED (binary default author donation applies).\n"
+            "Binary default: 0.5%; BTC, BCH and DGB 0.1% while they mint V35 shares.\n"
+            "A value set here is used for every share version.\n"
             "Set a value to override, or tick the box below to donate 0% "
             "explicitly (opt-in — never a silent default for a public node).");
         form->addRow("Dev donation (--give-author):", giveAuthorSpinBox_);

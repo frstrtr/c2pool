@@ -8385,7 +8385,14 @@ nlohmann::json MiningInterface::rest_local_stats()
     // the sibling donation_proportion IS a proportion where 1.0 would mean
     // 100%). `fee` and /fee stay p2pool-compat percent; the *_percent keys
     // name their unit so no consumer has to guess again.
-    const uint16_t author_fee_u16 = m_author_fee_u16.load(std::memory_order_relaxed);
+    std::function<double()> author_fee_fn;
+    {
+        std::lock_guard<std::mutex> lk(m_author_fee_fn_mutex);
+        author_fee_fn = m_author_fee_percent_fn;
+    }
+    const uint16_t author_fee_u16 = author_fee_fn
+        ? core::donation_percent_to_u16(author_fee_fn())
+        : m_author_fee_u16.load(std::memory_order_relaxed);
     const double author_fee_percent = author_fee_u16 * 100.0 / 65535.0;
     result["fee"]                 = m_pool_fee_percent;           // 1.0 == 1%
     result["fee_percent"]         = m_pool_fee_percent;           // 1.0 == 1%
@@ -14850,6 +14857,12 @@ void MiningInterface::set_pool_fee_percent(double fee_percent)
 void MiningInterface::set_author_fee_percent(double pct)
 {
     m_author_fee_u16.store(core::donation_percent_to_u16(pct), std::memory_order_relaxed);
+}
+
+void MiningInterface::set_author_fee_percent_fn(std::function<double()> fn)
+{
+    std::lock_guard<std::mutex> lk(m_author_fee_fn_mutex);
+    m_author_fee_percent_fn = std::move(fn);
 }
 
 // Extract hash160 from any address type and return the address category.

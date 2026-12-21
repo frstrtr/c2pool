@@ -204,7 +204,9 @@ void print_banner(const char* argv0)
         << "  --dump-resolved-config    print the resolved launch config and exit\n"
         << "  --ack-money-settings      print the money-settings ack hash and exit\n"
         << "Money (reward) flags:\n"
-        << "  --give-author PCT         author/dev donation percent (default 0.1%)\n"
+        << "  --give-author PCT         author/dev donation percent (default 0.1% while\n"
+        << "                            the node mints V35 shares, 0.5% from its first\n"
+        << "                            V36 share; a value given is used for every share)\n"
         << "  -f, --fee PCT             node-owner fee percent (default 0 = off)\n"
         << "  --node-owner-address ADDR node-owner fee destination address\n"
         << "Harness modes (read-only, single --peer required):\n"
@@ -768,7 +770,7 @@ int run_pool(const std::string& peer_host, uint16_t peer_port, bool testnet,
              const std::string& rpc_conf,
              const std::string& http_addr, uint16_t http_port,
              const std::vector<std::pair<std::string, uint16_t>>& sharechain_addnodes,
-             double dev_donation, double node_owner_fee,
+             const std::optional<double>& dev_donation, double node_owner_fee,
              const std::string& node_owner_address,
              bool coin_p2p_discover,
              uint32_t abla_backfill_kbps,
@@ -930,10 +932,11 @@ int main(int argc, char** argv)
     std::string settings_path;       // --settings PATH (M0b; empty => default probe)
     bool want_dump_config = false;   // --dump-resolved-config (M0b)
     bool want_ack_money   = false;   // --ack-money-settings (M0b)
-    // Author/dev donation + node-owner fee (ported from BTC/DASH). The built-in
-    // author default is HARD-PINNED at 0.1% (core::kAuthorFeeDefaultPct → u16 66);
-    // --give-author overrides the AMOUNT only. Node-owner fee defaults 0 (off).
-    double dev_donation   = core::kAuthorFeeDefaultPct;  // --give-author PCT, default 0.1%
+    // Author/dev donation + node-owner fee (ported from BTC/DASH). With no
+    // --give-author the donation follows the version of each share minted:
+    // 0.1% below V36, 0.5% from V36 on (core::author_fee_pct); --give-author
+    // overrides the AMOUNT only. Node-owner fee defaults 0 (off).
+    std::optional<double> dev_donation;  // --give-author PCT; unset: by share version
     double node_owner_fee = 0.0;     // -f/--fee PCT: node-owner fee %, default 0 (off)
     std::string node_owner_address;  // --node-owner-address ADDR: fee destination
     // --sharechain-addnode HOST:PORT (repeatable): explicit sharechain (pool
@@ -1103,7 +1106,7 @@ int main(int argc, char** argv)
         }
         else if ((std::strcmp(argv[i], "--give-author") == 0
                   || std::strcmp(argv[i], "--dev-donation") == 0) && i + 1 < argc)
-            dev_donation = std::atof(argv[++i]);   // author/dev donation percent (default 0.1%)
+            dev_donation = std::atof(argv[++i]);   // author/dev donation percent (default: by share version)
         else if ((std::strcmp(argv[i], "-f") == 0
                   || std::strcmp(argv[i], "--fee") == 0) && i + 1 < argc)
             node_owner_fee = std::atof(argv[++i]);  // node-owner fee percent (default 0 = off)
@@ -1190,7 +1193,7 @@ int main(int argc, char** argv)
         if (rc.file_set("embedded.abla_backfill_kbps"))
             abla_backfill_kbps = clamp_backfill_kbps(
                 rc.get_i64("embedded.abla_backfill_kbps").value_or(abla_backfill_kbps));
-        if (rc.file_set("money.give_author_pct"))    dev_donation       = rc.get_double("money.give_author_pct").value_or(dev_donation);
+        if (rc.file_set("money.give_author_pct"))    dev_donation       = rc.get_double("money.give_author_pct");
         if (rc.file_set("money.node_owner_fee_pct")) node_owner_fee     = rc.get_double("money.node_owner_fee_pct").value_or(node_owner_fee);
         if (rc.file_set("money.node_owner_address")) node_owner_address = rc.get_string("money.node_owner_address").value_or(node_owner_address);
     }

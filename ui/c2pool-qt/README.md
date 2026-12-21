@@ -45,8 +45,9 @@ is read from the coin's .conf and never placed on argv) is an explicit opt-in
 ("Attach external dashd"). The embedded coin-network knobs
 (`--coin-p2p-connect` / `--embedded-mainnet`) are **default OFF** — emitted only
 from the explicit "Advanced / embedded" controls (transport pinning / explicit
-gate-lift). The author donation is left to the binary default (0.1% / BTC 0.5%)
-unless explicitly overridden, and `--give-author 0` is never emitted silently.
+gate-lift). The author donation is left to the binary default (0.5%; BTC, BCH
+and DGB 0.1% while they mint V35 shares) unless explicitly overridden, and
+`--give-author 0` is never emitted silently.
 
 The invariant is unit-tested Qt-free in `test/test_reward_safe_launch.cpp`
 (the default DASH command is a bare `--run` and omits the dashd/embedded arms);

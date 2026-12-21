@@ -2084,11 +2084,12 @@ int main() {
     ec::empty_chain_work();
 
     // ── (18) a stratum submit mints the genesis share (production seams) ─────
-    // With the default donation (0.1% -> 66), then with --give-author 0.5 (328).
-    expect("(18) --give-author 0.1 is 66, 0.5 is 328", core::donation_percent_to_u16(0.1) == 66
-                                                         && core::donation_percent_to_u16(0.5) == 328);
-    mint::genesis_mint(core::donation_percent_to_u16(0.1), /*rounds=*/true);
-    mint::genesis_mint(core::donation_percent_to_u16(0.5), /*rounds=*/false);
+    // With the default donation (0.5% -> 328), then with --give-author 0.1 (66).
+    expect("(18) the default 0.5 is 328, --give-author 0.1 is 66",
+           core::donation_percent_to_u16(core::kAuthorFeeDefaultPct) == 328
+               && core::donation_percent_to_u16(0.1) == 66);
+    mint::genesis_mint(core::donation_percent_to_u16(core::kAuthorFeeDefaultPct), /*rounds=*/true);
+    mint::genesis_mint(core::donation_percent_to_u16(0.1), /*rounds=*/false);
 
     // ── (19) sharechain jobs wait for the login; a share carries its job's payout
     pa::jobs_wait_for_login();

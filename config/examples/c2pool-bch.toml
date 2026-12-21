@@ -75,7 +75,7 @@ anchor = 0                  # cold-start ABLA floor anchor, a block HEIGHT (inte
 # auth_file = "/home/<user>/.bitcoin/bitcoin.conf"   # BCHN bitcoin.conf (rpcuser/rpcpassword) for the external-RPC fallback, endpoint 127.0.0.1:<rpcport> (CLI --rpc-conf); default none
 
 [bch.money]
-# give_author_pct = 0.1                        # [money] author donation, percent 0-100; default 0.1
+# give_author_pct = 0.1                        # [money] author donation, percent 0-100; default 0.1 while minting V35 shares, 0.5 from the first V36 share; a value set here is used for every share version, V36 included
 # node_owner_fee_pct = 1.0                     # [money] node-owner fee, percent 0-100; default 0 (off); needs node_owner_address
 # node_owner_address = "<your-BCH-address>"    # [money] where the node-owner fee is paid; default none
 

@@ -80,7 +80,7 @@
 #include <core/log.hpp>
 #include <core/param_catalog.hpp>           // M0b catalog: C_BIP110 / BIN_BIP110
 #include <core/settings_file.hpp>           // M0b resolved-config (give_author / fee L0)
-#include <impl/bip110/catalog_defaults.hpp> // M0b L0 compiled defaults (author 0.1%)
+#include <impl/bip110/catalog_defaults.hpp> // M0b L0 compiled defaults (author 0.5%)
 
 #include <boost/asio.hpp>
 
@@ -517,7 +517,7 @@ int run_embedded(bool coin_p2p_discover,
                        "no donation => work is REFUSED (burn guard), never zero-value.";
     }
 
-    // ── REWARD SPLIT: author/dev donation (give_author_pct, default 0.1%) +
+    // ── REWARD SPLIT: author/dev donation (give_author_pct, default 0.5%) +
     // node-owner fee (node_owner_fee_pct, default 0). Percent -> parts-per-million
     // (integer): 0.1% = 1000 ppm, 1% = 10000 ppm. llround keeps the ppm exact for
     // typical human inputs; the split itself is integer FLOOR division and the
@@ -552,7 +552,7 @@ int run_embedded(bool coin_p2p_discover,
     // server, and ioc.run() (the lambda captures the raw node pointer; the
     // io_context drives its peers). WIRE-GENESIS FREEZE: params live in
     // params.hpp / config_pool.hpp (9337 / 8640 / SPREAD 3 / proto 3600 /
-    // donation u16 66 by default) — DO NOT change them here and DO NOT default the flag ON;
+    // donation u16 328 by default) — DO NOT change them here and DO NOT default the flag ON;
     // the donation is a field of each share, set by --give-author (share_donation);
     // the operator performs the explicit params-freeze checkpoint before enabling
     // it in production.
@@ -788,7 +788,7 @@ int run_embedded(bool coin_p2p_discover,
         //
         // Near-verbatim port of main_btc.cpp:1869-2125 with the bip110 v36 deltas:
         //   • share_version = desired_version = 36 (no AutoRatchet — v36 always)
-        //   • donation u16 = share_donation (--give-author; default 66 = 0.1%)
+        //   • donation u16 = share_donation (--give-author; default 328 = 0.5%)
         //   • no merged mining (merged_addresses / merged_coinbase_info empty)
         //   • segwit_data = a REAL SegwitData with the coinbase-only witness merkle
         //     root ZERO (merkle([0]), python v36 data.py:1090) — NOT the 0xff None-
@@ -2998,9 +2998,9 @@ int main(int argc, char** argv)
     // ── REWARD SPLIT L0 (resolved config): author/dev donation percent and the
     // node-owner fee percent read from the settings catalog defaults (mirrors
     // main_ltc/main_dash). money.give_author_pct is a FROM_POOL_CONFIG row filled
-    // by impl/bip110/catalog_defaults.hpp (0.1%); money.node_owner_fee_pct is the
+    // by impl/bip110/catalog_defaults.hpp (0.5%); money.node_owner_fee_pct is the
     // LIT "0" catalog row seeded by seed_compiled_defaults. CLI flags below win. ──
-    double give_author_pct   = 0.1;   // HARD RULE: author-fee default = 0.1%
+    double give_author_pct   = core::kAuthorFeeDefaultPct;   // author-fee default = 0.5%
     double node_owner_fee_pct = 0.0;  // node-owner fee default = 0
     // M3 good-citizen mandate: include REAL network txs by default (never mine
     // coinbase-only EMPTY blocks while the fork network has pending txs). Money

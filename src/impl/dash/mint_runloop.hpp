@@ -501,7 +501,7 @@ struct MintFeePolicy
     // money.redistribute).
     static constexpr const char* kDefaultRedistribute = "split";
 
-    uint16_t donation_u16{66};                     // --give-author (default 0.1% -> 66)
+    uint16_t donation_u16{328};                    // --give-author (default 0.5% -> 328)
     double   node_owner_fee_pct{0.0};              // --fee (0 = off)
     std::vector<unsigned char> node_owner_script;  // --node-owner-address (P2PKH), may be empty
     Redistribute redistribute{Redistribute::SPLIT};

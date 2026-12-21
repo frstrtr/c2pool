@@ -94,9 +94,10 @@
 #include <functional>
 #include <ctime>       // std::time (found-block record timestamp)
 #include <limits>       // std::numeric_limits (RPC-fallback sentinel)
+#include <atomic>
 #include <map>
 #include <mutex>
-#include <optional>     // std::optional (winner_at oracle)
+#include <optional>     // std::optional (winner_at oracle, --give-author)
 
 #include <btclibs/util/strencodings.h>   // HexStr
 
@@ -147,9 +148,10 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                              const std::string& http_addr = "0.0.0.0",
                              uint16_t http_port = 0,
                              size_t explicit_sharechain_peers = 0,
-                             // Author/dev donation (default 0.1%) + node-owner fee
+                             // Author/dev donation (none: by share version,
+                             // core::author_fee_pct) + node-owner fee
                              // (default 0 off) + owner address (-f destination).
-                             double dev_donation = core::kAuthorFeeDefaultPct,
+                             const std::optional<double>& dev_donation = std::nullopt,
                              double node_owner_fee = 0.0,
                              const std::string& node_owner_address = "",
                              // --coin-p2p-discover: arm the CoinAddrMan-backed
@@ -201,12 +203,17 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             ioc.stop();
         });
 
-    // Author/dev donation u16 (p2pool committed donation field). Built-in default
-    // 0.1% -> u16 66 via the SSOT conversion, shared with DASH/LTC/BTC/BIP110.
-    // BOTH BCH share-identity sites (ref preimage + create_local_share) consume
-    // this SAME value so the committed ref_hash matches the created share (a
-    // mismatch = 100% self-decline). --give-author overrides the AMOUNT only.
-    const uint16_t donation_u16 = core::donation_percent_to_u16(dev_donation);
+    // Author/dev donation u16 (p2pool committed donation field): a share's is
+    // core::author_fee_u16(dev_donation, its version), --give-author's for
+    // every version, else 0.1% (u16 66) below V36 and 0.5% (u16 328) from
+    // V36 on. BOTH BCH share-identity sites (ref preimage + create_local_share)
+    // take it at the job's share version (the ref's p.share_version, frozen on
+    // the job as frozen_ref.share_version) so the committed ref_hash matches
+    // the created share (a mismatch = 100% self-decline). --give-author
+    // overrides the AMOUNT only. job_share_version: the version of the last
+    // job built, for the dashboard's author fee.
+    auto job_share_version =
+        std::make_shared<std::atomic<int64_t>>(PoolConfig::CROSSING_FLOOR_VERSION);
     // 1+2: embedded daemon up first -- it owns the work source + RPC fallback
     // the pool node consumes, and is the broadcast sink the node wires into.
     // The embedded chain state lives beside this network's sharechain store:
@@ -501,7 +508,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     // create_local_share_v35 (share_check.hpp:2724); BCH is standalone
     // SHA256d -- no segwit, no merged dimension.
     work_source->set_ref_hash_fn(
-        [&node, donation_u16, stale_ledger](const uint256& prev_share_hash,
+        [&node, dev_donation, job_share_version, stale_ledger](const uint256& prev_share_hash,
                 const std::vector<unsigned char>& scriptSig,
                 const std::vector<unsigned char>& payout_script,
                 uint64_t subsidy, uint32_t block_bits, uint32_t timestamp)
@@ -517,7 +524,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
             p.coinbase_scriptSig = scriptSig;
             p.share_nonce        = 0;
             p.subsidy            = subsidy;
-            p.donation           = donation_u16;  // author default 0.1% (u16 66); matches create side
+            // p.donation: below, once p.share_version is the job's.
             p.stale_info         = 0;
             p.desired_version    = core::version_gate::V36_ACTIVATION_VERSION;   // vote to ratchet toward v36
             p.has_segwit         = false;   // BCH: never segwit
@@ -656,6 +663,11 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                 }
             }
 
+            // The donation of the job's share version (--give-author, else
+            // 66 below V36, 328 from V36 on); the create side takes the same.
+            p.donation = core::author_fee_u16(dev_donation, p.share_version);
+            job_share_version->store(p.share_version, std::memory_order_relaxed);
+
             // Mirror the walked values into the result for snap.frozen_ref.
             result.share_version   = p.share_version;
             result.desired_version = p.desired_version;
@@ -790,7 +802,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
     // so the callback holds it by raw pointer: no shared_ptr cycle.
     auto* stale_work_source = work_source.get();
     work_source->set_create_share_fn(
-        [&node, donation_u16, stale_ledger, stale_work_source](const std::vector<unsigned char>& full_coinbase,
+        [&node, dev_donation, stale_ledger, stale_work_source](const std::vector<unsigned char>& full_coinbase,
                 const std::vector<uint8_t>&        header_80b,
                 const core::stratum::JobSnapshot&  job,
                 const std::vector<unsigned char>& payout_script) -> uint256
@@ -914,7 +926,7 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                     /* subsidy */               job.subsidy,
                     /* prev_share */            job.prev_share_hash,
                     merkle_branches, payout_script,
-                    /* donation bps */          donation_u16,
+                    /* donation bps */          core::author_fee_u16(dev_donation, create_ver),  // the ref_hash's
                     /* merged_addrs */          {},
                     /* stale_info */            job_stale,
                     /* segwit_active */         false,        // BCH: no segwit
@@ -1109,9 +1121,12 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
         web_server->set_dashboard_dir("web-static");
         web_server->set_analytics_id(core::analytics_id_setting());   // --analytics-id (default off)
         // Fees for /local_stats and /fee: the node-owner fee armed above, and
-        // the --give-author donation the shares carry (donation_u16).
+        // the donation of the shares the node mints now (core::author_fee_pct
+        // of the last job's share version).
         mi->set_pool_fee_percent(armed_node_owner_fee);
-        mi->set_author_fee_percent(dev_donation);
+        mi->set_author_fee_percent_fn([dev_donation, job_share_version]() {
+            return core::author_fee_pct(dev_donation, job_share_version->load(std::memory_order_relaxed));
+        });
 
         // D-BCH dashboard feeds (integrator 2026-08-03): wire the live BCH
         // data sources into the MiningInterface the H-STATS.944 seam already

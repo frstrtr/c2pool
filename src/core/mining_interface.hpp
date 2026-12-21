@@ -927,6 +927,13 @@ public:
     // author_fee.hpp:39). Display only: /local_stats author_fee_percent,
     // donation_percent and donation_proportion. Unset: 0.
     void set_author_fee_percent(double pct);
+    // The author fee asked at each /local_stats read, in place of
+    // set_author_fee_percent's: for a lane whose shares' donation follows the
+    // share version the node mints (BTC, BCH, DGB with no --give-author:
+    // core::author_fee_pct of that version), so the fee shown moves with the
+    // first V36 share. Called on the web thread, outside this object's locks;
+    // it reads the version without stepping the ratchet.
+    void set_author_fee_percent_fn(std::function<double()> fn);
 
     // /local_stats pool-stats-site fields (p2pool forks' network_height,
     // payment_scheme, last_block_found, miner_count, min_payout_threshold).
@@ -2726,6 +2733,9 @@ private:
     // The share donation field the author fee is committed as (set via
     // set_author_fee_percent), out of 65535.
     std::atomic<uint16_t> m_author_fee_u16{0};
+    // set_author_fee_percent_fn's function; empty: m_author_fee_u16.
+    mutable std::mutex m_author_fee_fn_mutex;
+    std::function<double()> m_author_fee_percent_fn;
 
     // set_payment_scheme / set_min_payout_threshold_sat (-1: unset).
     mutable std::mutex m_local_stats_meta_mutex;

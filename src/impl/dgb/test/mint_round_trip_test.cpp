@@ -43,6 +43,7 @@
 #include <impl/dgb/stratum/work_source.hpp>
 
 #include <core/address_utils.hpp>
+#include <core/author_fee.hpp>
 #include <core/hash.hpp>
 #include <core/stratum_types.hpp>
 #include <core/target_utils.hpp>
@@ -154,6 +155,11 @@ struct RtRig {
     uint8_t job_stale_info = 0;                          // the producer's stale_info byte (#2250)
     std::function<uint8_t(const uint256&)> pick_stale_info;   // set: main_dgb's pick, at the job's prev share
     std::optional<dgb::stratum::DGBWorkSource::MintShareInputs> last_mint_in;   // what the mint was handed
+    // main_dgb_donation: the producer and the mint take the share donation as
+    // main_dgb does (the job's split donation, give_author, the job's mint
+    // version: core::job_share_donation); else a fixed 66 on both sides.
+    bool main_dgb_donation = false;
+    std::optional<double> give_author;                   // --give-author (unset: by share version)
 
     explicit RtRig(uint32_t t0 = 1795600000u) : chain(12, t0)
     {
@@ -181,7 +187,12 @@ struct RtRig {
             req.share_difficulty = block.share_difficulty;
             last_block = block;
             req.now = now ? now : chain.tip_ts + 15;
-            req.donation = 66;
+            if (main_dgb_donation) {   // main_dgb's producer
+                req.donation = block.share_donation;
+                req.give_author_pct = give_author;
+            } else {
+                req.donation = 66;
+            }
             req.aux_mm_scriptsig = aux;
             req.stale_info = pick_stale_info ? pick_stale_info(prev) : job_stale_info;
             last_payout = payout;
@@ -197,7 +208,10 @@ struct RtRig {
             auto hdr = dgb::parse_min_header_80(in.header_bytes);
             if (!hdr)
                 return uint256();
-            minted = dgb::mint_local_share_at_frozen_version(in, *hdr, chain.tracker, params, 66);
+            const uint16_t donation = main_dgb_donation   // main_dgb's mint
+                ? core::job_share_donation(in.donation, give_author, in.share_version)
+                : uint16_t(66);
+            minted = dgb::mint_local_share_at_frozen_version(in, *hdr, chain.tracker, params, donation);
             return minted;
         });
     }
@@ -1563,5 +1577,39 @@ TEST(DgbMintRoundTrip, ASolveAfterNewWorkIsDeadOnArrival)
             }
         });
         EXPECT_EQ(doa, std::optional<bool>(new_doge));
+    }
+}
+
+// The share donation with no --give-author follows the version the job mints
+// (main_dgb's producer and mint): 66 on a V35 share, 328 on a V36 share. An
+// explicit --give-author 0.3 gives 197 on both. The job's ref commits to the
+// donation the minted share carries: a peer rebuilds the coinbase the miner
+// hashed from the share.
+TEST(DgbMintRoundTrip, ShareDonationFollowsTheMintVersionUnlessGiven)
+{
+    struct Case {
+        int64_t ver;
+        std::optional<double> give_author;
+        uint16_t donation;
+    };
+    for (const Case& c : {Case{35, std::nullopt, 66}, Case{36, std::nullopt, 328},
+                          Case{35, 0.3, 197}, Case{36, 0.3, 197}}) {
+        SCOPED_TRACE("version " + std::to_string(c.ver) + (c.give_author ? " --give-author 0.3" : " no --give-author"));
+        RtRig rig;
+        rig.mint_version = c.ver;
+        rig.main_dgb_donation = true;
+        rig.give_author = c.give_author;
+        const Bytes payout = stratum_payout(miner_login());
+        auto cbr = rig.ws->build_connection_coinbase(rig.chain.tip, "cafef00d", payout, {});
+        ASSERT_FALSE(cbr.held) << cbr.held_reason;
+        ASSERT_FALSE(cbr.coinb1.empty());
+        ASSERT_EQ(cbr.snapshot.frozen_ref.share_version, c.ver);
+        auto j = rig.job(cbr, 0x2100ffffu, &payout);
+        const auto m = submit_and_read(rig, j, miner_login(), {}, c.ver);
+        ASSERT_TRUE(m.ok) << "the local share was not credited";
+        EXPECT_TRUE(m.gentx_ok) << "the share's donation is not the one its job's ref committed to";
+        uint16_t carried = 0;
+        rig.chain.tracker.chain.get(rig.minted).share.invoke([&](auto* s) { carried = s->m_donation; });
+        EXPECT_EQ(carried, c.donation);
     }
 }

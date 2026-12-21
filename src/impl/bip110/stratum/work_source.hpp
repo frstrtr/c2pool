@@ -232,7 +232,7 @@ public:
     // to the donation script (single-key consolidation, our 13zQ/bc1qyr94… key).
     void set_node_owner_script(std::vector<unsigned char> s) { node_owner_script_ = std::move(s); }
     // Author/dev donation as parts-per-million of the coinbase value (0.1% =
-    // 1000 ppm). Default 0.1% is applied by the caller (main_bip110 / catalog
+    // 1000 ppm). Default 0.5% is applied by the caller (main_bip110 / catalog
     // defaults); 0 => no author donation (miner keeps it). Integer floor split.
     void set_give_author_ppm(uint64_t ppm) { give_author_ppm_ = ppm; }
     // Node-owner fee as parts-per-million of the coinbase value (1% = 10000 ppm).

@@ -592,7 +592,7 @@ void print_help() {
     std::cout << "  --wait-for-peers          Wait for peers to download sharechain (DEFAULT)\n\n";
     
     std::cout << "PAYOUT & FEE CONFIGURATION:\n";
-    std::cout << "  --give-author PERCENT     Developer donation (alias: --dev-donation; default: 0.1%)\n";
+    std::cout << "  --give-author PERCENT     Developer donation (alias: --dev-donation; default: 0.5%)\n";
     std::cout << "  -f / --fee PERCENT        Node owner fee (alias: --node-owner-fee; default: 0%)\n";
     std::cout << "  --node-owner-address ADDR Node owner payout address\n";
     std::cout << "  --redistribute MODE       Where work with no usable payout address goes: split (default:\n";
@@ -1035,7 +1035,7 @@ int main(int argc, char* argv[]) {
     std::string node_owner_address;
     std::string node_owner_merged_address; // Explicit merged chain (DOGE) address for node fee
     std::string node_owner_script;         // Node owner script hex
-    double dev_donation = 0.1;          // Developer donation percentage (default 0.1%)
+    double dev_donation = core::kAuthorFeeDefaultPct;   // Developer donation percentage (default 0.5%)
     double node_owner_fee = 0.0;        // Node owner fee percentage
     bool auto_detect_wallet = true;     // Auto-detect wallet address
     bool integrated_mode = true;     // Default: full integrated pool (p2pool persist=true)

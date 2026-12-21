@@ -15,7 +15,7 @@
 // same code the node runs.
 //
 // `donation` is the share's donation field (u16 over 65535), from --give-author
-// by core::donation_percent_to_u16 (default 0.1% -> 66). The ref_hash commits to
+// by core::donation_percent_to_u16 (default 0.5% -> 328). The ref_hash commits to
 // it, so the node hands the same value to both seams. Every peer reads it off
 // the share.
 

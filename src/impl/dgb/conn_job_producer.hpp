@@ -25,6 +25,7 @@
 #include <impl/dgb/coin/work_ref_hash.hpp>
 #include <impl/dgb/config_pool.hpp>             // PoolConfig::share_period         // WorkRefHashInputs, make_work_ref_hash_params
 
+#include <core/author_fee.hpp>             // job_share_donation (the job's donation at its mint version)
 #include <core/coin_params.hpp>
 #include <core/target_utils.hpp>
 #include <core/uint256.hpp>
@@ -51,7 +52,12 @@ struct ConnJobRequest {
     double local_hash_rate = 0.0;               // the login's local rate (attempts/s; 0 unknown)
     std::optional<double> share_difficulty;     // the login's "/N" (none: no "/N")
     uint32_t now = 0;                           // wall clock (seconds)
-    uint16_t donation = 0;                      // share donation (u16, --give-author)
+    // The share donation (u16): the job's own when set (a split job), else
+    // give_author_pct's when set (--give-author), else the built-in donation
+    // of the version the job mints (core::job_share_donation, at the mint
+    // version asked below).
+    std::optional<uint16_t> donation;
+    std::optional<double> give_author_pct;
     // The tagged DOGE merged-mining commitment ([0x2c][44 B], empty when merged
     // mining is off): part of the coinbase scriptSig, so of the ref preimage.
     std::vector<unsigned char> aux_mm_scriptsig;
@@ -242,7 +248,7 @@ std::optional<coin::ConnCoinbasePplnsInputs> build_conn_job_inputs(
     rin.share_nonce        = 0;               // share commitment nonce (not block)
     rin.payout_script      = req.payout_script;
     rin.subsidy            = subsidy;
-    rin.donation           = req.donation;
+    rin.donation           = core::job_share_donation(req.donation, req.give_author_pct, mint_version);
     rin.stale_info         = req.stale_info;
     // V35 is segwit-activated (python SEGWIT_ACTIVATION_VERSION 35): every
     // V35 share carries segwit_data and its generation transaction starts

@@ -24,12 +24,15 @@
 #include <core/web_server.hpp>
 #include <core/uint256.hpp>
 #include <core/donation.hpp>
+#include <core/author_fee.hpp>
 #include <btclibs/util/strencodings.h>
 
 #include <cctype>
 #include <cmath>
+#include <atomic>
 #include <map>
 #include <memory>
+#include <optional>
 #include <cstdio>
 #include <ctime>
 #include <string>
@@ -745,7 +748,7 @@ TEST(DashboardData, NodeFeeIsZeroNotAbsentWhenNothingIsMiningLocally)
 // the author fee at all, though every share commits it.
 TEST(DashboardData, AuthorFeeHasItsOwnField)
 {
-    // (a) the default author fee and no node-owner fee: 0.1% is committed as
+    // (a) an author fee of 0.1% and no node-owner fee: 0.1% is committed as
     // round(65535 * 0.1 / 100) = 66, i.e. 66/65535 = 0.1007095...%.
     {
         MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
@@ -812,6 +815,42 @@ TEST(DashboardData, AuthorFeeHasItsOwnField)
     }
 }
 
+// BTC, BCH and DGB with no --give-author: the shares' donation follows the
+// version the node mints (core::author_fee_pct), so the author fee shown is
+// asked at each read: 66/65535 while V35 shares are minted, 328/65535 from the
+// first V36 share, with no restart. An explicit --give-author shows the same
+// value at both versions. The function replaces set_author_fee_percent's.
+TEST(DashboardData, AuthorFeeFollowsTheMintedShareVersion)
+{
+    MiningInterface mi(/*testnet=*/false, /*node=*/nullptr,
+                       c2pool::address::Blockchain::BITCOIN);
+    mi.set_author_fee_percent(2.5);   // overridden by the function below
+    std::atomic<int64_t> minted{35};
+    std::optional<double> give_author;   // unset: by share version
+    mi.set_author_fee_percent_fn([&minted, &give_author]() {
+        return core::author_fee_pct(give_author, minted.load());
+    });
+    const auto shown = [&mi]() { return mi.rest_local_stats(); };
+    {
+        auto stats = shown();
+        EXPECT_NEAR(stats["author_fee_percent"].get<double>(), 6600.0 / 65535.0, 1e-12);
+        EXPECT_NEAR(stats["donation_percent"].get<double>(), 6600.0 / 65535.0, 1e-12);
+        EXPECT_NEAR(stats["donation_proportion"].get<double>(), 66.0 / 65535.0, 1e-14);
+    }
+    minted = 36;   // the first V36 share
+    {
+        auto stats = shown();
+        EXPECT_NEAR(stats["author_fee_percent"].get<double>(), 32800.0 / 65535.0, 1e-12);
+        EXPECT_NEAR(stats["donation_percent"].get<double>(), 32800.0 / 65535.0, 1e-12);
+        EXPECT_NEAR(stats["donation_proportion"].get<double>(), 328.0 / 65535.0, 1e-14);
+    }
+    give_author = 0.3;   // --give-author 0.3: 197/65535 at both versions
+    for (int64_t v : {int64_t(35), int64_t(36)}) {
+        minted = v;
+        EXPECT_NEAR(shown()["author_fee_percent"].get<double>(), 19700.0 / 65535.0, 1e-12) << v;
+    }
+}
+
 namespace {
 
 std::string slurp_squashed(const std::string& rel)
@@ -847,6 +886,8 @@ std::size_t count_of(const std::string& hay, const std::string& needle)
 
 // Every coin binary hands its web server the author fee its shares carry,
 // and BCH / DGB the node-owner fee they arm (they showed fee 0 with --fee).
+// BTC, BCH and DGB hand it as a function of the share version the node mints
+// (their donation follows it with no --give-author).
 // c2pool-bip110 without --bip110-sharechain pays --give-author to the
 // --node-owner-address: author fee 0 there, and that part in the node fee;
 // with no --node-owner-address nobody is paid a node fee.
@@ -865,13 +906,17 @@ TEST(DashboardData, EveryCoinMainWiresItsFeesIntoItsWebServer)
         {"c2pool/main_dash.cpp", "web_server = std::make_unique<core::WebServer>(",
          "web_server->get_mining_interface()->set_author_fee_percent(dev_donation);", nullptr, nullptr},
         {"c2pool/main_btc.cpp", "mi->set_pool_fee_percent(node_owner_fee);",
-         "mi->set_author_fee_percent(dev_donation);", nullptr, nullptr},
+         "mi->set_author_fee_percent_fn([dev_donation, auto_ratchet]() { "
+         "return core::author_fee_pct(dev_donation, auto_ratchet->mint_version_peek()); });",
+         nullptr, nullptr},
         {"impl/bch/pool_entrypoint.hpp", "auto* mi = web_server->get_mining_interface();",
-         "mi->set_author_fee_percent(dev_donation);",
+         "mi->set_author_fee_percent_fn([dev_donation, job_share_version]() { "
+         "return core::author_fee_pct(dev_donation, job_share_version->load(std::memory_order_relaxed)); });",
          "mi->set_pool_fee_percent(armed_node_owner_fee);",
          "armed_node_owner_fee = node_owner_fee;"},
         {"c2pool/main_dgb.cpp", "auto* mi = web_server->get_mining_interface();",
-         "mi->set_author_fee_percent(give_author_pct);",
+         "mi->set_author_fee_percent_fn([give_author_pct, dgb_versions]() { "
+         "return core::author_fee_pct(give_author_pct, dgb_versions->mint_version_peek()); });",
          "mi->set_pool_fee_percent(armed_node_owner_fee);",
          "armed_node_owner_fee = node_owner_fee;"},
         {"c2pool/main_bip110.cpp", "web_server->set_dashboard_dir(dashboard_dir);",
@@ -884,7 +929,8 @@ TEST(DashboardData, EveryCoinMainWiresItsFeesIntoItsWebServer)
         const std::string m = slurp_squashed(l.file);
         const auto after = m.find(l.after);
         ASSERT_NE(after, std::string::npos) << l.file << ": " << l.after;
-        EXPECT_EQ(count_of(m, "set_author_fee_percent("), 1u) << l.file;
+        EXPECT_EQ(count_of(m, "set_author_fee_percent(") + count_of(m, "set_author_fee_percent_fn("), 1u)
+            << l.file;
         const auto author = m.find(l.author);
         ASSERT_NE(author, std::string::npos) << l.file << ": " << l.author;
         EXPECT_GT(author, after) << l.file << ": the author fee is set before its web server exists";

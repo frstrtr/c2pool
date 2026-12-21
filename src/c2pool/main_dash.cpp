@@ -170,6 +170,7 @@
 #include <impl/dash/stratum/work_source.hpp>   // dash::stratum::DASHWorkSource — concrete core::stratum::IWorkSource
 #include <impl/dash/template_source_arm.hpp>   // dash::publish_served_arm -- live template_source for the dashboard
 #include <impl/dash/mint_runloop.hpp>          // dash::mint — run-loop share minting (slice 3/3)
+#include <core/author_fee.hpp>                 // kAuthorFeeDefaultPct (--give-author default)
 #include <impl/dash/coin/v36_work_policy.hpp>    // dash::coin::resolve_v36_work_policy (DASH v36 network: work source)
 #include <impl/dash/stratum/tip_refresh.hpp>   // dash::stratum::fire_share_tip_refresh — bump + notify_all + dashboard refresh
 #include <impl/dash/local_mint_ledger.hpp>     // dash::mint::LocalMintLedger — display-only local orphan/sibling gauge
@@ -1276,7 +1277,7 @@ int run_selftest()
 // ingest legs that would populate NodeCoinState are later slices, so the
 // fallback arm still serves templates even WITH the flag.
 // Fee/donation flags (README design, LTC-path port — see the mint wiring):
-//   dev_donation        --give-author (donation_percentage), default 0.1%
+//   dev_donation        --give-author (donation_percentage), default 0.5%
 //   node_owner_fee      -f/--fee (node_owner_fee), default 0
 //   node_owner_address  --node-owner-address (fee destination, P2PKH)
 //   redistribute_mode   --redistribute (split/pplns/fee/boost/donate), default split
@@ -14179,7 +14180,7 @@ int main(int argc, char** argv)
     bool serve_staleness_sentinel = true;
     uint64_t oracle_grad_blocks = 5000;        // --oracle-graduation-blocks N (consecutive clean)
     uint64_t oracle_class_coverage = 20;       // --oracle-class-coverage K (per height class)
-    double dev_donation = 0.1;                 // --give-author (donation_percentage; README default 0.1%)
+    double dev_donation = core::kAuthorFeeDefaultPct;   // --give-author (donation_percentage; default 0.5%)
     std::string coinbase_text;                 // --coinbase-text (empty => network default from the SSOT)
     double node_owner_fee = 0.0;               // -f / --fee (node_owner_fee; default 0)
     std::string node_owner_address;            // --node-owner-address (fee destination)

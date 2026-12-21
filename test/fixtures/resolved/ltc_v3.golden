@@ -1,5 +1,5 @@
 meta.data_dir=<DATADIR> source=cli
-money.give_author_pct=0.1 source=compiled
+money.give_author_pct=0.5 source=compiled
 sharechain.listen=0.0.0.0:9326 source=compiled
 stratum.tls_bind=3334 source=cli
 stratum.tls_cert=/etc/c2pool/fullchain.pem source=cli

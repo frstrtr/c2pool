@@ -575,8 +575,10 @@ TEST(DashMintRunloop, DonationPercentToU16Mapping)
 {
     using dash::mint::donation_percent_to_u16;
     EXPECT_EQ(donation_percent_to_u16(0.0), 0);
-    EXPECT_EQ(donation_percent_to_u16(0.1), 66);     // README default 0.1%
-    EXPECT_EQ(donation_percent_to_u16(0.5), 328);    // p2pool default 0.5%
+    EXPECT_EQ(donation_percent_to_u16(0.1), 66);
+    EXPECT_EQ(donation_percent_to_u16(0.5), 328);    // the default 0.5%
+    EXPECT_EQ(dash::mint::MintFeePolicy{}.donation_u16, 328);
+    EXPECT_EQ(dash::mint::MintFeePolicy{}.donation_u16, donation_percent_to_u16(core::kAuthorFeeDefaultPct));
     EXPECT_EQ(donation_percent_to_u16(2.5), 1638);
     EXPECT_EQ(donation_percent_to_u16(100.0), 65535);
     EXPECT_EQ(donation_percent_to_u16(250.0), 65535);  // clamped
