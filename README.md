@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/frstrtr/c2pool/actions/workflows/build.yml/badge.svg)](https://github.com/frstrtr/c2pool/actions/workflows/build.yml)
 [![Claude for Open Source](https://img.shields.io/badge/Claude%20for%20Open%20Source-supported-D97757?logo=claude&logoColor=white)](https://claude.com/contact-sales/claude-for-oss)
+[![c2pool Dash pool: live hashrate on MiningBoard](https://miningboard.com/widget/pools/dash.voidbind.com.svg?coin=DASH)](https://miningboard.com/pools/dash.voidbind.com)
 
 Mine Dash or Litecoin + Dogecoin with no pool operator holding your coins.
 Every block pays miners directly in the coinbase. No account, no sign-up, no
@@ -47,8 +48,10 @@ address. The password is `x`.
   `stratum+tcp://sg.ltc.voidbind.com:9327` (no TLS there yet). It is a
   second server of the same pool: the same share chain and the same
   payouts.
-- **Fee:** no node fee. Shares mined on these nodes carry the default 0.1%
-  author donation (`--give-author`).
+- **Fee:** 0.5%. Shares mined on these nodes carry a 0.5% author donation
+  (`--give-author 0.5`; the program's default is 0.1%). There is no node fee.
+  bip110.voidbind.com does the same. The nodes btc, bch and dgb.voidbind.com
+  take a 0.5% node fee and no author donation.
 - **Dash address:** use a standard Dash address (it starts with `X`). The
   node pays only that address type.
 - **Litecoin address:** use a single-key address: legacy (`L...`) or native

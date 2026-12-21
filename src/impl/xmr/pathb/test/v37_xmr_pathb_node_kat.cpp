@@ -390,6 +390,15 @@
 //                as the never-restarted one; a store pruned at min(P-51,
 //                the first x with H(x) > H(L - J) - F - Fresh, view):
 //                Phase1 at its root until the floor passes it.
+//   storestart   the start's choice for every load fault, the loads it makes,
+//                its lines and the status line word for word;
+//   ebraise      the start with a larger --journal-depth over a pruned store:
+//                it runs at the largest depth the store carries, mines as the
+//                never-restarted node of that depth, and reaches the depth
+//                asked over later starts, over one when its prune kept what
+//                the depth asked needs; after falls; with a damaged row;
+//   ebraisewire  that node's header replies and header requests are cut at
+//                the depth it runs with.
 //   ebedges      a node restarted from its pruned store and the never-
 //                restarted node: side branches forking at R - J_0 and R - 1
 //                (R = L - J), their carriers carrying receipts: on the fork
@@ -2932,10 +2941,11 @@ struct PruneFloorsWant {
 // while no bin is sealed at or before the body floor) or a flag (positions through L); the node's own horizon of a
 // store launched here (min(s(L), L - P-04 + 1), s(L) one position below the first x with H(x) >= f - Fresh, f the
 // P-37 floor at the anchor L - J + 1: max(b0, H(anchor - J - J_0) - 2 x (F + Fresh) + 1)) and the view horizon
-// (L - J) - J_0.
+// (L - J) - J_0. `keep_for` above J: the own horizon's f and P-04 take it for J, the anchor and the view horizon do
+// not.
 PruneFloorsWant want_floors(std::uint64_t L, std::uint64_t J, std::optional<std::uint64_t> body_keep = std::nullopt,
                             std::optional<std::uint64_t> header_keep = std::nullopt,
-                            std::optional<std::uint64_t> side_keep = std::nullopt) {
+                            std::optional<std::uint64_t> side_keep = std::nullopt, std::uint64_t keep_for = 0) {
     const pb::LaneParams& p = pb::kRuledLaneParams;
     const std::uint64_t j0 = pb::journal_j0(p, pb::kSealDepth), nrt = pb::join_n_rt(p);
     std::uint64_t p51_bodies = 0, p51_headers = 0;
@@ -2949,14 +2959,15 @@ PruneFloorsWant want_floors(std::uint64_t L, std::uint64_t J, std::optional<std:
     }
     const auto through = [L](std::uint64_t n) { return L + 1 > n ? L + 1 - n : 0; };
     const std::uint64_t anchor = L + 1 - J;
-    const std::uint64_t at = anchor > J + j0 ? anchor - J - j0 : 0;
+    const std::uint64_t jk = std::max(J, keep_for);
+    const std::uint64_t at = anchor > jk + j0 ? anchor - jk - j0 : 0;
     const std::uint64_t span2 = 2 * (p.open_bins + p.fresh_max);
     const std::uint64_t ha = h_pos(std::max<std::uint64_t>(at, 1));
     const std::uint64_t f = std::max<std::uint64_t>(kLaneB0, (ha > span2 ? ha - span2 : 0) + 1);
     const std::uint64_t floor_h = f > p.fresh_max + 1 ? f - p.fresh_max - 1 : 0;
     std::uint64_t s = 1;
     while (h_pos(s) <= floor_h) ++s;
-    const std::uint64_t own = std::min(s - 1, through(std::max<std::uint64_t>(1152, J)));
+    const std::uint64_t own = std::min(s - 1, through(std::max<std::uint64_t>(1152, jk)));
     const std::uint64_t view = L - J - j0;
     PruneFloorsWant w;
     w.bodies = std::min({body_keep ? through(*body_keep) : p51_bodies, own, view});
@@ -2965,8 +2976,23 @@ PruneFloorsWant want_floors(std::uint64_t L, std::uint64_t J, std::optional<std:
     return w;
 }
 
+// The tips above L to which a leg grows a copy of the prune chain, from the formulas alone: ebraise's last start, the
+// one that runs at the depth asked, and the first tip at which the store of ebrestart's span root loads. Each leg takes
+// its tip from here and the net holds the Monero rows of the higher one; the legs that mine above L end below it (the
+// raise's tip lies more than J above L).
+namespace ebn {
+struct Raise {
+    std::uint64_t root, jfit, asked, tip;
+};
+struct SpanRoot {
+    std::uint64_t root, tip;
+};
+Raise raise_at(std::uint64_t L, std::uint64_t J);
+SpanRoot span_root_at(std::uint64_t L, std::uint64_t J);
+}  // namespace ebn
+
 struct PruneChain {
-    JoinNet net{900};
+    JoinNet net{rows_for(std::max(ebn::raise_at(kPruneL, kPruneJ).tip, ebn::span_root_at(kPruneL, kPruneJ).tip))};
     std::optional<KatStoreNode> sn;
     MemoryKv young_kv;
     std::uint64_t fb = 0, fs = 0;
@@ -3146,6 +3172,28 @@ void prune_default() {
     check(r.floors_set && r.floors.sides == w.sides && r.floors.bodies == w.bodies && w.sides > 0,
           "prune default: the report carries the floors it applied (floors.sides " + std::to_string(r.floors.sides) +
                   ", floors.bodies " + std::to_string(r.floors.bodies) + ")");
+    // the depth asked, as the daemon sets it: the default one changes nothing; twice it lowers the body and record floors
+    {
+        Harness hk(c.net);
+        pb::PathbNodeConfig cfg = hk.config(kat_table(c.net), true, kPruneJ);
+        cfg.prune_for_depth = kPruneJ;
+        const std::size_t b = load_node(hk, c.sn->kv, cfg);
+        const pb::PathbNode::PruneReport rb = hk[b].prune(hk.now);
+        check(rb.written && rb.root == r.root && rb.first == r.first && rb.floors.bodies == r.floors.bodies
+                      && rb.floors.records == r.floors.records && rb.floors.sides == r.floors.sides
+                      && hk.kvs.back()->data == kv.data,
+              "prune default: with the default depth asked the same floors, the same store");
+        cfg.prune_for_depth = 2 * kPruneJ;
+        const std::size_t d = load_node(hk, c.sn->kv, cfg);
+        const PruneFloorsWant wk = want_floors(kPruneL, kPruneJ, std::nullopt, std::nullopt, std::nullopt, 2 * kPruneJ);
+        const pb::PathbNode::PruneFloors fk = hk[d].prune_floors(hk.now);
+        check(fk.bodies == wk.bodies && fk.records == wk.records && fk.sides == wk.sides && wk.bodies < w.bodies
+                      && wk.sides == w.sides && hk[d].store().journal_depth() == kPruneJ
+                      && hk[d].store().base_pos() == h[a].store().base_pos(),
+              "prune default: with twice the default depth asked the floors (" + floors_text(fk) + ") = the formulas ("
+                      + std::to_string(wk.bodies) + ", " + std::to_string(wk.records) + ", " + std::to_string(wk.sides)
+                      + "); the journal as before");
+    }
     check(h[a].tree().genesis().pos == w.bodies && h[a].tree().genesis().id == at_fb && h[a].tree().find(below_fb) == nullptr
                   && h[a].bodies().get(at_fb) != nullptr && h[a].bodies().get(below_fb) == nullptr,
           "prune default: tree nodes and bodies from the body floor, none below");
@@ -3398,12 +3446,15 @@ void prune_hold() {
 //   fall edge a fall to L_b (the lowest tip with H(L_b - J - J_0) = H(anchor - J - J_0)) loads; to L_b - 1:
 //             Phase1 at the tree root (the joiner path);
 //   J raised  no fall: a restart with the largest J' whose H(L - J' - J_0) is the anchor's loads; J' + 1: Phase1
-//             at the tree root; J 64 loads;
+//             at the tree root; J 64 loads. The fault names J', whatever larger depth was asked; on the store without
+//             its bodies from the root to s2(L), which stops a load right after the tree root, one depth per Monero
+//             height from J to J' passes the root, J' + 1 does not;
 //   mining    the restarted node mines 120 positions as the never-restarted node: the same lane digest after
 //             each, no alarm, entry_floor() unchanged;
 //   span root a store pruned at min(P-51, s_span(L), view), s_span the first x with H(x) > H(L - J) - F - Fresh:
 //             the restart at L faults Phase1 at its root (the joiner path); the same store extended to the first tip
-//             whose floor is above H(root) + Fresh loads, one position before it faults.
+//             whose floor is above H(root) + Fresh loads, one position before it faults. The depth it names is below
+//             J_0, one position before that tip J_0 - 1.
 namespace ebn {
 
 const pb::LaneParams& P = pb::kRuledLaneParams;
@@ -3414,6 +3465,27 @@ std::uint64_t floor_at(std::uint64_t L, std::uint64_t J) {
     const std::uint64_t at = L > J + j0() ? L - J - j0() : 0;
     const std::uint64_t ha = h_pos(at), span2 = 2 * (P.open_bins + P.fresh_max);
     return std::max<std::uint64_t>(kLaneB0, (ha > span2 ? ha - span2 : 0) + 1);
+}
+
+// The store at L under the root a session of depth J prunes to: J_fit, the largest depth whose floor at L lies above
+// H(root) + Fresh; asked, past 2 x J_fit by the 12 positions of one Monero height; the tip whose start runs at it.
+Raise raise_at(std::uint64_t L, std::uint64_t J) {
+    Raise r{want_floors(L, J).bodies, J, 0, 0};
+    while (r.jfit < L && floor_at(L, r.jfit + 1) > h_pos(r.root) + P.fresh_max) ++r.jfit;
+    r.asked = 2 * r.jfit + 12;
+    r.tip = L + (r.asked - r.jfit);
+    return r;
+}
+
+// A root at min(P-51, s_span, view), s_span the first x with H(x) > H(L - J) - F - Fresh, and the first tip from L on
+// whose floor lies above H(root) + Fresh.
+SpanRoot span_root_at(std::uint64_t L, std::uint64_t J) {
+    std::uint64_t s_span = 1;
+    const std::uint64_t floor_span = h_pos(L - J) - (P.open_bins + P.fresh_max);
+    while (h_pos(s_span) <= floor_span) ++s_span;
+    SpanRoot s{std::min(want_floors(L, J).sides, s_span), L};
+    while (floor_at(s.tip, J) <= h_pos(s.root) + P.fresh_max) ++s.tip;
+    return s;
 }
 
 std::uint64_t s2_at(std::uint64_t f, std::uint64_t root) {
@@ -3427,6 +3499,28 @@ pb::LoadResult load_at(const KatNet& net, MemoryKv& kv, std::uint64_t J) {
     in.T = kat_table(net);
     in.journal_depth = J;
     return pb::pathb_load(kv, net.pool_id, net.rules_g, in);
+}
+
+// The daemon's start over `kv` with --journal-depth `asked`; `loads`: the depths it loaded at, in order.
+pb::StoreForStart start_at(const KatNet& net, MemoryKv& kv, std::uint64_t asked, std::vector<std::uint64_t>& loads) {
+    loads.clear();
+    return pb::load_store_for_start(
+            [&](std::uint64_t depth) {
+                loads.push_back(depth);
+                return load_at(net, kv, depth);
+            },
+            j0(), asked);
+}
+
+// A node over a started store, as the daemon builds it: configured with the depth asked, then with the two depths the
+// start gives it.
+std::size_t started_node(Harness& h, pb::StoreForStart& st, std::uint64_t asked, MemoryKv* kv) {
+    if (!st.lr.state) return SIZE_MAX;
+    const std::size_t i = h.nodes.size();
+    pb::PathbNodeConfig cfg = h.config(kat_table(h.net), true, asked);
+    pb::configure_depths(cfg, st, asked);
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(i), std::move(*st.lr.state), kv));
+    return i;
 }
 
 std::string fault_text(const pb::LoadResult& r) {
@@ -3448,10 +3542,9 @@ bool same_bins(const pb::BinStore& x, const pb::BinStore& y, const pb::Hash32& a
     return true;
 }
 
-// The store after a fall to `lf`: the chain's store at lf, its records below the pruned root (and K_BWORK) as the
-// prune at L wrote them, K_PHEAD's first_pos / root_pos / base_pos the prune's, journal_base the session's.
-MemoryKv fallen(const PruneChain& c, const MemoryKv& pruned, std::uint64_t lf, std::uint64_t journal_base) {
-    MemoryKv kv = c.kv_at.at(lf);
+// The store after a fall: `kv` the chain's unpruned store at the tip it falls to, its records below the pruned root (and
+// K_BWORK) as the prune wrote them, K_PHEAD's first_pos / root_pos / base_pos the prune's, journal_base the session's.
+MemoryKv fallen(MemoryKv kv, const MemoryKv& pruned, std::uint64_t journal_base) {
     const pb::StoreHead hp = *pb::decode_phead(pruned.data.at(pb::store_keys::phead(0)));
     for (std::uint64_t x = 0; x < hp.root_pos; ++x) {
         const std::string k = pb::store_keys::pcarrier(0, x);
@@ -3469,6 +3562,10 @@ MemoryKv fallen(const PruneChain& c, const MemoryKv& pruned, std::uint64_t lf, s
     h.journal_base = journal_base;
     kv.data[pb::store_keys::phead(0)] = pb::encode_phead(h);
     return kv;
+}
+// To `lf`, one of the chain's fall tips, from the prune at L.
+MemoryKv fallen(const PruneChain& c, const MemoryKv& pruned, std::uint64_t lf, std::uint64_t journal_base) {
+    return fallen(c.kv_at.at(lf), pruned, journal_base);
 }
 
 }  // namespace ebn
@@ -3542,6 +3639,32 @@ void ebrestart() {
                       && r3.fault == pb::StoreFault::None,
               "ebrestart J raised: no fall; J' " + std::to_string(jmax) + " loads (" + fault_text(r1) + "), J' + 1 faults Phase1 "
               "at the tree root (" + fault_text(r2) + "), J 64 loads (" + fault_text(r3) + ")");
+        MemoryKv k4 = kvp;
+        const pb::LoadResult r4 = load_at(c.net, k4, L);
+        check(r2.check == pb::kPhase1Root && r2.depth_max == jmax && r4.fault == pb::StoreFault::Phase1 && r4.at == root
+                      && r4.check == pb::kPhase1Root && r4.depth_max == jmax && !r1.depth_max && !r3.depth_max,
+              "ebrestart J raised: the fault at the tree root names J' (" + std::to_string(r2.depth_max.value_or(0))
+                      + " asked with J' + 1, " + std::to_string(r4.depth_max.value_or(0)) + " asked with L)");
+        // a load of this copy that passes the tree root ends at s2, the first position whose body it needs
+        MemoryKv k5 = kvp;
+        for (std::uint64_t x = root + 1; x <= s2_l; ++x) {
+            pb::CarrierRecord rec = *pb::decode_pcarrier(k5.data.at(pb::store_keys::pcarrier(0, x)));
+            rec.kind = pb::RecordBody::None;
+            rec.bytes.clear();
+            k5.data[pb::store_keys::pcarrier(0, x)] = pb::encode_pcarrier(rec);
+        }
+        const std::uint64_t named = r4.depth_max.value_or(0);
+        std::uint64_t tried = 0, passed = 0;
+        for (std::uint64_t j = J; j <= std::min(named, L); j += 12) {  // 12 positions per Monero height (h_pos)
+            const pb::LoadResult r = load_at(c.net, k5, j);
+            ++tried;
+            if (r.fault == pb::StoreFault::Phase1 && r.check == 3 && r.at == s2_at(floor_at(L, j), root)) ++passed;
+        }
+        const pb::LoadResult r5 = load_at(c.net, k5, named), r6 = load_at(c.net, k5, named + 1);
+        check(tried > 1 && passed == tried && r5.fault == pb::StoreFault::Phase1 && r5.check == 3
+                      && r6.fault == pb::StoreFault::Phase1 && r6.at == root && r6.check == pb::kPhase1Root,
+              "ebrestart J raised: " + std::to_string(passed) + " of " + std::to_string(tried) + " depths from J to J', one per "
+              "Monero height, and J' itself pass the tree root; J' + 1 does not");
     }
     // mining after the restart
     {
@@ -3569,10 +3692,8 @@ void ebrestart() {
     }
     // a store pruned at min(P-51, s_span, view)
     {
-        std::uint64_t s_span = 1;
-        const std::uint64_t floor_span = h_pos(L - J) - (P.open_bins + P.fresh_max);
-        while (h_pos(s_span) <= floor_span) ++s_span;
-        const std::uint64_t span_root = std::min(c.fs, s_span);
+        const SpanRoot sr = span_root_at(L, J);
+        const std::uint64_t span_root = sr.root, l_ok = sr.tip;
         KatStoreNode sn2 = *c.sn;
         const std::uint64_t nrt = pb::join_n_rt(P);
         const std::optional<pb::LaneBatch> pb6 =
@@ -3580,8 +3701,6 @@ void ebrestart() {
         check(pb6 && pb::commit_lane_batch(sn2.kv, *pb6), "ebrestart span root: the prune batch at the span root commits");
         MemoryKv k0 = sn2.kv;
         const pb::LoadResult r0 = load_at(c.net, k0, J);
-        std::uint64_t l_ok = L;
-        while (floor_at(l_ok, J) <= h_pos(span_root) + P.fresh_max) ++l_ok;
         store_chain(sn2, l_ok - 1 - L, 0x91, 1, 36);
         MemoryKv k1 = sn2.kv;
         const pb::LoadResult r1 = load_at(c.net, k1, J);
@@ -3593,6 +3712,331 @@ void ebrestart() {
               "ebrestart span root: a store pruned at min(P-51, s_span, view) = " + std::to_string(span_root) + ": the restart at L faults "
               "Phase1 at its root (the joiner path; " + fault_text(r0) + "); extended to " + std::to_string(l_ok - 1)
                       + ": Phase1 (" + fault_text(r1) + "); to " + std::to_string(l_ok) + ": loads (" + fault_text(r2) + ")");
+        check(r0.check == pb::kPhase1Root && r0.depth_max && *r0.depth_max < j0() && r1.check == pb::kPhase1Root
+                      && r1.depth_max == j0() - 1 && !r2.depth_max,
+              "ebrestart span root: the depth the fault names is below J_0: " + std::to_string(r0.depth_max.value_or(0))
+                      + " at L, " + std::to_string(r1.depth_max.value_or(0)) + " one position before the first tip that loads");
+        // the start: no second load below J_0, at the default depth and at a larger one
+        std::vector<std::uint64_t> loads, loads2;
+        const pb::StoreForStart sj = start_at(c.net, k0, J, loads), sl = start_at(c.net, k0, L, loads2);
+        check(sj.what == pb::StoreStart::NoDepth && sj.depth == J && loads == std::vector<std::uint64_t>{J}
+                      && sl.what == pb::StoreStart::NoDepth && sl.depth == L && loads2 == std::vector<std::uint64_t>{L}
+                      && sj.lr.at == span_root && !sj.lr.state && !sl.lr.state,
+              "ebrestart span root: the start finds no lawful depth, with J_0 and with L asked, after one load each");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// storestart: what the start does with a load's result, for every fault, check and named depth; the loads it makes;
+// its lines and the status line, word for word.
+void storestart() {
+    using pb::StoreFault;
+    using pb::StoreStart;
+    const std::uint64_t j0 = ebn::j0(), most = 2 * j0, asked = 4 * j0;
+    const auto choose = [&](StoreFault f, unsigned n, std::optional<std::uint64_t> d, std::uint64_t a) {
+        return pb::choose_store_start(f, static_cast<std::uint8_t>(n), d, j0, a);
+    };
+    const auto is = [](const pb::StoreStartChoice& c, StoreStart what, std::uint64_t depth) {
+        return c.what == what && c.depth == depth;
+    };
+    // the faults: None and NoHead run as they are; of the others only Phase1 at the tree root reads the named depth
+    unsigned run = 0, failed = 0;
+    for (unsigned i = 0; i <= static_cast<unsigned>(StoreFault::Work); ++i) {
+        const StoreFault f = static_cast<StoreFault>(i);
+        if (f == StoreFault::Phase1) continue;
+        const pb::StoreStartChoice c = choose(f, pb::kPhase1Root, most, asked);
+        run += is(c, StoreStart::Run, asked) && (f == StoreFault::None || f == StoreFault::NoHead) ? 1 : 0;
+        failed += is(c, StoreStart::Failed, asked) && f != StoreFault::None && f != StoreFault::NoHead ? 1 : 0;
+    }
+    check(run == 2 && failed == static_cast<unsigned>(StoreFault::Work) - 2,
+          "storestart: None and NoHead run; every other fault but Phase1 is a failed load, whatever depth stands beside it");
+    bool others = true;
+    for (unsigned n = 0; n <= 5; ++n)
+        if (n != pb::kPhase1Root) others = others && is(choose(StoreFault::Phase1, n, most, asked), StoreStart::Failed, asked);
+    check(others, "storestart: Phase1 at any place but the tree root: a failed load, no second one");
+    check(is(choose(StoreFault::Phase1, 1, std::nullopt, asked), StoreStart::NoDepth, asked)
+                  && is(choose(StoreFault::Phase1, 1, 0, asked), StoreStart::NoDepth, asked)
+                  && is(choose(StoreFault::Phase1, 1, j0 - 1, asked), StoreStart::NoDepth, asked)
+                  && is(choose(StoreFault::Phase1, 1, j0 - 1, j0), StoreStart::NoDepth, j0),
+          "storestart: the tree root, no depth or one below J_0: no lawful depth");
+    check(is(choose(StoreFault::Phase1, 1, j0, asked), StoreStart::LoadAgain, j0)
+                  && is(choose(StoreFault::Phase1, 1, most, asked), StoreStart::LoadAgain, most)
+                  && is(choose(StoreFault::Phase1, 1, asked - 1, asked), StoreStart::LoadAgain, asked - 1)
+                  && is(choose(StoreFault::Phase1, 1, asked, asked), StoreStart::Failed, asked),
+          "storestart: the tree root, a depth from J_0 up and below the one asked: load again at it");
+    // the loads
+    struct Seen {
+        StoreStart what = StoreStart::Failed;
+        std::uint64_t depth = 0;
+        StoreFault fault = StoreFault::None;
+        std::vector<std::uint64_t> loads;
+        std::uint64_t run = 0, keep = 0;  // the two depths of the node's configuration
+    };
+    const auto start = [&](const std::vector<std::pair<StoreFault, unsigned>>& results, std::uint64_t named) {
+        Seen s;
+        const pb::StoreForStart st = pb::load_store_for_start(
+                [&](std::uint64_t depth) {
+                    pb::LoadResult r;
+                    const std::size_t i = s.loads.size();
+                    s.loads.push_back(depth);
+                    r.fault = i < results.size() ? results[i].first : StoreFault::Scan;
+                    r.check = static_cast<std::uint8_t>(i < results.size() ? results[i].second : 0);
+                    if (r.fault == StoreFault::Phase1 && r.check == pb::kPhase1Root) r.depth_max = named;
+                    return r;
+                },
+                j0, asked);
+        s.what = st.what;
+        s.depth = st.depth;
+        s.fault = st.lr.fault;
+        pb::PathbNodeConfig cfg;
+        cfg.journal_depth = asked;  // as the daemon sets it before the start
+        pb::configure_depths(cfg, st, asked);
+        s.run = cfg.journal_depth;
+        s.keep = cfg.prune_for_depth;
+        return s;
+    };
+    using Loads = std::vector<std::uint64_t>;
+    const Seen s0 = start({{StoreFault::None, 0}}, most);
+    const Seen s1 = start({{StoreFault::Phase1, 1}, {StoreFault::None, 0}}, most);
+    const Seen s2 = start({{StoreFault::Phase1, 1}, {StoreFault::Phase2, 1}}, most);
+    const Seen s3 = start({{StoreFault::Phase1, 1}, {StoreFault::Phase1, 1}}, most);
+    const Seen s4 = start({{StoreFault::Phase1, 3}}, most);
+    const Seen s5 = start({{StoreFault::Phase1, 1}}, j0 - 1);
+    check(s0.what == StoreStart::Run && s0.depth == asked && s0.loads == Loads{asked}
+                  && s1.what == StoreStart::Run && s1.depth == most && s1.loads == Loads({asked, most}),
+          "storestart: a store that loads runs at the depth asked; one that carries less is loaded once more and runs at it");
+    check(s2.what == StoreStart::Failed && s2.depth == asked && s2.fault == StoreFault::Phase2
+                  && s2.loads == Loads({asked, most}) && s3.what == StoreStart::Failed && s3.depth == asked
+                  && s3.loads == Loads({asked, most}),
+          "storestart: a second load that fails is a failed load with the depth asked; never a third load");
+    const Seen s6 = start({{StoreFault::Phase1, 1}, {StoreFault::NoHead, 0}}, most), s7 = start({{StoreFault::NoHead, 0}}, most);
+    check(s6.what == StoreStart::Failed && s6.depth == asked && s6.fault == StoreFault::Phase1
+                  && s6.loads == Loads({asked, most}) && s7.what == StoreStart::Run && s7.fault == StoreFault::NoHead
+                  && s7.loads == Loads{asked},
+          "storestart: no head at the first load is an empty store; none at the second one is a failed load with the first "
+          "one's fault, never an empty store");
+    check(s4.what == StoreStart::Failed && s4.loads == Loads{asked} && s5.what == StoreStart::NoDepth && s5.loads == Loads{asked},
+          "storestart: one load for a fault at another place and for a store no lawful depth loads");
+    check(s0.run == asked && s1.run == most && s2.run == asked && s3.run == asked && s4.run == asked && s5.run == asked
+                  && s0.keep == asked && s1.keep == asked && s2.keep == asked && s3.keep == asked && s4.keep == asked
+                  && s5.keep == asked,
+          "storestart: the node is configured with the depth the start gives it, its prune with the depth asked; both are "
+          "the depth asked after a failed load and with no lawful depth");
+    // the lines (J_0 1,152; the tips are the prune chain's 8,400 and its young 5,000)
+    check(pb::store_carries_line("DIR", most, asked, j0)
+                  == "store: DIR carries --journal-depth up to 2304; 4608 was asked. Running at 2304. Once the best position "
+                     "is 2304 higher than now, one restart runs at 4608. Before going back to an older version, stop the "
+                     "node, copy DIR, and set --journal-depth to 1152.",
+          "storestart: the line of a store that carries less than asked");
+    check(pb::store_carries_line("DIR", most, 3 * j0, j0)
+                  == "store: DIR carries --journal-depth up to 2304; 3456 was asked. Running at 2304. Once the best position "
+                     "is 1152 higher than now, one restart runs at 3456. Before going back to an older version, stop the "
+                     "node, copy DIR, and set --journal-depth to 1152.",
+          "storestart: the same line for a depth asked that is nearer");
+    const std::string waits = "\nThe node waits for a Path B peer and gives out no work until it has joined. Joining replaces "
+                              "this store: to keep it, stop the node and copy DIR before it joins.";
+    pb::StoreForStart st;
+    st.what = StoreStart::NoDepth;
+    st.lr.fault = StoreFault::Phase1;
+    st.lr.check = pb::kPhase1Root;
+    st.lr.at = kYoungL;
+    check(pb::store_failed_lines("DIR", st, j0)
+                  == "store: DIR load failed: cut too high for any --journal-depth from 1152 up (root 5000): another "
+                     "version or a deep fall of the chain." + waits,
+          "storestart: the lines of a store no lawful depth loads");
+    st.what = StoreStart::Failed;
+    st.lr.fault = StoreFault::Phase2;
+    check(pb::store_failed_lines("DIR", st, j0)
+                  == "store: DIR load failed (fault 10 at 5000, check 1): damaged, or written by another version." + waits,
+          "storestart: the lines of any other load failure");
+    st.lr.fault = StoreFault::Poisoned;
+    check(pb::store_failed_lines("DIR", st, j0) == "store: DIR: a write into it failed in an earlier run." + waits,
+          "storestart: the lines of a store with the mark of a failed write");
+    check(pb::journal_depth_help()
+                  == "  --journal-depth <n>          positions rewound by the journal (default and floor 1152; raise only; a store\n"
+                     "                               cut for less needs one later restart for a raise, the start line says when)\n"
+                  && j0 == 1152,
+          "storestart: the help line, with J_0 as its floor");
+    const auto line = [](std::uint64_t tip, std::uint64_t base, std::uint64_t a) {
+        return pb::journal_depth_line(tip, base, a).value_or("none");
+    };
+    check(line(kPruneL, kPruneL - most, asked) == "  journal depth 2304 of 4608" && line(kYoungL, 0, kPruneL) == "  journal depth 5000 of 8400"
+                  && line(0, 0, j0) == "  journal depth 0 of 1152" && line(kPruneL, kPruneL - asked, asked) == "none"
+                  && line(kPruneL, 0, asked) == "none",
+          "storestart: the status line while the node can rewind less than asked, a young chain included; none otherwise");
+}
+
+// ---------------------------------------------------------------------------
+// ebraise (the prune chain pruned at L = 8,400 by a node with J_0): the start with --journal-depth raised past what the
+// store carries. J_fit: the largest J whose floor at L lies above H(root) + Fresh; asked: past 2 x J_fit by the 12
+// positions of one Monero height, so that one more start is not enough.
+//   run       two loads, the second at J_fit; the node equals the never-restarted node with that depth (its chain
+//             built anew) and mines 120 positions as that one;
+//   falls     the root cut at the session's tip L + 1 and a fall to L: one position less than at L + 1; as deep as
+//             J_fit - J_0: exactly J_0; one deeper: no lawful depth, one load;
+//   damaged   a row the second load replays without its body: that load fails elsewhere, no third one;
+//   steps     after J_fit - 1 more positions (the tree root still where it was) the store carries 2 x J_fit - 1; after
+//             13 more the whole depth asked, with one load.
+//   keep      the node that runs on at J_fit to that last tip without a start between: its prune with the depth asked
+//             leaves the tree root where it was and one start reaches the whole depth asked, as many positions above L
+//             as the start line at L names; a prune for the depth it runs with alone moves the root and that start
+//             carries less.
+void ebraise() {
+    using namespace ebn;
+    PruneChain& c = prune_chain();
+    const std::uint64_t J = kPruneJ, L = kPruneL;
+    const PruneFloorsWant w = want_floors(L, J);
+    const Raise goal = raise_at(L, J);
+    const std::uint64_t root = goal.root, jfit = goal.jfit, asked = goal.asked;
+    KatStoreNode sn = *c.sn;
+    const std::optional<pb::LaneBatch> cut =
+            pb::prune_batch(0, sn.head, sn.n.tree, sn.n.store, sn.n.bodies, w.records, root);
+    check(cut && pb::commit_lane_batch(sn.kv, *cut), "ebraise: the store pruned at " + std::to_string(root));
+    const MemoryKv kvl = sn.kv;
+    // n positions more; false where the chain cannot grow: store_chain says at which one, and the leg ends there
+    const auto grown = [](KatStoreNode& x, std::uint64_t n, std::uint64_t seed) {
+        return store_chain(x, n, 0x91, 1, seed).size() == n;
+    };
+    std::vector<std::uint64_t> loads;
+    using Loads = std::vector<std::uint64_t>;
+    const auto same = [&](const pb::StoreForStart& s, pb::StoreStart what, std::uint64_t depth, const Loads& want) {
+        return s.what == what && s.depth == depth && loads == want;
+    };
+    const auto text = [&](const pb::StoreForStart& s) {
+        return std::to_string(loads.size()) + " load(s), depth " + std::to_string(s.depth) + ", " + fault_text(s.lr);
+    };
+    // run
+    MemoryKv kf = kvl;
+    pb::StoreForStart first = start_at(c.net, kf, asked, loads);
+    {
+        pb::StoreForStart& s = first;
+        check(jfit > J && same(s, pb::StoreStart::Run, jfit, {asked, jfit}),
+              "ebraise run: " + std::to_string(asked) + " asked: the store loads again and runs at " + std::to_string(jfit) + " ("
+                      + text(s) + ")");
+        KatNode twin(c.net, jfit);
+        bool placed = true;
+        for (std::uint64_t x = 1; x <= L && placed; ++x)
+            placed = place_direct(twin, *c.sn->n.bodies.get(*c.sn->n.store.best_at(x))).outcome == pb::WriteOutcome::Extended;
+        Harness hb(c.net), ht(c.net);
+        const std::size_t b = started_node(hb, s, asked, nullptr);
+        ht.nodes.push_back(node_from(ht, twin, jfit, 0));
+        bool eq = placed && b != SIZE_MAX;
+        const std::uint64_t f = floor_at(L, jfit);
+        check(eq && hb[b].store().journal_depth() == jfit && hb[b].store().base_pos() == ht[0].store().base_pos()
+                      && hb[b].store().base_pos() == L - jfit && hb[b].lane_digest() == ht[0].lane_digest()
+                      && same_bins(hb[b].store(), ht[0].store(), ht[0].store().best_tip(), f, f + 4)
+                      && pb::journal_depth_line(L, hb[b].store().base_pos(), asked)
+                                 == "  journal depth " + std::to_string(jfit) + " of " + std::to_string(asked),
+              "ebraise run: the journal base, the lane digest and the entries of the bins f .. f + 4 are those of the "
+              "never-restarted node with that depth; the status line says how much of it");
+        hb.mon_tip = ht.mon_tip = h_pos(L) + 1;
+        for (int i = 0; i < 120 && eq; ++i) {
+            if (i % 12 == 0) {
+                hb.mon_tip += 1;
+                ht.mon_tip += 1;
+            }
+            (void)hb.mine(b, static_cast<std::size_t>(i % 3), 910 + static_cast<std::uint32_t>(i));
+            (void)ht.mine(0, static_cast<std::size_t>(i % 3), 910 + static_cast<std::uint32_t>(i));
+            eq = hb[b].lane_digest() == ht[0].lane_digest();
+        }
+        check(eq && hb[b].store().tip_pos() == L + 120 && hb[b].alarms().count() == 0,
+              "ebraise run: it mines 120 positions as the never-restarted node (the same lane digest after each), no alarm");
+    }
+    // damaged: the first position the second load replays
+    {
+        MemoryKv k = kvl;
+        const std::uint64_t x = L - jfit + 1;
+        pb::CarrierRecord rec = *pb::decode_pcarrier(k.data.at(pb::store_keys::pcarrier(0, x)));
+        rec.kind = pb::RecordBody::None;
+        rec.bytes.clear();
+        k.data[pb::store_keys::pcarrier(0, x)] = pb::encode_pcarrier(rec);
+        const pb::StoreForStart s = start_at(c.net, k, asked, loads);
+        check(same(s, pb::StoreStart::Failed, asked, {asked, jfit}) && s.lr.fault == pb::StoreFault::Phase2 && s.lr.at == x
+                      && !s.lr.state,
+              "ebraise damaged: the second load fails at the replayed position " + std::to_string(x) + ": a failed load ("
+                      + text(s) + ")");
+    }
+    // falls
+    {
+        if (!grown(sn, 1, 38)) return;
+        MemoryKv k1 = sn.kv;
+        const pb::StoreForStart up = start_at(c.net, k1, asked, loads);
+        check(same(up, pb::StoreStart::Run, jfit + 1, {asked, jfit + 1}),
+              "ebraise falls: at L + 1 it runs at one more position (" + text(up) + ")");
+        // a session of J_0 at L + 1: its own prune there, then the fall to L
+        KatStoreNode s1 = *c.sn;
+        if (!grown(s1, 1, 38)) return;
+        const PruneFloorsWant w1 = want_floors(L + 1, J);
+        const std::optional<pb::LaneBatch> cut1 =
+                pb::prune_batch(0, s1.head, s1.n.tree, s1.n.store, s1.n.bodies, w1.records, w1.bodies);
+        const bool pruned1 = cut1 && pb::commit_lane_batch(s1.kv, *cut1);
+        std::uint64_t fit1 = 0;
+        while (fit1 < L && floor_at(L, fit1 + 1) > h_pos(w1.bodies) + P.fresh_max) ++fit1;
+        MemoryKv k0 = fallen(c.sn->kv, s1.kv, L + 1 - J);
+        const pb::StoreForStart one = start_at(c.net, k0, asked, loads);
+        check(pruned1 && fit1 == jfit && same(one, pb::StoreStart::Run, fit1, {asked, fit1}),
+              "ebraise falls: the root cut at L + 1 (" + std::to_string(w1.bodies) + "), then a fall of one position to L: at "
+              "one less (" + text(one) + ")");
+        check(L - c.falls[1] == jfit - J && L - c.falls[0] == jfit - J + 1,
+              "ebraise falls: the chain's fall tips lie J_fit - J_0 and one more below L");
+        MemoryKv ke = fallen(c, kvl, c.falls[1], L - J);
+        const pb::StoreForStart edge = start_at(c.net, ke, asked, loads);
+        check(same(edge, pb::StoreStart::Run, J, {asked, J}), "ebraise falls: to " + std::to_string(c.falls[1]) + ": runs at J_0 ("
+                                                                      + text(edge) + ")");
+        MemoryKv kd = fallen(c, kvl, c.falls[0], L - J);
+        const pb::StoreForStart deep = start_at(c.net, kd, asked, loads);
+        check(same(deep, pb::StoreStart::NoDepth, asked, {asked}) && deep.lr.at == root,
+              "ebraise falls: to " + std::to_string(c.falls[0]) + ": no lawful depth, one load (" + text(deep) + ")");
+    }
+    // steps
+    {
+        const std::uint64_t l2 = L + jfit - 1, fit2 = 2 * jfit - 1;
+        if (!grown(sn, l2 - L - 1, 39)) return;
+        MemoryKv k2 = sn.kv;
+        Harness hr(c.net);
+        hr.nodes.push_back(std::make_unique<pb::PathbNode>(hr.config(kat_table(c.net), true, jfit), hr.io(0),
+                                                           std::move(load_at(c.net, k2, jfit).state).value(), &k2));
+        const pb::PathbNode::PruneReport pr = hr[0].prune(hr.now);
+        check(pr.floors_set && pr.root == root, "ebraise steps: the prune at " + std::to_string(l2) + " leaves the tree root at "
+                                                        + std::to_string(pr.root));
+        const pb::StoreForStart s2 = start_at(c.net, k2, asked, loads);
+        check(same(s2, pb::StoreStart::Run, fit2, {asked, fit2}),
+              "ebraise steps: the start at " + std::to_string(l2) + " runs at " + std::to_string(fit2) + " (" + text(s2) + ")");
+        if (!grown(sn, goal.tip - l2, 40)) return;
+        MemoryKv k3 = sn.kv;
+        const pb::StoreForStart s3 = start_at(c.net, k3, asked, loads);
+        check(same(s3, pb::StoreStart::Run, asked, {asked}) && s3.lr.state
+                      && !pb::journal_depth_line(s3.lr.state->store.tip_pos(), s3.lr.state->store.base_pos(), asked),
+              "ebraise steps: the start at " + std::to_string(l2 + asked - fit2) + " runs at the depth asked, one load, no "
+              "status line (" + text(s3) + ")");
+    }
+    // keep: the node still configured by its start at L; with the depth it runs with in place of the one asked, its prune
+    // keeps no more than that depth needs
+    {
+        const std::uint64_t l3 = sn.n.tree.best().pos;
+        const auto run_on = [&](MemoryKv& k, std::uint64_t asked_then) {
+            Harness hr(c.net);
+            pb::PathbNodeConfig cfg = hr.config(kat_table(c.net), true, asked_then);
+            pb::configure_depths(cfg, first, asked_then);
+            hr.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, hr.io(0), std::move(load_at(c.net, k, jfit).state).value(), &k));
+            return hr[0].prune(hr.now);
+        };
+        MemoryKv ka = sn.kv, kb = sn.kv;
+        const pb::PathbNode::PruneReport pa = run_on(ka, asked), pd = run_on(kb, jfit);
+        const pb::StoreForStart sa = start_at(c.net, ka, asked, loads);
+        check(pa.floors_set && pa.root == root && same(sa, pb::StoreStart::Run, asked, {asked}),
+              "ebraise keep: the prune at " + std::to_string(l3) + " for the depth asked leaves the root at "
+                      + std::to_string(pa.root) + "; one start runs at the depth asked (" + text(sa) + ")");
+        const std::string line = pb::store_carries_line("DIR", jfit, asked, j0());
+        check(line.find(" is " + std::to_string(l3 - L) + " higher than now, one restart runs at " + std::to_string(asked) + ".")
+                      != std::string::npos,
+              "ebraise keep: the start line at L names that start, " + std::to_string(l3 - L) + " positions above it");
+        std::uint64_t less = J;
+        while (less < asked && floor_at(l3, less + 1) > h_pos(pd.root) + P.fresh_max) ++less;
+        const pb::StoreForStart sd = start_at(c.net, kb, asked, loads);
+        check(pd.written && pd.root > root && less < asked && same(sd, pb::StoreStart::Run, less, {asked, less}),
+              "ebraise keep: the prune for the depth it runs with moves the root to " + std::to_string(pd.root)
+                      + " and the start runs at " + std::to_string(less) + " (" + text(sd) + ")");
     }
 }
 
@@ -11367,10 +11811,12 @@ void revnotcarrier() {
 }
 
 
-// A relay node in manual mode on the harness's clock over a node loaded from a copy of `from` (the copy in h.kvs).
+// A relay node in manual mode on the harness's clock over a node loaded from a copy of `from` (the copy in h.kvs), at
+// the configured journal depth or at `load_depth`.
 KatRelay kat_relay_loaded(Harness& h, FakeWire& w, const MemoryKv& from, const pb::PathbNodeConfig& cfg,
                           const std::function<void(pb::PathbRelayOptions&)>& tweak = nullptr,
-                          const std::function<void(pb::PathbNodeIo&)>& io_tweak = nullptr) {
+                          const std::function<void(pb::PathbNodeIo&)>& io_tweak = nullptr,
+                          std::optional<std::uint64_t> load_depth = std::nullopt) {
     KatRelay k;
     k.links = std::make_unique<FakeLinks>();
     k.links->wire = &w;
@@ -11392,7 +11838,7 @@ KatRelay kat_relay_loaded(Harness& h, FakeWire& w, const MemoryKv& from, const p
     MemoryKv& kv = *h.kvs.back();
     pb::LoadInputs in;
     in.T = cfg.T;
-    in.journal_depth = cfg.journal_depth;
+    in.journal_depth = load_depth.value_or(cfg.journal_depth);
     pb::LoadResult lr = pb::pathb_load(kv, h.net.pool_id, h.net.rules_g, in);
     if (!lr.state) throw std::runtime_error("kat_relay_loaded: the store does not load");
     pb::PathbNodeIo io = k.relay->bind_io(h.io(k.node));
@@ -11412,6 +11858,60 @@ std::function<void(FakeWire::Msg&)> drop_headers(std::size_t from, std::size_t t
     return [from, to](FakeWire::Msg& m) {
         if (m.from == from && m.to == to && !m.f.empty() && m.f[0] == pb::kOpFcHeaders) m.f.clear();
     };
+}
+
+// ebraisewire (the store of ebraise at L = 8,400): the node started with more than its store carries answers a
+// FC_GETHEADERS for the depth asked with J_fit headers, and its own catch-up toward a peer one position ahead asks for
+// J_fit headers: both read the depth the start configured it with, not the one asked.
+void ebraisewire() {
+    using namespace ebn;
+    PruneChain& c = prune_chain();
+    const std::uint64_t L = kPruneL;
+    const PruneFloorsWant want = want_floors(L, kPruneJ);
+    KatStoreNode sn = *c.sn;
+    const std::optional<pb::LaneBatch> cut =
+            pb::prune_batch(0, sn.head, sn.n.tree, sn.n.store, sn.n.bodies, want.records, want.bodies);
+    check(cut && pb::commit_lane_batch(sn.kv, *cut), "ebraisewire: the store pruned at " + std::to_string(want.bodies));
+    std::uint64_t jfit = kPruneJ;
+    while (jfit < L && floor_at(L, jfit + 1) > h_pos(want.bodies) + P.fresh_max) ++jfit;
+    const std::uint64_t asked = 2 * jfit + 12;
+    Harness h(c.net);
+    h.headers_frame = std::uint64_t{1} << 22;  // one FC_HEADERS frame holds `asked` headers
+    h.mon_tip = h_pos(L + 1) + 1;
+    MemoryKv k = sn.kv;
+    std::vector<std::uint64_t> loads;
+    pb::StoreForStart s = start_at(c.net, k, asked, loads);
+    const std::uint64_t depth = s.depth;
+    const std::size_t r = started_node(h, s, asked, nullptr);
+    check(r != SIZE_MAX && jfit > kPruneJ, "ebraisewire: the store starts at " + std::to_string(depth));
+    if (r == SIZE_MAX) return;
+    const std::uint64_t from = L - jfit - 12;  // more than J_fit placed carriers above it
+    const pb::ServeResult a = h[r].serve_getheaders(
+            99, pb::encode_fc_getheaders(pb::GetHeaders{0, *h[r].store().best_at(from), h[r].store().best_tip(),
+                                                        static_cast<std::uint16_t>(asked)}), h.now);
+    pb::HeadersReply rep;
+    const bool read = a.frames.size() == 1 && pb::decode_fc_headers(a.frames[0], 0, 1u << 22, pb::kRuledLaneParams, rep).ok();
+    check(read && rep.first_pos == from + 1 && rep.headers.size() == jfit,
+          "ebraisewire: a reply to a request of " + std::to_string(asked) + " headers holds " + std::to_string(rep.headers.size()));
+    // the peer: the whole chain and one position more, at J_0
+    KatStoreNode sp = *c.sn;
+    store_chain(sp, 1, 0x91, 1, 41);
+    FakeWire w;
+    pb::PathbNodeConfig cx = h.config(table0(c.net), true, asked);
+    pb::configure_depths(cx, s, asked);
+    KatRelay x = kat_relay_loaded(h, w, sn.kv, cx, nullptr, nullptr, jfit);
+    KatRelay y = kat_relay_loaded(h, w, sp.kv, h.config(table0(c.net), true, kPruneJ));
+    std::optional<std::uint64_t> most;  // the max of x's first FC_GETHEADERS; nothing is delivered from it on
+    w.edit = [&](FakeWire::Msg& m) {
+        pb::GetHeaders q;
+        if (!most && m.from == 0 && !m.f.empty() && m.f[0] == pb::kOpFcGetHeaders && pb::decode_fc_getheaders(m.f, 0, q).ok())
+            most = q.max;
+        if (most) m.f.clear();
+    };
+    w.connect(0, 1);
+    w.run();
+    check(h[x.node].tree().best().pos == L && h[y.node].tree().best().pos == L + 1 && most == jfit,
+          "ebraisewire: its catch-up toward a peer one position ahead asks for " + std::to_string(most.value_or(0)) + " headers");
 }
 
 // Two relay nodes (both launched; wire 0 = A, wire 1 = B): they mine `shared` carriers on one chain; apart, B mines
@@ -23878,6 +24378,10 @@ int main(int argc, char** argv) {
                                 {"sideprune", sideprune, 5, "prune_chain"},
                                 {"prune_hold", prune_hold, 4, "prune_chain"},
                                 {"ebrestart", ebrestart, 40, "prune_chain"},
+                                {"storestart", storestart, 0},
+                                // ebraise, ebraisewire: weights estimated from the positions they replay and place
+                                {"ebraise", ebraise, 70, "prune_chain"},
+                                {"ebraisewire", ebraisewire, 20, "prune_chain"},
                                 {"ebedges", ebedges, 25, "prune_chain"},
                                 {"eboldbranch", eboldbranch, 18, "prune_chain"},
                                 {"ebratchet", ebratchet, 12, "prune_chain"},

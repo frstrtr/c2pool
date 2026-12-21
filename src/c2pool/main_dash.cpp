@@ -8718,6 +8718,14 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 if (cp) cp->send_getmnlistd_reask(base, target, dash::coin::AskPurpose::Tip);
             });
 
+        // The first repeats of a full list ask for an empty list
+        // (CoinStateMaintainer::reask_empty_list): the same re-ask to a carrier
+        // not yet asked for that block, without striking the one asked last.
+        maintainer->set_on_sml_rerequest_no_strike(
+            [cp = coin_p2p.get()](const uint256& base, const uint256& target) {
+                if (cp) cp->send_getmnlistd_reask_no_strike(base, target);
+            });
+
         // The re-ask after a refused solicited tip diff
         // (CoinStateMaintainer::refuse_tip_diff): strikes the peer whose reply
         // was refused, not the last stateful carrier, then re-asks as above.
@@ -8819,6 +8827,17 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                 if (!target) return false;       // no quorum selectable => fail closed
                 return dash::coin::vendor::verify_chainlock_sig(
                     target->quorum.quorum_public_key, target->sign_hash, sig);
+            });
+
+        // A verified ChainLock also keeps the header tip on the locked block's
+        // chain (HeaderChain::apply_verified_chainlock): of two blocks of equal
+        // work at one height, the one the network locked becomes our tip, and
+        // the tip-changed callback re-issues work on it. The maintainer calls
+        // this only after the verifier above accepted the signature.
+        maintainer->set_on_verified_chainlock(
+            [hc = header_chain.get()](int32_t height, const uint256& block_hash) {
+                if (height > 0)
+                    hc->apply_verified_chainlock(static_cast<uint32_t>(height), block_hash);
             });
 
         // isdlock verifier (G4 conflict-tx-lock feed): BLS-verify a relayed
@@ -9113,6 +9132,21 @@ int run_node(bool testnet, const std::string& rpc_endpoint,
                                    spk.data(), (unsigned)spk.size(),
                                    tx_bytes.data(), (unsigned)tx_bytes.size(),
                                    nIn, flags) == 1;
+                    },
+                    [](const std::vector<uint8_t>& tx_bytes,
+                       const std::vector<std::vector<uint8_t>>& spks, uint32_t flags) -> bool {
+                        std::vector<const unsigned char*> ptrs;
+                        std::vector<unsigned int> lens;
+                        ptrs.reserve(spks.size());
+                        lens.reserve(spks.size());
+                        for (const auto& s : spks) {
+                            ptrs.push_back(s.data());
+                            lens.push_back((unsigned)s.size());
+                        }
+                        return c2pool_dash_verify_tx(
+                                   tx_bytes.data(), (unsigned)tx_bytes.size(),
+                                   ptrs.data(), lens.data(), (unsigned)spks.size(),
+                                   flags) == 1;
                     });
                 std::cout << "[run] embedded-fold-checkscripts ARMED (" << cs.reason
                           << "): consensus-exact CheckInputScripts (dashcore VerifyScript) over "
