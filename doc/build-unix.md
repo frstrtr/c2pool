@@ -88,11 +88,15 @@ sudo apt-get install -y \
 > # then add to the cmake configure line:  -DCMAKE_PREFIX_PATH=$HOME/local/usr
 > ```
 >
-> **libsecp256k1 must be 0.2.0 or newer, with the `schnorrsig` and `extrakeys`
-> modules** (script verification checks Taproot spends). Configure stops with an
-> error otherwise. Ubuntu 24.04's `libsecp256k1-dev` (0.2.0) qualifies;
-> Ubuntu 22.04's (0.1, 2021) does not: build it from source there, with the
-> steps in [Ubuntu 22.04: build libsecp256k1 from source](#ubuntu-2204-build-libsecp256k1-from-source).
+> **libsecp256k1 must be 0.2.0 or newer, with the `schnorrsig`, `extrakeys` and
+> `recovery` modules** (script verification checks Taproot spends; the Dash node
+> recovers the key of a spork signature). Configure stops with an error
+> otherwise. Upstream secp256k1 enables `schnorrsig` and `extrakeys` by default
+> but leaves `recovery` off: a library built from source needs
+> `-DSECP256K1_ENABLE_MODULE_RECOVERY=ON` (or `--enable-module-recovery`).
+> Ubuntu 24.04's `libsecp256k1-dev` (0.2.0) qualifies; Ubuntu 22.04's (0.1,
+> 2021) does not: build it from source there, with the steps in
+> [Ubuntu 22.04: build libsecp256k1 from source](#ubuntu-2204-build-libsecp256k1-from-source).
 >
 > **No system Boost is needed (`libboost-dev` is not a dependency).** Every C++
 > translation unit, including the ones that link no Boost (vendored RandomX,

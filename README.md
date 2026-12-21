@@ -376,8 +376,10 @@ and slower and is meant for development only.
 (bitcoin-core/secp256k1, commit `6e2c8bc4`, recovery module on) on Linux,
 macOS and Windows, built from source by `scripts/ci/build_linux_secp256k1.sh`,
 `scripts/ci/build_macos_deps.sh` and the Windows release job. A source build
-needs 0.2.0 or newer with the schnorrsig and extrakeys modules, so Ubuntu
-24.04's `libsecp256k1-dev` (0.2.0) above is enough. To link the same library
+needs 0.2.0 or newer with the schnorrsig, extrakeys and recovery modules, so
+Ubuntu 24.04's `libsecp256k1-dev` (0.2.0) above is enough. Upstream leaves the
+recovery module off, so a library built from source needs
+`-DSECP256K1_ENABLE_MODULE_RECOVERY=ON`. To link the same library
 as the release packages, build v0.8.0 with the steps in
 [build libsecp256k1 from source](doc/build-unix.md#ubuntu-2204-build-libsecp256k1-from-source)
 and point CMake at it.
