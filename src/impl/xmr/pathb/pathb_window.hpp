@@ -82,7 +82,7 @@ struct WinEntry {
 struct WinBin {
     std::uint64_t bin = 0;  // origin bin h(r); newest bins come first in the list
     std::vector<WinEntry> entries;     // open bin: live receipt entries only
-    const L1Bucket* sealed = nullptr;  // sealed bin: its bucket, one that passed bucket_check; entries empty
+    const L1Bucket* sealed = nullptr;  // sealed bin: its bucket, which must have passed bucket_check; entries empty
 };
 
 // shares of one receipt's raw work (S3.1 item 10). The shares are defined iff
@@ -160,10 +160,10 @@ inline std::vector<BucketRow> rows_of(const std::vector<WinEntry>& entries) {
 // The rows of a set of bins: open entries after shares and sealed bucket rows,
 // aggregated by (miner, owner); W = their raw work. Over the bins the selection
 // took, no sum here, in resolve_rows or in window_root loses a carry: W is the
-// selection's own sum of these bins or a part of it, and W x f_spend <= B x d_min
-// (W_max) holds it below 2^128; the weights of a bucket add up to its raw_sum
-// (bucket_check), an entry adds three u64 shares, and each sum below takes a
-// weight once.
+// selection's own sum of these bins or a part of it, formed with its carry seen
+// (and W x f_spend <= B x d_min, W_max, holds it below 2^128 for f_spend >= 1);
+// the weights of a bucket add up to its raw_sum (bucket_check), an entry adds
+// three u64 shares, and each sum below takes a weight once.
 inline std::vector<BucketRow> rows_of_bins(const std::vector<WinBin>& bins, Work& W) {
     std::map<std::pair<Hash32, Hash32>, BucketRow> by;
     W = Work{};
@@ -355,9 +355,10 @@ struct WinSelect {
 
 // step 1 of window(): select whole bins back to COVERAGE x D_net, never past
 // W_max per entry ((W + w_b) x f_spend <= B x min(d_min, d_min(b))), no decay.
-// W + w_b is formed with its carry seen: a sum that does not fit 256 bits is past
-// W_max (B x d_min is below 2^128, f_spend is at least 1), so the bin is left out
-// and the window ends before it, as at any bin past W_max.
+// W + w_b is formed with its carry seen: for f_spend >= 1 a sum that does not fit
+// 256 bits is past W_max (B x d_min is below 2^128), and it is taken as past it
+// for f_spend 0 too: the bin is left out and the window ends before it, as at any
+// bin past W_max.
 // The newest non-empty bin failing W_max on its own is cut by carrier position
 // while W_kept x f_spend <= B x d_min(kept) (R-12). pull() yields the next bin.
 template <class Pull>

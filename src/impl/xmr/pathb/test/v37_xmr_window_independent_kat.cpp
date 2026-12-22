@@ -167,6 +167,15 @@ int main() {
             check(listed, tag + "payee " + std::to_string(id) + " paid " + std::to_string(a) +
                                   " by pathb, absent from the independent vector");
         }
+        // The root of the largest entry values, computed outside this code (python, hashlib): five payees ascending with the
+        // weights
+        //   54     0xf95810624dd2f1aa
+        //   55     0xf95810624dd2f1a9
+        //   56     0x7fdf3b645a1cac0e
+        //   900001 0xccccccccccccccc
+        //   900002 0xa3d70a3d70a3d5
+        // leaf = sha256d(0x06 | id 32 | weight LE 32), node = sha256d(0x07 | left | its sum LE 32 | right | its sum LE 32),
+        // a node without a partner goes up as it is.
         const pb::Hash32 root = pb::window_root(w);
         if (std::strcmp(c.name, "u64_extreme_work") == 0)
             check(hex(root.data(), root.size()) == "940a58cec22d5be12cbff61fbe62f29049883f3458b659d28b1e1deb8b7c7f60",

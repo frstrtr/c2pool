@@ -548,7 +548,7 @@ int main() {
                   "weights equal to W modulo 2^256: NodeInternal");
             commit_hash(h, pb::Hash32{});
             const Verdict vm = admit(h, w_mod, 16);
-            check(vm.v == pb::AdmitVerdict::Defer && !vm.rx, "weights equal to W modulo 2^256: DEFER before RandomX");
+            check(vm.v == pb::AdmitVerdict::Defer && !vm.rx, "weights equal to W modulo 2^256: deferred before RandomX (as with a key reference that is not held)");
         }
     }
 

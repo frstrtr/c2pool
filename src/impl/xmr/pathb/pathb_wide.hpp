@@ -106,8 +106,9 @@ inline U320 mul_u64_u64(std::uint64_t a, std::uint64_t b) noexcept {
 // floor(num / den) as u64, with the remainder (< den, so a Work), for the exact
 // split; nullopt when the quotient does not fit 64 bits, and over den 0. In the
 // split num = R x w_i and den = W: with w_i <= W the quotient is at most R.
-// Schoolbook binary long division; the running remainder stays < den < 2^256 and
-// is held in 5 limbs, so (rem << 1) never loses a bit.
+// Schoolbook binary long division; for den > 0 the running remainder stays < den
+// < 2^256 and is held in 5 limbs, so (rem << 1) never loses a bit. Without a
+// quotient `rem_out` means nothing.
 inline std::optional<std::uint64_t> divmod_u320_u256(const U320& num, const Work& den, Work& rem_out) noexcept {
     // remainder held as 5 limbs (< 2^256, but (rem<<1) can touch bit 256).
     std::array<std::uint64_t, 5> rem{0, 0, 0, 0, 0};

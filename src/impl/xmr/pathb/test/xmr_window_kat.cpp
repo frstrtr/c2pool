@@ -390,6 +390,26 @@ static void window_sum_fits() {
           "(vi) W 600,000 and a bin of 2^256 - 100,000: the bin is left out, the window stays Ok");
     const std::vector<pb::SplitOutput> outs = pb::split(kB, e.window);
     check(outs.size() == 1 && outs[0].amount == kB, "(vi) ... and pays R to its one payee");
+    // the window ends there: an older bin behind it that would fit beside W is not read
+    const pb::L1Bucket behind = one_row(9, 3, pb::Work(600000));
+    const auto three = [&](const pb::L1Bucket& middle) {
+        std::vector<pb::WinBin> bins(3);
+        const pb::L1Bucket* const b[3] = {&newest, &middle, &behind};
+        for (std::size_t i = 0; i < 3; ++i) {
+            bins[i].bin = b[i]->bin_lo;
+            bins[i].sealed = b[i];
+        }
+        return pb::window_from(pb::ListedBins{bins}, kHugeDnet, kB, pb::f_spend(kB, 300000, 16), 3747, pb::Hash32{});
+    };
+    const pb::L1Bucket small = one_row(10, 1, pb::Work(600000));
+    const pb::WinEval whole = three(small);
+    check(whole.status == pb::WinStatus::Ok && whole.oldest_bin == 9 && whole.window.W == pb::Work(1800000)
+                  && whole.window.weight.count(id_of(3)) == 1,
+          "(vi) three bins that fit: all taken");
+    const pb::WinEval ends = three(far_above);
+    check(ends.status == pb::WinStatus::Ok && ends.read == 2 && ends.oldest_bin == 11 && ends.window.W == pb::Work(600000)
+                  && ends.window.weight.count(id_of(3)) == 0,
+          "(vi) a bin that does not fit ends the window: the one behind it is not taken");
     // both sides of the limit, with no spend floor (B 1, f_spend 0) so that W_max itself cuts nothing
     const pb::L1Bucket fills = one_row(10, 1, limbs(all, all, all, all - 600000));
     const pb::WinEval at = eval(fills, 1, 0);
