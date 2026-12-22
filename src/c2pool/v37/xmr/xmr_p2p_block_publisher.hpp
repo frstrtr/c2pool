@@ -54,7 +54,8 @@
 // re-announce that reaches a peer hands THE found event to the caller, exactly
 // once; a block our own best chain no longer carries (the height was lost) is
 // dropped at once, and one that runs out of attempts or window is ABANDONED,
-// both at ERROR and counted. FOUND means "a peer received it"
+// both at ERROR and counted. That is the tick's rule; at a stop see
+// reannounce_parked. FOUND means "a peer received it"
 // (landed=peer) or, with --native-solo, "our own chain index accepted it"
 // (landed=own-index). Nothing is booked and no event is queued: the found
 // event goes to the found hook and the counters.
@@ -269,15 +270,43 @@ public:
     // so no two paths can deliver the same block.
     void tick() { tick_at(now_ms()); }
 
-    void tick_at(std::uint64_t now) {
+    void tick_at(std::uint64_t now) { run_parked(now, /*every=*/false, /*ends=*/true); }
+
+    // THE RE-ANNOUNCE AT A STOP (main thread, --arm-order p2p-first, before
+    // the native node stops): ONE pass over the parked set, every parked
+    // block due or not, in the set's order (the order of parking; a block
+    // parked again goes to the back), at most max_parked of them, each
+    // through the tick's own steps (dropped when our own best chain disowns
+    // it; one frame from the retained bytes; THE found event when a peer
+    // took it; else abandoned or parked again, as a tick leaves it). Nothing
+    // parked: nothing sent.
+    // A stop that makes two passes ends no block in the first one (`last`
+    // false): what reached nobody stays parked, also when it is out of
+    // attempts or window, and one our own best chain does not carry now stays
+    // without a frame. The first pass's frame counts as an attempt; the last
+    // pass sends its own and then ends what is out of attempts, so at a stop,
+    // and only there, a block may get one frame above max_attempts.
+    // Each frame waits for the peer pool's thread, up to the bound in its
+    // broadcast_notify when that thread hangs.
+    void reannounce_parked(bool last = true) { run_parked(now_ms(), /*every=*/true, /*ends=*/last); }
+
+private:
+    // The tick's steps for the parked blocks taken: the due ones (`every`
+    // false) or every one, due or not, up to max_parked (`every` true). `ends`
+    // false: none is dropped or abandoned, they are parked again.
+    void run_parked(std::uint64_t now, bool every, bool ends) {
         std::vector<Parked> due;
         RetryPolicy pol;
         {
             std::lock_guard<std::mutex> lk(m_park_mx);
             pol = m_retry;
             for (auto it = m_parked.begin(); it != m_parked.end();) {
-                if (now >= it->next_at) { due.push_back(std::move(*it)); it = m_parked.erase(it); }
-                else ++it;
+                if (every ? due.size() < pol.max_parked : now >= it->next_at) {
+                    due.push_back(std::move(*it));
+                    it = m_parked.erase(it);
+                } else {
+                    ++it;
+                }
             }
         }
         for (Parked& p : due) {
@@ -287,6 +316,11 @@ public:
             // (i) Our own best chain carries a different block at this height
             //     (or never took ours): re-announcing a loser helps nobody.
             if (m_relay.own_chain_disowns(p.ev.block_id)) {
+                if (!ends) {
+                    std::lock_guard<std::mutex> lk(m_park_mx);
+                    m_parked.push_back(std::move(p));
+                    continue;
+                }
                 m_orphaned_unreached.fetch_add(1);
                 set_error("relay: parked block " + id + " DROPPED -- no longer on our own best "
                           "chain (the height was lost before any peer received it)");
@@ -315,7 +349,7 @@ public:
                 continue;
             }
             const bool retained = m_relay.knows(p.ev.block_id);
-            if (!retained || p.attempts >= pol.max_attempts || age >= pol.window_ms) {
+            if (ends && (!retained || p.attempts >= pol.max_attempts || age >= pol.window_ms)) {
                 m_abandoned.fetch_add(1);
                 const bool own = !m_relay.own_chain_disowns(p.ev.block_id);
                 const std::string msg =
@@ -340,6 +374,7 @@ public:
         }
     }
 
+public:
     // --- diagnostics ---------------------------------------------------------
     std::uint64_t calls()    const { return m_calls.load(); }
     // The parked re-announce. parked() is the number waiting right now; the

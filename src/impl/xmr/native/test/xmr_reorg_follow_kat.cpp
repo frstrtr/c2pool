@@ -63,7 +63,25 @@
 //                   below its resume point.
 //   I  KEPT CAP -- the kept file's rows bounded by (k_alt + 1) +
 //                   alt_max_blocks: at the cap it loads, one above is refused.
-//   M  THE POOL'S ROWS -- an alt row at or above the floor a pool names is
+//   L  ROWS SAVER -- the rows' periodic save on its own thread: who asks does
+//                   not wait, no two saves meet, what comes while one runs is in
+//                   the next, a failed one is said and tried again, the stop's
+//                   holds every row.
+//   M  RESUMED ROWS -- the native snapshot is newer than the rows' file: its
+//                   blocks above the file's last row have their RowWeights
+//                   after the load, the ones they had when they connected.
+//   N  NO INDEX YET -- a rows' save before there is an index to read them from
+//                   writes nothing and says so: the files stay as they were.
+//   O  BEFORE A SNAPSHOT -- the save a native snapshot waits for: with the
+//                   node's index, before the rows are bound to it; nothing new
+//                   recorded, no file touched; of two that ask at once one
+//                   saves; a save that failed, or could not be synced, does
+//                   not count, and a failed one is said.
+//   P  MISSING   -- what a start says when it resumed a snapshot without the
+//                   rows below its base: how many, from which height to which,
+//                   as far down as a share may read; nothing when they are
+//                   there.
+//   Q  THE POOL'S ROWS -- an alt row at or above the floor a pool names is
 //                   served, saved and loaded however far below the tip, one
 //                   below it is not; with one row more than the kept file has
 //                   room for the Monero parent of the pool's newest share and
@@ -85,15 +103,20 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <unistd.h>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1188,6 +1211,54 @@ static void test_alt_rows_restart() {
         again.bind(g.idx);
         checkf(again.load(why) && !again.weights(p).has_value(), "altrestart: a row more than k_alt below the tip is dropped");
     }
+    {
+        // the three files are the ones they were after a save that cannot write one of them (a directory stands under its
+        // temporary's name), the save says which, and a save that can write them leaves no temporary
+        const auto bytes_of = [](const std::string& f) {
+            std::ifstream in(f, std::ios::binary);
+            return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        };
+        Rig g(12);
+        c2pool::xmr::pathb::PathbFollowerRows rows(table);
+        rows.bind(g.idx);
+        g.idx->subscribe_rows([&rows](const ConsensusState& st, const ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); });
+        std::string why;
+        checkf(rows.load(why), "rowsfiles: the tables load (%s)", why.c_str());
+        const std::vector<std::string> files = {rows.blobs_path(), table, rows.kept_path()};
+        std::vector<std::string> before;
+        for (const std::string& f : files) before.push_back(bytes_of(f));
+        checkf(!before[0].empty() && !before[1].empty() && !before[2].empty(), "rowsfiles: the three files are there");
+        // one main row more: what a save would write now is not what the files hold
+        const OfferResult r13 = g.idx->offer_block(nullptr, Rig::block_for(g.main_ids[11], 13, agc_at(*g.idx, 12), 0, 0), true);
+        checkf(r13.outcome == OfferOutcome::Connected, "rowsfiles: the main block at 13 connected");
+        for (const std::string& f : files) {
+            fs::create_directory(f + ".tmp");
+            why.clear();
+            const bool saved = rows.save(why);
+            checkf(!saved && why == "cannot write " + f + ".tmp" && bytes_of(f) == before[&f - files.data()],
+                   "rowsfiles: a file that cannot be written stays as it was and the save says which (%s)", why.c_str());
+            fs::remove(f + ".tmp");
+        }
+        why.clear();
+        bool left = false;
+        const bool saved = rows.save(why);
+        for (const std::string& f : files) left = left || fs::exists(f + ".tmp");
+        checkf(saved && !left && bytes_of(table) != before[1],
+               "rowsfiles: the next save writes the three files, no temporary is left (%s)", why.c_str());
+        // a directory that can be written and not read cannot be synced: the files are in their places and the save says
+        // what is missing. A user who reads every directory syncs this one: then there is nothing to say.
+        std::error_code ec, shut;
+        const OfferResult r14 = g.idx->offer_block(nullptr, Rig::block_for(r13.id, 14, agc_at(*g.idx, 13), 0, 0), true);
+        before[1] = bytes_of(table);
+        fs::permissions(dir, fs::perms::owner_write | fs::perms::owner_exec, ec);
+        const fs::directory_iterator look(dir, shut);
+        const bool placed = rows.save(why);
+        fs::permissions(dir, fs::perms::owner_all, ec);
+        checkf(r14.outcome == OfferOutcome::Connected && placed && bytes_of(table) != before[1] &&
+                       (shut ? why.find("cannot sync the directory of ") == 0 : why.empty()),
+               "rowsfiles: a save whose directory cannot be synced is in its place and says what is missing (%s; %s)",
+               why.c_str(), shut ? "shut" : "this user reads every directory");
+    }
     fs::remove_all(dir);
 }
 
@@ -1480,7 +1551,481 @@ static void test_kept_cap() {
     fs::remove_all(dir);
 }
 
-// M. THE POOL'S ROWS OFF THE MAIN CHAIN (keep_for_pool). A pool's newest share can stand on a Monero block that lost its
+// M. A NATIVE SNAPSHOT NEWER THAN THE ROWS' FILE. Blocks connect after the rows were saved and before the snapshot is
+// taken (a stop saves the rows first; a kill may come between the two periodic saves). The load reports the snapshot's
+// base and connects each block above it again, so the row sink gets all of them, the live ones' way.
+static void test_resumed_rows() {
+    namespace fs = std::filesystem;
+    namespace pbn = c2pool::xmr::pathb;
+    const fs::path dir = fs::temp_directory_path() / ("xmr_reorg_follow_kat_resumed_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string table = (dir / "row_weights").string();
+    std::vector<std::uint8_t> snap;
+    ChainIndexOptions sopts;
+    std::vector<Hash> ids;                              // the main blocks above the rig's own, in order
+    std::vector<std::optional<pbn::RowWeights>> live;   // what each had when it connected
+    const std::uint64_t saved_at = 70, tip_at = 80;     // the heights of the leg on a restart: the base is 64 below 80
+    {
+        Rig f(8);
+        sopts = f.opts;
+        pbn::PathbFollowerRows rows(table);
+        rows.bind(f.idx);
+        f.idx->subscribe_rows([&rows](const ConsensusState& st, const ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); });
+        std::string why;
+        Hash prev = f.main_ids.back();
+        bool connected = true, saved = false;
+        for (std::uint64_t h = f.main_ids.size() + 1; h <= tip_at; ++h) {
+            const OfferResult r = f.idx->offer_block(nullptr, Rig::block_for(prev, h, agc_at(*f.idx, h - 1), 0, 0), true);
+            connected = connected && r.outcome == OfferOutcome::Connected;
+            prev = r.id;
+            ids.push_back(r.id);
+            live.push_back(rows.weights(r.id));
+            if (h == saved_at) saved = rows.save(why);
+        }
+        checkf(connected && saved && live.back().has_value() && f.idx->save_snapshot(snap, why),
+               "resumedrows: the rows saved at %llu, the native snapshot at %llu (%s)",
+               static_cast<unsigned long long>(saved_at), static_cast<unsigned long long>(tip_at), why.c_str());
+    }
+    ModelVerifier mv;
+    LightVerifierPowSource<ModelVerifier> src{mv};
+    ChainIndex restored(sopts, src);
+    pbn::PathbFollowerRows rows(table);
+    rows.bind(&restored);
+    std::string why;
+    const bool file = rows.load(why) && !rows.weights(ids.back()).has_value();   // the file ends below the tip
+    restored.subscribe_rows([&rows](const ConsensusState& st, const ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); });
+    const bool loaded = restored.load_snapshot(snap, why);
+    std::size_t same = 0;
+    for (std::size_t i = 0; i < ids.size(); ++i)
+        if (live[i].has_value() && rows.weights(ids[i]) == live[i]) ++same;
+    checkf(file && loaded && rows.main_tip() == ids.back() && same == ids.size(),
+           "resumedrows: every block of the snapshot has its RowWeights, the ones it had when it connected (%zu of %zu; %s)",
+           same, ids.size(), why.c_str());
+    fs::remove_all(dir);
+}
+
+// The whole of a file; empty when there is none.
+static std::string file_bytes(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+// N. A ROWS' SAVE BEFORE THERE IS AN INDEX. The rows are loaded before the native node is made. Until they have its index
+// nothing tells which of them are on the main chain, so a save has nothing to write; the files on the disk are good.
+static void test_rows_save_without_an_index() {
+    namespace fs = std::filesystem;
+    namespace pbn = c2pool::xmr::pathb;
+    const fs::path dir = fs::temp_directory_path() / ("xmr_reorg_follow_kat_noindex_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string table = (dir / "row_weights").string();
+    Rig g(8);
+    pbn::PathbFollowerRows rows(table);
+    rows.bind(g.idx);
+    g.idx->subscribe_rows([&rows](const ConsensusState& st, const ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); });
+    const OfferResult r9 = g.idx->offer_block(nullptr, Rig::block_for(g.main_ids.back(), 9, agc_at(*g.idx, 8), 0, 0), true);
+    std::string why;
+    const bool laid = r9.outcome == OfferOutcome::Connected && rows.save(why);
+    const std::vector<std::string> files = {rows.blobs_path(), table, rows.kept_path()};
+    std::vector<std::string> before;
+    for (const std::string& f : files) before.push_back(file_bytes(f));
+    pbn::PathbFollowerRows early(table);   // the next start, before its node
+    const bool loaded = early.load(why) && early.weights(r9.id).has_value();
+    why.clear();
+    const bool saved = early.save(why);
+    bool same = true;
+    for (std::size_t i = 0; i < files.size(); ++i) same = same && !before[i].empty() && file_bytes(files[i]) == before[i];
+    checkf(laid && loaded && !saved && why == "no index to read the rows from yet: nothing is written" && same,
+           "noindex: a save without an index writes nothing and says so, the three files are the ones they were (%s)",
+           why.c_str());
+    fs::remove_all(dir);
+}
+
+// O. THE ROWS' SAVE A NATIVE SNAPSHOT WAITS FOR (rows_before_snapshot). The node calls it between a snapshot's capture
+// and its files, with its own index: here, at first, the rows are not bound to it, as in a start that is long or refused.
+static void test_rows_before_a_snapshot() {
+    namespace fs = std::filesystem;
+    namespace pbn = c2pool::xmr::pathb;
+    const fs::path dir = fs::temp_directory_path() / ("xmr_reorg_follow_kat_presnap_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string table = (dir / "row_weights").string();
+    Rig g(8);
+    pbn::PathbFollowerRows rows(table);
+    g.idx->subscribe_rows([&rows](const ConsensusState& st, const ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); });
+    const std::vector<std::string> files = {rows.blobs_path(), table, rows.kept_path()};
+    const auto connect = [&]() -> Hash {   // one main block more: its row is recorded
+        const std::uint64_t h = g.main_ids.size() + 1;
+        const OfferResult r = g.idx->offer_block(nullptr, Rig::block_for(g.main_ids.back(), h, agc_at(*g.idx, h - 1), 0, 0), true);
+        checkf(r.outcome == OfferOutcome::Connected && rows.weights(r.id).has_value(),
+               "presnap: the main block at %llu connected, its row recorded", static_cast<unsigned long long>(h));
+        g.main_ids.push_back(r.id);
+        return r.id;
+    };
+    const auto on_disk = [&](const Hash& id) {
+        pbn::PathbFollowerRows r(table);
+        std::string w;
+        return r.load(w) && r.weights(id).has_value();
+    };
+    // no save writes this: where it still stands, no save was made
+    const std::string as_left = "as it was left";
+    const auto mark = [&] {
+        for (const std::string& f : files) std::ofstream(f, std::ios::binary | std::ios::trunc) << as_left;
+    };
+    const auto marked = [&] {
+        bool all = true;
+        for (const std::string& f : files) all = all && file_bytes(f) == as_left;
+        return all;
+    };
+    std::vector<std::string> said;
+    const std::function<void(const ChainIndex&)> before =
+            pbn::rows_before_snapshot(rows, [&said](const std::string& w) { said.push_back(w); });
+
+    const Hash b9 = connect();
+    before(*g.idx);
+    checkf(said.empty() && on_disk(b9), "presnap: rows that are not bound yet are saved with the node's own index (%s)",
+           said.empty() ? "" : said[0].c_str());
+    mark();
+    before(*g.idx);
+    checkf(said.empty() && marked(), "presnap: nothing was recorded since the last save: no file is touched");
+    {   // the serving loop's save is not bound by that rule, and it counts for it
+        rows.bind(g.idx);
+        std::string why;
+        const bool loop = rows.save(why) && on_disk(b9);
+        mark();
+        before(*g.idx);
+        checkf(loop && said.empty() && marked(), "presnap: the serving loop's save is made each time, and after it there is nothing "
+               "to save for a snapshot (%s)", why.c_str());
+    }
+    {
+        const Hash b10 = connect();
+        const std::string shut = rows.blobs_path() + ".tmp";   // a directory there: the file cannot be written
+        fs::create_directory(shut);
+        before(*g.idx);
+        const bool left = marked();
+        fs::remove(shut);
+        checkf(left && said.size() == 1 && said[0] == "save before a snapshot FAILED: cannot write " + shut,
+               "presnap: a save that fails is said (%s)", said.empty() ? "nothing was said" : said[0].c_str());
+        before(*g.idx);
+        checkf(said.size() == 1 && on_disk(b10), "presnap: and does not count: the next snapshot's save is made");
+    }
+    {   // the files are in their places, their directory could not be synced: a power cut may bring the old ones back. A
+        // user who reads every directory syncs this one: that save counts.
+        const Hash b11 = connect();
+        std::error_code ec, shut;
+        std::string why;
+        fs::permissions(dir, fs::perms::owner_write | fs::perms::owner_exec, ec);
+        const fs::directory_iterator look(dir, shut);
+        const bool placed = rows.save_for_snapshot(*g.idx, why);
+        fs::permissions(dir, fs::perms::owner_all, ec);
+        mark();
+        before(*g.idx);
+        checkf(placed && (shut ? !why.empty() && on_disk(b11) : why.empty() && marked()),
+               "presnap: a save that could not be synced does not count either (%s; %s)", why.c_str(),
+               shut ? "shut" : "this user reads every directory");
+    }
+    const std::size_t rounds = g.main_ids.size();
+    {   // two that ask at once. Each takes the table away when its call returns: a second save would leave a second table.
+        std::atomic<int> failed{0}, taken{0};
+        for (std::size_t i = 0; i < rounds; ++i) {
+            connect();
+            const auto ask = [&](const char* mine) {
+                std::string w;
+                if (!rows.save_for_snapshot(*g.idx, w)) ++failed;
+                std::error_code ec;
+                fs::rename(table, dir / mine, ec);
+                if (!ec) ++taken;
+            };
+            std::thread a(ask, "first"), b(ask, "second");
+            a.join();
+            b.join();
+        }
+        checkf(failed == 0 && taken == static_cast<int>(rounds),
+               "presnap: two that ask at once get one save, whole for both (%d tables in %zu rounds, %d failed)", taken.load(),
+               rounds, failed.load());
+    }
+    {   // a block that connects while a save runs is not in it: the next save must not take it for saved
+        int missing = 0;
+        for (std::size_t i = 0; i < rounds; ++i) {
+            connect();
+            std::atomic<bool> begun{false};
+            std::thread t([&] {
+                std::string w;
+                begun.store(true);
+                (void)rows.save_for_snapshot(*g.idx, w);
+            });
+            while (!begun.load()) std::this_thread::yield();
+            const Hash late = connect();
+            t.join();
+            before(*g.idx);
+            if (!on_disk(late)) ++missing;
+        }
+        checkf(missing == 0 && said.size() == 1, "presnap: a row recorded while a save runs is the next save's (%d of %zu missing)",
+               missing, rounds);
+    }
+    fs::remove_all(dir);
+}
+
+// P. WHAT A START SAYS WITHOUT THE ROWS OF ITS SNAPSHOT (missing). One chain, one snapshot, three rows' files beside it: 0
+// and 2 saved before the snapshot's base, 1 saved at its tip; 2 with a k_alt so small that a share reads no block below
+// the second of those that have no row.
+static void test_rows_missing() {
+    namespace fs = std::filesystem;
+    namespace pbn = c2pool::xmr::pathb;
+    const fs::path dir = fs::temp_directory_path() / ("xmr_reorg_follow_kat_missing_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    Rig f(8);
+    const std::uint64_t first = f.main_ids.size();   // the rig's own blocks connected before any rows were there
+    const std::uint64_t early = first + 2, tip_at = 80;   // the tip of the leg on resumed rows
+    const std::uint64_t base = tip_at - f.opts.snapshot_depth, second = early + 2;
+    const std::vector<std::uint64_t> keep = {pbn::kAltDepth, pbn::kAltDepth,
+                                             tip_at - pbn::CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW - second};
+    const auto three = [&](ChainIndex& idx) {
+        std::vector<std::unique_ptr<pbn::PathbFollowerRows>> v;
+        for (std::size_t i = 0; i < keep.size(); ++i) {
+            v.push_back(std::make_unique<pbn::PathbFollowerRows>((dir / ("row_weights" + std::to_string(i))).string()));
+            v.back()->set_alt_keep(keep[i]);
+            v.back()->bind(&idx);
+            idx.subscribe_rows([r = v.back().get()](const ConsensusState& st, const ChainRow& row, bool seeded) {
+                r->on_row(st, row, seeded);
+            });
+        }
+        return v;
+    };
+    std::string why;
+    std::vector<std::uint8_t> snap;
+    {
+        const auto live = three(*f.idx);
+        bool connected = true, saved = false;
+        for (std::uint64_t h = first + 1; h <= tip_at; ++h) {
+            const OfferResult r = f.idx->offer_block(nullptr, Rig::block_for(f.main_ids.back(), h, agc_at(*f.idx, h - 1), 0, 0), true);
+            connected = connected && r.outcome == OfferOutcome::Connected;
+            f.main_ids.push_back(r.id);
+            if (h == early) saved = live[0]->save(why) && live[2]->save(why);
+        }
+        saved = live[1]->save(why) && saved;
+        checkf(connected && saved && f.idx->save_snapshot(snap, why),
+               "missing: rows saved at %llu and at %llu, the snapshot taken there (%s)",
+               static_cast<unsigned long long>(early), static_cast<unsigned long long>(tip_at), why.c_str());
+    }
+    ModelVerifier mv;
+    LightVerifierPowSource<ModelVerifier> src{mv};
+    ChainIndex restored(f.opts, src);
+    const auto rows = three(restored);
+    bool loaded = true;
+    for (const auto& r : rows) loaded = r->load(why) && loaded;
+    loaded = restored.load_snapshot(snap, why) && loaded;
+    checkf(loaded && restored.anchor_height() == base && early + 1 < second && second < base,
+           "missing: the snapshot loads, its base at %llu (%s)", static_cast<unsigned long long>(base), why.c_str());
+    const auto line = [](std::uint64_t n, std::uint64_t lo, std::uint64_t hi) {
+        return std::to_string(n) + " missing, heights " + std::to_string(lo) + " to " + std::to_string(hi) +
+               ": neither the rows' files nor the resumed snapshot has them; a share or a template that needs one waits";
+    };
+    const std::string m0 = rows[0]->missing(first), m1 = rows[1]->missing(first), m2 = rows[2]->missing(first);
+    checkf(m0 == line(base - early - 1, early + 1, base - 1),
+           "missing: rows older than the snapshot's base: how many and from which height to which (%s)", m0.c_str());
+    checkf(m1.empty(), "missing: rows as new as the snapshot: nothing to say (%s)", m1.c_str());
+    checkf(m2 == line(base - second, second, base - 1), "missing: what no share can read is not counted (%s)", m2.c_str());
+    fs::remove_all(dir);
+}
+
+// Until `done` holds, looked at 300 times 10 ms apart at the most (the bound of the stratum KAT's waits); its last answer.
+template <class Done>
+static bool comes_true(Done done) {
+    for (int i = 0; i < 300; ++i) {
+        if (done()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return done();
+}
+
+// L. THE ROWS' SAVE OFF THE SERVING PASS (RowsSaver). The rig's save is the rows' own; the first one is then held, as by
+// a disk, until `go`. No leg can hang when its rule is broken: a save made on the asking thread is never held, and every
+// wait ends by itself.
+static void test_rows_saver() {
+    namespace fs = std::filesystem;
+    namespace pbn = c2pool::xmr::pathb;
+    const fs::path dir = fs::temp_directory_path() / ("xmr_reorg_follow_kat_saver_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string table = (dir / "row_weights").string();
+    const auto on_disk = [&](const Hash& id) {
+        pbn::PathbFollowerRows r(table);
+        std::string why;
+        return r.load(why) && r.weights(id).has_value();
+    };
+    Rig g(12);
+    pbn::PathbFollowerRows rows(table);
+    rows.bind(g.idx);
+    g.idx->subscribe_rows([&rows](const ConsensusState& st, const ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); });
+    const auto connect = [&](std::uint64_t h) -> Hash {   // one main block more: its row is recorded
+        const OfferResult r = g.idx->offer_block(nullptr, Rig::block_for(g.main_ids.back(), h, agc_at(*g.idx, h - 1), 0, 0), true);
+        checkf(r.outcome == OfferOutcome::Connected && rows.weights(r.id).has_value(),
+               "saver: the main block at %llu connected, its row recorded", static_cast<unsigned long long>(h));
+        g.main_ids.push_back(r.id);
+        return r.id;
+    };
+
+    const std::thread::id asker = std::this_thread::get_id();
+    std::mutex m;
+    std::condition_variable cv;
+    bool go = false;
+    std::atomic<int> begun{0}, written{0}, done{0}, inside{0}, met{0}, on_asker{0};
+    std::vector<std::string> said;   // under m
+    const pbn::RowsSaver::Save save = [&](std::string& why) {
+        const int n = ++begun;
+        if (++inside > 1) ++met;
+        const bool here = std::this_thread::get_id() == asker;
+        if (here) ++on_asker;
+        const bool ok = rows.save(why);
+        ++written;
+        if (n == 1 && !here) {
+            std::unique_lock<std::mutex> lk(m);
+            cv.wait(lk, [&] { return go; });
+        }
+        --inside;
+        ++done;
+        return ok;
+    };
+    const pbn::RowsSaver::Say say = [&](const std::string& w) {
+        std::lock_guard<std::mutex> lk(m);
+        said.push_back(w);
+    };
+    const auto let_go = [&](bool to) {
+        {
+            std::lock_guard<std::mutex> lk(m);
+            go = to;
+        }
+        cv.notify_all();
+    };
+    const auto again = [&] {   // the counts from zero, the next first save held
+        begun = written = done = inside = met = on_asker = 0;
+        let_go(false);
+    };
+
+    {   // one save held: the asks return, the row recorded meanwhile is in the one save made after it
+        const Hash r13 = connect(13);
+        pbn::RowsSaver saver(save, say);
+        saver.ask();
+        const bool runs = comes_true([&] { return written.load() == 1; });
+        const Hash r14 = connect(14);
+        for (int i = 0; i < 3; ++i) saver.ask();
+        checkf(runs && begun == 1 && done == 0 && on_asker == 0,
+               "saver: who asks does not wait for a save (begun %d, done %d, on the asking thread %d)", begun.load(),
+               done.load(), on_asker.load());
+        checkf(on_disk(r13) && !on_disk(r14), "saver: the running save holds the rows recorded before it began");
+        let_go(true);
+        const bool second = comes_true([&] { return done.load() >= 2; });
+        checkf(second && on_disk(r14), "saver: a row recorded while a save runs is in the next one (%d saves)", done.load());
+        const Hash r15 = connect(15);
+        saver.last();
+        checkf(begun == 3 && on_asker == 1 && on_disk(r15),
+               "saver: three asks during a save make one more, and the stop's last save holds every row (%d saves)", begun.load());
+        saver.ask();
+        checkf(begun == 3 && met == 0 && said.empty(), "saver: after the last save an ask makes none (%d saves, %d met)",
+               begun.load(), met.load());
+    }
+    {   // the stop while a save runs and another one waits: its save comes after the running one, the waiting one falls away
+        again();
+        pbn::RowsSaver saver(save, say);
+        saver.ask();
+        const bool runs = comes_true([&] { return written.load() == 1; });
+        const Hash r16 = connect(16);
+        saver.ask();
+        std::thread stop([&] { saver.last(); });
+        const bool early = comes_true([&] { return begun.load() > 1; });
+        let_go(true);
+        stop.join();
+        checkf(runs && !early && begun == 2 && met == 0 && on_disk(r16),
+               "saver: the stop waits for the running save and makes the last one, every row in it (%d saves, %d met)",
+               begun.load(), met.load());
+    }
+    {   // the end of the object with a save running and one that waits: it waits for the first and makes none
+        again();
+        std::thread release;
+        {
+            pbn::RowsSaver saver(save, say);
+            saver.ask();
+            (void)comes_true([&] { return written.load() == 1; });
+            saver.ask();
+            release = std::thread([&] {   // not before the end has begun: one that makes a save at once is seen too
+                (void)comes_true([&] { return begun.load() > 1; });
+                let_go(true);
+            });
+        }
+        checkf(begun == 1 && done == 1, "saver: its end waits for the running save and makes none (begun %d, done %d)",
+               begun.load(), done.load());
+        release.join();
+    }
+    {   // a save that fails, by its result or by what it throws, is said each time, and the next ask tries again
+        std::atomic<int> n{0};
+        const auto said_now = [&] {
+            std::lock_guard<std::mutex> lk(m);
+            return said.size();
+        };
+        pbn::RowsSaver saver(
+                [&](std::string& why) -> bool {
+                    const int k = ++n;
+                    if (k == 1) why = "refused";
+                    if (k == 2) throw std::runtime_error("thrown");
+                    return k > 2;
+                },
+                say);
+        saver.ask();
+        (void)comes_true([&] { return said_now() >= 1; });
+        saver.ask();
+        (void)comes_true([&] { return said_now() >= 2; });
+        saver.ask();
+        const bool third = comes_true([&] { return n.load() >= 3; });
+        saver.last();
+        checkf(third && n == 4 && said.size() == 2 && said[0] == "save FAILED: refused" && said[1] == "save FAILED: thrown",
+               "saver: a failed save is said and tried again at the next ask (%d saves, %zu said)", n.load(), said.size());
+    }
+    {   // a save in its place whose directory could not be synced: no failure, and said once
+        std::atomic<int> n{0};
+        {
+            std::lock_guard<std::mutex> lk(m);
+            said.clear();
+        }
+        pbn::RowsSaver saver(
+                [&](std::string& why) -> bool {
+                    why = "unsynced";
+                    ++n;
+                    return true;
+                },
+                say);
+        saver.ask();
+        const bool first = comes_true([&] { return n.load() >= 1; });
+        saver.ask();
+        const bool second = comes_true([&] { return n.load() >= 2; });
+        saver.last();
+        checkf(first && second && n == 3 && said.size() == 1 && said[0].find("saved; unsynced") == 0,
+               "saver: a save whose directory cannot be synced is no failure and is said once (%d saves, %zu said)", n.load(),
+               said.size());
+    }
+    {   // two threads that call the rows' own save at once, one save each per main block: they run one after the other
+        std::atomic<int> failed{0};
+        const std::size_t each = g.main_ids.size();
+        const auto worker = [&] {
+            for (std::size_t i = 0; i < each; ++i) {
+                std::string why;
+                if (!rows.save(why)) ++failed;
+            }
+        };
+        std::thread a(worker), b(worker);
+        a.join();
+        b.join();
+        bool left = false;
+        for (const std::string& f : {rows.blobs_path(), table, rows.kept_path()}) left = left || fs::exists(f + ".tmp");
+        checkf(failed == 0 && !left && on_disk(g.main_ids.back()),
+               "saver: no two saves meet on a file, whoever calls (%d failed)", failed.load());
+    }
+    fs::remove_all(dir);
+}
+
+// Q. THE POOL'S ROWS OFF THE MAIN CHAIN (keep_for_pool). A pool's newest share can stand on a Monero block that lost its
 // race. No walk brings that row back, so a restarted node has it from the kept file or not at all, and the pool may need
 // it for longer than k_alt.
 static void test_pool_rows() {
@@ -1650,6 +2195,7 @@ static void test_pool_rows() {
 int main() {
     test_young_window();
     test_follow_after_race_loss();
+    test_resumed_rows();
     test_walk_to_fork();
     test_bounds();
     test_branch_and_apply_agree();
@@ -1663,6 +2209,10 @@ int main() {
     test_kept_blobs();
     test_alt_classes();
     test_alt_bytes_lower_only();
+    test_rows_saver();
+    test_rows_save_without_an_index();
+    test_rows_before_a_snapshot();
+    test_rows_missing();
 
     std::printf("xmr_native_reorg_follow_kat: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;

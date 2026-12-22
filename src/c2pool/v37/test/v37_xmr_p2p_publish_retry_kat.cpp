@@ -31,6 +31,16 @@
 //       solo ON + own index refuses -> failed() == 1, no landing, nothing
 //       parked; a refused block is never parked; a block that reached a peer
 //       first time is delivered at once.
+//   R6  the re-announce at a stop (reannounce_parked): nothing parked ->
+//       nothing sent; a parked block NOT yet due is re-announced and, with a
+//       peer, delivered once; with no peer one frame and it stays parked;
+//       the tick's own steps (a block our own best chain disowns is dropped
+//       with no frame); every parked block in one call (three captured
+//       blocks); at most max_parked of them (a policy lowered below the
+//       parked count, a test input). A stop's first call (last = false) ends
+//       no block: one out of attempts or window, or not on our own best chain
+//       at that moment, stays parked; the last call delivers it or ends it.
+//       The frame of each of the two calls counts as an attempt.
 //
 // No sockets, no daemon, no RandomX, no threads. Links xmr_node + xmr_coin.
 //
@@ -90,6 +100,21 @@ struct BlockFixture {
     std::uint32_t             nonce  = 0;
     std::size_t               nonce_offset = 0;
 };
+
+bool load_fixture_at(BlockFixture& f, std::size_t k) {
+    f.blob   = bytes_from_hex(native::golden_c2a::BLOCKS[k].blob_hex);
+    f.height = native::golden_c2a::BLOCKS[k].height;
+    native::ParsedBlock   pb;
+    native::BlockIdentity ident;
+    if (native::parse_and_identify(f.blob, pb, ident) != native::BlockParseStatus::Ok)
+        return false;
+    if (pb.header_size < 4) return false;
+    f.id           = ident.id;
+    f.hashing_blob = ident.hashing_blob;
+    f.nonce        = pb.header.nonce;
+    f.nonce_offset = pb.header_size - 4;
+    return true;
+}
 
 bool load_fixture(BlockFixture& f) {
     f.blob   = bytes_from_hex(native::golden_c2a::BLOCKS[0].blob_hex);
@@ -160,6 +185,47 @@ struct Rig {
         for (const std::string& l : errors)
             if (l.find(needle) != std::string::npos) return true;
         return false;
+    }
+};
+
+// R6: one publisher over the same fakes with several captured blocks; template id k + 1 is fixture k (golden BLOCKS[k]),
+// each on our own best chain.
+struct MultiRig {
+    std::vector<BlockFixture>          fs;
+    native::fakes::FakeBroadcastPort   port;      // state_normal_peers = 0
+    native::fakes::FakeMinerDataSource bodies;
+    native::fakes::FakeChain           chain;
+    native::relay::LevinBlockRelay     relay;
+    o2::P2pBlockPublisher              pub;
+    std::uint64_t                      now = 1'000'000;
+
+    explicit MultiRig(std::vector<BlockFixture> v)
+        : fs(std::move(v)),
+          relay(port, native::relay::DaemonSubmitSink{}, &bodies, &chain, Rig::relay_cfg()),
+          pub(relay, [this](std::uint32_t template_id, std::uint32_t, submit::BlockCandidate& out) {
+              if (template_id == 0 || template_id > fs.size()) return false;
+              const BlockFixture& f = fs[template_id - 1];
+              out.template_id     = template_id;
+              out.height          = f.height;
+              out.full_blob       = f.blob;
+              out.hashing_blob    = f.hashing_blob;
+              out.nonce_offset    = f.nonce_offset;
+              out.expected_reward = native::golden_c2a::BLOCKS[template_id - 1].reward;
+              return true;
+          }) {
+        pub.enable_network_relay(true);
+        pub.set_clock([this] { return now; });
+        for (const BlockFixture& f : fs) {
+            native::node::ChainMainBlock row{};
+            row.height = f.height;
+            row.id     = f.id;
+            chain.rows.push_back(row);
+        }
+    }
+    std::size_t frames() const { return port.broadcasts.size(); }
+    void submit_all() {
+        for (std::size_t k = 0; k < fs.size(); ++k)
+            pub.submit_network_block(static_cast<std::uint32_t>(k + 1), fs[k].nonce, 0);
     }
 };
 
@@ -318,6 +384,139 @@ static void suite_r(const BlockFixture& f) {
             r.pub.submit_network_block(1, f.nonce, 0);
             check(r.pub.refused() == 1 && r.pub.parked() == 0 && r.frames() == 0,
                   "R5f the fail-closed RandomX gate still refuses before anything is parked");
+        }
+    }
+
+    // --- R6: the re-announce at a stop ------------------------------------------
+    {
+        std::printf("R6: the stop's re-announce: one pass, every parked block due or not, at most max_parked\n");
+        {
+            Rig r(f);
+            r.pub.reannounce_parked();
+            check(r.frames() == 0 && r.pub.parked() == 0 && r.pub.delivered() == 0,
+                  "R6a nothing parked: the stop's re-announce sends nothing");
+        }
+        {
+            Rig r(f);
+            r.pub.submit_network_block(1, f.nonce, 0);
+            r.now += 1'000;                       // t0 + 1 s: not due (the first backoff is 2 s)
+            r.pub.tick();
+            check(r.frames() == 1 && r.pub.parked() == 1, "R6b parked, and the tick sends nothing before it is due");
+            r.port.state_normal_peers = 2;        // test input: peers at the stop
+            r.pub.reannounce_parked();
+            check(r.frames() == 2 && r.pub.delivered() == 1 && r.found.size() == 1 && r.pub.late_reached() == 1 &&
+                      r.pub.parked() == 0,
+                  "R6c a parked block NOT yet due is re-announced at the stop and THE found event delivered once",
+                  r.pub.last_error());
+        }
+        {
+            Rig r(f);
+            r.pub.submit_network_block(1, f.nonce, 0);
+            r.pub.reannounce_parked();            // still no peer
+            check(r.frames() == 2 && r.pub.parked() == 1 && r.pub.delivered() == 0,
+                  "R6d no peer: one frame per parked block per call, the block parked again, no found event");
+        }
+        {
+            Rig r(f, /*on_best_chain=*/false);
+            r.pub.submit_network_block(1, f.nonce, 0);
+            r.port.state_normal_peers = 2;
+            r.pub.reannounce_parked();
+            check(r.frames() == 1 && r.pub.orphaned_unreached() == 1 && r.pub.delivered() == 0 && r.pub.parked() == 0,
+                  "R6e the tick's own steps: a block our own best chain disowns is dropped without a frame");
+        }
+        for (const bool late_peer : {true, false}) {   // out of attempts at the stop's first call
+            Rig r(f);
+            o2::P2pBlockPublisher::RetryPolicy pol{};
+            pol.max_attempts = 1;                 // test input: the first re-announce is the last one allowed
+            r.pub.set_retry_policy(pol);
+            r.pub.submit_network_block(1, f.nonce, 0);
+            r.pub.reannounce_parked(/*last=*/false);
+            check(r.frames() == 2 && r.pub.parked() == 1 && r.pub.abandoned() == 0,
+                  "R6i the stop's first call sends its frame and abandons no block that is out of attempts");
+            if (late_peer) r.port.state_normal_peers = 2;   // a peer comes during the saves
+            r.pub.reannounce_parked(/*last=*/true);
+            if (late_peer)
+                check(r.frames() == 3 && r.pub.delivered() == 1 && r.found.size() == 1 && r.pub.parked() == 0 &&
+                          r.pub.abandoned() == 0,
+                      "R6j ... so a peer that came before the last call gets it, once", r.pub.last_error());
+            else
+                check(r.frames() == 3 && r.pub.delivered() == 0 && r.pub.parked() == 0 && r.pub.abandoned() == 1 &&
+                          r.logged("RELAY ABANDONED"),
+                      "R6k ... and with no peer the last call ends it, at ERROR");
+        }
+        {
+            Rig r(f);
+            r.pub.submit_network_block(1, f.nonce, 0);
+            r.now += o2::P2pBlockPublisher::RetryPolicy{}.window_ms;   // the window's edge
+            r.pub.reannounce_parked(/*last=*/false);
+            const bool kept = r.frames() == 2 && r.pub.parked() == 1 && r.pub.abandoned() == 0;
+            r.pub.reannounce_parked(/*last=*/true);
+            check(kept && r.pub.parked() == 0 && r.pub.abandoned() == 1,
+                  "R6l the same at the window's edge: the first call leaves it, the last one ends it");
+        }
+        for (const bool back : {true, false}) {   // not on our own best chain at the stop's first call
+            Rig r(f, /*on_best_chain=*/false);
+            r.pub.submit_network_block(1, f.nonce, 0);
+            r.port.state_normal_peers = 2;
+            r.pub.reannounce_parked(/*last=*/false);
+            check(r.frames() == 1 && r.pub.parked() == 1 && r.pub.orphaned_unreached() == 0,
+                  "R6m a block our own best chain does not carry at the first call gets no frame and stays parked");
+            if (back) {                           // our own chain takes it back
+                native::node::ChainMainBlock row{};
+                row.height = f.height;
+                row.id     = f.id;
+                r.chain.rows.push_back(row);
+            }
+            r.pub.reannounce_parked(/*last=*/true);
+            if (back)
+                check(r.frames() == 2 && r.pub.delivered() == 1 && r.pub.parked() == 0,
+                      "R6n ... carried again at the last call, it is announced and delivered", r.pub.last_error());
+            else
+                check(r.frames() == 1 && r.pub.delivered() == 0 && r.pub.parked() == 0 &&
+                          r.pub.orphaned_unreached() == 1,
+                      "R6o ... else the last call drops it without a frame");
+        }
+        {
+            Rig r(f);
+            o2::P2pBlockPublisher::RetryPolicy pol{};
+            pol.max_attempts = 2;                 // test input: the two calls of one stop are the attempts allowed
+            r.pub.set_retry_policy(pol);
+            r.pub.submit_network_block(1, f.nonce, 0);
+            r.pub.reannounce_parked(/*last=*/false);
+            const bool kept = r.frames() == 2 && r.pub.parked() == 1 && r.pub.abandoned() == 0;
+            r.pub.reannounce_parked(/*last=*/true);
+            check(kept && r.frames() == 3 && r.pub.parked() == 0 && r.pub.abandoned() == 1,
+                  "R6p the first call's frame counts as an attempt: with two allowed the last call ends the block");
+        }
+        std::vector<BlockFixture> v(3);           // test input: three captured blocks with no transactions
+        bool loaded = true;
+        for (std::size_t k = 0; k < v.size(); ++k) loaded = loaded && load_fixture_at(v[k], k);
+        check(loaded, "R6f three captured blocks parse and re-identify");
+        if (loaded) {
+            {
+                MultiRig m(v);
+                m.submit_all();
+                const std::size_t first = m.frames();
+                check(first == 3 && m.pub.parked() == 3, "R6f three blocks reached nobody: three parked");
+                m.port.state_normal_peers = 1;
+                m.pub.reannounce_parked();
+                check(m.frames() == first + 3 && m.pub.delivered() == 3 && m.pub.parked() == 0,
+                      "R6g one call re-announces every parked block, none due yet, and each is delivered",
+                      m.pub.last_error());
+            }
+            {
+                MultiRig m(v);
+                m.submit_all();
+                const std::size_t first = m.frames();
+                o2::P2pBlockPublisher::RetryPolicy pol{};
+                pol.max_parked = 2;                   // test input: below the three parked
+                m.pub.set_retry_policy(pol);
+                m.port.state_normal_peers = 1;
+                m.pub.reannounce_parked();
+                check(first == 3 && m.frames() == first + 2 && m.pub.delivered() == 2 && m.pub.parked() == 1,
+                      "R6h at most max_parked parked blocks in one call (" + std::to_string(m.frames() - first) +
+                              " frames)");
+            }
         }
     }
 }
