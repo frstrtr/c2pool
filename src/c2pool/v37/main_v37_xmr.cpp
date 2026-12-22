@@ -1550,7 +1550,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         s.stated_vote = vote;
         jobs.bind(en, s);
     });
-    // the miners' port: now, or by the serve loop for a start that waited for the node's own walk (MinersPort)
+    // the miners' port: now, or by the serve loop for a start whose Monero rows did not hold the starting block at its
+    // first look (MinersPort)
     pb::MinersPort miners_port(so);
     const auto open_miners_port = [&]() -> std::string {
         if (std::string e = listener.bind(); !e.empty()) return e;
@@ -2209,6 +2210,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         static_cast<unsigned long long>(serve_state.drop_mismatch),
                         static_cast<unsigned long long>(nv.carried_seq), static_cast<unsigned long long>(serve_state.reissues),
                         static_cast<unsigned long long>(serve_state.drops));
+            if (miners_port.later())
+                std::printf("  %s\n",
+                            pb::miners_port_later_line(cfg.stratum_bind_host, cfg.stratum_bind_port).c_str());
 #if defined(V37_XMR_O2_WITH_RANDOMX)
             if (cpu_miner)
                 std::printf("  %s withdrawn=%llu gate_dropped=%llu skipped=%llu sessions=%zu jobs=%llu hits=%llu blocks=%llu\n",

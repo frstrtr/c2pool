@@ -142,6 +142,7 @@ struct StartupResult {
     // identity; all zero for a raw identity with no row there (read for position 0 alone, which its store has left)
     Hash32 genesis_prev{};
     std::vector<std::string> notes;  // lines of a start that goes on: said once, when it does
+    StartRow row = StartRow::Held;   // where the starting block lay on the node's Monero rows at these checks
     // for the lines of a wait
     std::uint64_t monero_tip = 0, peers_tip = 0;
     std::optional<std::uint64_t> oldest;
@@ -196,6 +197,7 @@ inline StartupResult start_block_checks(const StartupInputs& in, StartupResult o
     const std::optional<Hash32> at = in.hash_at ? in.hash_at(id.height) : std::nullopt;
     out.oldest = in.oldest_row ? in.oldest_row() : std::nullopt;
     const StartRow row = start_row_of(at.has_value(), id.height, out.oldest);
+    out.row = row;
     if (row == StartRow::Held) {
         // the block itself first: another one at H refuses whatever its depth; then its depth
         if (derived)
@@ -412,8 +414,8 @@ struct StartIo {
 };
 
 struct StartOutcome {
-    bool stopped = false;  // the caller stopped while the start waited
-    bool walked = false;   // the start waited for the node's own Monero walk (MinersPort)
+    bool stopped = false;      // the caller stopped while the start waited
+    bool without_row = false;  // the node's Monero rows did not hold the starting block at the first look (MinersPort)
     StartupResult result;  // the last checks
 };
 
@@ -438,9 +440,9 @@ inline StartOutcome start_when_ready(const StartIo& io) {
         if (std::optional<StartupResult> r = io.check(confirmed)) {
             out.result = std::move(*r);
             StartupResult& s = out.result;
+            if (told == StartWait::None) out.without_row = s.row != StartRow::Held;  // the first look
+            s.port_later = out.without_row;
             if (!s.waits()) return out;
-            if (s.wait == StartWait::Walk) out.walked = true;
-            s.port_later = out.walked;
             io.line(&s, s.wait != told);
             told = s.wait;
             const bool below = s.wait == StartWait::Peers;
@@ -480,13 +482,14 @@ inline void follower_pump(const Chain& chain, const Rows& rows) {
     if (chain.drain) (void)chain.drain();
 }
 
-// When the miners' port of a start opens. A start that waited for the node's own Monero walk goes on at the walk's tip of
-// that moment, as a rule far below the network's: its miners would get no work before the walk is over, and a miner does
-// not leave a node that is up. So that port opens at the first pass of the serve loop that finds the Monero view synced;
-// until then the port is closed and the miners work at their next pool. Every other start opens it at once.
+// When the miners' port of a start opens. A start whose Monero rows did not hold the starting block at the first look goes
+// on all the same: at the end of its walk to it, on the node's own store, or on the Monero peers' answer. Its Monero view
+// is then as a rule behind the network, its miners would get no work before it has caught up, and a miner does not leave a
+// node that is up. So that port opens at the first pass of the serve loop that finds the Monero view synced; until then it
+// is closed and the miners work at their next pool. A start whose row was held at the first look opens it at once.
 class MinersPort {
 public:
-    explicit MinersPort(const StartOutcome& start) noexcept : later_(start.walked) {}
+    explicit MinersPort(const StartOutcome& start) noexcept : later_(start.without_row) {}
     // The port is still to be opened by the serve loop.
     bool later() const noexcept { return later_; }
     // Open it at this pass? True once.
@@ -500,11 +503,12 @@ private:
     bool later_;
 };
 
-// The line in place of the listener's, for a port that opens later.
+// The line of a port that opens later: at the start in place of the listener's, and in each status block until it opens.
 inline std::string miners_port_later_line(const std::string& host, std::uint32_t port) {
     return "stratum: " + host + ":" + std::to_string(port) +
-           " is not open yet: this start waited for the node's own Monero walk; the port opens once this node is level "
-           "with its Monero peers";
+           " is not open yet: this node's Monero rows did not hold the pool's starting block when it started, so it may "
+           "still be behind the network; the port opens once this node is level with its Monero peers, the miners work at "
+           "their next pool until then";
 }
 
 // ---------------------------------------------------------------------------
