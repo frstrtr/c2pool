@@ -952,6 +952,12 @@ inline void standup_pool_run(boost::asio::io_context& ioc,
                 return uint256::ZERO;
             }
 
+            // Into LevelDB like a received share, before any peer has it: a restart
+            // then reloads our own shares too.
+            if (!share_hash.IsNull() && !node.persist_local_share(share_hash))
+                LOG_WARNING << "[BCH-CREATE-SHARE] share " << share_hash.GetHex().substr(0, 16)
+                            << " not stored (no LevelDB): only peers can give it back after a restart";
+
             // Drop the exclusive lock BEFORE broadcast/notify (they take their
             // own locks / post to the io_context).
             lk.unlock();

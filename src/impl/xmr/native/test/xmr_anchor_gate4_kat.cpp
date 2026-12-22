@@ -43,6 +43,16 @@
 // each request carries exactly the anchor id, a silent peer's turn expires, and
 // the whole gate has a wall deadline it cannot outlive.
 //
+// AND THE SAME JUDGE A SECOND TIME (BlockAsker): a start's ask for one block by
+// its id, long after gate 4 settled. Its own object: gate 4's state and the
+// height and id the snapshot is keyed to stay as they were, the node goes on
+// serving, the request is pruned, a peer that names the id as missed ends its
+// turn at once, the served block is judged by its bytes and its own height, and
+// a block below the rows the index holds never reaches the index, while the
+// rest of the answer does. A block that names the asked id at another height
+// ends the ask at once with that height; nobody serving it, or the time up, is
+// NoAnswer.
+//
 // THE BLOCK BLOBS ARE BUILT HERE, not captured, because the anchor is at a
 // height whose real block is 200 000 blocks of stagenet history away and the
 // property under test is not "monerod's block parses" (xmr_native_node_kat
@@ -747,6 +757,189 @@ void test_duty_is_quoted() {
                "and still says the answer to a failure is to refuse to start");
 }
 
+// ===========================================================================
+// 7. A start's ask for one block, after gate 4 (BlockAsker)
+// ===========================================================================
+// A stagenet node booted from an anchor its peers confirmed: its one row is the
+// anchor's.
+struct AnchoredNode {
+    native::NoPowSource pow;
+    native::ChainIndex  index{stagenet_options(), pow};
+    rt::ChainBoot       boot{index, rt::BootMode::Anchor,
+                             native::p2p::genesis_id(native::p2p::XmrNet::Stagenet), native::XmrNet::Stagenet};
+    bool                ok = false;
+
+    AnchoredNode() {
+        BlockSpec spec;
+        spec.height = kAnchorHeight;
+        const std::vector<std::uint8_t> blob = build_block_blob(spec);
+        Hash id{};
+        std::uint64_t h = 0;
+        const std::string path = "gate4_kat_ask.inc";
+        std::string why;
+        ok = blob_facts(blob, id, h) && write_bundle(path, make_bundle(kAnchorHeight, id))
+             && boot.boot_from_anchor(path, native::XmrNet::Stagenet, {}, why);
+        std::remove(path.c_str());
+        if (!ok) return;
+        answer(1, {blob});
+        ok = boot.serving_ready();
+    }
+
+    // Peer n answers a GET_OBJECTS with these blobs and these ids it misses.
+    void answer(std::uint64_t n, const std::vector<std::vector<std::uint8_t>>& blobs, std::vector<Hash> missed = {}) {
+        std::vector<BlockEntry> blocks;
+        for (const std::vector<std::uint8_t>& b : blobs) blocks.push_back(entry_of(b));
+        boot.on_objects(ask_peer(n), std::move(blocks), std::move(missed), kAnchorHeight + 10);
+    }
+    static PeerRef ask_peer(std::uint64_t n) {
+        return peer(("198.51.100." + std::to_string(n) + ":38080").c_str(), 1000 + n);
+    }
+    std::uint64_t bytes() const { return index.sync_state().bytes_in; }   // of every block the index was handed
+};
+
+// A block at `height` whose id no other block of this file has.
+std::vector<std::uint8_t> asked_block(std::uint64_t height, Hash& id) {
+    BlockSpec spec;
+    spec.height  = height;
+    spec.flavour = 0x22;
+    const std::vector<std::uint8_t> blob = build_block_blob(spec);
+    std::uint64_t h = 0;
+    kat::check(blob_facts(blob, id, h) && h == height, "ask: the fixture's block is sane");
+    return blob;
+}
+
+void test_block_ask() {
+    AnchoredNode n;
+    kat::check(n.ok, "ask: the node booted from an anchor its peers confirmed");
+    if (!n.ok) return;
+    const AnchorNetworkConfirm::Stats gate = n.boot.anchor_confirm().stats();
+    const auto gate_as_it_was = [&] {
+        const AnchorNetworkConfirm::Stats s = n.boot.anchor_confirm().stats();
+        return s.state == AnchorConfirmState::Confirmed && s.height == gate.height && s.id == gate.id
+               && s.blobs_seen == gate.blobs_seen && s.peers_asked == gate.peers_asked && n.boot.serving_ready()
+               && n.boot.stats().dropped_unconfirmed == 0;
+    };
+    const auto fetcher_with = [](std::uint64_t peers) {
+        native::fakes::FakeFetcher f;
+        for (std::uint64_t i = 1; i <= peers; ++i) f.peer_table.emplace_back(AnchoredNode::ask_peer(i), PeerSyncData{});
+        return f;
+    };
+    std::uint64_t now = 0;
+    const auto clock = [&now] { return now; };
+    const AnchorConfirmConfig bound{};   // gate 4's own, as shipped
+
+    // --- a block below the rows: confirmed, and kept from the index ----------
+    Hash below_id{}, above_id{};
+    const std::vector<std::uint8_t> below = asked_block(kAnchorHeight - 1, below_id);
+    const std::vector<std::uint8_t> above = asked_block(kAnchorHeight + 5, above_id);
+    {
+        native::fakes::FakeFetcher f = fetcher_with(4);
+        rt::BlockAsker ask(n.boot, f, bound, clock, kAnchorHeight - 1, below_id);
+        rt::BlockAsk a = ask.poll();
+        kat::check(a.state == rt::BlockAskState::Pending && f.object_requests.size() == 1
+                       && f.object_requests[0].ids == std::vector<Hash>{below_id},
+                   "ask: one peer is asked, for exactly the block by its id");
+        kat::check(!f.object_requests.empty() && f.object_requests[0].prune,
+                   "ask: the block is asked for with its transactions pruned, as the sync asks");
+        kat::check(gate_as_it_was(), "ask: gate 4 and the snapshot's key stay as they were while an ask is open");
+        const std::uint64_t bytes = n.bytes();
+        n.answer(1, {below, above});
+        a = ask.poll();
+        kat::checkf(a.state == rt::BlockAskState::Confirmed && a.height == kAnchorHeight - 1 && a.asked == 1,
+                    "ask: a served block with the id and the height asked confirms it (state %d, height %llu, asked %llu)",
+                    static_cast<int>(a.state), (unsigned long long)a.height, (unsigned long long)a.asked);
+        kat::checkf(n.bytes() - bytes == above.size(),
+                    "ask: a block below the rows is not handed to the index, the rest of the answer is (%llu bytes)",
+                    (unsigned long long)(n.bytes() - bytes));
+        kat::check(ask.poll().state == rt::BlockAskState::Confirmed && f.object_requests.size() == 1,
+                   "ask: one answer is enough, nobody else is asked");
+        kat::check(gate_as_it_was(), "ask: ... nor once the ask is answered");
+    }
+
+    // --- a block above the rows: the walk may have asked for it too ----------
+    {
+        native::fakes::FakeFetcher f = fetcher_with(1);
+        rt::BlockAsker ask(n.boot, f, bound, clock, kAnchorHeight + 5, above_id);
+        (void)ask.poll();
+        const std::uint64_t bytes = n.bytes();
+        n.answer(1, {above});
+        kat::check(ask.poll().state == rt::BlockAskState::Confirmed && n.bytes() - bytes == above.size(),
+                   "ask: a block above the rows goes on to the index as well");
+    }
+
+    // --- the id is right and the height is not -------------------------------
+    {
+        native::fakes::FakeFetcher f = fetcher_with(4);
+        rt::BlockAsker ask(n.boot, f, bound, clock, kAnchorHeight - 2, below_id);
+        (void)ask.poll();
+        n.answer(1, {below});
+        const rt::BlockAsk a = ask.poll();
+        kat::checkf(a.state == rt::BlockAskState::OtherHeight && a.height == kAnchorHeight - 1
+                        && f.object_requests.size() == 1,
+                    "ask: the block is at another height: said at once, with that height (state %d, height %llu)",
+                    static_cast<int>(a.state), (unsigned long long)a.height);
+    }
+
+    // --- misses end a turn at once; everybody asked: no answer ---------------
+    {
+        native::fakes::FakeFetcher f = fetcher_with(4);
+        rt::BlockAsker ask(n.boot, f, bound, clock, kAnchorHeight - 1, below_id);
+        std::vector<std::size_t> asked;
+        rt::BlockAsk a = ask.poll();
+        for (std::uint64_t i = 1; i <= 4; ++i) {
+            asked.push_back(f.object_requests.size());
+            n.answer(i, i == 2 ? std::vector<std::vector<std::uint8_t>>{above} : std::vector<std::vector<std::uint8_t>>{},
+                     {below_id});
+            a = ask.poll();
+        }
+        kat::check(asked == std::vector<std::size_t>{1, 2, 3, 4},
+                   "ask: a peer that does not hold the block ends its turn at once, the next one is asked");
+        kat::checkf(a.state == rt::BlockAskState::NoAnswer && a.asked == 4 && now == 0,
+                    "ask: the four peers of the bound asked, none holds it: no answer, with no time gone (state %d, asked %llu)",
+                    static_cast<int>(a.state), (unsigned long long)a.asked);
+    }
+
+    // --- nobody to ask: the bound's own time ends it --------------------------
+    {
+        native::fakes::FakeFetcher f;
+        rt::BlockAsker ask(n.boot, f, bound, clock, kAnchorHeight - 1, below_id);
+        now = bound.timeout_ms - 1;
+        const bool waits = ask.poll().state == rt::BlockAskState::Pending;
+        now = bound.timeout_ms;
+        const rt::BlockAsk a = ask.poll();
+        kat::check(waits && a.state == rt::BlockAskState::NoAnswer && a.asked == 0 && f.object_requests.empty(),
+                   "ask: with no peer the ask waits, and ends without an answer when gate 4's own time is up");
+        // a new ask begins afresh
+        now = 0;
+        native::fakes::FakeFetcher g = fetcher_with(1);
+        rt::BlockAsker again(n.boot, g, bound, clock, kAnchorHeight - 1, below_id);
+        (void)again.poll();
+        n.answer(1, {below});
+        kat::check(again.poll().state == rt::BlockAskState::Confirmed, "ask: a later ask begins afresh and can confirm");
+    }
+
+    // --- the caller ends an ask that is still open ----------------------------
+    {
+        native::fakes::FakeFetcher f = fetcher_with(4);
+        rt::BlockAsker ask(n.boot, f, bound, clock, kAnchorHeight - 1, below_id);
+        const bool open = ask.poll().state == rt::BlockAskState::Pending && n.boot.block_ask().pending();
+        n.boot.end_block_ask();
+        const std::uint64_t bytes = n.bytes();
+        n.answer(1, {below});
+        const AnchorNetworkConfirm::Stats s = n.boot.block_ask().stats();
+        kat::checkf(open && s.state == AnchorConfirmState::Disarmed && s.blobs_seen == 0 && n.bytes() - bytes == below.size(),
+                    "ask: ended while it was open: a later answer is not judged and goes to the index like any other "
+                    "(state %d, blobs %llu)",
+                    static_cast<int>(s.state), (unsigned long long)s.blobs_seen);
+        kat::check(ask.poll().state == rt::BlockAskState::NoAnswer && f.object_requests.size() == 1,
+                   "ask: ... it has no answer, and nobody else is asked");
+    }
+    kat::check(gate_as_it_was(), "ask: gate 4 and the snapshot's key stay as they were after every ask");
+    rt::ChainBoot fresh(n.index, rt::BootMode::Genesis, native::p2p::MAINNET_GENESIS, native::XmrNet::Regtest);
+    kat::check(rt::block_ask_of(fresh.block_ask().stats()).state == rt::BlockAskState::NoAnswer,
+               "ask: a node that asked for nothing has no answer");
+}
+
 }  // namespace
 
 int main() {
@@ -756,5 +949,6 @@ int main() {
     test_chain_boot_gate();
     test_genesis_path_unchanged();
     test_duty_is_quoted();
+    test_block_ask();
     return kat::report("xmr_native_anchor_gate4_kat");
 }

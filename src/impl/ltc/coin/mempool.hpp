@@ -41,8 +41,25 @@
 ///     (accrual) view cannot tell an unknown coin from a spent one: there the
 ///     tx is admitted fee-unknown as before.
 /// Selection takes only priced txs, and nothing without a view.
+///
+/// Entries with an MWEB part (#2137, P3a). admit() refuses such a tx; the
+/// pool holds one only through add_mweb_tx(), with the facts Litecoin Core's
+/// code computed for exactly these bytes (mweb_pool_facts.hpp):
+///   - its fee is set once: no pass here prices it, unprices it or queues a
+///     script check for it;
+///   - no other entry spends a coin it spends, ordinary or MWEB, and none has
+///     one of its kernels or created outputs: the first one stays;
+///   - it never leaves without its in-pool descendants, over ordinary and
+///     MWEB links, unless a block mined it;
+///   - its outputs are not spendable in the pool when it has a peg-out
+///     (Litecoin Core v0.21.5.8 txmempool.cpp:1172: the coin has the peg-out
+///     flag at MEMPOOL_HEIGHT);
+///   - no template takes it, or a child of it;
+///   - remove_for_block() leaves it and its descendants to
+///     remove_for_mweb_block(), which needs the ids in the block's MWEB part.
 
 #include "block.hpp"
+#include "mweb_pool_facts.hpp"
 #include "transaction.hpp"
 
 #include <core/uint256.hpp>
@@ -67,6 +84,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -101,8 +119,17 @@ struct MempoolEntry {
     bool     check_queued{false}; // a script check for it waits or runs
     std::string from_peer;        // its sender at admission (empty: none); a check queued later names it
     bool     unanchored{false};   // in the unanchored class: admitted fee-unknown with a view, or an in-pool parent is in it
+    std::shared_ptr<const MwebPart> mweb;  // the MWEB part's facts (add_mweb_tx); null for every other tx
+
+    /// What the pool's byte totals count: base + witness, and what it holds
+    /// for an MWEB part.
+    size_t pool_bytes() const { return size_t{base_size} + witness_size + (mweb ? mweb->held_bytes : 0); }
+    /// The key of its relay record (compute_tx_key).
+    const uint256& relay_key() const { return mweb ? mweb->key : wtxid; }
 
     double feerate() const {
+        if (mweb)
+            return static_cast<double>(mweb->facts.fee_per_kb) / 1000;
         uint32_t vsize = (weight + 3) / 4;  // ceil(weight/4)
         return (fee_known && vsize > 0) ? static_cast<double>(fee) / vsize : 0.0;
     }
@@ -130,6 +157,16 @@ inline uint256 compute_wtxid(const MutableTransaction& tx) {
     if (!tx.HasWitness())
         return compute_txid(tx);
     auto packed = pack(TX_WTXID(tx));
+    return Hash(packed.get_span());
+}
+
+/// The key of one tx's bytes as a peer sent them: its wtxid, or with an MWEB
+/// part the SHA256d of all its bytes. Neither the txid nor the wtxid commits
+/// to the MWEB part, so a copy with another one has both of them.
+inline uint256 compute_tx_key(const MutableTransaction& tx) {
+    if (!tx.HasMWEBTx())
+        return compute_wtxid(tx);
+    auto packed = pack(TX_WITH_WITNESS(tx));
     return Hash(packed.get_span());
 }
 
@@ -527,6 +564,12 @@ public:
     /// txs stay unverified), the one running finishes and its result is not
     /// applied. Idempotent; the destructor calls it first.
     void stop_script_worker() {
+        request_stop_script_worker();
+        if (m_worker.joinable() && m_worker.get_id() != std::this_thread::get_id())
+            m_worker.join();
+    }
+    /// The first half of stop_script_worker(): returns at once.
+    void request_stop_script_worker() {
         {
             std::lock_guard<std::mutex> lock(m_job_mu);
             m_worker_stop.store(true);
@@ -537,8 +580,22 @@ public:
         }
         m_job_cv.notify_all();
         m_idle_cv.notify_all();
-        if (m_worker.joinable() && m_worker.get_id() != std::this_thread::get_id())
-            m_worker.join();
+    }
+    /// stop_script_worker() with a limit: false when the check that runs is not
+    /// done by `until`. The worker still runs then, and only the end of the
+    /// process ends it: the destructor would wait for it. A worker that runs no
+    /// check starts none after the request, so it is joined whatever `until` is.
+    bool stop_script_worker_until(std::chrono::steady_clock::time_point until) {
+        request_stop_script_worker();
+        if (!m_worker.joinable() || m_worker.get_id() == std::this_thread::get_id())
+            return true;
+        {
+            std::unique_lock<std::mutex> lock(m_job_mu);
+            if (!m_idle_cv.wait_until(lock, until, [this] { return !m_job_running; }))
+                return false;
+        }
+        m_worker.join();
+        return true;
     }
     std::thread::id script_worker_id() const { return m_worker_id.load(); }
     bool script_worker_stopping() const { return m_worker_stop.load(); }
@@ -641,7 +698,12 @@ public:
             verify_backlog,          // a bound of the script check queue is reached (MAX_SCRIPT_JOBS, MAX_SCRIPT_JOB_BYTES; its sender's MAX_SCRIPT_JOBS_PER_PEER, MAX_SCRIPT_JOB_BYTES_PER_PEER)
             mandatory_script_verify_flag_failed,      // its scripts fail under the mandatory flags (P2SH): its sender is dropped
             non_mandatory_script_verify_flag_failed,  // its scripts pass under P2SH alone, fail under the block's flags
-            mempool_full,            // mempool full: making room for it took an in-pool parent of it (its count, size or class cap)
+            mempool_full,            // mempool full: making room for it took an in-pool parent of it (its count, size or class cap), or a tx with an MWEB part pays no more than what would leave for it
+            // Txs with an MWEB part and what meets them in the pool.
+            mempool_conflict,        // txn-mempool-conflict: a coin of it is spent by an entry, and one of the two has an MWEB part
+            too_long_mempool_chain,  // too-long-mempool-chain: a tx with an MWEB part past Core's ancestor and descendant limits
+            mweb_kernel_in_mempool,  // an entry has one of its kernels
+            mweb_output_in_mempool,  // an entry creates one of its MWEB outputs
             count
         };
         Code     code{malformed};
@@ -740,6 +802,10 @@ public:
             case Reject::mandatory_script_verify_flag_failed:     return "mandatory_script_verify_flag_failed";
             case Reject::non_mandatory_script_verify_flag_failed: return "non_mandatory_script_verify_flag_failed";
             case Reject::mempool_full:           return "mempool_full";
+            case Reject::mempool_conflict:       return "mempool_conflict";
+            case Reject::too_long_mempool_chain: return "too_long_mempool_chain";
+            case Reject::mweb_kernel_in_mempool: return "mweb_kernel_in_mempool";
+            case Reject::mweb_output_in_mempool: return "mweb_output_in_mempool";
             case Reject::count:                  break;
         }
         return "unknown";
@@ -855,7 +921,7 @@ private:
                                     bool count, const std::string& from_peer = std::string()) {
         Reject r;
         r.txid = compute_txid(tx);
-        const uint256 wtxid = compute_wtxid(tx);
+        const uint256 key = compute_tx_key(tx);   // the wtxid of every tx that gets past the MWEB rules below
         // A refused tx keeps no relay record, but for a duplicate (the
         // notes qualify the stored copy), a parked orphan (they wait with
         // it) and verify_backlog (a promoted orphan is parked again and a
@@ -866,13 +932,13 @@ private:
             if (count)
                 m_stats.by_code[c].fetch_add(1, std::memory_order_relaxed);
             if (c != Reject::duplicate && c != Reject::missing_inputs && c != Reject::verify_backlog)
-                m_relay_quorum.forget(wtxid);
+                m_relay_quorum.forget(key);
             return r;
         };
 
         // Refused since the tip last changed: not looked at again (Core
-        // AlreadyHaveTx, recentRejects; keyed by wtxid).
-        if (recently_refused(wtxid))
+        // AlreadyHaveTx, recentRejects; keyed by compute_tx_key).
+        if (recently_refused(key))
             return refuse(Reject::recent_reject);
 
         // Core CheckTransaction first (Litecoin Core consensus/tx_check.cpp,
@@ -892,7 +958,8 @@ private:
             uint32_t base_size = 0, witness_size = 0, weight = 0;
             compute_tx_weight(tx, base_size, witness_size, weight);
             if (tx_size_refused(weight)) {
-                note_recent_reject(wtxid);
+                if (!tx.HasMWEBTx())
+                    note_recent_reject(key);
                 return refuse(Reject::tx_size);
             }
             job_bytes = (static_cast<size_t>(weight) + 3) / 4;
@@ -945,6 +1012,10 @@ private:
             std::lock_guard<std::mutex> lock(m_mutex);
             if (m_pool.count(r.txid))
                 return refuse(Reject::duplicate);
+            if (const auto why = against_mweb_entries_locked(tx)) {
+                erase_orphan_locked(r.txid);
+                return refuse(*why);
+            }
             if (spends_hogaddr(tx, utxo)) {
                 erase_orphan_locked(r.txid);
                 return refuse(Reject::hogaddr_spend);
@@ -985,7 +1056,7 @@ private:
                         [&](size_t i) -> const std::vector<unsigned char>* { return &(*spent)[i].script_pubkey; });
                     if (cost && *cost > MAX_STANDARD_TX_SIGOPS_COST) {
                         erase_orphan_locked(r.txid);
-                        note_recent_reject(wtxid);
+                        note_recent_reject(key);
                         return refuse(Reject::too_many_sigops);
                     }
                     const uint32_t h = spend_height_locked();
@@ -1001,10 +1072,10 @@ private:
             return refuse(Reject::verify_backlog);
         const uint64_t priced_before = m_priced_seq.load(std::memory_order_relaxed);
         uint64_t generation = 0;
-        bool full = false;
-        if (!add_tx_impl(tx, utxo, &generation, queue_job, from_peer, &full))
-            return refuse(full ? Reject::mempool_full : Reject::duplicate);
-        if (queue_job && !enqueue_script_job(ScriptJob{r.txid, wtxid, generation, tx, std::move(*spent), job_flags,
+        Reject::Code why = Reject::duplicate;
+        if (!add_tx_impl(tx, utxo, &generation, queue_job, from_peer, &why))
+            return refuse(why);
+        if (queue_job && !enqueue_script_job(ScriptJob{r.txid, key, generation, tx, std::move(*spent), job_flags,
                                                        from_peer, job_bytes}))
             unmark_check_queued(r.txid, generation);   // collected again at the next block (collect_checks_locked)
         if (count) {
@@ -1268,7 +1339,12 @@ public:
 
 private:
     bool add_tx_impl(const MutableTransaction& tx, core::coin::UTXOViewCache* utxo, uint64_t* generation,
-                     bool check_queued, const std::string& from_peer, bool* full = nullptr) {
+                     bool check_queued, const std::string& from_peer, Reject::Code* why = nullptr) {
+        auto no = [why](Reject::Code c) {
+            if (why)
+                *why = c;
+            return false;
+        };
         uint256 txid = compute_txid(tx);
         const bool dup_inputs = core::coin::has_duplicate_inputs(tx);   // once, outside the lock
 
@@ -1276,7 +1352,9 @@ private:
 
         // Reject duplicates
         if (m_pool.count(txid))
-            return false;
+            return no(Reject::duplicate);
+        if (const auto against = against_mweb_entries_locked(tx))
+            return no(*against);
 
         const time_t now = now_locked();
         expire_unanchored_locked(now);
@@ -1295,23 +1373,42 @@ private:
         compute_fee_locked(entry, utxo);
         // The class is keyed on ancestry: a fee priced from an in-pool
         // parent's outputs is only as good as that parent's.
-        entry.unanchored = (utxo && !entry.fee_known) || has_unanchored_parent_locked(entry.tx);
+        entry.unanchored = (utxo && !entry.fee_known) || has_unanchored_parent_locked(entry);
 
-        // Make room: the entry cap, the size cap (base + witness bytes),
-        // then the class cap for a class entry. A victim leaves with its
-        // in-pool descendants (cap_victim_locked).
-        std::vector<uint256> pool_parents;
-        for (const auto& vin : entry.tx.vin)
-            if (m_pool.count(vin.prevout.hash))
-                pool_parents.push_back(vin.prevout.hash);
-        const size_t entry_bytes = size_t{entry.base_size} + entry.witness_size;
         size_t evicted = 0;
+        if (!make_room_locked(entry, evicted))
+            return no(Reject::mempool_full);
+        const uint64_t g = insert_locked(std::move(entry), evicted);
+        if (generation)
+            *generation = g;
+        return true;
+    }
+
+    /// Make room for `entry`, not in the pool yet: the entry cap, the size
+    /// cap (pool_bytes), then the class cap for a class entry. A victim
+    /// leaves with its in-pool descendants (cap_victim_locked). False when
+    /// the entry stays out: a parent of it left, or it has an MWEB part and
+    /// the priced entry that would leave pays no less (Core adds the tx,
+    /// trims, and refuses it when the trim took it: validation.cpp
+    /// LimitMempoolSize, "mempool full").
+    bool make_room_locked(const MempoolEntry& entry, size_t& evicted) {
+        std::vector<uint256> pool_parents;
+        for_each_parent_locked(entry, [&](const uint256& p) { pool_parents.push_back(p); });
+        const size_t entry_bytes = entry.pool_bytes();
+        auto outranked = [&] {
+            return entry.mweb && m_unanchored.empty() && !m_feerate_index.empty()
+                && std::prev(m_feerate_index.end())->first >= entry.feerate();
+        };
         while (!m_pool.empty() && m_pool.size() >= m_max_txs) {
+            if (outranked())
+                return false;
             const size_t n = evict_for_room_locked();
             m_stats.count_cap_evicted.fetch_add(n, std::memory_order_relaxed);
             evicted += n;
         }
         while (!m_pool.empty() && m_total_bytes + entry_bytes > m_max_bytes) {
+            if (outranked())
+                return false;
             const size_t n = evict_for_room_locked();
             m_stats.total_cap_evicted.fetch_add(n, std::memory_order_relaxed);
             evicted += n;
@@ -1321,28 +1418,43 @@ private:
             m_stats.unanchored_evicted.fetch_add(n, std::memory_order_relaxed);
             evicted += n;
         }
-        for (const auto& p : pool_parents) {
-            if (!m_pool.count(p)) {
-                // Inserted first, it would have left with that parent.
-                if (full)
-                    *full = true;
-                return false;
-            }
-        }
+        // Inserted first, it would have left with that parent.
+        return std::all_of(pool_parents.begin(), pool_parents.end(),
+                           [&](const uint256& p) { return m_pool.count(p) > 0; });
+    }
 
+    /// Into the pool and every index of it. Returns its generation.
+    uint64_t insert_locked(MempoolEntry entry, size_t evicted) {
+        const uint256 txid = entry.txid;
         entry.generation = ++m_generation;
-        if (generation)
-            *generation = entry.generation;
         m_pool[txid] = std::move(entry);
         auto& stored = m_pool[txid];
         m_time_index.emplace(stored.time_added, txid);
         account_add_locked(stored);
-        m_pool_wtxids.insert(stored.wtxid);
-        m_relay_quorum.set_pooled(stored.wtxid, true);
+        m_pool_wtxids.insert(stored.relay_key());
+        m_relay_quorum.set_pooled(stored.relay_key(), true);
 
         // Track spent outputs for conflict detection
         for (const auto& vin : stored.tx.vin) {
-            m_spent_outputs[std::make_pair(vin.prevout.hash, vin.prevout.index)] = txid;
+            const auto op = std::make_pair(vin.prevout.hash, vin.prevout.index);
+            auto named = m_spent_outputs.find(op);
+            if (named == m_spent_outputs.end()) {
+                m_spent_outputs.emplace(op, txid);
+            } else if (named->second != txid) {
+                m_other_spenders.emplace(op, named->second);
+                named->second = txid;
+            }
+        }
+        if (stored.mweb) {
+            const MwebFacts& f = stored.mweb->facts;
+            m_mweb_txids.insert(txid);
+            m_mweb_bytes += stored.mweb->held_bytes;
+            for (const auto& id : f.kernel_ids)
+                m_mweb_kernels.emplace(id, txid);
+            for (const auto& id : f.spent_ids)
+                m_mweb_spent.emplace(id, txid);
+            for (const auto& o : f.outputs)
+                m_mweb_outputs.emplace(o.id, txid);
         }
 
         // Add to feerate index if fee is known
@@ -1362,21 +1474,253 @@ private:
                      << " fee=" << (stored.fee_known ? std::to_string(stored.fee) : "?")
                      << (evicted > 0 ? " evict=" + std::to_string(evicted) : "");
         }
-        return true;
+        return stored.generation;
     }
 
 public:
-    /// Remove a single transaction by txid.
+    /// Core's limits for a chain of unmined txs (Litecoin Core v0.21.5.8
+    /// validation.h:58-64, policy/policy.h EXTRA_DESCENDANT_TX_SIZE_LIMIT):
+    /// counts and virtual bytes, the tx itself included. Applied to txs with
+    /// an MWEB part only.
+    static constexpr size_t  MAX_CHAIN_TXS = 25;
+    static constexpr int64_t MAX_CHAIN_VSIZE = 101'000;
+    static constexpr int64_t EXTRA_DESCENDANT_VSIZE = 10'000;
+
+    /// Add a tx with an MWEB part, every check of which has passed but the
+    /// pool's own: `facts` are Litecoin Core's numbers for exactly these
+    /// bytes, its inputs exist unspent on the chain or in this pool, and its
+    /// scripts passed under the standard flags. Refused, in this order, when
+    /// its txid is in the pool (duplicate), an entry spends one of its coins
+    /// (mempool_conflict), an input is the output of a pool tx with a
+    /// peg-out (inputs_invalid), an entry has one of its kernels or creates
+    /// one of its outputs, its chain of unmined txs is too long
+    /// (too_long_mempool_chain), or there is no room for it (mempool_full).
+    /// No production caller yet: admit() refuses these txs.
+    std::optional<Reject> add_mweb_tx(const MutableTransaction& tx, MwebFacts facts, core::coin::UTXOViewCache* utxo,
+                                      const std::string& from_peer = std::string()) {
+        Reject r;
+        r.txid = compute_txid(tx);
+        r.mweb_fee = facts.mweb_fee;
+        if (!facts.kernel_ids.empty())
+            r.kernel_id = facts.kernel_ids.front();
+        auto part = std::make_shared<MwebPart>();
+        part->key = compute_tx_key(tx);
+        part->held_bytes = MwebPart::bytes_held(facts, tx.mweb_tx_raw.size());
+        part->facts = std::move(facts);
+        auto refuse = [&](Reject::Code c) -> std::optional<Reject> {
+            r.code = c;
+            m_stats.by_code[c].fetch_add(1, std::memory_order_relaxed);
+            if (c != Reject::duplicate)
+                m_relay_quorum.forget(part->key);
+            return r;
+        };
+        if (!tx.HasMWEBTx() || !facts_are_usable(part->facts))
+            return refuse(Reject::malformed);
+        const MwebFacts& f = part->facts;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_pool.count(r.txid))
+                return refuse(Reject::duplicate);
+            if (coin_is_spent_locked(tx, f))
+                return refuse(Reject::mempool_conflict);
+            if (spends_pegout_entry_locked(tx))
+                return refuse(Reject::inputs_invalid);
+            for (const auto& id : f.kernel_ids)
+                if (m_mweb_kernels.count(id))
+                    return refuse(Reject::mweb_kernel_in_mempool);
+            for (const auto& o : f.outputs)
+                if (m_mweb_outputs.count(o.id))
+                    return refuse(Reject::mweb_output_in_mempool);
+
+            const time_t now = now_locked();
+            expire_unanchored_locked(now);
+            MempoolEntry entry;
+            entry.tx = tx;
+            entry.txid = r.txid;
+            entry.wtxid = compute_wtxid(tx);
+            compute_tx_weight(tx, entry.base_size, entry.witness_size, entry.weight);
+            entry.time_added = now;
+            entry.from_peer = from_peer;
+            entry.fee = static_cast<uint64_t>(f.fee);
+            entry.fee_known = true;
+            entry.sigop_cost = f.sigop_cost;
+            entry.scripts_ok = true;
+            entry.verified_flags = ~uint32_t{0};   // the standard flags hold every flag of a block
+            entry.mweb = part;
+            entry.unanchored = has_unanchored_parent_locked(entry);
+            if (!chain_fits_locked(entry))
+                return refuse(Reject::too_long_mempool_chain);
+            size_t evicted = 0;
+            if (!make_room_locked(entry, evicted))
+                return refuse(Reject::mempool_full);
+            insert_locked(std::move(entry), evicted);
+            // A child that came first (its fee unknown) spends an output no
+            // pool tx may spend.
+            if (f.has_pegout) {
+                std::vector<uint256> children;
+                for_each_child_locked(m_pool.at(r.txid), [&](const uint256& c) { children.push_back(c); });
+                for (const auto& c : children)
+                    remove_with_descendants_locked(c);
+            }
+        }
+        m_stats.admitted.fetch_add(1, std::memory_order_relaxed);
+        if (utxo) {
+            reprice_children(r.txid, utxo);
+            promote_orphans_of(r.txid, utxo);
+        }
+        return std::nullopt;
+    }
+
+    /// What a block did to the entries remove_for_block() left: the entries
+    /// with an MWEB part and their descendants. Litecoin Core v0.21.5.8
+    /// CTxMemPool::removeForBlock (txmempool.cpp:615-778) for them, from the
+    /// ids in the block's MWEB part and what remove_for_block() kept of the
+    /// block:
+    ///   mined: every kernel is in the block, and so is the txid, unless the
+    ///     tx is MWEB-only;
+    ///   in conflict: not mined, but a kernel of it is in the block or the
+    ///     block spends an MWEB output it spends; or it spends an output of a
+    ///     mined tx that did not survive the block. It leaves with those
+    ///     children whose parent output did not survive. An output survives
+    ///     when the block has it and does not spend it.
+    ///   then what spends a coin the block spends leaves with all its
+    ///     descendants.
+    /// Call it once the block is connected to the MWEB state and is on the
+    /// best chain. With no record of the block (remove_for_block() did not
+    /// run for it, or too long ago) every one of them leaves, and so it is
+    /// when a record is lost (lose_oldest_record_locked). Returns how many
+    /// left the pool.
+    size_t remove_for_mweb_block(const MwebBlockIds& block) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const size_t before = m_pool.size();
+        drop_expired_records_locked();
+        auto at = std::find_if(m_mweb_records.begin(), m_mweb_records.end(),
+                               [&](const MwebBlockRecord& r) { return r.block_hash == block.block_hash; });
+        if (at == m_mweb_records.end()) {
+            remove_all_mweb_locked("no record of block " + block.block_hash.GetHex().substr(0, 16));
+            return before - m_pool.size();
+        }
+        const MwebBlockRecord record = std::move(*at);
+        m_mweb_records.erase(at);
+
+        const std::set<uint256> kernels(block.kernel_ids.begin(), block.kernel_ids.end());
+        const std::set<uint256> spent(block.spent_ids.begin(), block.spent_ids.end());
+        const std::set<uint256> created(block.created_ids.begin(), block.created_ids.end());
+        std::set<uint256> block_txids, mined;
+        std::set<std::pair<uint256, uint32_t>> block_spends;
+        for (const auto& t : record.txs) {
+            block_txids.insert(t.txid);
+            block_spends.insert(t.spends.begin(), t.spends.end());
+            if (t.ordinary_in_pool)
+                mined.insert(t.txid);
+        }
+
+        std::vector<uint256> conflicts, mined_mweb;
+        for (const auto& txid : m_mweb_txids) {
+            const MempoolEntry& e = m_pool.at(txid);
+            const MwebFacts& f = e.mweb->facts;
+            const auto in_block = [&](const uint256& id) { return kernels.count(id) > 0; };
+            const bool ordinary_side_mined = e.tx.IsMWEBOnly() || block_txids.count(txid);
+            if (ordinary_side_mined && std::all_of(f.kernel_ids.begin(), f.kernel_ids.end(), in_block)) {
+                mined.insert(txid);
+                mined_mweb.push_back(txid);
+            } else if (std::any_of(f.kernel_ids.begin(), f.kernel_ids.end(), in_block)
+                       || std::any_of(f.spent_ids.begin(), f.spent_ids.end(),
+                                      [&](const uint256& id) { return spent.count(id) > 0; })) {
+                conflicts.push_back(txid);
+            }
+        }
+        // The children of `txid` (in the pool or not) over outputs that did
+        // not survive the block.
+        const auto add_lost_children = [&](const uint256& txid) {
+            const bool in_block = block_txids.count(txid) > 0;
+            for_each_spend_locked(txid, /*every_spender=*/true, [&](uint32_t n, const uint256& child) {
+                if (!(in_block && !block_spends.count({txid, n})) && !mined.count(child))
+                    conflicts.push_back(child);
+            });
+            auto it = m_pool.find(txid);
+            if (it == m_pool.end() || !it->second.mweb)
+                return;
+            for (const auto& o : it->second.mweb->facts.outputs) {
+                if (created.count(o.id) && !spent.count(o.id))
+                    continue;
+                auto child = m_mweb_spent.find(o.id);
+                if (child != m_mweb_spent.end() && !mined.count(child->second))
+                    conflicts.push_back(child->second);
+            }
+        };
+        for (const auto& txid : mined)
+            add_lost_children(txid);
+        std::set<uint256> in_conflict;
+        for (size_t i = 0; i < conflicts.size(); ++i) {
+            const uint256 txid = conflicts[i];   // a copy: the vector grows
+            if (in_conflict.insert(txid).second)
+                add_lost_children(txid);
+        }
+
+        for (const auto& txid : in_conflict)
+            remove_tx_locked(txid);
+        clean_for_record_locked(record);
+        for (const auto& txid : mined_mweb)
+            remove_tx_locked(txid);
+        const size_t left = before - m_pool.size();
+        if (left > 0)
+            LOG_INFO << "[EMB] Mempool: MWEB block cleanup removed=" << left << " (mined " << mined_mweb.size()
+                     << ", in conflict " << in_conflict.size() << ") remaining=" << m_pool.size()
+                     << " with an MWEB part=" << m_mweb_txids.size();
+        return left;
+    }
+
+    /// Every entry with an MWEB part leaves with its descendants (there is
+    /// no MWEB state to check them against). Returns how many left.
+    size_t remove_all_mweb() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const size_t before = m_pool.size();
+        remove_all_mweb_locked("no MWEB state");
+        while (!m_mweb_records.empty())
+            lose_oldest_record_locked();
+        return before - m_pool.size();
+    }
+
+    /// Entries with an MWEB part, the bytes counted for those parts, and the
+    /// blocks remove_for_mweb_block() is still expected for.
+    size_t mweb_entries() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_mweb_txids.size();
+    }
+    size_t mweb_bytes() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_mweb_bytes;
+    }
+    size_t mweb_block_records() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_mweb_records.size();
+    }
+
+    /// The first inconsistency between the entries and the pool's indexes,
+    /// sums and rules, or an empty string (Core CTxMemPool::check). Looks at
+    /// every entry under the lock: for tests and for the second pool of P3a.
+    std::string self_check() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return self_check_locked();
+    }
+
+    /// What remove_for_block() keeps of a block for remove_for_mweb_block():
+    /// at most this many blocks, for this long.
+    static constexpr size_t MWEB_BLOCK_RECORDS_KEPT = 16;
+    static constexpr time_t MWEB_BLOCK_RECORD_SECS = 10 * 60;
+
+    /// Remove a single transaction by txid (remove_alone_locked).
     void remove_tx(const uint256& txid) {
         std::lock_guard<std::mutex> lock(m_mutex);
-        remove_tx_locked(txid);
+        remove_alone_locked(txid);
     }
 
     /// Manually set a transaction's fee (for testing without a UTXO set).
     void set_tx_fee(const uint256& txid, uint64_t fee) {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = m_pool.find(txid);
-        if (it == m_pool.end()) return;
+        if (it == m_pool.end() || it->second.mweb) return;   // an MWEB tx's fee is set once
         it->second.fee = fee;
         it->second.fee_known = true;
         m_feerate_index.emplace(it->second.feerate(), txid);
@@ -1389,29 +1733,44 @@ public:
     /// Phase 1: remove txs whose txid appears in the block.
     /// Phase 2: remove mempool txs that spend the same outputs as block txs
     ///          (double-spend / conflict detection via m_spent_outputs).
+    ///
+    /// Entries with an MWEB part and their descendants stay: what the block
+    /// did to them depends on its MWEB part too. A record of the block is
+    /// kept for remove_for_mweb_block(), unless it was cleaned before.
     void remove_for_block(const BlockType& block) {
         const uint256 block_hash = Hash(pack(static_cast<const BlockHeaderType&>(block)).get_span());
         std::lock_guard<std::mutex> lock(m_mutex);
         int removed = 0, conflicts = 0;
+        const bool cleaned_before = std::find(m_cleaned_blocks.begin(), m_cleaned_blocks.end(), block_hash)
+                                    != m_cleaned_blocks.end();
         note_block_cleaned_locked(block_hash);
         erase_orphans_for_block_locked(block);
+        drop_expired_records_locked();
+        const std::set<uint256> held = mweb_family_locked();   // empty without MWEB entries
+        MwebBlockRecord* record = nullptr;
+        if (!held.empty() && !cleaned_before)
+            record = &add_record_locked(block_hash, block);
 
         // Phase 1: remove confirmed txs by txid
         for (const auto& mtx : block.m_txs) {
             uint256 txid = compute_txid(mtx);
+            if (held.count(txid)) continue;
             if (m_pool.count(txid)) ++removed;
             remove_tx_locked(txid);
         }
 
         // Phase 2: remove mempool txs that conflict with block txs
         // (spend the same input as a confirmed tx)
-        for (const auto& mtx : block.m_txs) {
+        for (size_t i = 0; i < block.m_txs.size(); ++i) {
+            const auto& mtx = block.m_txs[i];
             for (const auto& vin : mtx.vin) {
                 auto key = std::make_pair(vin.prevout.hash, vin.prevout.index);
                 auto it = m_spent_outputs.find(key);
                 if (it != m_spent_outputs.end()) {
                     // A mempool tx spends the same output — it's now invalid
                     auto conflict_txid = it->second;
+                    if (held.count(conflict_txid))
+                        continue;
                     if (m_pool.count(conflict_txid)) {
                         LOG_INFO << "[EMB-LTC] Mempool: removing conflict tx "
                                  << conflict_txid.GetHex().substr(0, 16)
@@ -1419,7 +1778,8 @@ public:
                     }
                     // With its in-pool descendants (Core removeRecursive):
                     // they spend an output the block spent.
-                    conflicts += static_cast<int>(remove_with_descendants_locked(conflict_txid));
+                    conflicts += static_cast<int>(remove_with_descendants_locked(
+                        conflict_txid, /*keep_extra=*/false, &held, record ? &record->txs[i].cut : nullptr));
                 }
             }
         }
@@ -1434,6 +1794,7 @@ public:
             // a txid that was just removed (no longer in m_pool).
             std::vector<uint256> orphan_txids;
             for (auto& [txid, entry] : m_pool) {
+                if (held.count(txid)) continue;
                 for (const auto& vin : entry.tx.vin) {
                     // If input references a tx NOT in UTXO and NOT in mempool,
                     // then this tx is orphaned (parent was conflict-removed).
@@ -1520,6 +1881,13 @@ public:
         m_orphans_by_parent.clear();
         m_relay_quorum.clear();
         m_pool_wtxids.clear();
+        m_other_spenders.clear();
+        m_mweb_txids.clear();
+        m_mweb_bytes = 0;
+        m_mweb_kernels.clear();
+        m_mweb_spent.clear();
+        m_mweb_outputs.clear();
+        m_mweb_records.clear();
     }
 
     // ─── Queries ─────────────────────────────────────────────────────────
@@ -1546,7 +1914,8 @@ public:
         return m_base_bytes;
     }
 
-    /// Base + witness bytes of every entry: the unit of the pool's size cap.
+    /// Base + witness bytes of every entry, and what is held for MWEB parts
+    /// (MempoolEntry::pool_bytes): the unit of the pool's size cap.
     size_t total_bytes() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_total_bytes;
@@ -1580,13 +1949,14 @@ public:
 
     /// Wire bytes (base + witness) of the priced (fee_known) transactions:
     /// what a selection can take, in the unit TemplateBuilder counts a
-    /// selected tx. An unpriced (quarantined) tx enters no template. The
-    /// pool's cap counts the same unit over every entry (total_bytes()).
+    /// selected tx. An unpriced (quarantined) tx enters no template, nor
+    /// does one with an MWEB part. The pool's cap counts every entry
+    /// (total_bytes()).
     uint64_t priced_bytes() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         uint64_t sum = 0;
         for (const auto& [txid, entry] : m_pool) {
-            if (entry.fee_known)
+            if (entry.fee_known && !entry.mweb)
                 sum += uint64_t{entry.base_size} + entry.witness_size;
         }
         return sum;
@@ -1623,7 +1993,8 @@ public:
     /// "unanchored": {"entries", "bytes", "max_entries", "expire_secs"},
     /// "unanchored_expired", "unanchored_evicted", "count_cap_evicted",
     /// "total_cap_evicted" (entries removed, descendants included),
-    /// "extra_txn": {"entries", "bytes"}, "peers_top3": [{"txs", "bytes",
+    /// "extra_txn": {"entries", "bytes"}, "mweb": {"entries", "bytes" (held
+    /// for their MWEB parts), "block_records"}, "peers_top3": [{"txs", "bytes",
     /// "unanchored"}] (the senders holding the most bytes; their addresses
     /// are in the log line only)}.
     nlohmann::json memory_stats_json() const {
@@ -1644,6 +2015,8 @@ public:
             {"count_cap_evicted", m_stats.count_cap_evicted.load(std::memory_order_relaxed)},
             {"total_cap_evicted", m_stats.total_cap_evicted.load(std::memory_order_relaxed)},
             {"extra_txn", {{"entries", m_extra_txn.size()}, {"bytes", m_extra_txn_bytes}}},
+            {"mweb", {{"entries", m_mweb_txids.size()}, {"bytes", m_mweb_bytes},
+                      {"block_records", m_mweb_records.size()}}},
             {"peers_top3", std::move(top)},
         };
     }
@@ -1872,7 +2245,7 @@ public:
             SelectionLeftOut lo;
             lo.scanned = true;
             for (const auto& [txid, entry] : m_pool)
-                if (entry.fee_known)
+                if (entry.fee_known && !entry.mweb)
                     count_left_out(lo.scripts_pending, entry);
             publish_left_out(lo, left_out);
             return {std::move(result), total_fees};
@@ -1926,14 +2299,17 @@ public:
         // reached the pool. Counted per template; expected 0.
         std::set<uint256> barred;
         for (const auto& [txid, entry] : m_pool)
-            if (!block_can_carry(entry.tx) || (!m_witness && entry.tx.HasWitness())
-                || entry.dup_inputs)
+            if (!entry.mweb && (!block_can_carry(entry.tx) || (!m_witness && entry.tx.HasWitness())
+                || entry.dup_inputs))
                 barred.insert(txid);
         if (!barred.empty()) {
             m_stats.template_tx_dropped.fetch_add(barred.size(), std::memory_order_relaxed);
             LOG_WARNING << "[EMB] Mempool: " << barred.size()
                         << " tx(s) no block can carry kept out of the template";
         }
+        // Entries with an MWEB part: these templates hold no MWEB data, so
+        // they and their children wait in the pool. In no left-out count.
+        barred.insert(m_mweb_txids.begin(), m_mweb_txids.end());
         // Relay eligibility (enable_relay_quorum): a tx whose senders do not
         // qualify is kept out, judged by the stored copy's wtxid; its
         // descendants wait (parents before children below).
@@ -2081,7 +2457,7 @@ public:
         if (selected_wire_bytes < LEFT_OUT_SCAN_BELOW_BYTES) {
             lo.scanned = true;
             for (const auto& [txid, entry] : m_pool) {
-                if (!entry.fee_known || selected.count(txid))
+                if (!entry.fee_known || entry.mweb || selected.count(txid))
                     continue;
                 if (relay_held.count(txid)) {
                     count_left_out(lo.relay_waiting, entry);
@@ -2221,16 +2597,22 @@ public:
     /// from the refilling set is not yet reconnected, not spent, so a priced
     /// transaction must not be evicted for it. Same as BIP110's
     /// Mempool::requarantine_all after a reorg. Returns how many were priced.
+    /// An entry with an MWEB part keeps its fee (a coin's value follows from
+    /// its outpoint) and is not counted; no pass here judges its inputs.
     int requarantine_all() {
         std::lock_guard<std::mutex> lock(m_mutex);
         int n = 0;
+        m_feerate_index.clear();
         for (auto& [txid, entry] : m_pool) {
+            if (entry.mweb) {
+                m_feerate_index.emplace(entry.feerate(), txid);
+                continue;
+            }
             if (entry.fee_known)
                 ++n;
             entry.fee_known = false;
             entry.fee = 0;
         }
-        m_feerate_index.clear();
         return n;
     }
 
@@ -2254,6 +2636,7 @@ public:
                 tip_height = m_tip_height;
                 for (const auto& [txid, entry] : m_pool) {
                     if (!entry.fee_known) continue;  // already quarantined
+                    if (entry.mweb) continue;        // its inputs: remove_for_mweb_block, the MWEB state
                     snap.push_back(SnapEntry{txid, entry.generation, snap_inputs_locked(entry.tx)});
                 }
             }
@@ -2284,23 +2667,28 @@ public:
         return out;
     }
 
-    /// Snapshot of all transactions as a txid→tx map (for compact block reconstruction).
+    /// Snapshot of all transactions as a txid→tx map (for compact block
+    /// reconstruction): each as a block holds it, without its MWEB part; an
+    /// MWEB-only tx is left out.
     std::map<uint256, MutableTransaction> all_txs_map() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         std::map<uint256, MutableTransaction> out;
         for (const auto& [txid, entry] : m_pool)
-            out[txid] = entry.tx;
+            if (auto tx = as_in_a_block(entry))
+                out[txid] = std::move(*tx);
         return out;
     }
 
     /// Return all transactions keyed by wtxid (BIP 152 v2 compact block
     /// reconstruction; its one reader): the pool's, then the extra-txn
-    /// ring's (class entries dropped lately, EXTRA_TXN_KEPT).
+    /// ring's (class entries dropped lately, EXTRA_TXN_KEPT), as all_txs_map
+    /// gives them.
     std::map<uint256, MutableTransaction> all_txs_map_wtxid() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         std::map<uint256, MutableTransaction> out;
         for (const auto& [txid, entry] : m_pool)
-            out[compute_wtxid(entry.tx)] = entry.tx;
+            if (auto tx = as_in_a_block(entry))
+                out[compute_wtxid(*tx)] = std::move(*tx);
         for (const auto& x : m_extra_txn)
             out.emplace(x.wtxid, x.tx);
         return out;
@@ -2318,7 +2706,10 @@ public:
         time_t   time_added{0};
         uint32_t n_vin{0};
         uint32_t n_vout{0};
+        std::optional<double> mweb_feerate;  // of an entry with an MWEB part (MempoolEntry::feerate)
         double feerate() const {
+            if (mweb_feerate)
+                return *mweb_feerate;
             uint32_t vsize = (weight + 3) / 4;
             return (fee_known && vsize > 0) ? static_cast<double>(fee) / vsize : 0.0;
         }
@@ -2362,6 +2753,8 @@ public:
             es.time_added = e.time_added;
             es.n_vin      = static_cast<uint32_t>(e.tx.vin.size());
             es.n_vout     = static_cast<uint32_t>(e.tx.vout.size());
+            if (e.mweb)
+                es.mweb_feerate = e.feerate();
             s.total_weight += e.weight;
             if (e.fee_known) {
                 s.total_fees += e.fee;
@@ -2779,8 +3172,8 @@ private:
     void remove_tx_locked(const uint256& txid) {
         auto it = m_pool.find(txid);
         if (it == m_pool.end()) return;
-        m_relay_quorum.forget(it->second.wtxid);   // every removal path (confirm, conflict, evict, expire) ends here
-        m_pool_wtxids.erase(it->second.wtxid);
+        m_relay_quorum.forget(it->second.relay_key());   // every removal path (confirm, conflict, evict, expire) ends here
+        m_pool_wtxids.erase(it->second.relay_key());
 
         account_erase_locked(it->second);
 
@@ -2788,8 +3181,28 @@ private:
         for (const auto& vin : it->second.tx.vin) {
             auto key = std::make_pair(vin.prevout.hash, vin.prevout.index);
             auto so = m_spent_outputs.find(key);
-            if (so != m_spent_outputs.end() && so->second == txid)
+            if (so != m_spent_outputs.end() && so->second == txid) {
                 m_spent_outputs.erase(so);
+                continue;
+            }
+            auto others = m_other_spenders.equal_range(key);
+            for (auto o = others.first; o != others.second; ++o) {
+                if (o->second == txid) {
+                    m_other_spenders.erase(o);
+                    break;
+                }
+            }
+        }
+        if (it->second.mweb) {
+            const MwebFacts& f = it->second.mweb->facts;
+            m_mweb_txids.erase(txid);
+            m_mweb_bytes -= it->second.mweb->held_bytes;
+            for (const auto& id : f.kernel_ids)
+                m_mweb_kernels.erase(id);
+            for (const auto& id : f.spent_ids)
+                m_mweb_spent.erase(id);
+            for (const auto& o : f.outputs)
+                m_mweb_outputs.erase(o.id);
         }
 
         // Remove from time index
@@ -2819,7 +3232,7 @@ private:
     /// recompute_unknown_fees prices it.
     void unprice_locked(const uint256& txid) {
         auto it = m_pool.find(txid);
-        if (it == m_pool.end() || !it->second.fee_known)
+        if (it == m_pool.end() || !it->second.fee_known || it->second.mweb)
             return;
         auto fr_range = m_feerate_index.equal_range(it->second.feerate());
         for (auto fi = fr_range.first; fi != fr_range.second; ++fi) {
@@ -2845,7 +3258,7 @@ private:
 
     /// Counted in, by sender: an entry's bytes, and its class membership.
     void account_add_locked(const MempoolEntry& e) {
-        const size_t bytes = size_t{e.base_size} + e.witness_size;
+        const size_t bytes = e.pool_bytes();
         m_total_bytes += bytes;
         m_base_bytes += e.base_size;
         auto& held = m_peer_held[e.from_peer];
@@ -2859,7 +3272,7 @@ private:
     }
 
     void account_erase_locked(const MempoolEntry& e) {
-        const size_t bytes = size_t{e.base_size} + e.witness_size;
+        const size_t bytes = e.pool_bytes();
         m_total_bytes -= bytes;
         m_base_bytes -= e.base_size;
         auto held = m_peer_held.find(e.from_peer);
@@ -2881,7 +3294,7 @@ private:
     void class_leave_locked(MempoolEntry& e) {
         if (!e.unanchored)
             return;
-        const size_t bytes = size_t{e.base_size} + e.witness_size;
+        const size_t bytes = e.pool_bytes();
         e.unanchored = false;
         m_unanchored.erase(e.txid);
         m_unanchored_bytes -= bytes;
@@ -2890,13 +3303,382 @@ private:
             --held->second.unanchored;
     }
 
-    bool has_unanchored_parent_locked(const MutableTransaction& tx) const {
-        for (const auto& vin : tx.vin) {
-            auto p = m_pool.find(vin.prevout.hash);
-            if (p != m_pool.end() && p->second.unanchored)
-                return true;
+    bool has_unanchored_parent_locked(const MempoolEntry& e) const {
+        bool found = false;
+        for_each_parent_locked(e, [&](const uint256& p) { found = found || m_pool.at(p).unanchored; });
+        return found;
+    }
+
+    // ── Links between entries: ordinary coins and MWEB outputs ─────────────
+
+    /// Every in-pool tx an input of `e` names (`e` itself need not be in the
+    /// pool); one that funds several inputs comes several times.
+    template <class F>
+    void for_each_parent_locked(const MempoolEntry& e, F&& f) const {
+        for (const auto& vin : e.tx.vin)
+            if (m_pool.count(vin.prevout.hash))
+                f(vin.prevout.hash);
+        if (!e.mweb)
+            return;
+        for (const auto& id : e.mweb->facts.spent_ids) {
+            auto p = m_mweb_outputs.find(id);
+            if (p != m_mweb_outputs.end())
+                f(p->second);
         }
-        return false;
+    }
+
+    /// f(n, spender) for the entries that spend the ordinary output `n` of
+    /// `txid`, n ascending: the one m_spent_outputs names, and with
+    /// every_spender those it does not name.
+    template <class F>
+    void for_each_spend_locked(const uint256& txid, bool every_spender, F&& f) const {
+        for (auto so = m_spent_outputs.lower_bound({txid, 0}); so != m_spent_outputs.end() && so->first.first == txid; ++so)
+            f(so->first.second, so->second);
+        if (!every_spender)
+            return;
+        for (auto o = m_other_spenders.lower_bound({txid, 0}); o != m_other_spenders.end() && o->first.first == txid; ++o)
+            f(o->first.second, o->second);
+    }
+
+    /// Every entry that spends the ordinary coin `op`.
+    std::vector<uint256> spenders_locked(const std::pair<uint256, uint32_t>& op) const {
+        std::vector<uint256> out;
+        auto so = m_spent_outputs.find(op);
+        if (so != m_spent_outputs.end())
+            out.push_back(so->second);
+        auto others = m_other_spenders.equal_range(op);
+        for (auto o = others.first; o != others.second; ++o)
+            out.push_back(o->second);
+        return out;
+    }
+
+    /// The in-pool children of `e`: what spends its ordinary outputs (of an
+    /// entry without an MWEB part the spender m_spent_outputs names) and its
+    /// MWEB outputs.
+    template <class F>
+    void for_each_child_locked(const MempoolEntry& e, F&& f) const {
+        const auto n_out = e.tx.vout.size();
+        for_each_spend_locked(e.txid, e.mweb != nullptr, [&](uint32_t n, const uint256& child) {
+            if (n < n_out)
+                f(child);
+        });
+        if (!e.mweb)
+            return;
+        for (const auto& o : e.mweb->facts.outputs) {
+            auto child = m_mweb_spent.find(o.id);
+            if (child != m_mweb_spent.end())
+                f(child->second);
+        }
+    }
+
+    // ── Entries with an MWEB part ──────────────────────────────────────────
+
+    static bool has_pegout(const MempoolEntry& e) { return e.mweb && e.mweb->facts.has_pegout; }
+
+    /// A kernel, no id twice, and a fee in the money range: what the pool's
+    /// maps and sums rely on.
+    static bool facts_are_usable(const MwebFacts& f) {
+        const auto distinct = [](std::vector<uint256> ids) {
+            std::sort(ids.begin(), ids.end());
+            return std::adjacent_find(ids.begin(), ids.end()) == ids.end();
+        };
+        std::vector<uint256> created;
+        for (const auto& o : f.outputs)
+            created.push_back(o.id);
+        return !f.kernel_ids.empty() && distinct(f.kernel_ids) && distinct(f.spent_ids) && distinct(std::move(created))
+            && f.fee >= 0 && f.vsize >= 0 && f.fee_per_kb >= 0;
+    }
+
+    /// Why the entries with an MWEB part keep a tx without one out: it
+    /// spends a coin one of them spends (Core txn-mempool-conflict), or an
+    /// output of one with a peg-out (immature, as in a block).
+    std::optional<Reject::Code> against_mweb_entries_locked(const MutableTransaction& tx) const {
+        if (m_mweb_txids.empty())
+            return std::nullopt;
+        for (const auto& vin : tx.vin) {
+            auto so = m_spent_outputs.find({vin.prevout.hash, vin.prevout.index});
+            if (so != m_spent_outputs.end() && m_mweb_txids.count(so->second))
+                return Reject::mempool_conflict;
+        }
+        if (spends_pegout_entry_locked(tx))
+            return Reject::inputs_invalid;
+        return std::nullopt;
+    }
+
+    /// Whether an input of `tx` is an output of an entry with a peg-out.
+    bool spends_pegout_entry_locked(const MutableTransaction& tx) const {
+        return std::any_of(tx.vin.begin(), tx.vin.end(), [&](const auto& vin) {
+            auto p = m_pool.find(vin.prevout.hash);
+            return p != m_pool.end() && has_pegout(p->second);
+        });
+    }
+
+    /// Whether any entry spends a coin, ordinary or MWEB, that `tx` spends.
+    bool coin_is_spent_locked(const MutableTransaction& tx, const MwebFacts& f) const {
+        return std::any_of(tx.vin.begin(), tx.vin.end(), [&](const auto& vin) {
+                   return !spenders_locked({vin.prevout.hash, vin.prevout.index}).empty();
+               })
+            || std::any_of(f.spent_ids.begin(), f.spent_ids.end(),
+                           [&](const uint256& id) { return m_mweb_spent.count(id) > 0; });
+    }
+
+    /// Core GetVirtualTransactionSize(weight, sigop cost) of an entry.
+    static int64_t vsize_of(const MempoolEntry& e) {
+        if (e.mweb)
+            return e.mweb->facts.vsize;
+        constexpr int64_t BYTES_PER_SIGOP = 20;   // policy/policy.h DEFAULT_BYTES_PER_SIGOP
+        return (std::max<int64_t>(e.weight, std::max<int64_t>(e.sigop_cost, 0) * BYTES_PER_SIGOP) + 3) / 4;
+    }
+
+    /// Core MemPoolAccept::PreChecks' two tries (validation.cpp:806-828) with
+    /// CTxMemPool::CalculateMemPoolAncestors (txmempool.cpp:158-222): the
+    /// default limits; then, for a tx of at most EXTRA_DESCENDANT_VSIZE with
+    /// one ancestor, one more descendant and that size more.
+    bool chain_fits_locked(const MempoolEntry& entry) const {
+        return ancestors_fit_locked(entry, MAX_CHAIN_TXS, MAX_CHAIN_TXS, MAX_CHAIN_VSIZE)
+            || (vsize_of(entry) <= EXTRA_DESCENDANT_VSIZE
+                && ancestors_fit_locked(entry, 2, MAX_CHAIN_TXS + 1, MAX_CHAIN_VSIZE + EXTRA_DESCENDANT_VSIZE));
+    }
+    bool ancestors_fit_locked(const MempoolEntry& entry, size_t max_ancestors, size_t max_descendants,
+                              int64_t max_descendants_vsize) const {
+        const int64_t own = vsize_of(entry);
+        int64_t total = own;
+        std::set<uint256> staged, ancestors;
+        for_each_parent_locked(entry, [&](const uint256& p) { staged.insert(p); });
+        if (staged.size() + 1 > max_ancestors)
+            return false;
+        while (!staged.empty()) {
+            const uint256 txid = *staged.begin();
+            staged.erase(staged.begin());
+            ancestors.insert(txid);
+            const MempoolEntry& e = m_pool.at(txid);
+            total += vsize_of(e);
+            if (total > MAX_CHAIN_VSIZE || !descendants_fit_locked(e, own, max_descendants, max_descendants_vsize))
+                return false;
+            for_each_parent_locked(e, [&](const uint256& p) {
+                if (!ancestors.count(p))
+                    staged.insert(p);
+            });
+            if (staged.size() + ancestors.size() + 1 > max_ancestors)
+                return false;
+        }
+        return true;
+    }
+    /// `e` and its descendants, with one more of `added` virtual bytes.
+    bool descendants_fit_locked(const MempoolEntry& e, int64_t added, size_t max_count, int64_t max_vsize) const {
+        std::set<uint256> seen{e.txid};
+        std::vector<uint256> work{e.txid};
+        int64_t total = added;
+        while (!work.empty()) {
+            const MempoolEntry& d = m_pool.at(work.back());
+            work.pop_back();
+            total += vsize_of(d);
+            for_each_child_locked(d, [&](const uint256& c) {
+                if (seen.insert(c).second)
+                    work.push_back(c);
+            });
+            if (total > max_vsize || seen.size() + 1 > max_count)
+                return false;
+        }
+        return true;
+    }
+
+    /// The entries with an MWEB part and all their in-pool descendants.
+    std::set<uint256> mweb_family_locked() const {
+        std::set<uint256> family;
+        std::vector<uint256> work(m_mweb_txids.begin(), m_mweb_txids.end());
+        while (!work.empty()) {
+            const uint256 txid = work.back();
+            work.pop_back();
+            if (family.insert(txid).second)
+                for_each_child_locked(m_pool.at(txid), [&](const uint256& c) { work.push_back(c); });
+        }
+        return family;
+    }
+
+    /// What remove_for_block() keeps of a block.
+    struct MwebBlockRecord {
+        struct Tx {
+            uint256 txid;
+            std::vector<std::pair<uint256, uint32_t>> spends;
+            bool ordinary_in_pool{false};   // it was in the pool, with no MWEB part
+            std::vector<uint256> cut;       // held entries whose parent left as a conflict with this tx
+        };
+        uint256         block_hash;
+        time_t          time{0};
+        std::vector<Tx> txs;                // in the block's order
+    };
+
+    MwebBlockRecord& add_record_locked(const uint256& block_hash, const BlockType& block) {
+        MwebBlockRecord r;
+        r.block_hash = block_hash;
+        r.time = now_locked();
+        r.txs.reserve(block.m_txs.size());
+        for (const auto& mtx : block.m_txs) {
+            MwebBlockRecord::Tx t;
+            t.txid = compute_txid(mtx);
+            for (const auto& vin : mtx.vin)
+                t.spends.emplace_back(vin.prevout.hash, vin.prevout.index);
+            auto it = m_pool.find(t.txid);
+            t.ordinary_in_pool = it != m_pool.end() && !it->second.mweb;
+            r.txs.push_back(std::move(t));
+        }
+        m_mweb_records.push_back(std::move(r));
+        if (m_mweb_records.size() > MWEB_BLOCK_RECORDS_KEPT)
+            lose_oldest_record_locked();
+        return m_mweb_records.back();
+    }
+    bool record_expired_locked(const MwebBlockRecord& r) const {
+        return now_locked() - r.time >= MWEB_BLOCK_RECORD_SECS;
+    }
+    void drop_expired_records_locked() {
+        while (!m_mweb_records.empty() && record_expired_locked(m_mweb_records.front()))
+            lose_oldest_record_locked();
+    }
+    /// A block nobody will hear of again: the entries with an MWEB part and
+    /// their descendants leave, and what the block's ordinary txs did to the
+    /// rest is done.
+    void lose_oldest_record_locked() {
+        const MwebBlockRecord record = std::move(m_mweb_records.front());
+        m_mweb_records.pop_front();
+        remove_all_mweb_locked("no word on block " + record.block_hash.GetHex().substr(0, 16));
+        clean_for_record_locked(record);
+    }
+    /// The block's ordinary txs leave, and what spends a coin the block
+    /// spends, with all its descendants.
+    void clean_for_record_locked(const MwebBlockRecord& record) {
+        for (const auto& t : record.txs) {
+            remove_tx_locked(t.txid);
+            for (const auto& op : t.spends)
+                for (const auto& spender : spenders_locked(op))
+                    remove_with_descendants_locked(spender);
+            for (const auto& child : t.cut)
+                remove_with_descendants_locked(child);
+        }
+    }
+
+    /// The entries the block-path passes leave alone now: mweb_family_locked()
+    /// while a block waits for remove_for_mweb_block(), else none.
+    std::set<uint256> held_for_mweb_block_locked() const {
+        if (m_mweb_txids.empty() || m_mweb_records.empty() || record_expired_locked(m_mweb_records.back()))
+            return {};
+        return mweb_family_locked();
+    }
+
+    std::string self_check_locked() const {
+        const auto at = [](const char* what, const uint256& txid) {
+            return std::string(what) + " " + txid.GetHex().substr(0, 16);
+        };
+        size_t total = 0, base = 0, class_bytes = 0, held = 0, priced = 0, inputs = 0;
+        size_t kernels = 0, spent = 0, created = 0, n_mweb = 0, n_class = 0;
+        std::map<std::string, PeerHeld> peers;
+        for (const auto& [txid, e] : m_pool) {
+            if (e.txid != txid)
+                return at("txid", txid);
+            const size_t bytes = e.pool_bytes();
+            total += bytes;
+            base += e.base_size;
+            auto& peer = peers[e.from_peer];
+            ++peer.txs;
+            peer.bytes += bytes;
+            if (e.unanchored) {
+                ++n_class;
+                ++peer.unanchored;
+                class_bytes += bytes;
+                if (!m_unanchored.count(txid))
+                    return at("class member not listed", txid);
+            }
+            if (!m_pool_wtxids.count(e.relay_key()))
+                return at("relay key", txid);
+            const auto listed = [&](const auto& index, const auto& key) {
+                const auto range = index.equal_range(key);
+                return std::count_if(range.first, range.second, [&](const auto& node) { return node.second == txid; });
+            };
+            if (listed(m_time_index, e.time_added) != 1)
+                return at("time index", txid);
+            if (listed(m_feerate_index, e.feerate()) != (e.fee_known ? 1 : 0))
+                return at("feerate index", txid);
+            priced += e.fee_known ? 1 : 0;
+
+            std::set<std::pair<uint256, uint32_t>> ops;
+            for (const auto& vin : e.tx.vin)
+                ops.emplace(vin.prevout.hash, vin.prevout.index);
+            inputs += ops.size();
+            for (const auto& op : ops) {
+                const auto by = spenders_locked(op);
+                if (std::count(by.begin(), by.end(), txid) != 1)
+                    return at("spent coin not listed", txid);
+                if (e.mweb && by.size() != 1)
+                    return at("a coin with two spenders, one with an MWEB part", txid);
+                auto parent = m_pool.find(op.first);
+                if (parent != m_pool.end() && has_pegout(parent->second))
+                    return at("child of a tx with a peg-out", txid);
+            }
+            if (!e.mweb) {
+                if (m_mweb_txids.count(txid))
+                    return at("listed with an MWEB part", txid);
+                continue;
+            }
+            ++n_mweb;
+            const MwebFacts& f = e.mweb->facts;
+            held += e.mweb->held_bytes;
+            if (!m_mweb_txids.count(txid) || e.mweb->key != compute_tx_key(e.tx)
+                || e.mweb->held_bytes != MwebPart::bytes_held(f, e.tx.mweb_tx_raw.size()))
+                return at("MWEB part", txid);
+            if (!e.fee_known || e.fee != static_cast<uint64_t>(f.fee) || !e.scripts_ok || e.check_queued)
+                return at("MWEB fee or scripts", txid);
+            const auto owns = [&](const std::map<uint256, uint256>& index, const uint256& id) {
+                auto it = index.find(id);
+                return it != index.end() && it->second == txid;
+            };
+            kernels += f.kernel_ids.size();
+            spent += f.spent_ids.size();
+            created += f.outputs.size();
+            if (!std::all_of(f.kernel_ids.begin(), f.kernel_ids.end(), [&](const uint256& id) { return owns(m_mweb_kernels, id); })
+                || !std::all_of(f.spent_ids.begin(), f.spent_ids.end(), [&](const uint256& id) { return owns(m_mweb_spent, id); })
+                || !std::all_of(f.outputs.begin(), f.outputs.end(), [&](const MwebOutputPlace& o) { return owns(m_mweb_outputs, o.id); }))
+                return at("MWEB index", txid);
+            bool older = true;
+            for_each_parent_locked(e, [&](const uint256& p) { older = older && m_pool.at(p).generation < e.generation; });
+            if (!older)
+                return at("parent added after its MWEB child", txid);
+        }
+        if (total != m_total_bytes || base != m_base_bytes || class_bytes != m_unanchored_bytes || held != m_mweb_bytes)
+            return "byte sums";
+        if (m_time_index.size() != m_pool.size() || m_feerate_index.size() != priced || m_pool_wtxids.size() != m_pool.size()
+            || m_unanchored.size() != n_class || m_mweb_txids.size() != n_mweb)
+            return "index sizes";
+        if (m_spent_outputs.size() + m_other_spenders.size() != inputs || m_mweb_kernels.size() != kernels
+            || m_mweb_spent.size() != spent || m_mweb_outputs.size() != created)
+            return "coin and id maps";
+        const bool same_peers = peers.size() == m_peer_held.size()
+            && std::all_of(peers.begin(), peers.end(), [&](const auto& p) {
+                   auto it = m_peer_held.find(p.first);
+                   return it != m_peer_held.end() && it->second.txs == p.second.txs && it->second.bytes == p.second.bytes
+                       && it->second.unanchored == p.second.unanchored;
+               });
+        return same_peers ? std::string() : "per-peer numbers";
+    }
+
+    size_t remove_all_mweb_locked(const std::string& why) {
+        const size_t before = m_pool.size();
+        while (!m_mweb_txids.empty()) {
+            const uint256 txid = *m_mweb_txids.begin();
+            remove_with_descendants_locked(txid);
+        }
+        const size_t left = before - m_pool.size();
+        if (left > 0)
+            LOG_WARNING << "[EMB] Mempool: every tx with an MWEB part left with its descendants (" << left << "): " << why;
+        return left;
+    }
+
+    /// `e`'s tx as a block holds it: without its MWEB part; nullopt: MWEB-only.
+    static std::optional<MutableTransaction> as_in_a_block(const MempoolEntry& e) {
+        if (e.tx.IsMWEBOnly())
+            return std::nullopt;
+        MutableTransaction tx = e.tx;
+        tx.mweb_tx_raw.clear();
+        return tx;
     }
 
     /// The class entries in `work` that are priced and have no in-pool
@@ -2909,16 +3691,11 @@ private:
             work.pop_front();
             auto it = m_pool.find(t);
             if (it == m_pool.end() || !it->second.unanchored || !it->second.fee_known
-                || has_unanchored_parent_locked(it->second.tx))
+                || has_unanchored_parent_locked(it->second))
                 continue;
             class_leave_locked(it->second);
             ++left;
-            const auto n_out = static_cast<uint32_t>(it->second.tx.vout.size());
-            for (uint32_t n = 0; n < n_out; ++n) {
-                auto so = m_spent_outputs.find(std::make_pair(t, n));
-                if (so != m_spent_outputs.end())
-                    work.push_back(so->second);
-            }
+            for_each_child_locked(it->second, [&](const uint256& c) { work.push_back(c); });
         }
         return left;
     }
@@ -2970,10 +3747,14 @@ private:
         }
     }
 
-    /// Into the extra-txn ring (EXTRA_TXN_KEPT, oldest out first).
+    /// Into the extra-txn ring (EXTRA_TXN_KEPT, oldest out first), as
+    /// all_txs_map gives it.
     void keep_extra_locked(const MempoolEntry& e) {
+        auto tx = as_in_a_block(e);
+        if (!tx)
+            return;
         const size_t bytes = size_t{e.base_size} + e.witness_size;
-        m_extra_txn.push_back(ExtraTxn{e.wtxid, e.tx, bytes});
+        m_extra_txn.push_back(ExtraTxn{e.wtxid, std::move(*tx), bytes});
         m_extra_txn_bytes += bytes;
         while (m_extra_txn.size() > EXTRA_TXN_KEPT) {
             m_extra_txn_bytes -= m_extra_txn.front().bytes;
@@ -3274,9 +4055,10 @@ private:
     }
 
     /// Whether `e` needs a script check under the flags `need`: none
-    /// pending, and none passed under flags that cover `need`.
+    /// pending, and none passed under flags that cover `need`. Never one
+    /// with an MWEB part: its scripts passed before it was added.
     static bool needs_check(const MempoolEntry& e, uint32_t need) {
-        return !e.check_queued && !(e.scripts_ok && (e.verified_flags & need) == need);
+        return !e.mweb && !e.check_queued && !(e.scripts_ok && (e.verified_flags & need) == need);
     }
 
     /// The T1 entry still in the pool: same txid and generation.
@@ -3289,13 +4071,14 @@ private:
     /// the first that decides wins: a pool-parent input at T1 is passed
     /// (no lookup, never evicts); a coin the view lacked evicts unless a
     /// parent in the pool now funds it; a coin not mature at the tip T1
-    /// read unprices.
+    /// read unprices. An entry held for remove_for_mweb_block() is passed.
     int revalidate_apply_locked(const std::vector<SnapEntry>& snap, PrefetchedCoins& coins, uint32_t tip_height) {
         std::vector<uint256> to_remove;
         std::vector<uint256> to_unprice;
+        const std::set<uint256> held = held_for_mweb_block_locked();
         for (const auto& e : snap) {
             const MempoolEntry* entry = snapped_entry_locked(e);
-            if (!entry || !entry->fee_known)
+            if (!entry || !entry->fee_known || held.count(e.txid))
                 continue;
             coins.reset_missed();
             for (const auto& in : e.inputs) {
@@ -3322,7 +4105,7 @@ private:
         }
 
         for (const auto& txid : to_remove)
-            remove_tx_locked(txid);
+            remove_alone_locked(txid);
         for (const auto& txid : to_unprice)
             unprice_locked(txid);
         if (!to_unprice.empty()) {
@@ -3340,7 +4123,8 @@ private:
     /// recompute_unknown_fees at T3: price, park or drop the entries T1
     /// copied, settle the class, log, and collect the script checks.
     /// An entry with a T1 pool parent that left the pool since is
-    /// undecided (its block may not be in the view yet).
+    /// undecided (its block may not be in the view yet), and so is an entry
+    /// held for remove_for_mweb_block().
     std::vector<ScriptJob> recompute_apply_locked(const RecomputeSnapshot& snap, PrefetchedCoins& coins,
                                                   bool full_view, int promoted, int& resolved) {
         resolved = 0;
@@ -3350,10 +4134,15 @@ private:
         uint64_t resolved_total_fee = 0;
         std::vector<std::pair<uint256, Inputs>> unpriced;
         std::vector<std::vector<uint256>> missing_of;
+        const std::set<uint256> held = held_for_mweb_block_locked();
         for (const auto& e : snap.unpriced) {
             MempoolEntry* entry = snapped_entry_locked(e);
             if (!entry || entry->fee_known)
                 continue;
+            if (held.count(e.txid)) {
+                ++still_unknown;
+                continue;
+            }
             const bool parents_kept = std::all_of(e.inputs.begin(), e.inputs.end(), [&](const SnapInput& in) {
                 return !in.pool_parent || m_pool.count(in.op.txid);
             });
@@ -3399,7 +4188,7 @@ private:
             if (it == m_pool.end())
                 continue;
             const MutableTransaction tx = it->second.tx;
-            remove_tx_locked(txid);
+            remove_alone_locked(txid);
             if (in == Inputs::Missing) {
                 park_orphan_locked(tx, txid, missing_of[i]);
                 ++parked;
@@ -3559,10 +4348,34 @@ private:
         }
     }
 
+    /// Remove `txid`, and leave its children that have no MWEB part in the
+    /// pool (the next revalidate_inputs looks at them). One that has an MWEB
+    /// part leaves with its descendants, and so does `txid` if it has one.
+    void remove_alone_locked(const uint256& txid) {
+        auto it = m_pool.find(txid);
+        if (it == m_pool.end())
+            return;
+        if (it->second.mweb) {
+            remove_with_descendants_locked(txid);
+            return;
+        }
+        std::vector<uint256> with_mweb;
+        for_each_child_locked(it->second, [&](const uint256& c) {
+            if (m_mweb_txids.count(c))
+                with_mweb.push_back(c);
+        });
+        remove_tx_locked(txid);
+        for (const auto& c : with_mweb)
+            remove_with_descendants_locked(c);
+    }
+
     /// Remove `txid` and every in-pool tx spending its outputs, in turn.
     /// keep_extra: the class entries among them go to the extra-txn ring.
+    /// A descendant in `held` stays, with those below it, and goes to `cut`.
     /// Returns how many left the pool.
-    size_t remove_with_descendants_locked(const uint256& txid, bool keep_extra = false) {
+    size_t remove_with_descendants_locked(const uint256& txid, bool keep_extra = false,
+                                          const std::set<uint256>* held = nullptr,
+                                          std::vector<uint256>* cut = nullptr) {
         size_t removed = 0;
         std::deque<uint256> work{txid};
         while (!work.empty()) {
@@ -3571,12 +4384,12 @@ private:
             auto it = m_pool.find(t);
             if (it == m_pool.end())
                 continue;
-            const uint32_t n_out = static_cast<uint32_t>(it->second.tx.vout.size());
-            for (uint32_t n = 0; n < n_out; ++n) {
-                auto so = m_spent_outputs.find(std::make_pair(t, n));
-                if (so != m_spent_outputs.end())
-                    work.push_back(so->second);
-            }
+            for_each_child_locked(it->second, [&](const uint256& c) {
+                if (!held || !held->count(c))
+                    work.push_back(c);
+                else if (cut)
+                    cut->push_back(c);
+            });
             if (keep_extra && it->second.unanchored)
                 keep_extra_locked(it->second);
             remove_tx_locked(t);
@@ -3600,6 +4413,19 @@ private:
     /// Conflict detection: (prev_txid, prev_n) → spending mempool txid.
     /// Mirrors Litecoin Core's mapNextTx for O(1) double-spend detection.
     std::map<std::pair<uint256, uint32_t>, uint256> m_spent_outputs;
+    /// The spenders it does not name: of two ordinary txs that spend one
+    /// coin, the one that came first.
+    std::multimap<std::pair<uint256, uint32_t>, uint256> m_other_spenders;
+
+    /// The entries with an MWEB part, the bytes held for those parts, and by
+    /// id: who has a kernel, spends an MWEB output, creates one. One owner
+    /// per id (add_mweb_tx).
+    std::set<uint256>          m_mweb_txids;
+    size_t                     m_mweb_bytes{0};
+    std::map<uint256, uint256> m_mweb_kernels;
+    std::map<uint256, uint256> m_mweb_spent;
+    std::map<uint256, uint256> m_mweb_outputs;
+    std::deque<MwebBlockRecord> m_mweb_records;   // blocks remove_for_mweb_block() is expected for, oldest first
 
     /// Orphans (txid -> tx) and the parents they wait for (parent -> orphan).
     std::map<uint256, Orphan>        m_orphans;
@@ -3609,7 +4435,7 @@ private:
     int    m_last_logged_unknown{-1};
     size_t m_last_logged_orphans{0};
 
-    size_t m_total_bytes{0};    // sum of base_size + witness_size across all entries (the size cap's unit)
+    size_t m_total_bytes{0};    // sum of pool_bytes() across all entries (the size cap's unit)
     size_t m_base_bytes{0};     // sum of base_size across all entries
     size_t m_max_bytes;
     size_t m_max_txs{DEFAULT_MAX_TXS};
@@ -3638,7 +4464,7 @@ private:
     bool m_bip68;                                  // BIP68 checked at admission and selection (bip68_for)
     bool m_witness;                                // the chain accepts witness data (witness_for)
     core::coin::TxAnnounceQuorum m_relay_quorum;   // relay eligibility (enable_relay_quorum)
-    std::set<uint256> m_pool_wtxids;               // the stored copies' wtxids (the quorum's pooled marks)
+    std::set<uint256> m_pool_wtxids;               // the stored copies' relay keys (the quorum's pooled marks)
     std::atomic<bool> m_relay_quorum_on{false};
     std::atomic<uint32_t> m_tip_height{0};  // current chain tip (maturity); set from the io_context and the DOGE full set's thread
     std::atomic<core::coin::UTXOViewCache*> m_utxo{nullptr};  // for template-time input validation

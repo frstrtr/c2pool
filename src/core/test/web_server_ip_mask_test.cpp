@@ -1372,6 +1372,87 @@ TEST(IpMask, MergedBroadcasterStatusMaskedForProxiedViewer)
     EXPECT_NE(fetch(port, "/broadcaster_status").find("203.0.113.31:9333"), std::string::npos);
 }
 
+// #2602 broadcaster reputation. The LTC / DOGE rows carry protected, score,
+// source, sent and success_pct (CoinBroadcaster::get_peer_info()). A proxied
+// viewer gets them unchanged beside the masked address, and no raw address
+// reaches the body through them.
+TEST(IpMask, BroadcasterReputationFieldsCarryNoAddressForProxiedViewer)
+{
+    net::io_context ioc;
+    c2pool::merged::MergedMiningManager mm(ioc);
+    {
+        auto b = std::make_unique<AuxStub>();
+        const auto cfg = b->cfg;
+        mm.add_chain(cfg, std::move(b));
+    }
+    const auto with_reputation = [](nlohmann::json rows) {
+        rows[0].update({{"protected", false}, {"score", 160}, {"source", "addr_crawl"},
+                        {"sent", 3}, {"success_pct", 66.7}});
+        if (rows.size() > 1)
+            rows[1].update({{"protected", true}, {"source", "manual"}, {"sent", 0}});
+        return rows;
+    };
+    core::WebServer ws(ioc, "127.0.0.1", 0, false);
+    ws.set_stratum_port(0);
+    auto* mi = ws.get_mining_interface();
+    mi->set_merged_mining_manager(&mm);
+    mi->set_ltc_peer_info_fn([&] { return with_reputation(ltc_peer_info()); });
+    mi->set_doge_peer_info_fn([&] { return with_reputation(doge_peer_info()); });
+    ws.start();
+    const uint16_t port = ws.bound_port();
+
+    const std::string parent = fetch(port, "/broadcaster_status", kProxied);
+    expect_no_raw(parent, {"203.0.113.31"});
+    const auto p = nlohmann::json::parse(parent)["peers"][0];
+    EXPECT_EQ(p["addr"], core::mask_ip_endpoint("203.0.113.31"));
+    EXPECT_EQ(p["score"], 160);
+    EXPECT_EQ(p["source"], "addr_crawl");
+    EXPECT_EQ(p["sent"], 3);
+    EXPECT_DOUBLE_EQ(p["success_pct"].get<double>(), 66.7);
+    EXPECT_EQ(p["protected"], false);
+
+    const std::string merged = fetch(port, "/merged_broadcaster_status", kProxied);
+    expect_no_raw(merged, {"203.0.113.21", "2001:db8::22"});
+    const auto m = nlohmann::json::parse(merged)["peers"];
+    ASSERT_EQ(m.size(), 2u) << merged;
+    EXPECT_EQ(m[0]["sent"], 3);
+    EXPECT_EQ(m[1]["protected"], true);
+    EXPECT_FALSE(m[1].contains("score")) << merged;
+    EXPECT_EQ(m[1]["source"], "manual");
+    for (const auto& row : m)
+        for (const char* k : {"protected", "score", "source", "sent", "success_pct"})
+            if (row.contains(k))
+                EXPECT_FALSE(row[k].is_string() && is_token(row[k].get<std::string>()))
+                    << k << " was taken for an address: " << row.dump();
+}
+
+// #2602: a lane whose send path records no outcome (BTC, BCH, DGB, DASH,
+// BIP110 today) gives rows without the reputation fields. The web layer adds
+// none: no sent, no success_pct, no score, so the table shows "–" rather
+// than a 0 % that was never measured.
+TEST(IpMask, BroadcasterStatusAddsNoReputationForNonRecordingLane)
+{
+    net::io_context ioc;
+    core::WebServer ws(ioc, "127.0.0.1", 0, false);
+    ws.set_stratum_port(0);
+    auto* mi = ws.get_mining_interface();
+    mi->set_coin_peer_info_fn([] { return coin_peer_info(); });
+    mi->set_coin_sync_status_fn([] { return coin_sync_status(); });
+    ws.start();
+    const uint16_t port = ws.bound_port();
+
+    for (const Headers& hdr : {Headers{}, kProxied}) {
+        const std::string body = fetch(port, "/broadcaster_status", hdr);
+        const auto j = nlohmann::json::parse(body);
+        for (const char* arr : {"peers", "connected_peers"}) {
+            ASSERT_TRUE(j.contains(arr)) << body;
+            for (const auto& row : j[arr])
+                for (const char* k : {"sent", "success_pct", "score", "protected", "source"})
+                    EXPECT_FALSE(row.contains(k)) << arr << " " << k << " " << row.dump();
+        }
+    }
+}
+
 // ── /api/coin_peers and /merged_stats ───────────────────────────────────────
 //
 // /api/coin_peers is {"<coin>": ["ip:port", ...]}: the lane's tried coin

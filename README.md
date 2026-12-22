@@ -45,9 +45,11 @@ address. The password is `x`.
 - **Asia server:** the same pools also run at
   `stratum+tcp://sg.dash.voidbind.com:7913`,
   `stratum+tcp://sg.dash.voidbind.com:7903` and
-  `stratum+tcp://sg.ltc.voidbind.com:9327` (no TLS there yet). It is a
-  second server of the same pool: the same share chain and the same
-  payouts.
+  `stratum+tcp://sg.ltc.voidbind.com:9327`. It is a second server of the
+  same pool: the same share chain and the same payouts. TLS there:
+  `stratum+ssl://sg.dash.voidbind.com:17913`,
+  `stratum+ssl://sg.dash.voidbind.com:17903` and
+  `stratum+ssl://sg.ltc.voidbind.com:19327`.
 - **Fee:** 0.5%. Shares mined on these nodes carry a 0.5% author donation
   (`--give-author 0.5`, the program's default). There is no node fee.
   bip110.voidbind.com does the same. The nodes btc, bch and dgb.voidbind.com
@@ -882,7 +884,7 @@ It is not implemented today.
 
 **Fail-closed by design.** If the anchor is missing, corrupt, for the wrong
 network, in the wrong chain position, further behind the tip than
-`--embedded-mn-bridge-max` (default 40000 blocks, ≈69 days; measured from the
+`--embedded-mn-bridge-max` (default 80000 blocks, ≈139 days; measured from the
 persisted cursor when a node resumes, so in practice this only stops a cold
 start from an old release), or contradicted
 by a replayed block, c2pool logs the refusal at `ERROR` and **refuses to serve
@@ -2079,7 +2081,7 @@ dashd-attached default OFF)
 | `--embedded-utxo-immature-serve-empty` | Serve coinbase-only until the UTXO view is mature. |
 | `--embedded-creditpool-publish-at-serve-tip` | Publish the derived credit pool at the serve tip (money path, default OFF). |
 | `--embedded-mined-commitment-index` | Arm the mined-commitment store on live tips. |
-| `--embedded-mn-bridge-max N` | Max blocks the pinned masternode anchor (or, on a resume, the persisted cursor) may lag the tip before the bridge refuses it as stale (default 40000, ≈69 days, `mn_checkpoint_lane.hpp`). |
+| `--embedded-mn-bridge-max N` | Max blocks the pinned masternode anchor (or, on a resume, the persisted cursor) may lag the tip before the bridge refuses it as stale (default 80000, ≈139 days, `mn_checkpoint_lane.hpp`). |
 | `--embedded-mn-bridge-no-cursor` | Replay the whole window from the anchor on every start instead of resuming the saved cursor. |
 | `--embedded-fold-live PATH` + `--embedded-fold-live-expect HASH`, `--embedded-fold-checkscripts` | Wire a full-history UTXO fold store as the live input-pricing view (store hash must match); consensus-exact input-script check. |
 | `--embedded-utxo-fold-fees DBPATH` + `--embedded-utxo-fold-expect HEX` | Graduated fold fee pricing; both required together. |
@@ -2341,6 +2343,12 @@ What the units take from the source:
   `--ibd`, `--with-peer-verify`, `--leg-c-capture` and
   `--leg-c-capture-p2p` modes run their own loops without it (src:
   src/c2pool/main_bch.cpp:259, 387, 527, 605).
+- **Stop timeout.** `c2pool-ltc` stops its workers within 28 s and then closes
+  its stores. It sets no limit on the close and logs a line while a long one
+  goes on: systemd's `TimeoutStopSec` is the only bound, and a kill during a
+  close can leave a store to be recovered at the next start. Keep it well
+  above 28 s. The units set none, which leaves systemd's default, 90 s (src:
+  src/c2pool/main_ltc.cpp:3021-3029, src/core/shutdown_watch.hpp).
 - **State.** Without `--data-dir`, state goes to `$HOME/.c2pool` (src:
   src/core/filesystem.hpp:33-52). `c2pool-bip110` has no `--data-dir`
   (src: README.md:2089-2090), so its unit sets `HOME` to choose the directory.

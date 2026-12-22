@@ -1552,6 +1552,37 @@ public:
     /// of freezing the worker into the io_context-freeze abort seen in prod.
     static constexpr std::chrono::seconds PRODUCER_DISPATCH_TIMEOUT{10};
 
+    /// Shutdown: ends every wait of the dispatch-and-wait overloads below with
+    /// an exception (a 5xx). A call that starts later throws it before anything
+    /// is posted, so it never runs. WebServer::stop() calls this before it
+    /// joins the HTTP thread: the thread that stops the server is often the one
+    /// that ran the producer io_context, so the task such a wait is for would
+    /// not run, and the join would last until PRODUCER_DISPATCH_TIMEOUT.
+    void stop_producer_dispatch() { m_producer_dispatch_stopped.store(true); }
+
+private:
+    void refuse_dispatch_when_stopped() const {
+        if (m_producer_dispatch_stopped.load())
+            throw std::runtime_error("thread_safe_wrap: the node is stopping");
+    }
+
+    /// Waits for a dispatched call: until its result, PRODUCER_DISPATCH_TIMEOUT
+    /// or stop_producer_dispatch(). The last two throw. A result is returned as
+    /// soon as it is there; the stop is seen within DISPATCH_STOP_CHECK.
+    static constexpr std::chrono::milliseconds DISPATCH_STOP_CHECK{50};
+    template<typename R>
+    void await_dispatch(std::future<R>& fut) const {
+        const auto until = std::chrono::steady_clock::now() + PRODUCER_DISPATCH_TIMEOUT;
+        while (fut.wait_for(DISPATCH_STOP_CHECK) != std::future_status::ready) {
+            refuse_dispatch_when_stopped();
+            if (std::chrono::steady_clock::now() >= until)
+                throw std::runtime_error(
+                    "thread_safe_wrap: producer io_context did not service dispatch "
+                    "within timeout (io_context-freeze guard)");
+        }
+    }
+
+public:
     /// Parameterized overload: dispatch-and-wait (used for delta, lookup, etc.).
     /// An io_context worker must NEVER block on the producer unboundedly, so we
     /// (a) own the promise via shared_ptr — the posted task then stays valid
@@ -1566,6 +1597,7 @@ public:
             if (!m_context || std::this_thread::get_id() == m_main_thread_id) {
                 return fn(arg0, args...);
             }
+            refuse_dispatch_when_stopped();
             auto prom = std::make_shared<std::promise<R>>();
             auto fut  = prom->get_future();
             boost::asio::post(*m_context, [prom, fn, arg0, args...]() mutable {
@@ -1575,11 +1607,7 @@ public:
                     try { prom->set_exception(std::current_exception()); } catch (...) {}
                 }
             });
-            if (fut.wait_for(PRODUCER_DISPATCH_TIMEOUT) != std::future_status::ready) {
-                throw std::runtime_error(
-                    "thread_safe_wrap: producer io_context did not service dispatch "
-                    "within timeout (io_context-freeze guard)");
-            }
+            await_dispatch(fut);
             return fut.get();
         };
     }
@@ -1595,6 +1623,7 @@ public:
                 fn(args...);
                 return;
             }
+            refuse_dispatch_when_stopped();
             auto prom = std::make_shared<std::promise<void>>();
             auto fut  = prom->get_future();
             boost::asio::post(*m_context, [prom, fn, args...]() mutable {
@@ -1605,11 +1634,7 @@ public:
                     try { prom->set_exception(std::current_exception()); } catch (...) {}
                 }
             });
-            if (fut.wait_for(PRODUCER_DISPATCH_TIMEOUT) != std::future_status::ready) {
-                throw std::runtime_error(
-                    "thread_safe_wrap: producer io_context did not service dispatch "
-                    "within timeout (io_context-freeze guard)");
-            }
+            await_dispatch(fut);
             fut.get();
         };
     }
@@ -2529,6 +2554,7 @@ private:
 
     // Pair mode hooks (set_pair_hooks).
     job_pair_fn_t m_job_pair_fn;
+    std::atomic<bool> m_producer_dispatch_stopped{false};  // stop_producer_dispatch()
     pplns_job_fn_t m_pplns_job_fn;
     ref_hash_job_fn_t m_ref_hash_job_fn;
 

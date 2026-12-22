@@ -33,7 +33,9 @@
 //   (9) the head: K_PHEAD absent in an empty store only (NoHead); absent
 //       beside other keys, or unreadable: a load failure; a head naming more
 //       positions than the store holds: Records (no allocation from the head);
-//       the lane records beyond leaf_count deleted at load;
+//       the lane records beyond leaf_count deleted at load; the head read
+//       alone, as a start looks at it, and its starting block's height
+//       against the one given;
 //   (7) the directory: K_PHEAD naming another pool_id or G is a load failure;
 //       another pool or G has its own directory name; an adoption clears
 //       every key of the old store;
@@ -610,6 +612,49 @@ void head_reads() {
         const Reloaded r = reload(net, kv, 64);
         check(r.n && kv.data.count(stale) == 0, "(9) a K_BLHASH beyond leaf_count: deleted at load: " + why(r.r));
     }
+    {
+        // the look of a start: K_PHEAD alone
+        const std::string key = pb::store_keys::phead(0);
+        MemoryKv kv;
+        kv.data[key] = sn.kv.data[key];
+        const auto look = [&](MemoryKv& from) { return pb::read_store_head(from, net.pool_id, net.rules_g); };
+        const std::optional<pb::StoreHead> h = look(kv);
+        check(h && h->identity.pool_id == net.pool_id && h->h0 == kLaneB0 && h->best_pos == 40 && kv.commits == 0
+                      && kv.data.size() == 1,
+              "(9) the look of a start: the head is read with nothing else of the store there, and nothing is written");
+        if (!h) return;
+        MemoryKv empty, torn = kv, unread = kv, poisoned = kv;
+        torn.data[key].pop_back();
+        unread.read_error.insert(key);
+        poisoned.data[pb::store_keys::poison(0)] = "1";
+        check(!look(empty) && !look(torn) && !look(unread), "(9) the look: no head, a torn one, an unreadable one: none");
+        check(look(poisoned) == h, "(9) the look: a poisoned store's head is read as it stands");
+        check(!pb::read_store_head(kv, seq32(0x01), net.rules_g) && !pb::read_store_head(kv, net.pool_id, seq32(0x02)),
+              "(9) the look: a head that names another pool_id or G than its directory: none");
+        // the height given against the head's
+        pb::PoolIdentity id = h->identity;
+        const std::string same = pb::store_height_refusal(*h, id);
+        id.height = kPoolH + 1;
+        const std::string above = pb::store_height_refusal(*h, id);
+        id.height = kPoolH - 1;
+        const std::string below = pb::store_height_refusal(*h, id);
+        check(same.empty() && !below.empty() && above.find("says H=" + std::to_string(kPoolH + 1)) != std::string::npos
+                      && above.find("began at H=" + std::to_string(kPoolH) + ":") != std::string::npos,
+              "(9) the store's starting height: the same one passes, another one is refused with both named");
+        pb::StoreHead begun = *h;
+        begun.best_pos = 0;
+        const std::string first = pb::store_height_refusal(begun, id);
+        check(first.find("holds no share") != std::string::npos && first.find("move its directory") != std::string::npos
+                      && below.find("holds no share") == std::string::npos && below.find("move") == std::string::npos,
+              "(9) ... a store at its first position may be moved away, and a store with shares is never said to be empty");
+        // the same pool given in the other form: a line, no refusal
+        pb::PoolIdentity derived = h->identity;
+        derived.form = pb::GenesisForm::Derived;
+        const std::optional<std::string> line = pb::store_form_line(*h, derived);
+        check(pb::store_height_refusal(*h, derived).empty() && line && line->find("written with a raw") != std::string::npos
+                      && line->find("given is derived") != std::string::npos && !pb::store_form_line(*h, h->identity),
+              "(9) the same pool given in the other form: a line, no refusal");
+    }
 }
 
 // (6) the phase-1 body parent link: a stored body whose tip is not its record's parent (the record links consistent)
@@ -677,6 +722,8 @@ void archive() {
         check(db != nullptr && db->get(pb::store_keys::phead(0)) == sn.kv.get(pb::store_keys::phead(0)),
               "(8) the archive reopens with its records");
         if (!db) return;
+        const std::optional<pb::StoreHead> look = pb::read_store_head(*db, net.pool_id, net.rules_g);
+        check(look && look->best_pos == 300 && look->h0 == kLaneB0, "(8) the look of a start reads the archive's head");
         KatNode probe(net, 64);
         pb::LoadResult r = pb::pathb_load(*db, net.pool_id, net.rules_g, inputs(probe, 64));
         check(r.fault == pb::StoreFault::None && r.state && r.state->tree.best().id == sn.n.tree.best().id

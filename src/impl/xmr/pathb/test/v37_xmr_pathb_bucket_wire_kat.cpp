@@ -20,7 +20,8 @@
 //           withheld); a forged sum in a row (rows only, and with the payload
 //           recomputed); a wrong key reference (missing, stray, out of order,
 //           not a point); proofs against the wrong prefix root (peaks, path);
-//           the shifted index; a two-bin leaf; rows_total above raw_sum /
+//           the shifted index; a two-bin leaf; rows whose weights pass 2^256 in
+//           sum (the largest sum that fits is taken); rows_total above raw_sum /
 //           d_min (no row allocated); S_parent with one byte changed (pending,
 //           then struck; refused when at's body is held).
 //   paging  a 5-row bin over 3 pages reassembled; a missing page asked from a
@@ -586,6 +587,30 @@ void lying_vectors() {
         const pb::FrameOutcome to = one(tq, enc(reply_of(t, tq.at, 0, 1, {ka})), t.anchor);
         check(refused(to, pb::BucketsFault::Bucket) && to.bucket == pb::BucketFault::BinRange,
               "a leaf with bin_hi != bin_lo -> the completed bucket fails (BinRange)");
+    }
+    // two rows of 2^255 + 18,180 under a committed raw_sum of 36,360, the low 256 bits of their sum
+    {
+        pb::L1Bucket over = keyed_bin(kB0, {{ka, 18180}, {kb, 18180}});
+        pb::Work half;  // 2^255
+        half.v[3] = std::uint64_t{1} << 63;
+        for (pb::BucketRow& row : over.rows) row.w_miner += half;
+        over.comp_root_v = pb::comp_root(over.rows);
+        const Forged o = forge({over});
+        const pb::GetBuckets oq{kChain, seq32(0x6A), kB0, kB0};
+        const pb::FrameOutcome oo = one(oq, enc(reply_of(o, oq.at, 0, 1, sorted_refs({ka, kb}))), o.anchor);
+        check(refused(oo, pb::BucketsFault::Bucket) && oo.bucket == pb::BucketFault::RawSum,
+              "rows of 2^256 + 36,360 in sum under raw_sum 36,360 -> the completed bucket fails (RawSum)");
+        // the largest sum that fits, 2^256 - 1
+        pb::L1Bucket full = over;
+        full.rows.at(0).w_miner = half;
+        full.rows.at(1).w_miner.v = {~std::uint64_t{0}, ~std::uint64_t{0}, ~std::uint64_t{0}, ~std::uint64_t{0} >> 1};
+        full.raw_sum.v.fill(~std::uint64_t{0});
+        full.comp_root_v = pb::comp_root(full.rows);
+        const Forged g = forge({full});
+        const pb::GetBuckets gq{kChain, seq32(0x6B), kB0, kB0};
+        const pb::FrameOutcome go = one(gq, enc(reply_of(g, gq.at, 0, 1, sorted_refs({ka, kb}))), g.anchor);
+        check(go.verdict == pb::BucketsFrameVerdict::Accepted && go.bins_completed == 1,
+              "rows of 2^256 - 1 in sum under that raw_sum: the bucket is taken");
     }
     // rows_total against raw_sum / d_min, before any row is allocated
     {

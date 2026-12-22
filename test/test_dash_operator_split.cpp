@@ -339,6 +339,99 @@ TEST(DashOperatorSplit, EmitGateMirrorsUnprovableSplit) {
     EXPECT_EQ(why.threshold, std::string("payout-set-known"));
 }
 
+// ════════════════════════════════════════════════════════════════════════
+// The payee itself must be certain (MNState::laterPlaces)
+// ════════════════════════════════════════════════════════════════════════
+//
+// The masternode at the head of the payment queue may stand further back, if a
+// PoSe ban and its revive were not seen. Then the block pays somebody else. The
+// embedded arm waits for the next block, which names its payee.
+TEST(DashUncertainPayee, RefusesServeUntilTheNextBlockSettlesIt) {
+    const uint256 A = raw256(0x01), B = raw256(0x21), C = raw256(0x41);
+    auto mn = [](uint32_t paid, const std::vector<unsigned char>& script) {
+        MNState s = split_mn(0, script, {});
+        s.nLastPaidHeight = paid;
+        return s;
+    };
+    std::vector<unsigned char> third = K_OWNER_SCRIPT;
+    third[5] ^= 0x01;
+    MNState a = mn(H - 5000, K_OWNER_SCRIPT);
+    a.laterPlaces = {H - 100};
+    NodeCoinState st;
+    st.mnstates().load(std::vector<std::pair<uint256, MNState>>{
+        {A, a}, {B, mn(H - 4000, K_OPER_SCRIPT)}, {C, mn(H - 3000, third)}}, H - 1);
+    st.set_tip(H - 1, raw256(0xAB), 0x1b104be3u, 1'700'000'000u,
+               DASH_PUBKEY_VER, DASH_P2SH_VER);
+    ASSERT_TRUE(st.populated());
+
+    auto e = st.make_embedded_work_inputs();
+    ASSERT_FALSE(e.viable()) << "a template with a guessed payee loses the won block";
+    EXPECT_EQ(e.decline.one_line(),
+              "cause=mn-payee-uncertain value=protx=" + A.GetHex().substr(0, 12)
+                  + " threshold=settled-by-next-block");
+    st.make_embedded_work_inputs();
+    EXPECT_EQ(st.payee_uncertain_declines(), 1u) << "counted once per height";
+    EXPECT_EQ(st.payee_uncertain_last_height(), H);
+
+    // The next block pays B: A stands at its later place, C is the next payee.
+    dash::coin::BlockType blk;
+    MutableTransaction cb;
+    bitcoin_family::coin::TxOut o;
+    o.value = 100000;
+    o.scriptPubKey.m_data = K_OPER_SCRIPT;
+    cb.vout.push_back(o);
+    blk.m_txs.push_back(cb);
+    const auto r = st.mnstates().apply_block(blk, H);
+    ASSERT_FALSE(r.payee_desync);
+    ASSERT_EQ(r.paid, 1u);
+    st.set_tip(H, raw256(0xAC), 0x1b104be3u, 1'700'000'150u,
+               DASH_PUBKEY_VER, DASH_P2SH_VER);
+    EXPECT_TRUE(st.make_embedded_work_inputs().viable())
+        << st.make_embedded_work_inputs().decline.one_line();
+    EXPECT_EQ(st.mnstates().find_expected_payee(), std::optional<uint256>{C});
+    EXPECT_EQ(st.payee_uncertain_declines(), 1u);
+}
+
+// An open place further back in the queue costs nothing.
+TEST(DashUncertainPayee, AnOpenPlaceBehindTheHeadDoesNotRefuse) {
+    MNState a = split_mn(0, K_OWNER_SCRIPT, {}), b = split_mn(0, K_OPER_SCRIPT, {});
+    a.nLastPaidHeight = H - 5000;
+    b.nLastPaidHeight = H - 4000;
+    b.laterPlaces = {H - 100};
+    NodeCoinState st;
+    st.mnstates().load(std::vector<std::pair<uint256, MNState>>{
+        {raw256(0x01), a}, {raw256(0x21), b}}, H - 1);
+    st.set_tip(H - 1, raw256(0xAB), 0x1b104be3u, 1'700'000'000u,
+               DASH_PUBKEY_VER, DASH_P2SH_VER);
+    EXPECT_TRUE(st.make_embedded_work_inputs().viable())
+        << st.make_embedded_work_inputs().decline.one_line();
+    EXPECT_EQ(st.payee_uncertain_declines(), 0u);
+}
+
+TEST(DashUncertainPayee, EmitGateStopsACachedTemplate) {
+    MNState a = split_mn(0, K_OWNER_SCRIPT, {});
+    NodeCoinState st;
+    st.mnstates().load(std::vector<std::pair<uint256, MNState>>{{raw256(0x01), a}}, H - 1);
+    arm_emit_gate(st, raw256(0xAB));
+    st.set_tip(H - 1, raw256(0xAB), 0x1b104be3u, 1'700'000'000u,
+               DASH_PUBKEY_VER, DASH_P2SH_VER);
+    UTXOViewCache utxo(nullptr);
+    Mempool mp;
+    mp.set_utxo(&utxo);
+    const auto w = build_embedded_workdata(
+        H - 1, raw256(0xAB), st.mnstates(), mp,
+        0x1b104be3u, 1'700'000'000u, DASH_PUBKEY_VER, DASH_P2SH_VER);
+    dash::coin::DeclineReport why;
+    st.embedded_template_emit_ok(w, &why);
+    EXPECT_NE(why.cause, std::string("emit-mn-payee-uncertain"));
+
+    a.laterPlaces = {H - 1};
+    st.mnstates().load(std::vector<std::pair<uint256, MNState>>{{raw256(0x01), a}}, H - 1);
+    EXPECT_FALSE(st.embedded_template_emit_ok(w, &why));
+    EXPECT_EQ(why.cause, std::string("emit-mn-payee-uncertain"));
+    EXPECT_EQ(why.threshold, std::string("settled-by-next-block"));
+}
+
 // Defence in depth: a template whose MN payment IGNORES a proven split (the
 // exact h=2516595 builder defect, resurrected via any future regression)
 // must be rejected at emit by amount re-derivation.
@@ -692,7 +785,7 @@ TEST(DashOperatorSplit, Pass3FullOperatorSplitDistinctScriptPaysOperatorOnly) {
 
 // (b') the SML ban-recovery walk accepts a runner-up by the SAME rule: a
 // full-operator runner-up is "paid" when the coinbase carries its operator
-// script (walk_to_paid_candidate).
+// script (settle_payment).
 TEST(DashOperatorSplit, SmlBanRecoveryAcceptsFullOperatorRunnerUp) {
     const std::vector<unsigned char> head_script =
         hex_bytes("76a914000102030405060708090a0b0c0d0e0f1011121388ac");

@@ -10,7 +10,7 @@ Release:   v0.21.5.8 (tag object ee2aea3fc3fd95213d1a041d561b52e07ae6dc63)
 Commit:    ec1b6489a900d09cf5991e220dce089c77a232a2
 Paths:     src/libmw (git tree 987493297decc2da2c388968df7252a37bfe58e8,
            git rev-parse ec1b6489a900d09cf5991e220dce089c77a232a2:src/libmw)
-           and 44 files under src/ (listed in MANIFEST)
+           and 115 files under src/ (listed in MANIFEST)
 License:   MIT.
            - Litecoin Core: COPYING, verbatim copy in
              third_party/licenses/litecoin.LICENSE.
@@ -35,7 +35,7 @@ Layout
 ------
   src/        upstream src/ paths, byte for byte, so the unmodified
               #include lines resolve without edits; its git tree id is
-              4c3bacf01dcd2142178a1b600c544bc0d1676b47
+              77fe00803d643989201d9c03b8cc7762cdf18893
               (git rev-parse HEAD:src/impl/ltc/third_party/litecoin/src)
   MANIFEST    per file: git mode, git blob id, sha256, path (relative to
               upstream src/); "x" = not vendored
@@ -48,13 +48,41 @@ libmw: the whole src/libmw tree (194 entries) except the 5 wallet
 entries below. include/mw/models/wallet is vendored: its 4 headers are
 data models used by src/models/tx/Output.cpp and the test framework.
 
-Core files: the include closure of the libmw sources outside test/ and
-the wallet (41 files: headers and the three blake3 .c files that
+Core files, in three sets.
+
+1. What libmw needs (44 files): the include closure of the libmw sources
+outside test/ and the wallet (41 files: headers and the three blake3 .c files that
 libmw/src/crypto/Hasher.cpp includes), plus the three .cpp files that
 define what libmw calls out of line:
   uint256.cpp            uint256 / base_blob members
   util/strencodings.cpp  HexStr, ParseHex
   support/cleanse.cpp    memory_cleanse
+
+2. Core's block and transaction checks around libmw (66 files): the
+sources below and the headers they include that set 1 does not have.
+  The MWEB state (connect and disconnect a block):
+    mweb/mweb_node.cpp, coins.cpp, chain.cpp, arith_uint256.cpp,
+    primitives/block.cpp, primitives/transaction.cpp,
+    script/script.cpp, crypto/sha256.cpp, crypto/siphash.cpp, undo.h
+  The checks of one transaction (consensus, inputs, policy, scripts):
+    mweb/mweb_policy.cpp, consensus/tx_check.cpp,
+    consensus/tx_verify.cpp, policy/policy.cpp, policy/feerate.cpp,
+    script/interpreter.cpp, script/script_error.cpp,
+    script/standard.cpp, pubkey.cpp, hash.cpp, util/moneystr.cpp,
+    crypto/ripemd160.cpp, crypto/sha1.cpp, crypto/sha512.cpp,
+    crypto/hmac_sha512.cpp
+Four of their headers carry no notice of their own (crypto/scrypt.h,
+mweb/mweb_node.h, mweb/mweb_policy.h, script/address.h); COPYING covers
+them.
+
+3. Core's transaction pool, for tests only (5 files): txmempool.cpp and
+the headers it includes that sets 1 and 2 do not have:
+  policy/fees.h, policy/settings.h, reverse_iterator.h,
+  validationinterface.h
+A test compares c2pool's pool with this one; no program c2pool installs
+compiles or links it. reverse_iterator.h carries no notice of its own
+(it names its source, a public gist); COPYING covers it.
+
 Each Core file's blob id equals the upstream blob at the same path
 (verify.py --upstream). Their set id ("core-set" in MANIFEST) is the git
 tree id of those entries and is pinned in verify.py.

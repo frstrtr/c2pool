@@ -426,6 +426,10 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
     # stacks is raised to 8 MiB and a std::thread started afterwards gets
     # it; a larger or equal default is kept and nothing is logged. Same
     # fold-into-core_test reasoning as every TU here.
+    # share_gate_test.cpp: core/share_gate.hpp, no miners while the node is
+    # still downloading shares: the rule on plain values, the record of what
+    # is still asked for, the refusal through a real core::StratumServer.
+    # Same fold-into-core_test reasoning as every TU here.
     # mining_interface_header_test.cpp: core::MiningInterface and
     # core::SharechainTip are defined in core/mining_interface.hpp (included by
     # core/web_server.hpp); core/stratum_server.{hpp,cpp}, the sharechain
@@ -448,6 +452,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         log_text_test.cpp
         stratum_duplicate_submit_test.cpp
         stratum_start_difficulty_test.cpp
+        share_gate_test.cpp
         addr_store_save_test.cpp
         address_coin_validation_test.cpp
         known_key_payout_test.cpp
@@ -567,6 +572,7 @@ if (BUILD_TESTING AND (GTest_FOUND OR GTEST_FOUND))
         web_server_utxo_scan_test.cpp
         web_server_worker_liveness_test.cpp
         worker_pools_test.cpp
+        shutdown_watch_test.cpp
     )
     target_compile_definitions(core_test PRIVATE C2POOL_SRC_ROOT="${CMAKE_SOURCE_DIR}/src")
     target_link_libraries(core_test PRIVATE GTest::gtest_main core c2pool_merged_mining GTest::gtest)

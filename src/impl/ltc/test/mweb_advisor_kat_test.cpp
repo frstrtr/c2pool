@@ -963,6 +963,23 @@ TEST_F(MwebAdvisorKat, K16_NodeEndsAreCloexec)
     a.stop();
 }
 
+// The shutdown's stop has a limit. A helper that hangs is killed and reaped
+// well inside it.
+TEST_F(MwebAdvisorKat, StopWithALimit)
+{
+    auto cfg = config(test_helper("hang"));
+    cfg.job_deadline = milliseconds(60'000);
+    MwebAdvisor a(cfg);
+    ASSERT_TRUE(a.available());
+    const Copy c = junk_copy(7);
+    a.post(c.post, tag_from("peer-a"), c.raw);
+    ASSERT_TRUE(wait_for([&] { return a.snapshot().jobs_run >= 1; }));
+    const auto t0 = Clock::now();
+    EXPECT_TRUE(a.stop_until(t0 + std::chrono::seconds(3)));
+    EXPECT_LT(Clock::now() - t0, std::chrono::seconds(3));
+    EXPECT_TRUE(a.stop_until(Clock::now())) << "a second call";
+}
+
 // K17: a spawn that fails leaves no pid: the kill hook is never called.
 TEST_F(MwebAdvisorKat, K17_PidGuard)
 {
@@ -1228,7 +1245,11 @@ TEST_F(MwebAdvisorKat, K27_IoThreadExceptions)
             EXPECT_FALSE(pid_alive(g->reaped[0]));
             EXPECT_EQ(g->bad_pid, 0);
         }
-        EXPECT_EQ(open_fd_count(), fds_idle) << "the job's fds are closed";
+        // Waited for, not read once: the warning of this job is the process's
+        // first log line, and the I/O thread writes it after the count above.
+        // Its time conversion opens /etc/localtime for a moment.
+        EXPECT_TRUE(wait_for([&] { return open_fd_count() == fds_idle; }, milliseconds(5'000)))
+            << "the job's fds are closed: " << open_fd_count() << " open, " << fds_idle << " before the job";
         // A later copy of that hash posts: its entry was erased.
         a.post(c.post, tag_from("peer-b"), c.raw);
         ASSERT_TRUE(wait_results(a, 1));
@@ -2842,9 +2863,13 @@ TEST(MwebAdvisorSourcePin, P2_IncludeAllowList)
     const std::string dir = LTC_IMPL_LTC_DIR;
     const std::set<std::string> allowed{
         "\"mweb_advisor.hpp\"", "\"mweb_p2.hpp\"", "\"../mweb_check/mweb_check_protocol.hpp\"",
-        "<core/log.hpp>", "<nlohmann/json.hpp>"};
+        "\"mweb_process.hpp\"", "\"mweb_state_client.hpp\"", "\"../mweb_check/mweb_state_protocol.hpp\"",
+        "\"mweb_check_protocol.hpp\"", "\"mweb_wire.hpp\"", "<core/log.hpp>", "<nlohmann/json.hpp>"};
     for (const char* f : {"/coin/mweb_p2.hpp", "/coin/mweb_advisor.hpp", "/coin/mweb_advisor.cpp",
-                          "/coin/mweb_advisor_json.hpp", "/mweb_check/mweb_check_protocol.hpp"}) {
+                          "/coin/mweb_advisor_json.hpp", "/coin/mweb_process.hpp", "/coin/mweb_process.cpp",
+                          "/coin/mweb_state_client.hpp", "/coin/mweb_state_client.cpp",
+                          "/mweb_check/mweb_check_protocol.hpp", "/mweb_check/mweb_state_protocol.hpp",
+                          "/mweb_check/mweb_wire.hpp"}) {
         SCOPED_TRACE(f);
         std::istringstream in(read_file(dir + f));
         ASSERT_FALSE(in.str().empty());

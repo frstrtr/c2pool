@@ -1,0 +1,4 @@
+# What the reference object may need beyond the libmw object's list
+# (../../mweb_native/undefined.allow; CMakeLists.txt joins the two): the
+# libm functions txmempool.cpp calls.
+^(pow|llround)$
