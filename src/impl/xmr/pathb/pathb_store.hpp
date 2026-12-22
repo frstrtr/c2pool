@@ -823,8 +823,7 @@ enum class StoreFault : std::uint8_t {
     Poisoned,   // the store's poison mark: a write failed before the last stop
     Work,       // a K_BWORK / K_BCLAIM record torn, not under its key or (K_BCLAIM) out of range; a K_BLO torn, out of
                 // range, or absent (joined); a K_CAUGHT torn
-    State,      // a restored position's S is not takeable (a kept or remembered level above kLevelNext, or y2 != 0):
-                // refused
+    State,      // a restored position's S is not a state a node takes there (ratchet_state_takeable): refused
     Passed,     // the chain went past the activation position of the own attempt's passed vote without activating
 };
 
@@ -907,7 +906,8 @@ inline Placement placement_from(const ReceiptBodyV3& r, const StoredPlacement& s
 //   - a row without them (written once its delta had left the BinStore): restored in the tree from its values.
 // A row that does not place, or would become the best tip, is skipped (its partial placement undone); so is a row
 // without placements whose S is not takeable (ratchet_state_takeable): the state is refused, the load goes on.
-inline bool load_side_carriers(PathbKv& kv, std::uint32_t chain, const LaneParams& p, LoadedState& st) {
+inline bool load_side_carriers(PathbKv& kv, std::uint32_t chain, const LaneParams& p, const RatchetParams& rp,
+                               LoadedState& st) {
     std::vector<std::pair<std::string, std::string>> rows;
     if (!kv.for_each_prefix(store_keys::pside_prefix(chain), [&rows](const std::string& k, const std::string& v) {
             rows.emplace_back(k, v);
@@ -982,7 +982,7 @@ inline bool load_side_carriers(PathbKv& kv, std::uint32_t chain, const LaneParam
             rn.receipts_root = b->own.side.receipts_root;
             rn.ballot = b->own.side.ballot;
             rn.rs = decode_ratchet_state(*c.state);
-            if (!ratchet_state_takeable(rn.rs)) {
+            if (!ratchet_state_takeable(rn.rs, StateAt{rp, p.r_max, c.pos})) {
                 ++st.side_skipped;
                 continue;
             }
@@ -1268,7 +1268,7 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
         n.d = c.d;
         n.cum_work = c.cum_work;
         n.rs = decode_ratchet_state(*c.state);
-        if (!ratchet_state_takeable(n.rs)) return fail(StoreFault::State, x);
+        if (!ratchet_state_takeable(n.rs, StateAt{in.rp, p.r_max, x})) return fail(StoreFault::State, x);
         if (const CarrierBodyV3* b = bodies.get(c.id)) {
             n.receipts_root = b->own.side.receipts_root;
             n.ballot = b->own.side.ballot;
@@ -1421,7 +1421,7 @@ inline LoadResult pathb_load(PathbKv& kv, const Hash32& dir_pool_id, const Hash3
         st.caught_up = cu.status == KvRead::Status::Value && decode_caught(cu.value);
     }
     // 9. K_PSIDE (a scan LevelDB cannot read: Scan; no row is a load failure)
-    if (!load_side_carriers(kv, in.chain, p, st)) return fail(StoreFault::Scan);
+    if (!load_side_carriers(kv, in.chain, p, in.rp, st)) return fail(StoreFault::Scan);
     out.state.emplace(std::move(st));
     out.fault = StoreFault::None;
     return out;

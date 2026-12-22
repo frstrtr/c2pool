@@ -2955,6 +2955,7 @@ private:
         const CarrierNode* par = tree_->find(n->parent);
         if (par == nullptr) return a;
         a.header_held = true;
+        a.s_at = StateAt{cfg_.rp, cfg_.p.r_max, par->pos};
         a.tip_record = par->H;
         a.mmr_root = b->own.side.mmr_root;
         a.receipts_root = b->own.side.receipts_root;

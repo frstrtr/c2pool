@@ -718,8 +718,9 @@ inline bool JoinClaims::at_servable(const Hash32& at_id, const Hash32& at_digest
 // JoinBuckets: the bucket fetches of a join (3.4). One BucketsAssembly per
 // (peer, at); inside an attempt every fetch goes to the attempt's server and a
 // prefix is continued there from the next bin. BW's refusals that compare a
-// reply with a claimed at header (leaf_count, peaks, the MMR proof, the
-// S_parent fold) are an alarm and end the attempt, no strike; the refusals of
+// reply with a claimed at header (leaf_count, peaks, the MMR proof,
+// S_parent: its fold, and whether a node takes that state at at's parent) are
+// an alarm and end the attempt, no strike; the refusals of
 // the server's own bytes keep their strike.
 // ---------------------------------------------------------------------------
 enum class BucketsEnd : std::uint8_t {
@@ -742,7 +743,7 @@ struct BucketsFetch {
     std::map<Hash32, XmrKeyRef> refs;
     std::optional<std::vector<Hash32>> peaks;  // the peaks of the first accepted frame
     std::uint64_t leaf_count = 0;
-    std::optional<RatchetState> s_parent;      // S_parent(at), folded with at's receipts_root
+    std::optional<RatchetState> s_parent;      // S_parent(at), folded with at's receipts_root and takeable
 };
 
 class JoinBuckets {
@@ -793,7 +794,7 @@ public:
             }
             if (!accepted) return out;
             const SResolution sr = a.resolve_s(anchor);
-            if (!sr.struck.empty()) {  // the S_parent fold against the claimed at header
+            if (!sr.struck.empty()) {  // S_parent against the claimed at header: no fold, or a state no node takes
                 closed_.insert(key);
                 out.end = BucketsEnd::AtClaim;
                 out.fault = BucketsFault::SParent;
@@ -1647,7 +1648,8 @@ private:
         // fetch A: the peaks at lc(H(x0 - 1)) and S_{x0-1}, at c_x0
         const AtHeader at_x0{receipt_id(cx0.own), join_detail::digest_of(header_of(cx0)).value_or(Hash32{})};
         at_x0_ = at_x0;
-        anchor_x0_ = BucketsAnchor{true, root_H, cx0.own.side.mmr_root, cx0.own.side.receipts_root, ids_of(cx0)};
+        anchor_x0_ = BucketsAnchor{true, state_at(x0 - 1), root_H, cx0.own.side.mmr_root, cx0.own.side.receipts_root,
+                                   ids_of(cx0)};
         if (x0 > 1) {
             const std::uint64_t bin = in_.b0 + (lc0 > 0 ? lc0 - 1 : 0);
             const BucketsFetch fa = jb_.fetch(link_, anchor_x0_, at_x0, bin, bin, timeout_);
@@ -1690,7 +1692,8 @@ private:
         const std::uint64_t lo_bin = std::max(lo_b, in_.b0);
         if (lo_bin <= hi_b) {
             const AtHeader at_l{receipt_id(cl.own), join_detail::digest_of(header_of(cl)).value_or(Hash32{})};
-            const BucketsAnchor anchor{true, *hl1, cl.own.side.mmr_root, cl.own.side.receipts_root, ids_of(cl)};
+            const BucketsAnchor anchor{true, state_at(rep_.L - 1), *hl1, cl.own.side.mmr_root, cl.own.side.receipts_root,
+                                       ids_of(cl)};
             const BucketsFetch fb = jb_.fetch(link_, anchor, at_l, lo_bin, hi_b, timeout_);
             if (!take_fetch(fb, false)) return false;
             for (const auto& [bin, sv] : fb.bins) {
@@ -1705,6 +1708,7 @@ private:
         return true;
     }
 
+    StateAt state_at(std::uint64_t x) const { return StateAt{in_.rp, in_.p.r_max, x}; }
     static std::vector<Hash32> ids_of(const CarrierBodyV3& c) {
         std::vector<Hash32> out;
         for (const ReceiptBodyV3& r : c.carried) out.push_back(receipt_id(r));
@@ -1823,7 +1827,7 @@ private:
                     for (const ReceiptBodyV3& b : bs.front()->bodies) cids.push_back(receipt_id(b));
             }
             const AtHeader at_t{t, join_detail::digest_of(y).value_or(Hash32{})};
-            const BucketsAnchor anchor{true, fn->H, y.own.side.mmr_root, y.own.side.receipts_root, cids};
+            const BucketsAnchor anchor{true, state_at(fn->pos), fn->H, y.own.side.mmr_root, y.own.side.receipts_root, cids};
             const std::uint64_t bin = in_.b0 + lc - 1;
             const BucketsFetch f = jb_.fetch(link_, anchor, at_t, bin, bin, timeout_);
             for (const auto& [id, k] : f.refs) s.refs.emplace(id, k);
@@ -1857,7 +1861,7 @@ private:
         ++rep_.side_needs;  // a side branch's bins from the server (soak count)
         const std::vector<std::uint64_t> bins = d->pending;
         const AtHeader at{receipt_id(c.own), join_detail::digest_of(header_of(c)).value_or(Hash32{})};
-        const BucketsAnchor anchor{true, pn.H, c.own.side.mmr_root, c.own.side.receipts_root, ids_of(c)};
+        const BucketsAnchor anchor{true, state_at(pn.pos), pn.H, c.own.side.mmr_root, c.own.side.receipts_root, ids_of(c)};
         const BucketsFetch f = jb_.fetch(link_, anchor, at, bins.front(), bins.back(), timeout_);
         if (!take_fetch(f, "a side bin's bucket not served")) return false;
         for (const std::uint64_t bin : bins) {

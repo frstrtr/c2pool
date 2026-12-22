@@ -142,6 +142,7 @@ pb::BucketsAnchor anchor_of(const pb::BinStore& s, const pb::Hash32& at, bool wi
     const pb::LaneView v = s.view_at(at);
     pb::BucketsAnchor a;
     a.header_held = true;
+    a.s_at = pb::StateAt{pb::kRuledRatchetParams, pb::kRuledLaneParams.r_max, v.pos() - 1};
     a.tip_record = v.record(v.pos() - 1);
     a.mmr_root = v.mmr_root_at(v.pos() - 1);
     a.receipts_root = pb::carrier_receipts_root_over(kCarried, s_at());
@@ -414,8 +415,8 @@ void honest_vectors() {
           "FR-B1 reply: the reference of the one identity");
     check(as.s_pending(), "FR-B1 reply: S pending until at's carried ids are held");
     const pb::SResolution sr = as.resolve_s(anchor_of(a.s, at, true));
-    check(!sr.pending && !sr.adopted && sr.struck.empty() && !as.s_pending(),
-          "FR-B1 reply: S folds with at's receipts_root and carries a level-2 slot: not adopted, not struck");
+    check(!sr.pending && !sr.adopted && sr.struck == std::vector<std::uint64_t>{kServerA} && !as.s_pending(),
+          "FR-B1 reply: S folds with at's receipts_root and carries a level-2 slot: not adopted, struck once");
     check(as.rows_allocated() == 2, "FR-B1 reply: 2 rows allocated");
     // the same reply over the fixture's tip-form twin (levels within kLevelNext, y2 zero): its S folds and is adopted
     {
@@ -450,27 +451,42 @@ void honest_vectors() {
               "remembered_fold: S with one remembered level changed does not fold with at's receipts_root: struck once, "
               "not adopted");
     }
-    // a folding S with one kept level above 1 alone, with one remembered level above 1 alone, or with y2 != 0 alone:
-    // the state is refused; the server is not struck and stays a peer (its bins are kept)
-    for (const char* what : {"a level above 1", "a remembered level above 1", "y2 != 0"}) {
+    // a folding S that is no state rs_step makes at that position, by one line of ratchet_state_takeable alone: answered
+    // as one that does not fold, with at's carried ids held or once they are
+    for (const char* what : {"a level above 1", "a remembered level above 1", "y2 != 0", "y1 above all",
+                             "more work than the window's positions hold", "a tally at a window's last position",
+                             "an epoch above the ballot's 15 bits"}) {
+        const std::string w = what;
         pb::RatchetState t = s_at();
         t.levels.back() = pb::kLevelNext;
-        if (std::string(what) == "a level above 1")
-            t.levels.front() = pb::kLevelNextButOne;
-        else if (std::string(what) == "a remembered level above 1")
-            t.remembered.front() = pb::kLevelNextButOne;
-        else
-            t.y2 = t.all;
         pb::BucketsAnchor ta = anchor_of(a.s, at, true);
+        if (w == "a level above 1")
+            t.levels.front() = pb::kLevelNextButOne;
+        else if (w == "a remembered level above 1")
+            t.remembered.front() = pb::kLevelNextButOne;
+        else if (w == "y2 != 0")
+            t.y2 = t.all;
+        else if (w == "y1 above all")
+            t.y1 = t.all + pb::RsWork(1);
+        else if (w == "more work than the window's positions hold")
+            t.all = pb::most_tallied(ta.s_at) + pb::RsWork(1);
+        else if (w == "a tally at a window's last position")
+            ta.s_at.x = pb::kRuledRatchetParams.window - 1;
+        else
+            t.epoch_cur = static_cast<std::uint16_t>(pb::kBallotEpochMask + 1);
         ta.receipts_root = pb::carrier_receipts_root_over(kCarried, t);
         const std::vector<std::uint8_t> tf = pb::serve_buckets(a.s, req, pb::encode_ratchet_state(t), kFrame, kNoServeCap).at(0);
-        pb::BucketsAssembly ts(req, kB0, F, kFrame);
+        pb::BucketsAssembly ts(req, kB0, F, kFrame), later(req, kB0, F, kFrame);
         const pb::FrameOutcome to = ts.add_frame(kServerA, tf, ta);
         const pb::SResolution tr = ts.resolve_s(ta);
-        check(to.verdict == pb::BucketsFrameVerdict::Accepted && to.strike == 0 && !tr.pending && !tr.adopted
-                      && tr.struck.empty() && !ts.s_pending() && ts.complete() && ts.bins().size() == 3,
-              std::string("a folding S with ") + what
-                      + ": the state is refused; the server is not struck and stays a peer");
+        pb::BucketsAnchor no_ids = ta;
+        no_ids.carried_ids.reset();
+        const pb::FrameOutcome lo = later.add_frame(kServerA, tf, no_ids);
+        const pb::SResolution lr = later.resolve_s(ta);
+        check(refused(to, pb::BucketsFault::SParent) && !tr.adopted && tr.struck.empty()
+                      && lo.verdict == pb::BucketsFrameVerdict::Accepted && lo.strike == 0 && !lr.pending && !lr.adopted
+                      && lr.struck == std::vector<std::uint64_t>{kServerA} && !later.s_pending(),
+              "a folding S with " + w + ": refused as one that does not fold: SParent, or struck once when the ids come later");
     }
 
     // Bin b0 + 3 seals at `at` (c4) itself: leaf_count(at) = 4 = leaf_count(tip(at)) + 1. The reply is bound to

@@ -591,6 +591,75 @@ void next_only_tally() {
     }
 }
 
+// The states a node takes (ratchet_state_takeable), K30's window and R_MAX: each bound with the honest state at its edge,
+// stepped by rs_step, and the state one past it.
+void takeable_bounds() {
+    const pb::RatchetParams& R = pb::kRuledRatchetParams;
+    const std::uint64_t r_max = pb::kRuledLaneParams.r_max, most = std::numeric_limits<std::uint64_t>::max();
+    const std::uint64_t from = 7 * R.window, last = from + R.window - 1;  // one grid window
+    const auto takes = [&](const pb::RatchetState& s, std::uint64_t x) {
+        return pb::ratchet_state_takeable(s, pb::StateAt{R, r_max, x});
+    };
+    // every position of the window holds a full carrier, every receipt the greatest work and a yes
+    const std::vector<pb::RatchetPlacement> full(r_max + 1, pb::RatchetPlacement{most, pb::make_ballot(1, false)});
+    pb::RatchetState s = pb::genesis_ratchet_state(kG);
+    bool edge = takes(s, 0), past = true;
+    for (std::uint64_t x = from; x < last; ++x) {
+        s = pb::rs_step(R, s, x, full);
+        pb::RatchetState more = s;
+        more.all += pb::RsWork(1);
+        edge = edge && s.all == pb::most_tallied(pb::StateAt{R, r_max, x}) && takes(s, x);
+        past = past && !takes(more, x);
+    }
+    const pb::RsWork whole = pb::RsWork(R.window - 1).mul_small(r_max + 1).mul_small(most);
+    check(edge && s.all == whole, "10 window sum: the greatest tally of every position of a full window is taken, the last one "
+                                  "of " + std::to_string(R.window - 1) + " full positions");
+    check(past, "10 window sum: one unit of work more is refused at each of them");
+    const pb::RsWork four = s.all.mul_small(pb::kLockInYes);
+    check(four.v[2] == 0 && four.v[3] == 0,
+          "10 window sum: four times the greatest tally stays below 2^128: no saturation in the lock-in");
+    {
+        pb::RatchetState t = s;  // y1 == all here: every ballot is a yes
+        const bool equal = t.y1 == t.all && takes(t, last - 1);
+        t.all -= pb::RsWork(1);
+        check(equal && !takes(t, last - 1), "10 order of the tallies: y1 equal to all is taken, y1 one above all is refused");
+        t = s;
+        t.y2 = pb::RsWork(1);
+        check(!takes(t, last - 1), "10 order of the tallies: y2 of one is refused, zero is taken");
+    }
+    const pb::RatchetState end = pb::rs_step(R, s, last, full);
+    {
+        pb::RatchetState t = end;
+        t.all = pb::RsWork(1);
+        check(end.all.is_zero() && end.y1.is_zero() && end.levels.back() == pb::kLevelNext && takes(end, last) && !takes(t, last)
+                      && takes(t, last + 1),
+              "10 window end: after a window's last position no tally is taken, one unit of work is refused; a position later it "
+              "is taken");
+    }
+    {
+        bool one = true, two = false;
+        for (std::size_t j = 0; j < end.levels.size() + end.remembered.size(); ++j) {
+            pb::RatchetState t = end;
+            std::uint8_t& l = j < t.levels.size() ? t.levels[j] : t.remembered[j - t.levels.size()];
+            l = pb::kLevelNext;
+            one = one && takes(t, last);
+            l = pb::kLevelNextButOne;
+            two = two || takes(t, last);
+        }
+        check(one && !two, "10 levels: level 1 in any kept or remembered window is taken, level 2 in any one is refused");
+    }
+    {
+        pb::RatchetState t = end;
+        t.epoch_cur = static_cast<std::uint16_t>(pb::kBallotEpochMask - 1);
+        const pb::RatchetState top_epoch = pb::rs_step(R, t, last + 1, {}, true, kR1);
+        t = top_epoch;
+        t.epoch_cur = static_cast<std::uint16_t>(t.epoch_cur + 1);
+        check(top_epoch.epoch_cur == pb::kBallotEpochMask && takes(top_epoch, last + 1) && !takes(t, last + 1),
+              "10 epoch: the last epoch a ballot can name is taken, the next one is refused");
+    }
+    check(!pb::ratchet_state_takeable(end, pb::StateAt{}), "10 position: a state whose position is not known is refused");
+}
+
 }  // namespace
 
 int main() {
@@ -604,5 +673,6 @@ int main() {
     same_digest_reproposal();
     layout_mt();
     next_only_tally();
+    takeable_bounds();
     return finish("xmr_epoch_tally_kat");
 }

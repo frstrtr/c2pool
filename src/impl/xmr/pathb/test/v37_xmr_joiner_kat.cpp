@@ -424,7 +424,9 @@ pb::BucketsAnchor anchor_of(KatNode& a, const pb::Hash32& at) {
     const pb::CarrierBodyV3& b = *a.bodies.get(at);
     std::vector<pb::Hash32> ids;
     for (const pb::ReceiptBodyV3& r : b.carried) ids.push_back(pb::receipt_id(r));
-    return pb::BucketsAnchor{true, a.node(n.parent).H, b.own.side.mmr_root, b.own.side.receipts_root, ids};
+    const pb::CarrierNode& par = a.node(n.parent);
+    return pb::BucketsAnchor{true, pb::StateAt{a.RP, a.P.r_max, par.pos}, par.H, b.own.side.mmr_root,
+                             b.own.side.receipts_root, ids};
 }
 pb::AtHeader at_header_of(KatNode& a, const pb::Hash32& at) {
     return pb::AtHeader{at, pb::header_digest(pb::header_of(*a.bodies.get(at))).value_or(pb::Hash32{})};
@@ -620,8 +622,8 @@ void buckets() {
     }
     // fetch A whose only S folds with c_x0's receipts_root but is not takeable: a server whose chain stands on a
     // constructed S at position 0 (no node takes one at join adoption or store load) with a kept or a remembered level
-    // above 1, held to x0 - 1 (no window end before it). The state is refused: the attempt ends not served, with no
-    // strike and no exclusion; the server stays a peer
+    // above 1, held to x0 - 1 (no window end before it). The answer is that of an S that does not fold: the alarm on the
+    // claimed at header ends the attempt, no strike, the server out of this join's queue
     for (const bool remembered : {false, true}) {
         const std::uint64_t L = 4600;
         KatNode b(net, kJ0);
@@ -637,10 +639,10 @@ void buckets() {
         const bool kept = o.r && !o.r->span.young && o.r->span.x0 > 1
                           && b.node(at_pos(b, o.r->span.x0 - 1)).rs.levels == s0.levels
                           && b.node(at_pos(b, o.r->span.x0 - 1)).rs.remembered == s0.remembered;
-        check(kept && o.r->end == pb::AttemptEnd::NotServed && o.r->what == "fetch A: no peaks or S" && o.r->strike == 0
-                      && !pb::attempt_excludes(o.r->end) && !o.j->queue().excluded(sb.id) && !o.j->adopted(),
+        check(kept && o.r->end == pb::AttemptEnd::Alarm && o.r->what == "a bucket reply against a claimed at header"
+                      && o.r->strike == 0 && pb::attempt_excludes(o.r->end) && o.j->queue().excluded(sb.id) && !o.j->adopted(),
               std::string("fetch A: an S that folds but has a ") + (remembered ? "remembered " : "") +
-                      "level above 1 is refused; the attempt ends not served, the server is not struck and stays a peer" +
+                      "level above 1 is refused as one that does not fold: the alarm ends the attempt, no strike" +
                       (o.r ? ": " + rep_desc(*o.r) : ""));
     }
     // the re-ask scope (3.4): the claimed leaves whose at header (id and digest) is not a bound carrier of the

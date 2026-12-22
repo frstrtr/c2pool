@@ -35,9 +35,11 @@
 //         window level (1 if all > 0 and 4 y1 >= 3 all; else 0; no window
 //         stepped by rs_step reaches level 2); all = y1 = y2 = 0
 //   With every ballot 0 only `all` moves and every level is 0.
-//   No node holds a level above 1 (kept or remembered) or a nonzero y2:
-//   rs_step makes neither, and a state taken at join adoption or store load
-//   with one is refused (ratchet_state_takeable).
+//   A state taken at join adoption or store load is refused where rs_step
+//   makes none like it (ratchet_state_takeable): a level above 1 (kept or
+//   remembered), a nonzero y2, y1 above all, more work than the positions of
+//   the running grid window can hold, a tally at a window's last position, an
+//   epoch_cur above the ballot's 15 bits. So no node holds one.
 //
 //   rs_root(S)    = sha256d("c2pool-v37-rs1" || S)
 //   receipts_root = sha256d("c2pool-v37-carry" || carried_root || rs_root(S at pos(tip)))
@@ -60,6 +62,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string_view>
 #include <tuple>
@@ -223,18 +226,6 @@ inline RatchetState decode_ratchet_state(const RatchetStateBytes& b) noexcept {
     return s;
 }
 
-// A state a node takes from a peer or from its own store (join adoption,
-// store load): no level, kept or remembered, above kLevelNext and y2 zero, as
-// every state rs_step steps from genesis. A state that fails it is refused,
-// never stepped.
-inline bool ratchet_state_takeable(const RatchetState& s) noexcept {
-    for (std::uint8_t l : s.levels)
-        if (l > kLevelNext) return false;
-    for (std::uint8_t l : s.remembered)
-        if (l > kLevelNext) return false;
-    return s.y2.is_zero();
-}
-
 // ---------------------------------------------------------------------------
 // rs_step
 // ---------------------------------------------------------------------------
@@ -255,6 +246,36 @@ inline std::uint8_t window_level(const RatchetState& s) {
 // x is the last position of grid window k = floor(x / L).
 inline constexpr bool ratchet_window_end(const RatchetParams& p, std::uint64_t x) noexcept {
     return x % p.window == p.window - 1;
+}
+
+// Where a taken state stands: the position it is the state after, and what bounds its tallies there.
+struct StateAt {
+    RatchetParams rp{};
+    std::uint64_t r_max = 0;  // R_MAX: the receipts a carrier carries at most, its own beside them
+    std::uint64_t x = 0;
+};
+
+// The most work the tallies can hold after position at.x: at each position of its grid window up to it a carrier with
+// R_MAX carried receipts and its own, each with the greatest work a receipt can have. At K30 below 2^84: neither the
+// sums of a window nor the products of lock_in_reached come near 2^256, where mul_small saturates.
+inline RsWork most_tallied(const StateAt& at) {
+    return RsWork(at.x % at.rp.window + 1).mul_small(1 + at.r_max).mul_small(std::numeric_limits<std::uint64_t>::max());
+}
+
+// A state a node takes from a peer or from its own store (join adoption, store load), the state after position at.x.
+// Each line holds for every state rs_step steps from genesis, so no honest state fails one. A state that fails is
+// refused, never stepped.
+inline bool ratchet_state_takeable(const RatchetState& s, const StateAt& at) {
+    if (at.rp.window == 0) return false;  // it is not known where the state stands
+    for (std::uint8_t l : s.levels)
+        if (l > kLevelNext) return false;
+    for (std::uint8_t l : s.remembered)
+        if (l > kLevelNext) return false;
+    if (!s.y2.is_zero()) return false;
+    if (s.all < s.y1) return false;
+    if (most_tallied(at) < s.all) return false;
+    if (ratchet_window_end(at.rp, at.x) && !s.all.is_zero()) return false;  // y1 with it: at most all
+    return s.epoch_cur <= kBallotEpochMask;
 }
 
 // S_x from S_{x-1}. Precondition: ratchet_params_valid(p).

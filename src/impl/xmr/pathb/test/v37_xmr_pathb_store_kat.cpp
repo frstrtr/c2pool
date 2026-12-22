@@ -522,13 +522,15 @@ void faults() {
         check(reload(net, kv3, 64).r.fault == pb::StoreFault::Records, "(5) a broken parent link: Records");
     }
     // a stored S at q0 - 1 that is not takeable, a constructed S (no node takes one at join adoption or store load): a
-    // kept level above 1 alone, a remembered level above 1 alone, or y2 != 0 alone; the state is refused and the load
-    // fails at that position (the joiner path)
+    // kept level above 1 alone, a remembered level above 1 alone, y2 != 0 alone, y1 above all, more work than the positions
+    // of its window hold, or an epoch above the ballot's 15 bits; the state is refused and the load fails at that position
+    // (the joiner path)
     {
         MemoryKv kv0 = sn.kv;
         const Reloaded clean = reload(net, kv0, 64);
         const std::uint64_t x = clean.r.state ? clean.r.state->q0 - 1 : 0;
-        for (const char* what : {"a level above 1", "a remembered level above 1", "y2 != 0"}) {
+        for (const char* what : {"a level above 1", "a remembered level above 1", "y2 != 0", "y1 above all",
+                                 "more work than its window holds", "an epoch above 15 bits"}) {
             MemoryKv kv = sn.kv;
             pb::CarrierRecord c = *pb::decode_pcarrier(kv.data[pb::store_keys::pcarrier(0, x)]);
             pb::RatchetState s = pb::decode_ratchet_state(*c.state);
@@ -537,8 +539,14 @@ void faults() {
                 s.levels.back() = pb::kLevelNextButOne;
             else if (std::string(what) == "a remembered level above 1")
                 s.remembered.back() = pb::kLevelNextButOne;
-            else
+            else if (std::string(what) == "y2 != 0")
                 s.y2 = s.all;
+            else if (std::string(what) == "y1 above all")
+                s.y1 = s.all + pb::RsWork(1);
+            else if (std::string(what) == "more work than its window holds")
+                s.all = pb::most_tallied(pb::StateAt{sn.n.RP, sn.n.P.r_max, x}) + pb::RsWork(1);
+            else
+                s.epoch_cur = static_cast<std::uint16_t>(pb::kBallotEpochMask + 1);
             c.state = pb::encode_ratchet_state(s);
             kv.data[pb::store_keys::pcarrier(0, x)] = pb::encode_pcarrier(c);
             const Reloaded r = reload(net, kv, 64);
