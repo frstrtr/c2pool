@@ -2601,10 +2601,27 @@ public:
         AttemptReport report;
         std::string turn = {};  // a turn of a comparison: its server's address (empty: a whole attempt)
     };
-    std::optional<Attempted> attempt_next() {
+    // The comparison begins with the first pair of a node that has no chain, where its servers are named; true: it goes on.
+    bool begin() {
         if (!servers_.begun() && a() == nullptr && servers_.told() && queue_.size() != 0)
             servers_.begin(join_first_requests(in_));
-        if (waits()) return next_turn();
+        return waits();
+    }
+    // How long the caller waits before its next attempt_next, in a comparison: nothing while a server can be asked now;
+    // else to the end of the first pause (a server whose attempt ended unserved is not asked within the abandon timeout).
+    // attempt_next itself asks a pausing server only where no other can be asked.
+    std::uint64_t pause_ms() const {
+        const std::uint64_t now = now_ms();
+        std::optional<std::uint64_t> next;
+        for (const auto& [addr, s] : servers_.all()) {
+            if (!holds(s) || !askable(s)) continue;
+            const std::uint64_t left = s.not_before_ms > now ? s.not_before_ms - now : 0;
+            if (!next || left < *next) next = left;
+        }
+        return next.value_or(0);
+    }
+    std::optional<Attempted> attempt_next() {
+        if (begin()) return next_turn();
         for (;;) {
             // The first attempt with a pair queued that finds the own chain on the old side of a passed vote fixes turns_:
             // the servers that have a pair at that moment, a waiting one too, each for one first turn. Nobody adds to them,
@@ -2770,12 +2787,27 @@ private:
         return rep;
     }
     // Does this server hold the node: it is in S, has no verdict and has time left; and it is away (its clock runs), or a
-    // pair of it can be asked. A pair that sleeps until its server offers another tip gets no verdict in this comparison.
+    // pair of it can still get a verdict in this comparison (alive).
     bool holds(const JoinServers::Server& s) const {
         if (!JoinServers::open(s, timeout_, now_ms())) return false;
         if (s.away) return true;
         for (const AttemptQueue::Pair& p : queue_.pairs())
-            if (s.links.count(p.server) != 0 && !p.waits_offer) return true;
+            if (s.links.count(p.server) != 0 && alive(p)) return true;
+        return false;
+    }
+    // A pair that sleeps until its server offers another tip gets none. Nor does one whose attempt ended on a Monero block
+    // nobody brought, once the node's Monero view is level: until then that block is the node's own lack.
+    bool alive(const AttemptQueue::Pair& p) const { return !p.waits_offer && (asks(p) || !level()); }
+    // The pair can be asked: it does not sleep, and waits for no Monero input (release_waits), or for a block held by now.
+    bool asks(const AttemptQueue::Pair& p) const {
+        if (p.waits_offer) return false;
+        if (!p.waits_on) return true;
+        return p.waits_cause == Missing::MoneroBlock && in_.resolve_pr
+               && in_.resolve_pr(*p.waits_on).status == PrInfo::Status::Held;
+    }
+    bool askable(const JoinServers::Server& s) const {
+        for (const AttemptQueue::Pair& p : queue_.pairs())
+            if (s.links.count(p.server) != 0 && asks(p)) return true;
         return false;
     }
     std::size_t open_servers() const {
@@ -2788,17 +2820,19 @@ private:
     }
     bool beats_own() const { return candidate_replaces(best_->work, best_->tip, *a()->bound_work(), a()->tip()); }
 
-    // The next turn, in the order of offer: every headers' turn before the first bodies' turn. A server whose attempt
-    // ended unserved is passed over for the abandon timeout, the others are not.
+    // The next turn, in the order of offer: every headers' turn before the first bodies' turn. A server in its pause is
+    // passed over while another can be asked.
     std::optional<Turn> pick_turn() const {
         const std::uint64_t now = now_ms();
-        for (const bool bodies : {false, true})
-            for (const AttemptQueue::Pair& p : queue_.pairs()) {
-                const JoinServers::Server* s = servers_.of(p.server);
-                if (s == nullptr || p.waits_offer || !JoinServers::open(*s, timeout_, now) || now < s->not_before_ms) continue;
-                const auto l = lists_.find(servers_.addr_of(p.server));
-                if ((l != lists_.end() && l->second.bodies_due) == bodies) return Turn{p, bodies};
-            }
+        for (const bool pausing : {false, true})
+            for (const bool bodies : {false, true})
+                for (const AttemptQueue::Pair& p : queue_.pairs()) {
+                    const JoinServers::Server* s = servers_.of(p.server);
+                    if (s == nullptr || !asks(p) || !JoinServers::open(*s, timeout_, now)) continue;
+                    if ((now < s->not_before_ms) != pausing) continue;
+                    const auto l = lists_.find(servers_.addr_of(p.server));
+                    if ((l != lists_.end() && l->second.bodies_due) == bodies) return Turn{p, bodies};
+                }
         return std::nullopt;
     }
     // Turns until one ends an attempt or completes it; nullopt: no server can be asked now.
@@ -2938,12 +2972,14 @@ private:
                 lists_.erase(t.turn);  // the server moves on meanwhile: its headers again, from its tip of then
                 q.young = q.young || rep.force_young;
                 q.waits_offer = rep.side_unserved;
+                q.waits_on = rep.unresolved_pr;  // asked again once that input is held (asks)
+                q.waits_cause = rep.unresolved_cause;
                 queue_.update(q);
                 if (rep.missing == Missing::Hold) {  // the old side of a passed vote: a verdict
                     s.done = true;
                     if (!vote_end_ || rep.vote_h > vote_end_->h) vote_end_ = VoteEnd{rep.vote_at, rep.vote_h};
-                } else if (!rep.clock_spent) {
-                    pause(s, !rep.unresolved_pr || level());
+                } else if (!rep.clock_spent && !rep.unresolved_pr) {
+                    pause(s, true);
                 }
                 break;
             case AttemptEnd::NodeInternal:
@@ -2967,7 +3003,7 @@ private:
     }
     bool level() const { return !in_.monero_level || in_.monero_level(); }
     // The pause after an end that brought no verdict. It is on the server's clock, so that replies without content end;
-    // not where the node's own Monero view was the lack.
+    // not an end inside the node while its Monero view is not level.
     void pause(JoinServers::Server& s, bool charge) {
         s.not_before_ms = now_ms() + timeout_ * 1000;
         if (charge) s.clock.spent_ms += timeout_ * 1000;

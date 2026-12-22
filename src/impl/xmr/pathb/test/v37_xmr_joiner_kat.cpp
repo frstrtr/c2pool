@@ -4465,9 +4465,14 @@ struct Comparing {
         j.server_up(s.id, addr(s.id), listed, true);
         j.offer(s.best_id(), s);
     }
-    // Steps until the comparison is over (true) or the time passes `until_ms`: a second goes by where nobody is asked.
+    // Steps until the comparison is over (true) or the time passes `until_ms`: the pauses are kept, a second goes by where
+    // nobody is asked.
     bool run(std::uint64_t until_ms) {
         while (je.ms <= until_ms && ends.size() < 1000) {
+            if (j.pause_ms() != 0) {
+                je.ms += 1000;
+                continue;
+            }
             std::optional<pb::Joiner::Attempted> t = j.attempt_next();
             const bool ran = t.has_value();
             if (t) {
@@ -4747,7 +4752,8 @@ void compare() {
         check(over && t.body_requests == 0 && c.j.adopted() != nullptr && c.j.adopted()->tip() == at_pos(*H, 3 * k - 1),
               "compare: a server that shows the best chain further on is released, no body asked" + c.str());
     }
-    // a Monero block the node's own view does not have yet: the server holds while that view is not level, off its clock
+    // a Monero block the node's own view does not have yet: the server holds while that view is not level, off its clock,
+    // and is asked again when the block is held; at a level view a block nobody brings releases it
     {
         Comparing c(net);
         KatServer f(*F, 531), h(*H, 532);
@@ -4761,13 +4767,24 @@ void compare() {
         const bool early = c.run(past);
         const pb::JoinServers::Server* s = c.j.servers().of(532);
         check(!early && c.j.waits() && c.count(531, pb::AttemptEnd::Completed) == 1
-                      && c.count(532, pb::AttemptEnd::NotServed) > kFirst && s != nullptr && s->clock.spent_ms == 0,
+                      && c.count(532, pb::AttemptEnd::NotServed) == 1 && s != nullptr && s->clock.spent_ms == 0,
               "compare: an end on a block the node's own view lacks releases nobody while that view is not level" + c.str());
         c.je.level = true;
         c.je.hidden.clear();
         c.je.unservable.clear();
         const bool over = c.run(past + kLong);
         check(over && c.took(*H), "compare: the view is level: that server is asked again and wins" + c.str());
+    }
+    {
+        Comparing c(net);
+        KatServer f(*F, 533), m(*H, 534);
+        const pb::Hash32 pr = H->bodies.get(H->store.best_tip())->own.blob.prev_id;
+        c.je.hidden.insert(pr);
+        c.je.unservable.insert(pr);
+        c.up(f);
+        c.up(m);
+        const bool over = c.run(kLong);
+        check(over && c.je.ms == 0 && c.took(*F), "compare: at a level view a block that nobody brings holds nobody" + c.str());
     }
     // a chain of the node's own that rose meanwhile: rule (4) decides on its bound work, never on an empty one
     for (const bool heavier : {true, false}) {
@@ -4802,6 +4819,56 @@ void compare() {
     }
 }
 
+// comparevote: the comparison across a passed vote (ratchet's: window 1,000, GRACE 500, activation at 1,499), the chains
+// young and a body batch longer than that position. The old side's chain, offered first, is a carrier longer: it counts more
+// on its headers, and its attempt ends at the activation position with nothing fetched wrong. That end is its verdict: it is
+// not asked again, and the chain with the voted rules is taken.
+void comparevote() {
+    JoinNet net(900);
+    const pb::RatchetParams rp{1000, 500, 26000};
+    const pb::Hash32 r1 = seq32(0xA1);
+    pb::EpochTable T = kat_table(net);
+    T.compiled.push_back(pb::CompiledEpoch{1, r1, std::nullopt});
+    T.attempts.push_back(pb::Deployment{1, r1, pb::kKindVote, 0, 26000, 0});
+    const std::uint64_t h_act = pb::window_h_act(rp, 0);
+    ChainShape old_side, new_side;
+    old_side.nonce0 = 840000;
+    old_side.tweak = [](pb::ReceiptBodyV3& r, std::uint64_t) { r.side.ballot = pb::make_ballot(1, false); };
+    new_side.nonce0 = 850000;
+    new_side.tweak = [h_act](pb::ReceiptBodyV3& r, std::uint64_t x) {
+        r.side.ballot = pb::make_ballot(1, false);
+        if (x >= h_act) r.side.rules_epoch = 1;
+    };
+    KatNode o(net, kJ0, rp), a(net, kJ0, rp, T);
+    grow(o, h_act + kBatch + 1, old_side);
+    grow(a, h_act + kBatch, new_side);
+    check(o.ar.rows().empty() && a.ar.rows().size() == 1 && a.ar.rows()[0].h_act == h_act,
+          "comparevote: setup (one chain went past " + std::to_string(h_act) + " with the old rules, one with the new)");
+    Comparing c(net);
+    c.je.in.rp = rp;
+    c.je.in.T = T;
+    KatServer so(o, 561), sa(a, 562);
+    c.up(so);
+    c.up(sa);
+    const bool over = c.run(kLong);
+    check(over && c.je.ms == 0 && c.count(561, pb::AttemptEnd::NotServed) == 1 && c.ends.size() == 2 && c.took(a)
+                  && c.j.last_switch().uncompared == 0,
+          "comparevote: the end at a passed vote's hold is that server's verdict: asked once, the other chain is taken" +
+                  c.str());
+    // the old side alone: no chain is taken, and the caller learns where that chain stood
+    Comparing d(net);
+    d.je.in.rp = rp;
+    d.je.in.T = T;
+    KatServer s1(o, 563);
+    d.up(s1);
+    std::optional<pb::Joiner::Attempted> t = d.j.attempt_next();
+    if (t) (void)d.j.apply(std::move(*t));
+    const std::optional<pb::Joiner::VoteEnd> v = d.j.take_vote_end();
+    check(!d.j.waits() && !d.j.hand_over() && d.j.a() == nullptr && v && v->at == h_act && v->h == h_pos(o.store.tip_pos())
+                  && !d.j.take_vote_end(),
+          "comparevote: with that server alone the comparison ends with no chain, its end at the vote handed on once");
+}
+
 int main(int argc, char** argv) {
     return run_sections("v37_xmr_joiner_kat",
                         {
@@ -4834,6 +4901,7 @@ int main(int argc, char** argv) {
                                 {"turns", turns, 2},             // an estimate: two young chains, some twelve turns
                                 {"spanverdict", spanverdict, 90},  // an estimate: 6,804 positions grown, three header lists
                                 {"compare", compare, 8},         // an estimate: some sixteen young chains, forty attempts
+                                {"comparevote", comparevote, 40},  // an estimate: 3,033 positions grown, three replays
                         },
                         argc, argv);
 }
