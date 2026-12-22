@@ -2899,6 +2899,12 @@ int main(int argc, char* argv[])
                 return uint256::ZERO;
             }
 
+            // Into LevelDB like a received share, before any peer has it: a restart
+            // then reloads our own shares too.
+            if (!share_hash.IsNull() && !p2p_node_raw->persist_local_share(share_hash))
+                LOG_WARNING << "[BTC-CREATE-SHARE] share " << share_hash.GetHex().substr(0, 16)
+                            << " not stored (no LevelDB): only peers can give it back after a restart";
+
             // Lock release order: drop the unique_lock BEFORE calling
             // broadcast_share / notify_local_share — those acquire their
             // own locks (or post to io_context) and we don't want to hold

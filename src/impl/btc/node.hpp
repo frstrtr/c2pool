@@ -623,6 +623,11 @@ public:
 
     /// Broadcast a locally-generated (or newly-received) share to all peers.
     void broadcast_share(const uint256& share_hash);
+    // LevelDB: the row of a share, and a locally created share stored like a
+    // received one (caller holds the tracker lock). False: not stored.
+    static c2pool::storage::SharechainStorage::ShareBatchEntry share_db_entry(ShareType& share,
+                                                                               const chain::RawShare* raw);
+    bool persist_local_share(const uint256& hash);
 
     // Broadcast lock-discipline instrumentation (mirrors the ltc SSOT). A
     // share minted while the caller holds m_tracker_mutex EXCLUSIVELY on this
