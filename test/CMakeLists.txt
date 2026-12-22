@@ -1163,6 +1163,7 @@ if (BUILD_TESTING AND GTest_FOUND)
     add_executable(test_dash_mn_state test_dash_mn_state.cpp
                    test_dash_mn_diff_store.cpp
                    test_dash_pose_oracle_feeder.cpp
+                   test_dash_mn_replay_store.cpp
                    test_dash_replay_fold.cpp
                    test_dash_replay_run.cpp
                    test_dash_replay_quorum_seam.cpp
