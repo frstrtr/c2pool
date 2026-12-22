@@ -13496,8 +13496,8 @@ struct OwnWait {
 //   frame     a peer's carrier frame under the id of a pending own share, with another carried list, waits for that
 //             Monero parent: it is the peer's (the deferred store with the cap), and when the bin of the own share, carried
 //             meanwhile, closes, no end is said for it;
-//   pending   an own receipt that no other node has is pending until its bin closes on the chain of B's carriers: its end
-//             is named then, not earlier;
+//   pending   an own receipt that no other node has, for what A sends is lost all the time, is pending until its bin closes
+//             on the chain of B's carriers: its end is named then, not earlier;
 //   turn      three own receipts and three of B's wait for one Monero parent: run again, one of each in turn;
 //   asked     two ready peers: the second run that still waits asks the other one, the third asks nobody.
 void ownwait() {
@@ -13682,10 +13682,12 @@ void ownwait() {
         }
         const pb::Hash32 id = OwnWait::id_of(*j, 1060);
         pb::PathbRelayNode& ra = *r.a.relay;
-        r.w.edit = [](FakeWire::Msg& m) { m.f.clear(); };
+        // A gives the receipt again at each of B's carriers that shows it missing: those frames are lost too
+        r.w.edit = [from = r.a.node](FakeWire::Msg& m) {
+            if (m.from == from) m.f.clear();
+        };
         bool ok = ra.own_share(*j, 1060, zero, 15).action == pb::NodeAction::Pending;
         r.w.run();
-        r.w.edit = nullptr;
         const std::uint64_t end = j->h + r.na().config().p.open_bins;
         std::vector<pb::PathbNode::OwnEnd> ends;
         std::size_t early = 0;
