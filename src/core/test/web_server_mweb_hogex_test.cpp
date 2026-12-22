@@ -1097,6 +1097,55 @@ TEST(FoundBlockSubmitScope, AShareThatIsNotTheBlockIsNotNamed)
     EXPECT_EQ(seen.ctx.miner, core::script_to_address(kScopePayout, true, true));
 }
 
+// A job handed out before a work hold (core/share_gate.hpp), solved during it:
+// the mint makes no share of it, its block is submitted all the same, and what
+// its record is made from is what it is without a hold.
+TEST(FoundBlockSubmitScope, ABlockOnAHeldJobIsSubmittedWithoutAShare)
+{
+    core::FoundBlockSubmitContext ctx[2];
+    nlohmann::json tmpl[2];
+    for (const bool held : {false, true}) {
+        SCOPED_TRACE(held ? "held" : "no hold");
+        Fixture f;
+        f.node.work_data = {{"previousblockhash", kPrev}, {"version", kVersion}, {"height", 100},
+                            {"bits", kBits}, {"curtime", 1600000000}, {"coinbasevalue", 5000000000LL},
+                            {"transactions", nlohmann::json::array()},
+                            {"rules", nlohmann::json::array({"csv", "!segwit", "taproot"})}};
+        f.mi.refresh_work();
+        const Job j = scoped_job();
+        int mint_asked = 0;
+        f.mi.set_create_share_fn([&mint_asked](const MiningInterface::ShareCreationParams&) {
+            ++mint_asked;
+            return uint256();
+        });
+        if (held)
+            f.mi.set_work_hold("p2pool is downloading shares");
+        ScopeSeen seen;
+        // The record's last resort for the height and the subsidy (main_ltc.cpp).
+        f.mi.set_on_block_submitted([&, fired = 0](const std::string&, int) mutable {
+            seen.fired = ++fired;
+            const auto* c = MiningInterface::found_block_submit_context();
+            seen.had_ctx = c != nullptr;
+            if (c) seen.ctx = *c;
+            tmpl[held] = f.mi.cached_work_template();
+        });
+        submit(f, j);
+        EXPECT_EQ(mint_asked, 1);
+        EXPECT_EQ(f.node.submit_calls, 1);
+        ASSERT_EQ(seen.fired, 1);
+        ASSERT_TRUE(seen.had_ctx);
+        EXPECT_TRUE(seen.ctx.share_hash.empty());
+        ctx[held] = seen.ctx;
+    }
+    EXPECT_EQ(ctx[1].height, 3211872u);
+    EXPECT_EQ(ctx[1].height, ctx[0].height);
+    EXPECT_EQ(ctx[1].subsidy, kScopeSubsidy);
+    EXPECT_EQ(ctx[1].subsidy, ctx[0].subsidy);
+    ASSERT_TRUE(tmpl[1].contains("height") && tmpl[1].contains("coinbasevalue")) << tmpl[1].dump();
+    EXPECT_EQ(tmpl[1]["height"], tmpl[0]["height"]);
+    EXPECT_EQ(tmpl[1]["coinbasevalue"], tmpl[0]["coinbasevalue"]);
+}
+
 TEST(FoundBlockSubmitScope, NoShareMintedNamesTheLoginAndNoShare)
 {
     Fixture f;   // no create_share_fn: no share, no payout script kept

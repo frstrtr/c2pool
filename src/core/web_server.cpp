@@ -2755,7 +2755,24 @@ double MiningInterface::get_mweb_hold_seconds() const
     return total_ms / 1000.0;
 }
 
+void MiningInterface::refuse_held_work() const
+{
+    if (const std::string why = m_work_hold.reason(); !why.empty())
+        throw jsonrpccxx::JsonRpcException(-1, why);
+}
+
+std::string MiningInterface::authorize_refusal(const std::string& username) const
+{
+    std::string why = m_work_hold.reason();
+    return why.empty() ? core::stratum::IWorkSource::authorize_refusal(username) : why;
+}
+
 nlohmann::json MiningInterface::get_current_work_template() const
+{
+    return m_work_hold.held() ? nlohmann::json::object() : cached_work_template();
+}
+
+nlohmann::json MiningInterface::cached_work_template() const
 {
     std::lock_guard<std::mutex> lock(m_work_mutex);
     return m_work_valid ? m_cached_template : nlohmann::json{};
@@ -2831,6 +2848,7 @@ MiningInterface::WorkSnapshot MiningInterface::get_work_snapshot() const
 nlohmann::json MiningInterface::getwork(const std::string& request_id)
 {
     LOG_INFO << "getwork request received";
+    refuse_held_work();
     
     // Get current difficulty from the c2pool node
     double current_difficulty = 1.0; // Default fallback
@@ -3017,6 +3035,7 @@ nlohmann::json MiningInterface::getblocktemplate(const nlohmann::json& params, c
             throw jsonrpccxx::JsonRpcException(-1, "no merged chain " + *chain + " on this node");
         return j;
     }
+    refuse_held_work();
 
     // Return live template if available. A degraded template (MWEB-active,
     // no MWEB state yet) is never handed out: an external GBT miner would
@@ -5840,7 +5859,7 @@ void MiningInterface::record_merged_found_block(const std::string& symbol, int h
     if (ctx) {
         std::optional<uint64_t> parent_height = ctx->parent_height;
         if (!parent_height && !ctx->parent_prev_hash.empty()) {
-            auto tmpl = get_current_work_template();
+            auto tmpl = cached_work_template();
             if (tmpl.is_object() && tmpl.contains("previousblockhash") && tmpl.contains("height")
                 && tmpl["previousblockhash"].is_string()
                 && tmpl["previousblockhash"].get<std::string>() == ctx->parent_prev_hash
