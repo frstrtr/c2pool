@@ -1249,6 +1249,12 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     io.monero_oldest_row = oldest_row;
     io.tx_source = [&cur_cands]() { return cur_cands; };
     io.monero_synced = [nn]() { return nn->index().sync_state().synced; };
+    io.monero_tip_time = [nn]() -> std::optional<std::uint64_t> {
+        const auto t = nn->index().tip();
+        if (!t) return std::nullopt;
+        return t->timestamp;
+    };
+    io.unix_now = unix_now_s;
     io.launch_sign = [&sign]() { return sign.sign(); };
     io.sign_chain = [&sign]() { return sign.held(); };
 

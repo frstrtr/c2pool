@@ -14,7 +14,9 @@
 //   launch_order is that decision, the one place it is made: it reads no flag,
 //   file, clock or chain itself. A pool with a raw identity (test networks)
 //   names its starting height only: there the order has no first and no last
-//   depth, and every other condition holds.
+//   depth, and the age of the newest Monero block says nothing; every other
+//   condition holds. launch_tip_recent is that age's rule, with its derivation:
+//   the launch order alone reads it.
 //
 //   LaunchSignFile is the launch sign: a small file of fixed size beside the
 //   store directory, one per network and pool id. It says whether this node
@@ -41,6 +43,7 @@
 #include <utility>
 
 #include "core/durable_file.hpp"
+#include "impl/xmr/native/consensus/xmr_timestamp.hpp"  // CRYPTONOTE_BLOCK_FUTURE_TIME_LIMIT
 #include "impl/xmr/pathb/pathb_pool_identity.hpp"
 
 namespace c2pool::xmr::pathb {
@@ -57,6 +60,23 @@ constexpr std::uint64_t starting_block_depth(std::uint64_t tip, std::uint64_t he
     return tip >= height ? tip - height : 0;
 }
 
+// Is the newest Monero block of a synced view recent enough to be the network's? `tip_time`: its own timestamp; `now`: the
+// node's clock, both in Unix seconds. "Synced" says only that the view is level with the Monero peers it is connected to;
+// peers that are themselves behind the network do not say so, and the block's timestamp does.
+//   The limit is Monero's own: CRYPTONOTE_BLOCK_FUTURE_TIME_LIMIT, 2 h, the distance that Monero allows between a block's
+// timestamp and an honest clock; Monero reads it toward the future, this reads it toward the past. The newest block of the
+// network is not further back than that, by Monero's own rules:
+//   - a timestamp does not lie below the median of the last 60 timestamps (BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW). At one block
+//     in 120 s (DIFFICULTY_TARGET_V2) that median is about 30 blocks back: one hour;
+//   - so a block stamped at that lower end has one hour left until the next one comes, a block stamped rightly two hours.
+//     One hour is 30 targets: no block comes in that time with a chance of e^-30.
+// A clock that is wrong by some minutes takes or gives as many of those minutes. A block ahead of the clock is recent.
+//   What is left: a view that stands at the launch day is taken for the network's for 2 h after its newest block, and for
+// 4 h at worst, when that block's timestamp lies 2 h ahead, the most that a node accepts.
+constexpr bool launch_tip_recent(std::uint64_t tip_time, std::uint64_t now) noexcept {
+    return now <= tip_time || now - tip_time <= ::c2pool::xmr::native::CRYPTONOTE_BLOCK_FUTURE_TIME_LIMIT;
+}
+
 // What the node's own directory says about a chain of this pool it held before.
 enum class LaunchSign : std::uint8_t {
     None,        // nothing: no sign, or the sign says "not yet"
@@ -69,7 +89,8 @@ struct LaunchInputs {
     bool given = false;           // the owner's order
     bool first_position = false;  // the node's best tip is the first position
     LaunchSign sign = LaunchSign::None;
-    bool synced = false;   // the node's Monero view is synced
+    bool synced = false;     // the node's Monero view is synced
+    bool tip_recent = true;  // the newest block of that view is recent by the node's clock (launch_tip_recent)
     bool derived = false;  // the pool's identity is derived from the starting block (else: raw)
     // derived: the starting block's depth; none: no Monero tip, or the starting block is not on the node's Monero chain
     std::optional<std::uint64_t> depth;
@@ -85,6 +106,7 @@ enum class LaunchReason : std::uint8_t {
     SignUnreadable,
     StoreSetAside,
     NotSynced,
+    TipOld,
     BlockNotHeld,
     TooEarly,
     TooLate,
@@ -99,6 +121,7 @@ inline LaunchReason launch_order(const LaunchInputs& in) noexcept {
     if (in.sign == LaunchSign::SetAside) return LaunchReason::StoreSetAside;
     if (!in.synced) return LaunchReason::NotSynced;
     if (in.derived) {
+        if (!in.tip_recent) return LaunchReason::TipOld;  // synced with peers that are behind themselves
         if (!in.depth) return LaunchReason::BlockNotHeld;
         if (*in.depth < kLaunchDepthFirst) return LaunchReason::TooEarly;
         if (*in.depth > kLaunchDepthLast) return LaunchReason::TooLate;
@@ -108,13 +131,15 @@ inline LaunchReason launch_order(const LaunchInputs& in) noexcept {
 }
 
 // Can an order that does not count for this reason count again while the node runs on at the first position? The reasons
-// that pass by themselves: the Monero view syncs, the starting block gets deeper, the peer that names a chain leaves (or
-// its chain arrives). The others do not: the launch day is over, the starting block left the node's Monero chain, and
-// what the start fixed (the flag, the sign, a store set aside) or what is true above the first position only.
+// that pass by themselves: the Monero view syncs, a newer Monero block comes, the starting block gets deeper, the peer that
+// names a chain leaves (or its chain arrives). The others do not: the launch day is over, the starting block left the
+// node's Monero chain, and what the start fixed (the flag, the sign, a store set aside) or what is true above the first
+// position only.
 constexpr bool launch_can_count_again(LaunchReason r) noexcept {
     switch (r) {
         case LaunchReason::Counts:
         case LaunchReason::NotSynced:
+        case LaunchReason::TipOld:
         case LaunchReason::TooEarly:
         case LaunchReason::PeerTip: return true;
         case LaunchReason::NotGiven:
@@ -148,6 +173,11 @@ inline std::string launch_reason_text(LaunchReason r) {
         case LaunchReason::StoreSetAside:
             return "the launch order does not count: a store of this pool was set aside here";
         case LaunchReason::NotSynced: return "the launch order waits: the Monero view is not synced";
+        case LaunchReason::TipOld:
+            return "the launch order waits: the newest Monero block this node holds is more than " +
+                   std::to_string(::c2pool::xmr::native::CRYPTONOTE_BLOCK_FUTURE_TIME_LIMIT) +
+                   " s old by this node's clock: the monerod it connects to may itself be behind the network, or the clock "
+                   "is wrong";
         case LaunchReason::BlockNotHeld:
             return "the launch order does not count: the starting block is not on this node's Monero chain";
         case LaunchReason::TooEarly:

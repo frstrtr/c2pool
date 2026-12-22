@@ -192,8 +192,11 @@ struct PathbNodeIo {
     // the asks `peer` may take now: the relay's asked record of this node's own asks (unset: no bound)
     std::function<std::size_t(std::uint64_t peer)> ask_room;
     // the launch order's inputs (read at every template at the first position): the Monero view synced (unset: synced);
+    // the timestamp of its newest block and the node's clock, Unix seconds (one of them unset: the age is not judged);
     // what the node's own directory says of a chain it held before (unset: nothing)
     std::function<bool()> monero_synced;
+    std::function<std::optional<std::uint64_t>()> monero_tip_time;
+    std::function<std::uint64_t()> unix_now;
     std::function<LaunchSign()> launch_sign;
     // writes into the node's own directory that it holds a chain of this pool (the launch sign), durable when it returns
     // true: called when the store holds a carrier above the first position, before a frame of that chain leaves the
@@ -1538,6 +1541,7 @@ public:
         if (!in.given || !in.first_position) return launch_order(in);
         in.sign = io_.launch_sign ? io_.launch_sign() : LaunchSign::None;
         in.synced = !io_.monero_synced || io_.monero_synced();
+        in.tip_recent = monero_tip_recent();
         in.derived = cfg_.identity.form == GenesisForm::Derived;
         if (in.derived) in.depth = starting_depth();
         in.peer_tip = hello_unheld();
@@ -4096,6 +4100,12 @@ private:
     }
     // The template gate's state: not caught up (K_NCU).
     bool gate_applies() const noexcept { return not_caught_up_; }
+    // The age of the newest Monero block, for the launch order alone. No tip: its own reason says so.
+    bool monero_tip_recent() const {
+        if (!io_.monero_tip_time || !io_.unix_now) return true;
+        const std::optional<std::uint64_t> t = io_.monero_tip_time();
+        return !t || launch_tip_recent(*t, io_.unix_now());
+    }
     // The depth of the pool's starting block on the node's Monero chain now; none: no tip, or that chain holds another
     // block at its height, or none. A block below the oldest row held is one whose row was trimmed: its depth is known by
     // its height alone, and it is given only past the launch day. So the arithmetic can end a launch order and never makes

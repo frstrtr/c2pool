@@ -517,7 +517,10 @@ starting block is 60, 61 or 62 blocks deep. The node's own Monero chain must
 be synced, and no connected peer may name a chain of this pool. Synced means
 level with the Monero peers the node is connected to: the monerod you connect to
 must itself be synced. A launch node whose only peers are still syncing takes
-their height for the network's and can count the launch day long after it. The node
+their height for the network's. The order does not count while the newest Monero
+block the node holds is more than two hours old by the node's clock, so such a
+node can still count the launch day up to two hours after it, four at worst.
+Keep the node's clock right. The node
 checks all of this again for every template. Once its first carrier is in its
 store, the flag gives no work any more; you can leave it or take it out. One
 difference stays until the launch day is over: a node with the flag stops when
@@ -526,7 +529,8 @@ it cannot write the launch sign (below), a node without it goes on.
 If the order stops counting before the first carrier is made, the node takes
 its jobs back, and one `launch:` log line names the reason:
 
-- It waits: the Monero view is not synced, a peer names a chain of this pool,
+- It waits: the Monero view is not synced, the newest Monero block is more than
+  two hours old by the node's clock, a peer names a chain of this pool,
   or the starting block is less than 60 blocks deep. The miners stay
   connected. A share on an old job is answered `Stale share`; a Monero block
   found on one still goes out. New work comes when the order counts again or

@@ -41,11 +41,14 @@
 //          only; a pool one day old starts on the row and asks nobody.
 //   O9     whose miners' port opens later: each of these whose row was gone at
 //          its first look; not those whose row was held.
-//   L1     what "synced" means to the launch order: level with the connected
-//          Monero peers. A node whose only peer is itself still syncing at the
-//          launch day counts the order, however far the network is; one more
-//          peer at the network's tip and it does not. Pinned as it is: the
-//          guide says that the monerod a node connects to must be synced.
+//   L1-L3  what "synced" is to the launch order: level with the connected
+//          Monero peers, and the newest block no older than Monero's own clock
+//          tolerance. Beside a peer that is itself still syncing at the launch
+//          day the order counts for the two hours after that day's block and
+//          no longer, so not at the network's time (L1); with one more peer at
+//          the network's tip the view is not synced (L2); when the walk is done
+//          the day is over (L3). The guide says what is left: the monerod a node
+//          connects to must be synced.
 //
 // Network-free, RandomX-free. Nonzero exit on any failure.
 // ===========================================================================
@@ -492,12 +495,15 @@ bool refused_with(const StartRun& r, const std::string& text) {
     return r.out.result.refused == pb::StartupStep::GenesisChain && r.out.result.why.find(text) != std::string::npos;
 }
 
-// What the launch order says of a launch node at the first position over this index, whose pool began at `height`.
-pb::LaunchReason launch_at(const Index& ix, std::uint64_t height) {
+// What the launch order says at the time `now` of a launch node at the first position over this index, whose pool began at
+// `height`.
+pb::LaunchReason launch_at(const Index& ix, std::uint64_t height, std::uint64_t now) {
+    const auto tip = ix.idx->tip();
     pb::LaunchInputs in;
     in.given = in.first_position = in.derived = true;
     in.synced = synced(ix);
-    in.depth = pb::starting_block_depth(ix.tip(), height);
+    in.tip_recent = tip && pb::launch_tip_recent(tip->timestamp, now);
+    in.depth = pb::starting_block_depth(tip ? tip->height : 0, height);
     return pb::launch_order(in);
 }
 
@@ -617,25 +623,34 @@ int main() {
     std::printf("-- L: what \"synced\" means to the launch order --\n");
     {
         constexpr std::uint64_t H = pb::kGenesisMinDepth;
-        Index ix(c, H + pb::kLaunchDepthFirst, 2048, 1024, WINDOW);
+        constexpr std::uint64_t DAY = H + pb::kLaunchDepthFirst;         // the peer's tip: the launch day
+        constexpr std::uint64_t DAY_TIME = GENESIS_TS + 120 * DAY;       // that block's timestamp (Chain)
+        constexpr std::uint64_t NOW = GENESIS_TS + 120 * GAP;            // the network's time: its tip is at GAP
+        constexpr std::uint64_t LIMIT = nat::CRYPTONOTE_BLOCK_FUTURE_TIME_LIMIT;
+        Index ix(c, DAY, 2048, 1024, WINDOW);
         Consumer k((tmp / "launch_rows").string());
         k.bind(ix);
         peer_sync(ix);
         walk_up(ix, k);
-        const bool counts = synced(ix) && launch_at(ix, H) == pb::LaunchReason::Counts;
+        const bool level = synced(ix) && ix.tip() == DAY;
+        const bool counts = launch_at(ix, H, DAY_TIME) == pb::LaunchReason::Counts &&
+                            launch_at(ix, H, DAY_TIME + LIMIT) == pb::LaunchReason::Counts;
+        const bool ends = launch_at(ix, H, DAY_TIME + LIMIT + 1) == pb::LaunchReason::TipOld &&
+                          launch_at(ix, H, NOW) == pb::LaunchReason::TipOld;
+        check("L1 beside a Monero peer that is itself still syncing at the launch day the order counts for two hours after "
+              "that day's block, and no longer",
+              level && counts && ends,
+              "level=" + std::to_string(level) + " counts=" + std::to_string(counts) + " ends=" + std::to_string(ends));
         nat::PeerRef p; p.peer_id = 8; p.addr = "127.0.0.1:2";
         nat::PeerSyncData d; d.current_height = GAP + 1; d.top_id = c.ids[GAP]; d.top_version = 0;
         ix.idx->on_peer_sync_data(p, d);
-        const bool waits = !synced(ix) && launch_at(ix, H) == pb::LaunchReason::NotSynced;
+        check("L2 with one more peer at the network's tip the view is not synced and the order waits",
+              !synced(ix) && launch_at(ix, H, DAY_TIME) == pb::LaunchReason::NotSynced);
         ix.net_tip = GAP;
         peer_sync(ix);
         walk_up(ix, k);
-        const bool late = synced(ix) && launch_at(ix, H) == pb::LaunchReason::TooLate;
-        check("L1 synced is level with the connected Monero peers: the order counts beside one still syncing at the launch "
-              "day, not once a peer at the network's tip is there, and is too late when the walk is done",
-              counts && waits && late,
-              "counts=" + std::to_string(counts) + " waits=" + std::to_string(waits) + " late=" + std::to_string(late) +
-                  " tip=" + std::to_string(ix.tip()));
+        check("L3 the walk done, the newest block is recent and the launch day is over: too late",
+              synced(ix) && launch_at(ix, H, NOW) == pb::LaunchReason::TooLate, "tip=" + std::to_string(ix.tip()));
     }
 
     std::filesystem::remove_all(tmp);
