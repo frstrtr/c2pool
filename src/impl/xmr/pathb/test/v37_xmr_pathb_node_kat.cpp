@@ -129,6 +129,9 @@
 //                chain reaches more than 96 Monero heights beyond its tip, at a
 //                height the attempt checked, not one a HELLO claims; no node at
 //                or past the activation position;
+//   late_least_header  the same with an old chain whose newest header alone
+//                stands that high and states the least difficulty: the node
+//                waits, and its next attempt adopts a linked release's chain;
 //   late_comparison  what a comparison at that position leaves behind: nothing
 //                once it is over (the own chain kept, or the joiner's turn),
 //                its clock gone with an adoption; a node that compares and does
@@ -9359,6 +9362,69 @@ void late_joiner_hold() {
           "late_joiner_hold: a node at 24 with the new rules works on though the old chain is 97 heights beyond it: it is "
           "past the position");
     for (std::size_t j = servers; j < h.nodes.size(); ++j) h[j].set_join_transport(nullptr);
+}
+
+// late_least_header: J starts from its own chain at 20. Server 0 holds an old chain that stands at the height of J's own
+// tip up to 120; its newest carrier, at 121, stands 97 Monero heights above and states the least difficulty, less than the
+// chain's rule gives there. Server 1 holds a chain of the release up to 29. J is linked to both. The first attempt ends at
+// the hold of 24 and J waits; the second one adopts the release's chain and the wait is over.
+void late_least_header() {
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t F = pb::kRuledLaneParams.open_bins, d_min = pb::kRuledLaneParams.d_min;
+    const std::uint64_t y = pb::window_h_act(kVoteRp, 0);
+    ChainShape votes;  // window 0 votes for epoch 1; no height gained from 23 on
+    votes.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t x) {
+        b.side.ballot = pb::make_ballot(x / kVoteRp.window == 0 ? 1 : 0, false);
+    };
+    votes.hof = [y](std::uint64_t x) { return h_pos(std::min(x, y - 1)); };
+    ChainShape other = votes;
+    other.nonce0 = 7300000;
+    KatNode own(net, kPruneJ, kVoteRp);
+    grow(own, y - 4, other);
+    const std::uint64_t H = own.tree.best().H;
+    KatNode old(net, kPruneJ, kVoteRp);
+    grow(old, kVoteRp.window * y, votes);
+    const std::uint64_t rule = old.tree.next_difficulty(old.tree.best().id).value_or(0);
+    ChainShape newest = votes;
+    newest.hof = [H, F](std::uint64_t) { return H + F + 1; };
+    newest.tweak = [d_min](pb::ReceiptBodyV3& b, std::uint64_t) {
+        b.side.ballot = pb::make_ballot(0, false);
+        b.side.t_origin = d_min;
+    };
+    grow(old, 1, newest);
+    ChainShape up = votes;  // the release's chain
+    up.tweak = [y](pb::ReceiptBodyV3& b, std::uint64_t x) {
+        b.side.ballot = pb::make_ballot(1, false);
+        if (x >= y) b.side.rules_epoch = 1;
+    };
+    KatNode release(net, kPruneJ, kVoteRp, with);
+    grow(release, y + kVoteRp.window, up);
+    Harness h(net);
+    h.nodes.push_back(node_from(h, old, kPruneJ, 0));
+    h.nodes.push_back(late_node_from(h, release, with, kPruneJ, 1));
+    const std::size_t j = 2;
+    h.nodes.push_back(late_node_from(h, own, with, kPruneJ, j));
+    h.mon_tip = H;
+    KatTransport tr(h, j);
+    h[j].set_join_transport(&tr);
+    (void)h.hello(j, 0);
+    (void)h.hello(j, 1);
+    (void)h[j].offer_empty_store_tip(0);
+    (void)h[j].offer_empty_store_tip(1);
+    const pb::JoinStep one = h[j].run_join();
+    check(rule > d_min && old.tree.best().pos == kVoteRp.window * y + 1 && one.report && one.report->server == 0
+                  && one.report->end == pb::AttemptEnd::NotServed && one.report->vote_at == y
+                  && one.report->vote_h == H + F + 1 && h[j].hold_state().late && h[j].hold_state().late_h == y
+                  && h[j].tree().best().pos == y - 4 && h[j].make_template(h.now).status == pb::TemplateStatus::LateWait,
+          "late_least_header: the old chain's newest header alone stands 97 heights above and states the least difficulty: J, "
+          "at 20, waits");
+    const pb::JoinStep two = h[j].run_join();
+    const pb::PathbNode::HoldState s = h[j].hold_state();
+    check(two.switched && h[j].tree().best().id == release.tree.best().id && !s.late && s.epoch_cur == 1
+                  && h[j].ar().rows().size() == 1 && h[j].make_template(h.now).status == pb::TemplateStatus::Ok,
+          "late_least_header: the next attempt adopts the linked release's chain and the wait is over");
+    h[j].set_join_transport(nullptr);
 }
 
 // late_comparison: header pages delivered one by one to nodes whose tip is 23. J starts from the old chain at 23; server 0
@@ -26866,6 +26932,7 @@ int main(int argc, char** argv) {
                                 // 4,680 grown carriers to below's 16,800
                                 {"memory_passed", memory_passed, 31},
                                 {"late_joiner_hold", late_joiner_hold, 1},
+                                {"late_least_header", late_least_header, 1},
                                 {"late_comparison", late_comparison, 1},
                                 {"late_limit", late_limit, 1},
                                 {"open_link_moved_peer", open_link_moved_peer, 3},
