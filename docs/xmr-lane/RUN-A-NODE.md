@@ -738,7 +738,7 @@ The lines to watch:
 | `found h=... id=... landed=...` | a Monero block found on this node's job |
 | `relay: peers in= out= ready= ... hello ok= rej= ...` | relay links to other pool nodes. `ready` should equal your peer count. |
 | `stratum: conns= ... own receipts=` | miner connections and the shares this node booked |
-| `txpool: gate= ... warm=` | the transaction pool gate and the warm latch after a restart |
+| `txpool: gate= ... warm=` | the transaction pool gate and the warm latch after a restart. `rings=OFF` at its end: the node checks no ring signatures, see [Restart and resume](#9-restart-and-resume) |
 | `follower: rows= recorded= events ...` | the Monero chain index |
 | `wire RPC to monerod: TOTAL=0` | monerod RPC calls made. It stays 0 in this setup. |
 | `run-node: <binary> <flags>` | printed once by `run-node.sh`: the exact command it started (package installs) |
@@ -768,7 +768,8 @@ To copy or move a snapshot, stop the node first and take every file whose name
 begins with the snapshot's (`cp native.snap* /new/place/`). When a part is
 missing, or its bytes do not give the digest in its name, the start names that
 file and walks again from the anchor. Do not delete a part by hand: the node
-removes those it no longer needs.
+removes those it no longer needs. One that is taken away while the node runs is
+written again by its next save.
 
 The parts are what grows: 10 to 15 MB each at the average of Monero's past
 blocks, 1.3 to 1.9 GB a year. They begin anew with each newer anchor.
@@ -782,8 +783,20 @@ room for a second image and a second overlay ...`. The files on the disk stay
 as they were, and a restart resumes from that older index and walks the rest.
 Free some room and the next save goes through; or stop the node, copy all its
 files to a larger disk and start it with `--native-snapshot-path` there.
-`[snapshot] a part of final output-set blocks was not written` means the same
-for a part: its blocks stay in the overlay, which grows until there is room.
+`[snapshot] a part of final output-set blocks was not written ... the disk has
+room for ...` comes before that: parts are only begun when they and the two new
+files fit. Their blocks stay in the overlay, which grows until there is room.
+
+**A start that could not read its snapshot just then.** When it finds no memory
+for it, or cannot open or read one of the files, the node walks from its anchor
+and keeps them: `[snapshot] KEPT: ...`. No save takes their place until the walk
+stands as high. So free the memory, or mend what kept the file from being read,
+and restart: that start looks at them once more and resumes. When it cannot
+either, its walk replaces them. The row weights in the data directory (below)
+wait with them. A small file, `<snapshot>.kept`, is the note from
+the one start to the other. On a nearly full disk the parts of the walk need room
+of their own only when they differ from the kept ones (a release that keeps more
+rows).
 
 `[snapshot] cannot sync the directory of ...` (said once) means that this file
 system does not promise that new files keep their names over a power cut. The
@@ -807,8 +820,14 @@ writes`) and starts from its anchor again.
 
 `[output-set] ALARM: the output set ...` means that the node's list of outputs
 no longer matches the Monero chain. The node goes on, but it takes no new
-transactions with ring signatures into its blocks and saves no snapshot. Restart
-it: it resumes from the last good snapshot.
+transactions with ring signatures into its blocks and saves no snapshot; the
+`txpool:` line ends in `rings=OFF`. Restart it: it resumes from the last good
+snapshot.
+
+`[output-set] ALARM: the part ... is cut short or damaged` means that a file of
+the snapshot changed on the disk while the node ran; each save reads one of them
+again. Ring signatures are not checked from then on, as above. The next start
+walks from the anchor; look at the disk first.
 
 **The same command works at any pool age.** The node keeps at least the last 2,048
 Monero blocks as rows, about 2.8 days. While the pool's starting block is among
