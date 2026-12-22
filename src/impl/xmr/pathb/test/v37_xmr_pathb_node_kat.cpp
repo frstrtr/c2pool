@@ -415,6 +415,10 @@
 //                held; a peer's carrier carries both;
 //   relayqfull   a link dropped for a full queue at a relay send: a re-offer
 //                drop while the peer's re-offer pages, else a live one;
+//   relayoldfirst a HELLO re-offer goes oldest bin first; over its cap the
+//                last stay out, others' before the node's own; a peer
+//                whose queue of receipts is full keeps those that came
+//                first;
 //   onlylink     a miner whose only link has a full verify queue of known
 //                receipts, their sender back each step on a new link: his
 //                receipt is taken at once and carried, theirs go;
@@ -7907,7 +7911,7 @@ void relayrepend() {
 // relayreoffercap: a flapping best chain and a slow peer. A and B mine competing branches apart; C (pending cap 6) gets
 // them in turns, each turn one longer than the other side, so it switches back and forth by its journal and re-pends the
 // receipts of the branch it leaves, again and again; C's links are full (every re-offer paused). Each peer's re-offer
-// queue holds each id once and at most the pending cap of them (the oldest dropped); once the link drains it empties.
+// queue holds each id once and at most the pending cap of them (the last left out); once the link drains it empties.
 void relayreoffercap() {
     const KatNet net;
     Harness h(net);
@@ -7978,7 +7982,7 @@ void relayreoffercap() {
     check(ok && switches >= 7 && sc.repend_offered.load() > 6 && worst <= 6 && at_slow >= 1 && distinct
                   && sc.reoffer_cap_drops.load() > 0,
           "relayreoffercap: a flapping best chain with every link full: each peer's re-offer queue holds each id once and at "
-          "most the pending cap (6), the oldest dropped");
+          "most the pending cap (6), the last left out");
     c.links->queued = 0;
     h.now += 1;
     c.relay->tick();
@@ -7987,70 +7991,89 @@ void relayreoffercap() {
           "relayreoffercap: once the links drain the re-offer queues empty (paged within the link's bound)");
 }
 
-// relayownlast: what a HELLO re-offer takes along when more is pending than the cap (P-09, 4 here). A holds 3 receipts of
-// its own in three bins and 4 of another node: B is offered 4, one of the others' and all of A's own, those at the end of
-// the line, the one whose bin closes first as the very last.
-void relayownlast() {
+// relayoldfirst: what a HELLO re-offer takes along, in which order, and what stays of it at a peer whose queue is full. A
+// holds 3 receipts of its own in three bins and 4 of another node, in the middle one; B, at A's tip, comes back on a new
+// link. (a) A's cap (P-09) is 4: B is offered A's own three and one of the others', the oldest bin first. (b) The cap is 7
+// and B's queue of receipts takes four: all seven come in one frame, and B holds the four that stood first.
+void relayoldfirst() {
     const KatNet net;
-    Harness h(net);
-    FakeWire w;
-    KatRelay a = kat_relay(h, w, table0(net), true, false, nullptr, [](pb::PathbNodeConfig& cfg) { cfg.pending_cap = 4; });
-    KatRelay b = kat_relay(h, w, table0(net), false);
-    bool ok = true;
-    for (std::uint32_t i = 0; i < 3; ++i) {
-        h.tick_monero();
-        ok = ok && mine_on(h, w, a.node, 1, 800 + i);
-    }
-    std::vector<pb::PathbJob> own;             // one a Monero height, on one tip
-    std::vector<pb::ReceiptBodyV3> others;     // of the middle height
-    for (std::uint32_t k = 0; k < 3; ++k) {
-        if (k != 0) h.tick_monero();
-        if (const std::optional<pb::PathbJob> j = h.job(a.node, 2, 810 + k)) own.push_back(*j);
-        for (std::uint32_t i = 0; k == 1 && i < 4; ++i)
-            if (const std::optional<pb::PathbJob> j = h.job(a.node, 5 + i, 830 + i)) {
-                others.push_back(j->body);
-                others.back().blob.nonce = 830 + i;
-            }
-    }
-    ok = ok && own.size() == 3 && others.size() == 4 && mine_on(h, w, a.node, 1, 820);
-    std::vector<pb::Hash32> want;  // the own ones, the newest bin first
-    std::set<pb::Hash32> theirs;
-    for (std::uint32_t k = 3; ok && k-- > 0;) {
-        pb::ReceiptBodyV3 r = own[k].body;
-        r.blob.nonce = 810 + k;
-        want.push_back(pb::receipt_id(r));
-        ok = h[a.node].on_own_share(own[k], 810 + k, pb::Hash32{}).action == pb::NodeAction::Pending;
-    }
-    for (const pb::ReceiptBodyV3& r : others) {
-        theirs.insert(pb::receipt_id(r));
-        const std::vector<pb::NodeEventResult> e =
-                h[a.node].on_receipts(b.node, *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{r}, pb::kRuledLaneParams));
-        ok = ok && e.size() == 1 && e[0].action == pb::NodeAction::Pending;
-    }
-    ok = ok && h[a.node].pending().size() == 7;
-    std::vector<pb::Hash32> sent;  // the receipts of A's frames to B, in order
-    w.edit = [&](FakeWire::Msg& m) {
-        pb::ReceiptsFrame rf;
-        if (m.from != 0 || m.f.empty() || m.f[0] != pb::kOpFbReceipts ||
-            !pb::decode_fb_receipts(m.f, 0, h[a.node].config().buffers, pb::kRuledLaneParams, rf).ok())
-            return;
-        for (const std::vector<std::uint8_t>& body : rf.bodies) {
-            pb::ReceiptBodyV3 r;
-            if (pb::decode_receipt_body_v3(body.data(), body.size(), pb::ReceiptLimits{h[a.node].config().buffers.receipt}, r) ==
-                pb::WireError::None)
-                sent.push_back(pb::receipt_id(r));
+    for (const bool full : {false, true}) {
+        const std::string leg = std::string("relayoldfirst ") + (full ? "(b)" : "(a)") + ": ";
+        Harness h(net);
+        FakeWire w;
+        KatRelay a = kat_relay(h, w, table0(net), true, false, nullptr,
+                               [full](pb::PathbNodeConfig& cfg) { cfg.pending_cap = full ? 7 : 4; });
+        KatRelay b = kat_relay(h, w, table0(net), false, false,
+                               [full](pb::PathbRelayOptions& o) { if (full) o.verify_queue_max = 4; });
+        w.connect(0, 1);
+        w.run();
+        bool ok = true;
+        for (std::uint32_t i = 0; i < 3; ++i) {
+            h.tick_monero();
+            ok = ok && mine_on(h, w, a.node, 1, 800 + i);
         }
-    };
-    w.connect(0, 1);
-    w.run();
-    w.edit = nullptr;
-    std::size_t own_sent = 0;
-    for (const pb::Hash32& id : sent) own_sent += std::find(want.begin(), want.end(), id) != want.end() ? 1 : 0;
-    check(ok && a.relay->stats().reoffer_cap_drops.load() == 3 && sent.size() == 4 && own_sent == 3,
-          "relayownlast: 7 pending over a cap of 4: the peer is offered " + std::to_string(sent.size()) + ", all 3 own ones (" +
-                  std::to_string(own_sent) + ")");
-    check(ok && sent.size() == 4 && theirs.count(sent[0]) == 1 && std::equal(want.begin(), want.end(), sent.begin() + 1),
-          "relayownlast: the own ones stand at the end of the line, of them the one whose bin closes first last");
+        std::vector<pb::PathbJob> own;          // one a Monero height, on one tip
+        std::vector<pb::ReceiptBodyV3> others;  // of the middle height
+        for (std::uint32_t k = 0; k < 3; ++k) {
+            if (k != 0) h.tick_monero();
+            if (const std::optional<pb::PathbJob> j = h.job(a.node, 2, 810 + k)) own.push_back(*j);
+            for (std::uint32_t i = 0; k == 1 && i < 4; ++i)
+                if (const std::optional<pb::PathbJob> j = h.job(a.node, 5 + i, 830 + i)) {
+                    others.push_back(j->body);
+                    others.back().blob.nonce = 830 + i;
+                }
+        }
+        ok = ok && own.size() == 3 && others.size() == 4 && mine_on(h, w, a.node, 1, 820) &&
+             h[b.node].tree().best().id == h[a.node].tree().best().id;
+        w.links[0]->disconnect(w.id(0, 1));
+        w.run();
+        for (std::uint32_t k = 0; ok && k < 3; ++k)
+            ok = h[a.node].on_own_share(own[k], 810 + k, pb::Hash32{}).action == pb::NodeAction::Pending;
+        for (const pb::ReceiptBodyV3& r : others) {
+            const std::vector<pb::NodeEventResult> e = h[a.node].on_receipts(
+                    b.node, *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{r}, pb::kRuledLaneParams));
+            ok = ok && e.size() == 1 && e[0].action == pb::NodeAction::Pending;
+        }
+        std::vector<const pb::PendingReceipt*> line = h[a.node].pending().all();
+        std::sort(line.begin(), line.end(), [](const pb::PendingReceipt* x, const pb::PendingReceipt* y) {
+            return x->h != y->h ? x->h < y->h : x->id < y->id;
+        });
+        ok = ok && line.size() == 7 && line.front()->own && line.back()->own && h[b.node].pending().size() == 0;
+        for (std::size_t i = line.size(); !full && line.size() > 4 && i-- > 0;)  // the last of the others' stay out
+            if (!line[i]->own) line.erase(line.begin() + static_cast<std::ptrdiff_t>(i));
+        std::vector<pb::Hash32> want;
+        std::size_t want_own = 0;
+        for (const pb::PendingReceipt* r : line) {
+            want.push_back(r->id);
+            want_own += r->own ? 1 : 0;
+        }
+        std::vector<pb::Hash32> sent;  // the receipts of A's frames to B, in order
+        w.edit = [&](FakeWire::Msg& m) {
+            pb::ReceiptsFrame rf;
+            if (m.from != 0 || m.f.empty() || m.f[0] != pb::kOpFbReceipts ||
+                !pb::decode_fb_receipts(m.f, 0, h[a.node].config().buffers, pb::kRuledLaneParams, rf).ok())
+                return;
+            for (const std::vector<std::uint8_t>& body : rf.bodies) {
+                pb::ReceiptBodyV3 r;
+                if (pb::decode_receipt_body_v3(body.data(), body.size(), pb::ReceiptLimits{h[a.node].config().buffers.receipt},
+                                               r) == pb::WireError::None)
+                    sent.push_back(pb::receipt_id(r));
+            }
+        };
+        w.reconnect(0, 1);
+        w.run();
+        w.edit = nullptr;
+        const std::uint64_t left_out = a.relay->stats().reoffer_cap_drops.load();
+        check(ok && left_out == (full ? 0u : 3u) && want_own == 3 && sent == want,
+              leg + "the peer is offered " + std::to_string(sent.size()) + " of 7, all 3 own ones among them, the oldest bin "
+              "first (" + std::to_string(left_out) + " left out)");
+        std::size_t first = 0;
+        for (std::size_t i = 0; i < want.size() && i < 4; ++i) first += h[b.node].pending().holds(want[i]) ? 1 : 0;
+        const std::uint64_t gone = b.relay->stats().verify_queue_drops.load();
+        check(ok && first == 4 && h[b.node].pending().size() == 4 && gone == (full ? 3u : 0u),
+              leg + "it holds the four that stood first (" + std::to_string(first) + "; " + std::to_string(gone) +
+                      " dropped from its queue)");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8195,9 +8218,10 @@ void revrepend2() {
 // each DEFERs before any PoW row and is parked under TipUnknown. (a) Ten parked: the cap keeps the newest six, the
 // oldest four go with their index entries; none is counted in P-15. (b) The same receipt again from the same peer:
 // parked once, asked once. (c) Its cause resolving with two honest receipts queued: the re-run takes the queue's free
-// room (two), drops no queued job, keeps its asks (no new header request); the rest run on the next tick. (d) Re-run
-// jobs dropped from the full verify queue leave the park with their asks. (e) An honest receipt parked on its unknown
-// tip and admitted on its re-run is counted in P-15 once.
+// room (two), drops no queued job, keeps its asks (no new header request); the rest run on the next tick. (d) The verify
+// queue full of re-run jobs: four honest receipts of the same peer are the last of its line and go themselves; one of
+// another peer, C, pushes out the last re-run job, which leaves the park with its asks. (e) An honest receipt parked on its
+// unknown tip and admitted on its re-run is counted in P-15 once.
 void relayrpark() {
     const KatNet net;
     Harness h(net);
@@ -8210,6 +8234,7 @@ void relayrpark() {
                 o.verify_queue_max = 4;
             },
             [](pb::PathbNodeConfig& c) { c.pending_cap = 6; });
+    KatRelay c = kat_relay(h, w, table0(net), false);
     w.connect(0, 1);
     w.run();
     bool ok = mine_on(h, w, a.node, 1, 800);
@@ -8302,18 +8327,30 @@ void relayrpark() {
     check(due2 == 4 && parked2 == 6 && rb.parked_receipts_due() == 0 && rb.parked_receipts() == 6
                   && rb.parked_receipt_asks() == 6 && st.tip_header_requests.load() == hdr_a,
           "relayrpark (c): the rest run on the next tick; every re-run parks again with its asks (no new header request)");
+    w.connect(b.node, c.node);
+    w.run();
     rb.test_rerun(pb::Missing::TipUnknown);
     const std::size_t vq3 = rb.verify_queue_size();
-    for (std::size_t k = 2; k < 6; ++k) rb.receive(pa, frame_of(rs[k]));
+    std::size_t waiting = 0;  // of the four honest ones
+    for (std::size_t k = 2; k < 6; ++k) {
+        rb.receive(pa, frame_of(rs[k]));
+        waiting += rb.test_job_src(frame_of(rs[k])) ? 1 : 0;
+    }
     const std::uint64_t qd3 = st.queue_dropped.load() - qd0;
+    rb.receive(w.id(b.node, c.node), frame_of(rs[2]));
     const std::uint64_t vd3 = st.verify_queue_drops.load() - vd0;
     w.run();
-    std::printf("  (d) queued %zu re-runs, %llu dropped by four honest frames: parked %zu asks %zu due %zu index %zu\n", vq3,
-                (unsigned long long)qd3, rb.parked_receipts(), rb.parked_receipt_asks(), rb.parked_receipts_due(),
-                rb.parked_index_size());
-    check(vq3 == 4 && qd3 == 4 && vd3 == 4 && rb.parked_receipts() == 2 && rb.parked_receipt_asks() == 2
-                  && rb.parked_receipts_due() == 2 && rb.parked_index_size() == 0,
-          "relayrpark (d): re-run jobs dropped from the full verify queue (counted as its drops) leave the park with their asks");
+    std::printf("  (d) queued %zu re-runs, %llu dropped by four honest frames, then %llu: parked %zu asks %zu due %zu index "
+                "%zu\n", vq3, (unsigned long long)qd3, (unsigned long long)vd3, rb.parked_receipts(), rb.parked_receipt_asks(),
+                rb.parked_receipts_due(), rb.parked_index_size());
+    check(vq3 == 4 && qd3 == 4 && waiting == 0 && vd3 == 5 && h[b.node].pending().holds(pb::receipt_id(rs[2])),
+          "relayrpark (d): receipts behind a full queue of the same peer's go themselves; one of another peer stays");
+    check(rb.parked_receipts() == 5 && rb.parked_receipt_asks() == 5 && rb.parked_receipts_due() == 2 &&
+                  rb.parked_index_size() == 3,
+          "relayrpark (d): a re-run job dropped from the full verify queue leaves the park with its asks; the others park "
+          "again");
+    for (std::size_t k = 3; k < 6; ++k) rb.receive(pa, frame_of(rs[k]));  // the queue is empty: B takes them now
+    w.run();
     // (e) an honest receipt whose tip B lacks: parked, then admitted on its re-run once the tip's branch arrives; counted
     // in P-15 once, at that admission (its DEFER run not)
     w.edit = [](FakeWire::Msg& m) {
@@ -14631,13 +14668,13 @@ void onlylink() {
     const bool there = r.na().pending().holds(r.q.id);
     ok = ok && r.carrier(2600);
     check(ok && there && steps == 1 && gone == 2 && best_carries(r.h, r.a.node, r.q.id),
-          "onlylink: a full queue drops the oldest jobs of the link that has the most waiting: the receipt of a miner with one "
-          "link is taken at once and carried (" + std::to_string(steps) + " steps, " + std::to_string(gone) + " jobs dropped)");
+          "onlylink: a full queue drops from the link that has the most waiting: the receipt of a miner with one link is "
+          "taken at once and carried (" + std::to_string(steps) + " steps, " + std::to_string(gone) + " jobs dropped)");
     check(ra.stats().strikes.load() == 0 && ra.stats().bans.load() == 0, "onlylink: no strike and no ban");
 }
 
 // linegone: four known receipts of Z wait at A when Z's link goes; then B's frame with q comes. What a gone link left counts
-// on the one line of those gone: its oldest goes, q stays.
+// on the one line of those gone: one of these goes, q stays.
 void linegone() {
     const KatNet net;
     OnlyLink r(net);
@@ -14655,7 +14692,7 @@ void linegone() {
     const std::uint64_t gone = r.drops() - d;
     r.w.run();
     check(left == 4 && waiting == 4 && gone == 1 && r.na().pending().holds(r.q.id),
-          "linegone: the jobs of a link that has gone stay and count: the oldest of them makes room for the only-link miner's "
+          "linegone: the jobs of a link that has gone stay and count: one of them makes room for the only-link miner's "
           "receipt (" + std::to_string(left) + ", then " + std::to_string(waiting) + " jobs wait, " + std::to_string(gone) +
                   " dropped)");
 }
@@ -31356,7 +31393,7 @@ int main(int argc, char** argv) {
                                 {"revdueorder", revdueorder, 0},
                                 {"relayqfull", relayqfull, 0},
                                 {"relayreoffercap", relayreoffercap, 0},
-                                {"relayownlast", relayownlast, 0},
+                                {"relayoldfirst", relayoldfirst, 0},
                                 {"relayrxbind2", relayrxbind2, 0},
                                 {"ownrxrun", ownrxrun, 0},
                                 {"ownwait", ownwait, 1},

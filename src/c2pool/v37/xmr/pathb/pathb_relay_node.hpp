@@ -259,7 +259,7 @@ struct PathbRelayStats {
     std::atomic<std::uint64_t> strikes{0}, bans{0}, drops{0}, addr_bans{0}, banned_src_dropped{0};
     std::atomic<std::uint64_t> queue_dropped{0}, rx_deferred{0}, verify_threads{0};
     // queue_dropped by its places: a full verify queue, the full list of jobs that wait for a token or for RandomX, of each
-    // the oldest job of the longest line (JobLines; the jobs held for a key: seed_held_evicted, seed_held_expired)
+    // a job of the longest line (JobLines; the jobs held for a key: seed_held_evicted, seed_held_expired)
     std::atomic<std::uint64_t> verify_queue_drops{0}, rx_park_drops{0};
     std::atomic<std::uint64_t> flood_frames{0}, reoffer_frames{0}, catchup_requests{0}, empty_store_offers{0};
     std::atomic<std::uint64_t> root_evidence_offers{0};  // root-evidence pairs queued (a pruned full node's root reply)
@@ -299,7 +299,7 @@ struct PathbRelayStats {
     std::atomic<std::uint64_t> receipts_parked{0}, parked_receipt_drops{0};  // DEFERred receipts parked; dropped over P-09
     // links dropped for a full send queue at a relay send: while the peer's re-offer pages; otherwise (live traffic)
     std::atomic<std::uint64_t> reoffer_queue_full{0}, live_queue_full{0};
-    std::atomic<std::uint64_t> reoffer_cap_drops{0};  // re-offer ids dropped over a peer queue's cap (P-09), the oldest
+    std::atomic<std::uint64_t> reoffer_cap_drops{0};  // receipts left out over the cap of a peer's re-offer queue (P-09)
     std::atomic<std::uint64_t> ping_tx{0}, ping_rx{0}, pong_tx{0}, pong_rx{0}, silent_drops{0}, ka_legacy{0}, ka_rearm{0};
     std::atomic<std::uint64_t> ctx_wanted{0}, ctx_asked{0}, ctx_rx{0}, ctx_resolved{0}, ctx_bad{0}, ctx_unknown_rx{0};
     std::atomic<std::uint64_t> ctx_over_cap{0};  // context blocks over P-13, dropped before hashing
@@ -1231,17 +1231,19 @@ public:
         if (n > 0) vcv_.notify_all();
         rerun_ready_ctx(std::nullopt);
     }
-    // A peer's re-offer queue: the ids queued, and whether each is queued once.
+    // A peer's re-offer queue: the receipts queued, and whether each is queued once.
     std::size_t reoffer_queued(std::uint64_t p) {
         std::lock_guard<std::mutex> lk(rmtx_);
         const auto it = reoffer_.find(p);
-        return it == reoffer_.end() ? 0 : it->second.q.size();
+        return it == reoffer_.end() ? 0 : it->second.size();
     }
     bool reoffer_distinct(std::uint64_t p) {
         std::lock_guard<std::mutex> lk(rmtx_);
         const auto it = reoffer_.find(p);
         if (it == reoffer_.end()) return true;
-        return std::set<Hash32>(it->second.q.begin(), it->second.q.end()).size() == it->second.q.size();
+        std::set<Hash32> ids;
+        for (const Offer& o : it->second) ids.insert(o.id);
+        return ids.size() == it->second.size();
     }
     // The DEFERred receipts parked (P-09 at most).
     std::size_t parked_receipts() {
@@ -1577,12 +1579,23 @@ private:
         std::uint64_t tag = 0;
         bool own() const { return own_id != Hash32{}; }
     };
+    // A receipt that waits here, as it stands in the re-offer to a peer: the oldest origin bin first.
+    struct Offer {
+        std::uint64_t h = 0;  // its origin bin
+        Hash32 id{};
+        bool own = false;     // this node's own
+        bool operator<(const Offer& o) const { return h != o.h ? h < o.h : id < o.id; }
+    };
     // Peers' jobs in the order they run, each on the line of its link (line_of): a link that is up has a line of its own, on
     // the accept side one at each place, and those that have gone have one together. So there is one line more than there
-    // are links, whoever comes and goes. With too many jobs the oldest of the longest line goes: a sender pushes out its own
-    // first, and nobody's while their line is the shorter one.
+    // are links, whoever comes and goes. With too many jobs the longest line gives one: a sender pushes out its own first,
+    // and nobody's while their line is the shorter one. The one that goes is the oldest of that line; of receipts the last
+    // (`last_goes`): a peer offers them oldest origin bin first (after_hello) and what it sends live is of the newest bins,
+    // so the last has the most time left, and it is given again (gap_locked). A peer that sends in another order loses by
+    // it on its own line alone.
     class JobLines {
     public:
+        explicit JobLines(bool last_goes = false) : last_goes_(last_goes) {}
         static constexpr std::uint64_t kGone = 0;  // the line of the links that have gone (a link's id is never 0)
         struct Place {
             std::uint64_t line = 0;
@@ -1615,7 +1628,7 @@ private:
                 const std::size_t n = it->second.size(), most = top->second.size();
                 if (n > most || (n == most && *it->second.begin() < *top->second.begin())) top = it;
             }
-            if (top != lines_.end()) (void)take(jobs_.find(*top->second.begin()));
+            if (top != lines_.end()) (void)take(jobs_.find(last_goes_ ? *top->second.rbegin() : *top->second.begin()));
         }
         // A link has gone: its jobs keep their turns, on the line of those gone.
         void link_gone(std::uint64_t line) {
@@ -1634,6 +1647,7 @@ private:
         Turns jobs_;                                             // by turn
         std::map<std::uint64_t, std::set<std::int64_t>> lines_;  // per line the turns of its jobs; no empty line
         std::int64_t first_ = 0, last_ = 0;
+        bool last_goes_;
     };
     static constexpr std::size_t kRependLogIds = 16;  // the re-pended ids named on one re-pend offer line
     static constexpr std::uint8_t kSeedKeyFailsMax = 2;  // a held job's count at which it is dropped
@@ -2752,7 +2766,7 @@ private:
         std::vector<std::pair<Taken, Hash32>> rx_not_keyed;  // ... failed on a seed not keyed: (frame, seed)
         std::vector<std::pair<std::uint64_t, std::uint64_t>> p15;  // released carriers placed: (peer, objects)
         std::vector<std::string> lines;                     // the STRIKE / REFUSE lines of the drained carriers
-        std::vector<std::pair<std::uint64_t, std::vector<Hash32>>> gaps;  // receipts to give again: (peer, ids)
+        std::vector<std::pair<std::uint64_t, std::vector<Offer>>> gaps;  // receipts to give again: (peer, receipts)
         std::size_t gap_cap = 0;                            // ... the cap of a peer's re-offer queue (P-09)
         std::vector<PathbNode::DrainedResult> penalties;    // the STRIKE and BAN verdicts of the drained carriers
     };
@@ -2848,7 +2862,7 @@ private:
     void gap_locked(std::uint64_t peer, const std::vector<Hash32>& gap, std::uint64_t h, Effects& fx) {
         if (gap.empty() || peer == PathbNode::kOwnPeer || !peer_known(peer)) return;
         const PendingSet& pending = node_->pending();
-        std::vector<Hash32> ids;
+        std::vector<Offer> offers;
         {
             std::lock_guard<std::mutex> lk(omtx_);
             Given& given = given_[peer];
@@ -2862,16 +2876,17 @@ private:
             if (given.enough(h, gap_frames_most(p_))) return;
             for (const Hash32& id : gap) {
                 // placed or sealed by this very carrier; given for another one that this event placed
-                if (!pending.holds(id) || given.since(id, h)) continue;
+                const PendingReceipt* r = pending.get(id);
+                if (r == nullptr || given.since(id, h)) continue;
                 given.at[id] = h;
-                ids.push_back(id);
+                offers.push_back(Offer{r->h, id, r->own});
             }
-            if (ids.empty()) return;
+            if (offers.empty()) return;
             if (h > given.h) given.frames = 0;
             given.h = std::max(given.h, h);
             ++given.frames;
         }
-        fx.gaps.emplace_back(peer, std::move(ids));
+        fx.gaps.emplace_back(peer, std::move(offers));
         fx.gap_cap = static_cast<std::size_t>(node_->pending_cap());
     }
     // Under the node lock: the requests a DEFER names, sent to the object's sender (FC_GETHEADERS of t's branch,
@@ -3261,7 +3276,7 @@ private:
         if (!fx.rerun.empty()) rerun_parked(std::vector<Missing>(fx.rerun.begin(), fx.rerun.end()));
         if (fx.join) signal_join();
         repend_offer();
-        for (const auto& [peer, ids] : fx.gaps) give_again(peer, ids, fx.gap_cap);
+        for (const auto& [peer, offers] : fx.gaps) give_again(peer, offers, fx.gap_cap);
         fx.gaps.clear();
     }
     // FC_GETBUCKETS at the named carrier (one assembly per (peer, at)): the object's sender first, then every other
@@ -3680,30 +3695,25 @@ private:
         on_self_hello(p, link);
         if (o_.discovery) disc_refused(c.text, true, theirs.listen_port, link);
     }
-    // After an accepted HELLO: headers first when the peer's HELLO tip is not held, then the pending re-offer (the ids
-    // taken under the node lock; the frames paged by reoffer_pump). The node's own receipts stand at the end of the line,
-    // of them the one whose bin closes first as the very last: more than the cap can be pending (own ones are outside it),
-    // and then the front goes (reoffer_append_locked), as it does at a peer whose verify queue is full (enqueue_job).
-    // Another node's receipt is offered by its own node too; an own one is offered here alone, and on this link only now or
-    // after a switch.
+    // After an accepted HELLO: headers first when the peer's HELLO tip is not held, then the pending re-offer (taken under
+    // the node lock; the frames paged by reoffer_pump): the oldest origin bin first, own and others' in one order. A peer
+    // whose receipts' queue is full lets the last of this link go (JobLines): those with the most time left, which are
+    // given again (gap_locked). More than the cap can be pending, for own ones are outside it: reoffer_append_locked says
+    // which stay out.
     void after_hello(std::uint64_t p, const HelloTail& tail) {
-        std::vector<Hash32> ids;
+        std::vector<Offer> offers;
         std::size_t cap = 0;
         {
             const NodeGuard g(*this);
             if (node_->rests_on_claims() || node_->poisoned()) return;
             catchup_start(p, tail);
-            std::vector<const PendingReceipt*> held = node_->pending().all();
-            std::stable_sort(held.begin(), held.end(), [](const PendingReceipt* a, const PendingReceipt* b) {
-                return a->own != b->own ? b->own : a->own && a->h > b->h;
-            });
-            for (const PendingReceipt* r : held) ids.push_back(r->id);
+            for (const PendingReceipt* r : node_->pending().all()) offers.push_back(Offer{r->h, r->id, r->own});
             cap = static_cast<std::size_t>(node_->pending_cap());
         }
         {
             std::lock_guard<std::mutex> lk(rmtx_);
-            reoffer_[p] = ReofferQueue{};
-            reoffer_append_locked(p, ids, cap);
+            reoffer_[p].clear();
+            reoffer_append_locked(p, offers, cap);
             reoffer_t0_[p] = now_ms();
         }
         reoffer_pump(p);
@@ -3728,23 +3738,23 @@ private:
         } done{this, p};
         const std::size_t per = static_cast<std::size_t>(fc_ids_max(p_));
         for (;;) {
-            std::vector<Hash32> ids;
+            std::vector<Offer> next;
             {
                 std::lock_guard<std::mutex> lk(rmtx_);
                 const auto it = reoffer_.find(p);
                 if (it == reoffer_.end()) return;
-                if (it->second.q.empty()) {
+                if (it->second.empty()) {
                     reoffer_.erase(it);
                     reoffer_finished_locked(p);
                     return;
                 }
-                for (std::size_t i = 0; i < per && i < it->second.q.size(); ++i) ids.push_back(it->second.q[i]);
+                for (auto o = it->second.begin(); o != it->second.end() && next.size() < per; ++o) next.push_back(*o);
             }
             std::vector<ReceiptBodyV3> chunk;
             {
                 const NodeGuard g(*this);
-                for (const Hash32& id : ids)
-                    if (const PendingReceipt* r = node_->pending().get(id)) chunk.push_back(r->body);
+                for (const Offer& o : next)
+                    if (const PendingReceipt* r = node_->pending().get(o.id)) chunk.push_back(r->body);
             }
             std::optional<std::vector<std::uint8_t>> fr;
             if (!chunk.empty()) fr = encode_fb_receipts(chain_id_, chunk, p_);
@@ -3765,26 +3775,22 @@ private:
             std::lock_guard<std::mutex> lk(rmtx_);
             const auto it = reoffer_.find(p);
             if (it == reoffer_.end()) return;
-            // the ids sent leave the front (by identity: the cap may have dropped the front meanwhile)
-            for (const Hash32& id : ids)
-                if (!it->second.q.empty() && it->second.q.front() == id) {
-                    it->second.ids.erase(id);
-                    it->second.q.pop_front();
-                }
+            for (const Offer& o : next) it->second.erase(o);  // an older one may stand in front of them meanwhile
         }
     }
-    // Under rmtx_: ids appended to a peer's re-offer queue, each id at most once (a duplicate of a queued id is not
-    // appended), at most `cap` ids (the pending set's cap, P-09: no peer needs more distinct re-offers): over it the
-    // oldest go.
-    void reoffer_append_locked(std::uint64_t p, const std::vector<Hash32>& ids, std::size_t cap) {
-        ReofferQueue& r = reoffer_[p];
-        for (const Hash32& id : ids)
-            if (r.ids.insert(id).second) r.q.push_back(id);
-        while (r.q.size() > cap && !r.q.empty()) {
-            r.ids.erase(r.q.front());
-            r.q.pop_front();
-            st_.reoffer_cap_drops++;
-        }
+    // Under rmtx_: receipts into a peer's re-offer queue, each once and at the place of its origin bin, at most `cap` of
+    // them (the pending set's cap, P-09: no peer needs more distinct re-offers). Over it the last stay out, others' before
+    // the node's own: another node's receipt is offered by its own node too, an own one here alone.
+    void reoffer_append_locked(std::uint64_t p, const std::vector<Offer>& offers, std::size_t cap) {
+        std::set<Offer>& q = reoffer_[p];
+        q.insert(offers.begin(), offers.end());
+        for (const bool own : {false, true})
+            for (auto it = q.end(); q.size() > cap && it != q.begin();) {
+                --it;
+                if (it->own != own) continue;
+                it = q.erase(it);
+                st_.reoffer_cap_drops++;
+            }
     }
     // Under rmtx_: a re-offer sent to its end (soak: the time it took).
     void reoffer_finished_locked(std::uint64_t p) {
@@ -3820,18 +3826,21 @@ private:
         for (const std::uint64_t p : ps) reoffer_pump(p);
     }
     // E11: the receipts a switch by the journal re-pended (either switch path: a placement or the drain of the
-    // carriers it released) relayed as FB_RECEIPTS v3 to every ready peer, paged as the re-offer: appended to each
+    // carriers it released) relayed as FB_RECEIPTS v3 to every ready peer, paged as the re-offer: put into each
     // peer's re-offer queue, which reoffer_pump sends within the link's bound (P-67), skipping bodies no longer
     // pending. Run after each admission outcome's effects (run_effects; an own share extends the best tip and
     // never switches); never under the node lock (the ids then wait for the next call).
     void repend_offer() {
         if (t_node_held == this) return;
         std::vector<Hash32> ids;
+        std::vector<Offer> offers;
         std::size_t cap = 0;
         {
             const NodeGuard g(*this);
             ids = node_->take_repended();
             if (ids.empty() || node_->rests_on_claims() || node_->poisoned()) return;
+            for (const Hash32& id : ids)
+                if (const PendingReceipt* r = node_->pending().get(id)) offers.push_back(Offer{r->h, id, r->own});
             cap = static_cast<std::size_t>(node_->pending_cap());
         }
         const std::vector<std::uint64_t> ready = ready_peers();
@@ -3846,22 +3855,22 @@ private:
             std::lock_guard<std::mutex> lk(rmtx_);
             for (const std::uint64_t p : ready) {
                 if (reoffer_t0_.count(p) == 0) reoffer_t0_[p] = now_ms();
-                reoffer_append_locked(p, ids, cap);
+                reoffer_append_locked(p, offers, cap);
             }
         }
         for (const std::uint64_t p : ready) reoffer_pump(p);
     }
     // Receipts one peer's carrier showed missing there (gap_locked), as FB_RECEIPTS v3 to that peer through its re-offer
-    // queue: within the link's bound, each queued id once, bodies no longer pending skipped. A link that went down
-    // meanwhile gets nothing. Never under the node lock: called so, the ids wait for the maintenance tick.
-    void give_again(std::uint64_t p, const std::vector<Hash32>& ids, std::size_t cap) {
+    // queue: within the link's bound, each queued one once, bodies no longer pending skipped. A link that went down
+    // meanwhile gets nothing. Never under the node lock: called so, they wait for the maintenance tick.
+    void give_again(std::uint64_t p, const std::vector<Offer>& offers, std::size_t cap) {
         if (!peer_known(p)) return;
         st_.gap_offers++;
-        st_.gap_offered += ids.size();
+        st_.gap_offered += offers.size();
         {
             std::lock_guard<std::mutex> lk(rmtx_);
             if (reoffer_t0_.count(p) == 0) reoffer_t0_[p] = now_ms();
-            reoffer_append_locked(p, ids, cap);
+            reoffer_append_locked(p, offers, cap);
         }
         if (t_node_held != this) reoffer_pump(p);
     }
@@ -5696,11 +5705,7 @@ private:
     bool reask_due_ = false;
 
     std::mutex rmtx_;  // re-offer cursors
-    struct ReofferQueue {
-        std::deque<Hash32> q;  // the ids to offer, oldest first
-        std::set<Hash32> ids;  // the ids in q (each queued once)
-    };
-    std::map<std::uint64_t, ReofferQueue> reoffer_;
+    std::map<std::uint64_t, std::set<Offer>> reoffer_;  // by peer: the receipts to offer, in their order
     std::map<std::uint64_t, std::uint64_t> reoffer_t0_;  // a re-offer's start (ms), by peer
     std::set<std::uint64_t> pumping_;  // the peers whose re-offer a thread is pumping
     std::atomic<std::uint64_t> rx_ok_{0};    // RandomX hashes computed (node and context)
@@ -5714,8 +5719,8 @@ private:
 
     mutable std::mutex vmtx_;  // verify queues, parked list, the budget, the strikes
     std::condition_variable vcv_;
-    JobLines carrier_q_, receipt_q_;  // the peers' verify queue, each kind up to verify_queue_max
-    JobLines parked_;                 // the peers' jobs that wait for a token or for RandomX, up to parked_max
+    JobLines carrier_q_, receipt_q_{true};  // the peers' verify queue, each kind up to verify_queue_max
+    JobLines parked_;                       // the peers' jobs that wait for a token or for RandomX, up to parked_max
     std::deque<Job> own_q_;      // the node's own work to run again (run_own): no cap, never dropped
     std::deque<Job> own_retry_;  // ... after a RandomX failure, each at its time
     bool own_turn_ = false;      // the verify workers take the peers' jobs and own_q_'s in turn
