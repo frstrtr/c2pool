@@ -116,6 +116,9 @@
 //                chain with the rules takes it over, the full table again;
 //   cform_level  such a node starts no join attempt before its Monero view is
 //                level with its peers; no other node waits for that;
+//   cform_less_depth  such a node's store, cut for less journal depth than
+//                asked: both second loads in one start, the node runs at the
+//                depth the store carries, with the older table;
 //   late_node_stands  a node below that position that finds only the pool that
 //                kept the old rules: no job, a share in hand stays a receipt;
 //                a chain with the rules ends the wait;
@@ -131,6 +134,9 @@
 //                chain reaches more than 96 Monero heights beyond its tip, at a
 //                height the attempt checked, not one a HELLO claims; no node at
 //                or past the activation position;
+//   late_launch  an empty node with the launch order that found only a pool
+//                with the old rules: the late wait speaks, and alone, also when
+//                the order would count again;
 //   late_least_header  the same with an old chain whose newest header alone
 //                stands that high and states the least difficulty: the node
 //                waits, and its next attempt adopts a linked release's chain;
@@ -9036,6 +9042,87 @@ void cform_level() {
     check(h[c.node].tree().best().id == tip && c.relay->stats().join_attempts.load() >= 1
                   && h[c.node].table().attempts.size() == 1,
           "cform_level: the view is level: C goes over in " + std::to_string(secs) + " s");
+}
+
+// cform_less_depth: a start that needs both of its second loads. The old chain of a passed vote stands at 1,500, its vote
+// still in S (the windows of kVoteRp, twelve times as long), and the store is cut at 100: its floor carries less journal
+// depth than asked. The load at the depth asked faults at the root before a position is replayed; the load at the depth the
+// store carries ends on the passed vote and is made once more with the older table. The node runs at that depth, with that
+// table. With a table that lists no vote the same store needs the first of the two alone.
+void cform_less_depth() {
+    const JoinNet net(900);
+    const pb::RatchetParams rp{12 * kVoteRp.window, 12 * kVoteRp.grace, 12 * kVoteRp.timeout};
+    const pb::LaneParams& P = pb::kRuledLaneParams;
+    const std::uint64_t y = pb::window_h_act(rp, 0), root = 100, tip = 1500, floor = 64;  // floor: this rig's least depth
+    pb::EpochTable with = vote_table(net);
+    with.attempts.back().timeout = rp.timeout;
+    // two Monero heights a position between 100 and 200, so that the depth the store carries is a short chain's
+    const auto at = [root](std::uint64_t x) {
+        return x <= root ? h_pos(x) : h_pos(root) + 2 * (std::min(x, 2 * root) - root) + (x > 2 * root ? (x - 2 * root) / 12 : 0);
+    };
+    KatStoreNode sn(net, floor);
+    sn.n.RP = rp;
+    sn.n.tree = pb::CarrierTree(P, net.pool_id, kLaneB0, table0(net), {}, rp, net.rules_g);
+    for (std::uint64_t x = 1; x <= tip; ++x) {
+        pb::CarrierBodyV3 c = scaffold_carrier(sn.n, sn.n.tree.best().id, at(x), 0xA7, x, 1, {});
+        c.own.side.ballot = pb::make_ballot(x < rp.window ? 1 : 0, false);
+        if (sn.place(c).outcome != pb::WriteOutcome::Extended) {
+            check(false, "cform_less_depth: carrier not placed at " + std::to_string(x));
+            return;
+        }
+    }
+    const std::uint64_t nrt = pb::join_n_rt(P);
+    const std::optional<pb::LaneBatch> cut =
+            pb::prune_batch(0, sn.head, sn.n.tree, sn.n.store, sn.n.bodies, root + 1 > nrt ? root + 1 - nrt : 0, root);
+    const bool pruned = cut && pb::commit_lane_batch(sn.kv, *cut);
+    std::uint64_t low = 0;  // the lowest anchor whose floor lies above every bin the root can hold
+    while (at(low) < at(root) + P.fresh_max + 2 * (P.open_bins + P.fresh_max)) ++low;
+    const std::uint64_t carries = tip - ebn::j0() - low, asked = 2 * carries;
+    std::vector<std::uint64_t> loads;
+    const auto load = [&](const pb::EpochTable& T, std::uint64_t depth, bool own) {
+        MemoryKv kv = sn.kv;
+        pb::LoadInputs in;
+        in.rp = rp;
+        in.T = T;
+        in.journal_depth = depth;
+        return own ? pb::pathb_load_own_chain(kv, net.pool_id, net.rules_g, in)
+                   : pb::pathb_load(kv, net.pool_id, net.rules_g, in);
+    };
+    const pb::LoadResult deep = load(with, asked, true), voted = load(with, carries, false);
+    check(pruned && y > root && y < tip - carries && carries > floor && deep.fault == pb::StoreFault::Phase1
+                  && deep.check == pb::kPhase1Root && deep.depth_max == carries && !deep.past_vote
+                  && voted.fault == pb::StoreFault::Passed && voted.past_vote && voted.past_vote->h_act == y,
+          "cform_less_depth: set-up: with " + std::to_string(asked) + " asked the store faults at its root and names "
+                  + std::to_string(deep.depth_max.value_or(0)) + "; at that depth it ends on the vote passed at "
+                  + std::to_string(y));
+    const auto start = [&](const pb::EpochTable& T) {
+        loads.clear();
+        return pb::load_store_for_start(
+                [&](std::uint64_t depth) {
+                    loads.push_back(depth);
+                    return load(T, depth, true);
+                },
+                floor, asked);
+    };
+    pb::StoreForStart st = start(with);
+    const bool both = st.what == pb::StoreStart::Run && st.depth == carries && loads == std::vector<std::uint64_t>{asked, carries}
+                      && st.lr.fault == pb::StoreFault::None && st.lr.state && st.lr.past_vote && st.lr.past_vote->h_act == y
+                      && st.lr.past_vote->epoch == 0;
+    check(both, "cform_less_depth: the start runs at the depth the store carries and names the passed vote");
+    if (!both) return;
+    Harness h(net);
+    pb::PathbNodeConfig cfg = h.config(with, false, asked);
+    cfg.rp = rp;
+    pb::configure_depths(cfg, st, asked);
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(0), std::move(*st.lr.state), nullptr));
+    check(h[0].tree().best().pos == tip && h[0].store().journal_depth() == carries && h[0].config().prune_for_depth == asked
+                  && h[0].table().attempts.empty() && !h[0].hold_state().hold && !h[0].hold_state().late,
+          "cform_less_depth: the node goes on with its chain: the older table, no hold, no wait, its prune keeps for the "
+          "depth asked");
+    const pb::StoreForStart plain = start(table0(net));
+    check(plain.what == pb::StoreStart::Run && plain.depth == carries && loads == std::vector<std::uint64_t>{asked, carries}
+                  && !plain.lr.past_vote,
+          "cform_less_depth: with a table that lists no vote: the same depth, no passed vote");
 }
 
 // The rig of the late node: V and J (their table lists the vote) and O (its table does not) share 1 .. 23, the last
@@ -22787,6 +22874,63 @@ void latecheck_share() {
           "still submitted");
 }
 
+// late_launch: E, an empty store whose owner gave the launch order, has a job at the first position out. Then it finds a
+// pool that went past 24 with the old rules: that pool's chain has begun. The late wait speaks, and it alone: the template
+// step and the lane name it, the order's own rule for such jobs says nothing. So it stays when that pool's node leaves and
+// the order would count again: no job, and a share on the job given before is a receipt, not the pool's first carrier.
+void late_launch() {
+    using Lane = ::c2pool::v37n::xmr::LaneSuspendState;
+    using R = pb::LaunchReason;
+    const JoinNet net(900);
+    const pb::EpochTable with = vote_table(net);
+    const std::uint64_t y = pb::window_h_act(kVoteRp, 0);
+    ChainShape votes;  // window 0 votes for epoch 1
+    votes.tweak = [](pb::ReceiptBodyV3& b, std::uint64_t x) {
+        b.side.ballot = pb::make_ballot(x / kVoteRp.window == 0 ? 1 : 0, false);
+    };
+    KatNode old(net, kPruneJ, kVoteRp);
+    grow(old, y + kVoteRp.window, votes);
+    Harness h(net);
+    h.nodes.push_back(node_from(h, old, kPruneJ, 0));
+    pb::PathbNodeConfig cfg = h.config(with, /*launch=*/true);
+    cfg.rp = kVoteRp;
+    const std::size_t e = 1;
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(cfg, h.io(e)));
+    h.mon_tip = old.tree.best().H;
+    KatTransport tr(h, e);
+    h[e].set_join_transport(&tr);
+    PassRig rig(h, e);
+    rig.pass(in_attempt(false));
+    const std::uint32_t nonce = 50300;
+    const std::optional<pb::PathbJob> held = h.job(e, 1, nonce);
+    check(rig.status == pb::TemplateStatus::Ok && rig.job_out && rig.mine_job() != 0 && held && h[e].launch_reason() == R::Counts,
+          "late_launch: set-up: the launch order counts, a job at the first position is out");
+    (void)h.hello(e, 0);
+    rig.pass(in_attempt(true));
+    check(rig.status == pb::TemplateStatus::WaitingForChain && h[e].launch_reason() == R::PeerTip && rig.lane.causes == 0
+                  && rig.launch_state == LaunchJobs::Withdrawn && !rig.js.has_template(),
+          "late_launch: a peer names a chain: the launch order speaks: it waits, the job is withdrawn, the lane stays open");
+    (void)h[e].offer_empty_store_tip(0);
+    const pb::JoinStep st = h[e].run_join();
+    h[e].set_join_transport(nullptr);
+    rig.pass(in_attempt(false));
+    check(st.report && st.report->end == pb::AttemptEnd::NotServed && h[e].hold_state().late
+                  && rig.status == pb::TemplateStatus::LateWait && rig.lane.causes == Lane::kLate && rig.gate.suspended
+                  && rig.launch_state == LaunchJobs::Stand,
+          "late_launch: that chain kept the old rules at 24: the late wait speaks, in the template's status and as the lane's "
+          "one cause");
+    h[e].disconnect(0);
+    rig.pass(in_attempt(false));
+    check(h[e].launch_reason() == R::Counts && h[e].hold_state().late && rig.status == pb::TemplateStatus::LateWait
+                  && rig.lane.causes == Lane::kLate && rig.lane.n_launch_over == 0 && !rig.js.has_template()
+                  && rig.mine_job() == 0,
+          "late_launch: its node leaves and the order would count again: still the late wait alone, no job");
+    if (!held) return;
+    const pb::NodeEventResult own = h[e].on_own_share(*held, nonce, pb::Hash32{});
+    check(own.action == pb::NodeAction::Pending && h[e].at_first_position() && h[e].pending().size() == 1,
+          "late_launch: a share on the job given before is kept as a receipt; no second chain begins");
+}
+
 // servedecision: the pass's decisions (pathb_serve_decision.hpp) as tables. Due: each of the 256 inputs against the
 // rule (an attempt on any unthrottled trigger or the redo, or with the throttle passed on an epoch move or no template
 // held; else a check iff the throttle passed and a template is held; the clock reset iff either), its 8 flags (no
@@ -27111,12 +27255,14 @@ int main(int argc, char** argv) {
                                 {"latestart", latestart, 1},
                                 {"cform_moves", cform_moves, 3},
                                 {"cform_level", cform_level, 1},
+                                {"cform_less_depth", cform_less_depth, 2},
                                 {"late_node_stands", late_node_stands, 1},
                                 {"on_time_node_activates", on_time_node_activates, 1},
                                 {"open_page_never_answered", open_page_never_answered, 1},
                                 // 4,680 grown carriers to below's 16,800
                                 {"memory_passed", memory_passed, 31},
                                 {"late_joiner_hold", late_joiner_hold, 1},
+                                {"late_launch", late_launch, 0},
                                 {"late_least_header", late_least_header, 1},
                                 {"late_level", late_level, 1},
                                 {"late_comparison", late_comparison, 1},
