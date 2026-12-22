@@ -4843,27 +4843,40 @@ void compare() {
               "compare: a completed chain that lost to headers alone is attempted again after the hand-over" +
                       (r ? ": " + rep_desc(*r) : std::string(": no attempt")));
     }
-    // the best chain's server moved on by more than a page shows: the later chain replaces it as it stands, and its server
-    // is asked again after the hand-over: rule (4) meets it at its tip of then
-    {
+    // the best chain's server moved on by more than a page shows: its pages are read down to the last header counted, so the
+    // later chain does not replace it. Where no page comes the later one replaces it as it stands, and its server is asked
+    // again after the hand-over: rule (4) meets it at its tip of then
+    for (const bool answers : {true, false}) {
         const std::unique_ptr<KatNode> G = young_chain(net, 5 * k, 780000), C = young_chain(net, 4 * k, 790000);
         Comparing c(net);
         c.je.in.headers_frame_bytes =  // a page: one batch of headers
                 pb::kJoinHeadersFrameHead + k * (1 + c.je.in.buffers.receipt + 1 + 2 * sizeof(std::uint64_t));
-        KatServer g(*G, 503), l(*C, 504);
+        const std::uint64_t id = answers ? 503 : 505;
+        KatServer g(*G, id), l(*C, id + 1);
         g.max_size_frame = l.max_size_frame = c.je.in.headers_frame_bytes;
         g.top = 3 * k;
         std::uint64_t pages = 0;
-        g.on_headers = [&](const pb::Hash32&, pb::ChainHeaders&) {
+        bool quiet = !answers;
+        g.on_headers = [&](const pb::Hash32& stop, pb::ChainHeaders& out) {
             if (++pages == 3) g.top.reset();  // the list is read: up to 5 k from now on
+            if (pages > 3 && quiet) silent(stop, out);
         };
         c.up(g);
         c.up(l);
         const bool over = c.run(kLong);
-        check(over && c.count(503, pb::AttemptEnd::Completed) == 1 && c.took(*C),
-              "compare: the best chain is replaced as it stands where its server's page does not reach down to it" + c.str());
+        if (answers) {
+            check(over && c.count(id, pb::AttemptEnd::Completed) == 1 && c.count(id + 1, pb::AttemptEnd::Completed) == 1
+                          && g.header_requests == 3 + 2 && c.j.adopted() != nullptr
+                          && c.j.adopted()->tip() == at_pos(*G, 3 * k),
+                  "compare: the best chain's server moved on by two pages: both are counted, the later chain does not replace "
+                  "it (" + std::to_string(g.header_requests) + " header requests)" + c.str());
+            continue;
+        }
+        check(over && c.count(id, pb::AttemptEnd::Completed) == 1 && c.took(*C),
+              "compare: the best chain is replaced as it stands where its server's pages do not come" + c.str());
+        quiet = false;
         const std::optional<pb::AttemptReport> r = c.j.run_next();
-        check(r && r->server == 503 && r->end == pb::AttemptEnd::Completed && c.j.last_switch().replaced && c.took(*G),
+        check(r && r->server == id && r->end == pb::AttemptEnd::Completed && c.j.last_switch().replaced && c.took(*G),
               "compare: a best chain replaced as it stood is attempted again after the hand-over" +
                       (r ? ": " + rep_desc(*r) : std::string(": no attempt")));
     }
