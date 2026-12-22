@@ -278,12 +278,11 @@ inline Window resolve_rows(std::vector<BucketRow> rows, const Work& W, std::uint
         if (merges(oid)) owners_merging.insert(oid);
     const bool author_merges = !have_author || author_w.is_zero() || merges(author);
     // merge-back: an owner below the floor returns its share to each contributing
-    // receipt group's miner.
-    for (const Hash32& oid : owners_merging) {
-        for (const BucketRow& r : w.rows)
-            if (r.owner == oid) miner_w[r.miner] += r.w_owner;
-        owner_w[oid] = Work{};  // merged back: no owner share
-    }
+    // receipt group's miner. One pass over the rows, however many owners return
+    // theirs (owners_merging holds no zero identity).
+    for (const BucketRow& r : w.rows)
+        if (owners_merging.count(r.owner) != 0) miner_w[r.miner] += r.w_owner;
+    for (const Hash32& oid : owners_merging) owner_w[oid] = Work{};  // merged back: no owner share
     w.merged_back = !owners_merging.empty() || (have_author && !author_w.is_zero() && author_merges);
     if (author_merges) {
         for (const BucketRow& r : w.rows) miner_w[r.miner] += r.w_author;
