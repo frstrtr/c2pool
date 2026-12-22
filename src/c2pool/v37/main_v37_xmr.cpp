@@ -2064,7 +2064,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         };
         const pb::ServePassOut pass = pb::serve_pass(ops, serve_state, din);
         const bool gate_closed = pass.gate_closed;
-        if (miners_port.due(jobs.has_template())) {
+        if (miners_port.later() && miners_port.due(jobs, nn->index().sync_state().synced)) {
             if (const std::string e = open_miners_port(); !e.empty()) {
                 std::printf("REFUSED: %s\n", e.c_str());
                 port_refused = true;

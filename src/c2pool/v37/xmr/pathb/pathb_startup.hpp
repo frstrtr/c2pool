@@ -295,7 +295,8 @@ inline std::optional<StoreHead> own_store_head(const std::filesystem::path& dir,
 // The start's wait
 // ---------------------------------------------------------------------------
 inline std::string start_port_words(const StartupResult& r) {
-    return r.port_later ? "; the miners' port opens once this node has work to give" : "";
+    return r.port_later ? "; the miners' port opens once this node is level with its Monero peers and has work to give"
+                        : "";
 }
 
 // The line of a start that waits for its starting block's depth.
@@ -499,17 +500,23 @@ inline void follower_pump(const Chain& chain, const Rows& rows) {
 // on all the same: at the end of its walk to it, on the node's own store, or on the Monero peers' answer. It has no work to
 // give then as a rule: its Monero view is behind the network, and a node with no chain of the pool has to take that chain
 // from its peers first, or to wait for its launch order to count. A miner that logs in meanwhile gets no job and does not
-// leave a node that is up. So that port opens at the first pass of the serve loop that holds a template: whatever the
-// template came from, it is work. Until then the port is closed and the miners work at their next pool. Once open it stays
-// open, with a template or without one. A start whose row was held at the first look opens it at once.
+// leave a node that is up. So that port opens at the end of the first pass of the serve loop that has both:
+//   - a job to give: the job source holds a template and the RandomX seed of its Monero parent, whatever the template came
+//     from. Without the seed a login gets no job;
+//   - a Monero view that is level with its peers. The node's own template source has no template before that. A monerod's
+//     template can come earlier, on the pool's old tip: a share on it could find no Monero block.
+// Until then the port is closed and the miners work at their next pool. Once open it stays open, with a job or without one.
+// A start whose row was held at the first look opens it at once.
 class MinersPort {
 public:
     explicit MinersPort(const StartOutcome& start) noexcept : later_(start.without_row) {}
     // The port is still to be opened by the serve loop.
     bool later() const noexcept { return later_; }
-    // Open it at the end of this pass? True once. `has_template`: the job source holds a template now.
-    bool due(bool has_template) noexcept {
-        if (!later_ || !has_template) return false;
+    // Open it at the end of this pass? True once. `jobs`: the job source (PathbJobSource); `synced`: the Monero view is
+    // level with its peers.
+    template <class Jobs>
+    bool due(const Jobs& jobs, bool synced) {
+        if (!later_ || !synced || !jobs.has_template_seed()) return false;
         later_ = false;
         return true;
     }
@@ -519,15 +526,15 @@ private:
 };
 
 // The line of a port that opens later: at the start in place of the listener's, and in each status block until it opens. It
-// names what is missing: the Monero view, or (`synced`) the pool's chain.
+// names what is missing: the level Monero view, or (`synced`) the job.
 inline std::string miners_port_later_line(const std::string& host, std::uint32_t port, bool synced) {
     return "stratum: " + host + ":" + std::to_string(port) +
-           " is not open yet: this node's Monero rows did not hold the pool's starting block when it started, and it has no "
-           "work to give yet: " +
-           (synced ? "it is level with its Monero peers and waits for the pool's chain, or for its launch order to count "
-                     "(template= in the status says more)"
-                   : "it is not level with its Monero peers") +
-           "; the port opens with the first template, the miners work at their next pool until then";
+           " is not open yet: this node's Monero rows did not hold the pool's starting block when it started, and " +
+           (synced ? "it has no job to give yet: it is level with its Monero peers and waits for the pool's chain, for its "
+                     "launch order to count, or for what template= in the status names"
+                   : "it is not level with its Monero peers yet") +
+           "; the port opens once this node is level with them and has a job to give, the miners work at their next pool "
+           "until then";
 }
 
 // ---------------------------------------------------------------------------

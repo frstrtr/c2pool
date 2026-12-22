@@ -1950,7 +1950,7 @@ void startwait() {
     using A = pb::StartAnswer;
     constexpr std::uint64_t deep = pb::kLaunchDepthFirst;
     const pb::Hash32 block = mon_block(kPoolH);
-    const std::string port = "the miners' port opens once this node has work to give";
+    const std::string port = "the miners' port opens once this node is level with its Monero peers and has work to give";
     const pb::StartAsk pending{A::Pending, 0, 1}, yes{A::Confirmed, kPoolH, 2}, none{A::NoAnswer, 0, 4},
             other{A::OtherHeight, kPoolH + 3, 1};
     {  // the walk reaches the starting block, then its depth
@@ -2133,25 +2133,33 @@ void startwait() {
               "after a wait for the depth");
     }
     {  // the miners' port in the serve loop
+        struct Jobs {  // a job source that holds a template, with the seed of its parent or without it
+            bool seed;
+            bool has_template() const { return true; }
+            bool has_template_seed() const { return seed; }
+        };
+        const Jobs seedless{false}, job{true};
         pb::StartOutcome behind, plain;
         behind.without_row = true;
         pb::MinersPort late(behind), now(plain);
-        check(!now.later() && !now.due(true),
+        check(!now.later() && !now.due(job, true),
               "startwait: a miners' port that opens at once leaves nothing for later");
-        const bool shut = late.later() && !late.due(false) && !late.due(false) && late.later();
-        const bool opens = late.due(true) && !late.later();
-        const bool once = !late.due(true) && !late.due(false);
+        const bool shut = late.later() && !late.due(seedless, true) && !late.due(job, false) && late.later();
+        const bool opens = late.due(job, true) && !late.later();
+        const bool once = !late.due(job, true) && !late.due(seedless, false);
         check(shut && opens && once,
-              "startwait: a miners' port that opens later opens at the first pass that holds a template, and once only");
+              "startwait: a miners' port that opens later opens at the first pass with a job to give and a level Monero "
+              "view, and once only");
         const std::string view = pb::miners_port_later_line("127.0.0.1", 9991, false);
         const std::string chain = pb::miners_port_later_line("127.0.0.1", 9991, true);
         for (const std::string& l : {view, chain})
             check(has(l, "127.0.0.1:9991 is not open yet") && has(l, "did not hold the pool's starting block")
-                          && has(l, "the port opens with the first template"),
+                          && has(l, "the port opens once this node is level with them and has a job to give"),
                   "startwait: ... its line says why it is closed and when it opens");
-        check(has(view, "not level with its Monero peers") && !has(view, "the pool's chain")
-                      && !has(chain, "not level") && has(chain, "waits for the pool's chain"),
-              "startwait: ... and which of the two is missing, the Monero view or the pool's chain");
+        check(has(view, "not level with its Monero peers") && !has(view, "no job to give") && !has(chain, "not level")
+                      && has(chain, "waits for the pool's chain, for its launch order to count, or for what template= in "
+                                    "the status names"),
+              "startwait: ... and which of the two is missing, the level Monero view or the job");
     }
 }
 
@@ -21240,8 +21248,9 @@ const char* action_name(pb::TickAction x) {
 //   chain     the pool's chain arrives while the lane is suspended: it stays so until a template is built there; while
 //             the jobs are withdrawn: the lane stays open;
 //   idle      a node that waits and never gave a job suspends nothing;
-//   port      the miners' port of a start without the starting block's row: closed at every pass that holds no template,
-//             open with the first one, for the pool's first node and for a node that joins; it stays open.
+//   port      the miners' port of a start without the starting block's row: closed at every pass that has no job to give,
+//             open with the first one, for the pool's first node and for a node that joins; closed on a template with no
+//             seed, and on one that comes before the Monero view is level; it stays open.
 void launchjob() {
     const KatNet net;
     using Lane = ::c2pool::v37n::xmr::LaneSuspendState;
@@ -21495,7 +21504,7 @@ void launchjob() {
         start.without_row = true;
         const auto opens = [](PassRig& r, pb::MinersPort& p) {  // one pass, and the miners' port at its end
             r.pass(in_attempt(r.js.has_template()));
-            return p.due(r.js.has_template());
+            return p.due(r.js, r.h.mon_synced);
         };
         Harness g(net);
         g.kvs.push_back(std::make_unique<MemoryKv>());  // a store: the node is not caught up after a received carrier
@@ -21530,6 +21539,28 @@ void launchjob() {
         const bool again = opens(joins, joiner);
         check(!again && !joiner.later() && !joins.js.has_template() && open(joins),
               "launchjob: ... a later pass with no template leaves it open, and no miner is sent away");
+        // seed: a template whose Monero parent's seed is not held, on that node's chain
+        PassRig late(g, 0);
+        pb::MinersPort seedless(start);
+        late.no_seed.insert(g[0].make_template(g.now).p_r);
+        const bool blind = opens(late, seedless);
+        const bool held = late.js.has_template() && !late.js.has_template_seed() && late.mine_job() == 0;
+        late.no_seed.clear();
+        late.pass(in_check());
+        const bool given = seedless.due(late.js, g.mon_synced);
+        check(!blind && held && given && late.mine_job() != 0,
+              "launchjob: the miners' port on a template with no seed: closed, a login would get no job; open once the "
+              "seed is given to it");
+        // level: a template that did not wait for the node's own Monero view
+        PassRig early_work(g, 0);
+        pb::MinersPort walking(start);
+        g.mon_synced = false;
+        const bool unlevel = opens(early_work, walking);
+        const bool work = early_work.mine_job() != 0;
+        g.mon_synced = true;
+        const bool levels = opens(early_work, walking);
+        check(!unlevel && work && levels && !walking.later(),
+              "launchjob: the miners' port with a job before the Monero view is level: closed; open once it is level");
     }
 }
 
