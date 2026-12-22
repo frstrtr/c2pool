@@ -30,11 +30,17 @@
 // template once more while another thread writes the chain image, which holds
 // the index's lock; and the row weights' save, which the loop's thread makes
 // once a minute without the node's lock.
+// Then the job of one miner (make_job), which the listener makes for each of its
+// connections at every template, each under the node's lock: with two payees in
+// the window and with as many as the test net has, with an empty block and with a
+// full one. The first job of a template computes the keys of its outputs; the
+// next ones find them.
 //
 // NOT DRIVEN: the wait for the lock behind the relay's threads; the Monero
-// source and its transactions (the templates here are empty); RandomX (the
-// model answers at once); the jobs and their way to the miners; the seed
-// memo's event at a new Monero tip; the web view and the log.
+// source and its transactions (the templates of the passes are empty; those of
+// the jobs' full block are ids and weights alone); RandomX (the model answers at
+// once); the jobs' way to the miners; the seed memo's event at a new Monero tip;
+// the web view and the log.
 //
 // A program to run by hand, on the machine in question. It judges nothing: its
 // numbers are the machine's, so it is no test, it is not registered with ctest
@@ -152,6 +158,7 @@ struct Monero {
     Hash pool_block{};  // at POOL_H
     std::uint64_t height = ROOT;
     std::uint64_t agc = pathb_kat::kTailAgc;
+    std::vector<pb::TemplateTx> txs;  // the source's transactions
 
     explicit Monero(const std::string& table) : rows(table) {
         idx.subscribe_rows([this](const nat::ConsensusState& st, const nat::ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); });
@@ -210,7 +217,7 @@ struct Monero {
             if (!b) return std::nullopt;
             return b->id;
         };
-        o.tx_source = []() { return std::vector<pb::TemplateTx>{}; };
+        o.tx_source = [this]() { return txs; };
         return o;
     }
 };
@@ -260,10 +267,11 @@ struct Pool {
     std::unique_ptr<pb::PathbNode> node;
     std::uint32_t nonce = 0;
     std::uint64_t sum = 0;  // what the views read, printed, so that no read is left out
+    std::size_t payees = 2;
 
     std::optional<pb::PathbJob> job(const pb::PathbTemplate& t, std::uint32_t extra) {
         pb::PathbSession session;
-        session.payee = net.refs[extra % 2];
+        session.payee = net.refs[extra % payees];
         for (int i = 0; i < 4; ++i) session.extra_nonce[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(extra >> (8 * i));
         return pathb_kat::job_seeded(node->make_job(t, session), [this](const pb::Hash32& p_r) { return m.seed_of(p_r); });
     }
@@ -300,15 +308,20 @@ struct Pool {
     }
 };
 
-bool measure(Pool& p, std::uint64_t rows) {
-    while (p.m.held() < rows)
-        if (!p.m.step()) return false;
-    // a pool from its first share, a journal long: nothing left of the size before
+// A pool from its first share, a journal long: nothing left of the pool before.
+bool start_pool(Pool& p) {
     p.node = std::make_unique<pb::PathbNode>(p.config, p.m.io(), nullptr);
     for (std::uint64_t i = 0; i < pb::journal_j0(pb::kRuledLaneParams, pb::kSealDepth); ++i) {
         Times v, t, l, f, s;
         if (!p.pass(v, t, l, f, s)) return false;
     }
+    return true;
+}
+
+bool measure(Pool& p, std::uint64_t rows) {
+    while (p.m.held() < rows)
+        if (!p.m.step()) return false;
+    if (!start_pool(p)) return false;
     const std::uint64_t cap = pb::relay_horizons(pb::kRuledLaneParams).pending_cap;
     for (const bool full : {false, true}) {
         const std::size_t waiting = full ? p.fill(cap) : p.node->pending().size();
@@ -344,6 +357,48 @@ bool measure(Pool& p, std::uint64_t rows) {
     return true;
 }
 
+// More than a block holds: ids and weights as v37_xmr_pathb_node_kat's full block has them.
+std::vector<pb::TemplateTx> block_of_txs() {
+    std::vector<pb::TemplateTx> v;
+    for (std::uint64_t k = 0; k < 240; ++k) {
+        pb::TemplateTx t;
+        t.hash = tag_id(k);
+        t.weight = 1400 + (k * 37) % 2048;
+        t.fee = 30000000 + 7919 * k;
+        v.push_back(t);
+    }
+    return v;
+}
+
+bool measure_jobs(Pool& p) {
+    for (const std::size_t payees : {std::size_t{2}, p.net.refs.size()}) {
+        p.payees = payees;
+        p.m.txs.clear();
+        if (!start_pool(p)) return false;
+        for (const bool full : {false, true}) {
+            if (full) p.m.txs = block_of_txs();
+            Times first, next;
+            std::size_t outs = 0, txs = 0;
+            for (int i = 0; i < PASSES; ++i) {
+                Times v, t, l, f, s;
+                if (!p.pass(v, t, l, f, s)) return false;  // a new best tip
+                const pb::PathbTemplate now = pathb_kat::listed(*p.node, p.node->make_template(0));
+                for (int k = 0; k <= PASSES; ++k) {
+                    const std::uint32_t x = 0x80000000u + static_cast<std::uint32_t>(k);
+                    const std::optional<pb::PathbJob> j = (k == 0 ? first : next).of([&] { return p.job(now, x); });
+                    if (!j) return false;
+                    outs = j->miner_tx.outs.size();
+                }
+                txs = now.txs.size();
+            }
+            std::printf("a miner's job, %3zu outputs, %4zu transactions | ms, median / longest%s%s\n", outs, txs,
+                        first.text("a template's first").c_str() + 2, next.text("the next").c_str());
+            std::fflush(nullptr);
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -364,6 +419,7 @@ int main(int argc, char** argv) {
         c.genesis_prev = m.pool_block;
         Pool p{net, m, c, nullptr};
         for (const std::uint64_t n : sizes) ok = ok && measure(p, n);
+        ok = ok && measure_jobs(p);
         std::printf("(%llu)\n", static_cast<unsigned long long>(p.sum));
     }
     std::filesystem::remove_all(dir);
