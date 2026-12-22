@@ -1,0 +1,474 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (c) 2026, The c2pool developers (frstrtr/c2pool)
+//
+// This file is part of c2pool and is distributed under the terms of the GNU
+// Affero General Public License, version 3 or (at your option) any later
+// version. See COPYING in the repository root.
+//
+// ===========================================================================
+// src/c2pool/v37/test/v37_xmr_pathb_behind_kat.cpp
+//
+// A pool that falls behind Monero goes on. Each share stands on Monero blocks
+// near the share before it, at most two above it, and its window reads the 735
+// rows under that share's parent. A pool falls behind in two ways: it makes no
+// share for a while, or its shares come so slowly that Monero makes more than
+// two blocks between them. A node that kept its newest 2,048 rows and no more
+// could then neither build the next share nor judge it once the newest one
+// stood 1,314 blocks deep, and the pool's chain ended there with the work not
+// yet paid.
+//
+// REAL ChainIndex at the shipped 2,048 rows, REAL follower rows and view, REAL
+// PathbNodes and stores, over 3,000 scripted Monero blocks on a boot row; a
+// model proof of work. The rows' floor travels as in the daemon: the first one
+// from the pool's identity (first_rows_floor), then the node's own at each pass
+// (pool_rows_pass).
+//
+//   F  THE FALL     nine Monero blocks between two shares, so the pool falls
+//                   back by seven a share, to 1,472 blocks. At every step the
+//                   builder builds, the share is placed, a second node judges
+//                   and places it, and the index holds exactly the rows from
+//                   the floor up. A third node whose index knows the count
+//                   alone places them up to 1,313 blocks and defers the first
+//                   one past that: what the others hold on to.
+//                   Then Monero stands and the pool climbs back, two blocks a
+//                   share, to a share on the Monero tip.
+//   M  MORE ROWS    that third node's store beside an index with the rows: the
+//                   frames it deferred are placed, in order, to the same lane
+//                   state. Rows turn a deferral into a judgement, never into a
+//                   strike on what an honest node sent.
+//   P  THE PAUSE    no share for two days of Monero blocks: the next share is
+//                   built, placed and judged. Then the builder stops and starts
+//                   again 500 blocks later, its index walked on before its
+//                   store is opened: from its chain image, and without one, from
+//                   the boot row, with neither image nor row weights.
+//
+// Network-free, RandomX-free. Nonzero exit on any failure.
+// ===========================================================================
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "c2pool/v37/xmr/pathb/pathb_follower_rows.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_node.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_node_rx.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_startup.hpp"
+#include "impl/xmr/native/chain/xmr_chain_index.hpp"
+#include "impl/xmr/native/consensus/xmr_reward.hpp"
+#include "impl/xmr/pathb/test/pathb_kat_node.hpp"
+
+namespace nat = c2pool::xmr::native;
+namespace pb  = c2pool::xmr::pathb;
+using nat::BlockEntry;
+using nat::ChainIndex;
+using nat::ChainIndexOptions;
+using nat::Hash;
+using pathb_kat::check;
+
+namespace {
+
+// ---- the Monero chain: blocks on one boot row, in tail emission ----------------
+constexpr std::uint8_t  MAJOR  = nat::MAX_IMPLEMENTED_HF_VERSION;
+constexpr std::uint64_t ROOT   = 10000;                    // the boot row's height
+constexpr std::uint64_t GAP    = 3000;                     // blocks above it: more than the rows an index keeps by count
+constexpr std::uint64_t POOL_H = ROOT + 1000;              // the pool's starting block
+constexpr std::uint64_t DIFF   = pathb_kat::kMonDiff;      // every block's difficulty: one block in 120 s
+constexpr std::uint64_t COUNT  = 2048;                     // the shipped row_retention
+constexpr std::uint64_t LAST   = COUNT - pb::DIFFICULTY_BLOCKS_COUNT;  // 1,313: the deepest parent with its window in them
+constexpr std::uint64_t PAUSE  = 1440;                     // two days of Monero blocks
+constexpr std::uint64_t DOWN   = 500;                      // blocks while the builder is off
+
+std::uint64_t ts_at(std::uint64_t h) { return pathb_kat::kTs0 + 120 * h; }
+nat::U128 u128_of(std::uint64_t lo) { nat::U128 d; d.lo = lo; d.hi = 0; return d; }
+Hash tag_id(std::uint64_t tag) {
+    Hash h{};
+    for (std::size_t i = 0; i < 8; ++i) h[i] = static_cast<std::uint8_t>((tag >> (8 * i)) & 0xff);
+    h[31] = 0x5a;
+    return h;
+}
+std::uint64_t base_at(std::uint64_t agc) {
+    std::uint64_t base = 0;
+    (void)nat::get_block_reward(300'000, 300, agc, nat::hf_rules_version(MAJOR), base);
+    return base;
+}
+// The cold-boot KAT's block: one coinbase output, no transactions.
+BlockEntry make_block(std::uint64_t timestamp, const Hash& prev, std::uint32_t nonce, std::uint64_t height,
+                      std::uint64_t reward) {
+    std::vector<std::uint8_t> b;
+    const auto v = [&](std::uint64_t x) { nat::blob_write_varint(b, x); };
+    v(MAJOR); v(MAJOR); v(timestamp);
+    b.insert(b.end(), prev.begin(), prev.end());
+    for (int i = 0; i < 4; ++i) b.push_back(static_cast<std::uint8_t>((nonce >> (8 * i)) & 0xff));
+    v(2); v(height + 60); v(1); b.push_back(0xFF); v(height); v(1); v(reward);
+    b.push_back(0x03);
+    for (int i = 0; i < 32; ++i) b.push_back(static_cast<std::uint8_t>(0x10 + ((i + height) & 0x3f)));
+    b.push_back(static_cast<std::uint8_t>(height & 0xff));
+    v(33); b.push_back(0x01);
+    for (int i = 0; i < 32; ++i) b.push_back(static_cast<std::uint8_t>(0x40 + i));
+    b.push_back(0x00);
+    v(0);
+    BlockEntry e;
+    e.block_blob = std::move(b);
+    return e;
+}
+Hash id_of(const BlockEntry& e) {
+    nat::EvaluatedBlock ev;
+    std::string why;
+    if (nat::evaluate_block(e, ev, why) != nat::EvalStatus::Ok) return Hash{};
+    return ev.input.identity.id;
+}
+nat::ChainRow root_row() {
+    nat::ChainRow row;
+    row.height = ROOT; row.id = tag_id(ROOT); row.prev_id = tag_id(ROOT - 1); row.timestamp = ts_at(ROOT);
+    row.major_version = MAJOR; row.minor_version = MAJOR; row.block_weight = 80; row.long_term_weight = 80;
+    row.difficulty = u128_of(DIFF); row.cumulative_difficulty = u128_of(DIFF * ROOT);
+    row.already_generated_coins = pathb_kat::kTailAgc;
+    row.pow_verified = true;
+    return row;
+}
+struct Chain {
+    std::vector<BlockEntry> blocks;  // [k] at ROOT + k, k >= 1
+    std::vector<Hash> ids;           // [k] at ROOT + k
+    Chain() : blocks(GAP + 1), ids(GAP + 1) {
+        ids[0] = root_row().id;
+        std::uint64_t agc = pathb_kat::kTailAgc;
+        for (std::uint64_t k = 1; k <= GAP; ++k) {
+            const std::uint64_t h = ROOT + k;
+            blocks[k] = make_block(ts_at(h), ids[k - 1], static_cast<std::uint32_t>(h * 31), h, base_at(agc));
+            agc = nat::accumulate_generated_coins(agc, base_at(agc));
+            ids[k] = id_of(blocks[k]);
+        }
+    }
+};
+
+class ModelVerifier {
+public:
+    enum class VerifyStatus { Accept, BelowTarget, SeedNotResident, NotInitialized };
+    bool prefetch_epoch(const Hash&, const std::optional<Hash>&) { return true; }
+    bool seed_resident(const Hash&) const { return true; }
+    VerifyStatus verify(const std::uint8_t*, std::size_t, const Hash&, std::uint64_t, std::uint64_t, std::uint8_t out[32]) {
+        for (int i = 0; i < 32; ++i) out[i] = static_cast<std::uint8_t>(i);
+        return VerifyStatus::Accept;
+    }
+};
+
+// ---- one node's Monero side, as the daemon builds it ----------------------------
+// `floor`: the first rows floor, or none: an index that keeps the count and hears no report.
+struct Monero {
+    ModelVerifier mv;
+    nat::LightVerifierPowSource<ModelVerifier> src{mv};
+    ChainIndex idx;
+    pb::PathbFollowerRows rows;
+    pb::FollowerBranchView view{rows};
+    pb::SeedMemo seeds;
+    pb::SeedRowsHold hold;
+
+    static ChainIndexOptions options(std::optional<std::uint64_t> floor) {
+        ChainIndexOptions o;
+        o.net = nat::XmrNet::Regtest;
+        o.require_pow = false;
+        o.rows_floor = floor;
+        return o;
+    }
+    Monero(const std::filesystem::path& table, std::optional<std::uint64_t> floor)
+        : idx(options(floor), src), rows(table.string()) {
+        idx.subscribe_rows([this](const nat::ConsensusState& st, const nat::ChainRow& row, bool seeded) {
+            rows.on_row(st, row, seeded);
+        });
+        rows.bind(&idx);
+        hold = pb::index_seed_rows(idx, rows);
+    }
+    Monero(const Monero&) = delete;
+    Monero& operator=(const Monero&) = delete;
+
+    void boot() {
+        std::vector<nat::DifficultyRow> window;
+        std::vector<std::uint64_t> stamps;
+        for (std::uint64_t h = ROOT + 1 - nat::DIFFICULTY_BLOCKS_COUNT; h <= ROOT; ++h) {
+            window.push_back(nat::DifficultyRow{ts_at(h), u128_of(DIFF * h)});
+            if (h + nat::BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW > ROOT) stamps.push_back(ts_at(h));
+        }
+        const std::vector<std::uint64_t> weights(nat::CRYPTONOTE_REWARD_BLOCKS_WINDOW, root_row().block_weight);
+        const std::uint64_t seed = nat::rx_seedheight(ROOT + 1);
+        idx.seed_direct(root_row(), window, weights, weights, stamps, {{seed, tag_id(seed)}});
+    }
+    std::uint64_t tip() const {
+        const auto t = idx.tip();
+        return t ? t->height : 0;
+    }
+    std::uint64_t oldest() const {
+        const auto r = idx.oldest_row();
+        return r ? r->height : 0;
+    }
+    // Monero makes the blocks up to `to`.
+    bool walk(const Chain& c, std::uint64_t to) {
+        for (std::uint64_t h = tip() + 1; h <= to; ++h)
+            if (idx.offer_block(nullptr, c.blocks[h - ROOT], false).outcome != nat::OfferOutcome::Connected) return false;
+        return tip() == to;
+    }
+    std::optional<pb::Hash32> seed_of(const pb::Hash32& p_r) {
+        std::optional<pb::Hash32> out;
+        hold([&](const pb::ISeedRows& r) { out = seeds.seed_of(r, p_r); });
+        return out;
+    }
+    pb::PathbNodeIo io() {
+        pb::PathbNodeIo o;
+        o.monero = &view;
+        o.resolve_pr = [this](const pb::Hash32& p_r) {
+            return pb::resolve_pr_on_branch(view, rows, p_r,
+                                            [this](const pb::Hash32& id) { return idx.verified_child_version(id); });
+        };
+        o.seed_of = [this](const pb::Hash32& p_r) { return seed_of(p_r); };
+        o.verify = [](const pb::HashingBlob&, std::uint64_t, const pb::Hash32&) { return true; };
+        o.monero_tip = [this]() -> std::optional<std::uint64_t> { return tip(); };
+        o.monero_block_at = [this](std::uint64_t h) -> std::optional<pb::Hash32> {
+            const auto b = idx.by_height(h);
+            if (!b) return std::nullopt;
+            return b->id;
+        };
+        o.tx_source = []() { return std::vector<pb::TemplateTx>{}; };
+        return o;
+    }
+};
+
+// ---- the pool --------------------------------------------------------------------
+// The first rows floor of a start with this pool's identity, raw as the scripted net's.
+std::uint64_t first_floor() {
+    return pb::first_rows_floor(pb::kRuledLaneParams, pb::LaneNet::Regtest, 0, std::nullopt,
+                                pb::RawStartInputs{std::nullopt, std::to_string(POOL_H)});
+}
+pb::PathbNodeConfig config(const pathb_kat::KatNet& net, const Chain& c, bool launch) {
+    pb::PathbNodeConfig n = pathb_kat::Harness(net).config(pathb_kat::kat_table(net), launch);
+    n.identity.height = POOL_H;
+    n.genesis_prev = c.ids[POOL_H - ROOT];
+    return n;
+}
+// How far the pool's newest share stands behind the Monero tip.
+std::uint64_t behind(const Monero& m, const pb::PathbNode& n) { return m.tip() + 1 - n.tree().best().h; }
+// The floor by its words, not by the function under test: the lower of the record J back and the open bins' lowest bin,
+// 735 rows under it.
+std::uint64_t floor_due(const pb::PathbNode& n) {
+    const pb::LaneView v = n.store().view_at(n.store().best_tip());
+    const std::uint64_t J = n.store().journal_depth();
+    const std::uint64_t back = v.record(v.pos() > J ? v.pos() - J : 0);
+    const std::uint64_t open = v.record(v.pos()) - (pb::kOpenBins + pb::kFreshMax - 1);
+    return std::min(back, open) - pb::DIFFICULTY_BLOCKS_COUNT;
+}
+// The oldest row an index holds at the tip `m` under that floor: the boot row until the count lets rows go.
+std::uint64_t oldest_due(std::uint64_t m, std::uint64_t floor) {
+    if (m - ROOT + 1 <= COUNT) return ROOT;
+    return std::max(ROOT, std::min(m + 1 - COUNT, floor));
+}
+
+// One share of a node on its newest one, as the serve loop and a miner make it.
+struct Share {
+    pb::TemplateStatus status = pb::TemplateStatus::Defer;
+    pb::NodeAction action = pb::NodeAction::None;
+    std::uint64_t h = 0;
+    std::vector<std::uint8_t> frame;
+    bool placed() const { return status == pb::TemplateStatus::Ok && action == pb::NodeAction::Placed && !frame.empty(); }
+};
+Share make_share(pb::PathbNode& n, Monero& m, const pathb_kat::KatNet& net, std::uint32_t nonce) {
+    Share s;
+    const pb::PathbTemplate t = pathb_kat::listed(n, n.make_template(0));
+    s.status = t.status;
+    s.h = t.h;
+    if (t.status != pb::TemplateStatus::Ok) return s;
+    pb::PathbSession session;
+    session.payee = net.refs[nonce % 2];
+    for (int i = 0; i < 4; ++i) session.extra_nonce[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(nonce >> (8 * i));
+    const std::optional<pb::PathbJob> job =
+            pathb_kat::job_seeded(n.make_job(t, session), [&m](const pb::Hash32& p_r) { return m.seed_of(p_r); });
+    if (!job) return s;
+    s.action = n.on_own_share(*job, nonce, pb::Hash32{}).action;
+    if (s.action != pb::NodeAction::Placed) return s;
+    if (const pb::CarrierBodyV3* b = n.bodies().get(n.tree().best().id))
+        s.frame = pb::encode_fc_carrier(0, *b, pb::kRMax).value_or(std::vector<std::uint8_t>{});
+    return s;
+}
+// `count` shares while Monero stands, each placed by both.
+bool even_shares(pb::PathbNode& a, pb::PathbNode& b, Monero& m, const pathb_kat::KatNet& net, std::uint32_t count,
+                 std::vector<std::vector<std::uint8_t>>* frames = nullptr) {
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const Share s = make_share(a, m, net, i);
+        if (!s.placed() || b.on_carrier(0, s.frame).action != pb::NodeAction::Placed) return false;
+        if (frames) frames->push_back(s.frame);
+    }
+    return true;
+}
+// A node from its store, as after a stop.
+std::unique_ptr<pb::PathbNode> reopened(const pathb_kat::MemoryKv& kept, const pathb_kat::KatNet& net, const Chain& c, Monero& m) {
+    pathb_kat::MemoryKv kv = kept;
+    pb::LoadInputs in;
+    in.T = pathb_kat::kat_table(net);
+    in.journal_depth = pb::journal_j0(in.p, pb::kSealDepth);
+    pb::LoadResult lr = pb::pathb_load(kv, net.pool_id, net.rules_g, in);
+    if (lr.fault != pb::StoreFault::None || !lr.state) return nullptr;
+    return std::make_unique<pb::PathbNode>(config(net, c, true), m.io(), std::move(*lr.state), nullptr);
+}
+std::string at(std::uint64_t lag) { return std::to_string(lag) + " blocks behind"; }
+
+// ---- F, M: shares that come too slowly ------------------------------------------
+void fall(const Chain& c, const pathb_kat::KatNet& net, const std::filesystem::path& dir) {
+    constexpr std::uint64_t STEP = 9;    // Monero blocks between two shares
+    constexpr std::uint64_t STEPS = 210;
+    constexpr std::uint32_t EVEN = 20;
+    Monero one(dir / "fall_rows", first_floor()), two(dir / "fall_count", std::nullopt);
+    one.boot();
+    two.boot();
+    pathb_kat::MemoryKv store_c;
+    pb::PathbNode a(config(net, c, true), one.io(), nullptr), b(config(net, c, false), one.io(), nullptr),
+            count(config(net, c, false), two.io(), &store_c);
+    std::vector<std::vector<std::uint8_t>> frames;
+    bool ok = one.walk(c, POOL_H + 2) && two.walk(c, POOL_H + 2) && even_shares(a, b, one, net, EVEN, &frames);
+    for (const auto& f : frames) ok = ok && count.on_carrier(0, f).action == pb::NodeAction::Placed;
+    check(ok && behind(one, a) == 0, "fall: twenty shares on the Monero tip, placed by all three nodes");
+    if (!ok) return;
+
+    std::uint64_t lag = 0, went = 0, rows_bad = 0, count_last = 0, count_stop = 0;
+    pb::NodeEventResult stop;
+    std::vector<std::vector<std::uint8_t>> late;  // from the first one the count's node defers
+    for (std::uint64_t k = 1; k <= STEPS; ++k) {
+        if (!one.walk(c, one.tip() + STEP) || !two.walk(c, two.tip() + STEP)) break;
+        pb::pool_rows_pass(one.idx, a.monero_rows_floor());
+        pb::pool_rows_pass(two.idx, count.monero_rows_floor());  // an index that declares no pool
+        lag = behind(one, a);
+        if (rows_bad == 0 && one.oldest() != oldest_due(one.tip(), floor_due(a))) rows_bad = lag;
+        const Share s = make_share(a, one, net, static_cast<std::uint32_t>(1000 + k));
+        if (!s.placed() || b.on_carrier(0, s.frame).action != pb::NodeAction::Placed) break;
+        went = lag;
+        if (count_stop == 0) {
+            const pb::NodeEventResult r = count.on_carrier(0, s.frame);
+            if (r.action == pb::NodeAction::Placed) {
+                count_last = lag;
+            } else {
+                count_stop = lag;
+                stop = r;
+            }
+        }
+        if (count_stop != 0) late.push_back(s.frame);
+    }
+    std::printf("  fall: %llu steps of %llu blocks; %llu behind at the last share; the oldest row %llu of a boot row %llu; "
+                "the count alone: placed to %llu, not at %llu\n",
+                static_cast<unsigned long long>(STEPS), static_cast<unsigned long long>(STEP), static_cast<unsigned long long>(went),
+                static_cast<unsigned long long>(one.oldest()), static_cast<unsigned long long>(ROOT),
+                static_cast<unsigned long long>(count_last), static_cast<unsigned long long>(count_stop));
+    check(went == 7 * STEPS + 2 && went > LAST,
+          "fall: nine Monero blocks a share: the pool goes on past the lag where the count alone ends, each share built, "
+          "placed and judged (stopped at " + at(lag) + ", the last share " + at(went) + ")");
+    check(rows_bad == 0 && one.oldest() > ROOT && one.oldest() + COUNT < one.tip() + 1,
+          "fall: at every step the index holds the rows from the pool's floor up and no older one (the first wrong step " +
+                  at(rows_bad) + ", now from " + std::to_string(one.oldest()) + ")");
+    check(count_last <= LAST && count_last + STEP > LAST && count_stop > LAST && stop.action == pb::NodeAction::Parked &&
+                  stop.admit.missing == pb::Missing::MissingBlock,
+          "fall: the control: with the count alone a node places the shares to " + at(count_last) + " and defers the one at " +
+                  std::to_string(count_stop) + " for a missing row");
+
+    // M: that node's store beside the rows
+    const std::unique_ptr<pb::PathbNode> again = reopened(store_c, net, c, one);
+    std::size_t placed = 0;
+    if (again)
+        for (const auto& f : late) {
+            if (again->on_carrier(0, f).action != pb::NodeAction::Placed) break;
+            ++placed;
+        }
+    check(again && !late.empty() && placed == late.size() && again->lane_digest() == b.lane_digest(),
+          "more: the frames deferred without the rows are placed with them, in order, none struck, to the same lane state (" +
+                  std::to_string(placed) + " of " + std::to_string(late.size()) + ")");
+
+    // F: the climb back
+    std::uint64_t climbed = 0;
+    bool level = false;
+    while (went == 7 * STEPS + 2 && !level && climbed < went) {
+        const Share s = make_share(a, one, net, static_cast<std::uint32_t>(5000 + climbed));
+        if (!s.placed() || b.on_carrier(0, s.frame).action != pb::NodeAction::Placed) break;
+        ++climbed;
+        level = s.h == one.tip() + 1;
+    }
+    check(level && climbed == (went - pb::kFreshMax) / pb::kFreshMax,
+          "fall: Monero stands and the pool climbs back two blocks a share, to a share on the tip (" + std::to_string(climbed) +
+                  " shares, level " + std::to_string(level ? 1 : 0) + ")");
+}
+
+// ---- P: no share at all ----------------------------------------------------------
+void pause(const Chain& c, const pathb_kat::KatNet& net, const std::filesystem::path& dir) {
+    const std::filesystem::path table = dir / "pause_rows";
+    Monero m(table, first_floor());
+    m.boot();
+    pathb_kat::MemoryKv store;
+    pb::PathbNode a(config(net, c, true), m.io(), &store), b(config(net, c, false), m.io(), nullptr);
+    bool ok = m.walk(c, POOL_H + 2) && even_shares(a, b, m, net, 20);
+    check(ok && behind(m, a) == 0, "pause: twenty shares on the Monero tip, placed by both nodes");
+    if (!ok) return;
+    ok = m.walk(c, m.tip() + PAUSE);
+    pb::pool_rows_pass(m.idx, a.monero_rows_floor());
+    const std::uint64_t lag = behind(m, a);
+    const std::uint64_t oldest = m.oldest(), due = oldest_due(m.tip(), floor_due(a));
+    const Share s = make_share(a, m, net, 1000);
+    const bool judged = s.placed() && b.on_carrier(0, s.frame).action == pb::NodeAction::Placed;
+    check(ok && lag == PAUSE && lag > LAST && judged && oldest == due,
+          "pause: after two days without a share the next one is built, placed and judged (" + at(lag) + ", rows from " +
+                  std::to_string(oldest) + ")");
+    if (!judged) return;
+
+    // the builder stops: its rows' weights, its chain image, its store
+    std::vector<std::uint8_t> image;
+    std::string why;
+    const bool kept = m.rows.save(why) && m.idx.save_snapshot(image, why);
+    check(kept, "pause: the row weights and the chain image are written: " + why);
+    const std::uint64_t up = m.tip() + DOWN;
+
+    // it starts again when Monero is further on; its index walks before its store is opened
+    {
+        Monero r(table, first_floor());
+        const bool rows = r.rows.load(why) && r.idx.load_snapshot(image, why);
+        const std::string said = why;
+        const bool walked = rows && r.walk(c, up);
+        const std::unique_ptr<pb::PathbNode> n = walked ? reopened(store, net, c, r) : nullptr;
+        if (n) pb::pool_rows_pass(r.idx, n->monero_rows_floor());
+        const std::uint64_t want = n ? oldest_due(up, floor_due(*n)) : 0;
+        const Share x = n ? make_share(*n, r, net, 2000) : Share{};
+        check(walked && x.placed() && behind(r, *n) == PAUSE + DOWN - 2 * pb::kFreshMax && r.oldest() == want,
+              "pause: the builder started again from its chain image goes on where it stopped (image " + std::to_string(rows ? 1 : 0) +
+                      (said.empty() ? "" : " " + said) + ", status " + std::to_string(static_cast<int>(x.status)) + ", rows from " +
+                      std::to_string(r.oldest()) + ")");
+    }
+    // the image and the weights lost: the walk from the boot row brings both back
+    {
+        Monero r(dir / "pause_rows_lost", first_floor());
+        r.boot();
+        const bool walked = r.walk(c, up);
+        const std::unique_ptr<pb::PathbNode> n = walked ? reopened(store, net, c, r) : nullptr;
+        if (n) pb::pool_rows_pass(r.idx, n->monero_rows_floor());
+        const std::uint64_t want = n ? oldest_due(up, floor_due(*n)) : 0;
+        const Share x = n ? make_share(*n, r, net, 2000) : Share{};
+        check(walked && x.placed() && r.oldest() == want,
+              "pause: started again without image and weights it walks from the boot row and goes on (status " +
+                      std::to_string(static_cast<int>(x.status)) + ", rows from " + std::to_string(r.oldest()) + ")");
+    }
+}
+
+}  // namespace
+
+int main() {
+    std::printf("v37_xmr_pathb_behind_kat\n");
+    const std::filesystem::path dir =
+            std::filesystem::temp_directory_path() / ("v37-xmr-behind-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const Chain c;
+    const pathb_kat::KatNet net;
+    check(COUNT == ChainIndexOptions{}.row_retention && LAST == 1313,
+          "the count of this test is the shipped one: 2,048 rows hold the window of a parent up to 1,313 blocks deep");
+    fall(c, net, dir);
+    pause(c, net, dir);
+    std::filesystem::remove_all(dir);
+    return pathb_kat::finish("v37_xmr_pathb_behind_kat");
+}
