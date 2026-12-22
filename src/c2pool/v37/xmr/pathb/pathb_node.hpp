@@ -180,6 +180,8 @@ struct PathbNodeIo {
     // the follower's main chain: its tip height and the block at a height
     std::function<std::optional<std::uint64_t>()> monero_tip;
     std::function<std::optional<Hash32>(std::uint64_t height)> monero_block_at;
+    // the height of the oldest main-chain row it holds (unset: not known); older rows are trimmed
+    std::function<std::optional<std::uint64_t>()> monero_oldest_row;
     // the template's candidate transactions, in the source's priority order
     std::function<std::vector<TemplateTx>()> tx_source;
     // a frame to one peer; a frame to every peer but `except` (relay policy)
@@ -4095,13 +4097,23 @@ private:
     // The template gate's state: not caught up (K_NCU).
     bool gate_applies() const noexcept { return not_caught_up_; }
     // The depth of the pool's starting block on the node's Monero chain now; none: no tip, or that chain holds another
-    // block at its height, or none.
+    // block at its height, or none. A block below the oldest row held is one whose row was trimmed: its depth is known by
+    // its height alone, and it is given only past the launch day. So the arithmetic can end a launch order and never makes
+    // one count: 60 to 62 blocks deep is read from a held row with the right id.
     std::optional<std::uint64_t> starting_depth() const {
         const std::optional<std::uint64_t> tip = io_.monero_tip ? io_.monero_tip() : std::nullopt;
         if (!tip || !io_.monero_block_at) return std::nullopt;
-        const std::optional<Hash32> at = io_.monero_block_at(cfg_.identity.height);
-        if (!at || *at != cfg_.genesis_prev) return std::nullopt;
-        return starting_block_depth(*tip, cfg_.identity.height);
+        const std::uint64_t height = cfg_.identity.height;
+        const std::uint64_t depth = starting_block_depth(*tip, height);
+        const std::optional<Hash32> at = io_.monero_block_at(height);
+        if (!at) {
+            const std::optional<std::uint64_t> oldest = io_.monero_oldest_row ? io_.monero_oldest_row() : std::nullopt;
+            const bool trimmed = oldest && height < *oldest;
+            if (!trimmed || depth <= kLaunchDepthLast) return std::nullopt;
+            return depth;
+        }
+        if (*at != cfg_.genesis_prev) return std::nullopt;
+        return depth;
     }
     // The first round ends at its reply or at its request's P-53.
     void end_first_round() {

@@ -1223,6 +1223,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         if (!b) return std::nullopt;
         return b->id;
     };
+    io.monero_oldest_row = [nn]() -> std::optional<std::uint64_t> {
+        const auto r = nn->index().oldest_row();
+        if (!r) return std::nullopt;
+        return r->height;
+    };
     io.tx_source = [&cur_cands]() { return cur_cands; };
     io.monero_synced = [nn]() { return nn->index().sync_state().synced; };
     io.launch_sign = [&sign]() { return sign.sign(); };
