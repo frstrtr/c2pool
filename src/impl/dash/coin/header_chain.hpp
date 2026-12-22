@@ -1074,34 +1074,27 @@ public:
     void set_on_tip_changed(TipChangedCallback cb) { m_on_tip_changed = std::move(cb); }
 
 private:
-    /// A persisted store whose tip does not run through the fast-start anchor
-    /// (written before the anchor rule) re-selects its tip at load: the
-    /// highest-work stored header that does descend from the anchor (at
-    /// least the anchor itself). Without this, headers the store already holds
-    /// are refused as duplicates and the tip could never move again.
+    /// Take up the stored headers under THIS build's fast-start anchor.
+    ///
+    /// Two things a store may hold do not fit it: a tip that is on no chain
+    /// through the anchor, and headers at or above the anchor on no chain
+    /// through it. Both come from a build without this anchor or with another
+    /// one, for example a newer build that started from a later block.
+    ///
+    ///  - The tip is re-selected: the highest-work stored header that descends
+    ///    from the anchor, at least the anchor itself. If the anchor is not
+    ///    held, init() starts from it as with an empty store.
+    ///  - Those headers are removed. A header the store holds is refused as a
+    ///    duplicate, so the chain would end below the first of them. The network
+    ///    sends them again, and they are judged on their real parent.
+    ///
+    /// Headers below the anchor stay, for lookups.
     void reselect_anchored_tip()
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (!m_params.fast_start_checkpoint.has_value() || m_tip.IsNull()) return;
+        if (!m_params.fast_start_checkpoint.has_value() || m_headers.empty()) return;
         const auto& cp = m_params.fast_start_checkpoint.value();
-        auto anchor_it = m_headers.find(cp.hash);
-        if (anchor_it == m_headers.end()) {
-            // A store written before this anchor existed (its tip below the
-            // anchor, or on no chain through it). Start from the anchor exactly
-            // as an empty store does: init() seeds it and selects it as the tip
-            // right after this returns. The old entries stay stored for lookups.
-            LOG_WARNING << "[EMB-DASH] stored tip h=" << m_tip_height << " "
-                        << m_tip.GetHex().substr(0, 16)
-                        << " is not on a chain through the fast-start anchor h="
-                        << cp.height << " (not held); starting from the anchor";
-            m_tip.SetNull();
-            m_tip_height = 0;
-            m_best_work = uint256::ZERO;
-            m_height_index.clear();
-            return;
-        }
-        auto tip_it = m_headers.find(m_tip);
-        if (tip_it != m_headers.end() && descends_from_anchor_locked(tip_it->second)) return;
+        const auto anchor_it = m_headers.find(cp.hash);
 
         // Descent by height order: an entry descends iff it is the anchor or
         // its parent descends. One pass over the entries at or above it.
@@ -1111,25 +1104,53 @@ private:
         std::sort(above.begin(), above.end(),
                   [](const IndexEntry* a, const IndexEntry* b) { return a->height < b->height; });
         std::set<uint256> desc;
-        const IndexEntry* best = &anchor_it->second;
+        std::vector<uint256> off;
+        const IndexEntry* best = anchor_it != m_headers.end() ? &anchor_it->second : nullptr;
         for (const IndexEntry* e : above) {
-            const bool d = (e->hash == cp.hash) || desc.count(e->prev_hash) != 0;
-            if (!d) continue;
+            if (e->hash != cp.hash && desc.count(e->prev_hash) == 0) { off.push_back(e->hash); continue; }
             desc.insert(e->hash);
             if (e->chain_work > best->chain_work
                 || (e->chain_work == best->chain_work && e->height > best->height))
                 best = e;
         }
-        LOG_WARNING << "[EMB-DASH] stored tip h=" << m_tip_height << " "
-                    << m_tip.GetHex().substr(0, 16)
-                    << " does not run through the fast-start anchor; tip re-selected"
-                       " at h=" << best->height << " " << best->hash.GetHex().substr(0, 16);
-        m_tip = best->hash;
-        m_tip_height = best->height;
-        m_best_work = best->chain_work;
-        rebuild_height_index(m_tip);
-        m_dirty_headers.insert(m_tip);   // flush_dirty() writes the tip only with a dirty entry
-        persist_tip();
+
+        if (best == nullptr) {
+            // A store written before this anchor existed (its tip below the
+            // anchor, or on no chain through it). Start from the anchor exactly
+            // as an empty store does: init() seeds it and selects it as the tip
+            // right after this returns.
+            if (!m_tip.IsNull())
+                LOG_WARNING << "[EMB-DASH] stored tip h=" << m_tip_height << " "
+                            << m_tip.GetHex().substr(0, 16)
+                            << " is not on a chain through the fast-start anchor h="
+                            << cp.height << " (not held); starting from the anchor";
+            m_tip.SetNull();
+            m_tip_height = 0;
+            m_best_work = uint256::ZERO;
+            m_height_index.clear();
+        } else if (desc.count(m_tip) == 0) {
+            LOG_WARNING << "[EMB-DASH] stored tip h=" << m_tip_height << " "
+                        << m_tip.GetHex().substr(0, 16)
+                        << " does not run through the fast-start anchor; tip re-selected"
+                           " at h=" << best->height << " " << best->hash.GetHex().substr(0, 16);
+            m_tip = best->hash;
+            m_tip_height = best->height;
+            m_best_work = best->chain_work;
+            rebuild_height_index(m_tip);
+            m_dirty_headers.insert(m_tip);   // flush_dirty() writes the tip only with a dirty entry
+            persist_tip();
+        }
+        if (off.empty()) return;
+        LOG_WARNING << "[EMB-DASH] " << off.size() << " stored header(s) from the fast-start"
+                       " anchor h=" << cp.height << " up are on no chain through it (another"
+                       " build's anchor); removed, the network sends them again";
+        for (const auto& h : off) m_headers.erase(h);
+        if (!m_db || !m_db->is_open()) return;
+        auto batch = m_db->create_batch();
+        for (const auto& h : off) batch.remove(header_key(h));
+        // A header that is still on disk is found and removed at the next start.
+        if (!batch.commit_sync())
+            LOG_WARNING << "[EMB-DASH] removing them from the store on disk FAILED";
     }
 
     /// Does `e` lie on a chain through the fast-start anchor? Always true for
@@ -1750,6 +1771,13 @@ private:
 
     // ─── LevelDB persistence ──────────────────────────────────────────────
 
+    static std::string header_key(const uint256& hash)
+    {
+        std::string key = "h";
+        key.append(reinterpret_cast<const char*>(hash.data()), 32);
+        return key;
+    }
+
     void persist_header(const IndexEntry& entry) {
         m_dirty_headers.insert(entry.hash);
     }
@@ -1764,9 +1792,7 @@ private:
             std::vector<uint8_t> data(
                 reinterpret_cast<const uint8_t*>(packed.data()),
                 reinterpret_cast<const uint8_t*>(packed.data()) + packed.size());
-            std::string key = "h";
-            key.append(reinterpret_cast<const char*>(hash.data()), 32);
-            batch.put(key, data);
+            batch.put(header_key(hash), data);
         }
         std::vector<uint8_t> tip_data(m_tip.data(), m_tip.data() + 32);
         batch.put("tip", tip_data);
