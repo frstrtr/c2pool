@@ -63,7 +63,8 @@
 //   startwait    the wait of a start: its own walk, the Monero peers asked for
 //                the block by its id and every answer they can give, a stop at
 //                each place, the pump at every pass; when the miners' port
-//                opens after it;
+//                opens: later on each of the three ways a start goes on without
+//                the starting block's row, at once when the row was held;
 //   startlook    the look at the node's own store before it is opened for use;
 //   launchorder  does the launch order count: each condition alone, both
 //                ends of the launch day, a raw identity, the order of the
@@ -1693,8 +1694,10 @@ void startup() {
           "startup: the wait ends at the depth: the checks again at each tip, none while a tip's weights are not recorded");
     check(passes.no_weights == 1 && pb::start_weights_line().find("waiting for the weights") != std::string::npos,
           "startup: ... a tip without its weights is told too");
-    check(passes.asks == 0 && passes.said == 0 && !passes.out.walked && passes.out.result.genesis_prev == mon_block(kPoolH),
-          "startup: ... a wait for the depth asks no Monero peer and is no wait for a walk; the row's id is carried on");
+    check(passes.asks == 0 && passes.said == 0 && !passes.out.without_row
+                  && passes.out.result.genesis_prev == mon_block(kPoolH),
+          "startup: ... a wait for the depth asks no Monero peer, its row was there at the first look, and the row's id is "
+          "carried on");
     check(passes.drains == passes.checks, "startup: ... the follower's pump runs before every check, without the weights too");
     std::optional<pb::StartupInputs> gone = at_tip(kPoolH + deep - 1);
     gone->hash_at = [](std::uint64_t h) -> std::optional<pb::Hash32> { return mon_block(h + 1); };
@@ -1945,6 +1948,7 @@ void startwait() {
     using A = pb::StartAnswer;
     constexpr std::uint64_t deep = pb::kLaunchDepthFirst;
     const pb::Hash32 block = mon_block(kPoolH);
+    const std::string port = "the miners' port opens once this node is level";
     const pb::StartAsk pending{A::Pending, 0, 1}, yes{A::Confirmed, kPoolH, 2}, none{A::NoAnswer, 0, 4},
             other{A::OtherHeight, kPoolH + 3, 1};
     {  // the walk reaches the starting block, then its depth
@@ -1953,7 +1957,8 @@ void startwait() {
         w.answers = {pending, yes};
         w.tips({kPoolH - 1, kPoolH, kPoolH + deep - 1, kPoolH + deep});
         const pb::StartOutcome o = w.go();
-        check(!o.stopped && o.result.ok() && o.result.genesis_prev == block && o.walked && w.checks == 5 && w.pauses == 4,
+        check(!o.stopped && o.result.ok() && o.result.genesis_prev == block && o.without_row && w.checks == 5
+                      && w.pauses == 4,
               "startwait: a start above the node's rows waits for its own walk and then for the depth, and passes");
         check(w.begins == 1 && w.polls == 2 && w.confirmed == 3 && w.asked_for.height == kPoolH
                       && w.asked_for.block_hash == block,
@@ -1961,7 +1966,6 @@ void startwait() {
         check(w.said.size() == 1 && has(w.said[0], "asked 2 Monero peers") && has(w.said[0], at_height(kPoolH)),
               "startwait: ... their answer is said once");
         check(w.drains == w.checks, "startwait: ... the follower's pump runs before every check: the walk needs it");
-        const std::string port = "the miners' port opens once this node is level";
         check(w.lines.size() == 4 && w.firsts == 2 && has(w.lines[0], "this node is at " + std::to_string(kPoolH - 2))
                       && has(w.lines[0], at_height(kPoolH) + " (2 blocks to go)")
                       && has(w.lines[0], "peers are at " + std::to_string(kMonTop)) && has(w.lines[0], port)
@@ -2010,12 +2014,12 @@ void startwait() {
         w.s.oldest = kPoolH + 1;
         w.answers = {pending, pending, yes};
         const pb::StartOutcome o = w.go();
-        check(o.result.ok() && o.result.genesis_prev == block && !o.walked && w.begins == 1 && w.polls == 3 && w.pauses == 2
-                      && w.checks == 4 && w.confirmed == 1,
+        check(o.result.ok() && o.result.genesis_prev == block && o.without_row && w.begins == 1 && w.polls == 3
+                      && w.pauses == 2 && w.checks == 4 && w.confirmed == 1,
               "startwait: a block below the rows and no store here: the peers are asked, and their answer starts the node");
-        check(w.lines.size() == 3 && w.firsts == 1 && has(w.lines[0], pb::pid_detail::hex(block)) && w.said.size() == 1
-                      && has(w.said[0], "below this node's rows; asked 2 Monero peers: confirmed"),
-              "startwait: ... in words, the block's hash and the answer once each");
+        check(w.lines.size() == 3 && w.firsts == 1 && has(w.lines[0], pb::pid_detail::hex(block)) && has(w.lines[0], port)
+                      && w.said.size() == 1 && has(w.said[0], "below this node's rows; asked 2 Monero peers: confirmed"),
+              "startwait: ... in words: the block's hash, when the miners' port opens, and the answer");
         for (const bool anybody : {true, false}) {
             WaitRig n(true);
             n.s.oldest = kPoolH + 1;
@@ -2051,7 +2055,7 @@ void startwait() {
         w.s.tip = kPoolH - 2;
         w.tips({kPoolH - 1, kPoolH});
         const pb::StartOutcome o = w.go();
-        check(o.result.ok() && o.result.genesis_prev == block && o.walked && w.polls == 0 && w.checks == 3,
+        check(o.result.ok() && o.result.genesis_prev == block && o.without_row && w.polls == 0 && w.checks == 3,
               "startwait: a raw identity waits for the walk, asks nobody, and starts on the row it reaches");
     }
     {  // the row passes through the view between two checks
@@ -2072,23 +2076,63 @@ void startwait() {
         w.answers = {yes};
         w.tips({kPoolH - 1, kPoolH, kPoolH + deep});
         const pb::StartOutcome o = w.go();
-        check(o.result.ok() && o.walked && w.checks == 4 && w.firsts == 3 && w.begins == 1,
-              "startwait: the starting block leaves the tip and comes back: the start waits again and passes");
+        check(o.result.ok() && w.checks == 4 && w.firsts == 3 && w.begins == 1 && !o.without_row,
+              "startwait: the starting block leaves the tip and comes back: the start waits again and passes; the first look "
+              "decides on the miners' port");
     }
-    {  // the miners' port after the start
-        pb::StartOutcome walked, plain;
-        walked.walked = true;
-        pb::MinersPort late(walked), now(plain);
+    {  // the miners' port of the two starts that go on at once without the row: the node's own store, the peers' answer
+        for (const bool derived : {true, false}) {
+            WaitRig low(derived), high(derived);
+            low.s.own_store(1);
+            low.s.oldest = kPoolH + 1;
+            high.s.own_store(1);
+            high.s.tip = kPoolH - 1;
+            const pb::StartOutcome below = low.go(), above = high.go();
+            check(below.result.ok() && above.result.ok() && low.pauses == 0 && high.pauses == 0
+                          && pb::MinersPort(below).later() && pb::MinersPort(above).later(),
+                  std::string("startwait: a start on the node's own store, no row at the starting block: the miners' port "
+                              "opens later (") + (derived ? "derived" : "raw") + ")");
+        }
+        WaitRig w(true);
+        w.s.oldest = kPoolH + 1;
+        w.answers = {yes};
+        const pb::StartOutcome o = w.go();
+        check(o.result.ok() && w.pauses == 0 && pb::MinersPort(o).later() && w.lines.size() == 1 && has(w.lines[0], port),
+              "startwait: a start on the Monero peers' answer: the miners' port opens later");
+    }
+    {  // the row held at the first look: the miners' port as ever
+        bool at_once = true;
+        for (const bool derived : {true, false})
+            for (const bool store : {true, false}) {
+                WaitRig w(derived);
+                if (store) w.s.own_store(1);
+                const pb::StartOutcome o = w.go();
+                at_once = at_once && o.result.ok() && w.pauses == 0 && !pb::MinersPort(o).later();
+            }
+        WaitRig young(true);
+        young.s.tip = kPoolH + deep - 1;
+        young.tips({kPoolH + deep});
+        const pb::StartOutcome y = young.go();
+        check(at_once && y.result.ok() && young.pauses == 1 && !pb::MinersPort(y).later() && young.lines.size() == 1
+                      && !has(young.lines[0], port),
+              "startwait: the row held at the first look: the miners' port opens at once, with a store or without one, and "
+              "after a wait for the depth");
+    }
+    {  // the miners' port in the serve loop
+        pb::StartOutcome behind, plain;
+        behind.without_row = true;
+        pb::MinersPort late(behind), now(plain);
         check(!now.later() && !now.due(true),
-              "startwait: a start that waited for no walk opens the miners' port at once: nothing is left for later");
+              "startwait: a miners' port that opens at once leaves nothing for later");
         const bool shut = late.later() && !late.due(false) && !late.due(false) && late.later();
         const bool opens = late.due(true) && !late.later();
         const bool once = !late.due(true) && !late.due(false);
         check(shut && opens && once,
-              "startwait: a start that waited for its walk opens it once the Monero view is synced, and once only");
+              "startwait: a miners' port that opens later opens once the Monero view is synced, and once only");
         const std::string l = pb::miners_port_later_line("127.0.0.1", 9991);
-        check(has(l, "127.0.0.1:9991 is not open yet") && has(l, "level with its Monero peers"),
-              "startwait: ... and the start says so in place of the listener's line");
+        check(has(l, "127.0.0.1:9991 is not open yet") && has(l, "did not hold the pool's starting block")
+                      && has(l, "level with its Monero peers"),
+              "startwait: ... its line says why it is closed and when it opens");
     }
 }
 

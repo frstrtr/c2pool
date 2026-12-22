@@ -656,11 +656,15 @@ If that lasts, put the second node first in the miner's list, or stop this
 node: its miners then move on. A stopped node does not catch up with the
 network, so start it again later.
 
-A node that has to walk up to its pool's starting block first, on its first
-start for example, keeps the miners' port closed until it is level with its
-Monero peers. The log says `stratum: ... is not open yet` at the start and
-`stratum: listening on ...` when it opens. The miners work at their second pool
-until then.
+A node whose Monero rows do not hold the pool's starting block when it starts
+keeps the miners' port closed until it is level with its Monero peers: it may
+still be behind the network and have no work to give. That is a first start that
+has to walk up to the starting block, and every start once the pool is older
+than the rows the node keeps (see [Restart](#9-restart-and-resume)). The log
+says `stratum: ... is not open yet: ...` with the reason at the start and in
+every status block, and `stratum: listening on ...` when the port opens. The
+miners work at their second pool until then. A restart of a node that is level
+with the network opens the port within a moment.
 
 ## 8. Read the status block
 
@@ -712,8 +716,9 @@ its Monero peers for the block by its hash and checks the answer itself:
 peers: confirmed`. That takes up to a minute (the limits of gate 4,
 `--anchor-confirm-peers`, `--anchor-confirm-peer-ms` and
 `--anchor-confirm-timeout-ms`). If no peer serves the block, the start is refused
-with the reason: check the identity, and start again if it is right. A new node
-then still has to join the pool from its peers.
+with the reason: check the identity, and start again if it is right. In both
+cases the miners' port opens once the node is level with its Monero peers. A new
+node then still has to join the pool from its peers.
 
 The follower keeps its Monero rows across a restart in the node's data
 directory: `row_weights`, `row_weights_kept` (the rows within 720 blocks of the tip,

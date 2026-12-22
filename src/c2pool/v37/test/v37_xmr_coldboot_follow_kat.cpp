@@ -39,6 +39,8 @@
 //          hash are refused; another headline is another pool that starts, as
 //          it does while the row is held; a raw identity starts with its store
 //          only; a pool one day old starts on the row and asks nobody.
+//   O9     whose miners' port opens later: each of these whose row was gone at
+//          its first look; not those whose row was held.
 //   L1     what "synced" means to the launch order: level with the connected
 //          Monero peers. A node whose only peer is itself still syncing at the
 //          launch day counts the order, however far the network is; one more
@@ -525,7 +527,7 @@ int main() {
     std::printf("-- W: a pool node's start that waits for its own walk, on the native node's own event queue --\n");
     const NodeWalk W1 = node_walk(tmp / "walk", true);
     check("W1a the start waits for the walk and passes at its end: the starting block 60 deep, its row's id carried on",
-          W1.started && !W1.out.stopped && W1.out.result.ok() && W1.out.walked && W1.tip == WALK_NT &&
+          W1.started && !W1.out.stopped && W1.out.result.ok() && W1.out.without_row && W1.tip == WALK_NT &&
               W1.out.result.genesis_prev == W1.at_h && W1.at_h != Hash{},
           walk_detail(W1));
     check("W1b the walk made more chain events than the queue holds, and none was lost: the wait drains it",
@@ -556,7 +558,7 @@ int main() {
         with_store(own, OLD);
         const StartRun O2 = run_start(c, own);
         check("O2 a restart with the node's own store: it starts at once, on the block the identity names, and asks nobody",
-              O2.out.result.ok() && O2.asks == 0 && O2.pauses == 0 && !O2.out.walked && O2.out.result.genesis_prev == c.ids[OLD],
+              O2.out.result.ok() && O2.asks == 0 && O2.pauses == 0 && O2.out.result.genesis_prev == c.ids[OLD],
               start_detail(O2));
         std::vector<std::uint8_t> image;
         std::string why;
@@ -605,6 +607,11 @@ int main() {
         check("O8 a pool whose starting block is among the rows: any node starts on the row and asks nobody",
               O8.out.result.ok() && O8.asks == 0 && O8.pauses == 0 && O8.out.result.genesis_prev == c.ids[DAY],
               start_detail(O8));
+        const auto later = [](const StartRun& r) { return pb::MinersPort(r.out).later(); };
+        check("O9 the miners' port opens later where the row was gone at the first look, at once where it was held",
+              later(O2) && later(O3) && later(O4) && later(O7b) && !later(O6h) && !later(O8),
+              "O2=" + std::to_string(later(O2)) + " O3=" + std::to_string(later(O3)) + " O4=" + std::to_string(later(O4)) +
+                  " O7=" + std::to_string(later(O7b)) + " O6=" + std::to_string(later(O6h)) + " O8=" + std::to_string(later(O8)));
     }
 
     std::printf("-- L: what \"synced\" means to the launch order --\n");
