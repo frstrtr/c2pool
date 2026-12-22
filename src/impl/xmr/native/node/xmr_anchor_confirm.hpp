@@ -197,6 +197,14 @@ public:
         arm(b);
     }
 
+    // Nobody waits for the answer any more: a later one is not judged. For an
+    // ask that a caller began, never for gate 4: a disarmed gate is ready().
+    void disarm() {
+        std::lock_guard<std::mutex> lk(mu_);
+        key_ = AnchorBundle{};
+        s_   = Stats{};
+    }
+
     bool armed() const {
         std::lock_guard<std::mutex> lk(mu_);
         return s_.state != AnchorConfirmState::Disarmed;

@@ -917,6 +917,23 @@ void test_block_ask() {
         n.answer(1, {below});
         kat::check(again.poll().state == rt::BlockAskState::Confirmed, "ask: a later ask begins afresh and can confirm");
     }
+
+    // --- the caller ends an ask that is still open ----------------------------
+    {
+        native::fakes::FakeFetcher f = fetcher_with(4);
+        rt::BlockAsker ask(n.boot, f, bound, clock, kAnchorHeight - 1, below_id);
+        const bool open = ask.poll().state == rt::BlockAskState::Pending && n.boot.block_ask().pending();
+        n.boot.end_block_ask();
+        const std::uint64_t bytes = n.bytes();
+        n.answer(1, {below});
+        const AnchorNetworkConfirm::Stats s = n.boot.block_ask().stats();
+        kat::checkf(open && s.state == AnchorConfirmState::Disarmed && s.blobs_seen == 0 && n.bytes() - bytes == below.size(),
+                    "ask: ended while it was open: a later answer is not judged and goes to the index like any other "
+                    "(state %d, blobs %llu)",
+                    static_cast<int>(s.state), (unsigned long long)s.blobs_seen);
+        kat::check(ask.poll().state == rt::BlockAskState::NoAnswer && f.object_requests.size() == 1,
+                   "ask: ... it has no answer, and nobody else is asked");
+    }
     kat::check(gate_as_it_was(), "ask: gate 4 and the snapshot's key stay as they were after every ask");
     rt::ChainBoot fresh(n.index, rt::BootMode::Genesis, native::p2p::MAINNET_GENESIS, native::XmrNet::Regtest);
     kat::check(rt::block_ask_of(fresh.block_ask().stats()).state == rt::BlockAskState::NoAnswer,

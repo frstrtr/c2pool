@@ -411,6 +411,8 @@ struct StartIo {
     // at each pass that waits (first: the first one of this wait); no result: at each pass without the weights
     std::function<void(const StartupResult*, bool first)> line;
     std::function<void(const std::string&)> say;  // a line of its own, said once
+    // the wait has ended and nobody reads the answer of an ask that is still open (unset: nothing to end)
+    std::function<void()> end_ask = {};
 };
 
 struct StartOutcome {
@@ -435,6 +437,9 @@ inline StartOutcome start_when_ready(const StartIo& io) {
     StartWait told = StartWait::None;    // the wait the last line was about
     bool asked = false, asking = false;  // an ask was begun; it is open
     bool confirmed = false;
+    const auto end = [&] {
+        if (asking && io.end_ask) io.end_ask();
+    };
     for (;;) {
         io.drain();
         if (std::optional<StartupResult> r = io.check(confirmed)) {
@@ -442,7 +447,10 @@ inline StartOutcome start_when_ready(const StartIo& io) {
             StartupResult& s = out.result;
             if (told == StartWait::None) out.without_row = s.row != StartRow::Held;  // the first look
             s.port_later = out.without_row;
-            if (!s.waits()) return out;
+            if (!s.waits()) {
+                end();
+                return out;
+            }
             io.line(&s, s.wait != told);
             told = s.wait;
             const bool below = s.wait == StartWait::Peers;
@@ -466,6 +474,7 @@ inline StartOutcome start_when_ready(const StartIo& io) {
             io.line(nullptr, false);
         }
         if (!io.pause()) {
+            end();
             out.stopped = true;
             return out;
         }
