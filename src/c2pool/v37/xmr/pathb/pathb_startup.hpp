@@ -15,10 +15,23 @@
 //   6  check_relay_buffers
 //   7  the pool identity: the headline, the raw form on mainnet, a raw form
 //      without its height
-//   8  the block hash at H on the node's own chain (genesis_chain_refusal); a
-//      starting block on that chain that is not deep enough yet is no refusal:
-//      the start waits for it (start_when_deep: the checks again until they
-//      pass or refuse, or the caller stops)
+//   8  the starting block at H, by the first of these that can speak:
+//        the node's own store of this pool, wherever it has a head, began at
+//          this height (store_height_refusal);
+//        the node's Monero rows hold H: its row is the block named
+//          (genesis_chain_refusal), and deep enough;
+//        the rows do not hold H and the own store has a chain: that chain
+//          began on this block, checked on this disk then;
+//        H is above the rows: the start waits for the node's own walk;
+//        H is below the rows: a derived identity names the block, so Monero
+//          peers are asked for it by its id; a raw one names none: refused.
+//      A starting block that is not deep enough yet, or not reached yet, is no
+//      refusal: the start waits for it (start_when_ready: the checks again
+//      until they pass or refuse, or the caller stops). A start that waits for
+//      its walk asks the peers too, so that a wrong height or hash shows at
+//      once and not at the walk's end.
+// All of it is a node's own start: no frame, file format, digest or verdict
+// reads any of it.
 // then the store (load_store_for_start over the caller's pathb_load; an empty
 // store starts from position 0; a store that carries less than the
 // --journal-depth asked is loaded once more at the largest depth it carries;
@@ -32,7 +45,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -98,7 +113,21 @@ struct StartupInputs {
     std::optional<std::string> genesis_from;        // --pool-genesis-from
     RawStartInputs raw;                             // --pool-genesis / --pool-genesis-height
     std::function<std::optional<Hash32>(std::uint64_t)> hash_at;  // the follower's block id at a height
+    std::function<std::optional<std::uint64_t>()> oldest_row;     // the height of its oldest row (none: no row)
     std::uint64_t monero_tip = 0;
+    std::uint64_t peers_tip = 0;    // the Monero peers' height (0: none is known)
+    bool monero_synced = false;     // the follower is level with its Monero peers
+    // the head of the node's own store of this pool (own_store_head); asked for once every check above step 8 passed
+    std::function<std::optional<StoreHead>(const PoolIdentity&)> store_head;
+    bool block_confirmed = false;   // Monero peers served the starting block, at its height (start_when_ready)
+};
+
+// What a start waits for.
+enum class StartWait : std::uint8_t {
+    None,
+    Depth,  // the starting block is there and not deep enough yet
+    Walk,   // the node's own Monero rows have not come to it yet
+    Peers,  // it is older than those rows and no store of this pool is here: the Monero peers' answer
 };
 
 struct StartupResult {
@@ -107,10 +136,20 @@ struct StartupResult {
     EpochTable T;           // the merged table
     PoolIdentity identity;  // when ok, and while the start waits
     bool raw_warning = false;  // print kRawGenesisWarning (testnet / stagenet raw form)
-    std::uint64_t wait_blocks = 0;  // not refused, and the starting block needs this many more Monero blocks above it
+    StartWait wait = StartWait::None;  // not refused, and the start waits for this
+    std::uint64_t wait_blocks = 0;     // Depth: the starting block needs this many more Monero blocks above it
+    // the Monero block at H, from the one read of its row that the checks made, or, with no row there, from the derived
+    // identity; all zero for a raw identity with no row there (read for position 0 alone, which its store has left)
+    Hash32 genesis_prev{};
+    std::vector<std::string> notes;  // lines of a start that goes on: said once, when it does
+    // for the lines of a wait
+    std::uint64_t monero_tip = 0, peers_tip = 0;
+    std::optional<std::uint64_t> oldest;
+    bool synced = false;
+    bool port_later = false;  // the miners' port opens later than the start (MinersPort)
 
-    bool waits() const noexcept { return refused == StartupStep::Ok && wait_blocks != 0; }
-    bool ok() const noexcept { return refused == StartupStep::Ok && wait_blocks == 0; }
+    bool waits() const noexcept { return refused == StartupStep::Ok && wait != StartWait::None; }
+    bool ok() const noexcept { return refused == StartupStep::Ok && wait == StartWait::None; }
 };
 
 // Step 1 alone (the daemon runs it first, before anything starts): the configured sum.
@@ -118,6 +157,73 @@ inline std::optional<std::string> fee_sum_refusal(std::uint32_t owner_fee_bp, st
     const std::uint64_t fee_sum = std::uint64_t{owner_fee_bp} + give_author_bp;
     if (fee_sum <= 10000u) return std::nullopt;
     return "--node-owner-fee-pct + --give-author-pct = " + std::to_string(fee_sum) + " bp, above 10000 bp";
+}
+
+// A start whose own store vouches for a starting block that its Monero rows do not hold.
+inline std::string start_vouched_line(const StartupResult& r) {
+    return "start: this node's Monero rows (" + (r.oldest ? std::to_string(*r.oldest) : std::string("none")) + " to " +
+           std::to_string(r.monero_tip) + ") do not hold the starting block at H=" + std::to_string(r.identity.height) +
+           "; this node's own store of this pool began there: the start goes on";
+}
+
+// The rows of a raw identity are trimmed and no store vouches: no id to ask for.
+inline std::string start_raw_trimmed_refusal(const StartupResult& r) {
+    return "genesis: the starting block at H=" + std::to_string(r.identity.height) +
+           " is older than the Monero rows this node keeps (from " + std::to_string(r.oldest.value_or(0)) +
+           " up), and this node has no store of this pool: a raw pool genesis names no block that the Monero peers "
+           "could be asked for. Start with the --data-dir that holds this pool's store";
+}
+
+// Step 8, over the identity step 7 left in `out`.
+inline StartupResult start_block_checks(const StartupInputs& in, StartupResult out) {
+    const PoolIdentity& id = out.identity;
+    const bool derived = id.form == GenesisForm::Derived;
+    const auto refuse = [&out](std::string why) {
+        out.refused = StartupStep::GenesisChain;
+        out.why = std::move(why);
+        return std::move(out);
+    };
+    out.monero_tip = in.monero_tip;
+    out.peers_tip = in.peers_tip;
+    out.synced = in.monero_synced;
+    // the node's own store of this pool, whatever the rows hold
+    const std::optional<StoreHead> head = in.store_head ? in.store_head(id) : std::nullopt;
+    if (head) {
+        if (std::string r = store_height_refusal(*head, id); !r.empty()) return refuse(std::move(r));
+        if (std::optional<std::string> l = store_form_line(*head, id)) out.notes.push_back(std::move(*l));
+    }
+    // one read of the row at H: the id it gives is the one the node starts with
+    const std::optional<Hash32> at = in.hash_at ? in.hash_at(id.height) : std::nullopt;
+    out.oldest = in.oldest_row ? in.oldest_row() : std::nullopt;
+    const StartRow row = start_row_of(at.has_value(), id.height, out.oldest);
+    if (row == StartRow::Held) {
+        // the block itself first: another one at H refuses whatever its depth; then its depth
+        if (derived)
+            if (std::string r = genesis_chain_refusal(id.spec, *at, in.monero_tip, 0); !r.empty()) return refuse(std::move(r));
+        out.genesis_prev = *at;
+    } else if (head && head->best_pos > 0) {
+        // its chain began on this block: the row was read then, that deep, on this disk
+        if (derived) out.genesis_prev = id.spec.block_hash;
+        out.notes.push_back(start_vouched_line(out));
+        return out;
+    } else if (row == StartRow::Above) {
+        out.wait = StartWait::Walk;
+        return out;
+    } else if (!derived) {
+        return refuse(start_raw_trimmed_refusal(out));
+    } else if (!in.block_confirmed) {
+        out.wait = StartWait::Peers;
+        return out;
+    } else {
+        out.genesis_prev = id.spec.block_hash;
+    }
+    if (!derived) return out;
+    const std::uint64_t depth = starting_block_depth(in.monero_tip, id.height);
+    if (depth < kGenesisMinDepth) {
+        out.wait = StartWait::Depth;
+        out.wait_blocks = kGenesisMinDepth - depth;
+    }
+    return out;
 }
 
 inline StartupResult startup_checks(const StartupInputs& in) {
@@ -154,21 +260,36 @@ inline StartupResult startup_checks(const StartupInputs& in) {
         GenesisSpec g;
         if (std::string r = parse_genesis_from(*in.genesis_from, g); !r.empty())
             return refuse(StartupStep::Identity, r);  // the headline grammar first (parse_genesis_from runs it)
-        // 8
-        const std::optional<Hash32> at = in.hash_at ? in.hash_at(g.height) : std::nullopt;
-        // the block itself first: one this chain does not hold at H refuses whatever its depth; then its depth
-        if (std::string r = genesis_chain_refusal(g, at, in.monero_tip, 0); !r.empty())
-            return refuse(StartupStep::GenesisChain, r);
-        const std::uint64_t depth = starting_block_depth(in.monero_tip, g.height);
-        if (depth < kGenesisMinDepth) out.wait_blocks = kGenesisMinDepth - depth;
         out.identity = identity_derived(in.net, in.chain_id, g);
-        return out;
+    } else {
+        const RawIdentity ri = raw_identity_from(in.net, in.chain_id, in.raw);
+        if (!ri.refusal.empty()) return refuse(StartupStep::Identity, ri.refusal);
+        out.identity = ri.identity;
+        out.raw_warning = in.net == LaneNet::Testnet || in.net == LaneNet::Stagenet;
     }
-    const RawIdentity ri = raw_identity_from(in.net, in.chain_id, in.raw);
-    if (!ri.refusal.empty()) return refuse(StartupStep::Identity, ri.refusal);
-    out.identity = ri.identity;
-    out.raw_warning = in.net == LaneNet::Testnet || in.net == LaneNet::Stagenet;
-    return out;
+    // 8
+    return start_block_checks(in, std::move(out));
+}
+
+// The head of the node's own store of this pool, before anything is opened or made for the start: `dir` its directory,
+// `open` the caller's store binding. No directory: none, and none is made (a refused start leaves nothing behind). The
+// store is closed again here; a store that does not open, or whose head cannot be read, is none too, and the load says
+// why later.
+inline std::optional<StoreHead> own_store_head(const std::filesystem::path& dir,
+                                               const std::function<std::unique_ptr<PathbKv>(const std::string&)>& open,
+                                               const Hash32& pool_id, const Hash32& rules_g) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) return std::nullopt;
+    const std::unique_ptr<PathbKv> kv = open(dir.string());
+    if (!kv) return std::nullopt;
+    return read_store_head(*kv, pool_id, rules_g);
+}
+
+// ---------------------------------------------------------------------------
+// The start's wait
+// ---------------------------------------------------------------------------
+inline std::string start_port_words(const StartupResult& r) {
+    return r.port_later ? "; the miners' port opens once this node is level with its Monero peers" : "";
 }
 
 // The line of a start that waits for its starting block's depth.
@@ -176,7 +297,7 @@ inline std::string start_wait_line(const StartupResult& r) {
     return "start: waiting for the starting block: H=" + std::to_string(r.identity.height) + " is " +
            std::to_string(kGenesisMinDepth - r.wait_blocks) + " blocks deep, the node starts at " +
            std::to_string(kGenesisMinDepth) + " (" + std::to_string(r.wait_blocks) +
-           " Monero blocks to go; no store, no relay and no miners' port before that)";
+           " Monero blocks to go; no store, no relay and no miners' port before that)" + start_port_words(r);
 }
 
 // The line of a start that waits for its Monero tip's weights: no check can run without them.
@@ -184,33 +305,206 @@ inline std::string start_weights_line() {
     return "start: waiting for the weights of the newest Monero block (no store, no relay and no miners' port before that)";
 }
 
+// The line of a start that waits for its own walk: where the node is, where the starting block and the Monero peers are.
+inline std::string start_walk_line(const StartupResult& r) {
+    const auto s = [](std::uint64_t v) { return std::to_string(v); };
+    const std::uint64_t h = r.identity.height;
+    std::string l = "start: waiting for this node's own Monero walk to reach the starting block: this node is at " +
+                    s(r.monero_tip) + ", H=" + s(h) + " (" + s(h > r.monero_tip ? h - r.monero_tip : 0) +
+                    " blocks to go), its Monero peers are at " +
+                    (r.peers_tip != 0 ? s(r.peers_tip) : std::string("a height not known yet"));
+    l += r.synced ? ". This node is level with its peers, so their chain has no block there yet: check H, and that the "
+                    "monerod it connects to is itself synced"
+                  : ". Let it run; if H is wrong, stop it and correct the pool identity";
+    return l + " (no store, no relay and no miners' port before that)" + start_port_words(r);
+}
+
+// The line of a start that asks its Monero peers.
+inline std::string start_ask_line(const StartupResult& r) {
+    return "start: the starting block at H=" + std::to_string(r.identity.height) +
+           " is older than the Monero rows this node keeps (from " + std::to_string(r.oldest.value_or(0)) +
+           " up), and this node has no store of this pool: asking the Monero peers for block " +
+           pid_detail::hex(r.identity.spec.block_hash) +
+           " (no store, no relay and no miners' port before their answer)" + start_port_words(r);
+}
+
+// The line of a wait, for the checks that ended in it (none: the tip's weights are not recorded yet).
+inline std::string start_line(const StartupResult* r) {
+    if (r == nullptr) return start_weights_line();
+    switch (r->wait) {
+        case StartWait::Walk: return start_walk_line(*r);
+        case StartWait::Peers: return start_ask_line(*r);
+        case StartWait::Depth:
+        case StartWait::None: break;
+    }
+    return start_wait_line(*r);
+}
+
+// The Monero peers' answer about the starting block, asked for by its id, so far.
+enum class StartAnswer : std::uint8_t {
+    Pending,
+    Confirmed,    // a peer served the block with this id, and the block names the height asked
+    OtherHeight,  // a peer served the block with this id, and the block names StartAsk::height
+    NoAnswer,     // the peers asked went without it, or the ask's time is up
+};
+struct StartAsk {
+    StartAnswer answer = StartAnswer::Pending;
+    std::uint64_t height = 0;  // the served block's own height
+    std::uint64_t asked = 0;   // peers asked so far
+};
+
+// The native node's answer (rt::BlockAsk) as the start reads it.
+template <class Ask>
+inline StartAsk start_ask_of(const Ask& a) {
+    using State = decltype(a.state);
+    StartAsk out;
+    out.height = a.height;
+    out.asked = a.asked;
+    switch (a.state) {
+        case State::Pending: out.answer = StartAnswer::Pending; break;
+        case State::Confirmed: out.answer = StartAnswer::Confirmed; break;
+        case State::OtherHeight: out.answer = StartAnswer::OtherHeight; break;
+        case State::NoAnswer: out.answer = StartAnswer::NoAnswer; break;
+    }
+    return out;
+}
+
+// The answers in words. `a.asked` counts the peers asked; none: there was nobody to ask.
+inline std::string asked_words(const StartAsk& a) {
+    return a.asked == 0 ? "no Monero peer was there to ask" : "asked " + std::to_string(a.asked) + " Monero peers";
+}
+inline std::string start_confirmed_line(const StartupResult& r, const StartAsk& a) {
+    const std::string h = "H=" + std::to_string(r.identity.height);
+    if (r.wait == StartWait::Peers)
+        return "start: the starting block at " + h + " is below this node's rows; " + asked_words(a) + ": confirmed";
+    return "start: " + asked_words(a) + " for the starting block: it is at " + h + "; the walk to it goes on";
+}
+inline std::string start_unserved_line(const StartupResult& r, const StartAsk& a) {
+    return "start: " + asked_words(a) + " for the starting block " + pid_detail::hex(r.identity.spec.block_hash) +
+           ": none served it. The walk goes on; a wrong height or hash is refused only when it reaches H=" +
+           std::to_string(r.identity.height);
+}
+inline std::string start_unserved_refusal(const StartupResult& r, const StartAsk& a) {
+    return "genesis: the starting block at H=" + std::to_string(r.identity.height) +
+           " is older than the Monero rows this node keeps, and " + asked_words(a) + " for block " +
+           pid_detail::hex(r.identity.spec.block_hash) +
+           ": none served it. Check the height and the hash; if they are right, start again: other peers may serve it";
+}
+inline std::string start_other_height_refusal(const StartupResult& r, const StartAsk& a) {
+    return "genesis: block " + pid_detail::hex(r.identity.spec.block_hash) + " is at height " + std::to_string(a.height) +
+           ", the pool identity given says H=" + std::to_string(r.identity.height);
+}
+
+// What a start that waits works with, all of it on the caller's thread.
+struct StartIo {
+    // at each pass, before the checks: the follower's pump of the serve loop (follower_pump). The node's own walk stands
+    // still without it
+    std::function<void()> drain;
+    // the checks at the Monero tip of the moment (startup_checks with block_confirmed = the argument); none: the tip's
+    // weights are not recorded yet
+    std::function<std::optional<StartupResult>(bool confirmed)> check;
+    // the Monero peers' answer about a block, so far: `begin` starts a new ask, every later call goes on with it
+    std::function<StartAsk(const GenesisSpec&, bool begin)> ask;
+    std::function<bool()> pause;  // between two passes; false: the caller stops
+    // at each pass that waits (first: the first one of this wait); no result: at each pass without the weights
+    std::function<void(const StartupResult*, bool first)> line;
+    std::function<void(const std::string&)> say;  // a line of its own, said once
+};
+
 struct StartOutcome {
     bool stopped = false;  // the caller stopped while the start waited
+    bool walked = false;   // the start waited for the node's own Monero walk (MinersPort)
     StartupResult result;  // the last checks
 };
 
-// The checks of a start, again while its starting block is not deep enough: `check` runs them at the Monero tip of the
-// moment (none: the tip's weights are not recorded yet), `line` is called at each check that waits (first: the wait's
-// first) and, with no result, at each moment without the weights, `pause` between two checks (false: the caller stops).
-// Ends when the checks pass, when they refuse (the starting block left the chain), or at the caller's stop.
-inline StartOutcome start_when_deep(const std::function<std::optional<StartupResult>()>& check,
-                                    const std::function<bool()>& pause,
-                                    const std::function<void(const StartupResult*, bool first)>& line) {
+// The checks of a start, again and again while they wait: for the starting block's depth, for the node's own walk to it,
+// for the Monero peers' answer about it. Ends when the checks pass, when they or the peers' answer refuse, or at the
+// caller's stop, at any pass of any wait.
+//   A derived identity names its block, so the peers are asked for it as soon as a walk is waited for: one that is at
+// another height refuses at once; an ask nobody answers is a line there, and the walk decides. For a block below the
+// rows no walk will decide: an ask nobody answers refuses.
+inline StartOutcome start_when_ready(const StartIo& io) {
     StartOutcome out;
-    for (bool first = true;;) {
-        if (std::optional<StartupResult> r = check()) {
+    const auto refuse = [&out](std::string why) {
+        out.result.refused = StartupStep::GenesisChain;
+        out.result.why = std::move(why);
+        return std::move(out);
+    };
+    StartWait told = StartWait::None;    // the wait the last line was about
+    bool asked = false, asking = false;  // an ask was begun; it is open
+    bool confirmed = false;
+    for (;;) {
+        io.drain();
+        if (std::optional<StartupResult> r = io.check(confirmed)) {
             out.result = std::move(*r);
-            if (!out.result.waits()) return out;
-            line(&out.result, first);
-            first = false;
+            StartupResult& s = out.result;
+            if (!s.waits()) return out;
+            if (s.wait == StartWait::Walk) out.walked = true;
+            s.port_later = out.walked;
+            io.line(&s, s.wait != told);
+            told = s.wait;
+            const bool below = s.wait == StartWait::Peers;
+            const bool walk = s.wait == StartWait::Walk && s.identity.form == GenesisForm::Derived;
+            if (!confirmed && (below || (walk && (asking || !asked)))) {
+                const StartAsk a = io.ask(s.identity.spec, !asking);
+                asked = true;
+                asking = a.answer == StartAnswer::Pending;
+                if (a.answer == StartAnswer::OtherHeight) return refuse(start_other_height_refusal(s, a));
+                if (a.answer == StartAnswer::NoAnswer) {
+                    if (below) return refuse(start_unserved_refusal(s, a));
+                    io.say(start_unserved_line(s, a));
+                }
+                if (a.answer == StartAnswer::Confirmed) {
+                    confirmed = true;
+                    io.say(start_confirmed_line(s, a));
+                    if (below) continue;  // the checks again, with that answer
+                }
+            }
         } else {
-            line(nullptr, false);
+            io.line(nullptr, false);
         }
-        if (!pause()) {
+        if (!io.pause()) {
             out.stopped = true;
             return out;
         }
     }
+}
+
+// One pass of the follower's pump, as the serve loop runs it: the consumer frontier (the last row whose RowWeights record
+// is written) and the queued chain events. The download waits for both: at a window above the frontier, and while the
+// queue is half full. `chain`: the native chain source; `rows`: the follower rows.
+template <class Chain, class Rows>
+inline void follower_pump(const Chain& chain, const Rows& rows) {
+    if (chain.set_booking_frontier)
+        if (const auto f = rows.frontier()) chain.set_booking_frontier(*f);
+    if (chain.drain) (void)chain.drain();
+}
+
+// When the miners' port of a start opens. A start that waited for the node's own Monero walk goes on at the walk's tip of
+// that moment, as a rule far below the network's: its miners would get no work before the walk is over, and a miner does
+// not leave a node that is up. So that port opens at the first pass of the serve loop that finds the Monero view synced;
+// until then the port is closed and the miners work at their next pool. Every other start opens it at once.
+class MinersPort {
+public:
+    explicit MinersPort(const StartOutcome& start) noexcept : later_(start.walked) {}
+    // The port is still to be opened by the serve loop.
+    bool later() const noexcept { return later_; }
+    // Open it at this pass? True once.
+    bool due(bool synced) noexcept {
+        if (!later_ || !synced) return false;
+        later_ = false;
+        return true;
+    }
+
+private:
+    bool later_;
+};
+
+// The line in place of the listener's, for a port that opens later.
+inline std::string miners_port_later_line(const std::string& host, std::uint32_t port) {
+    return "stratum: " + host + ":" + std::to_string(port) +
+           " is not open yet: this start waited for the node's own Monero walk; the port opens once this node is level "
+           "with its Monero peers";
 }
 
 // ---------------------------------------------------------------------------

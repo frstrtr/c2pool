@@ -385,10 +385,15 @@ if (BUILD_TESTING)
     # latch / resume latch / stall bound), the cursor stays held, 0 late, 0
     # undecided; an unheld cold boot is still paced. Builds on the pre-fix tree
     # and FAILS there. SAME HOLLOW-GREEN GUARD: listed in BOTH build.yml --target lists.
+    # It also runs a pool node's start (pathb_startup.hpp) over a whole native
+    # node, hence the links of v37_xmr_follow_only_kat; no sockets, no RandomX.
     add_executable(v37_xmr_coldboot_follow_kat v37_xmr_coldboot_follow_kat.cpp)
     target_compile_features(v37_xmr_coldboot_follow_kat PRIVATE cxx_std_20)
-    target_include_directories(v37_xmr_coldboot_follow_kat PRIVATE ${CMAKE_SOURCE_DIR}/src)
-    target_link_libraries(v37_xmr_coldboot_follow_kat PRIVATE xmr_node xmr_coin Threads::Threads)
+    target_include_directories(v37_xmr_coldboot_follow_kat PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/src/impl/xmr/coin/vendor
+        ${CMAKE_SOURCE_DIR}/src/impl/xmr/coin/compat)
+    target_link_libraries(v37_xmr_coldboot_follow_kat PRIVATE xmr_pathb xmr_node xmr_native_txpool xmr_coin Threads::Threads)
     add_test(NAME v37_xmr_coldboot_follow_kat COMMAND v37_xmr_coldboot_follow_kat)
     set_tests_properties(v37_xmr_coldboot_follow_kat PROPERTIES TIMEOUT 900)
 
