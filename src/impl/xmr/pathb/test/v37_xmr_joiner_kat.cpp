@@ -4455,6 +4455,30 @@ void spanverdict() {
               "spanverdict: lesser over the positions above x1: released after the pages down to x0 - N_rt (" +
                       std::to_string(s.header_requests) + ")" + turn_desc(h));
     }
+    // with nothing to compare with, its list is held after the same pages. The prefix below them is read at the bodies' turn,
+    // each of its requests beside the counted ones, and the attempt completes on it
+    {
+        const pb::SpanBounds b = span_of(L, h_pos).bounds;
+        const pb::PreStart ps = pb::pre_start(
+                a.P, b.x0, [](std::uint64_t x) -> std::optional<std::uint64_t> { return h_pos(x); });
+        const std::uint64_t pages = pb::ceil_div(L + 1 - (b.x0 - kNrt), kJ0), below = b.x0 - kNrt - ps.read_lo;
+        JoinerEnv je(net);
+        KatServer s(a, 344);
+        pb::ServerClock c;
+        c.headers = kFirst;
+        pb::JoinAttempt att(je.in, s, kP53, nullptr);
+        const std::optional<pb::AttemptReport> h = att.headers_turn(s.best_id(), c, {});
+        const std::uint64_t read = s.header_requests, rest = c.rest;
+        check(!h && below != 0 && read == pages && c.headers == pages,
+              "spanverdict: a list with nothing to compare with is held without the " + std::to_string(below) +
+                      " headers below x0 - N_rt (" + std::to_string(read) + " requests)" + turn_desc(h));
+        const pb::AttemptReport r = att.bodies_turn({{&s, &c}});
+        check(r.end == pb::AttemptEnd::Completed && r.state && r.state->tip() == at_pos(a, L)
+                      && same_profile(*r.state->bound_work(), att.stated()) && s.header_requests == read + below
+                      && c.headers == pages && c.rest >= rest + below,
+              "spanverdict: the bodies' turn reads that prefix, one request a header, and completes (" +
+                      std::to_string(s.header_requests - read) + "): " + rep_desc(r));
+    }
     // a pool below that length: its attempt can turn to the young path and count [1, L]: the span's sum releases nobody.
     // The best: the span's own sum, and one carrier at b0, where only [1, L] is compared
     {
@@ -5031,7 +5055,7 @@ int main(int argc, char** argv) {
                                 {"chainrose", chainrose, 1},     // an estimate: two young chains, two attempts
                                 {"waitset", waitset, 1},         // an estimate: no chain
                                 {"turns", turns, 2},             // an estimate: two young chains, some twelve turns
-                                {"spanverdict", spanverdict, 90},  // an estimate: 6,804 positions grown, three header lists
+                                {"spanverdict", spanverdict, 110},  // an estimate: 6,804 positions grown, four lists, a replay
                                 {"compare", compare, 8},         // an estimate: some sixteen young chains, forty attempts
                                 {"comparevote", comparevote, 40},  // an estimate: 3,033 positions grown, three replays
                         },

@@ -1217,10 +1217,10 @@ public:
     }
 
     // ---- a comparison before the first adoption: the attempt in two turns ----
-    // The headers' turn, against the best chain so far (its work nullptr: none yet), on `clock`. nullopt: the list is held,
-    // each header of it hashed and at its window's difficulty, and it counts more than the best, or nothing can be said of
-    // it from headers; it waits for its bodies' turn. Else the attempt's end; Lesser: no body was asked, and the list stays
-    // for a later comparison (stated, tip), its prefix perhaps not read to the end.
+    // The headers' turn, against the best chain so far (its work nullptr: none yet), on `clock`. nullopt: the list is held
+    // (its prefix below x0 - N_rt perhaps not: prefix), each header of its span hashed and at its window's difficulty, and it
+    // counts more than the best, or nothing can be said of it from headers; it waits for its bodies' turn. Else the attempt's
+    // end; Lesser: no body was asked, and the list stays for a later comparison (stated, tip), its prefix perhaps not read.
     std::optional<AttemptReport> headers_turn(const Hash32& candidate, ServerClock& clock, const Best& best) {
         src_.front().clock = &clock;
         best_ = best;
@@ -1253,7 +1253,7 @@ public:
         jb_ = JoinBuckets(in_.b0, in_.p.open_bins, in_.bucket_frame_bytes, in_.chain_id);
         claimed_s_.clear();
         span_s_done_.clear();
-        AttemptReport r = read_bodies();
+        AttemptReport r = prefix() ? read_bodies() : finish();
         span_bodies_.clear();
         sent_by_.clear();
         st_.reset();
@@ -1298,7 +1298,7 @@ public:
 
 private:
     // ---- the two halves ----
-    // nullopt: the headers of the span and of its prefix are held.
+    // nullopt: the headers of the span and of its prefix are held (in a comparison the prefix from x0 - N_rt up: prefix).
     std::optional<AttemptReport> read_headers(const Hash32& candidate) {
         rep_.server = link().peer();
         rep_.candidate = candidate;
@@ -1613,7 +1613,7 @@ private:
                 held = lo_pos_ <= want;
             } else if (lo_pos_ <= want) {
                 const PreStart ps = pre_start(in_.p, s.bounds.x0, [this](std::uint64_t x) { return rec(x); });
-                if (ps.status == SpanStatus::Ok) held = true;
+                if (ps.status == SpanStatus::Ok || prefix_waits(s.bounds.x0)) held = true;
                 else if (ps.need >= lo_pos_) return std::nullopt;
                 else need_lo = ps.need;
             }
@@ -1839,6 +1839,9 @@ private:
                     if (ps.status == SpanStatus::Ok) {
                         x_pre_ = ps.x_pre;
                         held = true;
+                    } else if (prefix_waits(s.bounds.x0)) {
+                        x_pre_ = want;  // all that the windows of the span read (proven)
+                        prefix_due_ = held = true;
                     } else if (ps.need >= lo_pos_) {
                         return fail(AttemptEnd::NotServed, "the prefix start's record lies outside the chain");
                     } else {
@@ -1857,6 +1860,29 @@ private:
             if (lo_pos_ <= 1) return fail(AttemptEnd::NotServed, "the records do not reach the span");
             if (!more_headers(need_lo)) return false;
         }
+    }
+
+    // A comparison needs nothing below x0 - N_rt for its verdict on headers where the attempt cannot turn to the young path:
+    // those headers carry no work, and their number, one a request, is the server's. They wait for the bodies' turn.
+    bool prefix_waits(std::uint64_t x0) const { return compares_ && fallback_closed(x0); }
+    // The rest of the prefix, for a chain whose bodies are asked. Each request stands beside the counted ones (one_more); a
+    // Monero block that nobody brought is no server's miss.
+    bool prefix() {
+        while (prefix_due_) {
+            const PreStart ps = pre_start(in_.p, rep_.span.x0, [this](std::uint64_t x) { return rec(x); });
+            if (ps.status == SpanStatus::Ok) {
+                x_pre_ = ps.x_pre;
+                prefix_due_ = false;
+                break;
+            }
+            if (ps.need >= lo_pos_) return fail(AttemptEnd::NotServed, "the prefix start's record lies outside the chain");
+            one_more();
+            while (!more_headers(ps.need)) {
+                if (rep_.end == AttemptEnd::Contradiction) blame(link().peer());
+                if (rep_.end != AttemptEnd::NotServed || rep_.unresolved_pr || !next_source()) return false;
+            }
+        }
+        return true;
     }
 
     // ---- bodies of the span ----
@@ -2480,6 +2506,7 @@ private:
     std::uint64_t scope_lo_ = 0;  // the lowest position the scope scan has read (0: none)
     std::uint64_t scope_floor_ = 0;  // x0(L') - N_rt once x0 is known: the scope scan reads nothing below it
     std::uint64_t x_pre_ = 1;     // the claimed prefix start (ruling 53, E-99)
+    bool prefix_due_ = false;     // the headers below x0 - N_rt are read at the bodies' turn (prefix)
     std::map<Hash32, RatchetState> claimed_s_;  // S(f) taken per prefix node (ruling 47, E-83)
     std::map<Hash32, CarrierBodyV3> span_bodies_;
     std::set<Hash32> span_s_done_;  // side carriers whose S(f) fetch was attempted (ruling 47)
