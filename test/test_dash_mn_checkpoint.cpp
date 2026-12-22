@@ -582,6 +582,23 @@ TEST(DashMnCheckpointDump, EmptyEngineAndPayeelessRefuse)
     EXPECT_NE(d1.error.find("scriptPayout"), std::string::npos);
 }
 
+// A checkpoint row has room for one place in the payment queue. While a
+// masternode has two, no checkpoint is written from that set.
+TEST(DashMnCheckpointDump, AnOpenPlaceInThePaymentQueueRefuses)
+{
+    const MnCheckpoint cp = good_checkpoint();
+    ASSERT_TRUE(cp.ok) << cp.error;
+    std::map<uint256, MNState> set(cp.entries.begin(), cp.entries.end());
+    ASSERT_FALSE(set.empty());
+    const uint256 bh = uint256S(std::string(62, '0') + "aa");
+    const auto ok = dash::coin::emit_mn_checkpoint_dump(set, cp.height, bh, "mainnet", "src", "gen");
+    EXPECT_TRUE(ok.ok) << ok.error;
+    set.begin()->second.laterPlaces = {cp.height};
+    const auto no = dash::coin::emit_mn_checkpoint_dump(set, cp.height, bh, "mainnet", "src", "gen");
+    EXPECT_FALSE(no.ok);
+    EXPECT_NE(no.error.find("more than one possible place"), std::string::npos) << no.error;
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // 3. Fail-closed: every defect class refuses the WHOLE checkpoint.
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1670,7 +1687,7 @@ void wire_sml_snapshot(MnCheckpointLane& lane, const SmlSource& src)
 // ── CASE B1-TWIN (NEGATIVE) + THE CORRECTED MECHANISM.
 //
 // A burst does NOT defeat the per-mismatch walk merely by being consecutive:
-// recover_from_sml_ban demotes a consecutive RUN inside one height (its loop
+// settle_payment demotes a consecutive RUN inside one height (its loop
 // keeps going while each candidate is attested invalid). What actually stops
 // it is the CUMULATIVE PER-BRIDGE BUDGET —
 //
@@ -4856,10 +4873,10 @@ TEST(DashMnCheckpointReviveProbe, BanBetweenFoldsIsMeasuredAtTheProUpServTx)
               static_cast<int>(kRpRevive));
 }
 
-// ── CASE 15.2. THE TWIN, with the probe disabled. Same chain, same lists —
-// the pre-change behaviour exactly. The revive is lost, and the ONLY
-// difference the change makes here is that the loss is now NAMED.
-TEST(DashMnCheckpointReviveProbe, ProbeDisabledLosesTheReviveAndSaysSo)
+// ── CASE 15.2. THE TWIN, with the probe disabled. Same chain, same lists.
+// Nothing says whether the update revived the masternode, so the published set
+// carries both places, and the template gate refuses while it stands first.
+TEST(DashMnCheckpointReviveProbe, ProbeDisabledPublishesBothPlacesAndSaysSo)
 {
     SnapshotRig rig;
     const auto cp = build_revive_probe_scenario(rig);
@@ -4875,8 +4892,11 @@ TEST(DashMnCheckpointReviveProbe, ProbeDisabledLosesTheReviveAndSaysSo)
            " and must be counted, not swallowed into `updated`";
     EXPECT_EQ(rig.h.lane.tx_revived(), 0u);
     EXPECT_EQ(published_rank(rig.h, cp, kRpRank).nPoSeRevivedHeight, 0u)
-        << "this IS the defect, reproduced: our score for this masternode is"
-           " now its stale last payment and dashd's is the revive height";
+        << "a revive nobody measured is not written";
+    EXPECT_EQ(published_rank(rig.h, cp, kRpRank).laterPlaces, std::vector<uint32_t>{kRpRevive})
+        << "dashd's place is the revive height: it must reach the published set"
+           " as a possible one, or the payee queue names a guessed payee";
+    EXPECT_EQ(rig.h.lane.uncertain_places(), 1u);
 
     const std::string s = rig.h.lane.revive_probe_report();
     EXPECT_NE(s.find("UNKNOWN"), std::string::npos) << s;
@@ -5093,16 +5113,14 @@ TEST(DashMnCheckpointReviveProbe, ProbeAnsweringNotBannedIsAMeasurementAndAsksOn
 // is the wedge measured on vm905 (soak.log:15381): a daemonless money node
 // hitting this stops serving.
 //
-// The repair re-derives ORDERING, not just EXCLUSION: the height-exact list is
-// dashd's own pre-block IsBanned() answer, so when it attests the masternode
-// VALID the recorded ProUpServTx-revive DID happen, and its nPoSeRevivedHeight
-// is set to the height dashd used and the pending queue re-sorted. The
-// mismatch heals forward instead of fail-closing.
+// Such an update leaves two possible places (MNState::laterPlaces), and the paid
+// block picks one: the masternode stood first and somebody behind it was paid,
+// so it stands at the height of its update. No list is needed for that, and a
+// list could not tell: a masternode that was never banned is VALID as well.
 //
-// RED on the pre-fix lane: no ordering repair, so the on-demand fold fails
-// closed at the mismatch and the bridge NEVER PUBLISHES.
-// GREEN after the fix: the revive height is restored, the queue re-sorts, the
-// walk attributes the payment dashd made, and the bridge reaches the tip.
+// RED without the second place: the mismatch fails the bridge closed and it
+// NEVER PUBLISHES. GREEN with it: the replay attributes the payment dashd made
+// and reaches the tip without asking for a list.
 namespace {
 
 constexpr uint32_t kUrAnchor  = 2513000;   // fold point (all valid here)
@@ -5120,7 +5138,7 @@ static_assert(kUrRevive > kUrAnchor && kUrDesync < kUrTip
 
 } // namespace
 
-TEST(DashMnCheckpointReviveProbe, UnmeasuredReviveOrderingIsRepairedNotFailClosed)
+TEST(DashMnCheckpointReviveProbe, ThePaidBlockSettlesAnUnmeasuredRevive)
 {
     SnapshotRig rig;
     const uint256 anchor_hash = uint256S(kAnchorHash);
@@ -5152,27 +5170,27 @@ TEST(DashMnCheckpointReviveProbe, UnmeasuredReviveOrderingIsRepairedNotFailClose
     rig.h.blocks[kUrRevive].m_txs.push_back(
         pro_up_serv_tx_for(cp.entries[kUrRank].first));
 
-    // Model "the ban-state probe budget is spent": with it disabled the revive
-    // is applied UNMEASURED, nPoSeRevivedHeight stays 0, and the ordering desync
-    // is armed — the precondition the repair must heal.
+    // Model "the ban-state probe budget is spent": with it disabled the update
+    // is applied UNMEASURED.
     rig.h.lane.set_revive_probe_cap(0);
 
     rig.h.lane.arm(cp);
     drive_to_publish(rig);
 
     ASSERT_TRUE(rig.h.published)
-        << "the bridge must reach the tip: the on-demand fold at the mismatch"
-           " re-derives the revive height dashd used and re-sorts the queue,"
-           " instead of fail-closing on a candidate the list calls valid. "
-        << rig.h.lane.status();
+        << "the bridge must reach the tip: the block that pays the next one in"
+           " the queue settles the open place. " << rig.h.lane.status();
     EXPECT_FALSE(rig.h.lane.failed_closed()) << rig.h.lane.status();
     EXPECT_EQ(rig.h.published_as_of, kUrTip);
 
-    // The revive was in fact taken UNMEASURED (the probe was disabled), so this
-    // proves the repair path — not the probe — carried the correctness.
+    EXPECT_EQ(rig.h.lane.ondemand_folds(), 0u) << "no list is needed for it";
+    EXPECT_EQ(rig.h.lane.uncertain_places(), 0u);
+
+    // The revive was in fact taken UNMEASURED (the probe was disabled), so the
+    // paid block — not the probe — carried the correctness.
     EXPECT_GE(rig.h.lane.revive_unmeasured(), 1u)
         << "the revive must have been applied with the ban unmeasured, or the"
-           " fixture is not exercising the ordering wedge: "
+           " fixture is not exercising the open place: "
         << rig.h.lane.revive_probe_report();
 
     // dashd scores this masternode by its revive height from here on. That is
@@ -6035,9 +6053,10 @@ TEST(DashMnBridgeCursor, ResumeCarriesTheMeasurementLedgers)
     ASSERT_TRUE(rec.has_value()) << why;
     rec->ban_state_measured_at = 1519545;
     rec->unmeasured_revive_at = {
-        {uint256S(kQ1), 1519544u},
-        {uint256S(kQ2), 1519545u},
+        {uint256S(kQ3), 1519544u},   // not the two that 1519544 and 1519545 paid
+        {uint256S(kQ4), 1519545u},
     };
+    rec->revive_unmeasured = 2;     // R9: the record counts the places it carries
     ASSERT_TRUE(cs.store.store(*rec));
 
     // The codec round-trips both.
@@ -6057,8 +6076,31 @@ TEST(DashMnBridgeCursor, ResumeCarriesTheMeasurementLedgers)
         << "load() retires the measurement; a resume of the SAME set must"
            " bring it back";
     EXPECT_EQ(r.h.lane.unmeasured_revives(), 2u)
-        << "the unmeasured-revive ledger is what lets the ordering repair act"
-           " after a restart";
+        << "the possible places of a masternode must survive a restart: without"
+           " them the resumed set names a guessed payee";
+    EXPECT_EQ(r.h.lane.uncertain_places(), 2u);
+}
+
+// R9. An earlier build counted every service update it could not judge, but
+// kept only the last height per masternode, and none after its order repair or
+// in a live-follow record. Such a record has lost places, so it starts cold.
+TEST(DashMnBridgeCursor, ARecordThatLostPossiblePlacesIsRefused)
+{
+    TempCursorStore cs("lostplaces");
+    { CursorRun a(&cs.store, 1519545); a.run(); ASSERT_TRUE(a.h.published); }
+    std::string why;
+    auto rec = cs.store.load(why);
+    ASSERT_TRUE(rec.has_value()) << why;
+    EXPECT_EQ(rec->revive_unmeasured, rec->unmeasured_revive_at.size());
+    rec->unmeasured_revive_at = { {uint256S(kQ1), 1519544u} };
+    rec->revive_unmeasured = 2;
+    ASSERT_TRUE(cs.store.store(*rec));
+
+    CursorRun r(&cs.store, 1519545);
+    r.run();
+    EXPECT_FALSE(r.h.lane.cursor_restored());
+    EXPECT_NE(r.h.lane.restore_verdict().find("R9"), std::string::npos) << r.h.lane.restore_verdict();
+    EXPECT_TRUE(r.h.published) << "a cold start replays and publishes: " << r.h.lane.status();
 }
 
 // ── 5. R5: the anti-gap arithmetic ─────────────────────────────────────────
@@ -7455,10 +7497,11 @@ TEST(DashMnCheckpointGapReseed, Persist_EveryFoldAtTip)
            " not one per 250";
 }
 
-// ── 4e. A live-follow record is built from the maintainer's set, so it
-// carries none of the bridge machine's measurement ledgers; a resume from it
-// holds exactly what a continuous run's maintainer holds (none).
-TEST(DashMnBridgeCursor, LiveFollowRecordCarriesNoBridgeLedgers)
+// ── 4e. A live-follow record is built from the maintainer's set. The bridge
+// machine's measured height does not describe that set and stays out; the
+// possible places ride inside the maintainer's own entries and go in. A resume
+// from it holds exactly what a continuous run's maintainer holds.
+TEST(DashMnBridgeCursor, LiveFollowRecordCarriesThePlacesOfItsOwnSet)
 {
     TempCursorStore cs("liveledgers");
     { CursorRun a(&cs.store, 1519544); a.run(); ASSERT_TRUE(a.h.published); }
@@ -7471,8 +7514,10 @@ TEST(DashMnBridgeCursor, LiveFollowRecordCarriesNoBridgeLedgers)
     ASSERT_EQ(rec->cursor_height, 1519544u);
     rec->ban_state_measured_at = 1519544;
     rec->unmeasured_revive_at = { {uint256S(kQ1), 1519543u}, {uint256S(kQ2), 1519544u} };
+    rec->revive_unmeasured = 2;
     ASSERT_TRUE(cs.store.store(*rec));
 
+    std::vector<std::pair<uint256, uint32_t>> want;
     {
         CursorRun r(&cs.store, 1519545);
         r.run();
@@ -7490,17 +7535,20 @@ TEST(DashMnBridgeCursor, LiveFollowRecordCarriesNoBridgeLedgers)
         EXPECT_EQ(live->cursor_height, 1519546u);
         EXPECT_EQ(live->ban_state_measured_at, 0u)
             << "the bridge's measurement does not describe the maintainer's set";
-        EXPECT_TRUE(live->unmeasured_revive_at.empty())
-            << "the bridge's revive ledger does not describe the maintainer's set";
+        want = MnStateMachine::later_places_of(std::map<uint256, MNState>(at46.begin(), at46.end()));
+        EXPECT_FALSE(want.empty())
+            << "the published set must carry an open place for this KAT to mean anything";
+        EXPECT_EQ(live->unmeasured_revive_at, want);
+        EXPECT_EQ(live->revive_unmeasured, want.size());
     }
 
-    // A restart resumes from the live record and holds no ledgers.
+    // A restart resumes from the live record: the places, no measured height.
     CursorRun r2(&cs.store, 1519546);
     r2.run();
     ASSERT_TRUE(r2.h.lane.cursor_restored()) << r2.h.lane.restore_verdict();
     EXPECT_EQ(r2.h.lane.restored_at(), 1519546u);
     EXPECT_EQ(r2.h.lane.ban_state_measured_at(), 0u);
-    EXPECT_EQ(r2.h.lane.unmeasured_revives(), 0u);
+    EXPECT_EQ(r2.h.lane.unmeasured_revives(), want.size());
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

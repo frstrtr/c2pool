@@ -449,6 +449,14 @@ inline MnCheckpointDump emit_mn_checkpoint_dump(
                       " project a wrong payee (fail-closed)";
             return r;
         }
+        // A checkpoint row has room for one place in the payment queue.
+        if (!mn.place_certain()) {
+            r.error = "registered MN " + protx.GetHex().substr(0, 16)
+                    + " has more than one possible place in the payment queue at"
+                      " this height — every node starting from such a checkpoint"
+                      " would project a guessed payee (fail-closed)";
+            return r;
+        }
         rows.emplace_back(protx.GetHex(),
                           emit_mn_record_line(protx, mnstate_to_replay_line(mn), v2));
     }

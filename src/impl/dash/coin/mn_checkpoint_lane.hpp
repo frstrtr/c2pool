@@ -942,7 +942,11 @@ public:
     uint32_t r7_defers() const { return m_r7_defers; }
     /// The state machine's measurement ledgers (status / KATs).
     uint32_t ban_state_measured_at() const { return m_machine.ban_state_measured_at(); }
-    size_t   unmeasured_revives() const { return m_machine.unmeasured_revive_at().size(); }
+    /// Places in the payment queue that are still possible besides the ones
+    /// the masternodes stand at (MNState::laterPlaces).
+    size_t   unmeasured_revives() const { return m_machine.later_places().size(); }
+    /// Masternodes with more than one possible place in the queue.
+    size_t   uncertain_places() const { return m_machine.uncertain_places(); }
     uint32_t r7_stalled() const { return m_r7_stalled; }
     static constexpr uint32_t restore_defer_bound() { return kMaxRestoreDefers; }
 
@@ -1748,9 +1752,10 @@ public:
     ///   probes            — folds fired by an ambiguous ProUpServTx, dated at
     ///                       the block BEFORE it (the list dashcore reads).
     ///   revive_unmeasured — ProUpServTx applied with the ban state at their
-    ///                       own height still unknown. NON-ZERO IS A BLIND
-    ///                       SPOT: if the chain had those banned, dashd set a
-    ///                       revive height and this replay did not.
+    ///                       own height still unknown. Both places in the queue
+    ///                       stay possible for such a masternode until a paid
+    ///                       block settles it; uncertain_places() counts the
+    ///                       ones still open.
     ///   revive_declined_measured — ProUpServTx a dated list proved were NOT
     ///                       revives. This is the zero that IS a measurement.
     size_t   revive_probes()      const { return m_revive_probes; }
@@ -1770,10 +1775,12 @@ public:
                    " at their own pre-block height, so their revive outcome is"
                    " UNKNOWN. A PoSe ban that starts AND ends between two folds"
                    " never appears in any fold's input, so for these heights"
-                   " 'no reinstatement' is an ABSENCE OF MEASUREMENT. If the"
-                   " chain had them banned it set nPoSeRevivedHeight and this"
-                   " replay did not, and each one puts that masternode ~one"
-                   " queue length ahead of the chain in every later projection."
+                   " 'no reinstatement' is an ABSENCE OF MEASUREMENT. Each one"
+                   " gave its masternode a second possible place in the payment"
+                   " queue; " + std::to_string(uncertain_places())
+                 + " masternode(s) still have more than one. While such a one"
+                   " stands first no template is served, and the next block"
+                   " settles it."
                  + (m_revive_probe_cap_hit
                         ? " THE PROBE CAP IS EXHAUSTED ("
                           + std::to_string(m_revive_probes) + "/"
@@ -1868,11 +1875,6 @@ public:
     /// also the KAT's green signal that the ondemand freeze now recovers).
     size_t   wallclock_reasks()   const { return m_wallclock_reasks; }
     size_t   ondemand_excluded()  const { return m_ondemand_excluded; }
-    /// Masternodes whose queue ORDERING (nPoSeRevivedHeight) an on-demand fold
-    /// repaired — a ProUpServTx-revive this bridge applied with the ban
-    /// UNMEASURED, healed forward instead of fail-closing. 0 on a bridge that
-    /// never guessed a revive. See repair_unmeasured_revive_ordering().
-    size_t   ordering_repaired()  const { return m_ordering_repaired; }
     /// dashd-cut SOURCE: pre-block ban states resolved 0-RTT from the diff
     /// store instead of a capped network round trip. > 0 means the ARM's store
     /// SERVED the bridge; a probe/fold cap was not reached because it did not
@@ -2519,21 +2521,11 @@ public:
             if (target && *target == height && begin_fold(height)) {
                 // Paused. Do not fall through to request_window(): the reply
                 // resumes the replay.
-                m_sml_recovered += r.sml_recovered;
-                m_registered    += r.registered;
-                m_spent         += r.spent;
-                m_tx_revived    += r.revived;
-                m_revive_dropped += r.revive_dropped_unknown;
+                count_applied(r);
                 return;
             }
         }
-        m_sml_recovered += r.sml_recovered;
-        m_registered    += r.registered;
-        m_spent         += r.spent;
-        m_tx_revived    += r.revived;
-        m_revive_dropped += r.revive_dropped_unknown;
-        m_revive_unmeasured += r.revive_unmeasured;
-        m_revive_declined   += r.revive_declined_measured;
+        count_applied(r);
         m_stalled_pumps = 0;
 
         if ((m_applied % 500) == 0) {
@@ -2576,6 +2568,18 @@ private:
     // ─────────────────────────────────────────────────────────────────────
     // #91: LOAD / ADJUDICATE / WRITE
     // ─────────────────────────────────────────────────────────────────────
+
+    /// Add one applied block to the bridge's counters.
+    void count_applied(const MnStateMachine::ApplyResult& r)
+    {
+        m_sml_recovered     += r.sml_recovered;
+        m_registered        += r.registered;
+        m_spent             += r.spent;
+        m_tx_revived        += r.revived;
+        m_revive_dropped    += r.revive_dropped_unknown;
+        m_revive_unmeasured += r.revive_unmeasured;
+        m_revive_declined   += r.revive_declined_measured;
+    }
 
     /// Parse whatever is on disk into m_pending_restore. Believes nothing.
     void load_pending_cursor()
@@ -2675,6 +2679,9 @@ private:
     ///     same question — "is this record's lineage one we may continue?" —
     ///     and it is the ONE rule the header chain cannot answer: a payee
     ///     desync is not a reorg, so R4 passes straight over it. See rearm().
+    ///
+    /// R9  it carries every place in the payment queue that was still possible
+    ///     when it was written (an earlier build dropped some).
     ///
     /// EVERY ONE OF THESE IS RE-RUN ON EVERY ARM. reset_for_arm() clears the
     /// settled latch and re-parks the record precisely so that no arm inherits
@@ -2869,6 +2876,22 @@ private:
                           " bytes -- not a record this build wrote");
                 return true;
             }
+        }
+
+        // R9 -- the places in the payment queue. This build writes every
+        // possible place and their number. An earlier build counted every
+        // service update it could not judge, but kept at most the last one per
+        // masternode, none in a live-follow record, and none after its order
+        // repair. If the two numbers differ, places are missing and nothing
+        // says whose, so the set cannot name its next payee.
+        if (rec.revive_unmeasured != rec.unmeasured_revive_at.size()) {
+            restore_cold(
+                "R9 open-places",
+                "the record counts " + std::to_string(rec.revive_unmeasured)
+                    + " service update(s) it could not judge, but carries "
+                    + std::to_string(rec.unmeasured_revive_at.size())
+                    + " possible place(s) — an earlier build dropped the rest");
+            return true;
         }
 
         // ── ACCEPTED. Adopt the record wholesale: the set, the height it is
@@ -3106,7 +3129,6 @@ private:
         rec.ondemand_excluded  = static_cast<uint32_t>(m_ondemand_excluded);
         rec.ondemand_abandoned = static_cast<uint32_t>(m_ondemand_abandoned);
         rec.revive_probes      = static_cast<uint32_t>(m_revive_probes);
-        rec.revive_unmeasured  = static_cast<uint32_t>(m_revive_unmeasured);
         rec.revive_declined    = static_cast<uint32_t>(m_revive_declined);
         // The count the demotion-walk cap reads, current at the moment the
         // record is written (the lane's own total is added only after the
@@ -3118,14 +3140,11 @@ private:
         rec.revive_dropped     = static_cast<uint32_t>(m_revive_dropped);
         rec.registered         = static_cast<uint32_t>(m_registered);
         rec.spent              = static_cast<uint32_t>(m_spent);
-        // The measurement ledgers describe THIS machine's own set. A record
-        // built from another set (the live-follow and re-arm records pass the
-        // maintainer's entries) carries none, exactly as a v4 record did.
-        if (!entries) {
-            rec.ban_state_measured_at = m_machine.ban_state_measured_at();
-            rec.unmeasured_revive_at.assign(m_machine.unmeasured_revive_at().begin(),
-                                            m_machine.unmeasured_revive_at().end());
-        }
+        // The height the ban state was measured at describes THIS machine's own
+        // set. A record built from another set (the live-follow and re-arm
+        // records pass the maintainer's entries) carries none, exactly as a v4
+        // record did.
+        if (!entries) rec.ban_state_measured_at = m_machine.ban_state_measured_at();
         if (entries) {
             rec.entries = *entries;
         } else {
@@ -3133,6 +3152,12 @@ private:
             for (const auto& [h, st] : m_machine.entries())
                 rec.entries.emplace_back(h, st);
         }
+        // The possible later places travel with the entries they belong to,
+        // whichever set those come from. The row codec does not carry them.
+        for (const auto& [h, st] : rec.entries)
+            for (const uint32_t at : st.laterPlaces)
+                rec.unmeasured_revive_at.emplace_back(h, at);
+        rec.revive_unmeasured = static_cast<uint32_t>(rec.unmeasured_revive_at.size());
         return rec;
     }
 
@@ -4072,30 +4097,6 @@ private:
         apply_fold(sml, height);
         if (m_state != State::Bridging) return;   // F5 refused; already closed
 
-        // ── ORDERING REPAIR, before the exclusion walk. A masternode revived
-        // by a ProUpServTx we applied with the ban UNMEASURED keeps
-        // nPoSeRevivedHeight=0 and stays the projected head even though this
-        // height-exact list attests it VALID — the h=2516072 wedge, where the
-        // exclusion-only re-adjudication cannot demote a candidate the list
-        // (correctly) calls valid. This writes the nPoSeRevivedHeight dashd
-        // wrote and re-sorts the pending queue, so the walk below adjudicates
-        // against the queue dashd holds. No-op when there is no unmeasured
-        // revive to repair — the ordinary exclusion path is unchanged.
-        const size_t reordered =
-            m_machine.repair_unmeasured_revive_ordering(sml);
-        if (reordered) {
-            m_ordering_repaired += reordered;
-            LOG_WARNING
-                << "[MN-CKPT] ON-DEMAND ORDERING REPAIR at h=" << height << ": "
-                << reordered << " masternode(s) revived by a ProUpServTx applied"
-                   " with the ban UNMEASURED had their nPoSeRevivedHeight"
-                   " restored to dashd's value from the height-exact list, and"
-                   " the payee queue re-sorted. This repairs a queue-ORDERING"
-                   " desync the exclusion-only re-adjudication cannot — the"
-                   " projected candidate was attested VALID, so it was the"
-                   " ORDER that diverged, not the ban state.";
-        }
-
         const auto rr =
             m_machine.readjudicate_payee(m_ondemand_block, height, sml);
         if (!rr.recovered) {
@@ -4134,11 +4135,7 @@ private:
         if (m_on_block_applied) m_on_block_applied(m_ondemand_block, height);
         // task #154: self-derived checkpoint dump, off the SAME clean fold.
         maybe_fire_dump(height);
-        m_sml_recovered += m_ondemand_r.sml_recovered;
-        m_registered    += m_ondemand_r.registered;
-        m_spent         += m_ondemand_r.spent;
-        m_tx_revived    += m_ondemand_r.revived;
-        m_revive_dropped += m_ondemand_r.revive_dropped_unknown;
+        count_applied(m_ondemand_r);
         m_stalled_pumps = 0;
         m_ondemand_r    = MnStateMachine::ApplyResult{};
         m_ondemand_block = BlockType{};
@@ -4313,14 +4310,6 @@ public:
             + "), " + std::to_string(m_ondemand_excluded)
             + " queue-head exclusion(s) licensed by a list dated EXACTLY at the"
               " height it judged.";
-        if (m_ordering_repaired != 0) {
-            s += " " + std::to_string(m_ordering_repaired)
-                 + " queue-ORDERING repair(s): a ProUpServTx-revive applied with"
-                   " the ban UNMEASURED had nPoSeRevivedHeight restored to"
-                   " dashd's value from the height-exact list and the payee queue"
-                   " re-sorted, healing the mismatch forward instead of failing"
-                   " closed.";
-        }
         if (m_ondemand_cap_hit) {
             s += " THE CAP IS EXHAUSTED: " + std::to_string(m_ondemand_folds)
                  + " of " + std::to_string(m_ondemand_cap)
@@ -4891,7 +4880,6 @@ public:
         m_ondemand_cap_hit   = false;
         m_ondemand_evaluated = false;
         m_ondemand_abandoned = 0;
-        m_ordering_repaired  = 0;
         m_revive_measured_from_store   = 0;
         m_ondemand_resolved_from_store = 0;
         m_ondemand_block     = BlockType{};
@@ -5129,7 +5117,6 @@ public:
     bool      m_ondemand_cap_hit{false};
     bool      m_ondemand_evaluated{false};     // a mismatch ever reached it
     size_t    m_ondemand_abandoned{0};         // on-demand asks never answered
-    size_t    m_ordering_repaired{0};          // nPoSeRevivedHeight healed forward
     // ── BAN-STATE PROBE state. Rides the SAME m_snapshot_pending pause and
     // the SAME reply route as a scheduled fold — it IS a scheduled fold, just
     // scheduled by a ProUpServTx instead of by a counter. m_revive_probe_at is
