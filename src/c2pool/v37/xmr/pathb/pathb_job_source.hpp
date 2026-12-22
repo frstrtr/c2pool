@@ -44,10 +44,16 @@
 //   * neither counts once the job was withdrawn for good (TakenBack::Final: the
 //     node's data is broken, its state rests on claims, the launch order's
 //     jobs), and of a launch order that is over (Over) the jobs themselves go.
-// Issued jobs are kept for the last kKeptTemplates templates (a found block's
-// job lives as long): a stratum session's job ring (JOBS_RING) names jobs of at
-// most that many templates. The sessions held are the binds whose get_job has
-// not run yet (a bind and its get_job run in one make_job) and the own slot.
+// THE RING OF JOBS. An issued job goes when kKeptTemplates newer ids have each
+// given a job or stand at a higher Monero height; until then it is kept for a
+// share and for a found block. An id counts from its first job, not from the
+// moment it is taken, so a template that gives no job (no seed, a build that
+// fails) pushes no good job out while Monero is not past that job. The lowest id
+// goes, whichever build ended first: two builds can run at once (the listener's
+// and the CPU miner's). At most kKeptTemplates ids have jobs, as many as a
+// stratum session's job ring (JOBS_RING) can name. The sessions held are the
+// binds whose get_job has not run yet (a bind and its get_job run in one
+// make_job) and the own slot.
 // MinerSlot: the CPU miner's job per template; a template the miner got no job
 // for is counted once and named.
 //
@@ -195,7 +201,7 @@ public:
         if (tid_ != 0 && (marks_.empty() || marks_.back().upto < tid_)) marks_.push_back(Mark{tid_, ++order_});
         if (why != TakenBack::Passing) final_ = tid_;
         if (why == TakenBack::Over) {
-            kept_.clear();
+            ids_.clear();
             jobs_.clear();
         }
     }
@@ -275,11 +281,13 @@ public:
                 fill(j->second, out);
                 return true;
             }
+            if (s) ++ids_[tid].building;
         }
         if (!s) {
             fill_peek(t, net, tid, out);
             return true;
         }
+        const BuildEnd build_end{*this, tid};  // on every exit from here, after the lock below is let go
         PathbSession session = *s;
         for (std::size_t i = 0; i < kExtraNonceBytes; ++i)
             session.extra_nonce[i] = static_cast<std::uint8_t>(extra_nonce >> (8 * i));
@@ -313,7 +321,7 @@ public:
         ij.zone = t.window.inputs.weights.zone;
         std::lock_guard<std::mutex> lk(mu_);
         fill(ij, out);
-        if (std::find(kept_.begin(), kept_.end(), tid) != kept_.end()) jobs_[{tid, extra_nonce}] = std::move(ij);
+        if (gave_job_locked(tid)) jobs_[{tid, extra_nonce}] = std::move(ij);
         ++issued_;
         return true;
     }
@@ -382,20 +390,66 @@ public:
     }
 
 private:
-    // The next template id for the current template; the ring keeps the issued jobs of the last kKeptTemplates ids.
+    // An id the ring follows: every id with jobs, every id a job is being built for, and the newest id.
+    struct Id {
+        std::uint64_t h = 0;        // its template's Monero height
+        std::size_t passed = 0;     // the newer ids that gave a job or stand at a higher Monero height
+        std::size_t building = 0;   // the builds under way
+        bool jobs = false;          // it gave a job
+    };
+    // The next template id for the current template.
     std::uint32_t next_id_locked() {
         ++next_tid_;
         if (next_tid_ == 0) ++next_tid_;
+        const std::uint32_t before = tid_;
         tid_ = next_tid_;
-        kept_.push_back(tid_);
-        while (kept_.size() > kKeptTemplates) {
-            const std::uint32_t old = kept_.front();
-            kept_.pop_front();
-            jobs_.erase(jobs_.lower_bound({old, 0}), jobs_.upper_bound({old, UINT32_MAX}));
-        }
-        while (!marks_.empty() && marks_.front().upto < kept_.front()) marks_.pop_front();
+        forget_locked(before);
+        for (auto& [id, k] : ids_)
+            if (k.h < tpl_->h) ++k.passed;
+        ids_[tid_].h = tpl_->h;
+        drop_passed_locked();
+        while (!marks_.empty() && marks_.front().upto < ids_.begin()->first) marks_.pop_front();
         return tid_;
     }
+    // A job was built for `id`: true when the ring still follows the id. Its first job counts for every older id that
+    // its height did not count for already.
+    bool gave_job_locked(std::uint32_t id) {
+        const auto it = ids_.find(id);
+        if (it == ids_.end()) return false;  // passed kKeptTemplates times while it was built, or the jobs are gone
+        if (!it->second.jobs) {
+            it->second.jobs = true;
+            for (auto k = ids_.begin(); k != it; ++k)
+                if (k->second.h >= it->second.h) ++k->second.passed;
+            drop_passed_locked();
+        }
+        return true;
+    }
+    void drop_passed_locked() {
+        for (auto it = ids_.begin(); it != ids_.end();) {
+            if (it->second.passed < kKeptTemplates) {
+                ++it;
+                continue;
+            }
+            jobs_.erase(jobs_.lower_bound({it->first, 0}), jobs_.upper_bound({it->first, UINT32_MAX}));
+            it = ids_.erase(it);
+        }
+    }
+    // An id that gave no job, builds none and is not the newest can give none any more.
+    void forget_locked(std::uint32_t id) {
+        const auto it = ids_.find(id);
+        if (it != ids_.end() && id != tid_ && !it->second.jobs && it->second.building == 0) ids_.erase(it);
+    }
+    struct BuildEnd {
+        PathbJobSource& s;
+        std::uint32_t id;
+        ~BuildEnd() {
+            std::lock_guard<std::mutex> lk(s.mu_);
+            const auto it = s.ids_.find(id);
+            if (it == s.ids_.end()) return;
+            if (it->second.building != 0) --it->second.building;
+            s.forget_locked(id);
+        }
+    };
     // The withdrawal's number of an id (the first mark at or above it); 0: not withdrawn.
     std::uint64_t withdrawn_at_locked(std::uint32_t template_id) const {
         for (const Mark& m : marks_)
@@ -442,9 +496,9 @@ private:
     JobNetwork net_;
     std::uint32_t tid_ = 0;
     std::uint32_t next_tid_ = 0;
-    std::deque<std::uint32_t> kept_;
+    std::map<std::uint32_t, Id> ids_;    // the ring of jobs, by id
     std::uint64_t order_ = 0;            // the arrival rule's counter: submits and withdrawals
-    std::deque<Mark> marks_;             // the withdrawals the kept ids can meet, the oldest first
+    std::deque<Mark> marks_;             // the withdrawals the followed ids can meet, the oldest first
     std::uint32_t final_ = 0;            // every id up to it is withdrawn for good
     LateRule late_;                      // set before the first submit
     std::map<std::pair<std::uint32_t, std::uint32_t>, IssuedJob> jobs_;

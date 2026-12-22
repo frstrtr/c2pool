@@ -63,6 +63,10 @@
 //        two count, the third by the late rule, and the Monero block of each
 //        goes out. The launch order over: none counts, no Monero block, the two
 //        not verified yet are refused unhashed.
+//   SR13 a job that later templates without a job do not push out: a share on
+//        it is answered OK after four of them and counts; with its RandomX key
+//        no longer held it is answered "Couldn't check PoW" and the session
+//        lives on, unbanned.
 // Stub verifier (no RandomX), no monerod. Ephemeral loopback port.
 // Nonzero exit on any failure.
 // ===========================================================================
@@ -159,12 +163,14 @@ struct NullSink final : strat::IShareSink {
 // Every hash meets every target; the hashes up to the n-th may end, every later one waits. -1: none waits.
 struct HeldVerifier final : strat::IPowVerifier {
     std::atomic<int> hashes{0};
+    std::atomic<bool> keyed{true};   // false: the job's seed has no key here, so no hash is computed
     void allow(int n) {
         { std::lock_guard<std::mutex> lk(m_); let_ = n; }
         cv_.notify_all();
     }
     bool randomx_hash(const std::uint8_t*, std::size_t, std::uint64_t, const std::array<std::uint8_t, strat::HASH_SIZE>&,
                       std::array<std::uint8_t, strat::HASH_SIZE>& out, bool) override {
+        if (!keyed.load()) return false;
         const int at = ++hashes;
         std::unique_lock<std::mutex> lk(m_);
         cv_.wait(lk, [&] { return let_ < 0 || at <= let_; });
@@ -986,6 +992,48 @@ int main() {
             ::close(c);
             L12.stop();
         }
+    }
+    // ── SR13: a good job and later templates without a job ──────────────────
+    {
+        pb::PathbJobSource js13(stub_make);
+        const pb::PathbTemplate t13 = stub_template(43);
+        (void)js13.set_template(t13, stub_network(t13, 0));
+        HeldVerifier v13;
+        JobSink s13(js13);
+        c2pool::v37n::xmr::o2::StratumListenerOptions o13;
+        o13.bind_host = "127.0.0.1"; o13.bind_port = 0;
+        c2pool::v37n::xmr::o2::StratumListener L13(js13, v13, s13, o13);
+        L13.set_session_binder([&js13](std::uint32_t en, const std::string&, const std::optional<std::uint32_t>&) {
+            js13.bind(en, pb::PathbSession{});
+        });
+        if (std::string e = L13.bind(); !e.empty()) { check("SR13 bind", false, e); return 1; }
+        L13.start();
+        const int c = connect_to(L13.bound_port());
+        send_line(c, kLogin);
+        const std::string jid = job_id_of(read_line(c, 3000));
+        for (std::size_t k = 0; k < pb::PathbJobSource::kKeptTemplates; ++k) {
+            (void)js13.set_template(t13, pb::JobNetwork{});   // no seed: it gives no job
+            L13.notify_new_template();
+        }
+        send_line(c, submit_line(2, jid, 1));
+        const std::string r2 = read_line(c, 3000);
+        check("SR13 after four templates that gave no job a share on the job before them is answered OK and counts",
+              !jid.empty() && ok_to(r2, 2) && s13.counted.load() == 1 && s13.stale.load() == 0,
+              "r2='" + r2.substr(0, 80) + "' counted " + std::to_string(s13.counted.load()));
+        v13.keyed = false;
+        send_line(c, submit_line(3, jid, 2));
+        const std::string r3 = read_line(c, 3000);
+        v13.keyed = true;
+        send_line(c, submit_line(4, jid, 3));
+        const std::string r4 = read_line(c, 3000);
+        const auto st = L13.stats();
+        check("SR13 a share on a job whose RandomX key is not held is answered \"Couldn't check PoW\"; the session lives, no "
+              "ban, and its next share counts",
+              r3.find("\"id\":3,") != std::string::npos && r3.find("Couldn't check PoW") != std::string::npos && ok_to(r4, 4) &&
+                  s13.counted.load() == 2 && st.closed == 0 && st.bans == 0,
+              "r3='" + r3.substr(0, 90) + "' r4='" + r4.substr(0, 60) + "'");
+        ::close(c);
+        L13.stop();
     }
     std::printf("  timing: cold-boot first job %ld ms, resume a2 %ld ms / b %ld ms, gap-end %ld ms\n", dA, dA2, dB, dC);
     std::printf("== %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);

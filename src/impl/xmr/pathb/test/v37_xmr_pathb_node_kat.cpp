@@ -323,6 +323,10 @@
 //                it drops it no more, nor does the job source's memory; one
 //                that came after the withdrawal leaves, and one whose bin
 //                closed;
+//   jobring      the ring of jobs: ids that give no job push none out, four
+//                newer ones that gave a job or stand at a higher Monero height
+//                do; two builds at once, the slow one last; every order of six
+//                steps against the rule and against the last four ids;
 //   listwithdraw a change of the carried list (the tick: changed, seq + 1)
 //                withdraws the jobs of the earlier list: their shares are
 //                receipts (own demoted, watched); the re-issued template's
@@ -4913,7 +4917,7 @@ void ownbound() {
 // ---------------------------------------------------------------------------
 // deferfound: a Monero block found on a job issued before a DEFER (clear()) is submitted: the job stays for the
 // network-block path (network_job, rebuild_blob, the publish arm's candidate) while its own shares are stale; it
-// leaves with its template (kKeptTemplates later templates).
+// leaves when kKeptTemplates later templates have given a job, not when they were only set.
 void deferfound() {
     const KatNet net;
     Harness h(net);
@@ -4952,7 +4956,18 @@ void deferfound() {
           "deferfound: a Monero block found on the pre-DEFER job is submitted (calls " + std::to_string(sub.calls()) +
                   ", stale " + std::to_string(sink.stale_lookups()) + ", found " + std::to_string(sink.found()) + ")");
     for (std::size_t k = 0; k < pb::PathbJobSource::kKeptTemplates; ++k) (void)js.set_template(t, net_vals);
-    check(!js.network_job(tid, 7).has_value(), "deferfound: the job leaves with its template (kKeptTemplates later)");
+    const bool set_only = js.network_job(tid, 7).has_value();
+    bool jobs = true;
+    for (std::uint32_t k = 0; k < pb::PathbJobSource::kKeptTemplates; ++k) {
+        jobs = jobs && js.network_job(tid, 7).has_value();
+        (void)js.set_template(t, net_vals);
+        js.bind(8 + k, h.session(1, 8 + k));
+        ::v37::xmr::stratum::TemplateJob later;
+        jobs = jobs && js.get_job(8 + k, later);
+    }
+    check(set_only && jobs && !js.network_job(tid, 7).has_value(),
+          "deferfound: the job stays while kKeptTemplates later templates are only set, and leaves when as many have given "
+          "a job");
 }
 
 // ---------------------------------------------------------------------------
@@ -20896,6 +20911,134 @@ void arrivalkept() {
           "arrivalkept: a kept share leaves when its bin closes at the best chain, not a block earlier");
 }
 
+// jobring: the ring of jobs (PathbJobSource).
+//   none     a job on t1, then four ids that give no job at the same Monero height: a share on t1 counts and a Monero
+//            block on it is put together; withdrawn after that, a later share is stale and the block stays;
+//   four     three newer ids with jobs leave it in, the fourth takes it out;
+//   height   four ids without a job at a higher Monero height take it out, three do not;
+//   slow     two builds at once: the one begun on t1 ends last. Three newer ids gave jobs meanwhile: its job is kept
+//            with theirs; four: its job is not kept and all four of theirs are;
+//   model    every order of six steps (a template that gives a job, one that gives none, a higher Monero height, a
+//            withdrawal): after each step each job is held or gone as counted from the rule; none that is among the last
+//            four ids is missing; the marks are those of the withdrawals; at most four ids have jobs.
+void jobring() {
+    constexpr std::size_t kKept = pb::PathbJobSource::kKeptTemplates;
+    const auto at = [](std::uint64_t height) {
+        pb::PathbTemplate t = slot_template(1);
+        t.h = height;
+        return t;
+    };
+    const auto none = [&](pb::PathbJobSource& js, std::uint64_t height) {  // set with no seed: it gives no job
+        const std::uint32_t tid = js.set_template(at(height), pb::JobNetwork{});
+        ::v37::xmr::stratum::TemplateJob o;
+        js.bind(9, pb::PathbSession{});
+        return js.get_job(9, o) ? 0u : tid;
+    };
+    {  // none
+        pb::PathbJobSource js(slot_make(nullptr));
+        const std::uint32_t t1 = stub_job(js, at(1000), 9);
+        bool set = t1 != 0;
+        for (std::size_t k = 0; k < 2 * kKept; ++k) set = none(js, 1000) != 0 && set;
+        ::c2pool::v37n::xmr::submit::BlockCandidate c;
+        const bool block = js.candidate(t1, 9, c) && c.height == 1000 && c.template_id == t1;
+        const int counts = share_word(js, t1, 9, js.arrival());
+        js.clear();
+        ::c2pool::v37n::xmr::submit::BlockCandidate c2;
+        check(set && block && counts == 1,
+              "jobring: after eight templates that gave no job a share on the job before them counts and a Monero block on "
+              "it is put together");
+        check(share_word(js, t1, 9, js.arrival()) == 0 && js.candidate(t1, 9, c2),
+              "jobring: withdrawn after that, a later share on it is stale and the Monero block stays");
+    }
+    {  // four
+        pb::PathbJobSource js(slot_make(nullptr));
+        const std::uint32_t t1 = stub_job(js, at(1000), 9);
+        bool in = t1 != 0;
+        for (std::uint32_t k = 0; k < kKept; ++k) {
+            in = in && js.network_job(t1, 9).has_value();
+            (void)stub_job(js, at(1000), 10 + k);
+        }
+        check(in && !js.network_job(t1, 9) && js.issued(t1 + 1, 10).has_value(),
+              "jobring: three newer templates with jobs leave a job in, the fourth takes it out, the lowest id and no other");
+    }
+    {  // height
+        pb::PathbJobSource js(slot_make(nullptr));
+        const std::uint32_t t1 = stub_job(js, at(1000), 9);
+        bool in = t1 != 0;
+        for (std::size_t k = 0; k < kKept; ++k) {
+            in = in && js.network_job(t1, 9).has_value();
+            in = in && none(js, 1001) != 0;
+        }
+        check(in && !js.network_job(t1, 9),
+              "jobring: four templates without a job at a higher Monero height take the job out, three do not");
+    }
+    for (const std::size_t newer : {kKept - 1, kKept}) {  // slow
+        pb::PathbJobSource* self = nullptr;
+        bool slow = true;
+        std::vector<std::uint32_t> fast;
+        const pb::PathbJobSource::MakeJob base = slot_make(nullptr);
+        pb::PathbJobSource js([&](const pb::PathbTemplate& t, const pb::PathbSession& s) {
+            if (slow) {
+                slow = false;
+                for (std::uint32_t k = 0; k < newer; ++k) fast.push_back(stub_job(*self, at(1000), 100 + k));
+            }
+            return base(t, s);
+        });
+        self = &js;
+        const std::uint32_t t1 = stub_job(js, at(1000), 9);
+        std::size_t held = 0;
+        for (std::uint32_t k = 0; k < fast.size(); ++k) held += js.network_job(fast[k], 100 + k) ? 1 : 0;
+        check(t1 != 0 && held == newer && js.network_job(t1, 9).has_value() == (newer < kKept),
+              "jobring: a build that ends after " + std::to_string(newer) + " newer templates gave jobs: " +
+                      (newer < kKept ? "its job is kept beside them" : "its job is not kept, and none of theirs goes for it") +
+                      " (" + std::to_string(held) + " of theirs held)");
+    }
+    {  // model
+        struct Taken {
+            std::uint32_t tid;
+            std::uint64_t h;
+            bool job, marked;
+        };
+        std::size_t orders = 0, wrong = 0, missing = 0, marks = 0, most = 0;
+        constexpr std::size_t kSteps = 6;
+        std::size_t all = 1;
+        for (std::size_t i = 0; i < kSteps; ++i) all *= 4;
+        for (std::size_t code = 0; code < all; ++code) {
+            ++orders;
+            pb::PathbJobSource js(slot_make(nullptr));
+            std::vector<Taken> ids;
+            std::uint64_t height = 1000;
+            std::size_t x = code;
+            for (std::size_t i = 0; i < kSteps; ++i, x /= 4) {
+                switch (x % 4) {
+                    case 0: ids.push_back(Taken{stub_job(js, at(height), 9), height, true, false}); break;
+                    case 1: ids.push_back(Taken{none(js, height), height, false, false}); break;
+                    case 2: ++height; break;
+                    default:
+                        js.clear();
+                        for (Taken& t : ids) t.marked = true;
+                        break;
+                }
+                std::size_t with = 0;
+                for (std::size_t k = 0; k < ids.size(); ++k) {
+                    std::size_t passed = 0;
+                    for (std::size_t n = k + 1; n < ids.size(); ++n) passed += ids[n].job || ids[n].h > ids[k].h ? 1 : 0;
+                    const bool held = js.network_job(ids[k].tid, 9).has_value();
+                    if (held) ++with;
+                    if (held != (ids[k].job && passed < kKept)) ++wrong;
+                    if (ids[k].job && ids.size() - k <= kKept && !held) ++missing;
+                    if (held && (share_word(js, ids[k].tid, 9, 0) == 0) != ids[k].marked) ++marks;
+                }
+                most = std::max(most, with);
+            }
+        }
+        check(orders == all && wrong == 0 && missing == 0 && marks == 0 && most == kKept,
+              "jobring: over " + std::to_string(orders) + " orders of steps: jobs not as the rule says " + std::to_string(wrong) +
+                      ", jobs of the last four ids missing " + std::to_string(missing) + ", marks that differ " +
+                      std::to_string(marks) + ", ids with jobs at most " + std::to_string(most));
+    }
+}
+
 // launchjob: a job at the first position when the launch order stops counting (launch_jobs, the serve loop's pass driven
 // by the node):
 //   kinds     every reason: which can count again (its jobs are withdrawn, no session closes) and which cannot (the
@@ -20906,7 +21049,7 @@ void arrivalkept() {
 //   moved     another block at the starting height: the lane suspends;
 //   peer      a peer names a chain: the job is withdrawn on a pass that builds nothing, the lane stays open; a share on
 //             it is stale, a Monero block on it goes out; that peer gone: a new job at the next attempt;
-//   ring      the withdrawn job is kept for a Monero block until four later templates are set;
+//   ring      the withdrawn job is kept for a Monero block until four later templates have given a job;
 //   waits     the view not synced, less than 60 deep: withdrawn, no suspend; then 63 deep: the lane suspends, and stays
 //             so for a reason that can pass until the order counts;
 //   before    a share handed over before the pass that suspends or withdraws: placed; the next pass goes on above the
@@ -20994,13 +21137,17 @@ void launchjob() {
         check(open(rig) && rig.lane.n_suspend == 1 && t3 != 0 && t3 != t2,
               "launchjob: ... that peer gone: the next attempt sets a new job");
         // ring: t3 was the first template after the withdrawal
-        for (std::size_t k = 2; k < pb::PathbJobSource::kKeptTemplates; ++k) rig.pass(in_attempt(true));
+        for (std::size_t k = 2; k < pb::PathbJobSource::kKeptTemplates; ++k) {
+            rig.pass(in_attempt(true));
+            (void)rig.mine_job();
+        }
         rig.on_hit(RigHit{t2, 4513, true, false});
         const bool kept = rig.net_submitted == 2 && rig.net_stale == 0;
         rig.pass(in_attempt(true));
+        (void)rig.mine_job();
         rig.on_hit(RigHit{t2, 4514, true, false});
         check(kept && rig.net_submitted == 2 && rig.net_stale == 1,
-              "launchjob: the withdrawn job is kept for a Monero block until the ring's count of later templates is set");
+              "launchjob: the withdrawn job is kept for a Monero block until the ring's count of later templates gave a job");
     }
     {  // no step
         const std::size_t l = launcher();
@@ -21952,11 +22099,11 @@ void tickguard() {
                   "on the new tip " + action_name(p9.action) + " with a new id");
 }
 
-// mineevict: hits on a job of the template this pass's set_template evicts from the ring are judged (the drain runs
-// before the tick and the set): the miner's job J on T1; a list change (J's seq behind); T2 .. T4 set (the ring of
-// kKeptTemplates full); a share and a Monero block on J queued; pass 5 (Ok): both run as own shares (Pending), none
-// stale; the Monero block SUBMITTED; after the pass T1 is out of the ring (no job of it for own shares or the
-// network).
+// mineevict: hits on a job of the template that this pass's job evicts from the ring are judged (the drain runs before
+// the tick and the set): the miner's job J on T1; a list change (J's seq behind); T2 .. T4 set, each with a job (the
+// ring of kKeptTemplates full); a share and a Monero block on J queued; pass 5 (Ok): both run as own shares (Pending),
+// none stale; the Monero block SUBMITTED; T5's template alone leaves T1 in the ring, its first job takes T1 out (no job
+// of it for own shares or the network).
 void mineevict() {
     const KatNet net;
     Harness h(net);
@@ -21970,7 +22117,10 @@ void mineevict() {
     const std::uint32_t t1 = rig.mine_job();
     const GotReceipt r = receipt_to(h, b, a, 3, 700, 900);
     h.q.clear();
-    for (std::size_t k = 1; k < pb::PathbJobSource::kKeptTemplates; ++k) (void)rig.pass(in_attempt(true));
+    for (std::size_t k = 1; k < pb::PathbJobSource::kKeptTemplates; ++k) {
+        (void)rig.pass(in_attempt(true));
+        (void)rig.mine_job();
+    }
     const bool ring_full = rig.js.template_id() == t1 + pb::PathbJobSource::kKeptTemplates - 1 && rig.js.issued(t1, kRigMine);
     rig.queue.push_back(RigHit{t1, 5001});
     rig.queue.push_back(RigHit{t1, 5002, true, false});
@@ -21987,8 +22137,10 @@ void mineevict() {
     check(rig.net_submitted == net0 + 1 && rig.net_stale == nst0,
           "mineevict: the Monero block on a job of the template this pass evicts: SUBMITTED (" +
                   std::to_string(rig.net_submitted - net0) + "), not stale (" + std::to_string(rig.net_stale - nst0) + ")");
-    check(!rig.js.issued(t1, kRigMine) && !rig.js.network_job(t1, kRigMine),
-          "mineevict: after the pass that template is out of the ring");
+    const bool in = rig.js.network_job(t1, kRigMine).has_value();
+    const bool gave = rig.mine_job() == p5.tid;
+    check(in && gave && !rig.js.issued(t1, kRigMine) && !rig.js.network_job(t1, kRigMine),
+          "mineevict: after the pass that template is in the ring until the new one gives its first job, then it is out");
 }
 
 // listpins: the tick's compare and its seq. Two empty lists at two tips: changed at the second (a set at its own tip),
@@ -22242,7 +22394,7 @@ void demotedseal() {
 //   seedjobnone  a template whose Monero parent has no seed: set, and get_job answers no job (the miner's slot, a
 //                bound session, a peek); the no-seed count + 1 and its line once (C1); a queued hit on
 //                the older id ends as with the second template seeded (C2); an older job answers issued() while the
-//                ring keeps its id, none kKeptTemplates ids after it (C3)
+//                ids after it give no job, none when kKeptTemplates of them gave one (C3)
 //   seedjobmain  the writer's decision for a main parent: the else-branch gives the main chain's id at the seed
 //                height, with no branch-seed fact; the source branch gives the source's values with known = true
 //   seedlines    the no-seed count once per set; the template line once per change of reason; master's line for a
@@ -22328,15 +22480,22 @@ void seedjobnone() {
               "second template seeded: one own-share call each, none stale, one result each, the same action and "
               "best tip");
     }
-    // (C3) the older job answers issued() while the ring keeps its id; kKeptTemplates ids after it, none
+    // (C3) the older job answers issued() while the ids after it give no job; none after kKeptTemplates that gave one
     bool lives = true;
-    for (std::size_t after = 1; after < pb::PathbJobSource::kKeptTemplates; ++after) {
+    for (std::size_t after = 1; after < 2 * pb::PathbJobSource::kKeptTemplates; ++after) {
         lives = lives && rig.js.issued(tid_old, kRigMine).has_value();
         lives = lives && rig.pass(in_attempt(true)).action == pb::TickAction::SetTemplate;
     }
-    check(lives && !rig.js.issued(tid_old, kRigMine).has_value() && !rig.js.has_template_seed(),
-          "seedjobnone (C3): the older job answers issued() for kKeptTemplates - 1 ids after its own and none at the "
-          "kKeptTemplates-th (master's ring)");
+    lives = lives && rig.js.issued(tid_old, kRigMine).has_value() && !rig.js.has_template_seed();
+    rig.no_seed.clear();
+    bool gave = true;
+    for (std::size_t k = 0; k < pb::PathbJobSource::kKeptTemplates; ++k) {
+        gave = gave && rig.js.issued(tid_old, kRigMine).has_value();
+        gave = gave && rig.pass(in_attempt(true)).action == pb::TickAction::SetTemplate && rig.mine_job() != 0;
+    }
+    check(lives && gave && !rig.js.issued(tid_old, kRigMine).has_value(),
+          "seedjobnone (C3): the older job answers issued() while 2 x kKeptTemplates ids after its own give no job, and "
+          "none when kKeptTemplates of them gave one");
 }
 
 void seedjobmain() {
@@ -25955,6 +26114,7 @@ int main(int argc, char** argv) {
                                 {"orderedstop", orderedstop, 0},
                                 {"arrivalrule", arrivalrule, 0},
                                 {"arrivalkept", arrivalkept, 0},
+                                {"jobring", jobring, 1},
                                 {"listwithdraw", listwithdraw, 0},
                                 {"listquiet", listquiet, 0},
                                 {"listonly", listonly, 0},
