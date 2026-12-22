@@ -74,7 +74,8 @@
 //     s_pool = 100 %; s_pool unknown: the refill above;
 //   * a repeated (job id, nonce) is refused unverified ("Duplicate share"): a
 //     pair is remembered as long as its job is in the session's ring, so one
-//     finished work gives one token back;
+//     finished work gives one token back; the pair of a submit that this node
+//     could not hash is forgotten: it may come again;
 //   * share score per connection: a low-difficulty or duplicate share
 //     bad_share_points, an accepted one good_share_points (capped at
 //     max_score); at ban_score or below the connection is BANNED;
@@ -1921,6 +1922,8 @@ private:
         // computed, or its job went while it waited here. No hash was made for it then, so none is wasted.
         const bool went = proof == strat::SubmitProof::None && s.held;
         if (proof == strat::SubmitProof::Met || proof == strat::SubmitProof::NotChecked || went) give_back(*c);
+        // not judged: the same share may come again and is no repeated one then
+        if (proof == strat::SubmitProof::NotChecked && s.pair) forget(*c, *s.pair);
         if (c->last_reply_error) {
             m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
             log("client " + std::to_string(cid) + " submit REJECTED: " +

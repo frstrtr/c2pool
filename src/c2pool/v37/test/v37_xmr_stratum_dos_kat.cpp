@@ -100,7 +100,8 @@
 //        up to the budget, and no further
 //   SD30 a proven share on a job that was taken back is stale and gives its
 //        token back; one on a job whose template is gone gives none
-//   SD31 a share this node could not hash gives its token back
+//   SD31 a share this node could not hash gives its token back, and is no
+//        repeated one when it comes again
 //   SD32 a finished work gives one token back: the first of 300 proven shares
 //        sent again is refused as repeated; once its job has left the session's
 //        ring the pair is forgotten and the share stale, the session lives
@@ -1738,6 +1739,12 @@ int main() {
         check("SD31 six shares that this node cannot hash give their tokens back; the next one, hashed, is accepted",
               !jid.empty() && unchecked == 6 && ok == 1 && s.bans == 0 && s.closed == 0,
               "unchecked=" + std::to_string(unchecked) + " ok=" + std::to_string(ok) + " bans=" + std::to_string(s.bans));
+        const int again = answered(fd, 4620, jid, 46000, 6, "");   // the same six
+        const auto t = R.L.stats();
+        check("SD31 the six come again and are hashed and accepted, none of them called repeated",
+              again == 6 && R.ver.hashes.load() == 7 && t.submits_duplicate == 0 && t.bans == 0 && t.closed == 0,
+              "ok=" + std::to_string(again) + " hashes=" + std::to_string(R.ver.hashes.load()) + " repeated=" +
+                  std::to_string(t.submits_duplicate));
         if (fd >= 0) ::close(fd);
         R.L.stop();
     }
