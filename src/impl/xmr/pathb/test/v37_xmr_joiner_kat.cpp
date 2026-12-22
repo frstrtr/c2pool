@@ -4754,6 +4754,25 @@ void compare() {
         check(over && c.count(491, pb::AttemptEnd::Completed) == 1 && c.count(493, pb::AttemptEnd::Completed) == 1
                       && c.count(492, pb::AttemptEnd::Completed) == 1 && c.took(*hh),
               "compare: when the best chain changes, a server released against the old one is asked again" + c.str());
+        // a chain of the node's own that holds the best chain's tip on a side branch: the pair's work would take the best
+        // (its lowest height is above most of the own work), the node's own tree has judged both and prefers its own
+        KatNode own(*hh);
+        for (std::uint64_t x = 1; x <= f1->store.tip_pos(); ++x) (void)place_direct(own, *f1->bodies.get(at_pos(*f1, x)));
+        FullChain full(own);
+        check(full.holds(f1->store.best_tip()) && full.tip() == hh->store.best_tip()
+                      && pb::candidate_replaces(counted(*f1, 1, f1->store.tip_pos()), f1->store.best_tip(), *full.bound_work(),
+                                                full.tip()),
+              "compare (own chain holds): setup (the own tree holds F on a side branch; by the pair F counts more)");
+        Comparing d(net);
+        KatServer s1(*f1, 494), m(*H, 495);
+        m.on_headers = silent;
+        d.up(s1);
+        d.up(m);
+        const bool early = d.run(1000);
+        d.j.set_own_chain(&full);
+        const bool end = d.run(kLong);
+        check(!early && end && d.j.last_switch().compared && d.j.last_switch().kept && d.j.a() == &full,
+              "compare: an own chain that holds the best chain's tip stays" + d.str());
     }
     // the best chain is brought up before a later one replaces it: it stands at 3 k while its server moves on to 5 k
     {
@@ -4853,6 +4872,27 @@ void compare() {
                                   : sw.replaced && !sw.kept && c.took(*F)),
               std::string("compare: the own chain that rose meanwhile counts ") + (heavier ? "more: it stays" : "less: replaced") +
                       c.str());
+    }
+    // the headers a server shows above the best chain's L decide nothing against a chain of the node's own, whose carriers
+    // the node holds: that chain is the best one further on, or another one that counts more than the best at its L
+    for (const bool same : {true, false}) {
+        const std::unique_ptr<KatNode> G = young_chain(net, 5 * k, 780000),
+                                       own = young_chain(net, 4 * k, same ? 780000 : 830000);
+        FullChain full(*own);
+        Comparing c(net);
+        KatServer g(*G, 543), m(*H, 544);
+        m.on_headers = silent;
+        g.top = 3 * k;
+        g.on_headers = [&](const pb::Hash32&, pb::ChainHeaders&) { g.top.reset(); };  // its next page: up to 5 k
+        c.up(g);
+        c.up(m);
+        const bool early = c.run(1000);
+        c.j.set_own_chain(&full);
+        const bool over = c.run(kLong);
+        check(!early && over && full.holds(at_pos(*G, 3 * k)) == same && c.j.last_switch().kept && !c.j.last_switch().replaced
+                      && c.j.a() == &full && g.header_requests == 1,
+              std::string("compare: headers above the best chain's tip replace no chain the node holds (") +
+                      (same ? "the best one further on" : "another one") + ")" + c.str());
     }
     // nobody listed: S is the servers linked when the comparison begins; a later link is not waited for
     {

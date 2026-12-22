@@ -2689,13 +2689,13 @@ public:
         return rep;
     }
     // The comparison is over (compared()): the best chain is taken once. Against a chain of the node's own that rose
-    // meanwhile rule (4) decides, on that chain's bound work of now. False: not yet, the best chain is brought up first
-    // (the next attempt_next).
+    // meanwhile rule (4) decides as at any completed attempt: on the bound work of the state itself, at its L, and on that
+    // chain's of now. The headers counted above L (raise_best) decide nothing here: nobody holds their bodies, and their
+    // #9 is not computed. A chain that holds the best chain's tip stays: it is that chain further on, or prefers another.
     bool hand_over() {
         if (!compared()) return false;
         const AdoptedChain* own = a();
         const bool takes = own == nullptr || beats_own();
-        if (!takes && !best_->raised) return false;
         switch_ = SwitchReport{};
         switch_.compared = true;
         switch_.L = best_->L;
@@ -2774,7 +2774,6 @@ private:
         BoundWork work;  // its counted work, with the headers counted since (raise_best), to `tip`
         Hash32 tip{};
         std::optional<CarrierTree::SideFold> fold;  // the state after `tip`
-        bool raised = false;  // brought up once for the comparison with a chain of the node's own
     };
     struct Turn {
         AttemptQueue::Pair pair;
@@ -2824,7 +2823,10 @@ private:
     bool beats_best(const BoundWork& w, const Hash32& tip) const {
         return candidate_replaces(w, tip, best_->work, best_->tip);
     }
-    bool beats_own() const { return candidate_replaces(best_->work, best_->tip, *a()->bound_work(), a()->tip()); }
+    bool beats_own() const {
+        const JoinedState& b = *best_->state;
+        return !a()->holds(b.tip()) && candidate_replaces(*b.bound_work(), b.tip(), *a()->bound_work(), a()->tip());
+    }
 
     // The next turn, in the order of offer: every headers' turn before the first bodies' turn. A server in its pause is
     // passed over while another can be asked.
@@ -2877,15 +2879,6 @@ private:
                 return Attempted{p, internal_end(p, e), addr};
             }
         }
-        // nobody is asked any more: a chain of the node's own that rose meanwhile and counts more than the best chain at its
-        // L is met by the best chain brought up
-        if (compared() && a() != nullptr && !best_->raised && !beats_own()) {
-            best_->raised = true;
-            try {
-                raise_best();
-            } catch (const RandomxFailure&) {  // node-internal: compared as it stands
-            }
-        }
         return std::nullopt;
     }
     // The servers a list's bodies are asked of: its own first, then each that showed the same headers and has time left.
@@ -2907,9 +2900,9 @@ private:
         if (s == nullptr || s->links.empty() || links_.count(*s->links.begin()) == 0 || s->clock.over(timeout_)) return nullptr;
         return l.att->shows(list, list.bodies_from()) ? s : nullptr;
     }
-    // The best chain stands at the tip its headers' turn saw, while a later candidate, and a chain of the node's own, count
-    // the time since. So before one of them replaces it, each server that showed its headers is asked for one top page, on
-    // its own clock, and what stands there above the last header counted is counted: linked, at its window's difficulty and
+    // The best chain stands at the tip its headers' turn saw, while a later candidate counts the time since. So before one
+    // replaces it in the comparison, each server that showed its headers is asked for one top page, on its own clock, and
+    // what stands there above the last header counted is counted: linked, at its window's difficulty and
     // hashed at it. Where no such page comes, or none reaches down to that header, the best is compared as it stands.
     void raise_best() {
         if (!best_->fold) return;
