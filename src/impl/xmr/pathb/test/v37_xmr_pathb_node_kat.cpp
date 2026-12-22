@@ -331,8 +331,9 @@
 //                one STRIKE / REFUSE line naming the row and its id;
 //   relayparkstrike a parked carrier released by its parent's placement and
 //                struck (R28): its STRIKE line as a received frame's;
-//   repevict     a re-pended receipt evicted by P-09 while watched: counted
-//                evicted, the watch empty;
+//   repevict     a re-pended receipt of another node evicted by P-09 while
+//                watched: counted evicted, the watch empty; the node's own
+//                one stays, watched;
 //   openstate    the open state at the best tip: its placements and
 //                their receipt bodies' wire bytes, against a sum by hand;
 //   opendead     a legally dead placement in an open bin counts in the
@@ -543,8 +544,9 @@
 //                h_c not compared (a lower h_c voids), the void off best;
 //   listadopt    an adoption voids the current list;
 //   demotedseal  a demoted own receipt's watch ends sealed (its origin bin
-//                sealed at the best tip while it was pending), evicted (P-09)
-//                or placed dead, each counted once;
+//                sealed at the best tip while it was pending) or placed
+//                dead, each counted once; at the pending cap (P-09) it
+//                stays, a receipt of another node goes;
 //   ctxgate      frames parked on a Monero input run again per (cause, id)
 //                only when that input is held: no storm on a P_r held
 //                without its weights, no context asked for it; the seed;
@@ -1250,61 +1252,85 @@ void repend() {
 }
 
 // ---------------------------------------------------------------------------
-// n-3: a receipt the pending set (P-09) evicts at once is neither relayed nor counted as re-pended.
+// n-3: a receipt the pending set (P-09) evicts at once is neither relayed nor counted as re-pended. Only another node's
+// receipt can be; the node's own ones are outside the cap.
 void n3() {
     const KatNet net;
     {
+        // A (P-09 = 1) gets two receipts of B; C hears what A relays
         Harness h(net);
         h.pending_cap = 1;
         const std::size_t a = h.add(table0(net), true);
+        const std::size_t b = h.add(table0(net), true);
         (void)h.add(table0(net), true);
         for (int i = 0; i < 4; ++i) {
             h.tick_monero();
             h.mine(a, 1, 20 + i);
         }
         std::vector<pb::PathbJob> jobs;
-        for (std::uint32_t k = 0; k < 2; ++k) jobs.push_back(*h.job(a, k + 2, 500 + k));
+        for (std::uint32_t k = 0; k < 3; ++k) jobs.push_back(*h.job(a, k + 2, 500 + k));
         h.mine(a, 1, 30);
-        const auto rid = [&](std::size_t k) {
+        const auto body = [&](std::size_t k) {
             pb::ReceiptBodyV3 r = jobs[k].body;
             r.blob.nonce = static_cast<std::uint32_t>(500 + k);
-            return pb::receipt_id(r);
+            return r;
+        };
+        const auto rid = [&](std::size_t k) { return pb::receipt_id(body(k)); };
+        const auto given = [&](std::size_t k) {  // by B, as a peer's
+            const std::vector<pb::NodeEventResult> e =
+                    h[a].on_receipts(b, *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{body(k)}, pb::kRuledLaneParams));
+            return e.size() == 1 ? e[0].action : pb::NodeAction::NodeInternal;
+        };
+        const auto relayed = [&] {  // by A since the last look
+            bool r = false;
+            for (const Msg& m : h.q) r = r || (m.from == a && !m.frame.empty() && m.frame[0] == pb::kOpFbReceipts);
+            h.q.clear();
+            return r;
         };
         const std::size_t hi = rid(0) < rid(1) ? 1 : 0, lo = 1 - hi;  // one tip, one h: the lower id goes first
-        const pb::NodeEventResult r_hi = h[a].on_own_share(jobs[hi], static_cast<std::uint32_t>(500 + hi), pb::Hash32{});
         h.q.clear();
-        const pb::NodeEventResult r_lo = h[a].on_own_share(jobs[lo], static_cast<std::uint32_t>(500 + lo), pb::Hash32{});
-        bool relayed = false;
-        for (const Msg& m : h.q) relayed = relayed || (m.from == a && !m.frame.empty() && m.frame[0] == pb::kOpFbReceipts);
-        h.q.clear();
-        check(r_hi.action == pb::NodeAction::Pending && r_lo.action == pb::NodeAction::None && !relayed
+        const pb::NodeAction r_hi = given(hi);
+        const bool sent_hi = relayed();
+        const pb::NodeAction r_lo = given(lo);
+        const bool sent_lo = relayed();
+        check(r_hi == pb::NodeAction::Pending && sent_hi && r_lo == pb::NodeAction::None && !sent_lo
                       && h[a].pending().size() == 1 && h[a].pending().holds(rid(hi)),
-              "n3: with a pending cap of 1 a share the pending set evicts at once is not pending and not relayed (action "
-                      + std::to_string(static_cast<int>(r_lo.action)) + ")");
+              "n3: with a pending cap of 1 a peer's receipt the pending set evicts at once is not pending and not relayed "
+              "(action " + std::to_string(static_cast<int>(r_lo)) + ")");
+        const pb::NodeEventResult mine = h[a].on_own_share(jobs[2], 502, pb::Hash32{});
+        const bool sent_mine = relayed();
+        check(mine.action == pb::NodeAction::Pending && sent_mine && h[a].pending().size() == 2 && h[a].pending().holds(rid(2)) &&
+                      h[a].pending().holds(rid(hi)),
+              "n3: a share of the node's own is pending beside it and relayed (" + std::to_string(h[a].pending().size()) + " of 2)");
     }
-    {
-        // B (P-09 = 1): X = 2 carriers; a share P on X1 at a later Monero height pending; a heavier Y from A: the
-        // re-pend of X's own receipts (older origin bins, or P's bin and tip with a lower id) evicted at once
+    for (const bool own : {false, true}) {
+        // B (P-09 = 1): X = 2 carriers; a share P on X1 at a later Monero height pending; a heavier Y from A. X and P are
+        // C's: the re-pend of X's receipts (older origin bins, or P's bin and tip with a lower id) evicted at once. B's own
+        // (`own`): all stay
         Harness h(net);
         const std::size_t a = h.add(table0(net), true);
         h.pending_cap = 1;
         const std::size_t b = h.add(table0(net), true);
+        h.pending_cap = 0;
+        const std::size_t c = h.add(table0(net), true), m = own ? b : c;
         for (int i = 0; i < 5; ++i) {
             h.tick_monero();
             h.mine(a, 1, 40 + i);
         }
-        h.cut = {{a, b}, {b, a}};
-        h.mine(b, 9, 610);
+        h.cut = {{a, b}, {b, a}, {a, c}, {c, a}};
+        h.mine(m, 9, 610);
         const pb::Hash32 x1 = h[b].tree().best().id;
         h.tick_monero(2);
-        const pb::PathbJob jp = *h.job(b, 7, 612);
-        h.mine(b, 9, 611);
+        const pb::PathbJob jp = *h.job(m, 7, 612);
+        h.mine(m, 9, 611);
         const pb::Hash32 x2 = h[b].tree().best().id;
-        const pb::NodeEventResult rp = h[b].on_own_share(jp, 612, pb::Hash32{});
+        const pb::NodeEventResult rp = h[m].on_own_share(jp, 612, pb::Hash32{});
+        h.pump();
         pb::ReceiptBodyV3 pr = jp.body;
         pr.blob.nonce = 612;
         const pb::Hash32 p_id = pb::receipt_id(pr);
         const pb::Hash32 x2_own = pb::receipt_id(h[b].bodies().get(x2)->own);
+        const bool held = h[b].pending().size() == 1 && h[b].pending().holds(p_id);
         for (int i = 0; i < 3; ++i) h.mine(a, 2, 620 + i);
         h.cut.clear();
         h.q.clear();
@@ -1317,10 +1343,12 @@ void n3() {
             switched = switched || r.action == pb::NodeAction::Switched;
         }
         h.q.clear();
-        const std::uint64_t want = x2_own > p_id ? 1 : 0;  // X2's own receipt has P's bin and tip: the id orders
-        check(rp.action == pb::NodeAction::Pending && x1 != x2 && switched && rep == want && h[b].pending().size() == 1,
-              "n3: a re-pended receipt the pending set evicts at once is not counted (re-pended " + std::to_string(rep)
-                      + ", expected " + std::to_string(want) + " of X's 2)");
+        const std::uint64_t want = own ? 2 : x2_own > p_id ? 1 : 0;  // X2's own receipt has P's bin and tip: the id orders
+        check(rp.action == pb::NodeAction::Pending && held && x1 != x2 && switched && rep == want &&
+                      h[b].pending().size() == (own ? 3u : 1u),
+              std::string(own ? "n3: the node's own re-pended receipts all stay" :
+                                "n3: another node's re-pended receipt the pending set evicts at once is not counted") +
+                      " (re-pended " + std::to_string(rep) + ", expected " + std::to_string(want) + " of X's 2)");
     }
 }
 
@@ -7959,6 +7987,72 @@ void relayreoffercap() {
           "relayreoffercap: once the links drain the re-offer queues empty (paged within the link's bound)");
 }
 
+// relayownlast: what a HELLO re-offer takes along when more is pending than the cap (P-09, 4 here). A holds 3 receipts of
+// its own in three bins and 4 of another node: B is offered 4, one of the others' and all of A's own, those at the end of
+// the line, the one whose bin closes first as the very last.
+void relayownlast() {
+    const KatNet net;
+    Harness h(net);
+    FakeWire w;
+    KatRelay a = kat_relay(h, w, table0(net), true, false, nullptr, [](pb::PathbNodeConfig& cfg) { cfg.pending_cap = 4; });
+    KatRelay b = kat_relay(h, w, table0(net), false);
+    bool ok = true;
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        h.tick_monero();
+        ok = ok && mine_on(h, w, a.node, 1, 800 + i);
+    }
+    std::vector<pb::PathbJob> own;             // one a Monero height, on one tip
+    std::vector<pb::ReceiptBodyV3> others;     // of the middle height
+    for (std::uint32_t k = 0; k < 3; ++k) {
+        if (k != 0) h.tick_monero();
+        if (const std::optional<pb::PathbJob> j = h.job(a.node, 2, 810 + k)) own.push_back(*j);
+        for (std::uint32_t i = 0; k == 1 && i < 4; ++i)
+            if (const std::optional<pb::PathbJob> j = h.job(a.node, 5 + i, 830 + i)) {
+                others.push_back(j->body);
+                others.back().blob.nonce = 830 + i;
+            }
+    }
+    ok = ok && own.size() == 3 && others.size() == 4 && mine_on(h, w, a.node, 1, 820);
+    std::vector<pb::Hash32> want;  // the own ones, the newest bin first
+    std::set<pb::Hash32> theirs;
+    for (std::uint32_t k = 3; ok && k-- > 0;) {
+        pb::ReceiptBodyV3 r = own[k].body;
+        r.blob.nonce = 810 + k;
+        want.push_back(pb::receipt_id(r));
+        ok = h[a.node].on_own_share(own[k], 810 + k, pb::Hash32{}).action == pb::NodeAction::Pending;
+    }
+    for (const pb::ReceiptBodyV3& r : others) {
+        theirs.insert(pb::receipt_id(r));
+        const std::vector<pb::NodeEventResult> e =
+                h[a.node].on_receipts(b.node, *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{r}, pb::kRuledLaneParams));
+        ok = ok && e.size() == 1 && e[0].action == pb::NodeAction::Pending;
+    }
+    ok = ok && h[a.node].pending().size() == 7;
+    std::vector<pb::Hash32> sent;  // the receipts of A's frames to B, in order
+    w.edit = [&](FakeWire::Msg& m) {
+        pb::ReceiptsFrame rf;
+        if (m.from != 0 || m.f.empty() || m.f[0] != pb::kOpFbReceipts ||
+            !pb::decode_fb_receipts(m.f, 0, h[a.node].config().buffers, pb::kRuledLaneParams, rf).ok())
+            return;
+        for (const std::vector<std::uint8_t>& body : rf.bodies) {
+            pb::ReceiptBodyV3 r;
+            if (pb::decode_receipt_body_v3(body.data(), body.size(), pb::ReceiptLimits{h[a.node].config().buffers.receipt}, r) ==
+                pb::WireError::None)
+                sent.push_back(pb::receipt_id(r));
+        }
+    };
+    w.connect(0, 1);
+    w.run();
+    w.edit = nullptr;
+    std::size_t own_sent = 0;
+    for (const pb::Hash32& id : sent) own_sent += std::find(want.begin(), want.end(), id) != want.end() ? 1 : 0;
+    check(ok && a.relay->stats().reoffer_cap_drops.load() == 3 && sent.size() == 4 && own_sent == 3,
+          "relayownlast: 7 pending over a cap of 4: the peer is offered " + std::to_string(sent.size()) + ", all 3 own ones (" +
+                  std::to_string(own_sent) + ")");
+    check(ok && sent.size() == 4 && theirs.count(sent[0]) == 1 && std::equal(want.begin(), want.end(), sent.begin() + 1),
+          "relayownlast: the own ones stand at the end of the line, of them the one whose bin closes first last");
+}
+
 // ---------------------------------------------------------------------------
 // relayqfull: a link the transport drops at a relay send for a full queue is counted apart: while the peer's re-offer
 // pages (the link full, the re-offer paused) as a re-offer drop; otherwise as a live-traffic drop.
@@ -8759,12 +8853,61 @@ void relayparkstrike() {
 }
 
 // ---------------------------------------------------------------------------
-// repevict: a re-pended receipt the pending set evicts (P-09, 1 here) while watched is counted evicted and leaves the
-// watch. A and B race at one position (the links cut); the loser switches and re-pends its own receipt (watched); its
-// share on its old tip at a newer Monero height is a receipt in a newer bin: the pending set keeps it and evicts the
-// re-pended one; at the winner's next carrier the watch is empty: re-pended 1 = carried 0 + sealed pending 0 +
-// evicted 1.
+// repevict: a re-pended receipt of another node that the pending set evicts (P-09, 1 here) while watched is counted
+// evicted and leaves the watch. A and C race at one position; B gets the higher id first, then the other: it switches and
+// re-pends the receipt of the first (watched). A share of that carrier's maker on it at a newer Monero height is a receipt
+// in a newer bin: B's pending set keeps it and evicts the re-pended one; at the winner's next carrier the watch is empty:
+// re-pended 1 = carried 0 + sealed pending 0 + evicted 1.
+// The node's own receipt is outside the cap: A and B race, the loser re-pends its own receipt, its next share is a receipt
+// in a newer bin, and both stay; the watch goes on.
 void repevict() {
+    {
+        const KatNet net;
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true);
+        h.pending_cap = 1;
+        const std::size_t b = h.add(table0(net), true);
+        h.pending_cap = 0;
+        const std::size_t c = h.add(table0(net), true);
+        for (int i = 0; i < 3; ++i) {
+            h.tick_monero();
+            h.mine(a, 1, 30 + static_cast<std::uint32_t>(i));
+        }
+        h.cut = {{a, b}, {b, a}, {a, c}, {c, a}, {b, c}, {c, b}};
+        h.tick_monero();
+        h.mine(a, 2, 940);
+        h.mine(c, 3, 941);
+        const pb::Hash32 ca = h[a].tree().best().id, cc = h[c].tree().best().id;
+        const std::size_t lnode = ca < cc ? c : a, wnode = ca < cc ? a : c;  // the lower id wins
+        h.tick_monero();
+        const std::optional<pb::PathbJob> jl = h.job(lnode, 4, 950);  // the loser's job on its own tip, a newer Monero height
+        for (const std::size_t from : {lnode, wnode}) {
+            const pb::Hash32 id = h[from].tree().best().id;
+            (void)h[b].on_carrier(from, *pb::encode_fc_carrier(0, *h[from].bodies().get(id), pb::kRuledLaneParams.r_max));
+        }
+        h.cut.clear();
+        h.q.clear();
+        const pb::PathbNode::SwitchCounts s1 = h[b].switch_counts();
+        const bool watched = s1.switches == 1 && s1.repended == 1 && h[b].repend_watch_size() == 1 && h[b].pending().size() == 1;
+        std::vector<pb::NodeEventResult> rq;
+        if (jl) {
+            pb::ReceiptBodyV3 r = jl->body;
+            r.blob.nonce = 950;
+            rq = h[b].on_receipts(lnode, *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{r}, pb::kRuledLaneParams));
+        }
+        h.q.clear();
+        const bool one = h[b].pending().size() == 1;
+        h.mine(wnode, 1, 960);
+        const pb::PathbNode::SwitchCounts& s2 = h[b].switch_counts();
+        check(watched && rq.size() == 1 && rq[0].action == pb::NodeAction::Pending && one &&
+                      h[b].tree().best().id == h[wnode].tree().best().id,
+              "repevict: B re-pended another node's receipt (watched " + std::to_string(s1.repended) + "); a next one of "
+              "that node is a receipt in a newer bin");
+        check(s2.evicted == 1 && s2.carried == 0 && s2.sealed_pending == 0 && h[b].repend_watch_size() == 0,
+              "repevict: the re-pended receipt evicted by P-09 is counted (evicted " + std::to_string(s2.evicted) +
+                      ", carried " + std::to_string(s2.carried) + ", sealed pending " + std::to_string(s2.sealed_pending) +
+                      "); the watch is empty (" + std::to_string(h[b].repend_watch_size()) + ")");
+    }
     const KatNet net;
     Harness h(net);
     h.pending_cap = 1;
@@ -8789,15 +8932,18 @@ void repevict() {
     const bool watched = s1.switches == 1 && s1.repended == 1 && h[lnode].repend_watch_size() == 1;
     const pb::NodeEventResult rq = jl ? h[lnode].on_own_share(*jl, 950, pb::Hash32{}) : pb::NodeEventResult{};
     h.pump();
+    const pb::Hash32 lost = lnode == a ? ca : cb;  // a carrier's id is its own receipt's
+    const bool two = h[lnode].pending().size() == 2;
     h.mine(wnode, 1, 960);
     const pb::PathbNode::SwitchCounts& s2 = h[lnode].switch_counts();
     check(watched && rq.action == pb::NodeAction::Pending && h[lnode].tree().best().id == h[wnode].tree().best().id,
           "repevict: the loser re-pended its receipt (watched " + std::to_string(s1.repended) + "); its next share is a "
           "receipt in a newer bin");
-    check(s2.evicted == 1 && s2.carried == 0 && s2.sealed_pending == 0 && h[lnode].repend_watch_size() == 0,
-          "repevict: the re-pended receipt evicted by P-09 is counted (evicted " + std::to_string(s2.evicted) +
-                  ", carried " + std::to_string(s2.carried) + ", sealed pending " + std::to_string(s2.sealed_pending) +
-                  "); the watch is empty (" + std::to_string(h[lnode].repend_watch_size()) + ")");
+    check(two && s2.evicted == 0 && s2.carried == 0 && s2.sealed_pending == 0 && h[lnode].repend_watch_size() == 1 &&
+                  h[lnode].pending().holds(lost),
+          "repevict: the node's own re-pended receipt stays beside it over P-09 (both pending " + std::to_string(two ? 1 : 0) +
+                  ", evicted " + std::to_string(s2.evicted) + "), and is watched on (" +
+                  std::to_string(h[lnode].repend_watch_size()) + ")");
 }
 
 // The open state by hand over node a's best chain (every bin open in these short runs): one placement per own receipt
@@ -27334,8 +27480,9 @@ void listadopt() {
 // demotedseal: the watch of a demoted own receipt ends when it leaves the pending set. Sealed: the share of a job
 // whose list was withdrawn, admitted pending and watched; the best chain moves on by another node's carriers (none
 // carries it) until its origin bin seals at the best tip: sealed + 1, live, dead and evicted unchanged, the watch
-// empty, held and counted 0 sealed while the bin is open. Evicted (P-09 of 2): the demoted receipt in the oldest bin,
-// then a receipt in a newer bin: it is evicted, and at the next best-tip change evicted + 1, the watch empty. Dead:
+// empty, held and counted 0 sealed while the bin is open. At the cap (P-09 of 1): the demoted receipt in the oldest
+// bin, a receipt of another node beside it, then one in a newer bin: the other node's goes, the demoted one stays, and at
+// the next best-tip change it is still watched, evicted + 0: no way leads an own receipt to that count. Dead:
 // another node's carrier at the next position, one Fresh step of Monero height up, does not carry it; the node's next
 // carrier carries it: placed dead (h(r) below that position's record): dead + 1, the watch empty.
 void demotedseal() {
@@ -27387,9 +27534,9 @@ void demotedseal() {
               std::to_string(d2.live - d0.live) + ", dead + " + std::to_string(d2.dead - d0.dead) + ", evicted + " +
               std::to_string(d2.evicted - d0.evicted) + " (0 each), watched " + std::to_string(n.demoted_watch_size()));
     }
-    {  // evicted
+    {  // at the cap
         Harness h(net);
-        h.pending_cap = 2;
+        h.pending_cap = 1;
         const std::size_t a = h.add(table0(net), true), b = h.add(table0(net), true);
         for (int i = 0; i < 4; ++i) {
             h.tick_monero();
@@ -27411,17 +27558,19 @@ void demotedseal() {
         const pb::PendingReceipt* pr = n.pending().get(r.id);
         const bool setup = j1 && r.action == pb::NodeAction::Pending && st.changed && r1.action == pb::NodeAction::Pending &&
                            p1 && pr && p1->h < pr->h && n.pending().size() == 2 && n.demoted_watch_size() == 1;
+        h.tick_monero();
         const GotReceipt r2 = receipt_to(h, b, a, 4, 701, 901);
         h.q.clear();
-        const bool evicted_now = r2.action == pb::NodeAction::Pending && !n.pending().holds(d1) && n.pending().size() == 2 &&
-                                 n.demoted_watch_size() == 1;
+        const bool kept_now = r2.action == pb::NodeAction::Pending && !n.pending().holds(r.id) && n.pending().holds(d1) &&
+                              n.pending().size() == 2 && n.demoted_watch_size() == 1;
         h.mine(b, 1, 960);
         const pb::PathbNode::DemotedCounts d2 = n.demoted_counts();
-        check(setup && evicted_now && d2.evicted == d0.evicted + 1 && d2.sealed == d0.sealed && d2.live == d0.live &&
-                      d2.dead == d0.dead && n.demoted_watch_size() == 0,
-              "demotedseal: P-09 of 2: the demoted receipt (the oldest bin) evicted by a newer one; at the next best-tip "
-              "change evicted + " + std::to_string(d2.evicted - d0.evicted) + " (1), sealed + " +
-              std::to_string(d2.sealed - d0.sealed) + " (0), watched " + std::to_string(n.demoted_watch_size()));
+        check(setup && kept_now && d2.evicted == d0.evicted && d2.sealed == d0.sealed && d2.live == d0.live &&
+                      d2.dead == d0.dead && n.demoted_watch_size() == 1 && n.pending().holds(d1),
+              "demotedseal: P-09 of 1: a newer receipt of another node evicts that node's, never the demoted own one in the "
+              "oldest bin (kept " + std::to_string(kept_now ? 1 : 0) + "); at the next best-tip change evicted + " +
+              std::to_string(d2.evicted - d0.evicted) + " (0), sealed + " + std::to_string(d2.sealed - d0.sealed) +
+              " (0), watched " + std::to_string(n.demoted_watch_size()) + " (1)");
     }
     {  // dead
         Harness h(net);
@@ -31207,6 +31356,7 @@ int main(int argc, char** argv) {
                                 {"revdueorder", revdueorder, 0},
                                 {"relayqfull", relayqfull, 0},
                                 {"relayreoffercap", relayreoffercap, 0},
+                                {"relayownlast", relayownlast, 0},
                                 {"relayrxbind2", relayrxbind2, 0},
                                 {"ownrxrun", ownrxrun, 0},
                                 {"ownwait", ownwait, 1},
