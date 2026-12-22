@@ -2075,6 +2075,18 @@ void startwait() {
         check(passes.result.ok() && walked.ends == 1 && stops.stopped && stopped.ends == 1 && known.result.ok()
                       && answered.ends == 0,
               "startwait: the walk or a stop ends the wait before the peers have answered: the ask ends with it, once");
+        WaitRig deepens(true);  // the walk ends before the wait does: the depth is next
+        deepens.s.tip = kPoolH - 1;
+        deepens.answers = {pending};
+        std::vector<std::size_t> ends_at;
+        deepens.step = [&](std::size_t k) {
+            ends_at.push_back(deepens.ends);
+            deepens.s.tip = k < 2 ? kPoolH + k : kPoolH + deep;
+        };
+        const pb::StartOutcome deepened = deepens.go();
+        check(deepened.result.ok() && ends_at == std::vector<std::size_t>{0, 1, 1} && deepens.ends == 1
+                      && deepens.begins == 1 && deepens.polls == 1,
+              "startwait: the walk ends and the wait for the depth begins: an ask still open ends there");
     }
     {  // a raw identity has no id to ask for
         WaitRig w(false);

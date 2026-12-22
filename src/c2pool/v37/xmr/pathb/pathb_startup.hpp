@@ -429,7 +429,7 @@ struct StartIo {
     // at each pass that waits (first: the first one of this wait); no result: at each pass without the weights
     std::function<void(const StartupResult*, bool first)> line;
     std::function<void(const std::string&)> say;  // a line of its own, said once
-    // the wait has ended and nobody reads the answer of an ask that is still open (unset: nothing to end)
+    // nobody reads the answer of an ask that is still open: the row is held now, or the wait has ended (unset: nothing to end)
     std::function<void()> end_ask = {};
 };
 
@@ -457,6 +457,7 @@ inline StartOutcome start_when_ready(const StartIo& io) {
     bool confirmed = false;
     const auto end = [&] {
         if (asking && io.end_ask) io.end_ask();
+        asking = false;
     };
     for (;;) {
         io.drain();
@@ -473,6 +474,7 @@ inline StartOutcome start_when_ready(const StartIo& io) {
             told = s.wait;
             const bool below = s.wait == StartWait::Peers;
             const bool walk = s.wait == StartWait::Walk && s.identity.form == GenesisForm::Derived;
+            if (s.row == StartRow::Held) end();  // the walk is over: the row itself has answered, the depth is what is left
             if (!confirmed && (below || (walk && (asking || !asked)))) {
                 const StartAsk a = io.ask(s.identity.spec, !asking);
                 asked = true;
