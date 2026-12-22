@@ -95,7 +95,9 @@
 //        at a ban are verified without it; a submit that does not parse is not
 //        kept, one with a long job id is and counts
 //   SD29 a proven share gives its token back: 300 at 10 x the refill are all
-//        verified, no ban; three bad ones in a row behind them still ban
+//        verified, no ban; three bad ones in a row behind them still ban; three
+//        good shares and a weak one, again and again: the weak ones are hashed
+//        up to the budget, and no further
 //   SD30 a proven share on a job that was taken back is stale and gives its
 //        token back; one on a job whose template is gone gives none
 //   SD31 a share this node could not hash gives its token back
@@ -363,10 +365,10 @@ struct Rig {
         if (reply) *reply = r;
         return field_of(r, "job_id");
     }
-    // The intake stop while the loop is held in the verification of the first submit of `queued`: that line and the
-    // ones after it are read and queued first, `meanwhile` runs (what it sends stays in the sockets), the stop is asked
-    // for, and then the first verification ends (the later ones are held until ver.allow). true: in that order, and the
-    // stop was through before a later one; else those are let go too, so that no broken rule can hang the rig.
+    // The intake stop while the loop is held in the first verification of the submits of `queued` (the newest of them):
+    // they are read and queued first, `meanwhile` runs (what it sends stays in the sockets), the stop is asked for, and
+    // then the first verification ends (the later ones are held until ver.allow). true: in that order, and the stop was
+    // through before a later one; else those are let go too, so that no broken rule can hang the rig.
     bool stop_held(int fd, const std::string& queued, const std::function<void()>& meanwhile) {
         ver.allow(0);
         send_raw(fd, queued);
@@ -936,6 +938,7 @@ int main() {
         const std::string jid = R.login(fa, "127.0.0.68", "");
         const int fb = dial_from("127.0.0.69", R.L.bound_port());   // no login is read on it before the stop
         const bool two = comes_true([&] { return R.L.stats().connections == 2; });
+        // read together: the newest one, 501, is verified first
         const std::string queued = submit_req(500, jid, 5000) + "\n" + submit_req(501, jid, 5001) + "\n";
         const bool order = R.stop_held(fa, queued, [&] {
             send_raw(fa, std::string(R"({"id":502,"jsonrpc":"2.0","method":"keepalived","params":{"id":"1"}})") + "\n" +
@@ -946,10 +949,10 @@ int main() {
         bool eof_a = false, eof_b = false;
         const std::string seen_a = lines_to_eof(fa, 3000, eof_a);
         const std::string seen_b = fb >= 0 ? lines_to_eof(fb, 3000, eof_b) : std::string();
-        check("SD15 the miner's socket is closed while the first queued submit waits for its verification; only the "
-              "submit verified before the close was answered",
-              !jid.empty() && order && eof_a && R.sink.shares.load() == 1 && reply_to(seen_a, 500) &&
-                  seen_a.find("\"id\":50", seen_a.find("\"id\":500") + 1) == std::string::npos,
+        check("SD15 the miner's socket is closed while the next queued submit waits for its verification; only the "
+              "submit verified before the close, the newer of the two, was answered",
+              !jid.empty() && order && eof_a && R.sink.shares.load() == 1 && reply_to(seen_a, 501) &&
+                  seen_a.find("\"id\":50") == seen_a.rfind("\"id\":50"),
               std::string(eof_a ? "closed" : "open") + " shares=" + std::to_string(R.sink.shares.load()) + " replies='" +
                   seen_a + "'");
         check("SD15 the last read serves no login: that connection is closed with nothing sent on it",
@@ -1177,8 +1180,9 @@ int main() {
 
     // ── SD21 a connection that ends keeps its queue ─────────────────────────
     {
-        // The first submit is held in its verification with a second one queued behind it, then `end` happens; the
-        // connection is closed before the second one is verified. `judged`: the submits verified in all.
+        // Two submits read together: the newer one, 1001, is held in its verification with 1000 queued behind it, then
+        // `end` happens; the connection is closed before 1000 is verified. `judged`: the submits verified in all. Of them
+        // 1001 alone can have a reply.
         const auto ends = [&](const char* what, const o2::StratumListenerOptions& o, const char* src, int judged,
                               std::uint64_t bans, const char* why,
                               const std::function<void(int& fd, const std::string& jid)>& end) {
@@ -1208,7 +1212,7 @@ int main() {
                       " closed=" + std::to_string(s.closed) + " duplicates=" + std::to_string(s.submits_duplicate));
             check((std::string("SD21 ") + what + ": no reply and no ban for them, the log names the end and the number that "
                    "stays").c_str(),
-                  eof && seen.find("\"id\":1001,") == std::string::npos && seen.find("\"id\":1002,") == std::string::npos &&
+                  eof && seen.find("\"id\":1000,") == std::string::npos && seen.find("\"id\":1002,") == std::string::npos &&
                       s.bans == bans && count_lines(log, why) == 1 &&
                       count_lines(log, "; " + std::to_string(judged - 1) + " queued submit(s) stay to be verified") == 1 &&
                       count_lines(log, "malformed fields") == 0,
@@ -1229,7 +1233,7 @@ int main() {
             send_raw(fd, submit_req(1002, jid, 10002) + "\n{\n" + submit_req(1003, jid, 10003) + "\n");
         });
         auto budget = opts();
-        budget.submit_burst = 4;   // as in SD3: the first two take two of the four, and the first gives its own back
+        budget.submit_burst = 4;   // as in SD3: the first two take two of the four, and the one verified gives its own back
         budget.submit_rate = 0;
         ends("the submit budget's ban", budget, "127.0.0.89", 5, 1, "closed: banned: ", [](int& fd, const std::string& jid) {
             std::string more;
@@ -1338,6 +1342,7 @@ int main() {
         const std::string ja = R.login(fa, "127.0.0.95", "");
         const std::string jb = R.login(fb, "127.0.0.96", "");   // a session with nothing sent
         R.ver.allow(0);
+        // read together: the newer one, 1301, is verified first
         send_raw(fa, submit_req(1300, ja, 13000) + "\n" + submit_req(1301, ja, 13001) + "\n");
         const bool held = comes_true([&] { return R.ver.hashes.load() == 1; });
         const auto pushes = R.L.stats().job_pushes;
@@ -1353,10 +1358,10 @@ int main() {
         const std::string seen_a = lines_to_eof(fa, 3000, eof_a);
         (void)lines_to_eof(fb, 3000, eof_b);
         const int before = R.sink.shares.load();
-        check("SD24 at the suspend edge every session is closed while the second queued submit is still in its verification: no "
+        check("SD24 at the suspend edge every session is closed while the next queued submit is still in its verification: no "
               "session waits for a hash",
-              !ja.empty() && !jb.empty() && held && closed && eof_a && eof_b && before == 1 && reply_to(seen_a, 1300) &&
-                  seen_a.find("\"id\":130", seen_a.find("\"id\":1300") + 1) == std::string::npos,
+              !ja.empty() && !jb.empty() && held && closed && eof_a && eof_b && before == 1 && reply_to(seen_a, 1301) &&
+                  seen_a.find("\"id\":130") == seen_a.rfind("\"id\":130"),
               std::string(eof_a && eof_b ? "closed" : "open") + " shares=" + std::to_string(before) + " replies='" + seen_a + "'");
         R.ver.allow(-1);
         const bool all = comes_true([&] { return R.sink.shares.load() == 4; });
@@ -1657,6 +1662,32 @@ int main() {
         const bool closed = closed_within(fd, kEventLimitMs);
         check("SD29 the third bad share in a row behind them bans the connection", lows == 3 && closed && R.L.stats().bans == 1,
               "lows=" + std::to_string(lows) + " bans=" + std::to_string(R.L.stats().bans));
+        if (fd >= 0) ::close(fd);
+        R.L.stop();
+    }
+    {
+        Rig R(opts());
+        const auto base = Clock::now();
+        R.L.set_now_fn([&] { return base; });   // no refill
+        check("SD29 listener up (defaults, the test clock stands)", R.up());
+        int fd = -1;
+        const std::string jid = R.login(fd, "127.0.0.128", "");
+        int goods = 0, weak = 0;   // answered OK; hashed and answered as too weak
+        for (std::uint32_t i = 0; i < 300; ++i) {
+            const bool good = i % 4 != 3;   // three good ones lift the score of a weak one to 0 again
+            R.ver.good = good;
+            const int one = answered(fd, 4100 + i, jid, 41000 + i, 1, good ? "" : "Low diff share");
+            if (one == 0) break;
+            ++(good ? goods : weak);
+        }
+        const bool closed = closed_within(fd, kEventLimitMs);
+        const auto s = R.L.stats();
+        check("SD29 three good shares and a weak one, again and again: 24 weak ones are hashed, their tokens are gone, and the "
+              "next submit is over the budget; no more hashes are wasted than the budget allows",
+              !jid.empty() && goods == 72 && weak == 24 && closed && R.ver.hashes.load() == 96 && s.submits_over_budget == 1 &&
+                  s.bans == 1,
+              "good=" + std::to_string(goods) + " weak=" + std::to_string(weak) + " hashes=" +
+                  std::to_string(R.ver.hashes.load()) + " over=" + std::to_string(s.submits_over_budget));
         if (fd >= 0) ::close(fd);
         R.L.stop();
     }

@@ -74,8 +74,9 @@
 //   SR15 the life of a job by time: five templates pushed one after another,
 //        and a share and a Monero block on the job before them are taken; once
 //        three times --poll-ms have passed the next job takes that one, a share
-//        on it is answered "Stale share", and one on a younger job is OK; so is
-//        one on a job the source dropped before the session was given its next.
+//        on it is answered "Stale share", and one on a younger job is OK. A job
+//        the source dropped before the session was given its next one: "Stale
+//        share" too.
 // Stub verifier (no RandomX), no monerod. Ephemeral loopback port.
 // Nonzero exit on any failure.
 // ===========================================================================
@@ -931,16 +932,17 @@ int main() {
         send_line(c, kLogin);
         const std::string jid = job_id_of(read_line(c, 3000));
         v11.allow(0);
-        send_line(c, submit_line(2, jid, 1) + "\n" + submit_line(3, jid, 2));   // one in its verification, one queued
+        // read together: the newer one, 3, is in its verification, 2 is queued
+        send_line(c, submit_line(2, jid, 1) + "\n" + submit_line(3, jid, 2));
         const bool held = comes_true([&] { return v11.hashes.load() == 1; });
         js11.clear();
         v11.allow(-1);
-        const std::string r2 = read_line(c, 3000), r3 = read_line(c, 3000);
+        const std::string r3 = read_line(c, 3000), r2 = read_line(c, 3000);
         const int before = s11.counted.load();
         check("SR11 a submit in its verification and one queued when the job is withdrawn are answered OK, and both count at "
-              "the sink",
+              "the sink; the newer one is answered first",
               !jid.empty() && held && ok_to(r2, 2) && ok_to(r3, 3) && before == 2 && s11.stale.load() == 0,
-              "r2='" + r2.substr(0, 60) + "' r3='" + r3.substr(0, 60) + "' counted " + std::to_string(before));
+              "r3='" + r3.substr(0, 60) + "' r2='" + r2.substr(0, 60) + "' counted " + std::to_string(before));
         send_line(c, submit_line(4, jid, 3));
         const std::string r4 = read_line(c, 3000);
         may = true;
