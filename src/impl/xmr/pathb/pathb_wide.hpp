@@ -37,6 +37,13 @@ namespace wide {
 
 using u128 = unsigned __int128;
 
+// sum += x; false when the sum does not fit 256 bits (it then holds the low 256
+// of them): the low bits are below x exactly when a carry was lost.
+inline bool add_fits(Work& sum, Work x) noexcept {
+    sum += x;
+    return !(sum < x);
+}
+
 // 320-bit unsigned, 5 x u64 limbs, little-endian. Exact for every product the
 // window forms: U256 (< 2^256) x u64 (< 2^64) < 2^320.
 struct U320 {
