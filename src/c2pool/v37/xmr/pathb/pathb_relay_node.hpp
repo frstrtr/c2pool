@@ -1454,6 +1454,7 @@ public:
     }
 
 private:
+    struct Effects;  // below: what follows an admission outcome outside the node lock
     // ---- state ----
     struct PeerSt {
         bool hello_ok = false;
