@@ -43,6 +43,8 @@
 //                       less while the Monero follower catches up. A move of the
 //                       best tip ends it (pathb_serve_wake.hpp), never before
 //                       its least.
+//   poll_pace_warning   the line for an owner's --poll-ms under that least: it
+//                       is the whole rest then.
 //
 // Header-only.
 // ---------------------------------------------------------------------------
@@ -50,6 +52,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <string>
 #include <utility>
 
 namespace c2pool::xmr::pathb {
@@ -81,19 +84,33 @@ constexpr ServeDueOut serve_due(const ServeDueIn& in) {
 }
 
 // ---- the rest between two passes ----
-inline constexpr std::uint32_t kServeRestLeastMs = 50;    // the least --poll-ms, and the least rest between two passes
-inline constexpr std::uint32_t kServeRestFollowMs = 200;  // at most this while the Monero follower catches up
+inline constexpr std::uint32_t kServeRestLeastMs = 50;    // the least --poll-ms
+inline constexpr std::uint32_t kServeRestFollowMs = 200;  // the least rest that a new share ends; at most this while the
+                                                          // Monero follower catches up
 
 // A share is a carrier only on a job of the best tip (PathbNode::on_own_share), and only a pass makes a job on a new one:
 // until then this node's miners work for receipts, of which a carrier takes only a few along. So a new best tip ends the
-// rest. Its least bounds the passes of a node that is given many carriers at once: they end one rest together.
+// rest. Its least bounds the passes of a node that is given many carriers at once: they end one rest together. And it
+// bounds the new shares that a node with much of the pool's hashrate makes: one a rest, which by itself is no more than a
+// peer's frame meter refills (relay_frame_meter_default; what the node passes on takes from it too). What goes faster is
+// dropped there, and a young pool splits.
 struct ServeRest {
-    std::uint32_t least_ms = kServeRestLeastMs;
-    std::uint32_t most_ms = kServeRestLeastMs;
+    std::uint32_t least_ms = kServeRestFollowMs;
+    std::uint32_t most_ms = kServeRestFollowMs;
 };
 
 constexpr ServeRest serve_rest(std::uint32_t poll_ms, bool follower_catching_up) {
-    return ServeRest{kServeRestLeastMs, follower_catching_up ? std::min(poll_ms, kServeRestFollowMs) : poll_ms};
+    const std::uint32_t most = follower_catching_up ? std::min(poll_ms, kServeRestFollowMs) : poll_ms;
+    return ServeRest{std::min(most, kServeRestFollowMs), most};
+}
+
+// An owner's --poll-ms under the least rest is his: it is the whole rest, and no share ends it sooner. The line that says
+// what it can do; empty from the least rest on.
+inline std::string poll_pace_warning(std::uint32_t poll_ms) {
+    if (poll_ms >= kServeRestFollowMs) return {};
+    return "WARNING: --poll-ms " + std::to_string(poll_ms) + ": under " + std::to_string(kServeRestFollowMs) +
+           " ms a node with much of the pool's hashrate can make new shares faster than its peers take them from one node; "
+           "in a young pool of several nodes the chain can then split for minutes";
 }
 
 // ---- the template step's outcome on this pass ----

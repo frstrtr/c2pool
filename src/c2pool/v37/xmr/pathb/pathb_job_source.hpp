@@ -203,9 +203,10 @@ public:
     static constexpr std::uint64_t job_life_ms(std::uint32_t poll_ms) noexcept {
         return (kKeptTemplates - 1) * std::uint64_t{poll_ms};
     }
-    // The most ids kept: the newest kKeptTemplates and as many as the loop can make in the life of a job at the default
-    // --poll-ms, one a least rest. So up to the default the bound takes nothing, and with a longer --poll-ms a job is
-    // kept for the default's time at the least, at any pace.
+    // The most ids kept: the newest kKeptTemplates and one for each `least_rest_ms` of a job's life at the default
+    // --poll-ms. No loop makes them faster than one a `least_rest_ms`. So up to the default the bound takes nothing, and
+    // with a longer --poll-ms a job is kept for the default's time at the least, at any pace. The daemon gives the least
+    // --poll-ms for it, and its loop is slower: the bound is wider there than it need be.
     static constexpr std::size_t job_ids_most(std::uint32_t default_poll_ms, std::uint32_t least_rest_ms) noexcept {
         return kKeptTemplates + static_cast<std::size_t>(job_life_ms(default_poll_ms) / least_rest_ms);
     }
