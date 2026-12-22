@@ -2617,6 +2617,7 @@ public:
             // gate toward their tip (E-194 (v)); a frame that brought no new header is no delivery
             hp_win_ = ChainTip{fo.work, fo.last};
             hp_win_peer_ = peer;
+            note_chain(req.from, out.ids, f_pos, fresh > 0);
             if (fresh > 0) note_delivery(hp_page_, arrival);
         }
         // the next page from the last checked header, at the same server, with the same max (max bounds one request, not
@@ -3058,7 +3059,7 @@ private:
         }
         return ok;
     }
-    // The time of one such hash, a failed one too, for hand_clock: it runs under the node lock, so between two ticks. A
+    // The time of one such hash, a failed one too, for wait_clock: it runs under the node lock, so between two ticks. A
     // join attempt's is none of it: the lock is free meanwhile, and what it hashes is no frame in hand. The clock is read
     // only while that count goes on.
     struct HashTime {
@@ -3066,11 +3067,11 @@ private:
         const bool on;
         const std::uint64_t from;
         HashTime(PathbNode& node, bool count)
-            : n(node), on(count && node.hand_alone_ && node.transport_ != nullptr), from(on ? node.transport_->now_ms() : 0) {}
+            : n(node), on(count && node.wait_on_ && node.transport_ != nullptr), from(on ? node.transport_->now_ms() : 0) {}
         ~HashTime() {
             if (!on) return;
             const std::uint64_t to = n.transport_->now_ms();
-            n.hand_hashed_ms_ += to > from ? to - from : 0;
+            n.wait_hashed_ms_ += to > from ? to - from : 0;
         }
         HashTime(const HashTime&) = delete;
         HashTime& operator=(const HashTime&) = delete;
@@ -3857,8 +3858,8 @@ private:
         const std::vector<std::pair<std::uint64_t, Hash32>> ahead =
                 compared ? named_tips() : std::vector<std::pair<std::uint64_t, Hash32>>{};
         const bool behind = !ahead.empty();
-        hand_used_ms_ = 0;  // the wait for frames in hand has its whole time again, before drain_done asks for it
-        hand_alone_ = false;
+        wait_used_ms_ = 0;  // the wait for the neighbours has its whole time again, before drain_done asks for it
+        wait_on_ = false;
         const bool drained = !behind && drain_done();
         not_caught_up_ = ncu && !drained;
         ncu_due_ = drained || behind ? NcuDue::None : NcuDue::Adopted;
@@ -4820,15 +4821,16 @@ private:
     // hold. A delivery is a frame answering one of the node's own requests that arrived within P-53: a body it asked
     // by FetchBodies (toward any unheld tip: its headers were verified and won when it was asked), or a page or a
     // side header whose verified headers win against the best tip and that brought a header the index did not hold
-    // (toward that tip only). The hold belongs to the catch-up, not to one page. P-53 is non-service as E-150 reads
-    // it: time counts from the frame's arrival in link order and leaves out the node's own processing (the node lock
-    // held, the caller's busy total); a re-ask is no delivery.
+    // (toward that tip only). P-53 is non-service as E-150 reads it: time counts from the frame's arrival in link order
+    // and leaves out the node's own processing (the node lock held, the caller's busy total); a re-ask is no delivery.
+    // It holds only while the wait for the neighbours has time left (wait_left): never at a fresh tip, and no later page
+    // or body gives it more.
     struct Delivery {
         Arrival at;
         bool live = false;  // within P-53 of `at`, by the last gate clock
     };
     bool delivery_hold() const {
-        if (!gate_applies()) return false;
+        if (!gate_applies() || !wait_left()) return false;
         const bool win = win_open();
         if (hp_page_.live && win) return true;
         for (const auto& [peer, d] : hp_body_)  // a body delivery: toward its server's HELLO tip, or the verified win
@@ -4845,35 +4847,54 @@ private:
         const std::optional<std::uint64_t> m = io_.monero_tip ? io_.monero_tip() : std::nullopt;
         return !m || catchup_template(tree_->best().h, *m, cfg_.p).parent == TemplateParent::MainChainAt;
     }
-    // The node waits for its frames in hand: only while its tip is behind, for judging them can then change the Monero
-    // height it works for, and at most P-53 in all since the start or the last adoption (hand_clock). The gate and the
-    // end of a catch-up (drain_done) ask this one question.
-    bool hand_waits() const {
-        return tip_behind() && !nothing_in_hand() && hand_used_ms_ < cfg_.abandon_timeout_s * 1000;
+    // The node's one wait for its neighbours, for a delivery and for frames in hand together: only while its tip is
+    // behind, for only then can they change the Monero height it works for, and at most P-53 in all since the start, the
+    // last adoption or the last new heaviest chain (note_chain).
+    bool wait_left() const { return tip_behind() && wait_used_ms_ < cfg_.abandon_timeout_s * 1000; }
+    // It waits for its frames in hand. The gate and the end of a catch-up (drain_done) ask this one question.
+    bool hand_waits() const { return wait_left() && !nothing_in_hand(); }
+    // What else holds the gate at a store not caught up. Meanwhile that wait uses none of its time up.
+    bool other_hold() const { return at_first_position() || first_round_open_; }
+    // The count of that wait, at each tick after the gate's other timers. An interval counts only if the tick before it
+    // saw the wait too, or from the frame that began a delivery (note_delivery), so a long pass of the node's own in which
+    // frames came is not theirs; the node's own processing is left out beside a delivery, its hashing beside frames in
+    // hand alone.
+    void wait_clock() {
+        const bool page = delivery_hold();
+        const bool on = !other_hold() && (page || hand_waits());
+        const std::uint64_t dt = gate_now_ms_ > wait_at_.ms ? gate_now_ms_ - wait_at_.ms : 0;
+        const std::uint64_t busy = gate_busy_ms_ > wait_at_.busy_ms ? gate_busy_ms_ - wait_at_.busy_ms : 0;
+        if (on && wait_on_) wait_used_ms_ += dt - std::min(dt, page || wait_page_ ? busy : wait_hashed_ms_);
+        wait_on_ = on;
+        wait_page_ = page;
+        wait_at_ = Arrival{gate_now_ms_, gate_busy_ms_, true};
+        wait_hashed_ms_ = 0;
     }
-    // What else holds the gate at a store not caught up. Meanwhile the frames in hand use none of their time up.
-    bool other_hold() const {
-        return at_first_position() || first_round_open_ || delivery_hold();
-    }
-    // The count of that wait, at each tick after the gate's other timers: the time in which frames in hand alone hold.
-    // An interval counts only if the tick before it saw them alone too, so a long pass of the node's own in which they
-    // came is not theirs; and not the time in which the node hashed bodies itself. Nothing but an adoption sets it back.
-    void hand_clock() {
-        const std::uint64_t dt = gate_now_ms_ > hand_at_ms_ ? gate_now_ms_ - hand_at_ms_ : 0;
-        const bool alone = tip_behind() && !nothing_in_hand() && !other_hold();
-        if (alone && hand_alone_) hand_used_ms_ += dt - std::min(dt, hand_hashed_ms_);
-        hand_alone_ = alone;
-        hand_at_ms_ = gate_now_ms_;
-        hand_hashed_ms_ = 0;
+    // A page won: hp_win_ is its chain so far, `ids` its headers above `from`, `fork_pos` where that chain leaves the
+    // node's own. The wait begins anew only for another chain with more checked header work than any since the start or
+    // the last adoption: one that brought new headers and does not go on from the heaviest of before, which would be held
+    // below the fork, `from` or in this page. The first such chain has the time that the frames in hand left.
+    void note_chain(const Hash32& from, const std::vector<Hash32>& ids, std::uint64_t fork_pos, bool news) {
+        if (hp_top_ && !::c2pool::xmr::native::u128_greater(hp_win_->cum_work, hp_top_->cum_work)) return;
+        if (hp_top_ && news) {
+            const Hash32& top = hp_top_->id;
+            const CarrierNode* own = tree_->find(top);
+            const bool below = own != nullptr && own->pos <= fork_pos && store_->best_at(own->pos) == top;
+            if (!below && from != top && std::find(ids.begin(), ids.end(), top) == ids.end()) {
+                wait_used_ms_ = 0;
+                wait_on_ = false;
+            }
+        }
+        hp_top_ = hp_win_;
     }
     // The template gate at a store not caught up (F-D2 as amended; E-194 (v), (vi); E-196): it holds in the first
-    // round, while the header path delivers, while R-CU-1's drain clause is unmet (hand_waits), and, once R-CU-1's
-    // first conjunct is met (every HELLO catch-up ended by its done test or its reply's own decision, a completed
-    // attempt kept, or an adoption), until K_NCU ends. Before K_NCU ends it opens only where a claim alone opens it: a
-    // HELLO catch-up still open toward a tip the node does not hold, nothing delivered and no wait for frames in hand. A
-    // join attempt holds nothing (E-194 (vii)): its pair is such a claim until it ends, and the node's miners work on
-    // meanwhile, as at a node that has caught up. If the attempt's chain is adopted, the node's own shares since the fork
-    // are lost with the chain they stand on.
+    // round, while the header path delivers or R-CU-1's drain clause is unmet (delivery_hold, hand_waits: at an old tip
+    // alone, for one P-53 between them), and, once R-CU-1's first conjunct is met (every HELLO catch-up ended by its
+    // done test or its reply's own decision, a completed attempt kept, or an adoption), until K_NCU ends. Before K_NCU
+    // ends it opens only where a claim alone opens it: a HELLO catch-up still open toward a tip the node does not hold,
+    // and no wait for a delivery or for frames in hand. A join attempt holds nothing (E-194 (vii)): its pair is such a
+    // claim until it ends, and the node's miners work on meanwhile, as at a node that has caught up. If the attempt's
+    // chain is adopted, the node's own shares since the fork are lost with the chain they stand on.
     // While a node without a chain compares its servers' chains the gate holds whatever else says. A chain of its own that
     // rose meanwhile has the rules below, as where nothing is compared, also where a server showed more: the comparison
     // goes on beside the jobs, and rule (4) decides at its end alone (Joiner::hand_over). K_NCU, which ends no sooner than
@@ -4882,7 +4903,7 @@ private:
         if (comparing() && !has_own_chain()) return true;
         if (!gate_applies()) return false;
         if (first_round_open_ || delivery_hold()) return true;
-        if (hand_waits()) return true;              // frames in hand, at an old tip, for their time
+        if (hand_waits()) return true;              // frames in hand, for what is left of the wait
         if (ncu_due_ != NcuDue::None) return true;  // a kept attempt or an adoption, until K_NCU ends
         // until K_NCU ends, but for a catch-up open by its claim alone, and for an attempt whose server left (its catch-up
         // is gone, and K_NCU's end waits for the attempt's own: attempt_server_gone)
@@ -4907,6 +4928,9 @@ private:
         if (!d.live || a.ms >= d.at.ms) d.at = a;
         d.live = true;
         expire(d);
+        if (!d.live || wait_on_) return;
+        if (a.ms > wait_at_.ms) wait_at_ = a;  // the wait counts from here
+        wait_on_ = wait_page_ = true;
     }
     // A body this node asked by FetchBodies arrived in reply (solicited, not held, not refuted at its cheap rows).
     void note_body_arrival(const CarrierTicket& t) {
@@ -4937,6 +4961,7 @@ private:
         hp_page_ = Delivery{};
         hp_body_.clear();
         hp_win_.reset();
+        hp_top_.reset();
     }
     // An open catch-up request (not retired) to any peer.
     bool catchup_request_open() const {
@@ -4960,7 +4985,7 @@ private:
             it = it->second.live ? std::next(it) : hp_body_.erase(it);
         }
         if (hp_win_ && !win_open()) hp_win_.reset();
-        hand_clock();
+        wait_clock();
     }
 
     bool not_caught_up_ = false;          // K_NCU: in memory; in the store the absence of K_CAUGHT
@@ -4973,14 +4998,16 @@ private:
     std::function<bool()> catchup_claim_;  // the caller's catch-ups: one not ended toward an unheld tip
     std::optional<ChainTip> hp_win_;      // headers this node verified that win (their tip and work)
     std::uint64_t hp_win_peer_ = 0;
+    std::optional<ChainTip> hp_top_;      // the heaviest chain by checked headers since the start or the last adoption
     Delivery hp_page_;                    // the last page or side-header delivery (E-194 (v))
     std::map<std::uint64_t, Delivery> hp_body_;  // the last delivery of a body asked by FetchBodies, per server
     std::uint64_t gate_now_ms_ = 0;       // the gate clock: the caller's time (ms)
     std::uint64_t gate_busy_ms_ = 0;      // ... and the node lock's busy total then (ms)
-    std::uint64_t hand_used_ms_ = 0;      // how long frames in hand alone held, since the start or the last adoption
-    std::uint64_t hand_at_ms_ = 0;        // the gate clock at the last count (hand_clock)
-    std::uint64_t hand_hashed_ms_ = 0;    // the node's own hashing since then
-    bool hand_alone_ = false;             // that count saw them hold alone
+    std::uint64_t wait_used_ms_ = 0;      // how long deliveries and frames in hand held (wait_clock)
+    Arrival wait_at_;                     // the last count, or the frame that began a delivery after it
+    std::uint64_t wait_hashed_ms_ = 0;    // the node's own hashing since then
+    bool wait_on_ = false;                // that count saw them hold
+    bool wait_page_ = false;              // ... a delivery among them
     bool poisoned_ = false;
     bool signed_ = false;        // the launch sign written in this session (sign_chain)
     bool sign_refused_ = false;  // ... or refused, and the node stopped

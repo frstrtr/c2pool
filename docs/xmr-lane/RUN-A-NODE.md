@@ -345,10 +345,12 @@ name: the node behind it counts as listed also where it linked in by itself.
 
 After it the node catches up with what the pool did meanwhile
 (`template=catching up ...`), and then the first job comes. It does not wait for
-shares that came in meanwhile and are not checked yet, unless the newest share of
-the node's own chain is more than two Monero blocks behind: then a job could not
-find a Monero block any more, and the node waits for those shares, 11 s at most in
-all. The time in which it checks them itself does not count. When a peer offers
+shares that came in meanwhile and are not checked yet, nor for a chain with more
+work that a peer is still sending, unless the newest share of the node's own chain
+is more than two Monero blocks behind: then a job could not find a Monero block any
+more, and the node waits for them, 11 s at most in all, however long the peer goes
+on. Only another chain with more work than any before it starts the 11 s again. The
+time in which the node checks them itself does not count. When a peer offers
 another chain later, the node compares it beside the jobs, however long that peer
 takes. A `--pathb-launch` order does not count while the node compares.
 
