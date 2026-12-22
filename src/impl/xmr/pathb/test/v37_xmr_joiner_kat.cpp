@@ -4253,6 +4253,16 @@ void waitset() {
         check(!s.begun() && s.members() == 0 && s.of(9) != nullptr && s.of(9)->clock.spent_ms == 0,
               "waitset: the end of the comparison leaves the links and no clock");
     }
+    // a link named again under another address is a link of that server alone
+    {
+        pb::JoinServers s;
+        s.link(1, "10.0.4.1:18", false, false, 0);
+        s.link(1, "pool.name:18", true, false, 0);
+        s.begin(kFirst);
+        check(s.all().size() == 1 && s.of(1) != nullptr && s.of(1)->listed && s.of(1)->links.size() == 1 && s.members() == 1
+                      && s.addr_of(1) == "pool.name:18",
+              "waitset: a link named again under another address leaves its old server");
+    }
     // the limit is the requests the server's own chain needs
     {
         pb::ServerClock c;

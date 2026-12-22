@@ -81,9 +81,11 @@ public:
         ServerClock clock;
     };
 
-    // A link passed HELLO. `addr`: its server's address (empty: none known); `listed`: that address is on a list.
+    // A link passed HELLO. `addr`: its server's address (empty: none known); `listed`: that address is on a list. A link
+    // named again under another address is that server's alone.
     void link(std::uint64_t peer, const std::string& addr, bool listed, bool dialled, std::uint64_t now_ms) {
         const std::string key = addr.empty() ? "link " + std::to_string(peer) : addr;
+        if (const auto a = addr_.find(peer); a != addr_.end() && a->second != key) unlink(peer, now_ms);
         Server& s = servers_[key];
         addr_[peer] = key;
         s.links.insert(peer);
