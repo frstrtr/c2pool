@@ -80,6 +80,7 @@
 // ---------------------------------------------------------------------------
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -364,6 +365,24 @@ public:
     AnchorNetworkConfirm&       anchor_confirm()       noexcept { return confirm_; }
     const AnchorNetworkConfirm& anchor_confirm() const noexcept { return confirm_; }
 
+    // A START'S ASK for one block by its id (BlockAsker drives it): a second
+    // judge, armed long after gate 4 settled. It withholds nothing and serves
+    // nothing: it only reads what the peers answer.
+    AnchorNetworkConfirm& arm_block_ask(std::uint64_t height, const Hash& id) {
+        block_ask_.arm(height, id);
+        std::lock_guard<std::mutex> lk(mu_);
+        ask_missed_.clear();
+        return block_ask_;
+    }
+    const AnchorNetworkConfirm& block_ask() const noexcept { return block_ask_; }
+    // The peers whose answer named the asked block as one they do not hold.
+    std::vector<std::string> take_ask_missed() {
+        std::vector<std::string> out;
+        std::lock_guard<std::mutex> lk(mu_);
+        out.swap(ask_missed_);
+        return out;
+    }
+
     Stats stats() const {
         Stats out;
         {
@@ -417,6 +436,7 @@ public:
                 return;
             }
         }
+        if (block_ask_.pending()) take_ask_answer_(p, blocks, missed);
         index_.on_objects(p, std::move(blocks), std::move(missed), peer_height);
     }
 
@@ -511,6 +531,25 @@ public:
     }
 
 private:
+    // An answer while a start's ask is open: the block asked for goes to its
+    // judge. One below the rows the index holds is of no use there and is not
+    // handed on; any other goes on with the rest of the answer, because the
+    // index's own walk may have asked for it too.
+    void take_ask_answer_(const PeerRef& p, std::vector<BlockEntry>& blocks,
+                          const std::vector<Hash>& missed) {
+        const Hash wanted = block_ask_.wanted();
+        for (auto it = blocks.begin(); it != blocks.end(); ++it) {
+            if (!block_ask_.offer_blob(it->block_blob)) continue;
+            const auto oldest = index_.oldest_row();
+            if (oldest && block_ask_.wanted_height() < oldest->height) blocks.erase(it);
+            break;
+        }
+        if (std::find(missed.begin(), missed.end(), wanted) != missed.end()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            ask_missed_.push_back(p.addr);
+        }
+    }
+
     void drop_unconfirmed_(const char* what) {
         std::lock_guard<std::mutex> lk(mu_);
         ++stats_.dropped_unconfirmed;
@@ -586,10 +625,45 @@ private:
     // the consumer's), and Disarmed -- therefore ready() -- unless
     // boot_from_anchor() armed it.
     AnchorNetworkConfirm  confirm_{};
+    // A start's ask: gate 4's judge in an object of its own. Disarmed until one
+    // begins, and never read by ready(), serving_ready() or the snapshot key.
+    AnchorNetworkConfirm  block_ask_{};
+    std::vector<std::string> ask_missed_;   // mu_
     mutable std::mutex    mu_;
     bool                  booted_ = false;
     Stats                 stats_{};
     std::optional<AnchorBundle> anchor_;   // kept after an anchor boot (format-2 roots)
+};
+
+// ---------------------------------------------------------------------------
+// BlockAsker -- one ask for one block, driven.
+//
+// Gate 4's driver over ChainBoot's second judge, under the bound gate 4 runs
+// with (peers, one peer's turn, the wall deadline), with the transactions
+// pruned. A peer that answers that it does not hold the block ends its turn at
+// once. A POLL like the driver's, on the verify thread like the driver's.
+// ---------------------------------------------------------------------------
+class BlockAsker {
+public:
+    BlockAsker(ChainBoot& boot, IChainFetcher& fetcher, const AnchorConfirmConfig& bound,
+               AnchorConfirmDriver::ClockMs now_ms, std::uint64_t height, const Hash& id)
+        : boot_(boot),
+          driver_(fetcher, boot.arm_block_ask(height, id), pruned_(bound), std::move(now_ms)) {}
+
+    BlockAsk poll() {
+        for (const std::string& peer : boot_.take_ask_missed()) driver_.on_missed(peer);
+        (void)driver_.poll();
+        return block_ask_of(boot_.block_ask().stats());
+    }
+
+private:
+    static AnchorConfirmConfig pruned_(AnchorConfirmConfig c) {
+        c.prune = true;
+        return c;
+    }
+
+    ChainBoot&          boot_;
+    AnchorConfirmDriver driver_;
 };
 
 } // namespace c2pool::xmr::native::rt
