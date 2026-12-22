@@ -2980,7 +2980,7 @@ private:
                 if (rep.missing == Missing::Hold) {  // the old side of a passed vote: a verdict
                     s.done = true;
                     if (!vote_end_ || rep.vote_h > vote_end_->h) vote_end_ = VoteEnd{rep.vote_at, rep.vote_h};
-                } else if (!rep.clock_spent && !rep.unresolved_pr) {
+                } else if (!rep.unresolved_pr) {
                     pause(s, true);
                 }
                 break;
