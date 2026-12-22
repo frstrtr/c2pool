@@ -45,9 +45,10 @@ address. The password is `x`.
 - **Asia server:** the same pools also run at
   `stratum+tcp://sg.dash.voidbind.com:7913`,
   `stratum+tcp://sg.dash.voidbind.com:7903` and
-  `stratum+tcp://sg.ltc.voidbind.com:9327` (no TLS there yet). It is a
-  second server of the same pool: the same share chain and the same
-  payouts.
+  `stratum+tcp://sg.ltc.voidbind.com:9327`. It is a second server of the
+  same pool: the same share chain and the same payouts. TLS there, Dash
+  only so far: `stratum+ssl://sg.dash.voidbind.com:17913` and
+  `stratum+ssl://sg.dash.voidbind.com:17903`.
 - **Fee:** 0.5%. Shares mined on these nodes carry a 0.5% author donation
   (`--give-author 0.5`, the program's default). There is no node fee.
   bip110.voidbind.com does the same. The nodes btc, bch and dgb.voidbind.com
