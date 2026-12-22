@@ -37,8 +37,10 @@
 // The chain's own shares and the floor by payee (own_units, own_store):
 //   the bound of a bin, open and sealed; a bin with receipts and no share of the
 //   chain's own; the cut and its newest own share; the floor on raw work, before
-//   the count, fixed at the selected sum and tested again; owners; nobody holds
-//   it; a payee who comes back; a level window byte for byte; a share of the
+//   the count, fixed at the selected sum and tested again; owners, one left out
+//   who would hold it at the smaller sum; nobody holds
+//   it; a payee who comes back; a receipt inside the bin that is cut; the oldest
+//   bin read, selected and kept; a level window byte for byte; a share of the
 //   least difficulty on position 0, on a side share and on an early position,
 //   one and 3,748 of them, on two nodes, open and sealed; the first 870 million
 //   hashes.
@@ -463,6 +465,53 @@ void own_units() {
                       && a.n_dropped_bins == (N == 20),
               "level: receipts at the chain's difficulty change nothing, byte for byte (N " + std::to_string(N) + ", "
                       + std::to_string(a.read) + " bins read)");
+    }
+    // ---- the maker of an entry says whose share it is ----
+    {
+        pb::Placement own, other;
+        own.id = own.carrier = other.carrier = id_of(7);
+        other.id = id_of(8);
+        check(pb::win_entry_of(own).own && !pb::win_entry_of(other).own,
+              "maker: a carrier's own placement is an own entry, a receipt it carries is not");
+    }
+    // ---- a carried receipt inside the bin that is cut ----
+    {
+        // the bin's 151,003,020,000 pass the cap over 3,000,000 (143,655,227,454), its first three entries do not; they
+        // do pass the cap over the receipt's 20,000 (957,701,516)
+        const std::vector<pb::WinEntry> cut{e(1, 3000000, 40), carried(5, 20000, 39, 95), e(2, 1000000000, 38),
+                                            e(3, 150000000000ull, 37)};
+        const std::vector<pb::WinBin> bins{{11, cut}, {10, {e(4, 3000000, 20)}}};
+        const auto sel = pb::select_window_bins(bins, kHuge, kTail, kFs);
+        check(sel.size() == 1 && sel[0].entries.size() == 3 && !sel[0].entries[1].own && sel[0].entries[2].id == rep(2),
+              "cut: a receipt between the bin's own shares does not set the bound of the cut: three entries stay");
+        const pb::Window w = eval(bins).window;
+        check(w.weight.size() == 2 && w.weight.count(rep(1)) && w.weight.count(rep(2)) && w.W == pb::Work(1003000000)
+                      && w.left_out == 1,
+              "cut: the receipt is in the sum and, under its floor (20,946), its payee is left out");
+    }
+    // ---- an owner left out at the selected sum who holds the floor at the smaller one ----
+    {
+        pb::WinEntry y = e(6, 500000, 39);
+        y.owner = rep(9);
+        y.p = 1000;  // the owner's part: 50,000, between 41,777 and 83,543
+        const pb::WinEval w = eval({{3, {e(1, 2000000000, 40), y}}, {2, {e(2, 2000000000, 30)}}}, 2);
+        check(w.n_dropped_bins && w.window.weight.size() == 2 && w.window.weight.count(rep(6))
+                      && w.window.weight.at(rep(6)) == pb::Work(500000) && w.window.W == pb::Work(2000500000)
+                      && w.window.merged_back && w.window.left_out == 0,
+              "owner: left out at the selected sum, he stays out at the smaller one, and his part is his miner's");
+    }
+    // ---- the oldest bin read, selected and kept ----
+    {
+        const pb::WinBin b12{12, {e(1, 3000000, 40)}}, b11{11, {e(2, 3000000, 30)}};
+        const pb::WinEval stop = eval({b12, b11, {10, {e(3, 150000000000ull, 20)}}});
+        const pb::WinEval count = eval({b12, b11, {10, {e(3, 3000000, 20)}}}, 2);
+        const pb::WinEval empty = eval({b12, b11, {10, {}}});
+        check(stop.oldest_bin == 11 && stop.oldest_selected == 11 && stop.oldest_read == 10,
+              "read: the bin that ends the reading is read, not selected");
+        check(count.oldest_bin == 11 && count.oldest_selected == 10 && count.oldest_read == 10,
+              "read: a bin that the count drops was selected, not kept");
+        check(empty.oldest_bin == 11 && empty.oldest_selected == 11 && empty.oldest_read == 10,
+              "read: an empty bin is read");
     }
 }
 
