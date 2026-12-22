@@ -3238,6 +3238,53 @@ void test_the_parts_at_every_cut() {
         kat::checkf(ready && all && p.set.parts().size() == 2 && found(path) == 2 && std::filesystem::exists(stray),
                     "parts: where no directory can be synced they are made and listed, and nothing is removed (%s)", why.c_str());
     }
+    {   // the second and the third of four parts are damaged on the disk, and a key image casts doubt on the third while it
+        // is the second one's turn: blocks 5 to 8 and 9 to 12, two outputs and one key image a block, numbered from 0
+        ModelSys sys;
+        lay_the_first(sys);
+        SetProcess  p;
+        std::string why;
+        bool ready = start_from(path, p, why) && p.follow(chain[1]) && save_with_parts(path, p, sys, why)
+                     && p.follow(chain[2]) && save_with_parts(path, p, sys, why);
+        const std::vector<PartRef> parts = p.set.parts();
+        ready = ready && parts.size() == 4;
+        for (std::size_t i = 1; ready && i <= 2; ++i) {
+            std::vector<std::uint8_t> bytes = read_file(rt::output_part_path(path, parts[i]));
+            ready = !bytes.empty();
+            if (ready) bytes[bytes.size() / 2] ^= 0x01;
+            ready = ready && write_file(rt::output_part_path(path, parts[i]), bytes);   // the same file, as the mapping has it
+        }
+        // like the key image of the block at `h` in its first eight bytes, and not in the rest
+        const auto alike = [&](std::uint64_t h) { return tagged(h, chain[2][static_cast<std::size_t>(h - 1)], 7); };
+        const auto own   = [&](std::uint64_t h) { return tagged(h, chain[2][static_cast<std::size_t>(h - 1)], 5); };
+        std::vector<std::string> said;
+        const auto  say    = [&said](const std::string& line) { said.push_back(line); };
+        const auto  alarms = [&said] {
+            std::size_t n = 0;
+            for (const std::string& l : said) n += starts_with(l, "[output-set] ALARM: the part ") ? 1 : 0;
+            return n;
+        };
+        std::size_t turn   = 1;
+        const bool  unlike = ready && !p.set.is_spent(alike(9));
+        if (ready) rt::read_parts_again(path, p.set, turn, say);
+        kat::checkf(unlike && turn == 2 && alarms() == 2 && p.set.damaged_parts() == 2,
+                    "again: a part in doubt is read beside the one whose turn it is, and takes nobody's (%llu alarms: %s)",
+                    (unsigned long long)alarms(), why.c_str());
+        const auto resolves = [&](std::vector<std::uint64_t> ring) {
+            std::vector<native::OutputRecord> members;
+            return p.set.resolve(0, ring, members) && members.size() == ring.size();
+        };
+        kat::check(ready && resolves({0, 7}) && resolves({24, 31, 32, 39}) && !resolves({8}) && !resolves({15}) && !resolves({16})
+                       && !resolves({0, 23, 39}),
+                   "again: no ring with a member in a damaged part is resolved, and every other one is");
+        kat::check(ready && p.set.is_spent(own(9)) && p.set.is_spent(alike(9)) && p.set.is_spent(alike(5)) && !p.set.is_spent(alike(1))
+                       && !p.set.is_spent(alike(13)) && p.set.is_spent(own(13)) && !p.set.is_spent(alike(18)),
+                   "again: eight bytes alike are spent in a damaged part, and all of them are asked elsewhere");
+        for (std::size_t i = 0; ready && i < parts.size(); ++i) rt::read_parts_again(path, p.set, turn, say);
+        kat::checkf(ready && turn == 6 && alarms() == 2 && p.set.damaged_parts() == 2,
+                    "again: it is said once of each, and a sound part is not damaged for a doubt (%llu alarms)",
+                    (unsigned long long)alarms());
+    }
     forget(path);
     forget(cut);
 }
@@ -3455,12 +3502,13 @@ void test_node_makes_parts() {
         std::vector<std::uint8_t> bytes = read_file(second);
         if (!bytes.empty()) bytes[bytes.size() / 2] ^= 0x01;
         const bool spoiled = !bytes.empty() && write_file(second, bytes);   // the same file, as the mapping has it
-        const bool first   = node.save_snapshot_now("looks at the first part") && node.status().rings_resolve;
+        const bool first   = node.save_snapshot_now("looks at the first part") && node.status().damaged_parts == 0;
         (void)node.take_log();
         const bool next    = node.save_snapshot_now("looks at the second");
-        kat::checkf(started && spoiled && first && next && !node.status().rings_resolve
+        const rt::NodeStatus st = node.status();
+        kat::checkf(started && spoiled && first && next && st.damaged_parts == 1 && st.rings_resolve
                             && log_has(node.take_log(), ("[output-set] ALARM: the part " + second + " is cut short or damaged").c_str()),
-                    "nodeparts: a part damaged while the node runs is found in its turn, and no ring is checked from then on (%s)",
+                    "nodeparts: a part damaged while the node runs is found in its turn, and it alone is asked no more (%s)",
                     start_why.c_str());
         node.stop();
     }

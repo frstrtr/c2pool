@@ -34,6 +34,9 @@
 // behind them: a part that is served is mapped, and a mapped file gives no room
 // back when it is removed, so nothing could be undone behind a pair that failed.
 //
+// WHILE A PART IS SERVED its file is read again now and then (read_parts_again):
+// what is damaged on the disk is damaged in the mapping.
+//
 // ONE WRITER, the pair's own: the start's thread before the snapshot's loop runs,
 // then that loop.
 //
@@ -50,6 +53,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <string>
 #include <system_error>
@@ -216,6 +220,33 @@ std::size_t sweep_output_parts(const std::string& path, const std::vector<ChainO
     }
     for (const std::string& name : gone) sys.remove(name);
     return gone.size();
+}
+
+// Behind each save: one part is read through against its digest once more, in turn (`turn` counts them), and beside it
+// the one a key image cast doubt on since the last time. A doubt can come from a transaction nobody has checked yet, so
+// it costs one read more and takes no part's turn. A row that is served damaged makes an honest ring fail, and the peer
+// that relayed it is dropped for that; a spent key image reads as unspent: what is damaged the set asks no more
+// (part_is_damaged). `say(line)` tells the owner, of each damaged part once. A part that cannot be read now has its next
+// turn a round later.
+template <class Say>
+void read_parts_again(const std::string& path, ChainOutputSet& set, std::size_t& turn, Say say) {
+    const std::vector<ChainOutputSet::PartRef> parts = set.parts();
+    if (parts.empty()) return;
+    std::vector<ChainOutputSet::PartRef> look;
+    look.push_back(parts[turn++ % parts.size()]);
+    if (const std::optional<ChainOutputSet::PartRef> doubted = set.take_doubted_part()) {
+        say("[output-set] a key image has its first eight bytes, and no more, in " + output_part_path(path, *doubted)
+            + ": that part is read again");
+        if (!(*doubted == look.front())) look.push_back(*doubted);
+    }
+    for (const ChainOutputSet::PartRef& ref : look) {
+        std::string why;
+        if (read_output_part(output_part_path(path, ref), ref.sha256, why) != PartRead::Damaged) continue;
+        if (set.part_is_damaged(ref))
+            say("[output-set] ALARM: " + why + "; no ring with a member in it is checked from now on, and a transaction with one "
+                "brings no fee. The node can go on like this. Its next start walks from the anchor, and has no work for "
+                "miners until it is through");
+    }
 }
 
 } // namespace c2pool::xmr::native::rt

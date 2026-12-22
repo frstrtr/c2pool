@@ -432,6 +432,8 @@ struct NodeStatus {
     // Whether the output set resolves rings: off on a format-1 anchor, and from the moment it
     // could not follow the chain (output_set_left_behind_).
     bool                         rings_resolve     = false;
+    // Of the output set's parts, how many are damaged: no ring with a member in one is resolved.
+    std::size_t                  damaged_parts     = 0;
     std::uint64_t                complement_rounds = 0;    // answers admitted
     std::uint64_t                complement_txs    = 0;    // txs in those answers
     std::uint64_t                rpc_calls = 0;
@@ -997,6 +999,7 @@ public:
         s.txpool_tip_known  = txpool_.tip_known();
         s.txpool_warm       = pool_warm_.load();
         s.rings_resolve     = outputs_.resolution_enabled();
+        s.damaged_parts     = outputs_.damaged_parts();
         s.complement_rounds = tx_sink_.complement_rounds();
         s.complement_txs    = tx_sink_.complement_txs();
         {
@@ -2300,28 +2303,9 @@ private:
             snap_log_(false, std::string("[snapshot] not written (") + occasion + "): " + e.what());
         }
         try {
-            look_at_a_part_();
+            read_parts_again(cfg_.snapshot_path, outputs_, looked_at_, [this](const std::string& line) { say_(line); });
         } catch (const std::exception&) {   // the next save looks again
         }
-    }
-
-    // One part a save is read through against its digest once more, in turn; first of all one that a key image cast doubt
-    // on. A row that is served damaged makes an honest ring fail, and the peer that relayed it is dropped for that; and a
-    // spent key image reads as unspent. So a damaged part ends the ring checks: a ring that is not judged is held
-    // against nobody, and enters no template.
-    void look_at_a_part_() {
-        const std::vector<ChainOutputSet::PartRef> parts = outputs_.parts();
-        if (parts.empty() || !outputs_.resolution_enabled()) return;
-        ChainOutputSet::PartRef ref = parts[looked_at_++ % parts.size()];
-        if (const auto doubted = outputs_.take_doubted_part()) {
-            ref = *doubted;
-            say_("[output-set] a key image has its first eight bytes, and no more, in " + output_part_path(cfg_.snapshot_path, ref)
-                 + ": that part is read again");
-        }
-        std::string why;
-        if (read_output_part(output_part_path(cfg_.snapshot_path, ref), ref.sha256, why) != PartRead::Damaged) return;
-        outputs_.disable_resolution();
-        say_("[output-set] ALARM: " + why + "; ring checks are OFF until the next start, which walks again");
     }
 
     // The first step of a save and the last of a start's load (step 1 of xmr_output_parts.hpp): the final blocks the

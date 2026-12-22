@@ -248,6 +248,8 @@ public:
             if (off < base_) return false;                 // below the anchor
             const std::uint64_t idx = off - base_;
             if (idx >= total_outputs_()) return false;     // beyond our frontier
+            const Part* part = part_of_row_(idx);
+            if (part != nullptr && part->damaged) return false;   // part_is_damaged()
             out.push_back(output_at_(idx));
         }
         return true;
@@ -719,6 +721,25 @@ public:
     std::optional<PartRef> take_doubted_part() {
         std::lock_guard<std::mutex> lk(mu_);
         return std::exchange(doubted_, std::nullopt);
+    }
+    // The bytes the part `ref` is served from are not those of its digest any more. From here on no ring with a member in
+    // it is resolved (one judged by wrong bytes is held against the peer that sent it), and a key image counts as spent
+    // when its first eight bytes are those of one of the part's. Everything else is answered as before. true: it was not
+    // known. Until the set is loaded anew; a start reads the file, names it and walks.
+    bool part_is_damaged(const PartRef& ref) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (Part& p : parts_) {
+            if (p.ref == ref) return !std::exchange(p.damaged, true);
+        }
+        return false;
+    }
+    std::size_t damaged_parts() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::size_t n = 0;
+        for (const Part& p : parts_) {
+            if (p.damaged) ++n;
+        }
+        return n;
     }
     // The highest block a part holds; 0: there is no part.
     std::uint64_t parts_end_height() const {
@@ -1307,6 +1328,7 @@ private:
         const std::uint8_t* ki_rows   = nullptr;
         std::uint64_t       ns        = 0;
         std::uint64_t       first_key = 0;
+        bool                damaged   = false;   // part_is_damaged()
     };
 
 public:
@@ -1389,25 +1411,30 @@ private:
                               : parts_.back().ref.first_height + parts_.back().ref.blocks - parts_.front().ref.first_height;
     }
 
-    // Row i above base_, i < total_outputs_(): the anchor snapshot's, a part's or the heap's.
-    OutputRecord output_at_(std::uint64_t i) const {
-        if (i < snap_.n) return snap_output_(i);
-        const std::uint64_t heap = parts_end_();
-        if (i >= heap) return outputs_[static_cast<std::size_t>(i - heap)];
+    // The part that holds row i above base_; nullptr: the anchor snapshot or the heap does.
+    const Part* part_of_row_(std::uint64_t i) const {
+        if (i < snap_.n || i >= parts_end_()) return nullptr;
         // the last part that begins at or below i: the ones before it that begin at the same row have none
         const auto above = std::upper_bound(parts_.begin(), parts_.end(), i,
                                             [](std::uint64_t row, const Part& p) { return row < p.first_row; });
-        const Part& p = *(above - 1);
-        return decode_row_(p.out_rows + (i - p.first_row) * OUT_ROW);
+        return &*(above - 1);
     }
 
-    // The table in memory says which row may be this key image; all thirty-two bytes of the file decide.
+    // Row i above base_, i < total_outputs_(): the anchor snapshot's, a part's or the heap's.
+    OutputRecord output_at_(std::uint64_t i) const {
+        if (i < snap_.n) return snap_output_(i);
+        if (const Part* p = part_of_row_(i)) return decode_row_(p->out_rows + (i - p->first_row) * OUT_ROW);
+        return outputs_[static_cast<std::size_t>(i - parts_end_())];
+    }
+
+    // The table in memory says which row may be this key image; all thirty-two bytes of the file decide, as long as they
+    // are the ones that were written.
     bool part_has_ki_(const Hash& ki) const {
         return part_keys_.any(be_prefix_(ki.data()), [&](std::uint64_t number) {
             const auto above = std::upper_bound(parts_.begin(), parts_.end(), number,
                                                 [](std::uint64_t key, const Part& p) { return key < p.first_key; });
             const Part& p = *(above - 1);
-            const bool same = std::memcmp(p.ki_rows + (number - p.first_key) * 32, ki.data(), 32) == 0;
+            const bool same = p.damaged || std::memcmp(p.ki_rows + (number - p.first_key) * 32, ki.data(), 32) == 0;
             if (!same) doubted_ = p.ref;
             return same;
         });
