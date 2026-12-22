@@ -1723,6 +1723,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     pb::ServePassState serve_state;  // the serve pass's state across passes (pathb_serve_pass.hpp)
     native::MinerDataEpoch last_epoch{};
     std::uint64_t last_refresh_s = 0, last_prune_s = 0, last_save_s = 0, last_status_s = 0, last_web_s = 0;
+    std::uint64_t last_kept_ms = 0;
+    o2::PortReopener port(poll_ms);
     pb::TemplateStatus tstatus = pb::TemplateStatus::NoTemplate;
     std::string tstatus_why;
     pb::TemplateLineState tline;  // the status and reason the template line last changed to (template_change_line)
@@ -1830,7 +1832,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     AltBytes alt_bytes;
     bool sign_refused = false;  // the loop ended by a launch sign that was not written, not by a stop signal
     while (!g_stop.load()) {
-        const std::uint64_t now = mono_s();
+        const std::uint64_t now_ms = pb::RelayClock::system().mono_ms(), now = now_ms / 1000;
         apply_alt_bytes(cfg, rows, nn->index(), alt_bytes, "follower");
 
         // 1. the follower pump (the consumer frontier: the last row whose RowWeights record is written)
@@ -1860,19 +1862,14 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                     },
                     [&] { relay->on_monero_tip(); });
         }
-        for (const pb::NodeEventResult& r : own_runner.run_kept()) count_own(r);  // the kept own shares
-        own_ends();
-        // the miners' port: its thread ended by itself: opened again, at every pass until it holds
-        if (!listener.running()) {
-            std::printf("ALARM: stratum: the listener's thread has ended: its miners are disconnected, the shares it had read "
-                        "are judged, and the port is opened again\n");
-            const std::string e = listener.reopen([] { return g_stop.load(); });
-            if (e.empty())
-                std::printf("stratum: listening again on %s:%u\n", cfg.stratum_bind_host.c_str(),
-                            static_cast<unsigned>(listener.bound_port()));
-            else
-                std::printf("ALARM: stratum: the miners' port is not open: %s; tried again at the next pass\n", e.c_str());
+        // two retries that go by time, not by the number of passes: once per --poll-ms. The kept own shares (RandomX
+        // failed inside the node), and the miners' port when its thread ended by itself
+        if (now_ms >= last_kept_ms + poll_ms) {
+            last_kept_ms = now_ms;
+            for (const pb::NodeEventResult& r : own_runner.run_kept()) count_own(r);
         }
+        own_ends();
+        port.pass(listener, now_ms, [](const std::string& l) { std::printf("%s\n", l.c_str()); });
         if (inject_pump) inject_pump();
         if (publisher) publisher->tick();
         if (g_relay_partition_req.exchange(false) && g_relay_partition_s) {

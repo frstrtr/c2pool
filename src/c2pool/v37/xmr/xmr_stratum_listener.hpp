@@ -62,11 +62,11 @@
 //   * BANNED = closed, and its address (IPv4, IPv6 /64; never 127.0.0.1 /
 //     ::1) refused at accept for ban_seconds;
 //   * a connection that ends (by its peer, an error or a ban) leaves its work
-//     here: the submits read before the end are taken by the same bounds, and
-//     they and the queued ones are verified without it (no reply, no score, no
-//     ban), when no open connection has a submit queued. Its place among
-//     max_clients is free at once; at most max_clients x max_pending_submits
-//     submits wait so;
+//     here: the submits read before the end and those its socket still holds
+//     are taken by the same bounds, and they and the queued ones are verified
+//     without it (no reply, no score, no ban), when no open connection has a
+//     submit queued. Its place among max_clients is free at once; at most
+//     max_clients x max_pending_submits submits wait so;
 //   * a miner's "+diff" below min_difficulty is raised to it
 //     (XmrStratumServer::set_min_difficulty); the budget set from d_at
 //     replaces min_difficulty with max(1, d_at >> s).
@@ -478,27 +478,26 @@ public:
 
     bool running() const { return m_running.load(std::memory_order_acquire); }
 
-    // THE LOOP HAS ENDED BY ITSELF (running() false after a start() that nobody stopped: its poll() failed): the
-    // connections stand still and the port answers nobody. The thread that owns start() and stop() calls this once per
-    // pass until it returns "". Every connection is closed after a last read of its socket, so its miner comes back; the
-    // queued submits are verified here, one after the other (no loop runs: this thread is their only user); then the
-    // sockets are renewed and the loop starts again. Otherwise the reason; the next call goes on with what is left.
-    // `stopping`: asked before each verification: true ends the call, the queue is left to the ordered stop.
-    std::string reopen(const std::function<bool()>& stopping = nullptr) {
+    // The loop was started and has ended by itself: its poll() failed. Asked by the thread that owns start() and stop().
+    bool ended() const { return m_thread.joinable() && !running(); }
+
+    // THE LOOP HAS ENDED BY ITSELF (ended()): the connections stand still and the port answers nobody. The thread that
+    // owns start() and stop() calls this until it returns "" (PortReopener paces it). Every connection is closed, with
+    // its last read (close_client), so its miner comes back; the listening socket is renewed and the loop starts again
+    // with the queued submits in it: it verifies them as those of any closed connection, the open ones first. The wake
+    // pipe stays, so wake() is right from any thread. Otherwise the reason why the port is not open: then no loop runs,
+    // and one queued submit is verified here per call, so that they do not wait for the port.
+    std::string reopen() {
         if (m_thread.joinable()) m_thread.join();
         std::vector<std::uint64_t> ids;
         for (auto& [cid, c] : m_clients)
             if (!c.dead && c.fd >= 0) ids.push_back(cid);
-        for (const std::uint64_t cid : ids) {
-            last_read(m_clients.at(cid));
-            close_client(cid, "the listener's thread ended (its port is opened again)");
-        }
-        while (m_pending_total != 0) {
-            if (stopping && stopping()) return "the node stops";
+        for (const std::uint64_t cid : ids) close_client(cid, "the listener's thread ended (its port is opened again)");
+        if (m_listen_fd >= 0) { ::close(m_listen_fd); m_listen_fd = -1; }
+        if (std::string e = bind(); !e.empty()) {
             service_submits();
+            return e;
         }
-        stop();
-        if (std::string e = bind(); !e.empty()) return e;
         return start() ? std::string() : std::string("stratum: the listener thread did not start");
     }
 
@@ -627,7 +626,7 @@ public:
         Client* c = held(client_id);
         if (!c) return false;
         classify_reply(*c, line);
-        if (c->stopped) return true;   // closed at the intake stop: not written; the verdict on the submit counts
+        if (c->stopped) return true;   // closed: not written; the verdict on the submit counts
         if (c->wbuf.empty()) {
             // Fast path: write straight to the socket; buffer only the rest.
             for (;;) {
@@ -879,16 +878,17 @@ private:
 
     // Deferred close: shut the fd now, erase the entry in reap() so callers
     // iterating m_clients (broadcast, expiry) never see an invalidated iterator.
-    // What was read before the end is looked at first (take_read). The queued submits stay, whatever closed the
-    // connection, and are verified without it as after the intake stop, up to kept_cap() for all closed connections
-    // together (the intake stop keeps them all); those over it go, and the log says how many.
+    // What was read before the end and what the socket still holds is looked at first (last_read). The queued submits
+    // stay, whatever closed the connection, and are verified without it as after the intake stop, up to kept_cap() for
+    // all closed connections together (the intake stop keeps them all); those over it go, and the log says how many.
     void close_client(std::uint64_t cid, const std::string& why) {
         auto it = m_clients.find(cid);
         if (it == m_clients.end() || it->second.dead || it->second.stopped) return;
         Client& c = it->second;
-        take_read(c);
+        last_read(c);
         if (c.fd >= 0) { ::close(c.fd); c.fd = -1; }
-        c.wbuf.clear();
+        std::string().swap(c.wbuf);
+        trim_pending(c);
         c.parked.reset();
         c.seen.clear();   // nothing more is taken on it
         c.seen_order.clear();
@@ -910,6 +910,26 @@ private:
         log("client " + std::to_string(cid) + " (" + c.peer + ") closed: " + why +
             (c.stopped ? "; " + std::to_string(c.pending.size()) + " queued submit(s) stay to be verified"
                        : std::string()));
+    }
+
+    // Of the submits that a closed connection leaves, what their check needs: one whose fields do not parse goes (it has
+    // no share, and there is no reply and no score left for it); of the others the job id is written anew and the
+    // login's id, which nothing reads after the parse, goes. So each is of a fixed small size, whatever its line was.
+    void trim_pending(Client& c) {
+        for (auto p = c.pending.begin(); p != c.pending.end();) {
+            strat::ParsedSubmit ps;
+            if (strat::StratumDialect::parse_submit(p->f, ps) != strat::SubmitError::None) {
+                p = c.pending.erase(p);
+                --m_pending_total;
+                m_stats.rejected_submits.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            char id[9];
+            std::snprintf(id, sizeof(id), "%x", static_cast<unsigned>(ps.job_id));
+            std::string(id).swap(p->f.job_id);
+            std::string().swap(p->f.rpc_id);
+            ++p;
+        }
     }
 
     void reap() {
@@ -1010,39 +1030,47 @@ private:
         m_intake_cv.notify_all();
     }
 
-    // The last read of a connection, before the intake stop or the suspend edge closes it: the bytes its socket already
-    // holds, up to the inbound cap of do_read and never past it, then take_read().
+    // The last read of a connection before its close: what was read before and not dispatched yet, with the number of its
+    // own read; then the bytes its socket already holds, up to the inbound cap of do_read and never past it. A session
+    // that is not logged in has no submit.
     void last_read(Client& c) {
-        const std::size_t cap = inbound_cap();
-        char buf[8192];
-        while (c.rbuf.size() < cap) {
-            const ssize_t n = ::recv(c.fd, buf, std::min(sizeof(buf), cap - c.rbuf.size()), 0);
-            if (n > 0) {
-                c.rbuf.append(buf, static_cast<std::size_t>(n));
-                c.arrived = m_templates.arrival();
-                continue;
+        if (c.session->logged_in() && take_read(c)) {
+            const std::size_t cap = inbound_cap();
+            char buf[8192];
+            while (c.rbuf.size() < cap) {
+                const ssize_t n = ::recv(c.fd, buf, std::min(sizeof(buf), cap - c.rbuf.size()), 0);
+                if (n > 0) {
+                    c.rbuf.append(buf, static_cast<std::size_t>(n));
+                    c.arrived = m_templates.arrival();
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) continue;
+                break;   // nothing more now, or the peer is gone: what it sent before counts
             }
-            if (n < 0 && errno == EINTR) continue;
-            break;   // nothing more now, or the peer is gone: what it sent before counts
+            (void)take_read(c);
         }
-        take_read(c);
+        std::string().swap(c.rbuf);
+        c.scan_pos = 0;
+        c.served = 0;
     }
 
-    // What was read from a connection that ends and not dispatched yet, looked at once before its close. Only the
-    // complete lines that are submits of a logged-in session are taken, by the same budget, duplicate test and queue
-    // bound as any other (take_submit); a line over the line cap, a line of another kind or one that does not parse is
-    // left out. Nothing here replies, bans, scores or clears. The first submit over the budget or the queue bound ends
-    // it: no later one would have room.
-    void take_read(Client& c) {
+    // What was read from a connection that ends and not dispatched yet. Only the complete lines that are submits are
+    // taken, by the same budget, duplicate test and queue bound as any other (take_submit); a line over the line cap, a
+    // line of another kind or one that does not parse is left out; an unfinished last line stays in the buffer. Nothing
+    // here replies, bans, scores or clears. false: a submit was over the budget or the queue bound, so no later one has
+    // room and nothing more is taken.
+    bool take_read(Client& c) {
         const std::string in = std::move(c.rbuf);
         std::size_t rpos = c.served;
         c.rbuf.clear();
         c.scan_pos = 0;
         c.served = 0;
-        if (!c.session->logged_in()) return;
         for (;;) {
             const std::size_t nl = in.find('\n', rpos);
-            if (nl == std::string::npos) return;
+            if (nl == std::string::npos) {
+                c.rbuf = in.substr(rpos);
+                return true;
+            }
             std::size_t len = nl - rpos;
             if (len && in[nl - 1] == '\r') --len;   // "\r\n" terminator
             const std::string line = len <= m_opts.max_line_bytes ? in.substr(rpos, len) : std::string();
@@ -1055,7 +1083,7 @@ private:
             m_stats.submits.fetch_add(1, std::memory_order_relaxed);
             strat::SubmitFields f = submit_fields(req["params"]);
             const Take t = take_submit(c, req_id_of(req["id"]), f);
-            if (t == Take::OverBudget || t == Take::Busy) return;
+            if (t == Take::OverBudget || t == Take::Busy) return false;
         }
     }
 
@@ -1464,7 +1492,6 @@ private:
                 c->parked.reset();
                 send_line(cid, strat::StratumDialect::build_error(rid, "No job available"));
             }
-            if ((c = live(cid))) last_read(*c);
             close_client(cid, "lane SUSPENDED: job withdrawn (reconnect parks until the lane resumes)");
             m_stats.suspend_disconnects.fetch_add(1, std::memory_order_relaxed);
         }
@@ -1839,6 +1866,45 @@ private:
     // the listener thread from the tip (update_submit_rate), read there in
     // queue_submit and from any thread via submit_rate_effective().
     std::atomic<double>      m_submit_rate_effective{0.0};
+};
+
+// THE PORT OF A LISTENER WHOSE LOOP ENDED BY ITSELF, opened again by the loop of the thread that owns the listener: one
+// try (StratumListener::reopen) per `every_ms`, however often that loop passes; the caller gives the time (monotonic
+// milliseconds). Its lines go to `say`: one when the end is seen, one for each new reason why the port is not open, one
+// when it listens again. A listener that was never started, or was stopped, is left alone.
+class PortReopener {
+public:
+    explicit PortReopener(std::uint64_t every_ms) : m_every_ms(every_ms) {}
+
+    // `l`: a StratumListener.
+    template <class Listener, class Say>
+    void pass(Listener& l, std::uint64_t now_ms, Say&& say) {
+        if (!m_down && !l.ended()) return;
+        if (m_tried && now_ms < m_tried_ms + m_every_ms) return;
+        m_tried = true;
+        m_tried_ms = now_ms;
+        if (!m_down)
+            say("ALARM: stratum: the listener's thread has ended: its miners are disconnected; the port will be opened again "
+                "and the shares it had read will be judged");
+        m_down = true;
+        const std::string e = l.reopen();
+        if (e.empty()) {
+            m_down = false;
+            m_why.clear();
+            say("stratum: listening again on " + l.options().bind_host + ":" + std::to_string(l.bound_port()));
+        } else if (e != m_why) {
+            m_why = e;
+            say("ALARM: stratum: the miners' port is not open: " + e + "; tried again every " + std::to_string(m_every_ms) +
+                " ms");
+        }
+    }
+
+private:
+    std::uint64_t m_every_ms;
+    std::uint64_t m_tried_ms = 0;
+    bool          m_tried = false;   // m_tried_ms is a try's time
+    bool          m_down = false;    // the end was seen and the port is not open again yet
+    std::string   m_why;             // the last reason said
 };
 
 } // namespace c2pool::v37n::xmr::o2
