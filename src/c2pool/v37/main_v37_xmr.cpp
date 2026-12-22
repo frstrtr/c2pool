@@ -1646,6 +1646,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         mo.large_pages = cfg.mine_large_pages;
         mo.pin_threads = cfg.mine_pin;
         cpu_miner = std::make_unique<mine::CpuMiner>(mo);
+        cpu_miner->set_on_hit([&wake] { wake.moved(); });  // only a pass takes its hits
         pb::PathbSession ms;
         ms.payee = *mine_payee;
         jobs.bind_own(mine_en, ms);

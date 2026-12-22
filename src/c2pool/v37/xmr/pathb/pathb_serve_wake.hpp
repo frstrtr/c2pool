@@ -7,17 +7,21 @@
 // src/c2pool/v37/xmr/pathb/pathb_serve_wake.hpp
 // The serve loop's rest between two passes ends when the pool's best tip moves,
 // so that the next job stands on the new tip at once:
-//   ServeWake::moved   the best tip moved: told by the relay node after
+//   ServeWake::moved   told by the relay node: the best tip moved; after
 //                      each hold of the node lock that moved it (PathbRelayNode
 //                      ::set_on_best_moved), on the thread that held it: a
 //                      relay worker, the join's worker, a miner connection's,
 //                      the serve loop's own
+//                      told by the built-in miner: a hit waits in its queue
+//                      (CpuMiner::set_on_hit), on its worker's thread. Only a
+//                      pass takes a hit; as an own share it moves the best tip,
+//                      and that is told in its turn
 //   ServeWake::seen    the moves told so far; the loop reads it before it looks
-//                      at the best tip
+//                      at the best tip and takes the hits
 //   ServeWake::rest    the rest (serve_rest, pathb_serve_decision.hpp): ended
 //                      by a move told after `seen`, also one told while the
 //                      pass still ran, so that none is lost between the look
-//                      and the wait; many moves end one rest
+//                      and the wait; many of them end one rest
 // A node's own policy: it decides when the loop looks again, never what a pass
 // does, and no frame, digest or verdict reads it.
 //
