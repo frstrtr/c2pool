@@ -50,6 +50,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -113,28 +114,33 @@ struct OutputPartsMade {
 
 // Step 1. `copy(draft, why)` copies the next part that is due out of the set (false: none is, or `why` says what
 // failed); `take(part, why)` hands it back to the set. Each is one short turn of the set; everything between them is
-// done without it.
+// done without it. An allocation that fails is a step that failed.
 template <class Sys, class Copy, class Take>
 OutputPartsMade write_due_parts(const std::string& path, Copy copy, Take take, Sys& sys) {
     OutputPartsMade made;
-    for (;;) {
-        ChainOutputSet::PartRef   ref;
-        ChainOutputSet::ReadyPart part;
-        std::uint64_t             size = 0;
-        {
-            std::vector<std::uint8_t> bytes;
+    try {
+        for (;;) {
+            ChainOutputSet::PartRef   ref;
+            ChainOutputSet::ReadyPart part;
+            std::uint64_t             size = 0;
             {
-                ChainOutputSet::PartDraft draft;
-                if (!copy(draft, made.why)) return made;
-                if (!ChainOutputSet::part_bytes(draft, bytes, ref, made.why)) return made;
+                std::vector<std::uint8_t> bytes;
+                {
+                    ChainOutputSet::PartDraft draft;
+                    if (!copy(draft, made.why)) return made;
+                    if (!ChainOutputSet::part_bytes(draft, bytes, ref, made.why)) return made;
+                }
+                if (!write_snapshot_file(output_part_path(path, ref), bytes, made.why, sys, &made.unsynced)) return made;
+                size = bytes.size();
             }
-            if (!write_snapshot_file(output_part_path(path, ref), bytes, made.why, sys, &made.unsynced)) return made;
-            size = bytes.size();
+            if (!open_output_part(path, ref, part, made.why) || !take(part, made.why)) return made;
+            ++made.parts;
+            made.bytes += size;
         }
-        if (!open_output_part(path, ref, part, made.why) || !take(part, made.why)) return made;
-        ++made.parts;
-        made.bytes += size;
+    } catch (const std::exception& e) {
+        made.why = e.what();
     }
+    return made;
 }
 
 // Step 3: `named` are the parts the overlay of this save lists, `saved` and `unsynced` what its pair came to. The

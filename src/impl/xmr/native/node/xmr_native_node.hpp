@@ -106,6 +106,7 @@
 #include "impl/xmr/native/node/xmr_chain_snapshot_store.hpp"
 #include "impl/xmr/native/node/xmr_genesis_blob.hpp"
 #include "impl/xmr/native/node/xmr_monerod_http.hpp"
+#include "impl/xmr/native/node/xmr_output_parts.hpp"
 #include "impl/xmr/native/node/xmr_sync_driver.hpp"
 #include "impl/xmr/native/node/xmr_sync_telemetry.hpp"
 #include "impl/xmr/native/node/xmr_tx_relay_gate.hpp"
@@ -328,6 +329,10 @@ struct NativeNodeConfig {
     // The rows floor until its consumer's first report (ChainIndexOptions::rows_floor). nullopt: nobody reports one.
     // In force before the snapshot is read and before the walk begins: a row let go there does not come back.
     std::optional<std::uint64_t> rows_floor;
+    // The rows the index keeps by count (ChainIndexOptions::row_retention). 0 = its default. As many final blocks of the
+    // output set make one part (xmr_output_parts.hpp); a set of files with parts of another number loads all the same,
+    // an image with more rows than this and no floor that explains them does not.
+    std::size_t              row_retention = 0;
 
     // READ-ONLY PROBE against somebody else's daemon: handshake, TIMED_SYNC,
     // one NOTIFY_REQUEST_CHAIN, and not one block requested. See
@@ -935,6 +940,10 @@ public:
         // or from the genesis seed -- which is why none of them returns false.
         if (!cfg_.snapshot_path.empty()) {
             load_snapshot_();
+            // The final blocks the set took in with its overlay go into parts here, and not in the first save: an
+            // overlay of a build that made none holds every block since the anchor. This thread is the one writer
+            // of these files until the loop below runs, and no miner is served yet.
+            write_parts_("start");
             snap_loop_.start();
             snap_armed_ = true;
             snap_next_ms_ = now_ms_() + cfg_.snapshot_every_s * 1000;
@@ -1556,6 +1565,7 @@ private:
         if (cfg_.unknown_fork_stall_ms) o.unknown_fork_stall_ms = cfg_.unknown_fork_stall_ms;
         if (cfg_.alt_max_blocks) o.alt_max_blocks = cfg_.alt_max_blocks;
         o.rows_floor = cfg_.rows_floor;
+        if (cfg_.row_retention) o.row_retention = cfg_.row_retention;
         return o;
     }
 
@@ -2135,6 +2145,31 @@ private:
         }
         return why.empty();
     }
+    // The overlay in `ofile`, behind its binding, laid on the bare set with the parts it lists: each part's file is
+    // read against its digest and mapped on this thread, before the set is asked for anything. false: `why`, and the
+    // set is bare.
+    bool lay_overlay_(const std::vector<std::uint8_t>& ofile, std::string& why) {
+        const std::uint8_t* d = ofile.data() + 32;
+        const std::size_t   n = ofile.size() - 32;
+        bool ok = false;
+        try {
+            std::vector<ChainOutputSet::PartRef> listed;
+            if (!ChainOutputSet::overlay_parts(d, n, listed, why)) return false;
+            std::vector<ChainOutputSet::ReadyPart> parts(listed.size());
+            for (std::size_t i = 0; i < listed.size(); ++i)
+                if (!open_output_part(cfg_.snapshot_path, listed[i], parts[i], why)) return false;
+            verify_loop_.call([&] { ok = outputs_.load_overlay(d, n, parts, why); });
+        } catch (const std::exception& e) {
+            why = std::string("the overlay cannot be taken in: ") + e.what();
+        }
+        return ok;
+    }
+    // "N <what>[, M parts of them on the disk]": the blocks the output set holds.
+    std::string blocks_held_(const char* what) const {
+        const std::size_t parts = outputs_.parts().size();
+        return std::to_string(outputs_.overlay_block_count()) + what
+            + (parts == 0 ? std::string() : ", " + std::to_string(parts) + " parts of them on the disk");
+    }
 
     void load_snapshot_() {
         std::string why;
@@ -2180,6 +2215,57 @@ private:
         } catch (const std::exception& e) {
             snap_log_(false, std::string("[snapshot] not written (") + occasion + "): " + e.what());
         }
+    }
+
+    // The first step of a save and the last of a start's load (THE PARTS ON THE DISK, xmr_output_parts.hpp): the final
+    // blocks the output set still holds in memory go into files, as many of them in one as the index keeps rows. A part
+    // costs the loop that connects blocks two turns, one that copies its blocks and one that lets them go; between
+    // them a block can connect, and its leaves, its digest and its file are made on this thread. How far the blocks
+    // are final is read once: a walk that goes on meanwhile does not keep a save from its pair. A part that is not
+    // made costs the save nothing: its blocks stay in the overlay, and the next save tries again.
+    void write_parts_(const char* occasion) {
+        const std::size_t            blocks = index_.row_retention();
+        std::optional<std::uint64_t> final_height;
+        SyncedFileSys                sys;
+        const OutputPartsMade made = write_due_parts(
+            cfg_.snapshot_path,
+            [&](ChainOutputSet::PartDraft& draft, std::string& why) {
+                bool due = false;
+                verify_loop_.call([&] {
+                    try {
+                        // The height first, the tips behind it: a set at the index's tip holds the chain's own
+                        // blocks, and what was final before that look is final. A set left behind is never there.
+                        if (!final_height) final_height = index_.final_height();
+                        const auto t = index_.tip();
+                        due = t && t->id == outputs_.tip_id() && outputs_.copy_part(*final_height, blocks, draft);
+                    } catch (const std::exception& e) {
+                        why = e.what();
+                        due = false;
+                    }
+                });
+                return due;
+            },
+            [&](ChainOutputSet::ReadyPart& part, std::string& why) {
+                bool taken = false;
+                verify_loop_.call([&] {
+                    try {
+                        taken = outputs_.take_part(part, why);
+                    } catch (const std::exception& e) {
+                        why = e.what();
+                    }
+                });
+                return taken;
+            },
+            sys);
+        note_unsynced_(made.unsynced);
+        if (made.parts != 0)
+            say_("[snapshot] " + std::to_string(made.parts) + (made.parts == 1 ? " part" : " parts") + " of "
+                + std::to_string(blocks) + " final output-set blocks each written beside " + cfg_.snapshot_path + " ("
+                + std::to_string(made.bytes) + " bytes, up to height " + std::to_string(outputs_.parts_end_height())
+                + "; " + occasion + ")");
+        if (!made.why.empty())
+            say_("[snapshot] a part of final output-set blocks was not written (" + std::string(occasion) + "): " + made.why
+                + "; its blocks stay in the overlay, the next save tries again");
     }
 
     // save_snapshot() takes the index's own lock, so it needs no hop.
@@ -2241,8 +2327,12 @@ private:
     // old one; the image's rename is the switch (THE PAIR,
     // xmr_chain_snapshot_store.hpp): a cut at any point leaves the old pair or
     // the new one. false: no pair could be taken, and `why` says why not.
+    // Before it the parts that are due, behind it the files no overlay lists any
+    // more: the capture is of the blocks above the parts, whatever the chain's age.
     bool save_snapshot_with_output_set_(const char* occasion, std::string& why) {
+        write_parts_(occasion);
         std::vector<std::uint8_t> image, ovl;
+        std::vector<ChainOutputSet::PartRef> named;
         bool ok = false;
         std::uint64_t idx_h = 0, set_h = 0;
         // The capture is the save's largest allocation and runs on the loop that connects blocks: what it throws is
@@ -2258,8 +2348,10 @@ private:
                     why = "output-set overlay tip does not match the index tip";
                     return;
                 }
-                ok = outputs_.serialize_overlay(ovl, why);
+                ok = outputs_.capture_overlay(ovl, why);
+                if (ok) named = outputs_.parts();
             } catch (const std::exception& e) {
+                ok  = false;
                 why = e.what();
             }
         });
@@ -2270,6 +2362,7 @@ private:
                     + std::to_string(set_h) + ")");
             return false;
         }
+        ChainOutputSet::seal_overlay(ovl);   // its digest: no block waits for it
         const Hash bind = snapshot_image_digest(image);
         std::vector<std::uint8_t> ofile;
         ofile.reserve(ovl.size() + 32);
@@ -2295,14 +2388,28 @@ private:
             snap_log_(false, std::string("[snapshot] WRITE FAILED (") + occasion + "): " + why + before);
             return true;
         }
+        std::size_t gone = 0;
+        try {
+            gone = sweep_output_parts(cfg_.snapshot_path, named, saved, unsynced, sys);
+        } catch (const std::exception&) {   // they go with the next save
+        }
         snap_log_(true, std::string("[snapshot] wrote ") + std::to_string(file.size()) + " bytes to "
             + cfg_.snapshot_path + " + " + std::to_string(ofile.size())
-            + " bytes output-set overlay (" + std::to_string(outputs_.overlay_block_count())
-            + (outputs_.has_anchor_snapshot() ? " post-anchor blocks" : " blocks since the boot")
+            + " bytes output-set overlay ("
+            + blocks_held_(outputs_.has_anchor_snapshot() ? " post-anchor blocks" : " blocks since the boot")
             + ", tip " + std::to_string(set_h) + ") (" + occasion + ")"
             + (saved == SnapshotPairSave::LastStepOpen ? "; its last step is the next save's: " + why : std::string())
+            + (gone != 0 ? "; " + std::to_string(gone) + " files of parts it does not list are removed" : std::string())
             + before);
         return true;
+    }
+
+    // In the turn that resumed the index, before a block can connect: at one tip the index takes the set's output count
+    // (its image carries none), and what lies in a part stays final for it, however many rows this build keeps.
+    void resumed_with_set_(bool one_tip) {
+        if (!one_tip) { outputs_.disable_resolution(); return; }
+        index_.reseat_rct_output_count(outputs_.frontier());
+        index_.hold_final_height(outputs_.parts_end_height());
     }
 
     // A boot with no seeded output set: the image resumes together with the boot overlay written beside it (bound
@@ -2323,8 +2430,7 @@ private:
                 + " is not bound to this image");
             return false;
         }
-        bool ok = false;
-        verify_loop_.call([&] { ok = outputs_.load_overlay(ofile.data() + 32, ofile.size() - 32, load_why); });
+        bool ok = lay_overlay_(ofile, load_why);
         if (!ok) {
             note_("[snapshot] output-set overlay refused: " + load_why);
             return false;
@@ -2338,8 +2444,7 @@ private:
             idx_h  = t ? t->height : 0;
             set_h  = outputs_.tip_height();
             tip_ok = t && t->height == set_h && t->id == outputs_.tip_id();
-            if (tip_ok) index_.reseat_rct_output_count(outputs_.frontier());
-            else        outputs_.disable_resolution();
+            resumed_with_set_(tip_ok);
         });
         if (!ok) {
             note_("[snapshot] REFUSED: " + load_why + "; image sha256 " + anchor_codec::to_hex(bind)
@@ -2356,8 +2461,8 @@ private:
         note_resumed_(st.header_frontier);   // COLD-BOOT-3
         note_("[snapshot] RESUMED at height " + std::to_string(st.header_frontier)
             + " from " + cfg_.snapshot_path + " (" + std::to_string(image.size())
-            + " bytes) + output-set overlay (" + std::to_string(outputs_.overlay_block_count())
-            + " blocks since the boot, frontier " + std::to_string(outputs_.frontier())
+            + " bytes) + output-set overlay (" + blocks_held_(" blocks since the boot")
+            + ", frontier " + std::to_string(outputs_.frontier())
             + ", spent " + std::to_string(outputs_.spent_count())
             + "); no re-IBD -- ring resolution "
             + (outputs_.resolution_enabled() ? "intact" : "disabled (the boot's own posture)"));
@@ -2398,8 +2503,7 @@ private:
                   "image (a stale or foreign overlay)" + fallback);
             return;
         }
-        bool ok = false;
-        verify_loop_.call([&] { ok = outputs_.load_overlay(ofile.data() + 32, ofile.size() - 32, load_why); });
+        bool ok = lay_overlay_(ofile, load_why);
         if (!ok) {
             note_("[snapshot] resume REFUSED: output-set overlay does not verify: " + load_why
                 + fallback);
@@ -2421,8 +2525,7 @@ private:
             idx_h  = t ? t->height : 0;
             set_h  = outputs_.tip_height();
             tip_ok = t && t->height == set_h && t->id == outputs_.tip_id();
-            if (tip_ok) index_.reseat_rct_output_count(outputs_.frontier());
-            else        outputs_.disable_resolution();
+            resumed_with_set_(tip_ok);
         });
         if (!ok) {
             note_("[snapshot] REFUSED: " + load_why + "; image sha256 " + anchor_codec::to_hex(bind) + fallback);
@@ -2443,8 +2546,8 @@ private:
         note_resumed_(st.header_frontier);   // COLD-BOOT-3
         note_("[snapshot] RESUMED at height " + std::to_string(st.header_frontier)
             + " from " + cfg_.snapshot_path + " (" + std::to_string(image.size())
-            + " bytes) + output-set overlay (" + std::to_string(outputs_.overlay_block_count())
-            + " post-anchor blocks, frontier " + std::to_string(outputs_.frontier())
+            + " bytes) + output-set overlay (" + blocks_held_(" post-anchor blocks")
+            + ", frontier " + std::to_string(outputs_.frontier())
             + ", spent " + std::to_string(outputs_.spent_count())
             + "); no re-walk from the anchor -- ring resolution intact");
     }
@@ -2481,18 +2584,21 @@ private:
         if (log_.size() > 4096) log_.erase(log_.begin());
     }
 
-    // The output set is not the chain's any more. No ring is resolved against it from here on (a ring
-    // resolved wrong would be held against the peer that sent it), no snapshot pairs with it (its tip is not
-    // the index's), and the next start loads or walks a whole one. Said once, where the operator reads: the
-    // pool daemon drains log_ only at its start.
-    void output_set_left_behind_(const std::string& what) {
-        outputs_.disable_resolution();
-        if (outset_behind_.exchange(true)) return;
-        const std::string line = "[output-set] ALARM: the output set " + what
-            + "; ring checks are OFF until the next start, and no snapshot is taken with it";
+    // A line the owner reads while the node runs, too: the pool daemon drains log_ only at its start.
+    void say_(const std::string& line) {
         note_(line);
         std::printf("[native] %s\n", line.c_str());
         std::fflush(nullptr);
+    }
+
+    // The output set is not the chain's any more. No ring is resolved against it from here on (a ring
+    // resolved wrong would be held against the peer that sent it), no snapshot pairs with it (its tip is not
+    // the index's), and the next start loads or walks a whole one. Said once.
+    void output_set_left_behind_(const std::string& what) {
+        outputs_.disable_resolution();
+        if (outset_behind_.exchange(true)) return;
+        say_("[output-set] ALARM: the output set " + what
+             + "; ring checks are OFF until the next start, and no snapshot is taken with it");
     }
 
     void note_resumed_(std::uint64_t tip) {

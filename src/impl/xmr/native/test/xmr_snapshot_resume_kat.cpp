@@ -129,6 +129,18 @@
 //                    pair that is done and synced. A part that is missing, cut
 //                    short, damaged or another one, or that cannot be read, is
 //                    named and nothing is loaded.
+//   O  THE NODE AND ITS PARTS -- a start over the files of a build that made no
+//                    parts resumes and makes them before the first save, also when
+//                    the pool holds every row; the save then writes the blocks
+//                    above them, and the next start resumes with both. New blocks
+//                    follow, the next part is made when it is due, and what is on
+//                    the disk is the set of a chain that was walked. A release
+//                    that keeps more rows takes the parts of the old number in,
+//                    makes its own of the new one, and holds what lies in them
+//                    final. A part that cannot be written costs the save nothing;
+//                    one that is lost costs the resume: the start names it and
+//                    goes on from its root. A file no overlay lists goes with the
+//                    next save.
 //
 // No sockets are dialled (the node is configured with no peers and no seeds),
 // no daemon is contacted, and no RandomX is linked: the PoW gate is driven by a
@@ -2880,9 +2892,9 @@ std::vector<std::uint8_t> bound_overlay(const std::vector<std::uint8_t>& image, 
     return out;
 }
 
-// What a start at `path` takes in: the image's chain in `at` and the set under it with its parts. false: `why`.
-bool start_from(const std::string& path, SetProcess& p, std::string& why) {
-    std::vector<std::uint8_t> file, image;
+// The set of the files at `path`, laid on the empty one `set` with its parts, and their image. false: `why`.
+bool set_from(const std::string& path, native::ChainOutputSet& set, std::vector<std::uint8_t>& image, std::string& why) {
+    std::vector<std::uint8_t> file;
     if (!rt::read_snapshot_file(path, file, why) || !rt::decode_snapshot_envelope(file, regtest_genesis_key(), image, why))
         return false;
     const rt::SnapshotOverlay at = rt::snapshot_overlay_of(path, rt::snapshot_image_digest(image));
@@ -2894,7 +2906,13 @@ bool start_from(const std::string& path, SetProcess& p, std::string& why) {
     std::vector<native::ChainOutputSet::ReadyPart> parts(listed.size());
     for (std::size_t i = 0; i < listed.size(); ++i)
         if (!rt::open_output_part(path, listed[i], parts[i], why)) return false;
-    if (!p.set.load_overlay(overlay.data() + 32, overlay.size() - 32, parts, why)) return false;
+    return set.load_overlay(overlay.data() + 32, overlay.size() - 32, parts, why);
+}
+
+// What a start at `path` takes in: the image's chain in `at` and the set under it with its parts. false: `why`.
+bool start_from(const std::string& path, SetProcess& p, std::string& why) {
+    std::vector<std::uint8_t> image;
+    if (!set_from(path, p.set, image, why)) return false;
     p.at.assign(image.begin() + static_cast<std::ptrdiff_t>(genesis_blob().size()), image.end());
     for (std::uint64_t h = 1; h <= p.at.size(); ++h) p.push_row(h);
     p.rows.hold_final(p.set.parts_end_height());
@@ -3121,6 +3139,170 @@ void test_the_parts_at_every_cut() {
     forget(cut);
 }
 
+// ===========================================================================
+// O. THE NODE AND ITS PARTS
+// ===========================================================================
+void test_node_makes_parts() {
+    const std::string path = "snapres_kat_nodeparts.snap";
+    constexpr std::uint64_t kLong = 20;   // four parts and four blocks over them, at kRows rows
+    GenesisChain              src(kLong);
+    std::vector<std::uint8_t> image;
+    std::string               why;
+    if (!src.idx.save_snapshot(image, why)) {
+        kat::checkf(false, "nodeparts: the fixture could not be snapshotted (%s)", why.c_str());
+        return;
+    }
+    const auto cfg = [&](std::size_t rows) {
+        rt::NativeNodeConfig c = node_cfg(path);
+        c.row_retention = rows;
+        return c;
+    };
+    // Blocks more on the fixture's chain, in the fixture and in the node.
+    const auto go_on = [&](rt::NativeNode& node, std::uint64_t blocks) {
+        bool ok = true;
+        for (std::uint64_t i = 0; i < blocks; ++i) {
+            const std::uint64_t h = src.tip_height() + 1;
+            const BlockEntry    e = GenesisChain::block_for(src.tip_id(), h, agc_at(src.idx, h - 1));
+            ok = src.idx.offer_block(nullptr, e, true).outcome == OfferOutcome::Connected
+                 && node.index().offer_block(nullptr, e, true).outcome == OfferOutcome::Connected && ok;
+        }
+        return ok;
+    };
+    // The blocks of each part the files list, in order, when the files hold the set of the fixture's chain; empty: no.
+    const auto parts_on_disk = [&] {
+        std::vector<std::uint64_t> blocks;
+        native::ChainOutputSet     set(0);
+        std::vector<std::uint8_t>  img;
+        if (!set_from(path, set, img, why) || set.set_digest() != src.outs.set_digest()
+            || set.spent_count() != src.outs.spent_count() || part_files(path) != listed_files(path, set))
+            return blocks;
+        for (const PartRef& r : set.parts()) blocks.push_back(r.blocks);
+        return blocks;
+    };
+    using Blocks = std::vector<std::uint64_t>;
+
+    {   // (1) the files of a build that made no parts; every row held for the pool
+        forget(path);
+        const bool laid = write_pair(path, src, image);
+        rt::NativeNodeConfig c = cfg(kRows);
+        c.rows_floor = 0;
+        rt::NativeNode node(c);
+        std::string    start_why;
+        const bool     started = node.start(start_why);
+        const std::vector<std::string> log = node.take_log();
+        const std::size_t made = part_files(path).size();
+        const auto        row  = node.index().oldest_row();
+        kat::checkf(laid && started && log_has(log, "[snapshot] RESUMED") && log_has(log, "ring resolution intact"),
+                    "nodeparts: the files of a build without parts resume (%s)", start_why.c_str());
+        kat::checkf(made == 4 && log_has(log, "[snapshot] 4 parts of 4 final output-set blocks each written"),
+                    "nodeparts: the start makes the parts that are due, before the first save (%llu files)",
+                    (unsigned long long)made);
+        kat::checkf(row && row->height == 0 && node.index().final_height() == kLong + 1 - kRows,
+                    "nodeparts: although the index holds every row for its pool, from height %llu",
+                    (unsigned long long)(row ? row->height : kLong));
+        node.stop();
+        const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+        kat::checkf(st.ok == 1 && st.failed == 0 && parts_on_disk() == Blocks(4, kRows),
+                    "nodeparts: the save after it leaves the same set in four parts and the blocks above them (ok %llu: %s)",
+                    (unsigned long long)st.ok, why.c_str());
+    }
+    {   // (2) the next process: it resumes with the parts, follows the chain, and makes the next part when it is due
+        rt::NativeNode node(cfg(kRows));
+        std::string    start_why;
+        const bool     started = node.start(start_why);
+        const std::vector<std::string> log = node.take_log();
+        kat::checkf(started && log_has(log, "[snapshot] RESUMED") && log_has(log, "4 parts of them on the disk")
+                            && log_has(log, "ring resolution intact") && !log_has(log, "each written beside"),
+                    "nodeparts: the next start resumes with the parts and makes none anew (%s)", start_why.c_str());
+        const std::string stray = rt::output_part_prefix(path) + "1-of-another-chain";
+        const bool        laid  = write_file(stray, genesis_blob());
+        const bool        two   = go_on(node, 2) && node.save_snapshot_now("no part is due") && parts_on_disk() == Blocks(4, kRows);
+        kat::checkf(two && laid && !std::filesystem::exists(stray) && log_has(node.take_log(), "1 files of parts it does not list"),
+                    "nodeparts: a save with no part due lists the ones there are, and what nobody lists goes (%s)", why.c_str());
+        const bool one = go_on(node, 1) && node.save_snapshot_now("one part is due");
+        const std::vector<std::string> said = node.take_log();
+        kat::checkf(one && parts_on_disk() == Blocks(5, kRows) && log_has(said, "[snapshot] 1 part of 4 final"),
+                    "nodeparts: with its last block final the next part is made, and the files are the set of the chain (%s)",
+                    why.c_str());
+        node.stop();
+        const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+        kat::checkf(started && st.ok == 3 && st.failed == 0 && st.off_loop == 0, "nodeparts: every save goes through (ok %llu, "
+                    "failed %llu: %s)", (unsigned long long)st.ok, (unsigned long long)st.failed, st.last_failure.c_str());
+    }
+    {   // (3) a release that keeps twice the rows, over the files of one that kept every row for its pool
+        forget(path);
+        std::vector<std::uint8_t> img;
+        bool laid = src.idx.save_snapshot(img, why) && write_pair(path, src, img);
+        for (const std::size_t rows : {static_cast<std::size_t>(kRows), static_cast<std::size_t>(2 * kRows)}) {
+            rt::NativeNodeConfig c = cfg(rows);
+            c.rows_floor = 0;
+            rt::NativeNode node(c);
+            std::string    start_why;
+            const bool     started = node.start(start_why);
+            if (rows != kRows) {
+                kat::checkf(laid && started && log_has(node.take_log(), "[snapshot] RESUMED"),
+                            "nodeparts: a release that keeps more rows resumes over parts of the old number (%s)", start_why.c_str());
+                kat::checkf(node.index().final_height() == 5 * kRows, "nodeparts: what lies in them stays final for it (%llu)",
+                            (unsigned long long)node.index().final_height());
+                laid = go_on(node, 4 * kRows) && laid;
+            }
+            node.stop();
+        }
+        Blocks want(5, kRows);
+        want.push_back(2 * kRows);
+        kat::checkf(laid && parts_on_disk() == want, "nodeparts: and makes its own of the new number above them (%s)", why.c_str());
+    }
+    {   // (4) a part that cannot be written: the save goes on with every block; then the way is free again
+        std::vector<std::string> own = part_files(path);
+        forget(path);
+        std::vector<std::uint8_t> img;
+        bool laid = !own.empty() && src.idx.save_snapshot(img, why) && write_pair(path, src, img);
+        // the first part of kRows blocks of this chain has the name it had above: nothing can be written under it
+        std::error_code ec;
+        const std::string first = rt::output_part_prefix(path) + "1-";
+        for (const std::string& name : own)
+            if (starts_with(name, first)) std::filesystem::create_directory(name + ".tmp", ec);
+        {
+            rt::NativeNode node(cfg(kRows));
+            std::string    start_why;
+            laid = node.start(start_why) && laid;
+            const std::vector<std::string> log = node.take_log();
+            node.stop();
+            const rt::NativeNode::SnapshotStats st = node.snapshot_stats();
+            native::ChainOutputSet    set(0);
+            std::vector<std::uint8_t> back;
+            const bool whole = set_from(path, set, back, why) && set.parts().empty() && set.set_digest() == src.outs.set_digest();
+            kat::checkf(laid && log_has(log, "a part of final output-set blocks was not written") && st.ok == 1 && whole,
+                        "nodeparts: a part that cannot be written is told and costs the save nothing: its blocks are in the "
+                        "overlay (ok %llu: %s)", (unsigned long long)st.ok, st.last_failure.c_str());
+        }
+        for (const std::string& name : own) std::filesystem::remove(name + ".tmp", ec);
+        rt::NativeNode node(cfg(kRows));
+        std::string    start_why;
+        const bool     started = node.start(start_why);
+        node.stop();
+        const Blocks blocks = parts_on_disk();
+        kat::checkf(started && !blocks.empty() && blocks == Blocks(blocks.size(), kRows),
+                    "nodeparts: once the way is free the next start makes them (%llu parts: %s)", (unsigned long long)blocks.size(),
+                    why.c_str());
+    }
+    {   // (5) a part is gone: the start names it and goes on from its root, as after a torn overlay
+        const std::vector<std::string> own = part_files(path);
+        const bool     lost = !own.empty() && std::remove(own.back().c_str()) == 0;
+        rt::NativeNode node(cfg(kRows));
+        std::string    start_why;
+        const bool     started = node.start(start_why);
+        const std::vector<std::string> log = node.take_log();
+        const rt::NodeStatus st = started ? node.status() : rt::NodeStatus{};
+        kat::checkf(lost && started && log_has(log, ("cannot open the part " + own.back()).c_str()) && log_has(log, "re-walk")
+                            && !log_has(log, "[snapshot] RESUMED") && st.sync.header_frontier == 0 && !st.boot.booted,
+                    "nodeparts: a start that misses a part names it and goes on from its root (frontier %llu, %s)",
+                    (unsigned long long)st.sync.header_frontier, start_why.c_str());
+        node.stop();
+    }
+    forget(path);
+}
+
 int main() {
     test_fixture();
     test_genesis_resume();
@@ -3146,5 +3328,6 @@ int main() {
     test_node_output_set_left_behind();
     test_node_no_memory_for_a_file();
     test_the_parts_at_every_cut();
+    test_node_makes_parts();
     return kat::report("xmr_native_snapshot_resume_kat");
 }
