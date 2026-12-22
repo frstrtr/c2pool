@@ -3503,13 +3503,17 @@ void test_node_makes_parts() {
         if (!bytes.empty()) bytes[bytes.size() / 2] ^= 0x01;
         const bool spoiled = !bytes.empty() && write_file(second, bytes);   // the same file, as the mapping has it
         const bool first   = node.save_snapshot_now("looks at the first part") && node.status().damaged_parts == 0;
-        (void)node.take_log();
+        const std::vector<std::string> sound = node.take_log();
         const bool next    = node.save_snapshot_now("looks at the second");
         const rt::NodeStatus st = node.status();
+        const std::vector<std::string> log = node.take_log();
         kat::checkf(started && spoiled && first && next && st.damaged_parts == 1 && st.rings_resolve
-                            && log_has(node.take_log(), ("[output-set] ALARM: the part " + second + " is cut short or damaged").c_str()),
+                            && log_has(log, ("[output-set] ALARM: the part " + second + " is cut short or damaged").c_str()),
                     "nodeparts: a part damaged while the node runs is found in its turn, and it alone is asked no more (%s)",
                     start_why.c_str());
+        kat::checkf(!log_has(sound, "were asked about once more") && log_has(log, "the transactions held were asked about once more: 0 ")
+                            && node.spent_dropped() == 0,
+                    "nodeparts: then the transactions its pool holds are asked about once more, and not before (%s)", start_why.c_str());
         node.stop();
     }
     forget(path);

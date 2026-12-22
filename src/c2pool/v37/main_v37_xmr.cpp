@@ -2086,6 +2086,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 return cur && cur->tip == nv.best;
             });
         };
+        pb::renew_after_drop(serve_state, nn->spent_dropped());
         const pb::ServePassOut pass = pb::serve_pass(ops, serve_state, din);
         const bool gate_closed = pass.gate_closed;
         if (miners_port.due(jobs.has_template())) {
@@ -2480,9 +2481,10 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             g_web->publish(std::move(w));
         }
 
-        // 7. the cadence: fast while the follower catches up
+        // 7. the cadence: fast while the follower catches up, and at once when the held template must be made anew
         const bool catching_up = chain.catchup_held && chain.catchup_held();
-        std::this_thread::sleep_for(std::chrono::milliseconds(catching_up ? std::min<std::uint32_t>(poll_ms, 200) : poll_ms));
+        pb::pass_wait(catching_up ? std::min<std::uint32_t>(poll_ms, 200) : poll_ms,
+                      [&] { return pb::renew_due(serve_state, nn->spent_dropped()); });
     }
 
     // ---- teardown: the ordered stop (pathb_serve_pass.hpp, ordered_stop) ----

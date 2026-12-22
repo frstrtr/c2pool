@@ -659,6 +659,20 @@ void RelayedTxPool::on_block_connected(const BlockTxEvent& ev) {
     }
 }
 
+std::vector<Hash> RelayedTxPool::drop_spent() {
+    std::lock_guard<std::mutex> lk(mu_);   // then the spent view's own: the order an admission takes
+    std::vector<Hash> gone;
+    if (spent_view_ == nullptr) return gone;
+    for (const auto& [id, e] : by_id_) {
+        const bool spent = std::any_of(e.key_images.begin(), e.key_images.end(),
+                                       [this](const Hash& ki) { return spent_view_->is_spent(ki); });
+        if (spent) gone.push_back(id);
+    }
+    for (const Hash& id : gone) erase_locked(id);
+    stats_.evicted_conflict += gone.size();
+    return gone;
+}
+
 void RelayedTxPool::on_block_disconnected(const BlockTxEvent& ev) {
     note_block_disconnected(ev);
     readmit_disconnected(ev);

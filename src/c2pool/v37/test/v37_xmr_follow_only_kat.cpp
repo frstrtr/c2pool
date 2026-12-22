@@ -37,6 +37,10 @@
 //   hooks     the login hook, the login reply's c2pool object, the stratum
 //             budget from d_at
 //   reorglines  a reorg: one follow line per block of the new branch
+//   freshjobs  (the pool's serve pass) the relayed pool let a transaction go:
+//             the next pass makes a template and jobs without it although
+//             nothing else is due, once; the older job stays known; the wait
+//             between two passes ends for it
 // ---------------------------------------------------------------------------
 #include <algorithm>
 #include <cstdint>
@@ -50,6 +54,7 @@
 
 #include "c2pool/v37/xmr/pathb/pathb_follow_only.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_follow_template.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_serve_pass.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_startup.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_status.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_stratum_hooks.hpp"
@@ -829,6 +834,78 @@ void reorglines() {
           "reorglines: the line names event=reorg and the depth");
 }
 
+// The serve loop's pass (serve_pass) over a node's own template and a job source, with two transactions to choose from.
+void freshjobs() {
+    KatNet net;
+    const pb::EpochTable T = kat_table(net);
+    Harness h(net);
+    const std::size_t a = h.add(T, true);
+    const pb::TemplateTx gone{seq32(0xE1), 2000, 3000000}, stays{seq32(0xE2), 1500, 2000000};
+    h.txs = {gone, stays};
+    pb::PathbJobSource jobs([&](const pb::PathbTemplate& t, const pb::PathbSession& s) { return h[a].make_job(t, s); });
+    std::size_t notified = 0;
+    pb::ServePassState state;
+    pb::ServePassOps ops;
+    ops.reset_clock = [](pb::ServeDue) {};
+    ops.make_template = [&](pb::JobNetwork& n) {
+        n.seed = kat_seed();
+        return h[a].make_template(h.now);
+    };
+    ops.clear = [&] { jobs.clear(); };
+    ops.lane_update = [] {};
+    ops.lane_suspended = [] { return false; };
+    ops.listener_suspended = [] { return false; };
+    ops.view_best = [&] { return h[a].tree().best().id; };
+    ops.has_template = [&] { return jobs.has_template(); };
+    ops.current = [&] { return jobs.current(); };
+    ops.drain = [](bool) {};
+    ops.tick = [&](const pb::Hash32& tip, std::uint64_t at) { return h[a].carried_step(tip, at); };
+    ops.set_template = [&](const pb::PathbTemplate& t, const pb::JobNetwork& n) { return jobs.set_template(t, n); };
+    ops.reissue = [&](const std::shared_ptr<const pb::CarriedSet>& s) { return jobs.reissue(s); };
+    ops.notify = [&] { ++notified; };
+    ops.apply_gate = [] { return false; };
+    // `dropped`: how many transactions the relayed pool let go so far
+    const auto pass = [&](bool tip_moved, std::uint64_t dropped) {
+        pb::ServeDueIn in;
+        in.have_state = true;
+        in.held = jobs.has_template();
+        in.tip_moved = tip_moved;
+        pb::renew_after_drop(state, dropped);
+        return pb::serve_pass(ops, state, in);
+    };
+    // a session's job of the current template
+    const auto give = [&](std::uint32_t extra_nonce) {
+        jobs.bind(extra_nonce, h.session(1, extra_nonce));
+        ::v37::xmr::stratum::TemplateJob out;
+        return jobs.get_job(extra_nonce, out) && !out.blob.empty();
+    };
+    const auto lists = [&](std::uint32_t tid, std::uint32_t extra_nonce, const pb::TemplateTx& x) {
+        const std::optional<pb::IssuedJob> j = jobs.network_job(tid, extra_nonce);
+        return j && std::search(j->block_blob.begin(), j->block_blob.end(), x.hash.begin(), x.hash.end()) != j->block_blob.end();
+    };
+    const pb::ServePassOut p1 = pass(true, 0);
+    const std::uint32_t old_id = jobs.template_id();
+    const bool given = give(1);
+    h.txs = {stays};
+    const pb::ServePassOut p2 = pass(false, 0);
+    check(p1.action == pb::TickAction::SetTemplate && given && lists(old_id, 1, gone) && lists(old_id, 1, stays) &&
+                  p2.due == pb::ServeDue::None && jobs.template_id() == old_id && notified == 1,
+          "freshjobs: the fixture: a job that lists both transactions, and a pass with nothing due keeps it");
+    const pb::ServePassOut p3 = pass(false, 1);
+    const std::uint32_t new_id = jobs.template_id();
+    const bool again = give(2);
+    check(p3.due == pb::ServeDue::Attempt && p3.action == pb::TickAction::SetTemplate && new_id != old_id && notified == 2 && again &&
+                  !lists(new_id, 2, gone) && lists(new_id, 2, stays),
+          "freshjobs: the pool let one go: the next pass gives every session a job without it, though nothing else is due");
+    check(jobs.issued(old_id, 1).has_value(), "freshjobs: a share on the older job still counts");
+    const pb::ServePassOut p4 = pass(false, 1);
+    check(p4.due == pb::ServeDue::None && jobs.template_id() == new_id && notified == 2, "freshjobs: once for each time the pool let go");
+    int asked = 0;
+    pb::pass_wait(400, [&] { return ++asked == 2; });
+    check(asked == 2, "freshjobs: the wait between two passes ends as soon as a fresh template is due (asked " +
+                              std::to_string(asked) + " times)");
+}
+
 int main(int argc, char** argv) {
     std::printf("v37_xmr_follow_only_kat\n");
     const std::string only = argc > 1 ? argv[1] : "";
@@ -846,5 +923,6 @@ int main(int argc, char** argv) {
     run("lines", lines);
     run("hooks", hooks);
     run("reorglines", reorglines);
+    run("freshjobs", freshjobs);
     return finish("v37_xmr_follow_only_kat");
 }

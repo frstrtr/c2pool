@@ -302,6 +302,10 @@ public:
     // Disconnected: re-admit the bodies the index still had, best effort, and
     // never trust them for validity -- they are re-decoded and re-verified.
     void on_block_connected(const BlockTxEvent& ev);
+    // The spent view answers "spent" for key images it called unspent before (a part of the output set was found
+    // damaged, ChainOutputSet::part_is_damaged). It is asked once more for every key image held, and what is spent
+    // goes. Rings need no second look: over wrong members no signature had held. The ids of what went. O(the pool).
+    std::vector<Hash> drop_spent();
     void on_block_disconnected(const BlockTxEvent& ev);
     // on_block_disconnected in its two halves, so a caller can apply the cheap
     // tip bookkeeping synchronously (in chain order) and post the re-admission

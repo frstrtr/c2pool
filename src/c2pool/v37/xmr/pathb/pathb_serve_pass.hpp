@@ -52,11 +52,14 @@
 // ---------------------------------------------------------------------------
 #pragma once
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "c2pool/v37/xmr/pathb/pathb_job_source.hpp"
@@ -66,7 +69,8 @@ namespace c2pool::xmr::pathb {
 
 // Kept across passes.
 struct ServePassState {
-    bool redo = false;                       // the last pass dropped the template it made
+    bool redo = false;                       // the last pass dropped the template it made, or the held one lists what
+                                             // no valid block can carry (renew_after_drop)
     PassTemplate last = PassTemplate::None;  // the outcome of the last pass whose make_template ran (sticky); nothing
                                              // reads it (the drain's gate reads this pass's outcome); kept for mutation
                                              // tests
@@ -75,7 +79,31 @@ struct ServePassState {
     std::uint64_t drops = 0;                 // templates dropped (their tip not the best tip at the tick)
     std::uint64_t voids = 0;                 // lists voided at the tick (drops included)
     std::uint64_t reissues = 0;              // held templates re-issued
+    std::uint64_t dropped_seen = 0;          // renew_after_drop's last count
 };
+
+// The node's relayed pool let transactions go that no valid block can carry (NativeNode::spent_dropped: how many so
+// far). The held template may list one, and so may every job on it.
+inline bool renew_due(const ServePassState& st, std::uint64_t dropped) noexcept { return dropped != st.dropped_seen; }
+
+// Before each pass: when that number moved, this pass makes the template anew, whatever the refresh throttle says, and
+// with it a fresh job for every session. The jobs given out before stay known: a share on one counts as before.
+inline void renew_after_drop(ServePassState& st, std::uint64_t dropped) {
+    if (!renew_due(st, dropped)) return;
+    st.dropped_seen = dropped;
+    st.redo = true;
+}
+
+// The wait between two passes: `ms`, in steps no longer than the loop's own while it catches up, and over at the first
+// step at which `due()` is true.
+template <class Due>
+void pass_wait(std::uint32_t ms, Due due) {
+    while (ms != 0 && !due()) {
+        const std::uint32_t step = std::min<std::uint32_t>(ms, 200);
+        std::this_thread::sleep_for(std::chrono::milliseconds(step));
+        ms -= step;
+    }
+}
 
 struct ServePassOut {
     ServeDue due = ServeDue::None;
