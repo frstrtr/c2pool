@@ -649,10 +649,14 @@ that no share is made on a chain nobody else mines. A pool with the new rules
 ends the wait by itself, without a restart. If the pool stays with the old
 rules, install the next program or the old one again. The line stands in every
 status print until the wait ends. Nothing of it is stored: a restarted node
-looks again. At that position a node may also give no jobs for a few seconds
+looks again. An empty node waits at once, and so does a node whose own chain
+lies more than 96 Monero heights behind that pool's, because it was off for
+long. A node level with the pool gives jobs up to the position of the change.
+At that position a node may also give no jobs
 (`template=comparing with a pool that kept the old rules`) while it counts how
-far the other chain goes; up to 96 Monero heights, it goes on with the new
-rules.
+far the other chain goes, up to a limit of 11 seconds
+(`--pathb-abandon-timeout`); if that chain goes no further than 96 Monero
+heights, or the limit runs out first, it goes on with the new rules.
 
 The follower keeps its Monero rows across a restart in the node's data
 directory: `row_weights`, `row_weights_kept` (the rows within 720 blocks of the tip,
