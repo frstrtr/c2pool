@@ -440,7 +440,12 @@ public:
         out.given_again = [this](std::uint64_t peer, const Hash32& id, std::uint64_t h) {
             std::lock_guard<std::mutex> lk(omtx_);
             const auto it = given_.find(peer);
-            return it != given_.end() && given_since(it->second, id, h);
+            return it != given_.end() && it->second.since(id, h);
+        };
+        out.given_enough = [this](std::uint64_t peer, std::uint64_t h) {
+            std::lock_guard<std::mutex> lk(omtx_);
+            const auto it = given_.find(peer);
+            return it != given_.end() && it->second.enough(h, gap_frames_most(p_));
         };
         out.flood = [this](const std::vector<std::uint8_t>& f, std::optional<std::uint64_t> except) { node_flood(f, except); };
         out.fetch_context = [this](const Hash32& id, std::uint64_t timeout_s) { return fetch_context(id, timeout_s); };
@@ -1430,7 +1435,7 @@ public:
     std::size_t given_size() const {
         std::lock_guard<std::mutex> lk(omtx_);
         std::size_t n = 0;
-        for (const auto& [link, g] : given_) n += g.size();
+        for (const auto& [link, g] : given_) n += g.at.size();
         return n;
     }
     std::size_t given_links() const {
@@ -2751,37 +2756,53 @@ private:
                                 "miners may be among it"));
         }
     }
+    // The FB_RECEIPTS frames that a gap may bring one link in one Monero block: (1 + R_MAX) receipts each, together what
+    // the peer's budget of valid objects (P-15, (1 + R_MAX) / T a second) refills in the time of a block. What goes over
+    // that budget the peer drops at its door, and with it what the pool's newest shares need.
+    static constexpr std::uint64_t gap_frames_most(const LaneParams& p) noexcept { return positions_for_heights(p, 1); }
+    // What one link was given again (gap_locked).
+    struct Given {
+        std::map<Hash32, std::uint64_t> at;  // receipt -> the Monero block it was given at
+        std::uint64_t h = 0, frames = 0;     // the newest such block, and how many times at it
+        bool since(const Hash32& id, std::uint64_t block) const {
+            const auto it = at.find(id);
+            return it != at.end() && it->second >= block;
+        }
+        bool enough(std::uint64_t block, std::uint64_t most) const { return h >= block && frames >= most; }
+    };
     // Under the node lock: a peer's carrier of Monero block `h` shows receipts missing there that this node holds
-    // (NodeEventResult::gap): that peer gets them again (run_effects), each at most once a Monero block. Every way a
-    // receipt is dropped at a peer's door says nothing, so this is where it is seen; the carrier is proven work, so one
-    // frame answers it. Relay policy, never a verdict on the peer. given_ keeps what a link got and at which block, for
-    // receipts that wait here: at each gap those that wait no more leave it, so it is no larger than the pending set is
-    // at that moment; between two gaps it may name some that left. It goes with the link.
-    static bool given_since(const std::map<Hash32, std::uint64_t>& given, const Hash32& id, std::uint64_t h) {
-        const auto it = given.find(id);
-        return it != given.end() && it->second >= h;
-    }
+    // (NodeEventResult::gap): that peer gets them again (run_effects), each at most once a Monero block, and at most
+    // gap_frames_most frames a block, one a carrier: the others wait for the next block. Every way a receipt is dropped at
+    // a peer's door says nothing, so this is where it is seen; the carrier is proven work, so one frame answers it. Relay
+    // policy, never a verdict on the peer. given_ keeps what a link got and at which block, for receipts that wait here: at
+    // each gap those that wait no more leave it, so it is no larger than the pending set is at that moment; between two
+    // gaps it may name some that left. It goes with the link.
     void gap_locked(std::uint64_t peer, const std::vector<Hash32>& gap, std::uint64_t h, Effects& fx) {
         if (gap.empty() || peer == PathbNode::kOwnPeer || !peer_known(peer)) return;
         const PendingSet& pending = node_->pending();
         std::vector<Hash32> ids;
         {
             std::lock_guard<std::mutex> lk(omtx_);
-            std::map<Hash32, std::uint64_t>& given = given_[peer];
-            for (auto it = given.begin(); it != given.end();) {
+            Given& given = given_[peer];
+            for (auto it = given.at.begin(); it != given.at.end();) {
                 if (pending.holds(it->first))
                     ++it;
                 else
-                    it = given.erase(it);
+                    it = given.at.erase(it);
             }
+            // seen by omissions_of already, but for another carrier that this event placed
+            if (given.enough(h, gap_frames_most(p_))) return;
             for (const Hash32& id : gap) {
                 // placed or sealed by this very carrier; given for another one that this event placed
-                if (!pending.holds(id) || given_since(given, id, h)) continue;
-                given[id] = h;
+                if (!pending.holds(id) || given.since(id, h)) continue;
+                given.at[id] = h;
                 ids.push_back(id);
             }
+            if (ids.empty()) return;
+            if (h > given.h) given.frames = 0;
+            given.h = std::max(given.h, h);
+            ++given.frames;
         }
-        if (ids.empty()) return;
         fx.gaps.emplace_back(peer, std::move(ids));
         fx.gap_cap = static_cast<std::size_t>(node_->pending_cap());
     }
@@ -5686,7 +5707,7 @@ private:
     mutable std::mutex omtx_;                          // the omission log
     std::map<std::uint64_t, std::uint64_t> omissions_;  // link id -> receipts omitted (at most the links up)
     std::uint64_t omitted_total_ = 0;
-    std::map<std::uint64_t, std::map<Hash32, std::uint64_t>> given_;  // link id -> receipt given again -> at which block
+    std::map<std::uint64_t, Given> given_;  // link id -> what it was given again
     VerdictCounts verdicts_{};  // [row][verdict]
     mutable std::mutex cmtx_;  // contexts
     std::map<Hash32, CtxWant> ctx_want_;

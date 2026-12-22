@@ -192,9 +192,10 @@ struct PathbNodeIo {
     std::function<bool(const Hash32& id, std::uint64_t timeout_s)> fetch_context;
     // the asks `peer` may take now: the relay's asked record of this node's own asks (unset: no bound)
     std::function<std::size_t(std::uint64_t peer)> ask_room;
-    // the relay's record: `peer` was given this waiting receipt again at Monero block h or at a later one (unset: none
-    // was); read by omissions_of
+    // the relay's record of what `peer` was given again at Monero block h or at a later one: this waiting receipt; as much
+    // as a link gets in one block (unset: nothing was). Read by omissions_of
     std::function<bool(std::uint64_t peer, const Hash32& id, std::uint64_t h)> given_again;
+    std::function<bool(std::uint64_t peer, std::uint64_t h)> given_enough;
     // the Monero view synced: the native index's sync state (unset: synced). Read by the launch order at every template at
     // the first position, and by join_waits_for_monero
     std::function<bool()> monero_synced;
@@ -4437,7 +4438,8 @@ private:
     // list shows a gap too: E3's order takes the oldest bins first, so a list in that order leaves out no receipt of a bin
     // older than its newest one; it counts no omission. Its walk starts at the oldest bin held and ends at that newest bin
     // or with the frame full: some R_MAX steps when the maker holds what this node holds, and one for each receipt given
-    // at this block.
+    // at this block. Once the link got as much as it gets in one block nothing more is looked for till the next one, so
+    // those are bounded too.
     struct Omissions {
         std::uint64_t count = 0;  // the omission log's
         std::vector<Hash32> gap;
@@ -4463,7 +4465,9 @@ private:
             for (std::size_t k = 0; k < c.carried.size(); ++k) newest = std::max(newest, a.store_placements[k].bin);
         const std::set<Hash32> listed(carried.begin(), carried.end());
         const std::uint64_t below = full ? std::min(h_c, newest) : h_c;
-        const std::size_t most = gap ? static_cast<std::size_t>(fc_ids_max(cfg_.p)) : 0;
+        const bool enough = !gap || (io_.given_enough && io_.given_enough(peer, h_c));
+        if (full && enough) return out;
+        const std::size_t most = enough ? 0 : static_cast<std::size_t>(fc_ids_max(cfg_.p));
         const AdmitEnv e = env();
         std::optional<OwnChain> chain;  // the walk from the parent, built at the first receipt that needs it
         std::optional<ClosureWalk> walk;

@@ -372,6 +372,9 @@
 //   gapbehind    a receipt behind a frame's worth of older ones that the peer
 //                does not take: given at the next carrier of the same Monero
 //                block;
+//   gapenough    more receipts missing than the peer's budget of valid
+//                objects refills in a Monero block: a link gets that many in
+//                one block, the next ones from the next block on;
 //   gapsealed    given again to a peer whose chain has closed its bin:
 //                refused at R21, no strike, no ban;
 //   carriedorder E3's carried list byte for byte equal to a full std::sort
@@ -9565,6 +9568,49 @@ void gapbehind() {
                   && h[b.node].pending().size() == frame,
           "gapbehind: a receipt behind seventeen older ones that the peer did not take is given at the next carrier of the same "
           "Monero block, and carried (given " + std::to_string(r1) + ", " + std::to_string(r2) + ", " + std::to_string(r3) + ")");
+}
+
+// gapenough: B holds one receipt of block H more than a link gets in a Monero block, twelve frames of seventeen; A gets none
+// of them (the frames are lost). A mines fourteen carriers of block H + 1: the first twelve bring a frame each, the others
+// nothing. On block H + 2 its next two carriers bring a frame each again.
+void gapenough() {
+    const KatNet net;
+    Harness h(net);
+    FakeWire w;
+    KatRelay a = kat_relay(h, w, table0(net), true);
+    KatRelay b = kat_relay(h, w, table0(net), true);
+    w.connect(0, 1);
+    w.run();
+    const std::uint64_t frame = pb::kRuledLaneParams.r_max + 1;
+    const std::uint64_t most = pb::DIFFICULTY_TARGET_V2 / pb::kRuledLaneParams.carrier_interval_s;  // 12: 204 receipts
+    bool ok = mine_on(h, w, a.node, 1, 1900);
+    const std::optional<pb::PathbJob> j = h.job(b.node, 2, 1901);
+    w.edit = [from = b.node](FakeWire::Msg& m) {
+        if (m.from == from) m.f.clear();
+    };
+    ok = ok && j && mine_on(h, w, a.node, 1, 1902);  // the tip moves on: a share of that job is a receipt
+    for (std::uint64_t k = 0; ok && k < most * frame + 1; ++k)
+        ok = h[b.node].on_own_share(*j, 2000 + static_cast<std::uint32_t>(k), pb::Hash32{}).action == pb::NodeAction::Pending;
+    w.run();
+    ok = ok && h[b.node].pending().size() == most * frame + 1 && h[a.node].pending().size() == 0;
+    const pb::PathbRelayStats& st = b.relay->stats();
+    std::size_t frames = 0;
+    w.edit = receipts_dropped(b.node, a.node, frames);
+    h.tick_monero();
+    for (std::uint32_t k = 0; ok && k < most + 2; ++k) ok = mine_on(h, w, a.node, 1, 2300 + k);
+    const std::uint64_t r1 = st.gap_offered.load();
+    const std::size_t f1 = frames;
+    check(ok && f1 == most && r1 == most * frame,
+          "gapenough: in one Monero block a link is given what the peer's budget of valid objects refills in it, twelve frames "
+          "of seventeen, though more is missing there and more carriers show it (" + std::to_string(f1) + " frames, " +
+                  std::to_string(r1) + " receipts)");
+    h.tick_monero();
+    ok = ok && mine_on(h, w, a.node, 1, 2320) && mine_on(h, w, a.node, 1, 2321);
+    check(ok && frames == most + 2 && st.gap_offered.load() == (most + 2) * frame &&
+                  b.relay->strikes_of(w.id(b.node, a.node)) == 0,
+          "gapenough: on the next Monero block it goes on (" + std::to_string(frames) + " frames, " +
+                  std::to_string(st.gap_offered.load()) + " receipts)");
+    w.edit = nullptr;
 }
 
 // gapsealed: B's frame with the receipt is on its way while A's chain goes on until it has closed the receipt's bin: A
@@ -30891,6 +30937,7 @@ int main(int argc, char** argv) {
                                 {"gapatcap", gapatcap, 0},
                                 {"gapbound", gapbound, 0},
                                 {"gapbehind", gapbehind, 0},
+                                {"gapenough", gapenough, 0},
                                 {"gapsealed", gapsealed, 0},
                                 {"carriedorder", carriedorder, 4},
                                 {"carriedkeys", carriedkeys, 0},
