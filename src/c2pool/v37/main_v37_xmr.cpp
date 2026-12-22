@@ -1090,7 +1090,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             });
     if (so.stopped) {
         std::string w;
-        if (!rows.save(w)) std::printf("follower: row weights save FAILED: %s\n", w.c_str());
+        const bool saved = rows.save(w);  // in place and `w` not empty: the directory could not be synced
+        if (!saved || !w.empty()) std::printf("follower: row weights save%s: %s\n", saved ? "d, but" : " FAILED", w.c_str());
         backend->stop();
         std::printf("c2pool-v37-xmr: stopped\n");
         return 0;

@@ -1813,7 +1813,7 @@ static void test_rows_missing() {
            "missing: the snapshot loads, its base at %llu (%s)", static_cast<unsigned long long>(base), why.c_str());
     const auto line = [](std::uint64_t n, std::uint64_t lo, std::uint64_t hi) {
         return std::to_string(n) + " missing, heights " + std::to_string(lo) + " to " + std::to_string(hi) +
-               ": neither the rows' files nor the resumed snapshot has them; a share that needs one is deferred";
+               ": neither the rows' files nor the resumed snapshot has them; a share or a template that needs one waits";
     };
     const std::string m0 = rows[0]->missing(first), m1 = rows[1]->missing(first), m2 = rows[2]->missing(first);
     checkf(m0 == line(base - early - 1, early + 1, base - 1),

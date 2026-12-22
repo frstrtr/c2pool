@@ -320,9 +320,9 @@ public:
     // What a start that resumed a snapshot has to say when blocks of it have no RowWeights: how many, from which height
     // to which. Empty: each has them. A load gives them to each block from the snapshot's base on; those below the base
     // come from the rows' files alone, and nothing is repaired here.
-    // Looked at: the main-chain blocks the index holds that a share may still read, above `anchor` (the node's own:
-    // nothing was recorded from there down). A parent within k_alt of the tip is served, and its window reads the block
-    // CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW below it.
+    // Looked at: the main-chain blocks the index holds that a share may still read, above `anchor` (the node's own; 0 for
+    // a boot from genesis): nothing is recorded below that block, and the block itself is not looked at. A parent within
+    // k_alt of the tip is served, and its window reads the block CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW below it.
     std::string missing(std::uint64_t anchor) const {
         if (index_ == nullptr) return {};
         std::uint64_t reach = CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW;
@@ -347,7 +347,7 @@ public:
         }
         if (n == 0) return {};
         return std::to_string(n) + " missing, heights " + std::to_string(lowest) + " to " + std::to_string(highest) +
-               ": neither the rows' files nor the resumed snapshot has them; a share that needs one is deferred";
+               ": neither the rows' files nor the resumed snapshot has them; a share or a template that needs one waits";
     }
 
     // A kept alternative block's blob (loaded from `row_weights_kept_blobs`) while its row is kept: the Monero context
