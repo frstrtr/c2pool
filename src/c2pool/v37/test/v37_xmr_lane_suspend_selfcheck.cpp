@@ -26,7 +26,20 @@
 //        is in flight, and no share is handed off after it returns;
 //   LS10 the lane-suspend state machine counts every cause (hold, fork-fuse)
 //        on its own rising edge (FORK-FUSE during a HOLD suspension is
-//        counted) and resumes only when every cause is clear.
+//        counted) and resumes only when every cause is clear;
+//   LS11 the launch order's cause (a job at the first position out, the order
+//        no longer counts) closes a session as a HOLD does, parks a login and
+//        serves it a fresh job when the order counts again;
+//   LS12 that cause with each of the two others: counted on its own edge,
+//        named in the line, the lane resumes when every cause is clear;
+//   LS13 the rule of the cause (launch_jobs): at the first position the jobs
+//        are withdrawn while the order waits and the lane suspends when it
+//        cannot count again; a suspended lane stays so until the order counts,
+//        above the first position until a template is built; never for a node
+//        that gave no job;
+//   LS14 a withdrawn template with the lane open: the session stays, its share
+//        is answered "Stale share" and reaches no sink, a Monero block on the
+//        job goes out, a login parks; the next template serves both.
 // Stub template source + stub verifier (no RandomX). Port 5771 (loopback;
 // falls back to an ephemeral port if taken).
 // Nonzero exit on any failure.
@@ -154,6 +167,38 @@ struct BlockingSink final : strat::IShareSink {
     }
     void submit_network_block(std::uint32_t, std::uint32_t, std::uint32_t) override { ++blocks; }
 };
+// A template source as PathbJobSource::clear() leaves it: no new job, and the issued job still rebuilt, flagged withdrawn.
+struct WithdrawnTemplates final : strat::ITemplateSource {
+    std::atomic<bool> withdrawn{false};
+    std::atomic<std::uint32_t> tid{9};
+    static void fill(std::uint32_t extra_nonce, strat::TemplateJob& out) {
+        out.blob.assign(76, 0); out.blob[0] = 16; out.blob[70] = static_cast<std::uint8_t>(extra_nonce);
+        out.height = 100; out.mainchain_target = 1; out.lane_target = 2; out.monero_major_version = 16;
+    }
+    bool get_job(std::uint32_t extra_nonce, strat::TemplateJob& out) override {
+        if (withdrawn.load()) return false;
+        fill(extra_nonce, out);
+        out.template_id = tid.load();
+        return true;
+    }
+    bool rebuild_blob(std::uint32_t id, std::uint32_t extra_nonce, strat::TemplateJob& out) override {
+        fill(extra_nonce, out);
+        out.template_id = id;
+        out.withdrawn = withdrawn.load();
+        return true;
+    }
+    std::uint32_t max_extra_nonces() const override { return 16; }
+};
+struct AnyVerifier final : strat::IPowVerifier {  // every hash meets every target
+    bool randomx_hash(const std::uint8_t*, std::size_t, std::uint64_t, const std::array<std::uint8_t, strat::HASH_SIZE>&,
+                      std::array<std::uint8_t, strat::HASH_SIZE>& out, bool) override { out.fill(0x01); return true; }
+    bool meets_target(const std::array<std::uint8_t, strat::HASH_SIZE>&, std::uint64_t) const override { return true; }
+};
+struct AtomicSink final : strat::IShareSink {
+    std::atomic<int> shares{0}, blocks{0};
+    void on_accepted_share(const strat::AcceptedShare&) override { ++shares; }
+    void submit_network_block(std::uint32_t, std::uint32_t, std::uint32_t) override { ++blocks; }
+};
 std::string job_id_of(const std::string& line) {
     const std::string k = "\"job_id\":\"";
     const std::size_t p = line.find(k);
@@ -224,7 +269,33 @@ int main() {
     const std::string r5 = read_line(c2, kEventLimitMs);
     check("LS6 the RESUME edge (hold cleared) serves the parked login a fresh job", h4.resume_edge &&
           r5.find("\"job\"") != std::string::npos, r5.substr(0, 60));
+
+    // the same pass with the launch order's cause
+    auto launch_pass = [&](bool over) {
+        const auto e = lane.update(false, false, over);
+        (void)c2pool::v37n::xmr::apply_lane_gate(L, lane.suspended(), [] { return true; });
+        return e;
+    };
+    const auto l1 = launch_pass(true);
+    const std::string r6 = read_line(c2, 3000);
+    // The listener counts the disconnect after the close the session saw: wait for the count (outer limit 30 s, reached
+    // only when it never comes).
+    for (const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+         L.stats().suspend_disconnects < 2 && std::chrono::steady_clock::now() < until;)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    const auto s2 = L.stats();
     ::close(c2);
+    const int c3 = connect_to(L.bound_port());
+    send_line(c3, kLogin);
+    const std::string r7 = read_line(c3, 800);
+    const auto l2 = launch_pass(false);
+    const std::string r8 = read_line(c3, 3000);
+    check("LS11 a launch order that stopped counting closes the session, parks a login, and resumes with a fresh job",
+          l1.suspend_edge && l1.causes == c2pool::v37n::xmr::LaneSuspendState::kLaunchOver && r6 == "<EOF>" &&
+          s2.suspend_edges == 2 && s2.suspend_disconnects == 2 && r7.empty() && l2.resume_edge &&
+          r8.find("\"job\"") != std::string::npos, "read=" + r6 + " edges=" + std::to_string(s2.suspend_edges) +
+          " disconnects=" + std::to_string(s2.suspend_disconnects) + " parked=" + r7.substr(0, 60));
+    ::close(c3);
 
     L.stop();
     check("LS7 no share / block reached the sink during the exercise", sink.shares == 0 && sink.blocks == 0);
@@ -310,6 +381,82 @@ int main() {
               st.n_resume == 2 && st.n_suspend == 2 && S::names(e6.causes) == "hold+fork-fuse",
               "n hold/fork-fuse/resume/suspend=" + std::to_string(st.n_hold) + "/" + std::to_string(st.n_fork_fuse) + "/" +
               std::to_string(st.n_resume) + "/" + std::to_string(st.n_suspend));
+    }
+
+    // ── LS12, LS13: the launch order's cause ───────────────────────────────
+    {
+        using S = c2pool::v37n::xmr::LaneSuspendState;
+        S st;
+        auto e1 = st.update(false, false, true);   // the launch order stopped counting -> suspend
+        auto e2 = st.update(true, false, true);    // HOLD joins
+        auto e3 = st.update(true, false, false);   // the order counts again, the hold still holds the lane
+        auto e4 = st.update(false, false, false);  // the hold clears -> RESUME
+        auto e5 = st.update(false, true, true);    // FORK-FUSE and the launch order together -> one suspend
+        auto e6 = st.update(false, false, true);   // FORK-FUSE clears
+        auto e7 = st.update(false, false, false);  // -> RESUME
+        check("LS12 the launch order's cause with each of the two others: its own edge, its own name, resumed when every cause is clear",
+              e1.suspend_edge && e1.causes == S::kLaunchOver && !e2.suspend_edge && e2.added == S::kHold &&
+              !e3.resume_edge && e3.cleared == S::kLaunchOver && e3.causes == S::kHold && e4.resume_edge && e5.suspend_edge &&
+              e5.added == (S::kForkFuse | S::kLaunchOver) && !e6.resume_edge && e6.causes == S::kLaunchOver && e7.resume_edge &&
+              st.n_launch_over == 2 && st.n_hold == 1 && st.n_fork_fuse == 1 && st.n_suspend == 2 && st.n_resume == 2 &&
+              S::names(e1.causes) == "launch-order-over" && S::names(e2.causes) == "hold+launch-order-over" &&
+              S::names(e5.causes) == "fork-fuse+launch-order-over",
+              "n launch/hold/fork-fuse=" + std::to_string(st.n_launch_over) + "/" + std::to_string(st.n_hold) + "/" +
+              std::to_string(st.n_fork_fuse) + " names=" + S::names(e2.causes) + "," + S::names(e5.causes));
+    }
+    {
+        using c2pool::v37n::xmr::LaunchJobs;
+        using c2pool::v37n::xmr::launch_jobs;
+        constexpr LaunchJobs S = LaunchJobs::Stand, W = LaunchJobs::Withdrawn, O = LaunchJobs::Over;
+        bool first = true, kept = true, above = true, never = true;
+        for (const LaunchJobs was : {S, W, O})
+            for (const bool works : {false, true})
+                for (const bool again : {false, true}) {
+                    first = first && launch_jobs(was, true, false, false, true, works) == O
+                            && launch_jobs(was, true, true, again, true, works) == S;
+                    kept = kept && launch_jobs(was, true, false, true, true, works) == (was == O ? O : W);
+                    for (const bool counts : {false, true}) {
+                        never = never && launch_jobs(was, true, counts, again, false, works) == S;
+                        above = above && launch_jobs(was, false, counts, again, true, works) == (was == O && !works ? O : S);
+                    }
+                }
+        check("LS13 the rule: at the first position on while the order cannot count again and off when it counts; above it kept until "
+              "a template is built; nothing for a node that gave no job", first && above && never);
+        check("LS13 the rule: an order that waits withdraws the jobs and suspends nothing; a suspended lane stays so for it", kept);
+    }
+
+    // ── LS14: a withdrawn template, the lane open ──────────────────────────
+    {
+        WithdrawnTemplates t14; AnyVerifier v14; AtomicSink s14;
+        c2pool::v37n::xmr::o2::StratumListenerOptions o14 = lo; o14.bind_port = 0;
+        c2pool::v37n::xmr::o2::StratumListener L14(t14, v14, s14, o14);
+        if (std::string e = L14.bind(); !e.empty()) { check("LS14 bind", false, e); return 1; }
+        L14.notify_new_template(); L14.start();
+        const int c = connect_to(L14.bound_port());
+        send_line(c, kLogin);
+        const std::string jid = job_id_of(read_line(c, 3000));
+        t14.withdrawn.store(true);
+        send_line(c, std::string(R"({"id":2,"jsonrpc":"2.0","method":"submit","params":{"id":"1","job_id":")") + jid +
+                     R"(","nonce":"01000000","result":")" + std::string(64, '0') + R"("}})");
+        const std::string told = read_line(c, 3000);
+        const int blocks = s14.blocks.load(), shares = s14.shares.load();
+        const int c2 = connect_to(L14.bound_port());
+        send_line(c2, kLogin);
+        const std::string parked = read_line(c2, 800);
+        t14.tid.store(10);
+        t14.withdrawn.store(false);
+        L14.notify_new_template();
+        const std::string again = read_line(c, 3000), first = read_line(c2, 3000);
+        const auto st = L14.stats();
+        check("LS14 a withdrawn template with the lane open: the share is answered \"Stale share\" and reaches no sink, the Monero block on "
+              "the job goes out", !jid.empty() && told.find("Stale share") != std::string::npos && blocks == 1 && shares == 0,
+              "told=" + told.substr(0, 80) + " blocks=" + std::to_string(blocks) + " shares=" + std::to_string(shares));
+        check("LS14 no session closes: the login waits, and the next template serves both", parked.empty() &&
+              again.find("\"job\"") != std::string::npos && first.find("\"job\"") != std::string::npos &&
+              st.suspend_disconnects == 0 && st.suspend_edges == 0 && st.bans == 0,
+              "parked=" + parked.substr(0, 60) + " again=" + again.substr(0, 60) + " first=" + first.substr(0, 60));
+        ::close(c); ::close(c2);
+        L14.stop();
     }
     std::printf("== %s (%d/%d passed) ==\n", fails ? "FAIL" : "OK", n - fails, n);
     return fails ? 1 : 0;

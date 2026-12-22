@@ -147,6 +147,7 @@ double secs_since(std::chrono::steady_clock::time_point t0) {
 // A PathbNode serving a KatNode's chain (its tree, store, AR and bodies).
 std::unique_ptr<pb::PathbNode> server_from(Harness& h, const KatNode& n, std::uint64_t J, std::size_t self) {
     pb::LoadedState st{kat_head(*n.net), n.tree, n.store, n.ar, n.bodies, 0, 0, {}};
+    st.caught_up = true;
     for (const auto& [id, ref] : n.net->book.refs) st.refs[id] = ref;
     st.refs[n.net->author_id] = n.net->author;
     return std::make_unique<pb::PathbNode>(h.config(n.T, true, J), h.io(self), std::move(st), nullptr);
@@ -192,7 +193,17 @@ void loadfail() {
     const pb::LoadResult lr = pb::pathb_load(kv, net.pool_id, net.rules_g, load_inputs(net, kJ));
     check(lr.fault == pb::StoreFault::Poisoned, "loadfail: the poison mark: a load failure");
     const std::size_t j = h.nodes.size();
-    h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(kat_table(net), false, kJ), h.io(j), &kv, pb::PathbNode::LoadFailed{}));
+    pb::PathbNodeIo io = h.io(j);  // with the launch sign's write: when it is asked for, and what the store holds then
+    std::size_t signs = 0;
+    bool adopted_then = false;
+    io.sign_chain = [&] {
+        ++signs;
+        const auto head = kv.data.find(pb::store_keys::phead(0));
+        const std::optional<pb::StoreHead> ph = head == kv.data.end() ? std::nullopt : pb::decode_phead(head->second);
+        adopted_then = kv.data.count(pb::store_keys::poison(0)) == 0 && ph && ph->root_pos > 0;
+        return true;
+    };
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(kat_table(net), false, kJ), std::move(io), &kv, pb::PathbNode::LoadFailed{}));
     KatTransport tr(h, j);
     h[j].set_join_transport(&tr);
     const pb::LaneKv failed = kv.data;
@@ -215,17 +226,34 @@ void loadfail() {
           "loadfail: resting on claims, a placed carrier and a pending receipt are not relayed (actions "
                   + std::to_string(static_cast<int>(r1.action)) + ", "
                   + std::to_string(static_cast<int>(rr.empty() ? pb::NodeAction::None : rr[0].action)) + ")");
-    check(kv.data == failed, "loadfail: nothing written while the store is the failed one (a placement, a pending receipt)");
+    check(kv.data == failed && signs == 0,
+          "loadfail: nothing written while the store is the failed one (a placement, a pending receipt; no launch sign)");
     // a record above L left in the store too: the adoption deletes it with the failed store
     kv.data[pb::store_keys::pcarrier(0, L + 7)] = "stale";
     const pb::HelloCheck hc = h.hello(j, s);
     check(hc.verdict == pb::HelloVerdict::Accept && h[j].joiner().queue().size() == 1,
           "loadfail: the server's HELLO accepted; its tail is a candidate (one pair queued)");
+    bool idle = false;  // a frame received and not judged while the attempt adopts
+    h[j].set_inbound_idle([&idle] { return idle; });
     const pb::JoinStep st = h[j].run_join();
     check(st.report && st.report->end == pb::AttemptEnd::Completed && st.sw.adopted && st.switched && st.batch_written,
           "loadfail: the attempt completes and is adopted; the adoption batch written" +
                   (st.report ? std::string(": ") + rep_desc(*st.report) : std::string()));
+    check(signs == 1 && adopted_then,
+          "loadfail: the launch sign is written once, at the adoption, after its batch (" + std::to_string(signs) + ")");
     if (!st.switched || h[j].joined() == nullptr) return;
+    // the adoption's batch cleared the store's mark that it caught up: it stands again when the drain is done
+    const std::string mark = pb::store_keys::caught(0);
+    const bool owed = kv.data.count(mark) == 0 && h[j].adopt_due() && h[j].caught_up() && !h[j].finish_adopted();
+    const pb::LoadResult cut = pb::pathb_load(kv, net.pool_id, net.rules_g, load_inputs(net, kJ));
+    check(owed && !st.adopt_caught_up && cut.state && !cut.state->caught_up,
+          "loadfail: adopted with a frame in hand: no mark in the store; a stop here: the next start is not caught up");
+    idle = true;
+    const bool ends = h[j].finish_adopted();
+    const pb::LoadResult after = pb::pathb_load(kv, net.pool_id, net.rules_g, load_inputs(net, kJ));
+    check(!ends && !h[j].adopt_due() && kv.data.count(mark) != 0 && after.state && after.state->caught_up
+                  && !h[j].finish_adopted(),
+          "loadfail: the drain done: the mark written once, a later start is caught up; no state ended in memory");
     const pb::JoinedState& js = *h[j].joined();
     check(h[j].tree().best().id == at_pos(a, L) && !h[j].rests_on_claims() && digest_wo_work(h[j].lane_digest()) == digest_wo_work(h[s].lane_digest()),
           "loadfail: the node runs on the adopted state at L (lane digest == the server's, work from its root), no longer resting on claims");
@@ -1193,6 +1221,7 @@ void j2() {
     check(rl.fault == pb::StoreFault::None && rl.state && !rl.state->prefix_headers.empty(),
           "j2: the joined store reloads with its claimed prefix headers (" + std::to_string(rl.state ? rl.state->prefix_headers.size() : 0) + ")");
     if (!rl.state) return;
+    check(rl.state->caught_up, "j2: an adoption with nothing in hand writes the store's mark: caught up after the restart");
     const std::size_t r = h.nodes.size();
     h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(kat_table(net), false, kJ), h.io(r), std::move(*rl.state), nullptr));
     Joining k2 = joining_node(h, net, kJ);
@@ -2407,6 +2436,7 @@ std::unique_ptr<RelayedFull> relayed_full(Harness& h, const KatNode& n, std::siz
     r->node = h.nodes.size();
     r->links.self = r->node;
     pb::LoadedState st{kat_head(*n.net), n.tree, n.store, n.ar, n.bodies, 0, 0, {}};
+    st.caught_up = true;
     for (const auto& [id, ref] : n.net->book.refs) st.refs[id] = ref;
     st.refs[n.net->author_id] = n.net->author;
     h.nodes.push_back(std::make_unique<pb::PathbNode>(h.config(n.T, true, kJ), r->relay->bind_io(h.io(r->node)),
@@ -2610,7 +2640,7 @@ struct MultiServerLinks final : pb::RelayLinks {
     }
 };
 
-// joinedfresh: a fresh store (started empty, not launched: its record K_NCU) whose only servers are two nodes joined at
+// joinedfresh: a fresh store (started empty, not launched: no mark in it) whose only servers are two nodes joined at
 // L = 4,704 and at L + 120: the catch-up from position 0 gets no header (a joined server holds nothing at position 0),
 // the HELLO tip is offered to the joiner, the attempt completes and is adopted: the store at the servers' tip, caught
 // up (no record), building templates.
@@ -2657,8 +2687,8 @@ void joinedfresh() {
     relay.set_drive([&links] { return links.step(); });
     std::string why;
     const bool started = relay.start(why);
-    const std::string ncu = pb::store_keys::ncu(0);
-    const bool fresh = h[r].tree().best().pos == 0 && !h[r].caught_up() && kv.data.count(ncu) != 0;
+    const std::string mark = pb::store_keys::caught(0);
+    const bool fresh = h[r].tree().best().pos == 0 && !h[r].caught_up() && kv.data.count(mark) == 0;
     const pb::TemplateStatus s0 = h[r].make_template(h.now).status;
     links.connect_all();
     links.run();
@@ -2680,12 +2710,13 @@ void joinedfresh() {
                 (unsigned long long)offers, (unsigned long long)relay.stats().join_attempts.load(),
                 h[r].caught_up() ? 1 : 0, static_cast<int>(s0), static_cast<int>(s1));
     std::printf("  joinedfresh: the last attempt: %s\n", last.c_str());
-    check(ahead && started && fresh && s0 == pb::TemplateStatus::NoPathbPeer && hellos,
-          "joinedfresh: setup (two joined servers at L + 120; a fresh store at position 0, its record K_NCU)" +
+    check(ahead && started && fresh && s0 == pb::TemplateStatus::WaitingForChain && hellos,
+          "joinedfresh: setup (two joined servers at L + 120; a fresh store at position 0, no mark in it)" +
                   (why.empty() ? "" : "; " + why));
-    check(offers >= 1 && h[r].tree().best().id == tip && h[r].caught_up() && kv.data.count(ncu) == 0
+    check(offers >= 1 && h[r].tree().best().id == tip && h[r].caught_up() && kv.data.count(mark) != 0
                   && h[r].joined() != nullptr && relay.stats().bans.load() == 0 && relay.stats().strikes.load() == 0
                   && s1 != pb::TemplateStatus::NoPathbPeer && s1 != pb::TemplateStatus::CatchingUp
+                  && s1 != pb::TemplateStatus::WaitingForChain
                   && s1 != pb::TemplateStatus::RestsOnClaims,
           "joinedfresh: the fresh store whose only servers are joined nodes joins at their tip and is caught up "
           "(offers " + std::to_string(offers) + ")");
@@ -2746,7 +2777,7 @@ void joinedlag() {
     relay.set_drive([&links] { return links.step(); });
     std::string why;
     const bool started = relay.start(why);
-    const std::string ncu = pb::store_keys::ncu(0);
+    const std::string mark = pb::store_keys::caught(0);
     const std::uint64_t p53 = h[r].config().abandon_timeout_s;
     const auto phase = [&](int secs) {
         LagPhase ph;
@@ -2761,7 +2792,7 @@ void joinedlag() {
         ph.attempts = relay.stats().join_attempts.load();
         ph.pos = h[r].tree().best().pos;
         ph.caught = h[r].caught_up();
-        ph.ncu = kv.data.count(ncu) != 0;
+        ph.ncu = kv.data.count(mark) == 0;
         ph.at_tip = h[r].tree().best().id == a.store.best_tip();
         return ph;
     };
@@ -3182,12 +3213,15 @@ struct NjViiReads {
     void read(Harness& h, std::size_t n) {
         pb::PathbNode& x = h[n];
         const pb::TemplateStatus s = x.make_template(h.now).status;
-        if (s != pb::TemplateStatus::CatchingUp && s != pb::TemplateStatus::NoPathbPeer) {
+        // at the first position no template is built whatever the gate says: the gate's own state
+        const bool attempts = x.at_first_position() ? x.has_pathb_peer() && !x.gate_held()
+                                                    : s != pb::TemplateStatus::CatchingUp && s != pb::TemplateStatus::NoPathbPeer;
+        if (attempts) {
             ++open;
             return;
         }
         ++held;
-        if (x.drain_done() && !x.first_round_open() && !x.delivering() && !x.kept_due() && !x.adopt_due()) ++alone;
+        if (x.nothing_in_hand() && !x.first_round_open() && !x.delivering() && !x.kept_due() && !x.adopt_due()) ++alone;
     }
     bool held_alone(int at_least) const { return open == 0 && alone == held && held >= at_least; }
     bool all_open(int at_least) const { return held == 0 && open >= at_least; }
@@ -3332,7 +3366,7 @@ void viiwaitg1() {
 // viialarm (RC 11.6 item 5): joinedfresh's setup; the attempt's server answers fetch A with its S_parent changed (one
 // bit, re-encoded): AttemptEnd::Alarm, the server excluded with all its pairs (P-52). Read inside the attempt after its
 // first frame. Two servers: the other server's pair stays; between attempts the gate is open by its hand-over claim,
-// K_NCU set. One server (join_min_peers 1): no pair is left; K_NCU's end is evaluated at the exclusion; the gate opens.
+// K_NCU set. One server (join_min_peers 1): no pair is left; K_NCU's end stays due at the first position; the gate holds.
 struct ViiAlarm {
     bool setup = false, edited = false, alarm = false, excluded = false, ncu = false, open_after = false;
     std::size_t pairs = 0, pairs_after = 0;
@@ -3382,8 +3416,7 @@ ViiAlarm vii_alarm(bool two) {
             f.links.run();
         }
     o.ncu = !n.caught_up();
-    const pb::TemplateStatus s = n.make_template(f.h.now).status;
-    o.open_after = s != pb::TemplateStatus::CatchingUp && s != pb::TemplateStatus::NoPathbPeer;
+    o.open_after = n.has_pathb_peer() && !n.gate_held();
     o.setup = o.edited && o.alarm;
     return o;
 }
@@ -3406,8 +3439,8 @@ void viialarm() {
                 one.ncu ? 1 : 0, one.open_after ? 1 : 0);
     check(one.setup && one.pairs == 1, "viialarm: setup (one server; Alarm)");
     check(one.in.held_alone(1), "viialarm: held by (vii) alone, one server (" + one.in.str() + ")");
-    check(one.excluded && one.pairs_after == 0 && !one.ncu && one.open_after,
-          "viialarm: one server: excluded, no pair left; K_NCU's end evaluated at the exclusion; the gate open");
+    check(one.excluded && one.pairs_after == 0 && one.ncu && !one.open_after,
+          "viialarm: one server: excluded, no pair left; at the first position the store is not caught up; the gate held");
 }
 
 }  // namespace

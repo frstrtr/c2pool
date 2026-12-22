@@ -51,7 +51,9 @@
 //       two carriers' contexts climb to C's index (P-07), every block judged
 //       and fed into C's follower; the receipt's climbs P-06 only; a
 //       malformed FB_CTX (its length field over the cap, the frame shorter)
-//       is struck, not dropped as over the cap
+//       is struck, not dropped as over the cap. The job is C's because C holds
+//       the launch order: at the first position only such a node has one (B,
+//       without the order, has none)
 //   N9  the classes of context wants: a peer fills the carrier class with
 //       carriers whose P_r the node does not hold (the fifth held at P-06),
 //       the receipt class is full; a join attempt's want is still taken at
@@ -107,11 +109,11 @@ struct TNode {
     std::atomic<u64> anchor_cap{600051};        // P-13 at a judged block's newest known ancestor (the model index)
     std::atomic<u64> view_cap{600051};          // P-13 at the node's view
 
-    TNode(Rig& rig, std::string name, pb::PathbRelayOptions o) {
+    TNode(Rig& rig, std::string name, pb::PathbRelayOptions o, bool launch = false) {
         kept = std::make_unique<pb::PathbFollowerRows>(
                 (std::filesystem::temp_directory_path() / ("ctxkat_" + name + "_" + std::to_string(::getpid())) / "row_weights")
                         .string());
-        n = rig.make(std::move(name), std::move(o));
+        n = rig.make(std::move(name), std::move(o), launch);
         pb::PathbCtxSource s;
         // the index first, then the kept blobs of before a restart (the daemon's composition)
         s.block_blob = pb::served_ctx_blob(
@@ -199,7 +201,8 @@ int main() {
     A.idx.alt(X); A.idx.alt(W);   // A mined on X and W: its native node holds both bodies
 
     // ── C: a native index that holds G/H1/H2 + X ────────────────────────────
-    TNode Cn(rig, "C", opts(true, {portA, portB}));
+    // C holds the launch order: at the first position only a node whose order counts builds a job (N8 takes one)
+    TNode Cn(rig, "C", opts(true, {portA, portB}), /*launch=*/true);
     Cn.idx.main(G); Cn.idx.main(H1); Cn.idx.main(H2); Cn.idx.alt(X);   // W: never seen by C's native node
     C(Cn.n->start(why), "C starts, dials A and B " + why);
     C(wait_until([&] { return Cn.n->r().ready_peers().size() == 2; }, 15000ms), "C in the mesh");
@@ -450,8 +453,13 @@ int main() {
         C(pid != 0 && wait_until([&] { return Cn.n->r().ready_peers().size() == 3; }, 5000ms),
           "N8 a raw peer of C's pool is up at C");
         const pb::PathbNodeConfig cfg = rig.h.config(pk::kat_table(rig.net), false);
+        // at the first position only a launch order that counts gives a job: C holds one, B none
+        const pb::LaunchReason c_order = Cn.n->r().with_node([](pb::PathbNode& n) { return n.launch_reason(); });
         std::optional<pb::PathbJob> j = rig.job(*Cn.n, 0);
-        C(j.has_value(), "N8 a job of C's on its best tip");
+        C(j.has_value() && Cn.n->best_pos() == 0 && c_order == pb::LaunchReason::Counts,
+          "N8 a job of C's on its best tip, the first position, where C's launch order counts");
+        C(!rig.job(*B.n, 0).has_value() && B.n->best_pos() == 0,
+          "N8 B, at the first position without a launch order, has no job: it waits for the pool's chain");
         if (!j) j = pb::PathbJob{};
         auto branch = [&](u32 en, std::size_t ntx, u8 salt) {
             std::vector<bytes32> ids;

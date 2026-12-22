@@ -123,6 +123,7 @@
 
 #include "c2pool/v37/xmr/pathb/pathb_ask_meter.hpp"  // page_want
 #include "c2pool/v37/xmr/pathb/pathb_join_link.hpp"
+#include "c2pool/v37/xmr/pathb/pathb_launch.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_template_select.hpp"
 #include "c2pool/v37/xmr/pathb/pathb_timers.hpp"
 
@@ -162,7 +163,7 @@ struct PathbNodeConfig {
     std::uint16_t give_author_bp = kDonationBp;
     std::uint16_t owner_fee_bp = 0;         // node-owner fee B (p)
     std::optional<XmrKeyRef> owner;         // present iff owner_fee_bp > 0
-    bool launch = false;                    // --pathb-launch
+    bool launch = false;                    // --pathb-launch: the owner's order (for launch_order, launch_sign_needed)
     bool penalty_fill = false;              // --pathb-penalty-fill
     bool vote_no = false;                   // --vote no
     std::uint32_t record_chain = 0;         // the store's record chain id
@@ -188,6 +189,14 @@ struct PathbNodeIo {
     std::function<bool(const Hash32& id, std::uint64_t timeout_s)> fetch_context;
     // the asks `peer` may take now: the relay's asked record of this node's own asks (unset: no bound)
     std::function<std::size_t(std::uint64_t peer)> ask_room;
+    // the launch order's inputs (read at every template at the first position): the Monero view synced (unset: synced);
+    // what the node's own directory says of a chain it held before (unset: nothing)
+    std::function<bool()> monero_synced;
+    std::function<LaunchSign()> launch_sign;
+    // writes into the node's own directory that it holds a chain of this pool (the launch sign), durable when it returns
+    // true: called when the store holds a carrier above the first position, before a frame of that chain leaves the
+    // node, until it returned true once in the session; false: refused (sign_refused, sign_owed). Unset: no sign is kept
+    std::function<bool()> sign_chain;
 };
 
 // RandomX through a hash function `hash(bytes, seed, pow, why)`: true with the hash in `pow`, or false with `why`
@@ -271,8 +280,8 @@ struct JoinStep {
     bool batch_written = false;  // the adoption batch committed into an empty store
     std::uint64_t reasked = 0;   // E-72: claimed leaves asked again at a carrier of the heavier chain
     bool reask_joiner = false;   // E-72: a re-asked leaf differed: the joiner path
-    bool caught_up = false;      // a completed attempt that rule (4) did not take ended the store's K_NCU
-    bool adopt_caught_up = false;  // the adoption ended the store's K_NCU (its drain done)
+    bool caught_up = false;      // a completed attempt that rule (4) did not take: caught up (the store got K_CAUGHT)
+    bool adopt_caught_up = false;  // the adoption, its drain done: caught up (the store got K_CAUGHT)
 };
 
 // The join worker's half of a step (PathbNode::attempt_join): the E-72
@@ -299,7 +308,7 @@ struct PathbArrival {
 
 enum class TemplateStatus : std::uint8_t {
     Ok,
-    NoPathbPeer,  // an empty store with no Path B peer and no --pathb-launch; a store not caught up with no Path B peer
+    NoPathbPeer,  // a store not caught up above the first position, with no Path B peer
     CatchingUp,   // a store not caught up: its first catch-up round in flight, or verified heavier headers being fetched
     Poisoned,     // the store failed a write: no template until the joiner path at the next start
     RestsOnClaims,  // no adopted state (a load failure), or the adopted state still replayed to its L
@@ -307,6 +316,8 @@ enum class TemplateStatus : std::uint8_t {
     ForkFuse,     // hf >= 17 (O-01)
     Defer,        // a Monero input, a weight input or a bucket is missing (fetch)
     NoTemplate,   // no selection fits (keep the previous template; a status alarm)
+    WaitingForChain,  // the first position and no launch order that counts: the pool's chain is another node's to begin
+    SignRefused,      // the launch sign was not written (sign_refused): nothing more is built or sent, the program ends
 };
 
 // One carried list (E3) at `tip` for a carrier of Monero height h_c: the first R_MAX eligible pending receipts in the
@@ -339,6 +350,7 @@ struct PathbTemplate {
     std::vector<TemplateTx> txs;
     TipWindow window;
     Hash32 fetch{};                // Defer: what to fetch
+    LaunchReason launch = LaunchReason::Counts;  // WaitingForChain: why the launch order does not count
     std::shared_ptr<const CarriedSet> carried;  // the list its jobs carry (the serve pass's tick at tip); none: no job
 };
 
@@ -496,8 +508,7 @@ private:
           timers_(cfg.abandon_timeout_s),
           window_(cfg.bucket_policy),
           budget_(cfg.bucket_policy),
-          kv_(kv),
-          started_empty_(true) {
+          kv_(kv) {
         point_own();
         head_ = head_of(cfg);
         if (kv_ != nullptr && write_genesis) {
@@ -506,11 +517,10 @@ private:
             const bool cleared = clear_store_batch(*kv_, cfg_.record_chain, b);
             const LaneBatch g = genesis_batch(cfg_.record_chain, head_, *tree_, *store_);
             b.ops.insert(b.ops.end(), g.ops.begin(), g.ops.end());
-            // a store that starts empty and is not launched here has not caught up (K_NCU, cleared when it does)
-            if (!cfg_.launch) b.put(store_keys::ncu(cfg_.record_chain), encode_ncu());
             if (!cleared || !commit_lane_batch(*kv_, b)) poison(tree_->genesis().id);
-            not_caught_up_ = !cfg_.launch;
-            first_round_ = not_caught_up_;
+            // a store that starts empty has not caught up: it holds no K_CAUGHT, with --pathb-launch or without it
+            not_caught_up_ = true;
+            first_round_ = true;
         }
         init_join();
     }
@@ -530,8 +540,7 @@ public:
           timers_(cfg.abandon_timeout_s),
           window_(cfg.bucket_policy),
           budget_(cfg.bucket_policy),
-          kv_(kv),
-          started_empty_(false) {
+          kv_(kv) {
         point_own();
         head_ = loaded.head;
         *refs_ = std::move(loaded.refs);
@@ -543,9 +552,11 @@ public:
             resumed_.set_x1(loaded.bound_lo - 1);
             claims_ = &resumed_;
         }
-        not_caught_up_ = loaded.not_caught_up && !cfg_.launch;  // K_NCU: still not caught up after the restart
+        // no K_CAUGHT in the store: not caught up after the restart either; never caught up at the first position
+        not_caught_up_ = !loaded.caught_up || at_first_position();
         first_round_ = not_caught_up_;
         init_join();
+        sign_chain();  // a store with a chain: the sign before anything else of this start
     }
 
     PathbNode(const PathbNode&) = delete;
@@ -594,6 +605,13 @@ public:
         return h > f1 ? h - f1 : 0;
     }
     bool poisoned() const noexcept { return poisoned_; }
+    // The store holds a carrier above the first position and the launch sign could not say so (PathbNodeIo::sign_chain)
+    // while a launch order can count on this node (launch_sign_needed).
+    // The store is good and is not marked; the node judges, builds, serves and floods nothing more, and its caller ends
+    // the program: the next start loads the same store and writes the sign first.
+    bool sign_refused() const noexcept { return sign_refused_; }
+    // The same on a node where no launch order can count: it goes on, and the write is tried again (sign_chain).
+    bool sign_owed() const noexcept { return sign_owed_; }
     std::uint64_t verify_calls() const noexcept { return verify_calls_; }
     // The switches by the journal: their count, the re-pend and lost counts of the last one, and the totals; of the
     // re-pended receipts, those later carried on the best chain, those whose bin sealed while they were pending and
@@ -845,7 +863,7 @@ public:
     // attempt: the queued pair's attempt runs (false: the re-ask only; P-40 not met).
     JoinAttempted attempt_join(bool attempt = true) {
         JoinAttempted out;
-        if (poisoned_) return out;
+        if (stopped()) return out;
         std::vector<std::shared_ptr<PathbJoinLink>> held;  // kept alive to the end of this call
         for (const auto& [peer, l] : links_) held.push_back(l);
         attempting_ = true;
@@ -860,7 +878,7 @@ public:
     }
     JoinStep apply_join(JoinAttempted&& t) {
         JoinStep out;
-        if (poisoned_) {
+        if (stopped()) {
             joiner_->drop_running();  // not applied: its pair is no longer open
             return out;
         }
@@ -884,7 +902,7 @@ public:
             watch_own_carriers();
         }
         // a completed attempt whose candidate rule (4) did not take: the node keeps its own chain, and a store not
-        // caught up (K_NCU) is caught up (the record leaves the store) once its drain is done (E-193; else the
+        // caught up (K_NCU) is caught up (the store gets K_CAUGHT) once its drain is done (E-193; else the
         // caller's finish_kept)
         if (out.report && out.report->end == AttemptEnd::Completed && !out.sw.adopted && !out.sw.replaced
             && not_caught_up_) {
@@ -897,6 +915,8 @@ public:
     JoinStep run_join() { return apply_join(attempt_join()); }
 
     // ---- HELLO (E10) ----
+    // After a refused launch sign it names the tree's root, not the chain that this node does not send: a name that
+    // nobody serves holds back the launch order of the peers.
     PathbHello our_hello(std::uint64_t node_nonce, std::uint16_t listen_port) const {
         PathbHello h;
         h.network = static_cast<std::uint8_t>(cfg_.identity.network);
@@ -904,7 +924,7 @@ public:
         h.pool_id = cfg_.identity.pool_id;
         h.node_nonce = node_nonce;
         h.listen_port = listen_port;
-        const CarrierNode& b = tree_->best();
+        const CarrierNode& b = sign_refused_ ? tree_->genesis() : tree_->best();
         const LaneView v = store_->view_at(b.id);
         // the rules list of the node's epoch_cur (the compiled table's; epoch 0: the network's list)
         PathbLaneRules rules = epoch0_lane_rules(cfg_.identity.network);
@@ -977,7 +997,7 @@ public:
     // True: the pair was queued. `root_evidence`: a root-evidence pair (a pruned full node; its attempt checks E-78's
     // condition at a fork at or above its root and below its base); a marked offer marks the pair if queued.
     bool offer_empty_store_tip(std::uint64_t peer, bool root_evidence = false) {
-        if (poisoned_ || load_failed_ || joined_ != nullptr) return false;
+        if (stopped() || load_failed_ || joined_ != nullptr) return false;
         const auto it = peers_.find(peer);
         if (it == peers_.end()) return false;
         const HelloTail& t = it->second;
@@ -1009,33 +1029,39 @@ public:
         const std::optional<AttemptQueue::Pair>& r = open_attempt();
         return r && peers_.count(r->server) == 0;
     }
-    // Caught up (node policy; K_NCU): a store that started empty and was not launched here is not caught up until
-    // every catch-up the caller started from a HELLO ended (its tip held, or its reply's own decision), a join adopts,
-    // or a join attempt completes and rule (4) keeps the node's chain; each also waits until the node holds no frame
-    // it received and has not judged, and no parked frame whose parent it holds (E-193: drain_done).
+    // The best tip is the first position: the node holds no chain of this pool yet.
+    bool at_first_position() const { return tree_->best().pos == 0; }
+    // Caught up (node policy; the state's end is K_NCU's end in these comments, its record K_CAUGHT): a store without
+    // K_CAUGHT is not caught up until the node's own carrier extends the first position, every catch-up the caller
+    // started from a HELLO ended (its tip held, or its reply's own decision), a join adopts, or a join attempt
+    // completes and rule (4) keeps the node's chain; each but the first also waits until the best tip is above the
+    // first position and the node holds no frame it received and has not judged, and no parked frame whose parent it
+    // holds (E-193: drain_done).
     bool caught_up() const noexcept { return !not_caught_up_; }
     // The first catch-up round after the start is in flight (the template gate's first clause).
     bool first_round_open() const noexcept { return first_round_open_; }
-    // The caller's catch-ups ended: the record leaves the store (one batch).
+    // The caller's catch-ups ended, or an adoption's drain is done: the store gets K_CAUGHT (one batch). Nothing at the
+    // first position.
     void note_caught_up() {
-        if (!not_caught_up_) return;
-        not_caught_up_ = false;
-        first_round_ = first_round_open_ = false;
-        ncu_due_ = NcuDue::None;
-        reset_delivery();
+        if (at_first_position() || (!not_caught_up_ && ncu_due_ == NcuDue::None)) return;
+        end_not_caught_up();
         if (kv_ == nullptr || poisoned_) return;
         LaneBatch b;
-        b.del(store_keys::ncu(cfg_.record_chain));
+        put_caught_up(b);
         if (!commit_lane_batch(*kv_, b)) poison(tree_->best().id);
     }
-    // E-193's second half: the node holds no frame it received and has not judged (the caller's inbound frames, the
-    // released carriers not run yet, a RandomX failure's re-run) and no parked frame whose parent it holds.
-    bool drain_done() const {
+    // The node holds no frame it received and has not judged (the caller's inbound frames, the released carriers not
+    // run yet, a RandomX failure's re-run) and no parked frame whose parent it holds.
+    bool nothing_in_hand() const {
         if (!release_q_.empty() || !rx_failed_.empty()) return false;
         for (const auto& [parent, peers] : deferred_.waiting_parents())
             if (const CarrierNode* pn = tree_->find(parent); pn != nullptr && pn->verified) return false;
         return !inbound_idle_ || inbound_idle_();
     }
+    // E-193's second half: nothing in hand, and the best tip above the first position. A due end of a catch-up at the
+    // first position stays due: the caller tries it again after each judged frame, so that the first carrier of the
+    // pool's chain a waiting node receives ends it.
+    bool drain_done() const { return !at_first_position() && nothing_in_hand(); }
     // The caller's inbound frames: true when it holds none it received and has not given to the node (unset: none).
     void set_inbound_idle(std::function<bool()> f) { inbound_idle_ = std::move(f); }
     // The caller's catch-ups: one not ended toward a tip this node does not hold (the template gate's claim case).
@@ -1045,24 +1071,26 @@ public:
     void set_join_delivered(std::function<bool(std::uint64_t)> f) { join_delivered_ = std::move(f); }
     // The template gate's final state (the KATs).
     bool gate_held() const { return gate_holds(); }
-    // A completed join attempt that rule (4) did not take, or an adoption, at a store not caught up: K_NCU ends when
-    // the drain is done (finish_kept, finish_adopted).
+    // A completed join attempt that rule (4) did not take at a store not caught up, or an adoption (its batch cleared
+    // the store): the store gets K_CAUGHT when the drain is done (finish_kept, finish_adopted).
     bool kept_due() const noexcept { return ncu_due_ == NcuDue::Kept && not_caught_up_; }
-    bool adopt_due() const noexcept { return ncu_due_ == NcuDue::Adopted && not_caught_up_; }
+    bool adopt_due() const noexcept { return ncu_due_ == NcuDue::Adopted; }
     bool finish_kept() {
         if (!kept_due() || !drain_done()) return false;
         note_caught_up();
         return true;
     }
+    // True: a store not caught up is caught up now. A node caught up before its adoption only gets its mark again.
     bool finish_adopted() {
         if (!adopt_due() || !drain_done()) return false;
+        const bool ends = not_caught_up_;
         note_caught_up();
-        return true;
+        return ends;
     }
     // Not caught up, templates built: the gate open (gate_holds) with a HELLO tail's tip not held here (the caller logs
-    // it).
+    // it). Not at the first position: there a tip not held builds no template.
     bool unverified_claims() const {
-        if (!gate_applies() || gate_holds()) return false;
+        if (at_first_position() || !gate_applies() || gate_holds()) return false;
         for (const auto& [peer, t] : peers_)
             if (!holds_tip(t.best_tip)) return true;
         return false;
@@ -1076,7 +1104,7 @@ public:
 
     // A frame this node parked, by its digest, taken out of the deferred store to be run again; nullopt: not held.
     std::optional<ParkedFrame> take_parked(const Hash32& digest) {
-        if (poisoned_) return std::nullopt;
+        if (stopped()) return std::nullopt;
         return deferred_.take(*tree_, digest);
     }
     // The relay's re-run gate (node-local; no verdict reads it): the Monero input a DEFER names is held now:
@@ -1129,7 +1157,7 @@ public:
     // for a later pass. Bound: at most P-47 asks per P-53 per node (the waiting keys; about 105 per second at the
     // defaults), each a one-id FC_GETCARRIER to one peer.
     void reask_parents(const std::function<std::size_t(std::uint64_t peer)>& room = nullptr) {
-        if (poisoned_ || deferred_.waiting_keys() == 0 || headers_first_live()) return;
+        if (stopped() || deferred_.waiting_keys() == 0 || headers_first_live()) return;
         const std::set<Hash32> parked = deferred_.ids();
         std::set<Hash32> missing;
         for (const auto& [parent, senders] : deferred_.waiting_parents()) {
@@ -1222,7 +1250,7 @@ public:
     std::vector<Hash32> take_repended() { return std::exchange(repended_out_, {}); }
     std::vector<ParkedFrame> take_rewalk_frames() {
         std::vector<ParkedFrame> out;
-        if (poisoned_) return out;
+        if (stopped()) return out;
         for (const Hash32& d : deferred_.take_rewalks())
             if (std::optional<ParkedFrame> f = deferred_.take(*tree_, d)) out.push_back(std::move(*f));
         return out;
@@ -1230,7 +1258,7 @@ public:
     // FC_CARRIER from `peer` in reply to this node's FC_GETCARRIER (want_bodies 1) for a walked carrier: its carried
     // bodies as that peer's body set of the carrier (its references learned). False: the frame does not decode.
     bool on_body_set(std::uint64_t peer, std::span<const std::uint8_t> frame) {
-        if (poisoned_ || !check_fc_carrier(frame, cfg_.identity.chain_id, cfg_.buffers).ok()) return false;
+        if (stopped() || !check_fc_carrier(frame, cfg_.identity.chain_id, cfg_.buffers).ok()) return false;
         CarrierBodyV3 c;
         if (decode_carrier_body_v3(frame.data() + kFrameHeaderBytes, frame.size() - kFrameHeaderBytes,
                                    CarrierLimits{cfg_.buffers.receipt, cfg_.p.r_max}, c)
@@ -1258,8 +1286,8 @@ public:
     };
     WalkBind bind_walked_branch(const std::vector<Hash32>& ids) {
         WalkBind out;
-        if (poisoned_) return out;
-        for (bool progress = true; progress && !poisoned_ && !out.rx_failed;) {
+        if (stopped()) return out;
+        for (bool progress = true; progress && !stopped() && !out.rx_failed;) {
             progress = false;
             out.need_bodies.clear();
             for (const Hash32& id : ids) {
@@ -1408,7 +1436,7 @@ public:
         t.relayed = relayed;
         t.arrival = arrival;
         t.generation = generation_;
-        if (poisoned_) return t;  // the latch: nothing judged after the poison
+        if (stopped()) return t;  // the latch: nothing judged after the poison, or after a sign refused
         t.frame.assign(frame.begin(), frame.end());
         const FrameDecode fh = check_fc_carrier(frame, cfg_.identity.chain_id, cfg_.buffers);
         if (!fh.ok()) {
@@ -1432,7 +1460,7 @@ public:
             test_fail_next_complete_.reset();
             throw RandomxNotKeyed("RandomX computed no hash: the seed is not keyed (test_fail_next_complete)", seed);
         }
-        if (poisoned_) return node_internal();
+        if (stopped()) return node_internal();
         note_body_arrival(t);
         if (t.generation != generation_ && admitted(t.admit))
             t.admit = admit_frame_from(env(), t.peer, t.frame, CarrierRole::Frame);
@@ -1462,7 +1490,7 @@ public:
     // ---- FB_RECEIPTS (E8) ----
     std::vector<NodeEventResult> on_receipts(std::uint64_t peer, std::span<const std::uint8_t> frame) {
         std::vector<NodeEventResult> out;
-        if (poisoned_) {
+        if (stopped()) {
             out.push_back(node_internal());
             return out;
         }
@@ -1497,15 +1525,39 @@ public:
         return s;
     }
 
+    // ---- the launch order ----
+    // Does the owner's launch order count at this moment (launch_order), or why not. Everything it reads is read here,
+    // at every call; nothing is kept between two calls. Without the order, and above the first position, the other inputs
+    // decide nothing and are not asked.
+    LaunchReason launch_reason() const {
+        LaunchInputs in;
+        in.given = cfg_.launch;
+        in.first_position = at_first_position();
+        if (!in.given || !in.first_position) return launch_order(in);
+        in.sign = io_.launch_sign ? io_.launch_sign() : LaunchSign::None;
+        in.synced = !io_.monero_synced || io_.monero_synced();
+        in.derived = cfg_.identity.form == GenesisForm::Derived;
+        if (in.derived) in.depth = starting_depth();
+        in.peer_tip = hello_unheld();
+        return launch_order(in);
+    }
+
     // ---- the template (E2) ----
     PathbTemplate make_template(std::uint64_t now_ts) {
         PathbTemplate t;
         if (poisoned_) return status(t, TemplateStatus::Poisoned);
+        if (sign_refused_) return status(t, TemplateStatus::SignRefused);
         if (rests_on_claims()) return status(t, TemplateStatus::RestsOnClaims);
-        if (!cfg_.launch && peers_.empty() && ((started_empty_ && tree_->best().pos == 0) || not_caught_up_))
-            return status(t, TemplateStatus::NoPathbPeer);
-        // not caught up (K_NCU): the template gate (gate_holds)
-        if (gate_holds()) return status(t, TemplateStatus::CatchingUp);
+        if (at_first_position()) {
+            // the pool's chain begins once: a template here only while the launch order counts
+            t.launch = launch_reason();
+            if (t.launch != LaunchReason::Counts) return status(t, TemplateStatus::WaitingForChain);
+        } else {
+            // above the first position the launch order does nothing
+            if (not_caught_up_ && peers_.empty()) return status(t, TemplateStatus::NoPathbPeer);
+            // not caught up (K_NCU): the template gate (gate_holds)
+            if (gate_holds()) return status(t, TemplateStatus::CatchingUp);
+        }
         const CarrierNode& tip = tree_->best();
         t.tip = tip.id;
         t.x = tip.pos + 1;
@@ -1665,6 +1717,7 @@ public:
     // A request frame above the frame buffer: DROP; one that does not decode:
     // refuse + 1 strike (the token is the relay node's).
     ServeResult serve_getcarrier(std::uint64_t peer, std::span<const std::uint8_t> frame, std::uint64_t now_s) {
+        if (sign_refused_) return {};
         ServeResult out;
         if (frame.size() > cfg_.buffers.frame) return token(out, FrameToken::Drop);
         GetCarrier q;
@@ -1685,6 +1738,7 @@ public:
     // n = min(max, pos(stop), what fits in one frame), chosen from stop down,
     // oldest first, first_pos the position of the first.
     ServeResult serve_getheaders(std::uint64_t peer, std::span<const std::uint8_t> frame, std::uint64_t now_s) {
+        if (sign_refused_) return {};
         ServeResult out;
         if (frame.size() > cfg_.buffers.frame) return token(out, FrameToken::Drop);
         GetHeaders q;
@@ -1713,6 +1767,7 @@ public:
     // FC_GETBUCKETS: the per-peer budget (P-41, P-42), max_bytes = the
     // requester's P-42 bytes left (P-48); serve_buckets packs while it collects.
     ServeResult serve_getbuckets(std::uint64_t peer, std::span<const std::uint8_t> frame, std::uint64_t now_s) {
+        if (sign_refused_) return {};
         ServeResult out;
         if (frame.size() > cfg_.buffers.frame) return token(out, FrameToken::Drop);
         GetBuckets q;
@@ -1847,7 +1902,7 @@ public:
         PruneReport out;
         out.root = tree_->genesis().pos;
         out.first = store_->first_record_pos();
-        if (poisoned_ || load_failed_ || attempting_) return out;
+        if (stopped() || load_failed_ || attempting_) return out;
         out.floors = prune_floors(now_s);
         out.floors_set = true;
         const std::uint64_t held_first = std::max(out.first, head_.first_pos);
@@ -1916,7 +1971,7 @@ public:
     // `stop`, with its max (the arguments are not read).
     bool request_headers(std::uint64_t peer, const Hash32& from, const Hash32& stop, std::uint16_t max,
                          std::uint64_t now_s, HeaderOwner owner = HeaderOwner::CatchUp) {
-        if (poisoned_ || header_req_.count(peer) != 0) return false;
+        if (stopped() || header_req_.count(peer) != 0) return false;
         HeaderRequest r;
         r.owner = owner;
         r.sent_s = now_s;
@@ -2011,7 +2066,7 @@ public:
                               Arrival arrival = {}) {
         HeadersOutcome out;
         clock_s_ = std::max(clock_s_, now_s);
-        if (poisoned_) {
+        if (stopped()) {
             out.kind = HeadersOutcome::Kind::NodeInternal;
             return out;
         }
@@ -2343,7 +2398,7 @@ public:
     // the peer is closed for `at`, or its window has no frame left (FIX-1).
     bool request_buckets(std::uint64_t peer, const Hash32& at, std::uint64_t bin_lo, std::uint64_t bin_hi,
                          std::uint64_t now_s) {
-        if (poisoned_) return false;
+        if (stopped()) return false;
         const std::pair<std::uint64_t, Hash32> key{peer, at};
         if (assemblies_.count(key) != 0 || closed_.count(key) != 0) return false;
         if (!window_.may_request(peer, now_s)) return false;
@@ -2363,7 +2418,7 @@ public:
     // assembly of its (peer, at); none: DROP (unsolicited, late).
     BucketsEventResult on_buckets(std::uint64_t peer, std::span<const std::uint8_t> frame, std::uint64_t now_s) {
         BucketsEventResult out;
-        if (poisoned_) {
+        if (stopped()) {
             out.action = NodeAction::NodeInternal;
             out.frame = FrameOutcome{BucketsFrameVerdict::Drop, BucketsFault::Unsolicited};
             return out;
@@ -2802,6 +2857,27 @@ private:
         NodeEventResult r;
         r.action = NodeAction::NodeInternal;
         return r;
+    }
+
+    // A store write failed, or the launch sign was refused: nothing is judged after either.
+    bool stopped() const noexcept { return poisoned_ || sign_refused_; }
+
+    // The store holds a carrier above the first position: the launch sign says so before a frame of that chain leaves
+    // the node. Written once per session. Refused while a launch order can count here (launch_sign_needed): the node
+    // stops (stopped); the store's batch is good, so no poison mark. Refused on any other node: it goes on, and the next
+    // carrier that extends the best chain, or the next adoption, tries again: there the store's batch was just written
+    // to the same disk. A node that went on once does not stop for the sign later: its frames are out.
+    void sign_chain() {
+        if (signed_ || sign_refused_ || at_first_position() || store_kv() == nullptr || !io_.sign_chain) return;
+        if (io_.sign_chain()) {
+            signed_ = true;
+            sign_owed_ = false;
+        } else if (sign_owed_ ||
+                   !launch_sign_needed(cfg_.launch, cfg_.identity.form == GenesisForm::Derived, starting_depth())) {
+            sign_owed_ = true;
+        } else {
+            sign_refused_ = true;
+        }
     }
 
     // A store write failed (3.3): the latch (nothing is judged after it), the
@@ -3260,10 +3336,11 @@ private:
         load_failed_ = false;
         poisoned_ = false;
         reask_pending_ = false;
-        // an adoption catches up once the drain is done (E-193); until then the adopted store keeps K_NCU
-        // (finish_adopted)
-        not_caught_up_ = ncu && !drain_done();
-        ncu_due_ = not_caught_up_ ? NcuDue::Adopted : NcuDue::None;
+        // an adoption catches up once the drain is done (E-193); until then the adopted store holds no K_CAUGHT
+        // (finish_adopted), at a node that was caught up before it too: its batch clears the mark with the store
+        const bool drained = drain_done();
+        not_caught_up_ = ncu && !drained;
+        ncu_due_ = drained ? NcuDue::None : NcuDue::Adopted;
         first_round_ = first_round_open_ = false;
         reset_delivery();
         ++generation_;
@@ -3276,13 +3353,14 @@ private:
         put_sides(b, cfg_.record_chain, *tree_, *store_, *bodies_);  // the adopted tree's side carriers (K_PSIDE)
         // the lower edge of A's bound work (x1 + 1), read at a restart (K_BLO)
         if (!js->young) b.put(store_keys::blo(cfg_.record_chain), encode_blo(js->x1 + 1));
-        if (not_caught_up_) b.put(store_keys::ncu(cfg_.record_chain), encode_ncu());  // K_NCU until the drain
+        if (drained) put_caught_up(b);  // K_CAUGHT: here, or at the drain's end
         for (const auto& [bin, at] : js->claimed)  // the leaves adopted as claims (K_BCLAIM)
             b.put(store_keys::bclaim(cfg_.record_chain, bin), encode_bclaim(BclaimRecord{bin, at.id, at.digest}));
         if (!cleared || !ab || !commit_lane_batch(*kv_, b)) {
             poison(store_->best_tip());
             return true;
         }
+        sign_chain();  // after the adoption batch, before anything of the adopted chain goes out
         written = true;
         return true;
     }
@@ -3424,7 +3502,7 @@ private:
 
     // ---- E8: one receipt body ----
     NodeEventResult on_receipt_body(std::uint64_t peer, const std::vector<std::uint8_t>& body) {
-        if (poisoned_) return node_internal();
+        if (stopped()) return node_internal();
         NodeEventResult out;
         out.admit = admit_receipt_from(env(), peer, body);
         if (out.admit.verdict == AdmitVerdict::AdmitPending) {
@@ -3497,7 +3575,7 @@ private:
         if (draining_ || settle_depth_ != 0) return;
         draining_ = true;
         try {
-            while (!release_q_.empty() && !poisoned_) {
+            while (!release_q_.empty() && !stopped()) {
                 ParkedFrame f = std::move(release_q_.front());
                 release_q_.pop_front();
                 try {
@@ -3573,15 +3651,21 @@ private:
             case WriteOutcome::Extended: {
                 out.action = NodeAction::Placed;
                 ++generation_;
+                // the node's own carrier extends the first position: it begins the pool's chain here, and the store
+                // gets K_CAUGHT in the same batch
+                const bool begins = peer == kOwnPeer && tree_->best().pos == 1;
                 if (PathbKv* kv = store_kv()) {
-                    const LaneBatch b = extension_batch(cfg_.record_chain, head_, *tree_, *store_, *bodies_, r.id,
-                                                        std::move(w.batch), w.ar_row);
+                    LaneBatch b = extension_batch(cfg_.record_chain, head_, *tree_, *store_, *bodies_, r.id,
+                                                  std::move(w.batch), w.ar_row);
+                    if (begins) put_caught_up(b);
                     if (!commit_lane_batch(*kv, b)) {
                         poison(r.id);
                         out.action = NodeAction::NodeInternal;
                         return out;
                     }
                 }
+                if (begins) end_not_caught_up();
+                sign_chain();  // the chain's first carrier here: after its batch, before its frame goes out
                 after_best_change();
                 break;
             }
@@ -3610,7 +3694,7 @@ private:
         deferred_.purge(r.id);
         parent_asked_.erase(r.id);
         if (bodies_asked_.count(r.id) != 0) hf_placed_s_ = clock_s_;
-        if ((relayed || peer == kOwnPeer) && !rests_on_claims())
+        if ((relayed || peer == kOwnPeer) && !rests_on_claims() && !sign_refused_)
             flood(frame, peer == kOwnPeer ? std::nullopt : std::optional<std::uint64_t>(peer));
         // the carriers that waited on this one (placed by the outermost event, drain_released)
         for (ParkedFrame& f : deferred_.release(r.id, w.place.released)) release_q_.push_back(std::move(f));
@@ -3998,8 +4082,27 @@ private:
     BucketServeBudget budget_;
     PathbKv* kv_ = nullptr;
     StoreHead head_;
-    // The template gate's state: not caught up (K_NCU), not launched here.
-    bool gate_applies() const noexcept { return not_caught_up_ && !cfg_.launch; }
+    // The store's mark that it caught up (K_CAUGHT), into the caller's batch. Never while the best tip is the first
+    // position.
+    void put_caught_up(LaneBatch& b) const { b.put(store_keys::caught(cfg_.record_chain), encode_caught()); }
+    // The not-caught-up state ends in memory.
+    void end_not_caught_up() {
+        not_caught_up_ = false;
+        first_round_ = first_round_open_ = false;
+        ncu_due_ = NcuDue::None;
+        reset_delivery();
+    }
+    // The template gate's state: not caught up (K_NCU).
+    bool gate_applies() const noexcept { return not_caught_up_; }
+    // The depth of the pool's starting block on the node's Monero chain now; none: no tip, or that chain holds another
+    // block at its height, or none.
+    std::optional<std::uint64_t> starting_depth() const {
+        const std::optional<std::uint64_t> tip = io_.monero_tip ? io_.monero_tip() : std::nullopt;
+        if (!tip || !io_.monero_block_at) return std::nullopt;
+        const std::optional<Hash32> at = io_.monero_block_at(cfg_.identity.height);
+        if (!at || *at != cfg_.genesis_prev) return std::nullopt;
+        return starting_block_depth(*tip, cfg_.identity.height);
+    }
     // The first round ends at its reply or at its request's P-53.
     void end_first_round() {
         if (!first_round_open_) return;
@@ -4083,7 +4186,7 @@ private:
     bool gate_holds() const {
         if (!gate_applies()) return false;
         if (first_round_open_ || delivery_hold()) return true;
-        if (!drain_done()) return true;             // frames in hand
+        if (!nothing_in_hand()) return true;        // frames in hand
         if (ncu_due_ != NcuDue::None) return true;  // a kept attempt or an adoption, until K_NCU ends
         if (join_hold()) return true;               // a join attempt open, its server delivered in it
         return !claim_open();                       // until K_NCU ends, but for a claim-only open catch-up
@@ -4167,8 +4270,7 @@ private:
         if (hp_win_ && !win_open()) hp_win_.reset();
     }
 
-    bool started_empty_ = false;
-    bool not_caught_up_ = false;          // K_NCU
+    bool not_caught_up_ = false;          // K_NCU: in memory; in the store the absence of K_CAUGHT
     bool first_round_ = false;            // the first catch-up round after the start not run yet
     bool first_round_open_ = false;       // ... and in flight (opened by a HELLO tail whose tip is not held)
     std::uint64_t first_round_s_ = 0;     // since when it is open with no request in flight
@@ -4184,6 +4286,9 @@ private:
     std::uint64_t gate_now_ms_ = 0;       // the gate clock: the caller's time (ms)
     std::uint64_t gate_busy_ms_ = 0;      // ... and the node lock's busy total then (ms)
     bool poisoned_ = false;
+    bool signed_ = false;        // the launch sign written in this session (sign_chain)
+    bool sign_refused_ = false;  // ... or refused, and the node stopped
+    bool sign_owed_ = false;     // ... or refused, and the node goes on: tried again
     StoreFaults faults_;
     std::uint64_t generation_ = 0;
     std::uint64_t verify_calls_ = 0;
