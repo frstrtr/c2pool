@@ -637,24 +637,6 @@ TEST(AnalyticsTag, WebServerNoTagOnGatedPathsTokenOrNonHtml)
         }
         ws->stop();
     }
-    {
-        // Behind the auth token: /control/* needs ?token=, and that page gets no tag.
-        net::io_context ioc;
-        auto ws = std::make_unique<core::WebServer>(ioc, "127.0.0.1", 0, false);
-        ws->set_stratum_port(0);
-        ws->get_mining_interface()->set_dashboard_always_ready(true);
-        ws->get_mining_interface()->set_auth_token("s3cret-token");
-        ws->set_dashboard_dir(dir.string());
-        ws->set_analytics_id(kId);
-        ws->start();
-        const uint16_t port = ws->bound_port();
-        EXPECT_EQ(fetch(port, "/control/page.html").result_int(), 401);
-        const auto res = fetch(port, "/control/page.html?token=s3cret-token");
-        EXPECT_EQ(res.result_int(), 200);
-        EXPECT_EQ(res.body(), kPage);
-        EXPECT_EQ(fetch(port, "/dashboard.html?token=s3cret-token").body(), kPage);
-        ws->stop();
-    }
     std::error_code ec;
     fs::remove_all(dir, ec);
 }

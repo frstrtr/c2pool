@@ -5,16 +5,11 @@
 // /web/log and /logs/export show peer and miner IP addresses; /control/*
 // stays behind the same gate (no route serves it since #1981 removed
 // /control/mining/*); /api/config, /api/admin/* and /api/tx-inject/* are
-// documented local-only. Before this gate they trusted a loopback peer
-// address alone, and /web/log, /logs/export and /control/* were fully open
-// when no auth token was set (no main sets one). A reverse proxy on the same
-// host (Caddy, nginx) connects from 127.0.0.1, so every proxied internet
-// request looked local.
+// documented local-only.
 //
-// Now, without an auth token, these routes answer only a direct local
-// request: loopback peer AND no X-Forwarded-For / Forwarded / X-Real-IP
-// header. With a token set, /web/log, /logs/export and /control/* need
-// ?token= as before.
+// These routes answer only a direct local request: loopback peer AND no
+// X-Forwarded-For / Forwarded / X-Real-IP header. A query parameter never
+// opens them.
 //
 // The JSON-RPC methods the explorer callbacks back (getblockchaininfo,
 // getblockhash, getblock, getmempoolinfo, getrawmempool) answer from them
@@ -195,9 +190,9 @@ TEST(WebLocalOnly, LoopbackPeerBehindProxyIsNotLocal)
     EXPECT_FALSE(core::is_direct_local_request(lo, with_header("X-Forwarded-For", "")));
 }
 
-// ── End to end, no auth token (every production main today) ────────────────
+// ── End to end ─────────────────────────────────────────────────────────────
 
-TEST(WebLocalOnly, LogsAndControlServeDirectLocalWithoutToken)
+TEST(WebLocalOnly, LogsAndControlServeDirectLocal)
 {
     net::io_context ioc;
     auto ws = make_server(ioc);
@@ -211,7 +206,7 @@ TEST(WebLocalOnly, LogsAndControlServeDirectLocalWithoutToken)
     EXPECT_EQ(changes.load(), 1);
 }
 
-TEST(WebLocalOnly, LogsAndControlRefuseProxiedRequestWithoutToken)
+TEST(WebLocalOnly, LogsAndControlRefuseProxiedRequest)
 {
     net::io_context ioc;
     auto ws = make_server(ioc);
@@ -334,21 +329,51 @@ TEST(WebLocalOnly, MempoolEntryProbeIsDirectLocalOnly)
     EXPECT_TRUE(seen.empty()) << "a refused request never reaches the node";
 }
 
-// ── With an auth token set: the token is required, local or not ────────────
+// ── The query: exact keys, and no key opens a local-only route ─────────────
 
-TEST(WebLocalOnly, TokenStillRequiredWhenSet)
+TEST(WebLocalOnly, QueryTokenHasNoEffect)
 {
     net::io_context ioc;
     auto ws = make_server(ioc);
-    ws->get_mining_interface()->set_auth_token("t0k-local-only-test");
     const uint16_t port = ws->bound_port();
     const Headers xff{{"X-Forwarded-For", "203.0.113.7"}};
 
-    EXPECT_EQ(get_status(port, "/web/log"), 401);
-    EXPECT_EQ(get_status(port, "/web/log", xff), 401);
-    EXPECT_EQ(get_status(port, "/web/log?token=wrong", xff), 401);
-    EXPECT_EQ(get_status(port, "/web/log?token=t0k-local-only-test", xff), 200);
-    EXPECT_EQ(get_status(port, "/logs/export?format=csv&token=t0k-local-only-test", xff), 200);
+    EXPECT_EQ(get_status(port, "/web/log?token=t0k-local-only-test", xff), 403);
+    EXPECT_EQ(get_status(port, "/logs/export?format=csv&token=t0k-local-only-test", xff), 403);
+    EXPECT_EQ(get_status(port, "/control/x?token=t0k-local-only-test", xff), 403);
+}
+
+// ?hip=, ?xip= and a value that holds "ip=" are not ?ip=; the first exact key counts.
+TEST(WebLocalOnly, QueryKeysMatchExactly)
+{
+    net::io_context ioc;
+    auto ws = make_server(ioc);
+    std::vector<std::pair<std::string, int>> bans;
+    auto* mi = ws->get_mining_interface();
+    mi->set_admin_list_bans_fn([]() { return nlohmann::json::array(); });
+    mi->set_admin_ban_ip_fn([&bans](const std::string& ip, int duration) {
+        bans.emplace_back(ip, duration);
+        return nlohmann::json{{"ok", true}};
+    });
+    const uint16_t port = ws->bound_port();
+    const std::string add = "/api/admin/pool/bans/add?";
+    const std::vector<std::pair<std::string, std::pair<std::string, int>>> cases = {
+        {"hip=203.0.113.7", {"", 0}},
+        {"xip=203.0.113.7&xduration=5", {"", 0}},
+        {"note=ip=203.0.113.7", {"", 0}},
+        {"IP=203.0.113.7", {"", 0}},
+        {"ip", {"", 0}},
+        {"", {"", 0}},
+        {"hip=203.0.113.7&ip=203.0.113.8&xduration=5&duration=60", {"203.0.113.8", 60}},
+        {"ip=203.0.113.9&ip=203.0.113.10", {"203.0.113.9", 0}},
+        {"ip=203%2E0.113.11", {"203.0.113.11", 0}},
+    };
+    for (const auto& [query, want] : cases) {
+        bans.clear();
+        EXPECT_EQ(get_status(port, add + query), 200) << query;
+        ASSERT_EQ(bans.size(), 1u) << query;
+        EXPECT_EQ(bans[0], want) << query;
+    }
 }
 
 // ── JSON-RPC explorer methods: explorer on AND direct local, else refused ───

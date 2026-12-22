@@ -246,4 +246,4 @@ their exact contracts before wiring automation to them.
 
 `/control/mining/start`, `/stop`, `/restart`, `/ban`, `/unban` and
 `/ban_stats` are removed (#1981); a request for them gets the same answer as
-any unknown path. `/control/*` stays behind the auth-token / local-only gate.
+any unknown path. `/control/*` stays behind the local-only gate.

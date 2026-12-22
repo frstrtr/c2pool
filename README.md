@@ -1527,10 +1527,10 @@ such a request on the stratum port too: the stratum server looks at the first
 line of a connection, and an
 HTTP request line hands the connection to the web server's own request
 handler. Same routes and JSON as the web port, but strictly read-only: GET and
-HEAD only (other methods get 405), every local-only, token-gated or
-state-changing route (`/control/*`, `/web/log`, `/logs/export`,
+HEAD only (other methods get 405), every local-only route
+(`/control/*`, `/web/log`, `/logs/export`,
 `/api/config*`, `/api/admin/*`, ...) answers 403 there whatever the client's
-address or `?token=`, the event stream answers 405, and the connection closes
+address, the event stream answers 405, and the connection closes
 after one response. Stratum lines are served exactly as before. An HTTP
 connection is not a miner session, but it counts toward
 `--max-stratum-connections` and the per-IP cap while open. At the stratum
@@ -1556,7 +1556,7 @@ use `auto`; keep `--stratum-http=false` (the default). The startup log says whic
 `stratum HTTP: ON (web bound to 0.0.0.0)` or
 `stratum HTTP: OFF (web bound to 10.8.0.1, stratum to 0.0.0.0)`.
 
-**Direct local requests.** A direct local request comes from a loopback address (IPv4-mapped included) and carries none of the headers `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Via`; a request on the stratum port is never one. Local-only routes (`/api/explorer/*`, `/api/config*`, `/api/admin/*`, `/api/tx-inject*`, ..., the JSON-RPC methods that answer direct local clients only, and `/control/*`, `/web/log`, `/logs/export` when no auth token is set) answer only direct local requests, and some other routes give more detail to them. A reverse proxy on the same host must add one of those headers (Caddy `reverse_proxy` adds `X-Forwarded-For` by default; nginx needs `proxy_set_header X-Forwarded-For $remote_addr;`, HAProxy `option forwardfor`), or must not pass those routes. A TCP-level forwarder on the same host (socat, stunnel, `ssh -L`, nginx `stream`, HAProxy `mode tcp`) makes every request it forwards a direct local request.
+**Direct local requests.** A direct local request comes from a loopback address (IPv4-mapped included) and carries none of the headers `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Via`; a request on the stratum port is never one. Local-only routes (`/api/explorer/*`, `/api/config*`, `/api/admin/*`, `/api/tx-inject*`, ..., the JSON-RPC methods that answer direct local clients only, `/control/*`, `/web/log`, `/logs/export`) answer only direct local requests, and some other routes give more detail to them. A reverse proxy on the same host must add one of those headers (Caddy `reverse_proxy` adds `X-Forwarded-For` by default; nginx needs `proxy_set_header X-Forwarded-For $remote_addr;`, HAProxy `option forwardfor`), or must not pass those routes. A TCP-level forwarder on the same host (socat, stunnel, `ssh -L`, nginx `stream`, HAProxy `mode tcp`) makes every request it forwards a direct local request.
 
 **TLS stratum (`stratum+ssl://`).** On a plain stratum connection a miner
 cannot tell who sends it work: anything on the path (a hijacked route or DNS

@@ -296,6 +296,25 @@ static std::string url_decode(const std::string& str)
     return result;
 }
 
+// The URL-decoded value of the first `key=value` in the target's query whose
+// key is exactly `key`; "" when there is none.
+static std::string query_param(const std::string& raw_target, const std::string& key)
+{
+    const auto q = raw_target.find('?');
+    if (q == std::string::npos)
+        return {};
+    for (std::size_t pos = q + 1; pos <= raw_target.size();) {
+        auto end = raw_target.find('&', pos);
+        if (end == std::string::npos)
+            end = raw_target.size();
+        const auto eq = raw_target.find('=', pos);
+        if (eq < end && raw_target.compare(pos, eq - pos, key) == 0)
+            return url_decode(raw_target.substr(eq + 1, end - eq - 1));
+        pos = end + 1;
+    }
+    return {};
+}
+
 // Validate that a string is a hex hash (exactly 64 hex chars)
 static bool is_valid_hex_hash(const std::string& s)
 {
@@ -626,30 +645,14 @@ void HttpSession::process_request()
             if (qpos != std::string::npos) target = target.substr(0, qpos);
 
             auto getQueryParam = [&raw_target](const std::string& key) -> std::string {
-                const auto qp = raw_target.find('?');
-                if (qp == std::string::npos) {
-                    return {};
-                }
-                const std::string query = raw_target.substr(qp + 1);
-                const std::string prefix = key + "=";
-                auto pos = query.find(prefix);
-                if (pos == std::string::npos) {
-                    return {};
-                }
-                pos += prefix.size();
-                auto end = query.find('&', pos);
-                if (end == std::string::npos) {
-                    end = query.size();
-                }
-                return url_decode(query.substr(pos, end - pos));
+                return query_param(raw_target, key);
             };
 
-            // ── Auth gate for sensitive endpoints ──────────────────────
+            // ── The logs and /control/: local-only ─────────────────────
             // The logs show peer and miner IP addresses. No route serves
-            // /control/ any more; the prefix stays behind this gate. With an
-            // auth token set they need ?token=. Without one they answer only
-            // direct local requests (is_direct_local()).
-            const bool needs_auth = (target.substr(0, 9) == "/control/"
+            // /control/ any more; the prefix stays behind this gate. They
+            // answer only direct local requests (is_direct_local()).
+            const bool local_only = (target.substr(0, 9) == "/control/"
                                   || target == "/web/log"
                                   || target == "/logs/export");
             // HEAD on /api/admin/* (routes that change state on GET) and on
@@ -665,32 +668,12 @@ void HttpSession::process_request()
                 send_response(std::move(response));
                 return;
             }
-            if (needs_auth) {
-                if (opts_.stratum_port) {
-                    // The stratum port: 403 whatever ?token= says (the web
-                    // port's text for a client that is not local).
-                    response.result(http::status::forbidden);
-                    response.body() = R"({"error":"Logs and control are local-only"})";
-                    response.prepare_payload();
-                    send_response(std::move(response));
-                    return;
-                }
-                if (mining_interface_->auth_required()) {
-                    const std::string token = getQueryParam("token");
-                    if (!mining_interface_->verify_auth_token(token)) {
-                        response.result(http::status::unauthorized);
-                        response.body() = R"({"error":"Unauthorized – supply ?token=<auth_token>"})";
-                        response.prepare_payload();
-                        send_response(std::move(response));
-                        return;
-                    }
-                } else if (!is_direct_local()) {
-                    response.result(http::status::forbidden);
-                    response.body() = R"({"error":"Logs and control are local-only"})";
-                    response.prepare_payload();
-                    send_response(std::move(response));
-                    return;
-                }
+            if (local_only && !is_direct_local()) {
+                response.result(http::status::forbidden);
+                response.body() = R"({"error":"Logs and control are local-only"})";
+                response.prepare_payload();
+                send_response(std::move(response));
+                return;
             }
 
             nlohmann::json rest_result;

@@ -756,7 +756,6 @@ TEST(StratumHttpReadOnly, ATokenOpensNothingOnTheStratumPort)
     WebNode node;
     std::atomic<int> changes{0};
     ASSERT_TRUE(node.start("0.0.0.0", [&changes](core::WebServer& w) {
-        w.get_mining_interface()->set_auth_token("t0k");
         wire_counting_admin(w, changes);
     }));
     for (const char* method : {"GET", "HEAD"})
@@ -773,14 +772,13 @@ TEST(StratumHttpReadOnly, ATokenOpensNothingOnTheStratumPort)
     ASSERT_TRUE(head.ok);
     EXPECT_EQ(head.status, 405u);
     EXPECT_EQ(head.header("allow"), "GET, POST");
-    // The token still works on the web port.
-    EXPECT_EQ(exchange("127.0.0.1", node.web_port, request("GET", "/web/log")).status, 401u);
-    const auto log = exchange("127.0.0.1", node.web_port, request("GET", "/web/log?token=t0k"));
+    // The web port serves the logs to a direct local request.
+    const auto log = exchange("127.0.0.1", node.web_port, request("GET", "/web/log"));
     ASSERT_TRUE(log.ok);
     EXPECT_EQ(log.status, 200u);
     // A direct local GET on the web port bans: this is the only ban made.
     const auto get = exchange("127.0.0.1", node.web_port,
-                              request("GET", "/api/admin/pool/bans/add?ip=203.0.113.3&token=t0k"));
+                              request("GET", "/api/admin/pool/bans/add?ip=203.0.113.3"));
     ASSERT_TRUE(get.ok);
     EXPECT_EQ(get.status, 200u);
     EXPECT_EQ(changes.load(), 1) << get.body;
