@@ -398,7 +398,8 @@ static void apply_alt_max_blocks(const XmrNodeConfig& cfg, pb::PathbFollowerRows
 // ---------------------------------------------------------------------------
 static std::unique_ptr<o2::NativeTemplateBackend> start_native_backend(const XmrNodeConfig& cfg,
                                                                         native::ChainIndex::RowSink row_sink,
-                                                                        bool serve_monerod) {
+                                                                        bool serve_monerod,
+                                                                        std::optional<std::uint64_t> rows_floor) {
     if (cfg.native_connect.empty() && !cfg.native_solo && !cfg.native_use_seeds) {
         std::printf("REFUSED: the native Monero node needs an address source -- at least one "
                     "--native-connect <ip:port> levin peer, or --native-seeds to bootstrap "
@@ -410,6 +411,7 @@ static std::unique_ptr<o2::NativeTemplateBackend> start_native_backend(const Xmr
     ncfg.parity_ledger_path = (data_root(cfg) / net_dir(cfg.network) / "xmr_parity_ledger.json").string();
     ncfg.c2pool_commit      = C2POOL_VERSION;
     ncfg.row_sink           = std::move(row_sink);
+    ncfg.rows_floor         = rows_floor;
     if (serve_monerod) ncfg.serve = native::TemplateArm::Monerod;
 
     if (cfg.native_solo)
@@ -532,7 +534,7 @@ static int run_follow_only(XmrNodeConfig& cfg, const PathbFlags& pf) {
     auto backend = start_native_backend(
             cfg,
             [&rows](const native::ConsensusState& st, const native::ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); },
-            false);
+            false, std::nullopt);
     if (!backend) return 2;
     native::rt::NativeNode* nn = backend->node();
     rows.bind(&nn->index());
@@ -1015,10 +1017,13 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     }
     std::unique_ptr<LiveMonerodTransport> transport;
     if (plan.monerod_transport) transport = std::make_unique<LiveMonerodTransport>(cfg.monerod);
+    // the pool's Monero rows, from the identity as typed until the node reports (the serve loop's pool_rows_pass)
+    const std::uint64_t first_floor = pb::first_rows_floor(P, lnet, static_cast<std::uint32_t>(cfg.lane_chain), pf.genesis_from,
+                                                           pb::RawStartInputs{pf.pool_genesis, pf.pool_genesis_height});
     auto backend = start_native_backend(
             cfg,
             [&rows](const native::ConsensusState& st, const native::ChainRow& row, bool seeded) { rows.on_row(st, row, seeded); },
-            !p2p_first && cfg.template_source == TemplateSourceMode::Monerod);
+            !p2p_first && cfg.template_source == TemplateSourceMode::Monerod, first_floor);
     if (!backend) return 2;
     native::rt::NativeNode* nn = backend->node();
     rows.bind(&nn->index());
@@ -1754,6 +1759,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         pb::Hash32 best{};
         std::uint64_t pos = 0;
         std::uint64_t base = 0;  // the lowest fork its own switch rewinds to
+        std::optional<std::uint64_t> rows_floor;  // the lowest Monero height the pool can still need here
         std::string cum_work;
         pb::PathbNode::HoldState hold{};
         bool poisoned = false;
@@ -1787,6 +1793,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             v.best = b.id;
             v.pos = b.pos;
             v.base = n.rewind_base();
+            v.rows_floor = n.monero_rows_floor();
             v.cum_work = u128_dec(b.cum_work.lo, b.cum_work.hi);
             v.hold = n.hold_state();
             v.poisoned = n.poisoned();
@@ -1877,6 +1884,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
 
         // 2. the best tip and hold()
         const NodeView nv = node_view(now);
+        pb::pool_rows_pass(nn->index(), nv.rows_floor);
         if (nv.sign_refused) {  // the store holds a carrier and the launch sign could not say so: the program ends
             std::printf("%s\n", pb::launch_sign_refused_line(sign).c_str());
             sign_refused = true;

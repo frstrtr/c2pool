@@ -71,7 +71,7 @@ TemplateNetwork template_network(const PathbTemplate& t, const ::c2pool::xmr::no
     //   720 (policy: k_alt, kAltDepth and the index's max_reorg_depth): the depth below its tip to which this node
     //     keeps and follows alternative Monero blocks; it bounds which side-branch parents have rows for a seed walk.
     //     Node-local.
-    //   2,048 (policy: the index's row_retention): the main rows the index keeps; it bounds how far down a seed walk
+    //   2,048 (policy: the index's row_retention): the least main rows the index keeps; it bounds how far down a seed walk
     //     reads a main row before it reads the seed table (not the epoch length 2,048, a different number of the
     //     same value).
     const std::optional<Hash32> s = seed_of(t.p_r);

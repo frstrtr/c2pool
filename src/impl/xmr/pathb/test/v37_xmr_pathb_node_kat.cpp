@@ -43,6 +43,11 @@
 //   rrfix3       one depth measure: a joined-shape node (its base above tip -
 //                J) meets a heavier branch forked in [tip - J, base): the
 //                joiner path, no body fetched;
+//   rowsfloor    the lowest Monero height the pool can still need on a node:
+//                at position 0, where the first floor of a start takes it from
+//                the identity as typed; while the shares climb and while they
+//                stand; with a deeper journal asked for; at a joined store's
+//                first record; an identity that does not parse keeps every row;
 //   joinserve    the serving side of a join: join_serve_floors at the best
 //                tip ({0, 0} on the young chain); an attempt's first request
 //                holds its floors while new items at or below its L follow
@@ -1348,6 +1353,83 @@ void rrfix3() {
           "rrfix3: heavier by its headers (" + std::to_string(pages) + " pages), forked at 3650 in [tip - J, base): the joiner path (kind "
                   + std::to_string(static_cast<int>(o.kind)) + ", indexed " + std::to_string(indexed) + ")");
     check(h.q.empty() && h[a].tree().best().pos == 3700, "rrfix3: no body of that branch fetched; the node's chain kept");
+}
+
+// ---------------------------------------------------------------------------
+void rowsfloor() {
+    const KatNet net;
+    const pb::LaneParams& p = pb::kRuledLaneParams;
+    {
+        Harness h(net);
+        const std::size_t a = h.add(table0(net), true, 64);
+        pb::PathbNodeConfig deeper = h.config(table0(net), false, 64);
+        deeper.prune_for_depth = 80;  // --journal-depth 80 asked for, the store carried 64
+        const std::size_t b = h.nodes.size();
+        h.nodes.push_back(std::make_unique<pb::PathbNode>(deeper, h.io(b), nullptr));
+        const auto floor_of = [&](std::size_t i) { return h[i].monero_rows_floor().value_or(0); };
+
+        // position 0: its record is H + 1; the open bins' term decides
+        const std::uint64_t at0 = floor_of(a);
+        const std::string typed = std::to_string(kPoolH) + ":" + pb::pid_detail::hex(mon_block(kPoolH)) + ":\"a headline\"";
+        const pb::RawStartInputs raw{std::nullopt, std::to_string(kPoolH)};
+        const std::uint64_t first = pb::first_rows_floor(p, pb::LaneNet::Regtest, 0, typed, {});
+        const std::uint64_t first_raw = pb::first_rows_floor(p, pb::LaneNet::Regtest, 0, std::nullopt, raw);
+        check(at0 == kPoolH - 831 && first == at0 && first_raw == at0,
+              "rowsfloor: position 0 needs the rows from H - 831 up, and the first floor of a start says the same from "
+              "the identity as typed (node " + std::to_string(at0) + ", derived " + std::to_string(first) + ", raw " +
+                      std::to_string(first_raw) + ", H " + std::to_string(kPoolH) + ")");
+        check(pb::first_rows_floor(p, pb::LaneNet::Regtest, 0, "a headline", {}) == 0 &&
+                      pb::first_rows_floor(p, pb::LaneNet::Mainnet, 0, std::nullopt, raw) == 0,
+              "rowsfloor: an identity that does not parse, or that the network refuses, lets no row go");
+
+        // 100 shares, each two Monero blocks above the one before: the record J back lies below the open bins
+        bool placed = true;
+        for (std::uint32_t i = 0; i < 100; ++i) {
+            h.tick_monero(pb::kFreshMax);
+            placed = placed && h.mine(a, i % 5, 100 + i).action == pb::NodeAction::Placed;
+        }
+        const std::uint64_t up_a = floor_of(a), up_b = floor_of(b);
+        check(placed && h[b].tree().best().id == h[a].tree().best().id && up_a == kLaneB0 + 72 - pb::DIFFICULTY_BLOCKS_COUNT &&
+                      up_b == kLaneB0 + 40 - pb::DIFFICULTY_BLOCKS_COUNT,
+              "rowsfloor: while each share climbs two blocks the floor is the record 64 back less 735 (" +
+                      std::to_string(up_a) + "), and 80 back on the node asked for that depth (" + std::to_string(up_b) + ")");
+        // 80 more at one Monero height: every record J back is the tip's, the open bins' term decides again
+        for (std::uint32_t i = 0; i < 80; ++i) placed = placed && h.mine(a, i % 5, 300 + i).action == pb::NodeAction::Placed;
+        const std::uint64_t H = h[a].best_record().value_or(0);
+        check(placed && floor_of(a) == H - pb::kOpenBins - pb::kFreshMax + 1 - pb::DIFFICULTY_BLOCKS_COUNT &&
+                      floor_of(b) == floor_of(a),
+              "rowsfloor: with every share at one height the floor is that record less 97 and less 735 on both (" +
+                      std::to_string(floor_of(a)) + ", record " + std::to_string(H) + ")");
+    }
+    // a joined store: its first record lies above tip - J
+    KatStoreNode sn(net, 64);
+    store_chain(sn, 3700, 0x81, 1, 23);
+    KatNode& n = sn.n;
+    MemoryKv kv = joined_shape(sn.kv, n, 2300, 3690);
+    pb::LoadInputs in;
+    in.T = n.T;
+    in.journal_depth = 64;
+    pb::LoadResult lr = pb::pathb_load(kv, net.pool_id, net.rules_g, in);
+    check(lr.fault == pb::StoreFault::None, "rowsfloor: the joined-shape store loads");
+    if (!lr.state) return;
+    Harness h(net);
+    pb::PathbNodeConfig c = h.config(n.T, true, 64);
+    c.prune_for_depth = 3700;  // back to position 0, where this store holds nothing
+    h.nodes.push_back(std::make_unique<pb::PathbNode>(c, h.io(0), std::move(*lr.state), nullptr));
+    const std::uint64_t at = h[0].store().first_record_pos();
+    std::string said;
+    std::optional<std::uint64_t> floor;
+    try {
+        floor = h[0].monero_rows_floor();
+    } catch (const std::out_of_range& e) {
+        said = std::string("; ") + e.what();
+    }
+    const pb::LaneView v = h[0].store().view_at(h[0].store().best_tip());
+    check(at > 0 && v.ok() && floor == std::optional<std::uint64_t>(v.record(at) - pb::DIFFICULTY_BLOCKS_COUNT) &&
+                  !h[0].store().best_at(at - 1),
+          "rowsfloor: a joined store is read at its first record (position " + std::to_string(at) + "), below which it "
+          "holds no share a frame could name: the floor is that record less 735 (" + std::to_string(floor.value_or(0)) +
+                  ")" + said);
 }
 
 // ---------------------------------------------------------------------------
@@ -26186,6 +26268,7 @@ int main(int argc, char** argv) {
                                 {"hold", hold_kind2, 0},
                                 {"c48", c48, 0},
                                 {"rrfix3", rrfix3, 3},
+                                {"rowsfloor", rowsfloor, 3},
                                 {"deep", deep, 0},
                                 {"joinserve", joinserve, 11},
                                 {"n7b2", n7b2, 1},

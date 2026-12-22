@@ -40,6 +40,11 @@
 // --journal-depth asked is loaded once more at the largest depth it carries;
 // any other load failure takes the joiner path), and the lines the start and
 // the status block print about it.
+// The Monero rows of a pool: how far down the native node keeps them. The
+// first floor from the identity as typed, before that node reads its snapshot
+// or walks (first_rows_floor); then the node's own at every pass of the serve
+// loop (pool_rows_pass). A node's own policy: no frame, digest or verdict
+// reads it.
 // The Path B policy flags not named by their own modules.
 //
 // Header-only.
@@ -493,6 +498,36 @@ inline void follower_pump(const Chain& chain, const Rows& rows) {
     if (chain.set_booking_frontier)
         if (const auto f = rows.frontier()) chain.set_booking_frontier(*f);
     if (chain.drain) (void)chain.drain();
+}
+
+// ---------------------------------------------------------------------------
+// The Monero rows of the pool
+// ---------------------------------------------------------------------------
+// The first floor of a pool node's Monero rows (ChainIndexOptions::rows_floor), from the identity as given: the native
+// node reads its snapshot and walks before the pool's store is opened, and a row it lets go there does not come back. No
+// record of a pool lies below its position 0, H + 1, so no window of any of its tips reads below rows_floor of that
+// record. The node's first report raises it (pool_rows_pass).
+//   An identity that does not parse gives 0: every row stays until the checks refuse the start, so that a typing error
+// costs no row.
+inline std::uint64_t first_rows_floor(const LaneParams& p, LaneNet net, std::uint32_t chain_id,
+                                      const std::optional<std::string>& genesis_from, const RawStartInputs& raw) {
+    std::optional<std::uint64_t> height;
+    if (genesis_from) {
+        GenesisSpec g;
+        if (parse_genesis_from(*genesis_from, g).empty()) height = g.height;
+    } else if (const RawIdentity ri = raw_identity_from(net, chain_id, raw); ri.refusal.empty()) {
+        height = ri.identity.height;
+    }
+    if (!height) return 0;
+    const std::uint64_t record = *height < UINT64_MAX ? *height + 1 : *height;
+    return rows_floor(p, record, record);
+}
+
+// One pass of the pool's rows, in the serve loop beside follower_pump: the node's floor of this pass
+// (PathbNode::monero_rows_floor) to the index that keeps the rows. None: the floor in force stays.
+template <class Index>
+inline void pool_rows_pass(Index& index, const std::optional<std::uint64_t>& floor) {
+    if (floor) index.set_rows_floor(*floor);
 }
 
 // When the miners' port of a start opens. A start whose Monero rows did not hold the starting block at the first look goes

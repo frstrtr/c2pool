@@ -144,8 +144,9 @@ struct PathbNodeConfig {
     RatchetParams rp = kRuledRatchetParams;
     std::uint64_t journal_depth = 0;  // P-01 (floor J_0, journal_depth_refusal): the depth the node runs with
     // The --journal-depth asked, when the store carried less at the start (0, or at most journal_depth: nothing more):
-    // own_body_horizon alone reads it, so that the prune leaves a later start what it needs to load at that depth. No
-    // journal, frame, request, template or verdict does.
+    // own_body_horizon and monero_rows_floor alone read it, so that the prune leaves a later start what it needs to load
+    // at that depth, and the Monero rows what it needs to judge there. No journal, frame, request, template or verdict
+    // does.
     std::uint64_t prune_for_depth = 0;
     RelayBuffers buffers{};           // P-10, P-11
     std::uint64_t headers_frame_bytes = 0;  // P-14: one FC_HEADERS frame
@@ -608,6 +609,24 @@ public:
         }
         const std::uint64_t f1 = cfg_.p.open_bins > 0 ? cfg_.p.open_bins - 1 : 0;
         return h > f1 ? h - f1 : 0;
+    }
+    // The lowest Monero height whose row the pool can still need on this node (rows_floor): under the windows of the best
+    // tip L, of what is built on it, and of every tip a switch can rewind to, J back; J the larger of the depth the node
+    // runs with and prune_for_depth. It stands while the pool makes no share and climbs with its shares, so the rows it
+    // asks for are as many as the pool is behind Monero, and more. A store whose first record lies above L - J (a young
+    // chain, a joined one) is read there: it holds no carrier below it, so no frame's tip and no window lies there. None:
+    // no view of the best tip held.
+    //   Node policy: the caller keeps the Monero rows by it, and no frame, template or verdict reads it. A row held too
+    // long costs memory; a row let go too early leaves its frames deferred.
+    std::optional<std::uint64_t> monero_rows_floor() const {
+        const LaneView v = store_->view_at(store_->best_tip());
+        if (!v.ok()) return std::nullopt;
+        const std::uint64_t tip = v.pos(), first = store_->first_record_pos();
+        const std::uint64_t J = std::max(store_->journal_depth(), cfg_.prune_for_depth);
+        const std::uint64_t fin = seal_depth(cfg_.p);
+        const std::uint64_t back_j = std::max(tip > J ? tip - J : 0, first);
+        const std::uint64_t back_dfin = std::max(tip > fin ? tip - fin : 0, first);
+        return rows_floor(cfg_.p, v.record(back_j), v.record(back_dfin));
     }
     bool poisoned() const noexcept { return poisoned_; }
     // The store holds a carrier above the first position and the launch sign could not say so (PathbNodeIo::sign_chain)
