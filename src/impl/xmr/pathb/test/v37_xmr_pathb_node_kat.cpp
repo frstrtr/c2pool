@@ -6702,6 +6702,72 @@ void relayreoffercap() {
           "relayreoffercap: once the links drain the re-offer queues empty (paged within the link's bound)");
 }
 
+// relayownlast: what a HELLO re-offer takes along when more is pending than the cap (P-09, 4 here). A holds 3 receipts of
+// its own in three bins and 4 of another node: B is offered 4, one of the others' and all of A's own, those at the end of
+// the line, the one whose bin closes first as the very last.
+void relayownlast() {
+    const KatNet net;
+    Harness h(net);
+    FakeWire w;
+    KatRelay a = kat_relay(h, w, table0(net), true, false, nullptr, [](pb::PathbNodeConfig& cfg) { cfg.pending_cap = 4; });
+    KatRelay b = kat_relay(h, w, table0(net), false);
+    bool ok = true;
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        h.tick_monero();
+        ok = ok && mine_on(h, w, a.node, 1, 800 + i);
+    }
+    std::vector<pb::PathbJob> own;             // one a Monero height, on one tip
+    std::vector<pb::ReceiptBodyV3> others;     // of the middle height
+    for (std::uint32_t k = 0; k < 3; ++k) {
+        if (k != 0) h.tick_monero();
+        if (const std::optional<pb::PathbJob> j = h.job(a.node, 2, 810 + k)) own.push_back(*j);
+        for (std::uint32_t i = 0; k == 1 && i < 4; ++i)
+            if (const std::optional<pb::PathbJob> j = h.job(a.node, 5 + i, 830 + i)) {
+                others.push_back(j->body);
+                others.back().blob.nonce = 830 + i;
+            }
+    }
+    ok = ok && own.size() == 3 && others.size() == 4 && mine_on(h, w, a.node, 1, 820);
+    std::vector<pb::Hash32> want;  // the own ones, the newest bin first
+    std::set<pb::Hash32> theirs;
+    for (std::uint32_t k = 3; ok && k-- > 0;) {
+        pb::ReceiptBodyV3 r = own[k].body;
+        r.blob.nonce = 810 + k;
+        want.push_back(pb::receipt_id(r));
+        ok = h[a.node].on_own_share(own[k], 810 + k, pb::Hash32{}).action == pb::NodeAction::Pending;
+    }
+    for (const pb::ReceiptBodyV3& r : others) {
+        theirs.insert(pb::receipt_id(r));
+        const std::vector<pb::NodeEventResult> e =
+                h[a.node].on_receipts(b.node, *pb::encode_fb_receipts(0, std::vector<pb::ReceiptBodyV3>{r}, pb::kRuledLaneParams));
+        ok = ok && e.size() == 1 && e[0].action == pb::NodeAction::Pending;
+    }
+    ok = ok && h[a.node].pending().size() == 7;
+    std::vector<pb::Hash32> sent;  // the receipts of A's frames to B, in order
+    w.edit = [&](FakeWire::Msg& m) {
+        pb::ReceiptsFrame rf;
+        if (m.from != 0 || m.f.empty() || m.f[0] != pb::kOpFbReceipts ||
+            !pb::decode_fb_receipts(m.f, 0, h[a.node].config().buffers, pb::kRuledLaneParams, rf).ok())
+            return;
+        for (const std::vector<std::uint8_t>& body : rf.bodies) {
+            pb::ReceiptBodyV3 r;
+            if (pb::decode_receipt_body_v3(body.data(), body.size(), pb::ReceiptLimits{h[a.node].config().buffers.receipt}, r) ==
+                pb::WireError::None)
+                sent.push_back(pb::receipt_id(r));
+        }
+    };
+    w.connect(0, 1);
+    w.run();
+    w.edit = nullptr;
+    std::size_t own_sent = 0;
+    for (const pb::Hash32& id : sent) own_sent += std::find(want.begin(), want.end(), id) != want.end() ? 1 : 0;
+    check(ok && a.relay->stats().reoffer_cap_drops.load() == 3 && sent.size() == 4 && own_sent == 3,
+          "relayownlast: 7 pending over a cap of 4: the peer is offered " + std::to_string(sent.size()) + ", all 3 own ones (" +
+                  std::to_string(own_sent) + ")");
+    check(ok && sent.size() == 4 && theirs.count(sent[0]) == 1 && std::equal(want.begin(), want.end(), sent.begin() + 1),
+          "relayownlast: the own ones stand at the end of the line, of them the one whose bin closes first last");
+}
+
 // ---------------------------------------------------------------------------
 // relayqfull: a link the transport drops at a relay send for a full queue is counted apart: while the peer's re-offer
 // pages (the link full, the re-offer paused) as a re-offer drop; otherwise as a live-traffic drop.
@@ -26736,6 +26802,7 @@ int main(int argc, char** argv) {
                                 {"revdueorder", revdueorder, 0},
                                 {"relayqfull", relayqfull, 0},
                                 {"relayreoffercap", relayreoffercap, 0},
+                                {"relayownlast", relayownlast, 0},
                                 {"relayrxbind2", relayrxbind2, 0},
                                 {"ownrxrun", ownrxrun, 0},
                                 {"ownwait", ownwait, 1},

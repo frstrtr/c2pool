@@ -3497,7 +3497,11 @@ private:
         if (o_.discovery) disc_refused(c.text, true, theirs.listen_port, link);
     }
     // After an accepted HELLO: headers first when the peer's HELLO tip is not held, then the pending re-offer (the ids
-    // taken under the node lock; the frames paged by reoffer_pump).
+    // taken under the node lock; the frames paged by reoffer_pump). The node's own receipts stand at the end of the line,
+    // of them the one whose bin closes first as the very last: more than the cap can be pending (own ones are outside it),
+    // and then the front goes (reoffer_append_locked), as it does at a peer whose verify queue is full (enqueue_job).
+    // Another node's receipt is offered by its own node too; an own one is offered here alone, and on this link only now or
+    // after a switch.
     void after_hello(std::uint64_t p, const HelloTail& tail) {
         std::vector<Hash32> ids;
         std::size_t cap = 0;
@@ -3505,7 +3509,11 @@ private:
             const NodeGuard g(*this);
             if (node_->rests_on_claims() || node_->poisoned()) return;
             catchup_start(p, tail);
-            for (const PendingReceipt* r : node_->pending().all()) ids.push_back(r->id);
+            std::vector<const PendingReceipt*> held = node_->pending().all();
+            std::stable_sort(held.begin(), held.end(), [](const PendingReceipt* a, const PendingReceipt* b) {
+                return a->own != b->own ? b->own : a->own && a->h > b->h;
+            });
+            for (const PendingReceipt* r : held) ids.push_back(r->id);
             cap = static_cast<std::size_t>(node_->pending_cap());
         }
         {
