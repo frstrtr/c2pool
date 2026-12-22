@@ -47,6 +47,21 @@
 //   E  NO MEMORY   -- an allocation that fails while an overlay is loaded is a
 //                     refusal as any other: nothing is thrown, the set is back
 //                     where it was, and it loads the same overlay when asked again.
+//   F  PARTS       -- a set whose final blocks went into parts answers every
+//                     question as one that keeps each block in the heap: over an
+//                     anchor snapshot and without one, while the chain goes on,
+//                     down to the last block the heap can give back, and after a
+//                     save and a load. Parts of two sizes load; parts that are
+//                     missing, in another order or with a changed leaf do not.
+//   G  ONE PART    -- none is made of rows that do not give the set's leaves. One
+//                     is taken in for its own blocks only, and whole or, when
+//                     memory is short, not at all; the rows that stay in the heap
+//                     do not move. The heap and the overlay stop growing with the
+//                     chain.
+//   H  KEY IMAGES  -- one that shares its first eight bytes with a part's is told
+//                     from it. The table of the parts' key images has one chain a
+//                     key at every size, finds each key under its own number, and
+//                     takes a part's keys whole or not at all.
 //
 // RED ON THE BASE: before the fix ChainOutputSet has no overlay persistence;
 // the helpers below detect that at compile time and the KAT FAILS at run time
@@ -76,7 +91,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iterator>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -410,6 +427,413 @@ static void part_failed_allocation(std::mt19937_64& r) {
            why.c_str());
 }
 
+// ---------------------------------------------------------------------------
+// PART F -- FINAL BLOCKS IN PARTS. The files are the snapshot store's (its KAT writes them); here a part's bytes stay
+// in the heap, listed as the overlay lists them.
+// ---------------------------------------------------------------------------
+struct MadePart {
+    ChainOutputSet::PartRef   ref;
+    std::vector<std::uint8_t> bytes;
+    std::uint64_t             base = 0, outputs = 0;   // its rows, by global index
+};
+
+static bool ready_from(const MadePart& m, ChainOutputSet::ReadyPart& out, std::string& why) {
+    const auto keep = std::make_shared<const std::vector<std::uint8_t>>(m.bytes);
+    ChainOutputSet::FileBytes f;
+    f.data = std::shared_ptr<const std::uint8_t>(keep, keep->data());
+    f.size = keep->size();
+    return ChainOutputSet::ready_part(m.ref, std::move(f), out, why);
+}
+static bool copy_to_part(const ChainOutputSet& s, std::uint64_t final_height, std::size_t blocks, MadePart& m,
+                         std::string& why) {
+    ChainOutputSet::PartDraft d;
+    if (!s.copy_part(final_height, blocks, d) || !ChainOutputSet::part_bytes(d, m.bytes, m.ref, why)) return false;
+    m.base    = d.base;
+    m.outputs = d.outputs.size();
+    return true;
+}
+// Every part of `blocks` blocks that is due at `final_height`, as a save makes them. The number made.
+static std::size_t make_parts(ChainOutputSet& s, std::uint64_t final_height, std::size_t blocks,
+                              std::vector<MadePart>& made, std::string& why) {
+    for (std::size_t n = 0;; ++n) {
+        MadePart m;
+        ChainOutputSet::ReadyPart ready;
+        if (!copy_to_part(s, final_height, blocks, m, why) || !ready_from(m, ready, why) || !s.take_part(ready, why))
+            return n;
+        made.push_back(std::move(m));
+    }
+}
+
+// One chain of small blocks fed to two sets: one that keeps each block in the heap, and one the leg makes parts in.
+struct TwoSets {
+    ChainOutputSet&   parted;
+    ChainOutputSet&   heap;
+    std::mt19937_64&  r;
+    std::uint64_t     tip;
+    std::vector<Hash> kis;             // the key images listed so far
+    std::size_t       first_own = 0;   // of them, the first that a block of this chain listed
+
+    bool connect(std::uint8_t fork = 0) {
+        const std::uint64_t h = ++tip;
+        std::vector<OutputRecord> outs(h % 7 == 0 ? 0 : 1 + r() % 9);
+        for (auto& o : outs) {
+            o.pubkey = rnd_hash(r); o.commitment = rnd_hash(r);
+            o.unlock_time = (r() & 15) == 0 ? h + 5 : 0; o.height = h;
+        }
+        std::vector<Hash> k(1 + r() % 6);
+        for (auto& x : k) x = rnd_hash(r);
+        // listed before: by the first block, which goes into the first part, or anywhere
+        if (h % 3 == 0 && kis.size() > first_own) k.push_back(kis[h % 6 == 0 ? first_own : r() % kis.size()]);
+        if (h % 5 == 0) k.push_back(k.front());                              // twice in one block
+        std::vector<std::pair<std::uint64_t, Hash>> cb;
+        if (h % 4 != 0) cb.push_back({7000000 + h, rnd_hash(r)});
+        const BlockTxEvent ev = block(h, heap.frontier(), id_of(h, fork), std::move(outs), k, std::move(cb));
+        kis.insert(kis.end(), k.begin(), k.end());
+        const bool a = parted.on_block_connected(ev), b = heap.on_block_connected(ev);
+        return a && b;
+    }
+    bool connect_n(int n, std::uint8_t fork = 0) {
+        bool ok = true;
+        for (int i = 0; i < n; ++i) ok = connect(fork) && ok;
+        return ok;
+    }
+    bool disconnect() {
+        const BlockTxEvent ev = disc(tip--);
+        const bool a = parted.on_block_disconnected(ev), b = heap.on_block_disconnected(ev);
+        return a && b;
+    }
+};
+
+// What `a` answers otherwise than `b`, comma-separated: its counts, roots and digest, the outputs on both sides of each
+// border, rings and key images; empty when nothing differs.
+static std::string differs(const ChainOutputSet& a, const ChainOutputSet& b, const std::vector<MadePart>& made,
+                           const std::vector<Hash>& kis, std::mt19937_64& r) {
+    std::string d;
+    const auto f = [&d](bool same_answer, const char* what) {
+        if (!same_answer) d += (d.empty() ? "" : ", ") + std::string(what);
+    };
+    f(a.frontier() == b.frontier() && a.output_count() == b.output_count(), "output count");
+    f(a.spent_count() == b.spent_count(), "spent count");
+    f(a.output_root() == b.output_root() && a.spent_root() == b.spent_root(), "roots");
+    f(a.set_digest() == b.set_digest(), "set digest");
+    f(a.overlay_block_count() == b.overlay_block_count(), "block count");
+    const auto ring_same = [&](const std::vector<std::uint64_t>& ring) {
+        std::vector<OutputRecord> ga, gb;
+        const bool ra = a.resolve(0, ring, ga), rb = b.resolve(0, ring, gb);
+        bool ok = ra == rb && ga.size() == gb.size();
+        for (std::size_t k = 0; ok && k < ga.size(); ++k) ok = same(ga[k], gb[k]);
+        return ok;
+    };
+    const std::uint64_t base = a.first_output_index(), fr = std::max(a.frontier(), b.frontier());
+    std::vector<std::uint64_t> borders{base, base + a.snapshot_output_count(), fr};
+    for (const MadePart& m : made) {
+        borders.push_back(m.base);
+        borders.push_back(m.base + m.outputs);
+    }
+    bool ok = true;
+    for (const std::uint64_t at : borders) ok = ring_same({at - 1}) && ring_same({at}) && ok;
+    f(ok, "an output beside a border");
+    ok = true;
+    for (int t = 0; ok && t < 2000; ++t) {
+        std::vector<std::uint64_t> ring;
+        for (int k = 0; k < 16; ++k) ring.push_back(base + r() % (fr - base));
+        std::sort(ring.begin(), ring.end());
+        ok = ring_same(ring);
+    }
+    f(ok, "a ring");
+    ok = true;
+    for (const Hash& k : kis) ok = ok && a.is_spent(k) == b.is_spent(k);
+    for (int t = 0; ok && t < 2000; ++t) {
+        const Hash k = rnd_hash(r);
+        ok = a.is_spent(k) == b.is_spent(k);
+    }
+    f(ok, "a key image");
+    return d;
+}
+
+static std::uint64_t overlay_version(const std::vector<std::uint8_t>& ovl) {
+    std::uint64_t v = 0;
+    if (ovl.size() >= 16) std::memcpy(&v, ovl.data() + 8, 8);
+    return v;
+}
+
+// The overlay and the parts `made`, laid on the set `s` of a boot.
+static bool load_with_parts(ChainOutputSet& s, const std::vector<std::uint8_t>& ovl, const std::vector<MadePart>& made,
+                            std::string& why) {
+    std::vector<ChainOutputSet::ReadyPart> ready(made.size());
+    for (std::size_t i = 0; i < made.size(); ++i)
+        if (!ready_from(made[i], ready[i], why)) return false;
+    return s.load_overlay(ovl.data(), ovl.size(), ready, why);
+}
+
+// `fresh` gives the set of a boot: seeded from the anchor snapshot, or empty; its first block is at `root` + 1.
+static void parts_of_one_boot(std::mt19937_64& r, const char* boot, std::uint64_t root, const std::vector<Hash>& listed_before,
+                              const std::function<std::unique_ptr<ChainOutputSet>()>& fresh) {
+    constexpr std::size_t LARGE = 5, SMALL = 3;   // parts of two sizes: two of the first, then four of the second
+    constexpr std::size_t FINAL = 2 * LARGE + 4 * SMALL, FED = 29;
+    const auto parted = fresh(), heap = fresh();
+    TwoSets two{*parted, *heap, r, root, listed_before, listed_before.size()};
+    std::vector<MadePart> made;
+    std::string why;
+    bool fed = two.connect_n(FED);
+    std::vector<std::uint8_t> plain;
+    const bool as_before = ovl_save(*parted, plain, why) && overlay_version(plain) == 1;
+    ChainOutputSet::PartDraft none;
+    const bool early = parted->copy_part(root + LARGE - 1, LARGE, none) || parted->copy_part(two.tip, FED + 1, none);
+    checkf(fed && as_before && !early,
+           "PART F %s: no part is due while one of its blocks can still be taken back, or is not there", boot);
+    const OutputRecord* row = parted->heap_row(parted->frontier() - 1);
+    std::size_t n = make_parts(*parted, root + 2 * LARGE, LARGE, made, why);
+    n += make_parts(*parted, root + FINAL + 1, SMALL, made, why);
+    checkf(n == 6 && parted->parts().size() == 6 && parted->heap_block_count() == FED - FINAL
+               && parted->parts_end_height() == root + FINAL,
+           "PART F %s: the final blocks are in parts of two sizes, the others in the heap (%zu parts, %zu blocks: %s)", boot, n,
+           parted->heap_block_count(), why.c_str());
+    checkf(row != nullptr && row == parted->heap_row(parted->frontier() - 1),
+           "PART F %s: the rows that stay in the heap are not moved when a part goes", boot);
+    std::string d = differs(*parted, *heap, made, two.kis, r);
+    checkf(d.empty(), "PART F %s: a set with parts answers as one that keeps each block in the heap (differs: %s)", boot, d.c_str());
+    {   // the whole set written out and read again: the anchor's rows, the parts' and the heap's
+        const auto a = ChainOutputSet::deserialize(parted->serialize()), b = ChainOutputSet::deserialize(heap->serialize());
+        d = a && b ? differs(*a, *b, made, two.kis, r) : std::string("one of them does not deserialize");
+        checkf(d.empty(), "PART F %s: serialize() writes the parts' rows and key images too (differs: %s)", boot, d.c_str());
+    }
+
+    // the chain goes on; the heap gives back down to the parts and not further; another branch follows
+    fed = two.connect_n(8);
+    while (fed && parted->heap_block_count() != 0) fed = two.disconnect();
+    d = differs(*parted, *heap, made, two.kis, r);
+    checkf(fed && two.tip == parted->parts_end_height() && d.empty(),
+           "PART F %s: the heap gives back every block above the parts (tip %llu, differs: %s)", boot,
+           (unsigned long long)two.tip, d.c_str());
+    checkf(!parted->on_block_disconnected(disc(two.tip)) && parted->tip_height() == two.tip
+               && parted->set_digest() == heap->set_digest(),
+           "PART F %s: a block of a part is not given back, and nothing changes", boot);
+    fed = two.connect_n(9, 1);
+    d = differs(*parted, *heap, made, two.kis, r);
+    checkf(fed && d.empty(), "PART F %s: and the set follows another branch from there (differs: %s)", boot, d.c_str());
+
+    // a save and a start
+    std::vector<std::uint8_t> ovl;
+    std::vector<ChainOutputSet::PartRef> listed, listed_plain;
+    const bool saved = ovl_save(*parted, ovl, why) && overlay_version(ovl) == 2
+                       && ChainOutputSet::overlay_parts(ovl.data(), ovl.size(), listed, why) && listed == parted->parts()
+                       && ChainOutputSet::overlay_parts(plain.data(), plain.size(), listed_plain, why) && listed_plain.empty();
+    checkf(saved, "PART F %s: an overlay lists the parts of its set; without parts it is of version 1 as before: %s", boot,
+           why.c_str());
+    if (!saved) return;
+    const auto back = fresh();
+    const bool loaded = load_with_parts(*back, ovl, made, why);
+    d = loaded ? differs(*back, *heap, made, two.kis, r) : why;
+    checkf(loaded && d.empty(), "PART F %s: a start takes in the overlay with its parts of two sizes (differs: %s)", boot, d.c_str());
+    if (loaded) {
+        std::vector<std::uint8_t> again;
+        checkf(ovl_save(*back, again, why) && again == ovl, "PART F %s: and would save the same bytes again: %s", boot,
+               why.c_str());
+        TwoSets later{*back, *heap, r, two.tip, two.kis, two.first_own};
+        fed = later.connect_n(4, 2);
+        while (fed && back->heap_block_count() != 0) fed = later.disconnect();
+        d = differs(*back, *heap, made, later.kis, r);
+        checkf(fed && later.tip == back->parts_end_height() && d.empty(),
+               "PART F %s: a loaded set follows the chain and gives back down to its parts (differs: %s)", boot, d.c_str());
+        const auto bare = fresh();
+        checkf(back->drop_overlay() && back->parts().empty() && back->set_digest() == bare->set_digest()
+                   && back->spent_count() == bare->spent_count() && load_with_parts(*back, ovl, made, why),
+               "PART F %s: a dropped overlay takes its parts with it, and loads again: %s", boot, why.c_str());
+    }
+
+    // refused, and the set is bare again
+    const auto refused = [&](const char* what, const std::vector<MadePart>& with) {
+        const auto s = fresh(), bare = fresh();
+        std::string w;
+        const bool ok = load_with_parts(*s, ovl, with, w);
+        checkf(!ok && s->parts().empty() && s->set_digest() == bare->set_digest() && s->spent_count() == bare->spent_count(),
+               "PART F %s: %s is refused and leaves the set bare (%s)", boot, what, w.c_str());
+    };
+    { auto m = made; m.erase(m.begin() + 2); refused("an overlay with a part missing in the middle", m); }
+    { auto m = made; m.pop_back(); refused("an overlay with its last part missing", m); }
+    { auto m = made; std::swap(m[2], m[3]); refused("an overlay with two parts in the other order", m); }
+    {   // one bit of the first leaf of the last part, behind its head and its rows: only the recorded roots tell
+        auto m = made;
+        m.back().bytes[1 + 8 + 8 + 32 + 8 + static_cast<std::size_t>(m.back().outputs) * 80 + 8] ^= 1;
+        refused("a part with a leaf that is not the set's", m);
+    }
+    ChainOutputSet::ReadyPart ready;
+    MadePart cut = made.back(), longer = made.back();
+    cut.bytes.pop_back();
+    longer.ref.blocks += 1;
+    checkf(!ready_from(cut, ready, why) && !ready_from(longer, ready, why),
+           "PART F %s: a part cut short, or one that lacks a block it is listed with, is not made ready", boot);
+}
+
+static void part_parts(std::mt19937_64& r, const std::string& snapshot, const AnchorBundle& bnd, const std::vector<Hash>& kis) {
+    parts_of_one_boot(r, "over an anchor snapshot", bnd.height, kis, [&] {
+        auto s = std::make_unique<ChainOutputSet>(0);
+        std::string why;
+        checkf(seed(*s, snapshot, bnd, why), "PART F: seed: %s", why.c_str());
+        return s;
+    });
+    // an anchor boot without a seeded set: its first block above the anchor (here 101 over an anchor at 100)
+    parts_of_one_boot(r, "without one", 100, {}, [] { return std::make_unique<ChainOutputSet>(5000); });
+}
+
+// ---------------------------------------------------------------------------
+// PART G -- ONE PART: when it is made, and how it is taken in.
+// ---------------------------------------------------------------------------
+static void part_one_part(std::mt19937_64& r) {
+    constexpr std::size_t N = 50;   // one key image a block at the least: more than one node of the key table holds
+    ChainOutputSet parted(0), heap(0);
+    TwoSets two{parted, heap, r, 0, {}};
+    std::string why;
+    ChainOutputSet::PartDraft d;
+    checkf(two.connect_n(3 * N) && parted.copy_part(N, N, d) && !d.skipped.empty(), "PART G fixture: %zu blocks, %zu of them copied",
+           3 * N, d.blocks.size());
+    const auto not_made = [&](const char* what, std::uint8_t& byte) {   // a byte of the copied blocks, changed and put back
+        std::vector<std::uint8_t> bytes;
+        ChainOutputSet::PartRef ref;
+        std::string w;
+        byte ^= 1;
+        const bool made = ChainOutputSet::part_bytes(d, bytes, ref, w);
+        byte ^= 1;
+        checkf(!made && w.find("do not give the leaves") != std::string::npos,
+               "PART G: a part is not made when %s is not the one its leaf was made of (%s)", what, w.c_str());
+    };
+    not_made("an output", d.outputs.back().commitment[0]);
+    not_made("a key image", d.key_images.back()[0]);
+    not_made("a key image spent before", d.skipped.back()[0]);
+
+    // no memory in the middle of a take-in, then the same part again, then once more
+    MadePart m;
+    ChainOutputSet::ReadyPart ready;
+    const bool made = copy_to_part(parted, N, N, m, why) && ready_from(m, ready, why);
+    bool threw = false, taken = false;
+    failing_alloc::arm(100 * sizeof(std::uint32_t));   // the first further node of the key table
+    try {
+        taken = made && parted.take_part(ready, why);
+    } catch (const std::bad_alloc&) {
+        threw = true;
+    }
+    const bool failed = failing_alloc::disarm();
+    std::string diff = differs(parted, heap, {}, two.kis, r);
+    checkf(made && failed && threw && !taken && parted.parts().empty() && parted.heap_block_count() == 3 * N && diff.empty(),
+           "PART G: a part for which memory is short is not taken in, and nothing changes (threw %d, %zu blocks, differs: %s)",
+           threw ? 1 : 0, parted.heap_block_count(), diff.c_str());
+    taken = made && parted.take_part(ready, why);
+    diff = differs(parted, heap, {m}, two.kis, r);
+    checkf(taken && parted.parts().size() == 1 && parted.heap_block_count() == 2 * N && diff.empty(),
+           "PART G: asked again it is, whole (%zu blocks, differs: %s)", parted.heap_block_count(), diff.c_str());
+    checkf(made && !parted.take_part(ready, why) && parted.parts().size() == 1 && parted.heap_block_count() == 2 * N,
+           "PART G: a part whose blocks are not the oldest of the heap is refused (%s)", why.c_str());
+    // The last of its blocks leaves the chain between the copy and the take-in, and one like it comes on another branch:
+    // one output and one key image, so that only its id tells.
+    const auto plain = [&](std::uint8_t fork) {
+        OutputRecord o;
+        o.pubkey = rnd_hash(r); o.commitment = rnd_hash(r); o.height = ++two.tip;
+        const BlockTxEvent ev = block(two.tip, heap.frontier(), id_of(two.tip, fork), {o}, {rnd_hash(r)});
+        const bool a = parted.on_block_connected(ev), b = heap.on_block_connected(ev);
+        return a && b;
+    };
+    MadePart late;
+    const bool copied = plain(0) && copy_to_part(parted, two.tip, parted.heap_block_count(), late, why)
+                        && ready_from(late, ready, why);
+    const bool moved  = two.disconnect() && plain(1);
+    diff = copied && moved && !parted.take_part(ready, why) ? differs(parted, heap, {m}, two.kis, r) : std::string("taken");
+    checkf(diff.empty(), "PART G: a part with a block that has left the chain is refused, and nothing changes (differs: %s)",
+           diff.c_str());
+}
+
+// The heap and the overlay of a set that makes its parts, as the chain grows: blocks of one shape, so that their number
+// gives the overlay's size.
+static void part_growth(std::mt19937_64& r) {
+    constexpr std::size_t ROWS = 8, OUTS = 2;   // the rows an index would keep; the blocks of a part
+    constexpr std::size_t BLOCK = 8 + 32 + 8 + 8 + OUTS * 80 + 8 + 32 + 8, HEAD = 280 + 8 + 8 + 32;
+    ChainOutputSet set(0);
+    std::vector<MadePart> made;
+    std::string why;
+    bool fed = true, bound = true, size = true;
+    std::size_t most = 0;
+    std::uint64_t tip = 0;
+    for (int round = 0; round < 40; ++round) {
+        for (std::size_t i = 0; i < ROWS - 1; ++i) {
+            std::vector<OutputRecord> outs(OUTS);
+            for (auto& o : outs) { o.pubkey = rnd_hash(r); o.commitment = rnd_hash(r); o.height = tip + 1; }
+            ++tip;
+            fed = set.on_block_connected(block(tip, set.frontier(), id_of(tip), std::move(outs), {rnd_hash(r)})) && fed;
+        }
+        if (tip >= ROWS) (void)make_parts(set, tip + 1 - ROWS, ROWS, made, why);
+        std::vector<std::uint8_t> ovl;
+        fed = ovl_save(set, ovl, why) && fed;
+        most  = std::max(most, set.heap_block_count());
+        bound = bound && set.heap_block_count() <= 2 * (ROWS - 1);
+        size  = size && (made.empty() || ovl.size() == HEAD + made.size() * 48 + set.heap_block_count() * BLOCK);
+    }
+    checkf(fed && bound && set.overlay_block_count() == tip && made.size() == set.parts().size() && made.size() > 30,
+           "PART G: after a save the heap holds twice the rows an index keeps, less two, at the most (%zu of %llu blocks: %s)",
+           most, (unsigned long long)tip, why.c_str());
+    checkf(size, "PART G: an overlay is those blocks and one line a part, whatever the chain's age");
+}
+
+// ---------------------------------------------------------------------------
+// PART H -- KEY IMAGES THAT ARE ALIKE, and the table that tells which row to look at.
+// ---------------------------------------------------------------------------
+static void part_key_images(std::mt19937_64& r) {
+    ChainOutputSet set(0);
+    Hash key = rnd_hash(r), ninth = key, last = key;
+    ninth[8] ^= 1;    // the first byte behind the eight the table holds
+    last[31] ^= 1;
+    std::vector<MadePart> made;
+    std::string why;
+    const bool fed = set.on_block_connected(block(1, 0, id_of(1), {}, {rnd_hash(r), key}))
+                     && set.on_block_connected(block(2, 0, id_of(2), {}, {rnd_hash(r)}));
+    const std::size_t n = make_parts(set, 1, 1, made, why), spent = set.spent_count();
+    checkf(fed && n == 1 && spent == 3 && set.is_spent(key) && !set.is_spent(ninth) && !set.is_spent(last),
+           "PART H: a key image that shares its first eight bytes with a part's and is not spent is not called spent (%s)",
+           why.c_str());
+    const bool listed = set.on_block_connected(block(3, 0, id_of(3), {}, {last, key}));
+    checkf(listed && set.spent_count() == spent + 1 && set.is_spent(last) && !set.is_spent(ninth),
+           "PART H: a block that spends it enters it, and not the part's own once more (%zu entered)", set.spent_count() - spent);
+    checkf(set.on_block_disconnected(disc(3)) && set.spent_count() == spent && !set.is_spent(last) && set.is_spent(key),
+           "PART H: when the block leaves the chain it is unspent again, and the part's own is not");
+
+    PartKeyTable table;
+    std::vector<std::uint64_t> keys;
+    const auto found = [&] {   // each key by its own number, and none beside them
+        bool ok = table.size() == keys.size();
+        for (std::size_t i = 0; ok && i < keys.size(); ++i)
+            ok = table.any(keys[i], [&](std::uint64_t number) { return number == i; });
+        for (int t = 0; ok && t < 100; ++t) ok = !table.any(r(), [](std::uint64_t) { return true; });
+        return ok;
+    };
+    bool all = !table.any(r(), [](std::uint64_t) { return true; }), chains = true;
+    for (std::size_t batch = 1; batch <= 60; ++batch) {
+        std::vector<std::uint64_t> more(batch);
+        for (auto& k : more) k = r();
+        if (batch % 10 == 0) more.back() = keys.front();   // two keys alike: both are found
+        table.append(more);
+        keys.insert(keys.end(), more.begin(), more.end());
+        all    = found() && all;
+        chains = chains && table.chains() == table.size();
+    }
+    checkf(all, "PART H: the table finds each of its keys under its own number, and no other key, at every size");
+    checkf(chains, "PART H: the table has one chain a key at every size");
+    std::vector<std::uint64_t> more(500);
+    for (auto& k : more) k = r();
+    bool threw = false;
+    failing_alloc::arm(100 * sizeof(std::uint32_t));
+    try {
+        table.append(more);
+    } catch (const std::bad_alloc&) {
+        threw = true;
+    }
+    const bool failed = failing_alloc::disarm();
+    bool none = true;
+    for (const std::uint64_t k : more) none = none && !table.any(k, [](std::uint64_t) { return true; });
+    checkf(failed && threw && none && found(), "PART H: keys for which memory is short are not in the table, not one of them");
+    table.append(more);
+    keys.insert(keys.end(), more.begin(), more.end());
+    checkf(found(), "PART H: and asked again they all are");
+}
+
 static int run_kat() {
     std::mt19937_64 r(0x0e71'a7ee'0000'0001ULL);
     const std::uint64_t BASE = 1000, H = 400;
@@ -607,6 +1031,10 @@ static int run_kat() {
 
     part_unseeded(r);
     part_failed_allocation(r);
+    part_parts(r, path, bnd, kis);
+    part_one_part(r);
+    part_growth(r);
+    part_key_images(r);
 
     std::remove(path.c_str());
     std::remove(path2.c_str());
