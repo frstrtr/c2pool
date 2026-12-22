@@ -205,8 +205,8 @@ int main() {
           "/xmr/pathb status: roots_tip, window_root, mmr_root");
     CHECK(xp.contains("pathb") && xp["pathb"].contains("floor_left_out") &&
           xp["pathb"]["floor_left_out"].value("payees", 0ULL) == 5ULL &&
-          xp["pathb"]["floor_left_out"].value("raw_work", std::string()) == "100000",
-          "/xmr/pathb status: floor_left_out (payees, raw_work)");
+          xp["pathb"]["floor_left_out"].value("work", std::string()) == "100000",
+          "/xmr/pathb status: floor_left_out (payees, work)");
     CHECK(xp.contains("pathb") && xp["pathb"].contains("alarms") && !xp["pathb"]["alarms"].value("hold", true) &&
           !xp["pathb"]["alarms"].value("fork_fuse", true) && !xp["pathb"]["alarms"].value("store_poisoned", true) &&
           xp["pathb"]["alarms"].value("coinbase_internal", 9ULL) == 0ULL, "/xmr/pathb alarms");

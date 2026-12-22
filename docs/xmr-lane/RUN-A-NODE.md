@@ -627,6 +627,10 @@ The lines to watch:
 | `run-node: <binary> <flags>` | printed once by `run-node.sh`: the exact command it started (package installs) |
 | `memguard[<pid>]: watching, stop threshold ...` | memguard is running. `sending SIGINT (clean stop)` means the machine ran low on memory and memguard stopped the node. |
 
+`floor-left-out-work` on the `window:` line is the work those addresses would
+have been paid for: what fees leave of their shares, with the parts that came
+back to them. It can be less than the work of their shares.
+
 A healthy node, some minutes after boot, shows `template=ok`, a `template`
 line at the Monero tip plus one, `ready` equal to its relay peers and
 `TOTAL=0`.

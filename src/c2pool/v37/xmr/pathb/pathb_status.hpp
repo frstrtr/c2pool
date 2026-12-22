@@ -150,9 +150,10 @@ inline std::string status_roots_line(const std::array<std::uint8_t, 32>* tip) {
 }
 
 // serve_pathb's status block: the end of the `window:` line: how many payees of the current template's split the spend
-// floor leaves without an output, and their raw work together (decimal).
-inline std::string status_left_out_text(std::uint64_t payees, const std::string& raw_work) {
-    return status_detail::fmt(" floor-left-out=%llu floor-left-out-work=%s", status_detail::u(payees), raw_work.c_str());
+// floor leaves without an output, and the work they would have been paid for together: their weights after shares and
+// merge-back (decimal).
+inline std::string status_left_out_text(std::uint64_t payees, const std::string& work) {
+    return status_detail::fmt(" floor-left-out=%llu floor-left-out-work=%s", status_detail::u(payees), work.c_str());
 }
 
 // The four lines in the order master prints them.

@@ -384,7 +384,7 @@ void own_units() {
         check(b.weight.count(rep(5)) == 1 && b.weight.at(rep(5)) == pb::Work(36360) && b.W == pb::Work(1001036360),
               "a second share: the same payee is over the floor and BOTH shares count");
         check(a.left_out == 1 && a.left_out_work == pb::Work(18180) && b.left_out == 0 && b.left_out_work.is_zero(),
-              "status: the split says one payee and 18,180 of raw work were left out, and nobody once he is paid again");
+              "status: the split says one payee and 18,180 of work were left out, and nobody once he is paid again");
     }
     // ---- the floor before the count ----
     {
@@ -397,7 +397,7 @@ void own_units() {
                       && w.window.W == pb::Work(2000000000) && w.n_dropped_bins && w.n_cut_position && w.oldest_bin == 11,
               "count: five addresses under the floor in the newest bin take no place; N 2 cuts the bin below by position");
         check(w.window.left_out == 5 && w.window.left_out_work == pb::Work(100000),
-              "status: five payees and 100,000 of raw work were left out");
+              "status: five payees and 100,000 of work were left out");
         // who is left out is fixed at the selected sum (83,534) and stays out at the smaller one (41,767)
         const pb::Window f1 = eval({{3, {e(1, 2000000000, 40), carried(5, 50000, 40, 90)}}, {2, {e(2, 2000000000, 30)}}}, 1).window;
         check(f1.weight.size() == 1 && f1.weight.count(rep(1)) && f1.W == pb::Work(2000000000),
@@ -499,6 +499,16 @@ void own_units() {
                       && w.window.weight.at(rep(6)) == pb::Work(500000) && w.window.W == pb::Work(2000500000)
                       && w.window.merged_back && w.window.left_out == 0,
               "owner: left out at the selected sum, he stays out at the smaller one, and his part is his miner's");
+    }
+    // ---- the work left out is what the owner's part leaves of it ----
+    {
+        pb::WinEntry y = carried(5, 20000, 39, 96);  // under the floor, 20,884
+        y.owner = rep(1);
+        y.p = 5000;
+        const pb::Window w = eval({{3, {e(1, 1000000000, 40), y}}}).window;
+        check(w.left_out == 1 && w.left_out_work == pb::Work(10000) && w.weight.size() == 1
+                      && w.W == pb::Work(1000010000),
+              "status: of 20,000 with half to an owner who is paid, 10,000 is left out");
     }
     // ---- the oldest bin read, selected and kept ----
     {

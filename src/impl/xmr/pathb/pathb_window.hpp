@@ -121,7 +121,7 @@ struct Window {
     bool empty_finder_only = false; // no window payee: one output of R to the finder
     bool merged_back = false;       // output only (logs): an owner or the author, below the floor, was merged back
     std::size_t left_out = 0;       // output only (status): the payees the floor left without an output
-    Work left_out_work{};           // output only (status): their raw work, not in W
+    Work left_out_work{};           // output only (status): their weights (after shares and merge-back), not in W
 };
 
 namespace detail_win {
