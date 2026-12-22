@@ -287,6 +287,8 @@ struct PathbRelayStats {
     std::atomic<std::uint64_t> claim_alarms{0}, claim_alarm_drops{0};  // P-50: relayed frames' claim-leaf alarms; drops
     std::atomic<std::uint64_t> reoffer_done{0}, reoffer_last_ms{0}, reoffer_max_ms{0};  // re-offers finished; their time
     std::atomic<std::uint64_t> repend_offers{0}, repend_offered{0};  // switches whose re-pended receipts were relayed; receipts
+    // peers' carriers that showed receipts missing which this node holds: the times they were given again; receipts
+    std::atomic<std::uint64_t> gap_offers{0}, gap_offered{0};
     std::atomic<std::uint64_t> parked_receipts_sealed{0};  // parked receipts dropped (no strike) as their origin bin sealed
     std::atomic<std::uint64_t> parked_frames_sealed{0};    // parked carrier frames dropped (no strike) at their own bin's seal
     std::atomic<std::uint64_t> ctx_held{0};  // Monero-input DEFERs on a block the follower holds: no context asked
@@ -1419,6 +1421,17 @@ public:
         std::lock_guard<std::mutex> lk(omtx_);
         return omitted_total_;
     }
+    // KATs: how many receipts this node remembers to have given a link again, all links (given_).
+    std::size_t given_size() const {
+        std::lock_guard<std::mutex> lk(omtx_);
+        std::size_t n = 0;
+        for (const auto& [link, g] : given_) n += g.size();
+        return n;
+    }
+    std::size_t given_links() const {
+        std::lock_guard<std::mutex> lk(omtx_);
+        return given_.size();
+    }
     // The admission verdicts of peers' objects since start, by row (RowId, 0 = none) and verdict (AdmitVerdict).
     static constexpr std::size_t kRowKinds = static_cast<std::size_t>(RowId::R31) + 1;
     static constexpr std::size_t kVerdictKinds = static_cast<std::size_t>(AdmitVerdict::Drop) + 1;
@@ -1977,6 +1990,7 @@ private:
             }
             std::lock_guard<std::mutex> lk(omtx_);
             omissions_.erase(p);
+            given_.erase(p);
         });
     }
     // Under the node lock: a gone link's ask records leave every parked receipt (link ids are not reused, so they
@@ -2660,6 +2674,8 @@ private:
         std::vector<std::pair<Taken, Hash32>> rx_not_keyed;  // ... failed on a seed not keyed: (frame, seed)
         std::vector<std::pair<std::uint64_t, std::uint64_t>> p15;  // released carriers placed: (peer, objects)
         std::vector<std::string> lines;                     // the STRIKE / REFUSE lines of the drained carriers
+        std::vector<std::pair<std::uint64_t, std::vector<Hash32>>> gaps;  // receipts to give again: (peer, ids)
+        std::size_t gap_cap = 0;                            // ... the cap of a peer's re-offer queue (P-09)
         std::vector<PathbNode::DrainedResult> penalties;    // the STRIKE and BAN verdicts of the drained carriers
     };
     // Under the node lock: the released carriers whose admission failed with a RandomX failure, to park; the carriers
@@ -2673,6 +2689,7 @@ private:
         for (const PathbNode::PlacedRelease& c : node_->take_placed_released()) fx.p15.emplace_back(c.peer, c.objects);
         for (const PathbNode::DrainedResult& d : node_->take_drained()) {
             account_locked(d.peer, d.action, d.row, d.verdict, d.omitted, d.repended, d.lost, d.no_body);
+            gap_locked(d.peer, d.gap, d.gap_h, fx);
             if (d.verdict == AdmitVerdict::Strike || d.verdict == AdmitVerdict::Refuse)
                 fx.lines.push_back("relay: peer " + std::to_string(d.peer) +
                                    (d.verdict == AdmitVerdict::Strike ? " STRIKE: " : " REFUSE: ") +
@@ -2729,6 +2746,36 @@ private:
                                 "miners may be among it"));
         }
     }
+    // Under the node lock: a peer's carrier of Monero block `h` shows receipts missing there that this node holds
+    // (NodeEventResult::gap): that peer gets them again (run_effects), each at most once a Monero block. Every way a
+    // receipt is dropped at a peer's door says nothing, so this is where it is seen; the carrier is proven work, so one
+    // frame answers it. Relay policy, never a verdict on the peer. given_ keeps what a link got and at which block, for
+    // the receipts that still wait here: it is never larger than the pending set, and goes with the link.
+    void gap_locked(std::uint64_t peer, const std::vector<Hash32>& gap, std::uint64_t h, Effects& fx) {
+        if (gap.empty() || peer == PathbNode::kOwnPeer || !peer_known(peer)) return;
+        const PendingSet& pending = node_->pending();
+        std::vector<Hash32> ids;
+        {
+            std::lock_guard<std::mutex> lk(omtx_);
+            std::map<Hash32, std::uint64_t>& given = given_[peer];
+            for (auto it = given.begin(); it != given.end();) {
+                if (pending.holds(it->first))
+                    ++it;
+                else
+                    it = given.erase(it);
+            }
+            for (const Hash32& id : gap) {
+                if (!pending.holds(id)) continue;  // placed or sealed by this very carrier
+                const auto [at, first] = given.try_emplace(id, h);
+                if (!first && at->second >= h) continue;
+                at->second = h;
+                ids.push_back(id);
+            }
+        }
+        if (ids.empty()) return;
+        fx.gaps.emplace_back(peer, std::move(ids));
+        fx.gap_cap = static_cast<std::size_t>(node_->pending_cap());
+    }
     // Under the node lock: the requests a DEFER names, sent to the object's sender (FC_GETHEADERS of t's branch,
     // FC_GETCARRIER of a walked carrier's bodies or of a carrier, FB_GETCTX, FC_GETBUCKETS), the walked branch of a
     // TipBodies DEFER bound and placed, the joiner's signal.
@@ -2740,6 +2787,7 @@ private:
                              bool relayed = true, bool carrier = true, std::optional<Hash32> receipt = std::nullopt) {
         if (relayed && r.admit.missing == Missing::ClaimAlarm) claim_charge(peer);
         account_locked(peer, r.action, r.admit.row, r.admit.verdict, r.omitted, r.repended, r.lost, r.no_body);
+        gap_locked(peer, r.gap, r.gap_h, fx);
         switch (r.action) {
             case NodeAction::JoinerPath: fx.join = true; break;
             case NodeAction::Placed:
@@ -3115,6 +3163,8 @@ private:
         if (!fx.rerun.empty()) rerun_parked(std::vector<Missing>(fx.rerun.begin(), fx.rerun.end()));
         if (fx.join) signal_join();
         repend_offer();
+        for (const auto& [peer, ids] : fx.gaps) give_again(peer, ids, fx.gap_cap);
+        fx.gaps.clear();
     }
     // FC_GETBUCKETS at the named carrier (one assembly per (peer, at)): the object's sender first, then every other
     // ready peer; none: a later carrier of the same chain (the parked frames run again when the best tip moves).
@@ -3695,6 +3745,20 @@ private:
             }
         }
         for (const std::uint64_t p : ready) reoffer_pump(p);
+    }
+    // Receipts one peer's carrier showed missing there (gap_locked), as FB_RECEIPTS v3 to that peer through its re-offer
+    // queue: within the link's bound, each queued id once, bodies no longer pending skipped. A link that went down
+    // meanwhile gets nothing. Never under the node lock: called so, the ids wait for the maintenance tick.
+    void give_again(std::uint64_t p, const std::vector<Hash32>& ids, std::size_t cap) {
+        if (!peer_known(p)) return;
+        st_.gap_offers++;
+        st_.gap_offered += ids.size();
+        {
+            std::lock_guard<std::mutex> lk(rmtx_);
+            if (reoffer_t0_.count(p) == 0) reoffer_t0_[p] = now_ms();
+            reoffer_append_locked(p, ids, cap);
+        }
+        if (t_node_held != this) reoffer_pump(p);
     }
 
     // ---- headers first (the caller's catch-up loop) ----
@@ -5613,6 +5677,7 @@ private:
     mutable std::mutex omtx_;                          // the omission log
     std::map<std::uint64_t, std::uint64_t> omissions_;  // link id -> receipts omitted (at most the links up)
     std::uint64_t omitted_total_ = 0;
+    std::map<std::uint64_t, std::map<Hash32, std::uint64_t>> given_;  // link id -> receipt given again -> at which block
     VerdictCounts verdicts_{};  // [row][verdict]
     mutable std::mutex cmtx_;  // contexts
     std::map<Hash32, CtxWant> ctx_want_;

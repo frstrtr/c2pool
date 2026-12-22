@@ -2496,8 +2496,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 const std::map<std::uint64_t, std::uint64_t> om = relay->omission_counts();
                 std::string per;
                 for (const auto& [link, n] : om) per += " " + std::to_string(link) + ":" + std::to_string(n);
-                std::printf("  omissions: total=%llu peers=%zu%s\n", static_cast<unsigned long long>(relay->omitted_total()),
-                            om.size(), per.c_str());
+                std::printf("  omissions: total=%llu peers=%zu given-again=%llu%s\n",
+                            static_cast<unsigned long long>(relay->omitted_total()), om.size(),
+                            static_cast<unsigned long long>(relay->stats().gap_offered.load()), per.c_str());
                 static const char* const kVerdictName[] = {"strike", "refuse", "defer", "duplicate", "ban", "carrier",
                                                            "pending", "drop"};
                 static_assert(std::size(kVerdictName) == pb::PathbRelayNode::kVerdictKinds, "a name per verdict");

@@ -158,7 +158,8 @@ inline std::optional<std::string> status_behind_line(std::uint64_t share_on, std
 }
 
 // serve_pathb's status block: the receipts that wait here for a place in a carrier, and those that went without one or at
-// the peers' door.
+// the peers' door. A receipt dropped at the door is no end while a neighbour holds it: that one gives it again once a
+// carrier shows it missing here.
 struct ReceiptsStatus {
     std::uint64_t own = 0;                   // this node's own miners', outside the cap
     std::uint64_t others = 0, cap = 0;       // the other nodes', at most cap

@@ -253,6 +253,10 @@ struct NodeEventResult {
     std::uint64_t waits = 0;     // abandoned receipts whose P_r is not held now: they go to the receipt park (take_unheld)
     std::uint64_t omitted = 0;   // a peer's placed carrier with room: the receipts this node holds pending in bins open
                                  // at its parent that it did not carry (relay policy, never a verdict)
+    // a peer's placed carrier that this node did not ask for: the receipts held here that it shows missing there, to give
+    // to that peer again (omissions_of; relay policy, never a verdict), and the carrier's own Monero block
+    std::vector<Hash32> gap;
+    std::uint64_t gap_h = 0;
     Hash32 object{};             // a STRIKE, REFUSE or BAN: the id of the body it names (zero: not decoded; logs only)
     // The node's own share (on_own_share): its check met the own id under a seed other than its job's (the own hash not
     // used; the node hashed it), or under its job's seed (the own hash used).
@@ -470,6 +474,21 @@ public:
         std::vector<const PendingReceipt*> out;
         for (const auto& [id, r] : by_id_) out.push_back(&r);
         return out;
+    }
+    // f(receipt) for the receipts of the origin bins below `bin`, the oldest first, until it answers false. O(1) amortised a
+    // receipt beside its look-up.
+    template <class F>
+    void each_below(std::uint64_t bin, F&& f) const {
+        auto a = order_.begin(), b = own_order_.begin();
+        while (a != order_.end() || b != own_order_.end()) {
+            const bool own = a == order_.end() || (b != own_order_.end() && *b < *a);
+            const Key& k = own ? *b : *a;
+            if (std::get<0>(k) >= bin || !f(by_id_.at(std::get<2>(k)))) return;
+            if (own)
+                ++b;
+            else
+                ++a;
+        }
     }
 
 private:
@@ -1385,6 +1404,8 @@ public:
         Hash32 object{};  // a STRIKE or REFUSE: the id of the body it names (logs only)
         std::uint64_t src = 0;  // the sender's source key recorded with the frame (0: none recorded)
         std::uint64_t no_body = 0;
+        std::vector<Hash32> gap{};  // NodeEventResult::gap, gap_h
+        std::uint64_t gap_h = 0;
     };
     std::vector<DrainedResult> take_drained() { return std::exchange(drained_, {}); }
     // The receipts the switches by the journal put back into the pending set (E11), in re-pend order, since the last
@@ -4008,7 +4029,8 @@ private:
                     const NodeEventResult r =
                             complete_carrier(begin_carrier(f.peer, f.frame, true, f.solicited, {}, f.src, f.key_fails));
                     drained_.push_back(DrainedResult{f.peer, r.action, r.admit.row, r.admit.verdict, r.omitted, r.repended,
-                                                     r.lost, r.admit.strike, f.id, r.object, f.src, r.no_body});
+                                                     r.lost, r.admit.strike, f.id, r.object, f.src, r.no_body, r.gap,
+                                                     r.gap_h});
                     if (!f.solicited && (r.action == NodeAction::Placed || r.action == NodeAction::SideBranch ||
                                          r.action == NodeAction::Switched || r.action == NodeAction::JoinerPath))
                         placed_released_.push_back(PlacedRelease{f.peer, 1 + fresh});  // its first placement (P-15)
@@ -4048,12 +4070,14 @@ private:
                 note_amount(r.carrier->carried[k], r.store_placements[k].bin);
             note_amount(r.carrier->own, r.store_placements.back().bin);
         }
-        // a peer's carrier's omissions at its parent, counted at its first placement (a copy of a placed carrier: none)
-        const std::uint64_t omitted = peer != kOwnPeer && tree_->find(r.id) == nullptr ? omissions_of(r) : 0;
+        // a peer's carrier's omissions at its parent, counted at its first placement (a copy of a placed carrier: none);
+        // what they show missing is given again to a peer that sent it unasked
+        const bool unasked = relayed && !solicited;
+        const Omissions om = peer != kOwnPeer && tree_->find(r.id) == nullptr ? omissions_of(r, unasked) : Omissions{};
         NodeStore ns{*store_, faults_};
         WriteResult w = place_admitted(*tree_, ns, *ar_, *bodies_, r, &alarm_);
         out.write = w.outcome;
-        if (w.outcome != WriteOutcome::NodeInternal) out.omitted = omitted;
+        if (w.outcome != WriteOutcome::NodeInternal) out.omitted = om.count;
         switch (w.outcome) {
             case WriteOutcome::NodeInternal:
                 // a store write failure of 3.3: the store poisoned, templates stop, the joiner path at the next start
@@ -4124,6 +4148,10 @@ private:
         own_deferred_.purge(r.id);
         parent_asked_.erase(r.id);
         if (bodies_asked_.count(r.id) != 0) hf_placed_s_ = clock_s_;
+        if (!rests_on_claims() && !sign_refused_) {  // as for the flood below
+            out.gap = om.gap;
+            out.gap_h = om.h;
+        }
         if ((relayed || peer == kOwnPeer) && !rests_on_claims() && !sign_refused_)
             flood(frame, peer == kOwnPeer ? std::nullopt : std::optional<std::uint64_t>(peer));
         // the carriers that waited on this one (placed by the outermost event, drain_released)
@@ -4400,38 +4428,61 @@ private:
     // competes for the carrier's own position, so the carrier could not carry it; never the carrier's own receipt, also
     // when a copy with its id holds another tip (a joined node does not run #12 for a tip below x1, D35)
     // (carried_omissions; S2.3 #14).
-    std::uint64_t omissions_of(const AdmitResult& a) {
+    // THE GAP (`gap` asked for): those of them that the carrier's maker can be missing for good, the oldest bins first, at
+    // most one FB_RECEIPTS frame of them: of a Monero block below the carrier's own (a newer one may be on its way). A FULL
+    // list shows a gap too: E3's order takes the oldest bins first, so a list in that order leaves out no receipt of a bin
+    // older than its newest one; it counts no omission. Its walk starts at the oldest bin held and ends at that newest bin
+    // or with the frame full: some R_MAX steps when the maker holds what this node holds.
+    struct Omissions {
+        std::uint64_t count = 0;  // the omission log's
+        std::vector<Hash32> gap;
+        std::uint64_t h = 0;      // the carrier's own Monero block
+    };
+    Omissions omissions_of(const AdmitResult& a, bool gap = true) {
+        Omissions out;
         const CarrierBodyV3& c = *a.carrier;
-        if (c.carried.size() >= cfg_.p.r_max) return 0;
-        if (a.store_placements.empty()) return 0;
+        const bool full = c.carried.size() >= cfg_.p.r_max;
+        if (a.store_placements.empty()) return out;
+        // a full list's bins: the placements of the carried ones, then the own
+        if (full && (!gap || a.store_placements.size() != c.carried.size() + 1)) return out;
         const Hash32& parent = c.own.side.tip;
         const LaneView pv = store_->view_at(parent);
-        if (!pv.ok()) return 0;
+        if (!pv.ok()) return out;
         const std::uint64_t H = pv.record(pv.pos());
         const std::uint64_t h_c = a.store_placements.back().bin;  // the own body's origin bin
         const Hash32 own = receipt_id(c.own);
         std::vector<Hash32> carried;
         for (const ReceiptBodyV3& b : c.carried) carried.push_back(receipt_id(b));
+        std::uint64_t newest = 0;  // the newest bin in the list
+        if (full)
+            for (std::size_t k = 0; k < c.carried.size(); ++k) newest = std::max(newest, a.store_placements[k].bin);
+        const std::set<Hash32> listed(carried.begin(), carried.end());
+        const std::uint64_t below = full ? std::min(h_c, newest) : h_c;
+        const std::size_t most = gap ? static_cast<std::size_t>(fc_ids_max(cfg_.p)) : 0;
         const AdmitEnv e = env();
         std::optional<OwnChain> chain;  // the walk from the parent, built at the first receipt that needs it
         std::optional<ClosureWalk> walk;
         std::vector<Hash32> known;
-        for (const PendingReceipt* p : pending_.all()) {
-            if (p->body.side.tip == parent) continue;  // competes for the carrier's own position
-            if (p->id == own) continue;
-            if (!open_at(H, p->h, cfg_.p.open_bins)) continue;
-            if (!carried_upper_ok(p->h, h_c, cfg_.p.fresh_max)) continue;
-            if (pv.placed_open(p->id)) continue;
+        pending_.each_below(full ? below : std::numeric_limits<std::uint64_t>::max(), [&](const PendingReceipt& p) {
+            if (p.body.side.tip == parent) return true;  // competes for the carrier's own position
+            if (p.id == own) return true;
+            if (!open_at(H, p.h, cfg_.p.open_bins)) return true;
+            if (!carried_upper_ok(p.h, h_c, cfg_.p.fresh_max)) return true;
+            if (pv.placed_open(p.id)) return true;
             if (!walk) {
                 chain.emplace(e, parent);
                 walk.emplace(e, *chain);
             }
-            const WalkResult w = walk->walk_tip(p->body.side.tip, false);
+            const WalkResult w = walk->walk_tip(p.body.side.tip, false);
             carried_stats_.walked_copied += w.walked.size();
-            if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) continue;  // Boundary, Closure, not held
-            known.push_back(p->id);
-        }
-        return carried_omissions(carried, known);
+            if (w.v != WalkVerdict::OnChain && w.v != WalkVerdict::Placed) return true;  // Boundary, Closure, not held
+            if (!full) known.push_back(p.id);
+            if (out.gap.size() < most && p.h < below && listed.count(p.id) == 0) out.gap.push_back(p.id);
+            return !full || out.gap.size() < most;
+        });
+        out.count = carried_omissions(carried, known);
+        out.h = h_c;
+        return out;
     }
 
     // An own share into the admission: its job on the best tip with the current carried list, and the node does not wait
