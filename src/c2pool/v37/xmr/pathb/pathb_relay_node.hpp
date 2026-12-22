@@ -610,6 +610,49 @@ public:
         const NodeGuard g(*this);
         return fn(*node_);
     }
+    // ---- the node's own shares (a miner's, the CPU miner's; the caller's thread) ----
+    // One share judged under the node lock (PathbNode::on_own_share). One that waits for an input is no end: it takes a
+    // peer's object's way: a receipt into the receipt park, a carrier into the deferred store, indexed under its cause,
+    // the input asked of a peer (never of this node), run again when the input is held. It is outside the caps of both
+    // (P-09, P-47): the miners' submit budget and the bin's end bound it. A RandomxFailure leaves to the caller, as
+    // before (the own-share runner keeps the share).
+    NodeEventResult own_share(const PathbJob& job, std::uint32_t nonce, const Hash32& pow_hash, std::uint64_t tag = 0) {
+        NodeEventResult r;
+        Effects fx;
+        {
+            const NodeGuard g(*this);
+            r = node_->on_own_share(job, nonce, pow_hash, tag);
+            if (r.action != NodeAction::Parked) return r;
+            Job j{Job::Kind::Carrier, PathbNode::kOwnPeer, PathbNode::kOwnPeer, {}, 0, false, true};
+            j.own_id = r.own_id;
+            j.tag = tag;
+            j.origin_h = job.h;
+            own_settled_locked(j, r, fx);
+        }
+        run_effects(fx);
+        return r;
+    }
+    // The own shares whose end came after their submit, since the last call: why each does not count (empty: it counts).
+    std::vector<PathbNode::OwnEnd> take_own_ends() {
+        const NodeGuard g(*this);
+        std::vector<PathbNode::OwnEnd> out = node_->take_own_ends();
+        out.insert(out.end(), own_ends_.begin(), own_ends_.end());
+        own_ends_.clear();
+        return out;
+    }
+    // The own shares that wait for an input now (they are in memory only: a restart loses them).
+    std::size_t own_waiting() {
+        std::size_t n = 0;
+        {
+            const NodeGuard g(*this);
+            n = node_->own_deferred();
+            for (const auto& [key, e] : parked_receipts_) n += e.second.own() ? 1 : 0;
+        }
+        std::lock_guard<std::mutex> lk(vmtx_);
+        for (const auto* q : {&own_q_, &own_retry_})
+            for (const Job& j : *q) n += j.own() ? 1 : 0;
+        return n;
+    }
 
     // ---- the link layer's handlers ----
     // A frame from `peer` (a reader thread, or the KAT).
@@ -791,7 +834,7 @@ public:
             {
                 std::lock_guard<std::mutex> lk(vmtx_);
                 due_parked_locked();
-                jobs.swap(vq_);
+                while (!vq_.empty() || !own_q_.empty()) jobs.push_back(next_job_locked());
                 vbusy_ += jobs.size();
             }
             for (Job& j : jobs) {
@@ -909,9 +952,12 @@ public:
     void test_effects(std::vector<ParkedFrame> retry, std::vector<ParkedFrame> rerun,
                       std::vector<std::pair<ParkedFrame, Hash32>> not_keyed, std::vector<PathbNode::DrainedResult> pens) {
         Effects fx;
-        fx.rx_retry = std::move(retry);
-        fx.rx_rerun = std::move(rerun);
-        fx.rx_not_keyed = std::move(not_keyed);
+        {
+            const NodeGuard g(*this);
+            for (ParkedFrame& f : retry) fx.rx_retry.push_back(taken_locked(std::move(f)));
+            for (ParkedFrame& f : rerun) fx.rx_rerun.push_back(taken_locked(std::move(f)));
+            for (auto& [f, seed] : not_keyed) fx.rx_not_keyed.emplace_back(taken_locked(std::move(f)), seed);
+        }
         fx.penalties = std::move(pens);
         run_effects(fx);
     }
@@ -1499,6 +1545,11 @@ private:
         std::uint64_t origin_h = 0;  // a parked receipt's origin height h(r) (0: its P_r not held yet)
         PathbNode::Arrival arrival{};  // a reply to the node's own FC_GETCARRIER: its arrival (E-194)
         std::uint8_t key_fails = 0;    // tip events that found it held with its seed's keying failed, the seed not keyed
+        // an own share that waited for an input (the node itself as its sender): its receipt id, and its caller's tag. It
+        // is outside the caps of the parks and the queues. No id: any other job
+        Hash32 own_id{};
+        std::uint64_t tag = 0;
+        bool own() const { return own_id != Hash32{}; }
     };
     static constexpr std::size_t kRependLogIds = 16;  // the re-pended ids named on one re-pend offer line
     static constexpr std::uint8_t kSeedKeyFailsMax = 2;  // a held job's count at which it is dropped
@@ -2009,6 +2060,14 @@ private:
 
     // ---- the verify pool ----
     void enqueue_job(Job j) {
+        if (j.peer == PathbNode::kOwnPeer) {  // the node's own: its own queue, no budget, never dropped (run_own)
+            {
+                std::lock_guard<std::mutex> lk(vmtx_);
+                own_q_.push_back(std::move(j));
+            }
+            vcv_.notify_one();
+            return;
+        }
         // P-15 at arrival: above the peer's valid-object budget an unsolicited frame is DROPPED (counted; no token)
         if (!j.solicited && !j.rerun && !valid_has(j.peer)) {
             st_.p15_drops++;
@@ -2027,6 +2086,10 @@ private:
     void park_job(Job j, std::uint64_t not_before_ms) {
         std::lock_guard<std::mutex> lk(vmtx_);
         j.not_before_ms = not_before_ms;
+        if (j.peer == PathbNode::kOwnPeer) {  // outside parked_max
+            own_retry_.push_back(std::move(j));
+            return;
+        }
         if (parked_.size() >= o_.parked_max && !parked_.empty()) {
             parked_.pop_front();  // the oldest goes: no penalty
             st_.queue_dropped++;
@@ -2043,18 +2106,34 @@ private:
                 ++it;
             }
         }
+        for (auto it = own_retry_.begin(); it != own_retry_.end();) {
+            if (it->not_before_ms <= t) {
+                own_q_.push_back(std::move(*it));
+                it = own_retry_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    // Under vmtx_, with a job queued: the next one: while both queues have one, one of each in turn.
+    Job next_job_locked() {
+        own_turn_ = !own_turn_;
+        std::deque<Job>& q = own_q_.empty() || (!vq_.empty() && !own_turn_) ? vq_ : own_q_;
+        Job j = std::move(q.front());
+        q.pop_front();
+        return j;
     }
     void verify_loop() {
         while (running_) {
             Job j;
             {
                 std::unique_lock<std::mutex> lk(vmtx_);
-                vcv_.wait_for(lk, std::chrono::milliseconds(200), [&] { return !vq_.empty() || !running_; });
+                vcv_.wait_for(lk, std::chrono::milliseconds(200),
+                              [&] { return !vq_.empty() || !own_q_.empty() || !running_; });
                 if (!running_) break;
                 due_parked_locked();
-                if (vq_.empty()) continue;
-                j = std::move(vq_.front());
-                vq_.pop_front();
+                if (vq_.empty() && own_q_.empty()) continue;
+                j = next_job_locked();
                 ++vbusy_;
             }
             run_job(std::move(j));
@@ -2065,6 +2144,10 @@ private:
     // One job: the sender's token, then the admission under the node lock; the token goes back unless the outcome
     // costs one (STRIKE) or bans.
     void run_job(Job j) {
+        if (j.peer == PathbNode::kOwnPeer) {
+            run_own(std::move(j));
+            return;
+        }
         if (src_banned(j.src)) {
             st_.banned_src_dropped++;
             return;
@@ -2172,6 +2255,106 @@ private:
         if (!kept) refund(j);
         run_effects(fx);
     }
+    // The second run of the node's own work: an own share that waited for an input, or a receipt a switch could not put
+    // back (park_unheld_locked). Judged as any object is, its RandomX computed here; no token is taken and nobody is
+    // charged. A RandomX failure runs it again after park_retry_ms, however often (a seed not keyed: no alarm).
+    void run_own(Job j) {
+        NodeEventResult r;
+        Effects fx;
+        bool later = false, alarm = false;  // run again: a RandomX failure, or the relay stops (own_waiting counts it)
+        std::string why;
+        {
+            const NodeGuard g(*this);
+            try {
+                if (!running_) {
+                    later = true;
+                } else if (j.kind == Job::Kind::Carrier) {
+                    r = node_->own_carrier_again(j.frame);
+                } else if (std::vector<NodeEventResult> rs = node_->on_receipts(PathbNode::kOwnPeer, j.frame); rs.size() == 1) {
+                    r = std::move(rs[0]);
+                    if (r.action == NodeAction::Parked) r.own_receipt = j.frame;
+                }
+            } catch (const RandomxFailure& e) {
+                later = true;
+                alarm = !not_keyed_seed(e);
+                why = e.what();
+            }
+            if (!later) {
+                own_settled_locked(j, r, fx);
+                take_rx_failed_locked(fx);
+            }
+        }
+        if (later) {
+            if (alarm) rx_alarm("own share", why);
+            park_job(std::move(j), now_ms() + o_.park_retry_ms);
+            return;
+        }
+        run_effects(fx);
+    }
+    // Under the node lock: what follows a run of the node's own work `j` with the result `r`. One that waits for an input
+    // goes to the park of its kind with the asks it made; anything else ends an own share: it counts, or `own_end_locked`
+    // keeps why not.
+    void own_settled_locked(const Job& j, const NodeEventResult& r, Effects& fx) {
+        const bool runs_again = r.action == NodeAction::Parked && r.admit.missing && rerun_cause(*r.admit.missing);
+        if (r.own_parked && node_->parked_held(*r.own_parked)) {  // in the deferred store until its cause or its bin's end
+            if (runs_again) after_result_locked(PathbNode::kOwnPeer, r, *r.own_parked, fx, false, true);
+            return;
+        }
+        if (runs_again && !r.own_receipt.empty()) {
+            const Hash32 key = receipt_key(r.own_receipt);
+            Job k = j;
+            k.kind = Job::Kind::Receipt;
+            k.frame = r.own_receipt;
+            park_receipt_locked(key, k.asked, k);
+            after_result_locked(PathbNode::kOwnPeer, r, std::nullopt, fx, false, false, key);
+            return;
+        }
+        if (r.action != NodeAction::Parked)
+            after_result_locked(PathbNode::kOwnPeer, r, std::nullopt, fx, false, j.kind == Job::Kind::Carrier);
+        if (!j.own()) return;
+        own_end_locked(j, r.action == NodeAction::Parked ? std::string(node_->cannot_judge()) : node_->own_refusal(r));
+    }
+    // Under the node lock: an own share that waited is at its end: `why` it does not count; empty: it counts.
+    void own_end_locked(const Job& j, const std::string& why) {
+        if (node_->own_note(j.own_id))
+            node_->own_ended(j.own_id, why);
+        else
+            own_ends_.push_back(PathbNode::OwnEnd{j.own_id, j.tag, why});
+    }
+    // Under the node lock: the receipts a switch could not put back into the pending set because their Monero parent was
+    // not held at that moment: into the receipt park, indexed under that parent, its context asked of a peer. An own
+    // share among them is outside the park's cap; the others count there, as a peer's.
+    void park_unheld_locked(Effects& fx) {
+        for (const ReceiptBodyV3& b : node_->take_unheld()) {
+            const std::optional<std::vector<std::uint8_t>> f =
+                    encode_fb_receipts(chain_id_, std::vector<ReceiptBodyV3>{b}, p_);
+            if (!f) continue;
+            Job j{Job::Kind::Receipt, PathbNode::kOwnPeer, PathbNode::kOwnPeer, *f, 0, false, true};
+            if (const std::optional<PathbNode::OwnNote> n = node_->own_note(receipt_id(b))) {
+                j.own_id = receipt_id(b);
+                j.tag = n->tag;
+                j.origin_h = n->h;
+            }
+            const Hash32 key = receipt_key(*f);
+            park_receipt_locked(key, {}, j);
+            NodeEventResult r;
+            r.action = NodeAction::Parked;
+            r.admit.missing = Missing::MoneroBlock;
+            r.admit.fetch = b.blob.prev_id;
+            after_result_locked(PathbNode::kOwnPeer, r, std::nullopt, fx, false, false, key);
+        }
+    }
+    // Under the node lock: the peer that an object of the node itself is asked for: the first ready one its record
+    // `asked` does not name for this cause and object; with no record, the ready ones in turn. 0: none.
+    std::uint64_t own_ask_peer_locked(const std::set<std::tuple<std::uint64_t, Missing, Hash32>>* asked, Missing m,
+                                      const Hash32& object) {
+        const std::vector<std::uint64_t> ready = ready_peers();
+        if (ready.empty()) return 0;
+        if (asked == nullptr) return ready[own_ask_turn_++ % ready.size()];
+        for (const std::uint64_t p : ready)
+            if (asked->count(std::make_tuple(p, m, object)) == 0) return p;
+        return 0;
+    }
     // The placement on the owner. The carriers it releases whose admission fails with a RandomX failure come back
     // from the node (take_rx_failed) and are parked and run again; the placed carrier keeps its result and effects.
     // A RandomX failure of this frame's own re-admission parks this frame (its solicited state kept). src: the source
@@ -2260,6 +2443,10 @@ private:
     // of them at each Monero tip event (on_monero_tip); a job is dropped at the second tip event in its life that finds
     // its seed's keying failed since the previous event and the seed not keyed (no strike, no ban).
     void hold_by_seed(Job j, const Hash32& seed) {
+        if (j.peer == PathbNode::kOwnPeer) {  // the node's own work: no cap, no drop; tried again
+            park_job(std::move(j), now_ms() + o_.park_retry_ms);
+            return;
+        }
         st_.rx_not_keyed++;
         {
             std::lock_guard<std::mutex> lk(vmtx_);
@@ -2432,6 +2619,18 @@ private:
         return valid_bucket_locked(p).tokens;
     }
 
+    // A frame taken out of the node to be run again, with the note of its own share (none: a peer's frame).
+    struct Taken {
+        ParkedFrame f;
+        std::optional<PathbNode::OwnNote> own;
+    };
+    // Under the node lock, in the hold that takes the frame out: its bin may close before its job is made, and the note
+    // goes with the bin.
+    Taken taken_locked(ParkedFrame f) const {
+        Taken t{std::move(f), std::nullopt};
+        if (t.f.peer == PathbNode::kOwnPeer) t.own = node_->own_note(t.f.id);
+        return t;
+    }
     // What follows an admission outcome outside the node lock.
     struct Effects {
         bool join = false;
@@ -2441,9 +2640,9 @@ private:
         std::vector<std::uint64_t> bans;                    // servers of refuted walked variants or body sets
         std::vector<std::string> bans_why;                  // one per entry of bans
         std::vector<std::uint64_t> strikes;                 // servers of walked body sets struck once
-        std::vector<ParkedFrame> rx_retry;                  // frames whose admission failed with a RandomX failure
-        std::vector<ParkedFrame> rx_rerun;                  // frames to run again after a counted RandomX failure
-        std::vector<std::pair<ParkedFrame, Hash32>> rx_not_keyed;  // ... failed on a seed not keyed: (frame, seed)
+        std::vector<Taken> rx_retry;                        // frames whose admission failed with a RandomX failure
+        std::vector<Taken> rx_rerun;                        // frames to run again after a counted RandomX failure
+        std::vector<std::pair<Taken, Hash32>> rx_not_keyed;  // ... failed on a seed not keyed: (frame, seed)
         std::vector<std::pair<std::uint64_t, std::uint64_t>> p15;  // released carriers placed: (peer, objects)
         std::vector<std::string> lines;                     // the STRIKE / REFUSE lines of the drained carriers
         std::vector<PathbNode::DrainedResult> penalties;    // the STRIKE and BAN verdicts of the drained carriers
@@ -2453,12 +2652,12 @@ private:
     // and their STRIKE and BAN verdicts charged to their senders as a received frame's are (run_effects).
     void take_rx_failed_locked(Effects& fx) {
         for (auto& [f, nk] : node_->take_rx_failed_seeded()) {
-            if (nk) fx.rx_not_keyed.emplace_back(std::move(f), *nk);
-            else fx.rx_retry.push_back(std::move(f));
+            if (nk) fx.rx_not_keyed.emplace_back(taken_locked(std::move(f)), *nk);
+            else fx.rx_retry.push_back(taken_locked(std::move(f)));
         }
         for (const PathbNode::PlacedRelease& c : node_->take_placed_released()) fx.p15.emplace_back(c.peer, c.objects);
         for (const PathbNode::DrainedResult& d : node_->take_drained()) {
-            account_locked(d.peer, d.action, d.row, d.verdict, d.omitted, d.repended, d.lost);
+            account_locked(d.peer, d.action, d.row, d.verdict, d.omitted, d.repended, d.lost, d.no_body);
             if (d.verdict == AdmitVerdict::Strike || d.verdict == AdmitVerdict::Refuse)
                 fx.lines.push_back("relay: peer " + std::to_string(d.peer) +
                                    (d.verdict == AdmitVerdict::Strike ? " STRIKE: " : " REFUSE: ") +
@@ -2467,6 +2666,7 @@ private:
                 (d.verdict == AdmitVerdict::Strike || d.verdict == AdmitVerdict::Ban))
                 fx.penalties.push_back(d);
         }
+        park_unheld_locked(fx);  // the receipts of a switch that wait for their Monero parent
     }
     // After the node lock: a drained carrier's STRIKE costs its sender the verdict's tokens and its BAN bans the sender
     // with its reason, as for a received frame (apply_result), by the source recorded with the frame. A sender whose
@@ -2489,7 +2689,7 @@ private:
     // node placed on its own (drained or walk-bound): the verdict by row, the per-peer omission log, the line of a switch
     // by the journal.
     void account_locked(std::uint64_t peer, NodeAction action, RowId row, AdmitVerdict verdict, std::uint64_t omitted,
-                        std::uint64_t repended, std::uint64_t lost) {
+                        std::uint64_t repended, std::uint64_t lost, std::uint64_t no_body) {
         const bool from_peer = peer != 0 && peer != PathbNode::kOwnPeer;
         if (from_peer && action != NodeAction::None && action != NodeAction::NodeInternal) {  // verdicts by row
             std::lock_guard<std::mutex> lk(omtx_);
@@ -2506,8 +2706,12 @@ private:
         if (action == NodeAction::Switched) {
             const PathbNode::SwitchCounts& sc = node_->switch_counts();
             log("relay: switch by the journal: re-pended " + std::to_string(repended) + ", lost " + std::to_string(lost) +
-                " (re-pended since start " + std::to_string(sc.repended) + ", carried " + std::to_string(sc.carried) +
-                ", sealed pending " + std::to_string(sc.sealed_pending) + ")");
+                ", no body " + std::to_string(no_body) + " (re-pended since start " + std::to_string(sc.repended) +
+                ", carried " + std::to_string(sc.carried) + ", sealed pending " + std::to_string(sc.sealed_pending) +
+                ", put aside for a Monero parent " + std::to_string(sc.repend_waits) + ")" +
+                (no_body == 0 ? std::string()
+                              : "; what a carrier without its body carried is not put back, receipts of this node's own "
+                                "miners may be among it"));
         }
     }
     // Under the node lock: the requests a DEFER names, sent to the object's sender (FC_GETHEADERS of t's branch,
@@ -2516,10 +2720,11 @@ private:
     // carrier: the object is a carrier (its Monero context climbs to P-07), else a receipt (P-06).
     // receipt: a DEFERred receipt this node parked (park_receipt_locked): indexed under its cause by its key; each peer
     // is asked for one cause and object at most once per parked receipt; a TipBodies bind runs on every re-run.
+    // An object of the node itself: its requests go to a peer (own_ask_peer_locked).
     void after_result_locked(std::uint64_t peer, const NodeEventResult& r, std::optional<Hash32> digest, Effects& fx,
                              bool relayed = true, bool carrier = true, std::optional<Hash32> receipt = std::nullopt) {
         if (relayed && r.admit.missing == Missing::ClaimAlarm) claim_charge(peer);
-        account_locked(peer, r.action, r.admit.row, r.admit.verdict, r.omitted, r.repended, r.lost);
+        account_locked(peer, r.action, r.admit.row, r.admit.verdict, r.omitted, r.repended, r.lost, r.no_body);
         switch (r.action) {
             case NodeAction::JoinerPath: fx.join = true; break;
             case NodeAction::Placed:
@@ -2556,20 +2761,22 @@ private:
         }
         // a parked receipt asks each peer for one cause and object at most once; its TipBodies bind runs every time;
         // a gone link (a re-run of a receipt it sent) is neither asked nor recorded
-        const bool gone = asked != nullptr && !peer_known(peer);
+        const bool own = peer == PathbNode::kOwnPeer;
+        const std::uint64_t to = own ? own_ask_peer_locked(asked, m, r.admit.fetch) : peer;
+        const bool gone = (own || asked != nullptr) && !peer_known(to);
         const auto may = [&](const Hash32& object) {
-            return kept && !gone && (asked == nullptr || asked->emplace(peer, m, object).second);
+            return kept && !gone && (asked == nullptr || asked->emplace(to, m, object).second);
         };
         switch (m) {
             case Missing::TipUnknown:
             case Missing::TipHeaders:
-                if (may(r.admit.fetch)) request_tip_headers(peer, r.admit.fetch_from, r.admit.fetch, d, receipt ? receipt : d);
+                if (may(r.admit.fetch)) request_tip_headers(to, r.admit.fetch_from, r.admit.fetch, d, receipt ? receipt : d);
                 break;
             case Missing::ClosureBodies:  // the relay record first: an id in flight to that peer is not asked again
-                if (!relay_withheld(peer, r.admit.fetch) && may(r.admit.fetch)) request_body_set(peer, r.admit.fetch, d);
+                if (!relay_withheld(to, r.admit.fetch) && may(r.admit.fetch)) request_body_set(to, r.admit.fetch, d);
                 break;
             case Missing::Bodies:
-                if (!relay_withheld(peer, r.admit.fetch) && may(r.admit.fetch)) request_carrier(peer, r.admit.fetch);
+                if (!relay_withheld(to, r.admit.fetch) && may(r.admit.fetch)) request_carrier(to, r.admit.fetch);
                 break;
             case Missing::TipBodies: {
                 const PathbNode::WalkBind wb = node_->bind_walked_branch(r.admit.bind);
@@ -2580,8 +2787,8 @@ private:
                     if (d) {
                         parked_by_cause_[m].erase(*d);
                         if (std::optional<ParkedFrame> f = node_->take_parked(*d)) {
-                            if (wb.rx_not_keyed) fx.rx_not_keyed.emplace_back(std::move(*f), *wb.rx_not_keyed);
-                            else fx.rx_rerun.push_back(std::move(*f));
+                            if (wb.rx_not_keyed) fx.rx_not_keyed.emplace_back(taken_locked(std::move(*f)), *wb.rx_not_keyed);
+                            else fx.rx_rerun.push_back(taken_locked(std::move(*f)));
                         }
                     }
                 }
@@ -2593,10 +2800,10 @@ private:
                 if (!wb.need_bodies.empty()) {  // the relay record before the node's C-6 record and `may`
                     std::vector<Hash32> todo;
                     for (const Hash32& id : wb.need_bodies)
-                        if (!relay_withheld(peer, id)) todo.push_back(id);
-                    if (!todo.empty() && (!d || node_->may_ask(*d, peer)))
+                        if (!relay_withheld(to, id)) todo.push_back(id);
+                    if (!todo.empty() && (!d || node_->may_ask(*d, to)))
                         for (const Hash32& id : todo)
-                            if (may(id)) request_body_set(peer, id, std::nullopt);
+                            if (may(id)) request_body_set(to, id, std::nullopt);
                 }
                 if (!wb.placed.empty()) fx.rerun.insert(Missing::TipBodies);
                 break;
@@ -2609,10 +2816,10 @@ private:
                     st_.ctx_held++;  // the block is held: a context brings no weights (the frame waits for its input)
                     break;
                 }
-                if (may(r.admit.fetch)) fx.ctx.emplace_back(r.admit.fetch, peer, carrier ? CtxClass::Carrier : CtxClass::Receipt);
+                if (may(r.admit.fetch)) fx.ctx.emplace_back(r.admit.fetch, to, carrier ? CtxClass::Carrier : CtxClass::Receipt);
                 break;
             case Missing::MissingBucket:
-                if (may(r.admit.fetch)) bucket_fetch(r.admit.fetch, r.admit.fetch_bin, peer);
+                if (may(r.admit.fetch)) bucket_fetch(r.admit.fetch, r.admit.fetch_bin, to);
                 break;
             default: break;  // ParentUnknown: the node's own FC_GETCARRIER; MissingRef: a served bucket's references
         }
@@ -2854,24 +3061,31 @@ private:
             default: return false;
         }
     }
+    // A frame of the deferred store as a job again: with its sender, its source and its count; an own share's with its
+    // id, its tag and its bin.
+    Job again_job(Taken& t) {
+        ParkedFrame& f = t.f;
+        Job j{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true};
+        j.key_fails = f.key_fails;
+        if (t.own) {
+            j.own_id = f.id;
+            j.tag = t.own->tag;
+            j.origin_h = t.own->h;
+        }
+        return j;
+    }
     void run_effects(Effects& fx) {
         for (const std::string& l : fx.lines) log(l);  // after the node lock
         fx.lines.clear();
-        for (ParkedFrame& f : fx.rx_retry) {  // parked and run again (no token)
+        for (Taken& f : fx.rx_retry) {  // parked and run again (no token)
             rx_alarm("released carrier");
-            Job j{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true};
-            j.key_fails = f.key_fails;
-            park_job(std::move(j), now_ms() + o_.park_retry_ms);
+            park_job(again_job(f), now_ms() + o_.park_retry_ms);
         }
-        for (ParkedFrame& f : fx.rx_rerun) {
-            Job j{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true};
-            j.key_fails = f.key_fails;
-            park_job(std::move(j), now_ms() + o_.park_retry_ms);
+        for (Taken& f : fx.rx_rerun) {
+            park_job(again_job(f), now_ms() + o_.park_retry_ms);
         }
         for (auto& [f, seed] : fx.rx_not_keyed) {  // no alarm: held by seed (no token)
-            Job j{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true};
-            j.key_fails = f.key_fails;
-            hold_by_seed(std::move(j), seed);
+            hold_by_seed(again_job(f), seed);
         }
         fx.rx_not_keyed.clear();
         for (const auto& [peer, n] : fx.p15) valid_count(peer, n);  // a released carrier's first placement (P-15)
@@ -2962,7 +3176,7 @@ private:
     // The parked digests run again (each a new job of its sender; a parked receipt is due), with the frames marked for a
     // re-walk when `rewalk`.
     void rerun_digests(const std::vector<Hash32>& ds, bool rewalk) {
-        std::vector<ParkedFrame> again;
+        std::vector<Taken> again;
         std::vector<Job> again_receipts;
         std::size_t rewalked = 0;
         std::size_t room = verify_room();
@@ -2970,7 +3184,7 @@ private:
             const NodeGuard g(*this);
             for (const Hash32& d : ds) {
                 if (std::optional<ParkedFrame> f = node_->take_parked(d)) {
-                    again.push_back(std::move(*f));
+                    again.push_back(taken_locked(std::move(*f)));
                 } else {
                     const auto it = parked_receipts_.find(d);
                     if (it != parked_receipts_.end()) receipt_due_[it->second.first] = d;
@@ -2979,17 +3193,15 @@ private:
             if (rewalk) {
                 std::vector<ParkedFrame> rw = node_->take_rewalk_frames();
                 rewalked = rw.size();
-                for (ParkedFrame& f : rw) again.push_back(std::move(f));
+                for (ParkedFrame& f : rw) again.push_back(taken_locked(std::move(f)));
             }
             room = room > again.size() ? room - again.size() : 0;
             take_due_receipts_locked(room, again_receipts);
         }
         st_.rewalks += rewalked;
-        for (ParkedFrame& f : again) {
+        for (Taken& f : again) {
             st_.parked_reruns++;
-            Job j{Job::Kind::Carrier, f.peer, recorded_src(f.peer, f.src), std::move(f.frame), 0, f.solicited, true};
-            j.key_fails = f.key_fails;
-            enqueue_job(std::move(j));
+            enqueue_job(again_job(f));
         }
         for (Job& j : again_receipts) {
             st_.parked_reruns++;
@@ -3021,24 +3233,32 @@ private:
     // as a re-run: the sender's RandomX token taken and given back like any job's, no P-15 gate at its arrival, P-15
     // counted at its first admission), at most the pending set's cap (P-09; a first-in-first-out store of its own,
     // not the pending set's overflow order): over it the oldest goes, with its asks. The same receipt parked again
-    // keeps the asks made for it and the larger count of the two copies.
+    // keeps the asks made for it and the larger count of the two copies. An own share's receipt (Job::own) neither
+    // counts in the cap nor goes for it, and a peer's copy of it leaves it one.
     void park_receipt_locked(const Hash32& key, std::set<std::tuple<std::uint64_t, Missing, Hash32>> asked, const Job& j) {
         std::uint8_t key_fails = j.key_fails;
+        const Job* own = j.own() ? &j : nullptr;
         const auto it = parked_receipts_.find(key);
         if (it != parked_receipts_.end()) {
             asked.insert(it->second.second.asked.begin(), it->second.second.asked.end());
             key_fails = std::max(key_fails, it->second.second.key_fails);
             parked_receipt_order_.erase(it->second.first);
             receipt_due_.erase(it->second.first);
+            if (own == nullptr && it->second.second.own()) own = &it->second.second;
         }
-        Job k{j.kind, j.peer, j.src, j.frame, 0, j.solicited, true, std::move(asked), receipt_origin_locked(j.frame)};
+        const Job& from = own != nullptr ? *own : j;
+        Job k{j.kind, from.peer, from.src, j.frame, 0, j.solicited, true, std::move(asked),
+              own != nullptr ? own->origin_h : receipt_origin_locked(j.frame)};
         k.key_fails = key_fails;
+        k.own_id = from.own_id;
+        k.tag = from.tag;
+        const bool capped = !k.own();
         const std::uint64_t seq = ++parked_receipt_seq_;
         parked_receipts_[key] = std::make_pair(seq, std::move(k));
-        parked_receipt_order_[seq] = key;
+        if (capped) parked_receipt_order_[seq] = key;
         st_.receipts_parked++;
         const std::uint64_t cap = node_->pending_cap();
-        while (parked_receipts_.size() > cap && !parked_receipt_order_.empty()) {
+        while (parked_receipt_order_.size() > cap) {
             const auto [old_seq, old] = *parked_receipt_order_.begin();
             parked_receipt_order_.erase(parked_receipt_order_.begin());
             receipt_due_.erase(old_seq);
@@ -3069,7 +3289,8 @@ private:
         return node_->held_origin(r.blob.prev_id).value_or(0);
     }
     // SPEC DEFER: a parked receipt is dropped without strike when its origin bin seals on the best chain (with its asks
-    // and index entries); once per move of the best chain's record H(L) (the tick).
+    // and index entries); once per move of the best chain's record H(L) (the tick). An own share's: its end (its bin is
+    // known from its job, also while its Monero parent is not held).
     void sweep_sealed_receipts() {
         const NodeGuard g(*this);
         if (parked_receipts_.empty()) return;
@@ -3080,8 +3301,9 @@ private:
         for (const auto& [key, e] : parked_receipts_)
             if (e.second.origin_h != 0 && !open_at(*H, e.second.origin_h, p_.open_bins)) sealed.push_back(key);
         for (const Hash32& key : sealed) {
-            (void)take_parked_receipt_locked(key);
+            const std::optional<Job> j = take_parked_receipt_locked(key);
             st_.parked_receipts_sealed++;
+            if (j && j->own()) own_end_locked(*j, PathbNode::kOwnSealed);
         }
     }
     void unindex_receipt_locked(const Hash32& key) {
@@ -5262,9 +5484,11 @@ private:
     std::uint64_t swept_frames_record_ = 0;
     std::uint64_t index_adds_ = 0;  // digests indexed since the last prune of the park index  // the best chain's H(L) at the last seal sweep of the parked frames
     std::map<Hash32, std::pair<std::uint64_t, Job>> parked_receipts_;  // DEFERred receipts by key: (seq, job and asks)
-    std::map<std::uint64_t, Hash32> parked_receipt_order_;             // by seq: the oldest first (P-09)
+    std::map<std::uint64_t, Hash32> parked_receipt_order_;             // by seq: the oldest first (P-09); no own share's
     std::uint64_t parked_receipt_seq_ = 0;
     std::map<std::uint64_t, Hash32> receipt_due_;  // parked receipts whose cause resolved, by seq: run again with room
+    std::vector<PathbNode::OwnEnd> own_ends_;      // own shares at their end, their note gone from the node (take_own_ends)
+    std::uint64_t own_ask_turn_ = 0;               // own_ask_peer_locked: the requests with no record so far
     std::uint64_t swept_record_ = 0;               // the best chain's H(L) at the last seal sweep of the receipt park
     bool bucket_stalled_ = false;
     bool reask_due_ = false;
@@ -5290,6 +5514,9 @@ private:
     std::condition_variable vcv_;
     std::deque<Job> vq_;
     std::deque<Job> parked_;
+    std::deque<Job> own_q_;      // the node's own work to run again (run_own): no cap, never dropped
+    std::deque<Job> own_retry_;  // ... after a RandomX failure, each at its time
+    bool own_turn_ = false;      // the verify workers take from vq_ and own_q_ in turn
     struct SeedHeld {
         std::uint64_t seq = 0;
         Job job;

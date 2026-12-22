@@ -24,17 +24,38 @@
 //                 hold no seed (its Monero parent's seed not held)
 //   give_seed     the seed of a held template that has none, found later:
 //                 written under the template's own id (no new id)
-//   rebuild_blob  the issued job's hashing blob
+//   rebuild_blob  the issued job's hashing blob, and whether its template is
+//                 withdrawn; under this source's own lock only
 //   network_job   an issued job for a Monero block (the exact gate, the
 //                 publish arms' candidate, the found line)
-//   issued        an issued job for the node's own share: none once its
-//                 template was withdrawn (clear())
+//   issued        an issued job for the node's own share: none when the share
+//                 does not count by the arrival rule
 //   clear()       the template withdrawn; the issued jobs stay for a Monero
-//                 block found on them, withdrawn for own shares
-// Issued jobs are kept for the last kKeptTemplates templates (a found block's
-// job lives as long): a stratum session's job ring (JOBS_RING) names jobs of at
-// most that many templates. The sessions held are the binds whose get_job has
-// not run yet (a bind and its get_job run in one make_job) and the own slot.
+//                 block found on them, for own shares by the arrival rule
+// THE ARRIVAL RULE (share_counts, its one place; asked by the stratum after a
+// submit's hash and after its Monero block went out, by main's share sink and
+// by the runner of the kept own shares):
+//   * one counter orders the submits (arrival(): the listener takes a number
+//     when it has read a submit's whole line) and the withdrawals (clear());
+//     no clock;
+//   * a share that came before its job was withdrawn counts, whenever it is
+//     checked;
+//   * one that came after it counts too while the late rule says so (main's:
+//     late_share_counts: a Monero block on that job is still possible and the
+//     node can judge now);
+//   * neither counts once the job was withdrawn for good (TakenBack::Final: the
+//     node's data is broken, its state rests on claims, the launch order's
+//     jobs), and of a launch order that is over (Over) the jobs themselves go.
+// THE RING OF JOBS. An issued job goes when kKeptTemplates newer ids have each
+// given a job or stand at a higher Monero height; until then it is kept for a
+// share and for a found block. An id counts from its first job, not from the
+// moment it is taken, so a template that gives no job (no seed, a build that
+// fails) pushes no good job out while Monero is not past that job. The lowest id
+// goes, whichever build ended first: two builds can run at once (the listener's
+// and the CPU miner's). At most kKeptTemplates ids have jobs, as many as a
+// stratum session's job ring (JOBS_RING) can name. The sessions held are the
+// binds whose get_job has not run yet (a bind and its get_job run in one
+// make_job) and the own slot.
 // MinerSlot: the CPU miner's job per template; a template the miner got no job
 // for is counted once and named.
 //
@@ -62,6 +83,42 @@
 #include "impl/xmr/template/xmr_block_assembly.hpp"   // pathb_block_blob
 
 namespace c2pool::xmr::pathb {
+
+// Why a template is withdrawn: what becomes of a share on the jobs given out until then.
+enum class TakenBack : std::uint8_t {
+    Passing,  // the reason passes by itself: by the order of the share and the withdrawal, and by the late rule
+    Final,    // none counts any more; a Monero block found on one of the jobs still goes out
+    Over,     // the launch order cannot count again: the jobs go, no Monero block on one is taken either
+};
+// The kind of a template status that withdraws the template.
+inline TakenBack taken_back(TemplateStatus s) noexcept {
+    switch (s) {
+        case TemplateStatus::Hold:         // rules this build does not have: a job of before is right at its own tip
+        case TemplateStatus::ForkFuse:     // the same for Monero's rules
+        case TemplateStatus::NoPathbPeer:
+        case TemplateStatus::CatchingUp:
+        case TemplateStatus::Defer: return TakenBack::Passing;
+        // broken data; a state that rests on claims (a share whose tip the taken over chain does not hold would be
+        // deferred, not judged); the first position without an order that counts; the program ends
+        case TemplateStatus::Poisoned:
+        case TemplateStatus::RestsOnClaims:
+        case TemplateStatus::WaitingForChain:
+        case TemplateStatus::SignRefused:
+        // these two withdraw nothing
+        case TemplateStatus::Ok:
+        case TemplateStatus::NoTemplate: break;
+    }
+    return TakenBack::Final;
+}
+
+// THE LATE RULE of a node over its Monero index: may a share count now that came after its job was withdrawn for a
+// passing reason. It may while a Monero block on that job is still possible and the node can judge the share: the job's
+// parent `p_r` passes the test that a found block meets, the index knows of no chain that one block on it could not
+// reach by work, and `can_judge` says yes. The node is asked last: it may have to be waited for.
+template <class Index, class Judge>
+bool late_share_counts(const Index& index, const Hash32& p_r, Judge&& can_judge) {
+    return index.network_parent_publishable(p_r) && index.one_block_can_win(p_r) && can_judge();
+}
 
 // The Monero values of a template's height (from the native source when its
 // parent is the template's P_r).
@@ -120,8 +177,16 @@ class PathbJobSource final : public ::v37::xmr::stratum::ITemplateSource {
 public:
     static constexpr std::size_t kKeptTemplates = ::v37::xmr::stratum::XmrStratumSession::JOBS_RING;
     using MakeJob = std::function<std::optional<PathbJob>(const PathbTemplate&, const PathbSession&)>;
+    // The late rule: may a share count now that came after its job was withdrawn for a passing reason; `p_r`: the job's
+    // Monero parent. Unset: it never counts. Called without this source's lock.
+    using LateRule = std::function<bool(const Hash32& p_r)>;
 
     explicit PathbJobSource(MakeJob make) : make_(std::move(make)) {}
+    void set_late_rule(LateRule f) { late_ = std::move(f); }  // before the first submit
+    std::uint64_t arrival() override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return ++order_;
+    }
 
     // A new template (a new template id); returns the id.
     std::uint32_t set_template(const PathbTemplate& t, const JobNetwork& net) {
@@ -139,11 +204,41 @@ public:
         return next_id_locked();
     }
     // The template withdrawn: no new job; the issued jobs of the kept templates stay for a Monero block found on
-    // them (network_job, rebuild_blob, candidate) and are withdrawn for own shares (issued: a share on one is stale).
-    void clear() {
+    // them (network_job, rebuild_blob, candidate), and an own share on one counts by the arrival rule. One mark, the
+    // newest id and its number in the order, withdraws every id up to it, a job in the making included.
+    void clear(TakenBack why = TakenBack::Passing) {
         std::lock_guard<std::mutex> lk(mu_);
         tpl_.reset();
-        withdrawn_.insert(kept_.begin(), kept_.end());
+        if (tid_ != 0 && (marks_.empty() || marks_.back().upto < tid_)) marks_.push_back(Mark{tid_, ++order_});
+        if (why != TakenBack::Passing) final_ = tid_;
+        if (why == TakenBack::Over) {
+            ids_.clear();
+            jobs_.clear();
+        }
+    }
+    // THE ARRIVAL RULE: a share that came as number `arrival` (0: no number, as one that came after) on a job of
+    // `template_id` with the Monero parent `p_r` counts now.
+    bool share_counts(std::uint32_t template_id, const Hash32& p_r, std::uint64_t arrival) const {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (template_id <= final_) return false;
+            const std::uint64_t at = withdrawn_at_locked(template_id);
+            if (at == 0 || (arrival != 0 && arrival < at)) return true;
+        }
+        return late_ && late_(p_r);
+    }
+    // The same for a submit on an issued job: false when the job is not held any more. The late rule may wait for the
+    // node, so the stratum asks after the hash and after the job's Monero block went out.
+    bool share_counts(const ::v37::xmr::stratum::TemplateJob& job, std::uint32_t extra_nonce,
+                      std::uint64_t arrival) override {
+        Hash32 p_r{};
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const auto it = jobs_.find({job.template_id, extra_nonce});
+            if (it == jobs_.end()) return false;
+            p_r = it->second.p_r;
+        }
+        return share_counts(job.template_id, p_r, arrival);
     }
     bool has_template() const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -210,11 +305,13 @@ public:
                 fill(j->second, out);
                 return true;
             }
+            if (s) ++ids_[tid].building;
         }
         if (!s) {
             fill_peek(t, net, tid, out);
             return true;
         }
+        const BuildEnd build_end{*this, tid};  // on every exit from here, after the lock below is let go
         PathbSession session = *s;
         for (std::size_t i = 0; i < kExtraNonceBytes; ++i)
             session.extra_nonce[i] = static_cast<std::uint8_t>(extra_nonce >> (8 * i));
@@ -248,30 +345,31 @@ public:
         ij.zone = t.window.inputs.weights.zone;
         std::lock_guard<std::mutex> lk(mu_);
         fill(ij, out);
-        if (std::find(kept_.begin(), kept_.end(), tid) != kept_.end()) jobs_[{tid, extra_nonce}] = std::move(ij);
+        if (gave_job_locked(tid)) jobs_[{tid, extra_nonce}] = std::move(ij);
         ++issued_;
         return true;
     }
 
+    // An issued job for a submit, while it is held; withdrawn: its template is. No late rule here: nothing but this
+    // source's own lock stands before the hash and before a Monero block found on the job.
     bool rebuild_blob(std::uint32_t template_id, std::uint32_t extra_nonce,
                       ::v37::xmr::stratum::TemplateJob& out) override {
         std::lock_guard<std::mutex> lk(mu_);
         const auto it = jobs_.find({template_id, extra_nonce});
         if (it == jobs_.end()) return false;
         fill(it->second, out);
-        out.withdrawn = withdrawn_.count(template_id) != 0;  // a found block only; an own share on it is stale
+        out.withdrawn = template_id <= final_ || withdrawn_at_locked(template_id) != 0;
         return true;
     }
 
     std::uint32_t max_extra_nonces() const override { return UINT32_MAX; }
 
-    // An issued job for the node's own share: none once its template was withdrawn.
-    std::optional<IssuedJob> issued(std::uint32_t template_id, std::uint32_t extra_nonce) const {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (withdrawn_.count(template_id) != 0) return std::nullopt;
-        const auto it = jobs_.find({template_id, extra_nonce});
-        if (it == jobs_.end()) return std::nullopt;
-        return it->second;
+    // An issued job for the node's own share that came as number `arrival` (0: no number): none when it is not held or
+    // the share does not count by the arrival rule.
+    std::optional<IssuedJob> issued(std::uint32_t template_id, std::uint32_t extra_nonce, std::uint64_t arrival = 0) const {
+        std::optional<IssuedJob> j = network_job(template_id, extra_nonce);
+        if (j && !share_counts(template_id, j->p_r, arrival)) j.reset();
+        return j;
     }
     // An issued job for a Monero block found on it: while its template is kept, withdrawn or not.
     std::optional<IssuedJob> network_job(std::uint32_t template_id, std::uint32_t extra_nonce) const {
@@ -309,19 +407,71 @@ public:
     }
 
 private:
-    // The next template id for the current template; the ring keeps the issued jobs of the last kKeptTemplates ids.
+    // An id the ring follows: every id with jobs, every id a job is being built for, and the newest id.
+    struct Id {
+        std::uint64_t h = 0;        // its template's Monero height
+        std::size_t passed = 0;     // the newer ids that gave a job or stand at a higher Monero height
+        std::size_t building = 0;   // the builds under way
+        bool jobs = false;          // it gave a job
+    };
+    // The next template id for the current template.
     std::uint32_t next_id_locked() {
         ++next_tid_;
         if (next_tid_ == 0) ++next_tid_;
+        const std::uint32_t before = tid_;
         tid_ = next_tid_;
-        kept_.push_back(tid_);
-        while (kept_.size() > kKeptTemplates) {
-            const std::uint32_t old = kept_.front();
-            kept_.pop_front();
-            withdrawn_.erase(old);
-            jobs_.erase(jobs_.lower_bound({old, 0}), jobs_.upper_bound({old, UINT32_MAX}));
-        }
+        forget_locked(before);
+        for (auto& [id, k] : ids_)
+            if (k.h < tpl_->h) ++k.passed;
+        ids_[tid_].h = tpl_->h;
+        drop_passed_locked();
+        while (!marks_.empty() && marks_.front().upto < ids_.begin()->first) marks_.pop_front();
         return tid_;
+    }
+    // A job was built for `id`: true when the ring still follows the id. Its first job counts for every older id that
+    // its height did not count for already.
+    bool gave_job_locked(std::uint32_t id) {
+        const auto it = ids_.find(id);
+        if (it == ids_.end()) return false;  // passed kKeptTemplates times while it was built, or the jobs are gone
+        if (!it->second.jobs) {
+            it->second.jobs = true;
+            for (auto k = ids_.begin(); k != it; ++k)
+                if (k->second.h >= it->second.h) ++k->second.passed;
+            drop_passed_locked();
+        }
+        return true;
+    }
+    void drop_passed_locked() {
+        for (auto it = ids_.begin(); it != ids_.end();) {
+            if (it->second.passed < kKeptTemplates) {
+                ++it;
+                continue;
+            }
+            jobs_.erase(jobs_.lower_bound({it->first, 0}), jobs_.upper_bound({it->first, UINT32_MAX}));
+            it = ids_.erase(it);
+        }
+    }
+    // An id that gave no job, builds none and is not the newest can give none any more.
+    void forget_locked(std::uint32_t id) {
+        const auto it = ids_.find(id);
+        if (it != ids_.end() && id != tid_ && !it->second.jobs && it->second.building == 0) ids_.erase(it);
+    }
+    struct BuildEnd {
+        PathbJobSource& s;
+        std::uint32_t id;
+        ~BuildEnd() {
+            std::lock_guard<std::mutex> lk(s.mu_);
+            const auto it = s.ids_.find(id);
+            if (it == s.ids_.end()) return;
+            if (it->second.building != 0) --it->second.building;
+            s.forget_locked(id);
+        }
+    };
+    // The withdrawal's number of an id (the first mark at or above it); 0: not withdrawn.
+    std::uint64_t withdrawn_at_locked(std::uint32_t template_id) const {
+        for (const Mark& m : marks_)
+            if (m.upto >= template_id) return m.at;
+        return 0;
     }
     static void fill(const IssuedJob& j, ::v37::xmr::stratum::TemplateJob& out) {
         out.blob = j.hashing_blob;
@@ -351,14 +501,23 @@ private:
         return UINT64_MAX / n.difficulty_lo;
     }
 
+    // One withdrawal: every id up to `upto` that no earlier mark withdrew, at number `at` of the order.
+    struct Mark {
+        std::uint32_t upto = 0;
+        std::uint64_t at = 0;
+    };
+
     MakeJob make_;
     mutable std::mutex mu_;
     std::optional<PathbTemplate> tpl_;
     JobNetwork net_;
     std::uint32_t tid_ = 0;
     std::uint32_t next_tid_ = 0;
-    std::deque<std::uint32_t> kept_;
-    std::set<std::uint32_t> withdrawn_;  // kept templates withdrawn by clear() (own shares stale)
+    std::map<std::uint32_t, Id> ids_;    // the ring of jobs, by id
+    std::uint64_t order_ = 0;            // the arrival rule's counter: submits and withdrawals
+    std::deque<Mark> marks_;             // the withdrawals the followed ids can meet, the oldest first
+    std::uint32_t final_ = 0;            // every id up to it is withdrawn for good
+    LateRule late_;                      // set before the first submit
     std::map<std::pair<std::uint32_t, std::uint32_t>, IssuedJob> jobs_;
     std::map<std::uint32_t, PathbSession> sessions_;
     std::optional<std::pair<std::uint32_t, PathbSession>> own_;  // the CPU miner's slot
@@ -370,22 +529,18 @@ private:
 // holds no job of it; the caller reports pushed() or refused(); settle() counts a template the miner holds no job
 // for once and returns its line (no template: nothing counted).
 // The withdraw of the CPU miner's job (the source has no template): the miner stops and hands back its queued hits.
-// With the lane gate open each goes to `hit` (a Monero block among them goes to the publish arms, whose candidate
-// lookup refuses an abandoned or unheld parent); with it closed (HOLD, FORK-FUSE) they are dropped and counted.
+// Each goes to `hit`, the lane gate open or closed: a share counts by the job source's arrival rule, and a Monero block
+// goes to the publish arms, whose candidate lookup finds no job once the launch order is over and refuses an abandoned
+// or unheld parent.
 struct MinerWithdraw {
     std::size_t submitted = 0;   // hits handed to `hit`
     std::size_t network   = 0;   // of which Monero blocks
-    std::size_t dropped   = 0;   // hits dropped: the lane gate is closed
 };
 template <class Miner, class HitFn>
-MinerWithdraw withdraw_miner_job(Miner& miner, bool gate_closed, HitFn&& hit) {
+MinerWithdraw withdraw_miner_job(Miner& miner, HitFn&& hit) {
     MinerWithdraw w;
     auto hits = miner.clear_job();
     for (const auto& h : hits) {
-        if (gate_closed) {
-            ++w.dropped;
-            continue;
-        }
         if (h.network) ++w.network;
         hit(h);
         ++w.submitted;
@@ -398,7 +553,7 @@ MinerWithdraw withdraw_miner_job(Miner& miner, bool gate_closed, HitFn&& hit) {
 // (on_accepted_share, worker "cpu-miner", the node's payout address). `blocks` and `hits` count them.
 template <class Hit>
 void miner_hit_to_sink(::v37::xmr::stratum::IShareSink& sink, const Hit& h, const std::string& address,
-                       std::uint64_t& blocks, std::uint64_t& hits) {
+                       std::uint64_t& blocks, std::uint64_t& hits, std::uint64_t arrival = 0) {
     if (h.network) {
         ++blocks;
         sink.submit_network_block(h.template_id, h.nonce, h.extra_nonce);
@@ -415,6 +570,7 @@ void miner_hit_to_sink(::v37::xmr::stratum::IShareSink& sink, const Hit& h, cons
         acc.is_network_block = h.network;
         acc.worker = "cpu-miner";
         acc.address = address;
+        acc.arrival = arrival;
         sink.on_accepted_share(acc);
     }
 }

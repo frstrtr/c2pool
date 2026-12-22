@@ -361,7 +361,7 @@ bool XmrStratumServer::handle_login(XmrStratumSession& s, std::uint32_t req_id,
 }
 
 bool XmrStratumServer::handle_submit(XmrStratumSession& s, std::uint32_t req_id,
-                                     const SubmitFields& fields) {
+                                     const SubmitFields& fields, std::uint64_t arrival) {
     ParsedSubmit ps;
     const SubmitError perr = StratumDialect::parse_submit(fields, ps);
     if (perr == SubmitError::MalformedField) {
@@ -420,8 +420,9 @@ bool XmrStratumServer::handle_submit(XmrStratumSession& s, std::uint32_t req_id,
     if (network_block) {
         m_sink.submit_network_block(sj.template_id, ps.nonce, sj.extra_nonce);
     }
-    // a withdrawn template: the share is stale (its network block, if any, went out above)
-    if (tj.withdrawn) {
+    // the share does not count (its template was withdrawn, by the order of the two): it is stale. Asked here, after the
+    // hash and after its network block, if any, went out above: the answer may wait for a lock
+    if (!m_templates.share_counts(tj, sj.extra_nonce, arrival)) {
         return m_transport.send_line(
             s.client_id(),
             StratumDialect::build_error(req_id,
@@ -446,6 +447,8 @@ bool XmrStratumServer::handle_submit(XmrStratumSession& s, std::uint32_t req_id,
     acc.is_network_block = network_block;
     acc.worker = s.login().worker;
     acc.address = s.login().address;
+    acc.arrival = arrival;
+    acc.client = s.client_id();
     m_sink.on_accepted_share(acc);
 
     return m_transport.send_line(s.client_id(), StratumDialect::build_status_ok(req_id));

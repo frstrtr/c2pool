@@ -158,6 +158,7 @@ static std::optional<std::uint32_t>      g_stratum_submit_burst;      // --strat
 static std::optional<std::uint32_t>      g_stratum_ban_seconds;       // --stratum-ban-seconds S
 static std::optional<std::array<int, 4>> g_stratum_share_score;       // --stratum-share-score BAD,GOOD,BAN,CAP
 static std::optional<std::uint32_t>      g_stratum_login_timeout_ms;  // --stratum-login-timeout-ms MS
+static bool                              g_stratum_tell_not_counted = false;   // --stratum-tell-not-counted
 static std::uint32_t g_stratum_min_diff_shift = pbs::kStratumMinDiffShiftDefault;   // --stratum-min-diff-shift S
 
 // The Path B relay node's transport knobs.
@@ -837,6 +838,7 @@ static o2::StratumListenerOptions listener_options_of(const XmrNodeConfig& cfg) 
         lo.max_score = (*g_stratum_share_score)[3];
     }
     if (g_stratum_login_timeout_ms) lo.login_timeout_ms = static_cast<int>(*g_stratum_login_timeout_ms);
+    lo.tell_not_counted = g_stratum_tell_not_counted;
     return lo;
 }
 
@@ -1490,6 +1492,13 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     pb::PathbJobSource jobs([&relay](const pb::PathbTemplate& t, const pb::PathbSession& s) {
         return relay->with_node([&](pb::PathbNode& n) { return n.make_job(t, s); });
     });
+    // a share found after its job was withdrawn for a passing reason counts while a Monero block on that job is still
+    // possible, by the work of the chains the native index knows, and the node can judge the share now
+    jobs.set_late_rule([nn, &relay](const pb::Hash32& p_r) {
+        return pb::late_share_counts(nn->index(), p_r, [&relay] {
+            return relay->with_node([](pb::PathbNode& n) { return n.can_judge_own(); });
+        });
+    });
     struct FoundLine {
         std::string line;
         xweb::XmrWebFound web;
@@ -1563,42 +1572,86 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     }
     GatedShareSink sink(rx, jobs, *arm);
     std::atomic<std::uint64_t> own_shares{0}, own_placed{0}, own_pending{0}, own_other{0}, own_below_d{0}, own_stale{0};
-    // the own share path: on_own_share under the node lock; a RandomX failure keeps the share (job, nonce, pow hash)
-    // and the serve loop runs it again until it is placed or its job is no longer issued
+    std::atomic<std::uint64_t> own_waited{0}, own_late{0}, own_lost{0};  // waited for an input; of them counted; not counted
+    // THE WORDS about a share that was answered OK and does not count: one log line each, and the miner's line when it
+    // is asked for (StratumListener::share_not_counted). The reasons are the node's own flags, its rules' refusal, and
+    // what the job source says of the job. The listener is set before it starts.
+    o2::StratumListener* told = nullptr;
+    const auto not_counted = [&told](std::uint64_t client, const std::string& what, const std::string& why) {
+        if (told != nullptr) told->share_not_counted(client, what, why);
+    };
+    const auto share_name = [](std::uint32_t template_id, std::uint32_t nonce) {
+        return "template " + std::to_string(template_id) + " nonce " + std::to_string(nonce);
+    };
+    const auto node_why = [&relay] {
+        return relay->with_node([](pb::PathbNode& n) {
+            return n.can_judge_own() ? std::string() : std::string(n.cannot_judge());
+        });
+    };
+    // the own share path: PathbRelayNode::own_share (on_own_share under the node lock; one that waits for an input is
+    // parked and run again by the relay); a RandomX failure keeps the share (job, nonce, pow hash) and the serve loop
+    // runs it again until it is placed or it no longer waits (own_share_waits)
     pb::OwnShareRunner own_runner(
             [&relay](const pb::OwnShare& o) {
-                return relay->with_node([&](pb::PathbNode& n) { return n.on_own_share(o.job, o.nonce, o.pow_hash); });
+                return relay->own_share(o.job, o.nonce, o.pow_hash, o.client);
             },
-            [&jobs](const pb::OwnShare& o) { return jobs.issued(o.template_id, o.extra_nonce).has_value(); },
+            [&jobs, &relay](const pb::OwnShare& o) {
+                const std::optional<std::uint64_t> best = relay->with_node([](pb::PathbNode& n) { return n.best_record(); });
+                return pb::own_share_waits(jobs, o, best, pb::kRuledLaneParams.open_bins);
+            },
             [&](const std::string& l) {
                 std::lock_guard<std::mutex> lk(relay_log_mtx);
                 relay_log.push_back("ALARM: " + l);
+            },
+            [&](const pb::OwnShare& o) {
+                const std::optional<std::uint64_t> best = relay->with_node([](pb::PathbNode& n) { return n.best_record(); });
+                not_counted(o.client, share_name(o.template_id, o.nonce),
+                            pb::kept_refusal(jobs, o, best, pb::kRuledLaneParams.open_bins, node_why()));
             });
     const auto count_own = [&](const pb::NodeEventResult& r) {
         if (r.action == pb::NodeAction::Placed || r.action == pb::NodeAction::Switched) own_placed.fetch_add(1);
         else if (r.action == pb::NodeAction::Pending) own_pending.fetch_add(1);
+        else if (r.action == pb::NodeAction::Parked) own_waited.fetch_add(1);  // its end comes with take_own_ends
         else own_other.fetch_add(1);
+        if (!r.own_refused.empty()) not_counted(r.own_tag, "receipt " + hex_of(r.own_id).substr(0, 12), r.own_refused);
+        else if (r.action != pb::NodeAction::Parked && told != nullptr) told->share_counted(r.own_tag);
+    };
+    // the own shares whose end came after their submit: once per pass and at the stop
+    const auto own_ends = [&] {
+        for (const pb::PathbNode::OwnEnd& e : relay->take_own_ends()) {
+            if (e.why.empty()) {
+                own_late.fetch_add(1);
+                if (told != nullptr) told->share_counted(e.tag);
+                continue;
+            }
+            own_lost.fetch_add(1);
+            not_counted(e.tag, "receipt " + hex_of(e.id).substr(0, 12), e.why);
+        }
     };
     sink.set_on_share([&](const strat::AcceptedShare& s) {
-        const std::optional<pb::IssuedJob> j = jobs.issued(s.template_id, s.extra_nonce);
+        const std::optional<pb::IssuedJob> j = jobs.issued(s.template_id, s.extra_nonce, s.arrival);
         if (g_web) g_web->on_share(static_cast<double>(j ? j->d : 0), s.address, s.worker);
         if (!j) {
             own_stale.fetch_add(1, std::memory_order_relaxed);
+            not_counted(s.client, share_name(s.template_id, s.nonce),
+                        pb::job_refusal(jobs, s.template_id, s.extra_nonce, node_why()));
             return;
         }
         unsigned char h[32];
         std::copy(s.pow_hash.begin(), s.pow_hash.end(), h);
         if (!::xmr::coin::check_hash(h, j->d)) {
             own_below_d.fetch_add(1, std::memory_order_relaxed);
+            not_counted(s.client, share_name(s.template_id, s.nonce), "below the pool's share difficulty");
             return;
         }
         own_shares.fetch_add(1, std::memory_order_relaxed);
-        if (const std::optional<pb::NodeEventResult> r =
-                    own_runner.submit(pb::own_share_of(s.template_id, s.extra_nonce, *j, s.nonce, s.pow_hash)))
+        if (const std::optional<pb::NodeEventResult> r = own_runner.submit(
+                    pb::own_share_of(s.template_id, s.extra_nonce, *j, s.nonce, s.pow_hash, s.arrival, s.client)))
             count_own(*r);
     });
 
     o2::StratumListener listener(jobs, rx, sink, listener_options_of(cfg));
+    told = &listener;
     std::uint32_t en_base = 0;
     {
         std::random_device rd;
@@ -1652,7 +1705,7 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     std::unique_ptr<mine::CpuMiner> cpu_miner;
     const std::uint32_t mine_en = en_base - 1;
     pb::MinerSlot mine_slot(mine_en);
-    std::uint64_t mine_pushed = 0, mine_blocks = 0, mine_hits = 0, mine_gate_dropped = 0;
+    std::uint64_t mine_pushed = 0, mine_blocks = 0, mine_hits = 0;
     std::string mine_last_error;
     if (cfg.mine_enabled && mine_payee) {
         mine::MinerOptions mo;
@@ -1765,6 +1818,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     pb::ServePassState serve_state;  // the serve pass's state across passes (pathb_serve_pass.hpp)
     native::MinerDataEpoch last_epoch{};
     std::uint64_t last_refresh_s = 0, last_prune_s = 0, last_save_s = 0, last_status_s = 0, last_web_s = 0;
+    std::uint64_t last_kept_ms = 0;
+    o2::PortReopener port(poll_ms);
     pb::TemplateStatus tstatus = pb::TemplateStatus::NoTemplate;
     std::string tstatus_why;
     pb::TemplateLineState tline;  // the status and reason the template line last changed to (template_change_line)
@@ -1863,18 +1918,23 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     };
 
     // the --mine hit path (the drain of step 3 and step 5, and the ordered stop's hit run): a Monero block to the exact
-    // gate, a share or a block to the own-share hook (miner_hit_to_sink); defined before the loop for the teardown
+    // gate, a share or a block to the own-share hook (miner_hit_to_sink); defined before the loop for the teardown.
+    // A hit comes when this loop takes it from the miner; those taken at the head of a pass (mine_found) came before
+    // the pass withdraws a job
 #if defined(V37_XMR_O2_WITH_RANDOMX)
-    const auto on_hit = [&](const mine::MinerHit& h) {
-        pb::miner_hit_to_sink(sink, h, cfg.payout_address, mine_blocks, mine_hits);
+    std::deque<mine::MinerHit> mine_found;
+    std::uint64_t mine_found_at = 0;
+    const auto on_hit_at = [&](const mine::MinerHit& h, std::uint64_t arrival) {
+        pb::miner_hit_to_sink(sink, h, cfg.payout_address, mine_blocks, mine_hits, arrival);
     };
+    const auto on_hit = [&](const mine::MinerHit& h) { on_hit_at(h, jobs.arrival()); };
 #endif
 
     AltBytes alt_bytes;
     bool sign_refused = false;  // the loop ended by a launch sign that was not written, not by a stop signal
     bool port_refused = false;  // the loop ended by a miners' port that did not open when its time came
     while (!g_stop.load()) {
-        const std::uint64_t now = mono_s();
+        const std::uint64_t now_ms = pb::RelayClock::system().mono_ms(), now = now_ms / 1000;
         apply_alt_bytes(cfg, rows, nn->index(), alt_bytes, "follower");
 
         // 1. the follower pump (the consumer frontier: the last row whose RowWeights record is written)
@@ -1904,7 +1964,14 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                     },
                     [&] { relay->on_monero_tip(); });
         }
-        for (const pb::NodeEventResult& r : own_runner.run_kept()) count_own(r);  // the kept own shares
+        // two retries that go by time, not by the number of passes: once per --poll-ms. The kept own shares (RandomX
+        // failed inside the node), and the miners' port when its thread ended by itself
+        if (now_ms >= last_kept_ms + poll_ms) {
+            last_kept_ms = now_ms;
+            for (const pb::NodeEventResult& r : own_runner.run_kept()) count_own(r);
+        }
+        own_ends();
+        port.pass(listener, now_ms, [](const std::string& l) { std::printf("%s\n", l.c_str()); });
         if (inject_pump) inject_pump();
         if (publisher) publisher->tick();
         if (g_relay_partition_req.exchange(false) && g_relay_partition_s) {
@@ -1937,11 +2004,18 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
         //    a Monero tip, the source's prev_id, or (behind the refresh throttle) the source's epoch or no template
         //    held; a status other than Ok and NoTemplate clears the job source. 3a': the lane state (HOLD,
         //    FORK-FUSE, a launch order that cannot count again); a launch order that waits clears the job source.
-        //    The --mine hits drained under the gate this pass computes. 3b: one carried-list tick (one
+        //    The --mine hits drained, whatever the gate says. 3b: one carried-list tick (one
         //    build) on the template made this pass, or on the held one on a NoTemplate pass or a check (the throttle
         //    passed, nothing else due): the made template set with its list, the held one re-issued when its list
         //    changed; a subject off the best tip voids the list (a made template is dropped, the next pass attempts).
         //    4: the lane gate (logins park while it is closed).
+#if defined(V37_XMR_O2_WITH_RANDOMX)
+        if (cpu_miner) {
+            mine::MinerHit h;
+            while (cpu_miner->pop_hit(h)) mine_found.push_back(h);
+            mine_found_at = jobs.arrival();
+        }
+#endif
         std::string why;
         const bool resolved = backend->source().resolve(&why);
         const native::MinerDataEpoch ep = backend->source().epoch();
@@ -1995,14 +2069,16 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             }
             return t;
         };
-        ops.clear = [&] { jobs.clear(); };
+        ops.clear = [&] { jobs.clear(pb::taken_back(tstatus)); };
         ops.lane_update = [&] {
             const LaunchJobs launch_was = launch_state;
             launch_state = launch_jobs(launch_was, nv.first_position, nv.launch == pb::LaunchReason::Counts,
                                        pb::launch_can_count_again(nv.launch), launch_job_out,
                                        tstatus == pb::TemplateStatus::Ok);
-            // as after a DEFER: no new job, a share on an old one is stale, a Monero block on it still goes out
-            if (launch_jobs_gone(launch_state) && jobs.has_template()) jobs.clear();
+            // no new job, and no share on an old one counts; a Monero block on it still goes out while the order waits,
+            // and is refused once the order is over
+            if (launch_jobs_gone(launch_state) && (jobs.has_template() || launch_state != launch_was))
+                jobs.clear(launch_state == LaunchJobs::Over ? pb::TakenBack::Over : pb::TakenBack::Final);
             if (launch_state == LaunchJobs::Withdrawn && launch_was != LaunchJobs::Withdrawn)
                 std::printf("launch: the jobs at the first position are withdrawn: %s; the miners stay connected and "
                             "get work when the order counts again or the pool's chain is here\n",
@@ -2032,23 +2108,16 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                     [&](std::uint64_t hh) { return nn->index().seed_hash_for_height(hh); }, seed_counts, tstatus,
                     tstatus_why);
         };
-        ops.drain = [&](bool closed) {
+        ops.drain = [&](bool closed) {  // a closed gate gives out no job; what was found on one of before is judged
+            (void)closed;
 #if defined(V37_XMR_O2_WITH_RANDOMX)
             if (!cpu_miner) return;
+            while (!mine_found.empty()) {
+                on_hit_at(mine_found.front(), mine_found_at);
+                mine_found.pop_front();
+            }
             mine::MinerHit h;
-            std::size_t dropped = 0;
-            while (cpu_miner->pop_hit(h)) {
-                if (closed)
-                    ++dropped;
-                else
-                    on_hit(h);
-            }
-            if (dropped != 0) {
-                mine_gate_dropped += dropped;
-                std::printf("  [cpu-miner] %zu hits dropped: lane gate closed\n", dropped);
-            }
-#else
-            (void)closed;
+            while (cpu_miner->pop_hit(h)) on_hit(h);
 #endif
         };
         ops.tick = [&](const pb::Hash32& tip, std::uint64_t h) {
@@ -2127,21 +2196,11 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
 #if defined(V37_XMR_O2_WITH_RANDOMX)
         if (cpu_miner) {
             if (mine_slot.withdraw_due(jobs)) {  // the template is withdrawn: no job is current for the miner
-                const pb::MinerWithdraw w = pb::withdraw_miner_job(*cpu_miner, gate_closed, on_hit);
-                mine_gate_dropped += w.dropped;
+                const pb::MinerWithdraw w = pb::withdraw_miner_job(*cpu_miner, on_hit);
                 std::printf("  [cpu-miner] job withdrawn: no template (%s); queued hits: %zu submitted (%zu Monero "
-                            "blocks), %zu dropped (lane gate closed)\n",
-                            template_status_name(tstatus), w.submitted, w.network, w.dropped);
+                            "blocks)\n", template_status_name(tstatus), w.submitted, w.network);
             }
-            if (gate_closed) {
-                mine::MinerHit dropped;
-                std::size_t n = 0;
-                while (cpu_miner->pop_hit(dropped)) ++n;
-                if (n != 0) {
-                    mine_gate_dropped += n;
-                    std::printf("  [cpu-miner] %zu hits dropped: lane gate closed\n", n);
-                }
-            } else {
+            if (!gate_closed) {
                 if (const std::optional<strat::TemplateJob> mt = mine_slot.next(jobs)) {
                     const strat::TemplateJob& tj = *mt;
                     rx.on_template(tj);
@@ -2168,9 +2227,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                 }
                 if (const std::optional<std::string> skip = mine_slot.settle())
                     std::printf("  [cpu-miner] %s\n", skip->c_str());
-                mine::MinerHit h;
-                while (cpu_miner->pop_hit(h)) on_hit(h);
             }
+            mine::MinerHit h;
+            while (cpu_miner->pop_hit(h)) on_hit(h);
             cpu_miner->install_ready();
             for (const std::string& l : cpu_miner->take_events()) std::printf("  [cpu-miner] %s\n", l.c_str());
         }
@@ -2239,7 +2298,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             if (const std::optional<std::string> sl = pb::template_seeds_line(seed_counts)) std::printf("%s\n", sl->c_str());
             std::printf("  switches: re-pended=%llu carried=%llu sealed-pending=%llu evicted=%llu watched=%zu lost=%llu "
                         "joiner-switches=%llu joiner-lost=%llu joiner-adopted=%llu own-carriers=%llu own-orphaned=%llu "
-                        "carry-bins=%llu/%llu/%llu/%llu carry-bins-max=%llu repend-skipped=%llu\n",
+                        "carry-bins=%llu/%llu/%llu/%llu carry-bins-max=%llu repend-skipped=%llu repend-waits=%llu "
+                        "no-body=%llu\n",
                         static_cast<unsigned long long>(nv.sw.repended), static_cast<unsigned long long>(nv.sw.carried),
                         static_cast<unsigned long long>(nv.sw.sealed_pending), static_cast<unsigned long long>(nv.sw.evicted),
                         nv.repend_watched, static_cast<unsigned long long>(nv.sw.lost),
@@ -2252,7 +2312,9 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         static_cast<unsigned long long>(nv.sw.carry_bins[2]),
                         static_cast<unsigned long long>(nv.sw.carry_bins[3]),
                         static_cast<unsigned long long>(nv.sw.carry_bins_max),
-                        static_cast<unsigned long long>(nv.sw.repend_skipped));
+                        static_cast<unsigned long long>(nv.sw.repend_skipped),
+                        static_cast<unsigned long long>(nv.sw.repend_waits),
+                        static_cast<unsigned long long>(nv.sw.no_body));
             std::printf("  open-state: placements=%llu bytes=%llu evaluated=%llu\n",
                         static_cast<unsigned long long>(nv.open.placements), static_cast<unsigned long long>(nv.open.bytes),
                         static_cast<unsigned long long>(nv.open_evaluated));
@@ -2271,7 +2333,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
             }
             const o2::StratumListenerStats ls = listener.stats();
             std::printf("  stratum: conns=%llu active=%llu logins=%llu parked=%llu shares=%llu rejected=%llu "
-                        "own receipts=%llu (carrier %llu, pending %llu, other %llu, below d %llu, stale %llu) "
+                        "own receipts=%llu (carrier %llu, pending %llu, other %llu, below d %llu, stale %llu, waited %llu, "
+                        "of them counted %llu, not counted later %llu) "
                         "demoted=%llu (live %llu, dead %llu, sealed %llu, evicted %llu, watched %zu) jobs=%llu "
                         "min-diff=%llu gate=%s preview-mismatch=%llu drop=%llu list-seq=%llu reissues=%llu drops=%llu\n",
                         static_cast<unsigned long long>(ls.connections), static_cast<unsigned long long>(ls.active),
@@ -2280,6 +2343,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                         static_cast<unsigned long long>(own_shares.load()), static_cast<unsigned long long>(own_placed.load()),
                         static_cast<unsigned long long>(own_pending.load()), static_cast<unsigned long long>(own_other.load()),
                         static_cast<unsigned long long>(own_below_d.load()), static_cast<unsigned long long>(own_stale.load()),
+                        static_cast<unsigned long long>(own_waited.load()), static_cast<unsigned long long>(own_late.load()),
+                        static_cast<unsigned long long>(own_lost.load()),
                         static_cast<unsigned long long>(nv.demoted.own), static_cast<unsigned long long>(nv.demoted.live),
                         static_cast<unsigned long long>(nv.demoted.dead), static_cast<unsigned long long>(nv.demoted.sealed),
                         static_cast<unsigned long long>(nv.demoted.evicted), nv.demoted_watched,
@@ -2296,9 +2361,8 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
                                     .c_str());
 #if defined(V37_XMR_O2_WITH_RANDOMX)
             if (cpu_miner)
-                std::printf("  %s withdrawn=%llu gate_dropped=%llu skipped=%llu sessions=%zu jobs=%llu hits=%llu blocks=%llu\n",
+                std::printf("  %s withdrawn=%llu skipped=%llu sessions=%zu jobs=%llu hits=%llu blocks=%llu\n",
                             cpu_miner->describe().c_str(), static_cast<unsigned long long>(mine_slot.withdrawn()),
-                            static_cast<unsigned long long>(mine_gate_dropped),
                             static_cast<unsigned long long>(mine_slot.skipped()), jobs.sessions_held(),
                             static_cast<unsigned long long>(mine_pushed), static_cast<unsigned long long>(mine_hits),
                             static_cast<unsigned long long>(mine_blocks));
@@ -2492,11 +2556,10 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     sops.run_hits = [&](bool closed) -> std::optional<pb::MinerWithdraw> {
 #if defined(V37_XMR_O2_WITH_RANDOMX)
         if (!cpu_miner) return std::nullopt;
-        const pb::MinerWithdraw w = pb::withdraw_miner_job(*cpu_miner, closed, on_hit);
-        mine_gate_dropped += w.dropped;
+        const pb::MinerWithdraw w = pb::withdraw_miner_job(*cpu_miner, on_hit);
         cpu_miner.reset();
-        std::printf("  [cpu-miner] stop: queued hits: %zu submitted (%zu Monero blocks), %zu dropped (lane gate %s)\n",
-                    w.submitted, w.network, w.dropped, closed ? "closed" : "open");
+        std::printf("  [cpu-miner] stop: queued hits: %zu submitted (%zu Monero blocks), lane gate %s\n",
+                    w.submitted, w.network, closed ? "closed" : "open");
         return w;
 #else
         (void)closed;
@@ -2508,9 +2571,21 @@ static int run_pathb(XmrNodeConfig& cfg, const PathbFlags& pf) {
     };
     sops.stop_listener = [&] { listener.stop(); };
     sops.stop_keyer = [&] { rxio.keyer->stop(); };
-    sops.stop_relay = [&] { relay->stop(); };
+    sops.stop_relay = [&] {
+        relay->stop();
+        own_ends();
+        const std::size_t waiting = relay->own_waiting(), kept = own_runner.kept();
+        if (waiting + kept != 0)
+            std::printf("stop: %zu own share(s) NOT COUNTED: %zu wait for an input, %zu for a RandomX hash, and this node "
+                        "stops\n", waiting + kept, waiting, kept);
+    };
     sops.save = [&] {
         rows_saver.last();  // after a running save; before the native node goes, whose index a save reads
+        {
+            std::lock_guard<std::mutex> lk(relay_log_mtx);
+            for (const std::string& l : relay_log) std::printf("  %s\n", l.c_str());
+            relay_log.clear();
+        }
         for (const std::string& l : listener.drain_log()) std::printf("  [stratum] %s\n", l.c_str());
     };
     sops.p2p_first = p2p_first;
@@ -2775,6 +2850,7 @@ static void print_help() {
             "  --stratum-ban-seconds <s>    address ban (default ceil(burst / refill))\n"
             "  --stratum-share-score B,G,K,M  share score: bad B, good G, ban at K, cap M (default -3,1,-9,0)\n"
             "  --stratum-login-timeout-ms <ms>  no login by then: banned (default 5000; 0 = off)\n"
+            "  --stratum-tell-not-counted   tell a miner once why a share answered OK did not count (default off)\n"
             "  --payout-address <addr>      the payee of the in-process miner's jobs\n"
             "  --mine [threads]             the in-process RandomX CPU miner on this node's jobs\n"
             "  --mine-threads <n>  --mine-fast  --mine-msr  --mine-no-huge-pages  --mine-no-affinity\n"
@@ -2876,6 +2952,7 @@ int main(int argc, char** argv) {
                 g_stratum_submit_burst = b;
             } else if (a == "--stratum-ban-seconds") g_stratum_ban_seconds = static_cast<std::uint32_t>(u64(std::numeric_limits<int>::max()));
             else if (a == "--stratum-login-timeout-ms") g_stratum_login_timeout_ms = static_cast<std::uint32_t>(u64(std::numeric_limits<int>::max()));
+            else if (a == "--stratum-tell-not-counted") g_stratum_tell_not_counted = true;
             else if (a == "--stratum-share-score") {
                 const std::string v = value();
                 std::vector<std::string> toks;
