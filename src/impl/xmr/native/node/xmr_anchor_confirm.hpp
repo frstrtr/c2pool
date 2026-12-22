@@ -69,6 +69,13 @@
 //     root, and starting anyway is precisely the posture this gate exists to
 //     remove.
 //
+// THE SAME QUESTION, ASKED FOR ONE MORE BLOCK. A pool node whose pool began
+// below the rows it holds asks for that pool's starting block in the same way:
+// by its id, judged by its own bytes and its coinbase height. It does so with
+// this file's judge and driver in objects of their OWN (ChainBoot::block_ask,
+// BlockAsker), so the anchor's gate, its state and the snapshot key that reads
+// it never move; BlockAsk is the answer, without this gate's words.
+//
 // THREADING. AnchorNetworkConfirm is internally locked because its two sides
 // live on different threads by construction: blobs arrive on the verify thread
 // (ChainBoot::on_objects) while the status line is read from the consumer's.
@@ -133,6 +140,10 @@ struct AnchorConfirmConfig {
     // One peer's turn. After this its slot is spent and the next peer is asked,
     // which is what keeps a silent peer from consuming the whole deadline.
     std::uint64_t per_peer_ms = 12'000;
+    // Ask for the block with its transactions pruned, as the sync does. Gate 4
+    // asks for the canonical bytes; the block blob, which alone is judged, is
+    // the same in both.
+    bool          prune       = false;
 
     bool sane() const noexcept {
         return peers >= 1 && timeout_ms >= 1 && per_peer_ms >= 1;
@@ -178,10 +189,21 @@ public:
         s_.why        = "awaiting a peer that can serve the anchor block";
     }
 
+    // One block a caller names by its height and id, with no bundle behind it.
+    void arm(std::uint64_t height, const Hash& id) {
+        AnchorBundle b;
+        b.height = height;
+        b.id     = id;
+        arm(b);
+    }
+
     bool armed() const {
         std::lock_guard<std::mutex> lk(mu_);
         return s_.state != AnchorConfirmState::Disarmed;
     }
+    // A peer's answer may still settle it.
+    bool pending() const { return state() == AnchorConfirmState::Pending; }
+
     AnchorConfirmState state() const {
         std::lock_guard<std::mutex> lk(mu_);
         return s_.state;
@@ -355,6 +377,45 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// BlockAsk -- what an ask for one block by its id has come to.
+// ---------------------------------------------------------------------------
+enum class BlockAskState : std::uint8_t {
+    Pending = 0,   // a peer's turn runs, or there is no peer to ask yet
+    Confirmed,     // a peer served the block: its bytes hash to the id, its coinbase names the height
+    OtherHeight,   // a peer served the block with this id, and its coinbase names BlockAsk::height
+    NoAnswer,      // the peers asked went without it, or the time is up
+};
+
+struct BlockAsk {
+    BlockAskState state  = BlockAskState::Pending;
+    std::uint64_t height = 0;   // the served block's own height (Confirmed, OtherHeight)
+    std::uint64_t asked  = 0;   // Monero peers asked so far
+};
+
+inline BlockAsk block_ask_of(const AnchorNetworkConfirm::Stats& s) {
+    BlockAsk a;
+    a.asked = s.peers_asked;
+    switch (s.state) {
+        case AnchorConfirmState::Pending: break;
+        case AnchorConfirmState::Confirmed:
+            a.state  = BlockAskState::Confirmed;
+            a.height = s.served_height;
+            break;
+        case AnchorConfirmState::Refused:
+            // the judge refuses on a served block only when its height is another one
+            if (s.served_id != Hash{} && s.served_id == s.id) {
+                a.state  = BlockAskState::OtherHeight;
+                a.height = s.served_height;
+            } else {
+                a.state = BlockAskState::NoAnswer;
+            }
+            break;
+        case AnchorConfirmState::Disarmed: a.state = BlockAskState::NoAnswer; break;
+    }
+    return a;
+}
+
+// ---------------------------------------------------------------------------
 // AnchorConfirmDriver -- the bounded asker.
 //
 // It is a POLL, not a loop with a sleep in it, so the caller decides which
@@ -415,9 +476,10 @@ public:
 
         for (const std::pair<PeerRef, PeerSyncData>& p : peers) {
             if (std::find(asked_.begin(), asked_.end(), p.first.addr) != asked_.end()) continue;
-            // prune=false: we want the canonical block bytes, and the id we
-            // recompute from them has to be the id the network agrees on.
-            if (!fetcher_.request_objects(p.first, {confirm_.wanted()}, /*prune=*/false)) continue;
+            // Gate 4 asks with prune=false: we want the canonical block bytes,
+            // and the id we recompute from them has to be the id the network
+            // agrees on.
+            if (!fetcher_.request_objects(p.first, {confirm_.wanted()}, cfg_.prune)) continue;
             asked_.push_back(p.first.addr);
             outstanding_       = p.first.addr;
             outstanding_since_ = now;
